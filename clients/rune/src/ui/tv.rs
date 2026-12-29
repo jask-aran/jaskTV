@@ -219,7 +219,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
 /// The hint shown for a field the TV keyboard edits (the same hints the page fields carry).
 pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
     match key {
-        "search" => search_placeholder(s.dest),
+        "search" => SEARCH_WORDS,
         "jellyfin-address" => "http://server:8096",
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",

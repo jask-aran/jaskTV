@@ -172,13 +172,7 @@ impl WhatsOn {
     pub(super) fn playing(&self, core: &Core) -> Value {
         let choices = choices(core);
         let current = self.keep(core, &choices);
-        let held = self.answer.lock().unwrap().as_ref().map(|a| a.2.clone());
-        let held = held.or_else(|| core.api.views.get(VIEW).map(Arc::new)).map(|mut v| {
-            if is_old(&v, now_ms()) {
-                as_of(Arc::make_mut(&mut v), now_ms());
-            }
-            v
-        });
+        let held = self.held(core);
         let teams = followed_teams(core);
         let mut games: Vec<Value> = held.as_ref().and_then(|v| v["listings"].as_array()).map_or_else(Vec::new, |all| playing(all, &choices.sports, &teams));
         super::live_pages::follow(core);
@@ -216,6 +210,15 @@ impl WhatsOn {
         v["chosen"] = json!({"regions": choices.regions, "sports": choices.sports, "teams": followed_teams(core)});
         v["sports"] = sports();
         v
+    }
+
+    /// The games as they were last found, for search: nothing is asked for it, and no stream is looked at.
+    pub(super) fn held(&self, core: &Core) -> Option<Arc<Value>> {
+        let held = self.answer.lock().unwrap().as_ref().map(|a| a.2.clone());
+        held.or_else(|| core.api.views.get(VIEW).map(Arc::new)).map(|mut v| {
+            if is_old(&v, now_ms()) { as_of(Arc::make_mut(&mut v), now_ms()); }
+            v
+        })
     }
 
     fn pass(&self, core: &Core, work: &mut Work) {

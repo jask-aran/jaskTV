@@ -9,7 +9,7 @@
 //!  - GET  /api/library: Keep watching and your own media. GET /api/watching: Keep watching alone.
 //!  - GET  /api/devices: your other devices, whether each is on this network, and what it's playing.
 //!    POST /api/devices/<id>/command: a remote command for one of them (the app's RemoteCommand JSON).
-//!  - GET  /api/search?q=: films and shows by name.
+//!  - GET  /api/search?q=: films and shows by name. /api/search/all and /api/search/people: everything (find.rs).
 //!  - GET  /api/title/<movie|show>/<tmdb id>: TMDB's details (logo, cast, age rating, More like this) and what can be
 //!    played (provider copies, provider episodes, your own files), each with its saved position.
 //!  - GET  /api/season/<tmdb id>/<n>: TMDB's episode guide for a show nothing can play.
@@ -33,6 +33,7 @@ pub(crate) mod gate;
 mod addons;
 mod catalogue;
 mod files;
+mod find;
 mod jellyfin;
 mod live;
 mod live_look;
@@ -1321,6 +1322,7 @@ impl Api {
                 let found = self.whats_on.page(what, query.get("sport"));
                 return Some(found.map_or_else(|| (404, json!({ "error": "none for that sport" })), |v| (200, v)));
             }
+            ["search", "people"] => return Some((200, find::people(core, query.get("q").map(String::as_str).unwrap_or("")))),
             // Whether a stream's account has nothing else open: a preview mustn't cut off someone watching.
             ["live", "idle"] => {
                 let idle = query.get("k").and_then(|k| k.split('|').next()).is_some_and(|uid| core.provider.idle_uid(uid));
@@ -1546,6 +1548,10 @@ impl Api {
                 200,
                 search(core, &ix, query.get("q").map(String::as_str).unwrap_or("")),
             ),
+            ["search", "all"] => {
+                let q = query.get("q").map(String::as_str).unwrap_or("");
+                (200, find::all(core, search(core, &ix, q), q))
+            }
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
                 Err(_) => (400, json!({ "error": "bad id" })),

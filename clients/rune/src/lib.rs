@@ -62,6 +62,20 @@ use rune::{App, AppHandle, AppSpec, Image, ImageCache, KeyEvent, Player, TextEdi
 
 pub use model::*;
 
+/// What a search found (core's `/api/search/all`). Its films and shows are moved to `State::results`; the people come apart.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Found {
+    pub titles: Vec<Card>,
+    pub games: Vec<ui::live::FoundGame>,
+    pub channels: Vec<ui::live::FoundChannel>,
+    pub people: Vec<Person>,
+    /// Which kind is to be shown before which: "titles", "games", "channels".
+    pub order: Vec<String>,
+    /// Core hasn't sorted the channels yet, so there may be some.
+    pub sorting: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dest { Home, Movies, Shows, Live, Library, Settings }
 
@@ -1168,9 +1182,13 @@ pub struct State {
     pub query: TextEdit,
     pub searched: String,
     search_due: Option<f64>,
+    /// How often these words were asked for again while the channels were being sorted.
+    search_waits: u8,
     search_generation: u64,
     pub results: Option<Vec<Card>>,
-    /// Search result filters: scope 0 all / 1 your server / 2 playlists; type 0 all / 1 movies / 2 shows.
+    /// What else the search found, beside the films and shows in `results`.
+    pub found: Found,
+    /// Search result filters: scope 0 all / 1 your own files; type 0 all / 1 films / 2 shows / 3 channels / 4 games / 5 people.
     pub search_scope: u8,
     pub search_type: u8,
     pub homes: [Option<Home>; 2],
@@ -3196,7 +3214,7 @@ fn compute_sorted_owned(cards: &[Card], idx: &[u32], genres: &[String], match_al
 /// inline predicate in `search_page`).
 fn compute_search(cards: &[Card], scope: u8, ty: u8) -> Vec<u32> {
     cards.iter().enumerate().filter(|(_, c)| {
-        (scope == 0 || (scope == 1 && c.owned) || (scope == 2 && c.playlists))
+        (scope == 0 || (scope == 1 && c.owned))
             && (ty == 0 || (ty == 1 && !c.show) || (ty == 2 && c.show))
     }).map(|(i, _)| i as u32).collect()
 }
@@ -4774,20 +4792,21 @@ impl State {
         (filterable.lib_counts, sorted.cards)
     }
 
-    /// The search page's filtered results (scope/type chips), cached per results revision
-    /// + chip selection. Result order is preserved, as the old inline filter did.
-    pub(crate) fn search_listing(&self) -> std::rc::Rc<[Card]> {
+    /// The search page's filtered titles (scope/type chips), cached per results revision and chip selection: the first
+    /// `n`, or with `rest` those after them. Result order is preserved.
+    pub(crate) fn search_listing(&self, n: usize, rest: bool) -> std::rc::Rc<[Card]> {
         let source: &[Card] = self.results.as_deref().unwrap_or(&[]);
         let (scope, ty) = (self.search_scope, self.search_type);
         let key = ListingKey {
             rev: self.listing_rev,
             src: (source.as_ptr() as usize, source.len()),
-            kind: LIST_SEARCH, a: scope, b: ty, c: 0,
+            kind: LIST_SEARCH, a: scope, b: ty, c: n.min(127) as u8 * 2 + u8::from(rest),
             show_anime: false, show_nsfw: false, match_all: false, genres: Vec::new(),
         };
         self.listing(key, || {
             let idx = compute_search(source, scope, ty);
-            ListingPayload::cards(idx.iter().map(|&i| source[i as usize].clone()).collect())
+            let (skip, take) = if rest { (n, usize::MAX) } else { (0, n) };
+            ListingPayload::cards(idx.iter().skip(skip).take(take).map(|&i| source[i as usize].clone()).collect())
         }).cards
     }
 
@@ -4978,12 +4997,12 @@ impl State {
         // from a search.
         let carry = was != d && was.home().is_some() && d.home().is_some();
         if !carry { self.query = TextEdit::new(""); }
-        self.live.set_search(String::new());
         self.searched.clear();
         self.search_due = None;
         self.search_generation = self.search_generation.wrapping_add(1);
         net::cancel_search();
         self.results = None;
+        self.found = Found::default();
         self.bump_listing_rev();
         // Search/phone-search state just cleared above (after `reset_tv_scroll`): re-sync the
         // header opacity against the cleared state (TV bar engaged; phone stays 1.0).
@@ -7766,34 +7785,26 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let q = s.query.text.trim().to_string();
     let mut changed = false;
     if q != s.searched {
-        // A fresh search (typed from an empty query) starts from this destination's filters;
-        // editing an existing query keeps any chip changes made on the results page.
-        let fresh_search = s.searched.is_empty() && !q.is_empty() && !s.dest.is_live_page();
+        // A search is over everything, whichever page it's typed on; the kind picked on the results page stays while the
+        // words are changed.
+        if s.searched.is_empty() { s.search_scope = 0; s.search_type = 0; }
         s.searched = q.clone();
         s.images.on_route_change();
-        if fresh_search {
-            match s.dest {
-                Dest::Movies => { s.search_scope = 0; s.search_type = 1; }
-                Dest::Shows => { s.search_scope = 0; s.search_type = 2; }
-                Dest::Library => { s.search_scope = 1; s.search_type = 0; }
-                _ => { s.search_scope = 0; s.search_type = 0; }
-            }
-        }
         s.search_generation = s.search_generation.wrapping_add(1);
-        s.search_due = None;
+        (s.search_due, s.search_waits) = (None, 0);
         net::cancel_search();
-        s.results = None;
-        s.bump_listing_rev();
+        // What the last words found stays up until these have something, rather than an empty page at every letter.
+        if q.is_empty() {
+            s.results = None;
+            s.found = Found::default();
+            s.bump_listing_rev();
+        }
         // A new search leaves any open title page (and its show overview) behind.
         s.dismiss_show_sources();
-        if s.dest.is_live_page() {
+        if !q.is_empty() {
             s.open.clear();
-            s.live.set_search(q);
-        } else if !q.is_empty() {
-            s.open.clear();
-            s.live.set_search(String::new());
             s.search_due = Some(now + 0.2);
-        }
+        } else if s.dest.is_live_page() { s.open.clear(); }
         // Search state just changed: an engaged search holds the TV bar at full
         // opacity, a cleared one lets its scroll dim apply again (desktop title fade
         // is scroll-only; phone never dims).
@@ -7804,12 +7815,21 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if now >= due {
             s.search_due = None;
             let generation = s.search_generation;
-            net::get(&s.handle, &format!("/api/search?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Card>, String>, _| {
+            net::get(&s.handle, &format!("/api/search/all?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Found, String>, _| {
                 if s.search_generation != generation { return; }
                 // Not "nothing matches": it wasn't looked for. Again in a moment.
-                let Ok(found) = r else { s.search_due = Some(s.clock + 3.0); return };
-                s.results = Some(found);
+                let Ok(mut found) = r else { s.search_due = Some(s.clock + 3.0); return };
+                s.results = Some(std::mem::take(&mut found.titles));
+                found.people = std::mem::take(&mut s.found.people);
+                s.found = found;
                 s.bump_listing_rev();
+                // Asked again until they're sorted, but not for ever: a list may not come.
+                if s.found.sorting && s.search_waits < 20 { s.search_waits += 1; s.search_due = Some(s.clock + 1.5); }
+                if s.search_waits > 1 { return; }
+                // Over the internet, so after what is here.
+                net::get(&s.handle, &format!("/api/search/people?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Vec<Person>, String>, _| {
+                    if s.search_generation == generation { s.found.people = r.unwrap_or_default(); }
+                });
             });
         } else {
             tx.wake_after(std::time::Duration::from_secs_f64(due - now));
@@ -9806,6 +9826,8 @@ fn fill(s: &mut State) {
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
         // library, or settings:<page's place in the list>.
         if start == "library" { s.dest = Dest::Library; }
+        // search:<words> has them typed.
+        if let Some(words) = start.strip_prefix("search:") { s.query = TextEdit::new(words); }
         if let Some(n) = start.strip_prefix("settings:").and_then(|n| n.parse().ok()) { s.dest = Dest::Settings; s.settings_page = ui::settings::Page::nth(n); }
         if let Some(page) = start.strip_prefix("live:") { s.dest = Dest::Live; s.live.start_on(page); }
         let p: Vec<&str> = if start.starts_with("live:") || start.starts_with("settings:") { Vec::new() } else { start.split(':').collect() };
@@ -9864,9 +9886,9 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
         account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
-        search_due: None,
+        search_due: None, search_waits: 0,
         search_generation: 0,
-        results: None, search_scope: 0, search_type: 0,
+        results: None, found: Found::default(), search_scope: 0, search_type: 0,
         homes: [None, None],
         library: None, downloads: vec![], title_lookups: TitleLookups::default(), listing_cache: RefCell::new(ListingCache::default()), listing_rev: 0, downloads_free: 0.0, downloads_at: 0.0,
         downloads_open: false, download_hist: Vec::new(), downloads_request: 0, focus_back: None,
@@ -10632,12 +10654,12 @@ mod tests {
     #[test]
     fn search_listing_matches_the_old_inline_filter() {
         let cards = listing_cards();
-        for scope in 0..4u8 {
+        for scope in 0..2u8 {
             for ty in 0..4u8 {
                 let got: Vec<String> = compute_search(&cards, scope, ty)
                     .iter().map(|&i| cards[i as usize].title.clone()).collect();
                 let want: Vec<String> = cards.iter().filter(|c| {
-                    (scope == 0 || (scope == 1 && c.owned) || (scope == 2 && c.playlists))
+                    (scope == 0 || (scope == 1 && c.owned))
                         && (ty == 0 || (ty == 1 && !c.show) || (ty == 2 && c.show))
                 }).map(|c| c.title.clone()).collect();
                 assert_eq!(got, want, "scope {scope} type {ty}");

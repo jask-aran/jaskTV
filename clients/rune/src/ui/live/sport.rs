@@ -1451,7 +1451,7 @@ fn poster(s: &State, e: Ev, w: f32, h: f32, scale: f32, radius: f32) -> El {
 pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(blank(p, "This game isn’t in the schedule any more.")) };
+    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(blank(p, waiting(g).unwrap_or("This game isn’t in the schedule any more."))) };
     // With room beside it, the ways to watch stand in a panel at the right.
     let two = p.wide();
     let wide = if two { p.width - p.panel - 28.0 } else { p.width.min(760.0) };

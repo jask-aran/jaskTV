@@ -771,6 +771,40 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     })
 }
 
+/// Channels by name, and those with a programme of that name on now, the viewer's countries' first. And how well the best
+/// name fits. None until the list is sorted, which this starts.
+pub(super) fn find(core: &Core, q: &jasktv_engine::search::Query, guess: bool, most: usize) -> (Vec<Value>, i32) {
+    let (stations, _) = core.api.live.stations(core);
+    let Some(all) = core.api.whats_on.channels() else { return (Vec::new(), 0) };
+    let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
+    let homes = homes(core, &all);
+    let look = |close: bool| -> Vec<(i32, i32, usize)> {
+        (0..all.channels.len()).filter(|&i| !shown.version(i) && all.channels[i].side_feed.is_none()).filter_map(|i| {
+            let c = &all.channels[i];
+            let fit = if close { q.close(shown.name(i), None) } else { q.score(shown.name(i), None).max(q.score(&c.name, None)) };
+            // Named for what it is before what happens to be on it.
+            let on = if close || fit.is_some() { None } else { shown.showing(i).and_then(|p| q.score(&p.2, None)).map(|n| n - 30) };
+            let score = fit.or(on)?;
+            let home = homes.iter().position(|h| **h == *c.region).map_or(0, |n| 24 - 4 * n.min(3) as i32);
+            let main = all.lineup.place(i).map_or(0, |p| if p.1.main { 10 } else { 6 });
+            Some((score + home + main + if shown.logo(i).is_some() { 3 } else { 0 }, fit.unwrap_or(0), i))
+        }).collect()
+    };
+    let mut found = look(false);
+    if found.is_empty() && guess { found = look(true); }
+    found.sort_by_key(|(score, _, i)| (std::cmp::Reverse(*score), shown.name(*i).len(), *i));
+    let fit = found.iter().map(|f| f.1).max().unwrap_or(0);
+    // The same channel under one name in one country once.
+    let mut told = HashSet::new();
+    let cards = found.iter().filter(|(_, _, i)| told.insert((shown.name(*i).to_lowercase(), all.channels[*i].region.to_string()))).take(most).map(|(_, _, i)| {
+        let mut card = shown.card(*i, None);
+        card["on"] = json!(shown.showing(*i));
+        card["country"] = json!(region_label(&all.channels[*i].region));
+        card
+    }).collect();
+    (cards, fit)
+}
+
 /// Everything of one channel: its streams, its regional versions', the same channel's in other countries, and its
 /// sisters ("CNN International" beside "CNN").
 /// By its own key, or by one of its streams.

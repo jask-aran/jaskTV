@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 mod browse;
 mod feed;
+mod found;
 mod month;
 mod parts;
 mod player;
@@ -17,6 +18,7 @@ mod streams;
 mod whatson;
 
 use feed::*;
+pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, FoundGame};
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
@@ -50,7 +52,7 @@ struct Channel {
     group: Option<usize>,
 }
 
-/// Every stream and what's on it: the guide's, and search's. The other pages have small answers of their own (`feed`).
+/// Every stream and what's on it: the guide's. The other pages have small answers of their own (`feed`).
 #[derive(Default, Deserialize)]
 struct Window {
     channels: Vec<Channel>,
@@ -258,8 +260,8 @@ pub(crate) struct Guide {
     /// Categories hidden by the parental controls (empty when unlocked).
     hidden: Vec<String>,
     loaded: bool,
-    search: String,
-    search_rows: Vec<usize>,
+    /// A game's page was opened from a search: what was searched for, and on which page.
+    pub(super) searched_from: Option<(String, Dest)>,
 }
 
 /// A stream that wouldn't play: the name of its way, its key, and whether it was found to have nothing on it.
@@ -389,10 +391,8 @@ impl Guide {
         }
     }
 
-    /// The guide's grid is up, not another page or the search's results (see `page`).
-    pub(crate) fn guide_shown(&self) -> bool { self.view == View::Guide && self.search.is_empty() }
-
-    pub(crate) fn search_is_empty(&self) -> bool { self.search.is_empty() }
+    /// The guide's grid is up, not another page.
+    pub(crate) fn guide_shown(&self) -> bool { self.view == View::Guide }
 
     /// Which of the three tabs is showing, unless a page inside one is.
     pub(crate) fn tab_shown(&self) -> Option<usize> { [View::Sport, View::Tv, View::Guide].iter().position(|v| *v == self.view) }
@@ -469,57 +469,6 @@ impl Guide {
             let data = &self.data;
             self.rows.sort_by_cached_key(|&i| (!data.preferred_regions.iter().any(|r| r == data.region(&data.channels[i])), !my_tv(&data.channels[i])));
         }
-        self.refresh_search();
-    }
-
-    pub(crate) fn set_search(&mut self, query: String) {
-        self.search = query;
-        self.refresh_search();
-    }
-
-    fn refresh_search(&mut self) {
-        let query = self.search.trim().to_lowercase();
-        self.search_rows.clear();
-        if query.is_empty() {
-            return;
-        }
-        let mut matches: Vec<_> = self
-            .data
-            .channels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, channel)| {
-                if !self.shown(i) {
-                    return None;
-                }
-                let name = channel.name.to_lowercase();
-                let rank = if name.starts_with(&query) {
-                    0
-                } else if name.contains(&query) {
-                    1
-                } else if self
-                    .on_now(i)
-                    .is_some_and(|p| p.2.to_lowercase().contains(&query))
-                {
-                    2
-                } else {
-                    return None;
-                };
-                Some((
-                    rank,
-                    !self.data.preferred_regions.iter().any(|r| r == self.data.region(channel)),
-                    !my_tv(channel),
-                    name.len(),
-                    i,
-                ))
-            })
-            .collect();
-        matches.sort_unstable();
-        self.search_rows = matches
-            .into_iter()
-            .take(200)
-            .map(|(_, _, _, _, i)| i)
-            .collect();
     }
 
     pub(crate) fn close_picker(&mut self) -> bool {
@@ -578,8 +527,8 @@ impl State {
         }
         let left = g.left();
         let outside = left < g.data.from || left + 4 * 60 * MIN > g.data.until;
-        // Only the grid and the search read every stream; it is megabytes with a big playlist.
-        let wanted = g.view == View::Guide || !g.search.is_empty();
+        // Only the grid reads every stream; it is megabytes with a big playlist.
+        let wanted = g.view == View::Guide;
         if wanted && !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
@@ -1049,7 +998,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
 
 pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     s.live.page_w.set(w);
-    if s.live.search.is_empty() { view_page(s, w, h) } else { search_page(s, w) }
+    view_page(s, w, h)
 }
 
 /// What scrolls under a phone's header fades out just above the page's own top, whose white controls the app's
@@ -1072,52 +1021,6 @@ fn view_page(s: &State, w: f32, h: f32) -> El {
     }
 }
 
-fn search_page(s: &State, w: f32) -> El {
-    let g = &s.live;
-    let p = Page::of(w);
-    let inset = p.inset;
-    let mut page = col()
-        .key("page")
-        .w_full()
-        .h_full()
-        .scroll(ScrollSpec::default())
-        .on_scroll_offset_state(|s: &mut State, pos, tx| {
-            tx.live_only();
-            report_desktop_header_scroll(s, pos.offset[1]);
-        })
-        .pt(live_page_top() + 8.0)
-        .pb(48.0 + foot())
-        .gap(12.0)
-        .child(heading("Channels", None).pl(inset));
-    if g.search_rows.is_empty() {
-        return page.child(
-            label(
-                if g.loaded {
-                    "No channels or programmes match."
-                } else if g.error.is_some() {
-                    "Couldn’t load channels. Retrying…"
-                } else {
-                    "Loading channels…"
-                },
-                15.0,
-                400.0,
-                c(DIM),
-            )
-            .pl(inset),
-        );
-    }
-    let gap = 12.0;
-    let (columns, each) = p.columns(p.width, 230.0, gap);
-    for chunk in g.search_rows.chunks(columns) {
-        let mut line = row().gap(gap).pl(inset);
-        for &ci in chunk {
-            line = line.child(channel_tile(s, ci, each));
-        }
-        page = page.child(line);
-    }
-    page
-}
-
 /// The time now, on the guide's ruler and My TV's.
 pub(super) fn now_pill(t: i64) -> El { el().w(50.0).h(21.0).radius(11.0).center().fill(c(0xD0393F)).child(label(clock_parts(t).0, 12.0, 700.0, Color::WHITE)) }
 
@@ -1130,21 +1033,6 @@ fn logo(s: &State, ch: &Channel, size: f32) -> El {
 }
 
 fn watch(s: &mut State, ci: usize) { s.tune_channel(ci); }
-
-/// A saved channel: its logo, name and what's on, as the Compose app's My TV tiles.
-fn channel_tile(s: &State, ci: usize, w: f32) -> El {
-    let g = &s.live;
-    let ch = &g.data.channels[ci];
-    let now = g.on_now(ci);
-    let mut info = col().gap(3.0).grow(1.0).shrink()
-        .child(label(ch.name.clone(), 14.0, 600.0, c(INK)).truncate())
-        .child(label(now.map(|p| p.2.clone()).unwrap_or_else(|| "Watch live".into()), 12.0, 400.0, c(DIM)).truncate());
-    if let Some(p) = now { info = info.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, p), 3.0))); }
-    grow(ring(row().key(format!("mytv-{ci}")).w(w).h(76.0).px(14.0).gap(12.0).radius(12.0).items_center(), false)).cursor(Cursor::Pointer)
-        .child(logo(s, ch, 44.0)).child(info)
-        .stop().on_press(move |s: &mut State| watch(s, ci))
-}
-
 
 impl Guide {
     /// Opens on a page by its name, for looking at one without clicking to it (`JASKTV_START`).
@@ -1186,6 +1074,7 @@ impl State {
         let g = &mut self.live;
         g.sheet = None;
         g.close_picker();
+        g.searched_from = None;
         if matches!(v, View::Sport | View::Tv | View::Guide) { g.came.clear(); g.round = None; g.view = v; } else { g.leave(tx); g.open(v); }
         land(tx, match &g.view {
             View::Sport => "live-tab-0".into(), View::Tv => "live-tab-1".into(), View::Guide => "live-tab-2".into(),
@@ -1203,6 +1092,12 @@ impl State {
     /// One step back inside Live TV, with a remote back where it was; false on a tab.
     pub(crate) fn live_back(&mut self, tx: &mut Tx) -> bool {
         if self.live.view == View::Sport && self.close_round(tx) { return true; }
+        // Back to the results it was found among.
+        if let Some((words, dest)) = self.live.searched_from.take().filter(|_| matches!(self.live.view, View::Game(_))) {
+            self.select(dest, tx);
+            self.query = rune::TextEdit::new(&words);
+            return true;
+        }
         if !self.live.back() { return false; }
         if let Some((key, y)) = self.live.came.pop() {
             land(tx, key);
@@ -1529,6 +1424,48 @@ mod tests {
         b.sort();
         b.loaded = true;
         b
+    }
+
+    /// A search's results are one page wherever it was typed: the kind core puts first is first, and Back from a game is
+    /// the results again.
+    #[test]
+    fn a_search_shows_every_kind_and_comes_back_from_a_game() {
+        let size = if on_tv() { (960.0, 540.0) } else if compact() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        for from in [Dest::Live, Dest::Home, Dest::Library] {
+            let mut rt = runtime(View::Sport, size, |_| {});
+            rt.update(move |s, _| {
+                let found: crate::Found = serde_json::from_value(serde_json::json!({
+                    "order": ["games", "titles", "channels"],
+                    "titles": (0..40).map(|n| serde_json::json!({ "key": format!("movie:{n}"), "title": format!("Film {n}"), "tmdb": n + 1, "show": n % 2 == 1 })).collect::<Vec<_>>(),
+                    "games": [{ "id": "g1", "title": "A v B", "league": "NBA", "live": true, "ways": 2, "start": 5, "allDay": false, "sides": [{ "name": "Cavaliers", "logo": null }, { "name": "Heat", "logo": null }] }],
+                    "channels": [{ "key": "US:espn", "name": "ESPN", "country": "United States", "logo": null, "keys": ["p|1"], "on": null }],
+                })).unwrap();
+                s.dest = from;
+                s.query = rune::TextEdit::new("cav");
+                s.searched = "cav".into();
+                s.found = found;
+                s.results = Some(std::mem::take(&mut s.found.titles));
+            });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let top = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("{from:?}: no {key}")).0;
+            let game = top(&rt, "found-game-0");
+            assert!(game[1] < top(&rt, "search-0-movie:0")[1], "{from:?}: a team first");
+            assert!(rt.presented("search-type-3").is_some() && rt.presented("search-type-5").is_none(), "{from:?}: only the kinds there are");
+            // One kind alone.
+            rt.update(|s, _| s.search_type = 3);
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            assert_eq!(["found-channel-0", "found-game-0", "search-0-movie:0"].map(|k| rt.presented(k).is_some()), [true, false, false], "{from:?}: channels alone");
+            rt.update(|s, _| s.search_type = 0);
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            let game = top(&rt, "found-game-0");
+            rt.pointer_move(game[0] + 30.0, game[1] + 30.0);
+            rt.pointer_down(game[0] + 30.0, game[1] + 30.0);
+            rt.pointer_up(game[0] + 30.0, game[1] + 30.0);
+            for _ in 0..60 { rt.frame(1.0 / 60.0); }
+            assert_eq!((rt.state.dest, rt.state.live.route(), rt.state.searched.as_str()), (Dest::Live, "game-g1".to_string(), ""), "{from:?}");
+            rt.update(|s, tx| assert!(s.live_back(tx)));
+            assert!(rt.state.dest == from && rt.state.query.text == "cav", "{from:?}: back to what was typed");
+        }
     }
 
     /// A live stream that can be gone back in has a short bar that ends at Live; a recorded channel has its programme

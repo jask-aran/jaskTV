@@ -51,6 +51,7 @@ impl Meta {
                 "person/",
                 "search/movie",
                 "search/tv",
+                "search/person",
                 "trending/",
             ]
             .iter()

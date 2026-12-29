@@ -97,6 +97,8 @@ fn run_together(name: &Said, joined: &str) -> Option<(bool, bool)> {
         if name.joined[at..].starts_with(joined) {
             let mut end = at;
             let whole = name.words[i..].iter().any(|w| { end += w.len(); end == at + joined.len() });
+            // "nolan" isn't the start of "No Land", though it could be.
+            if !whole && w.len() < 3 { at += w.len(); continue; }
             best = best.max(Some((whole, i == 0)));
         }
         at += w.len();
@@ -128,7 +130,7 @@ fn written(q: &Said, name: &Said) -> Option<i32> {
     for w in q.words.iter() {
         if name.words.iter().any(|n| n == w) { found += 1; continue; }
         if small(w) { continue; }
-        if name.words.iter().any(|n| n.starts_with(w.as_str())) || name.words.windows(2).any(|p| w.strip_prefix(p[0].as_str()).is_some_and(|rest| !rest.is_empty() && p[1].starts_with(rest))) { whole = false; found += 1; continue; }
+        if name.words.iter().any(|n| n.starts_with(w.as_str())) || name.words.windows(2).any(|p| w.strip_prefix(p[0].as_str()).is_some_and(|rest| !rest.is_empty() && (p[1] == rest || p[0].len() > 2 && p[1].starts_with(rest)))) { whole = false; found += 1; continue; }
         return None;
     }
     (found > 0 && q.words.iter().any(|w| !small(w))).then(|| (if whole { 56 } else { 46 }) - more(found))
@@ -203,7 +205,7 @@ mod tests {
             ("aveng", "Avengers: Endgame"), ("spiderman no way", "Spider-Man: No Way Home"), ("rings lord", "The Lord of the Rings"), ("xmen", "X-Men"),
             ("進撃", "進撃の巨人"), ("lotr", "The Lord of the Rings: The Two Towers"), ("got", "Game of Thrones"), ("the", "The The"),
         ] { assert!(fits(q, name).is_some(), "{q} finds {name}"); }
-        for (q, name) in [("bear", "The Unbearable Weight"), ("it", "Avengers: Infinity"), ("lord rings", "Lord of War"), ("the of", "The Matrix"), ("go", "Game of Thrones")] { assert_eq!(fits(q, name), None, "{q} isn't {name}"); }
+        for (q, name) in [("bear", "The Unbearable Weight"), ("it", "Avengers: Infinity"), ("lord rings", "Lord of War"), ("the of", "The Matrix"), ("go", "Game of Thrones"), ("nolan", "No Land No Food")] { assert_eq!(fits(q, name), None, "{q} isn't {name}"); }
         assert!(Query::new(" -: ").is_none());
     }
 

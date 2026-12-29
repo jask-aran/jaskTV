@@ -97,7 +97,7 @@ pub(super) fn ends(e: El, first: String, last: String) -> El {
 pub(super) fn tabs_above() -> bool { desktop_layout() || compact() }
 /// Whether that header has them now: on the three tabs and the list of every channel, not inside a game or a search.
 pub(crate) fn header_tabs(s: &State) -> bool {
-    tabs_above() && s.dest.is_live_page() && s.open.is_empty() && s.live.search_is_empty() && matches!(s.live.view, View::Sport | View::Tv | View::Guide | View::Channels)
+    tabs_above() && s.dest.is_live_page() && s.open.is_empty() && s.searched.is_empty() && matches!(s.live.view, View::Sport | View::Tv | View::Guide | View::Channels)
 }
 
 /// Sport, TV and Guide, as words. The one that's open is white with a line under it (a phone's has no line), and pressing

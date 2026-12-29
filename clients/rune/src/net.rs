@@ -770,7 +770,7 @@ mod pool {
     static SEARCH_READY: std::sync::Condvar = std::sync::Condvar::new();
 
     pub fn get(path: &str, job: Job) {
-        if path.starts_with("/api/search?") {
+        if path.starts_with("/api/search/all?") {
             static START: std::sync::Once = std::sync::Once::new();
             START.call_once(|| {
                 std::thread::spawn(|| loop {
