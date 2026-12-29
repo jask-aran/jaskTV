@@ -9582,7 +9582,7 @@ pub(crate) fn launch() {
         let zoom = if cfg!(target_os = "android") || ui::on_tv() || ui::forced_phone() {
             1.0
         } else {
-            width.map(|w| (w / 1500.0).clamp(1.0, 1.4) as f32).unwrap_or(1.0)
+            width.map(fit_to).unwrap_or(1.0)
         };
         ready.update(move |s, tx| {
             s.enter();
@@ -9605,8 +9605,24 @@ pub(crate) fn launch() {
     app.run();
 }
 
+/// The desktop app's own scale on a screen `width` points wide.
+fn fit_to(width: f64) -> f32 { (width / 1500.0).clamp(1.0, 1.4) as f32 }
+
+/// The same before there is a window to ask Rune about its screens: the first frame is built at the size it stays, and its
+/// pictures are asked for once.
+#[cfg(windows)]
+fn fit_first() -> f32 {
+    #[link(name = "user32")]
+    unsafe extern "system" { fn GetSystemMetrics(index: i32) -> i32; }
+    // SAFETY: takes a number and returns one; 0 is the first screen's width.
+    let width = f64::from(unsafe { GetSystemMetrics(0) });
+    fit_to(width / f64::from(rune::primary_display_scale().unwrap_or(1.0)).max(1.0))
+}
+
 /// What a window needs before its first frame: at the start, and each time one opens again after the app was in the tray.
 fn fill(s: &mut State) {
+    #[cfg(windows)]
+    if s.fit_zoom == 1.0 && !ui::on_tv() && !ui::forced_phone() { s.fit_zoom = fit_first(); s.apply_size(); }
     // Posters keep only their small encoded bytes once they're on the GPU (decoded again if a texture is lost),
     // so hundreds of them don't hold hundreds of MB of pixels in system memory.
     let limits = rune::ImageLimits::new().with_gpu_only(gpu_only()).with_first_frame_only(true);
@@ -10239,6 +10255,26 @@ mod tests {
         let mut key = [0u8; 32]; key[0] = 1;
         let other = rune::Pixels::new();
         assert!(!net::PreparedImage { key, bytes: Vec::new().into(), edge: None }.load_into(&cache, &other).1);
+    }
+
+    /// A cold start on Home (2026-12-29): the cards there at the first frame wanted another size of picture at the second.
+    #[test]
+    fn a_card_on_screen_asks_again_when_its_picture_changes() {
+        let app = App::new(AppSpec::without_init("t", (384.0, 832.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let card = |p: &str| Card { key: "movie-1".into(), title: "Film".into(), year: Some(2000), poster: Some(p.into()), tmdb: Some(1), owned: true, ..Default::default() };
+        let urls = [card("/a.jpg"), card("/b.jpg")].map(|c| ui::card_image(&c, false).unwrap());
+        for url in &urls {
+            s.images.slots.borrow_mut().insert(url.clone(), ImageSlot { image: None, prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+        }
+        s.library = Some(Library { owned: vec![card("/a.jpg")], ..Default::default() });
+        s.dest = Dest::Library;
+        let mut rt = rune::Runtime::new(s, ui::view, (384.0, 832.0), rune::Env::new(true, 3.75));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.images.is_visible_url(&urls[0]), "the card is on screen");
+        rt.update(|s, _| s.library = Some(Library { owned: vec![card("/b.jpg")], ..Default::default() }));
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.images.is_visible_url(&urls[1]), "and so is its new picture");
     }
 
     #[test]

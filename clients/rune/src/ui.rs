@@ -1187,7 +1187,7 @@ pub(crate) fn card_image(card: &Card, wide: bool) -> Option<String> {
 
 /// The one construction for a card rendition's visible-owner/fallback base:
 /// the shelf (element) key, the card's stable `card.key`, and the rendition
-/// tag (`""` main art, `"poster"`/`"wide"` Continue halves, `"logo"`, `"still"`).
+/// tag (`""` main art, `"poster"`/`"wide"` Continue halves, `"logo"`).
 /// Registration appends `|{url}` to this base and the fallback lookup uses the
 /// base itself, so `owner_base_of` in the stale-owner sweep and on completion
 /// derives exactly the key the lookup stored under. The stable key matters
@@ -1211,7 +1211,6 @@ mod art_owner_tests {
         assert_eq!(art_owner_base("discover-0", "movie:42", "poster"), "discover-0|movie:42|poster");
         assert_eq!(art_owner_base("discover-0", "movie:42", "wide"), "discover-0|movie:42|wide");
         assert_eq!(art_owner_base("discover-0", "movie:42", "logo"), "discover-0|movie:42|logo");
-        assert_eq!(art_owner_base("discover-0", "movie:42", "still"), "discover-0|movie:42|still");
         // No stable key: the shelf key (and tag) alone, no empty segments.
         assert_eq!(art_owner_base("discover-0", "", ""), "discover-0");
         assert_eq!(art_owner_base("discover-0", "", "logo"), "discover-0|logo");
@@ -1287,7 +1286,9 @@ fn card_art(s: &State, card: &Card, wide: bool, override_art: Option<&str>, b: E
             .child(icon(if card.show { &icons::TV } else { &icons::MOVIE }, if wide { 36.0 } else { 29.0 }).color(white(0.25)));
         card_picture(empty, None, filling)
     };
-    b.key(format!("art-{}", card.key)).child(surface)
+    // A picture is asked for as its card comes on screen, which one there already doesn't do again: with another picture to
+    // show (its own changed, or the size it is drawn at, `net::drawn_at`) it is another element.
+    b.key(format!("art-{}-{}", card.key, url.as_deref().unwrap_or_default())).child(surface)
         .on_shown(move |s: &mut State, visible, _| {
             if let (Some(owner), Some(url)) = (owner_main.as_ref(), url.as_ref()) {
                 s.images.set_visible(&s.handle, owner, url, visible);
@@ -2798,12 +2799,12 @@ fn continue_card(s: &State, item: &Watching, width: f32, key: String, line: Opti
             .child(media_card(s, &item.card, poster_w, format!("{key}-poster"), line, CardOpts {
                 kind: CardKind::PosterBare,
                 adorn: Adorn { rank: false, ..Adorn::default() },
-                caption: None, still: None, rotating: false,
+                caption: None, rotating: false,
             }))
             .child(media_card(s, &item.card, ep_w, format!("{key}-episode"), line, CardOpts {
                 kind: CardKind::Watching(item),
                 adorn: Adorn { rank: false, owned: false, progress: Some(item.progress), ..Adorn::default() },
-                caption: None, still: None, rotating: false,
+                caption: None, rotating: false,
             }));
     }
     let logo = item.card.network_logo.as_deref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154"));
@@ -2814,7 +2815,7 @@ fn continue_card(s: &State, item: &Watching, width: f32, key: String, line: Opti
     let card = media_card(s, &item.card, width, key, line, CardOpts {
         kind: CardKind::Continue(item),
         adorn: Adorn { rank: false, progress: Some(item.progress), ..Adorn::default() },
-        caption: None, still: None, rotating,
+        caption: None, rotating,
     });
     match (logo, logo_owner) {
         (Some(url), Some(owner)) => {
@@ -2829,14 +2830,6 @@ fn continue_card(s: &State, item: &Watching, width: f32, key: String, line: Opti
 
 fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool) -> El {
     let progress = card.activity.as_ref().filter(|a| a.progress > 0.0 && !a.completed).map(|a| a.progress);
-    // The link to Continue Watching: an in-progress show's poster keeps the title's identity, with
-    // the resume episode's still as a small inset (only when it isn't just the backdrop/poster again).
-    let still = if card.show {
-        card.activity.as_ref().and_then(|a| a.art.as_deref())
-            .filter(|x| !x.is_empty() && Some(*x) != card.backdrop.as_ref().map(|b| b.as_str()) && Some(*x) != card.poster.as_ref().map(|b| b.as_str()))
-            .filter(|_| progress.is_some())
-            .map(str::to_string)
-    } else { None };
     let (detail, status) = match &card.activity {
         Some(a) if a.completed => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if card.show { "Caught up".into() } else { "Watched".into() }),
         Some(a) => (a.detail.clone().filter(|d| !d.is_empty()).or_else(|| card.year.map(|y| y.to_string())).unwrap_or_default(), if a.new_episode { "New episode".into() } else if a.up_next { "Up next".into() } else { a.left.clone().unwrap_or_else(|| "In progress".into()) }),
@@ -2844,8 +2837,8 @@ fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<
     };
     media_card(s, card, width, key, line, CardOpts {
         kind: CardKind::Poster,
-        adorn: Adorn { rank: false, progress, ..Adorn::default() },
-        caption: Some((detail, status)), still, rotating,
+        adorn: Adorn { rank: false, progress, watching: card.activity.as_ref().is_some_and(|a| !a.completed), ..Adorn::default() },
+        caption: Some((detail, status)), rotating,
     })
 }
 
@@ -3054,9 +3047,11 @@ struct Adorn {
     /// (frosted corner badge). Set by the caller or from the downloads state in `media_card`.
     downloaded: bool,
     downloading: bool,
+    /// Among what is being watched now (white foot badge, after the others).
+    watching: bool,
 }
 impl Default for Adorn {
-    fn default() -> Self { Adorn { rank: true, pill: true, owned: true, overhang: 4.0, progress: None, downloaded: false, downloading: false } }
+    fn default() -> Self { Adorn { rank: true, pill: true, owned: true, overhang: 4.0, progress: None, downloaded: false, downloading: false, watching: false } }
 }
 
 /// Roles of the same media card. A resume card uses an episode still and its own playback data;
@@ -3072,7 +3067,6 @@ struct CardOpts<'a> {
     kind: CardKind<'a>,
     adorn: Adorn,
     caption: Option<(String, String)>,
-    still: Option<String>,
     /// This card sits in a rotating carousel (one fixed focus slot per card): its slot
     /// reserves the grown width constantly (see the slot at the end of `media_card`), and
     /// a Continue card's episode half stays pointer-only. Non-rotating shelves/grids keep
@@ -3118,6 +3112,12 @@ fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn
         img = img.child(el().pin(Some(x), None, None, Some(if tv { 7.0 } else { 8.0 })).size(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }, if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 } / 2.0).fill(Color::WHITE).center().help("Downloaded on this device")
             .child(icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(Color::BLACK)));
     }
+    if adorn.watching {
+        let before = usize::from(adorn.owned && (card.owned || card.mine)) + usize::from(adorn.downloaded);
+        let (first, step, size) = if tv { (5.0, 20.0, tv_metrics::BADGE_CIRCLE) } else { (6.0, 24.0, 20.0) };
+        img = img.child(el().pin(Some(first + step * before as f32), None, None, Some(if tv { 7.0 } else { 8.0 })).size(size, size).radius(size / 2.0).center().fill(Color::WHITE)
+            .child(icon(&icons::PLAY, if tv { 9.0 } else { 11.0 }).color(Color::BLACK)));
+    }
     if adorn.downloading {
         img = img.child(frost(el().absolute(-o, -o).size(if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 }, if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE_DL } else { 22.0 } / 2.0).center())
             .child(icon(&icons::DOWNLOAD, if tv { 11.0 } else { 13.0 }).color(Color::WHITE)));
@@ -3154,13 +3154,15 @@ fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
     // On TV the star is pointer-only: every focus stop must be its own non-nested target, and
     // Add/Remove Watchlist lives in the long-press context menu. Desktop keyboard keeps it.
     el().key(format!("{key}-watchlist-action")).size(if on_tv() { tv_metrics::CARD_STAR } else { 26.0 }, if on_tv() { tv_metrics::CARD_STAR } else { 26.0 }).radius(if on_tv() { tv_metrics::CARD_STAR } else { 26.0 } / 2.0).center()
-        .fill(black(0.58)).border(1.0, white(0.28)).hover_fill(white(0.24))
+        .hover_fill(white(0.2))
         .no_focus_ring()
         .cursor(Cursor::Pointer).press_on_return().disabled(busy).tv()
         .focusable(!on_tv())
         .help(if s.watchlist_pending { "Saving…" } else if s.library.is_none() { "Loading watchlist…" } else if saved { "Remove from Watchlist" } else { "Add to Watchlist" })
         .on_press(move |s: &mut State| s.toggle_watchlist((*target).clone()))
-        .child(icon(if saved { &icons::STAR_FILLED } else { &icons::STAR }, if on_tv() { 13.5 } else { 16.0 }).color(c(INK)))
+        // A larger dark star behind it keeps it readable on a bright poster, without a circle.
+        .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(icon(&icons::STAR_FILLED, if on_tv() { 18.0 } else { 22.0 }).color(black(0.55))))
+        .child(icon(if saved { &icons::STAR_FILLED } else { &icons::STAR }, if on_tv() { 14.5 } else { 18.0 }).color(c(INK)))
 }
 
 /// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
@@ -3245,7 +3247,8 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     s.images.note_present(&owner, &u);
                     let load = u.clone();
                     let (img, filling) = s.images.card_picture(&s.handle, &base, &u);
-                    card_picture(b, img, filling)
+                    // Another picture is another element, as in `card_art`.
+                    card_picture(b, img, filling).key(format!("half-{tag}-{u}"))
                         .on_shown(move |st: &mut State, visible, _| {
                             st.images.set_visible(&st.handle, &owner, &load, visible);
                         })
@@ -3369,21 +3372,6 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         adorn.downloading = s.downloading_title(card.show, card.tmdb);
     }
     img = adorn_img(s, card, img, width, radius, &adorn, None, &key);
-    if let Some(still) = opts.still {
-        // The inset and bottom badges have independent space, even when all marks are present.
-        let lift = if tv { 24.0 } else { 28.0 };
-        let tw = if tv { (width * 0.43).clamp(34.0, 53.0) } else { (width * 0.43).clamp(40.0, 62.0) };
-        let url = net::image(&still, "w300");
-        let still_base = art_owner_base(&key, &card.key, "still");
-        let owner = format!("{still_base}|{url}");
-        s.images.note_present(&owner, &url);
-        let thumb = picture(el().w(tw).h(tw * 9.0 / 16.0).radius(if tv { 5.0 } else { 6.0 }).clip_rounded(if tv { 5.0 } else { 6.0 })
-            .fill(c(0x282522)).border(1.0, white(0.35)), s.images.visible_image_fb(&s.handle, &still_base, &url))
-            .on_shown(move |s: &mut State, visible, _| {
-                s.images.set_visible(&s.handle, &owner, &url, visible);
-            });
-        img = img.child(el().pin(None, None, Some(6.0), Some(6.0 + lift)).child(thumb));
-    }
     // Shared like `target`, for the press handler.
     let playback = watching.map(|w| std::rc::Rc::new((*w).clone()));
     // The one zoom for the whole card (art, badges, captions): `group_scale` lights when the
@@ -3671,7 +3659,7 @@ fn poster_card_in(s: &State, card: &Card, width: f32, key: String, line: Option<
     let next = ahead.map(|(a, i)| a.next(i));
     remembered_card(s, card, false, &key.clone(), (width.to_bits(), line, rotating, next), || {
         let e = media_card(s, card, width, key, line, CardOpts {
-            kind: CardKind::Poster, adorn: Adorn::default(), caption: None, still: None, rotating,
+            kind: CardKind::Poster, adorn: Adorn::default(), caption: None, rotating,
         });
         match ahead { Some((a, i)) => a.on(i, e), None => e }
     })
@@ -3702,7 +3690,7 @@ fn remembered_card(s: &State, card: &Card, wide: bool, key: &str, args: impl std
 fn wide_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str>, rotating: bool, ahead: (&Lookahead, usize)) -> El {
     remembered_card(s, card, true, &key.clone(), (width.to_bits(), line, rotating, ahead.0.next(ahead.1)), || ahead.0.on(ahead.1, media_card(s, card, width, key, line, CardOpts {
         kind: CardKind::Wide,
-        adorn: Adorn { rank: false, ..Adorn::default() }, caption: None, still: None, rotating,
+        adorn: Adorn { rank: false, ..Adorn::default() }, caption: None, rotating,
     })))
 }
 
@@ -3822,7 +3810,7 @@ fn discovery_end_card(s: &State, width: f32, key: String, line: Option<&str>, sh
     media_card(s, &card, width, key, line, CardOpts {
         kind: CardKind::Discover(target, shape),
         adorn: Adorn { rank: false, ..Adorn::default() },
-        caption, still: None, rotating,
+        caption, rotating,
     })
 }
 
@@ -5094,7 +5082,7 @@ fn library_downloads(s: &State, w: f32) -> El {
         media_card(s, &card, width, format!("dl-done-{n}"), Some("library-downloads"), CardOpts {
             kind: CardKind::Poster,
             adorn: Adorn { rank: false, downloaded: true, ..Adorn::default() },
-            caption: Some((detail, String::new())), still: None, rotating: false,
+            caption: Some((detail, String::new())), rotating: false,
         })
     }).collect();
     let mut section = col().key("library-downloads").w_full().gap(8.0)
