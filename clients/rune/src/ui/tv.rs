@@ -442,6 +442,46 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
 
 // ---- context menu --------------------------------------------------------------------------------------------------
 
+/// How an action of a card's menu is drawn and called, on any device.
+pub(super) fn context_action(s: &State, action: &crate::TvContextAction) -> (&'static rune::Icon, String) {
+    match action {
+        crate::TvContextAction::OpenTitle(_) => (&icons::INFO, "Open details".to_string()),
+        crate::TvContextAction::ResumeWatching(_) => (&icons::PLAY, "Resume".to_string()),
+        crate::TvContextAction::ToggleWatchlist(card) => {
+            if s.watchlisted(&**card) {
+                (&icons::STAR_FILLED, "Remove from Watchlist".to_string())
+            } else {
+                (&icons::STAR, "Add to Watchlist".to_string())
+            }
+        }
+        crate::TvContextAction::RemoveWatching(_) => {
+            (&icons::CLOSE, "Remove from Continue watching".to_string())
+        }
+        crate::TvContextAction::OpenSources { card, episode } => (
+            &icons::LAYERS,
+            if episode.is_some() {
+                "Episode sources".to_string()
+            } else if card.show {
+                "Show sources".to_string()
+            } else {
+                "Sources".to_string()
+            },
+        ),
+        crate::TvContextAction::LiveStreams(_) => (&icons::LAYERS, "Choose a stream".to_string()),
+        crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
+        crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
+        crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
+        crate::TvContextAction::Files(_) => (&icons::FOLDER, if super::desktop_layout() { "Manage files" } else { "Files, and what this is" }.to_string()),
+        crate::TvContextAction::TitleEpisodeSources { .. } => {
+            (&icons::LAYERS, "Choose sources".to_string())
+        }
+        crate::TvContextAction::QuickDownloadEpisode { .. }
+        | crate::TvContextAction::QuickDownloadTitleEpisode { .. } => {
+            (&icons::DOWNLOAD, "Quick download".to_string())
+        }
+    }
+}
+
 /// The long-press/Menu context menu for the focused card or episode (`s.tv_context`). A modal
 /// frosted panel over a dim scrim: the first action takes entry focus, the rest are reached with
 /// Up/Down, and Escape/Back dismisses through Rune (focus returns to the card that opened it).
@@ -462,42 +502,7 @@ pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
         .max_h_frac(0.85).min_h(0.0).shrink().scroll(ScrollSpec::default())
         .child(head);
     for (i, action) in ctx.actions.iter().enumerate() {
-        let (ic, caption) = match action {
-            crate::TvContextAction::OpenTitle(_) => (&icons::INFO, "Open details".to_string()),
-            crate::TvContextAction::ResumeWatching(_) => (&icons::PLAY, "Resume".to_string()),
-            crate::TvContextAction::ToggleWatchlist(card) => {
-                if s.watchlisted(&**card) {
-                    (&icons::STAR_FILLED, "Remove from Watchlist".to_string())
-                } else {
-                    (&icons::STAR, "Add to Watchlist".to_string())
-                }
-            }
-            crate::TvContextAction::RemoveWatching(_) => {
-                (&icons::CLOSE, "Remove from Continue watching".to_string())
-            }
-            crate::TvContextAction::OpenSources { card, episode } => (
-                &icons::LAYERS,
-                if episode.is_some() {
-                    "Episode sources".to_string()
-                } else if card.show {
-                    "Show sources".to_string()
-                } else {
-                    "Sources".to_string()
-                },
-            ),
-            crate::TvContextAction::LiveStreams(_) => (&icons::LAYERS, "Choose a stream".to_string()),
-            crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
-            crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
-            crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
-            crate::TvContextAction::Files(_) => (&icons::FOLDER, "Files, and what this is".to_string()),
-            crate::TvContextAction::TitleEpisodeSources { .. } => {
-                (&icons::LAYERS, "Choose sources".to_string())
-            }
-            crate::TvContextAction::QuickDownloadEpisode { .. }
-            | crate::TvContextAction::QuickDownloadTitleEpisode { .. } => {
-                (&icons::DOWNLOAD, "Quick download".to_string())
-            }
-        };
+        let (ic, caption) = context_action(s, action);
         let act = action.clone();
         let mut btn = row().key(format!("ctx-{i}")).w_full().h(tv_metrics::CTX_ROW_H).px(14.0).gap(12.0).radius(12.0).items_center()
             .fill(white(0.1)).gradient(white(0.09), black(0.13)).hover_fill(white(0.2)).cursor(Cursor::Pointer)

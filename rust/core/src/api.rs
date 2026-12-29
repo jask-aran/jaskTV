@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod gate;
 mod addons;
 mod catalogue;
+mod files;
 mod jellyfin;
 mod live;
 mod live_look;
@@ -104,6 +105,8 @@ pub struct Api {
     series_refreshes: Arc<Mutex<HashMap<String, Instant>>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
     probes: Mutex<HashMap<String, Value>>,
+    /// The same for the playlists' files, on disk.
+    files: files::Files,
     /// Where a provider URL redirects to, for a few minutes: each request ffmpeg makes to the provider's own URL is
     /// two round trips (the redirect, then the file), and a seek in an MKV makes about six requests.
     redirects: Mutex<HashMap<String, (Instant, String)>>,
@@ -795,6 +798,7 @@ impl Api {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let files_kept = files::Files::open(&dir);
         let skips: HashMap<String, Value> = std::fs::read(dir.join("skips.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -859,6 +863,7 @@ impl Api {
             series: Mutex::new(HashMap::new()),
             series_refreshes: Arc::new(Mutex::new(HashMap::new())),
             probes: Mutex::new(HashMap::new()),
+            files: files_kept,
             redirects: Mutex::new(HashMap::new()),
             straight: Mutex::new(HashSet::new()),
             torrents: Mutex::new(HashMap::new()),
@@ -2886,11 +2891,41 @@ impl Api {
         });
     }
 
+    /// What a file is, as far as it was ever read.
+    fn file_known(&self, key: &str) -> Option<Value> {
+        if let Some(v) = self.probes.lock().unwrap().get(key) {
+            return Some(v.clone());
+        }
+        let v = self.files.of(key)?;
+        self.probes.lock().unwrap().insert(key.to_string(), v.clone());
+        Some(v)
+    }
+
+    fn file_learned(&self, key: &str, v: Value) {
+        self.files.keep(key, &v);
+        self.probes.lock().unwrap().insert(key.to_string(), v);
+        self.probes_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Brings what is known of a title's playlist files into `probes`, before a page of them is put together.
+    fn recall(&self, ix: &Index, show: bool, id: i64) {
+        let found: Vec<(String, Value)> = if show {
+            ix.shows(id).iter().flat_map(|c| self.files.below(&format!("ep|{}|{}/", ix.logins[c.login].uid, c.series))).collect()
+        } else {
+            let keys = ix.films(id).into_iter().map(|c| format!("movie|{}|{}", ix.logins[c.login].uid, c.stream));
+            keys.filter_map(|k| self.files.of(&k).map(|v| (k, v))).collect()
+        };
+        let mut probes = self.probes.lock().unwrap();
+        for (k, v) in found {
+            probes.entry(k).or_insert(v);
+        }
+    }
+
     /// A media key's length and codecs, from ffprobe (once per key). A playlist's file is only opened when `ask` may
     /// have the login (gate.rs): None while it is in use, unless it was read before.
     fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         let known = || {
-            let mut v = self.probes.lock().unwrap().get(key)?.clone();
+            let mut v = self.file_known(key)?;
             self.overlay_skips(core, key, &mut v);
             Some(v)
         };
@@ -2909,8 +2944,7 @@ impl Api {
             let started = Instant::now();
             // The home server reads for every device; a phone couldn't itself.
             if let Some(v) = core.link.in_app().then(|| crate::logins::details(key)).flatten() {
-                self.probes.lock().unwrap().insert(key.to_string(), v);
-                self.probes_rev.fetch_add(1, Ordering::Relaxed);
+                self.file_learned(key, v);
                 return known();
             }
             self.probe_here(core, ix, key, wait.saturating_sub(started.elapsed()))
@@ -2921,7 +2955,7 @@ impl Api {
     /// ask each other must not wait for each other.
     fn probe_here(&self, core: &Core, ix: &Index, key: &str, wait: Duration) -> Option<Value> {
         self.probe_loads.get(format!("here|{key}").into(), || {
-            if let Some(mut v) = self.probes.lock().unwrap().get(key).cloned() {
+            if let Some(mut v) = self.file_known(key) {
                 self.overlay_skips(core, key, &mut v);
                 return Some(v);
             }
@@ -3012,11 +3046,7 @@ impl Api {
         let probe = json!({ "duration": duration, "intro": intro, "credits": credits, "video": v["codec_name"], "audio": a["codec_name"], "width": v["width"], "height": v["height"],
             "hdr": hdr, "channels": a["channels"], "layout": a["channel_layout"], "languages": languages,
             "size": num(&out["format"]["size"]), "bitrate": num(&out["format"]["bit_rate"]) });
-        self.probes
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), probe.clone());
-        self.probes_rev.fetch_add(1, Ordering::Relaxed);
+        self.file_learned(key, probe.clone());
         let mut out = probe;
         self.overlay_skips(core, key, &mut out);
         Some(out)
@@ -3531,6 +3561,7 @@ impl Api {
     }
 
     fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy) -> Value {
+        self.recall(ix, show, id);
         let d = details(core, show, id);
         let info = ix.info(show, id);
         let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
@@ -4431,8 +4462,9 @@ fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Le
         if !crate::logins::free_of_others(login) {
             return Leave::No;
         }
-        // A person asked for a save: a count alone, often our own last stream, doesn't stop it.
-        if free || kind == Kind::Save || core.provider.idle_ok(login) {
+        // A person asked for a save: a count alone, often our own last stream, doesn't stop it. Nor does it stop a look
+        // when all that is counted is the file that was closed last, which goes on for minutes.
+        if free || kind == Kind::Save || core.provider.idle_ok(login) || (kind == Kind::Look && crate::logins::only_the_last(core, login)) {
             Leave::Yes
         } else {
             Leave::Counted

@@ -1874,7 +1874,8 @@ mod tests {
     /// has that round's points.
     #[test]
     fn a_championship_shows_how_it_went() {
-        let mut rt = runtime(View::Sport, (1440.0, 1000.0), |g| {
+        // High enough for its rounds to be in two months, as they are on some days.
+        let mut rt = runtime(View::Sport, (1440.0, 1300.0), |g| {
             let info = SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() };
             g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![info], ..Default::default() };
             (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, Some("f1".into()));

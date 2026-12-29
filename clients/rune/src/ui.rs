@@ -271,25 +271,25 @@ impl Tv for El {
             .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
                 s.pointer_hold(&pressing_key, pressing, tx);
             })
-            .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| {
+            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
                 s.clear_pointer_hold();
                 // Queue focus on the held card (no ring for pointer) so the modal restores to it
                 // on dismiss even when the hold began on an unfocused card (touch/right-click).
                 let (c, w, m) = &*long_shared;
                 tx.focus_when_shown(m.clone(), false);
                 s.set_card_context(m, c, w.as_ref());
-                s.open_tv_context_menu();
+                s.open_context_menu_at(at.window_x, at.window_y);
                 s.play_nav_sound(0);
                 tx.instant();
             })
             .on_secondary_press({
                 let shared = shared.clone();
-                move |s: &mut State, _: rune::PointerPress, tx: &mut Tx| {
+                move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
                     s.clear_pointer_hold();
                     let (c, w, m) = &*shared;
                     tx.focus_when_shown(m.clone(), false);
                     s.set_card_context(m, c, w.as_ref());
-                    s.open_tv_context_menu();
+                    s.open_context_menu_at(at.x, at.y);
                     s.play_nav_sound(0);
                     tx.instant();
                 }
@@ -1612,6 +1612,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     settings::lay_out(w);
     let under_header = desktop_layout() && !s.live_guide_shown();
     let header_height = header();
+    // A title's picture begins at the window's top, behind the header.
+    let title_open = s.open.last().is_some_and(|o| o.person.is_none());
     // The content viewport starts below whatever header overlays it (`page_header()`
     // is the padding pages add inside their content for that same header, so the two
     // sum to the header height). Only the Live guide on a computer starts below it.
@@ -1671,7 +1673,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                     else { s.page_scroll[page_slot] = pos.offset[1]; }
                 }
             })
-            .child(if under_header { col().w_full().pt(header_height).child(page) } else { page })
+            .child(if under_header && !title_open { col().w_full().pt(header_height).child(page) } else { page })
     };
     // Pages keep clear of the phone bottom bar (foot is 0 on desktop/TV/wide layouts).
     let content = content.pb(foot());
@@ -1847,7 +1849,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         root = root.child(tv::hold_progress_overlay(anchor, &s.tv_hold_progress));
     }
     if s.tv_context.is_some() {
-        root = root.child(tv::tv_context_menu(s, w, h));
+        root = root.child(if desktop_layout() { context_menu(s) } else { tv::tv_context_menu(s, w, h) });
     }
     if s.dest.is_live_page() && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
@@ -2251,6 +2253,30 @@ fn menu(s: &State, m: &'static str) -> El {
         }))
 }
 
+/// A card's or an episode's menu on a computer: at the pointer, or under it when a key opened it. A TV and a phone have
+/// [`tv::tv_context_menu`].
+fn context_menu(s: &State) -> El {
+    let Some(ctx) = s.tv_context.as_ref().filter(|c| !c.actions.is_empty()) else { return el() };
+    let menu = col().key("context-menu").w(CONTEXT_MENU_W).padding(6.0).radius(12.0);
+    let menu = match ctx.at {
+        Some([x, y]) => menu.anchored_rect([x, y, 0.0, 0.0], Side::Bottom, Align::Start, 2.0),
+        None => menu.anchored(ctx.trigger.clone(), Side::Bottom, Align::Start, 6.0),
+    };
+    glass_menu(menu, 24.0, 0.55).box_shadow(rune::Shadow::core_animation(0.0, 10.0, 15.0, black(0.45)))
+        .role("menu").modal(true, |s: &mut State| s.dismiss_tv_context()).directional_focus()
+        .children(ctx.actions.iter().enumerate().map(|(i, action)| {
+            let (glyph, caption) = tv::context_action(s, action);
+            let act = action.clone();
+            let line = row().key(format!("ctx-{i}")).w_full().h(32.0).px(10.0).gap(10.0).radius(8.0).items_center().cursor(Cursor::Pointer)
+                .fill(white(0.0)).hover_fill(white(0.12)).tv().tv_inner_ring()
+                .on_press(move |s: &mut State, tx: &mut Tx| s.activate_tv_context(act.clone(), tx))
+                .child(icon(glyph, 15.0).color(white(0.8)))
+                .child(label(caption, 13.0, 500.0, Color::WHITE).truncate().shrink());
+            if i == 0 { line.autofocus() } else { line }
+        }))
+}
+const CONTEXT_MENU_W: f32 = 240.0;
+
 const SORTS: [&str; 4] = ["Recently added", "A–Z", "Newest", "Top rated"];
 
 // The filterable/sorted listings behind the genre menu, the Library grid, search and the
@@ -2321,11 +2347,12 @@ fn desktop_header(s: &State, w: f32) -> El {
         else { s.dest.label() };
     // Destination pages carry their nav icon beside the title; title/search/collection pages don't.
     let dest_page = s.open.is_empty() && !searching && s.personal_collection.is_none();
-    title = title.child(if dest_page {
-        dest_heading(dest_icon(s.dest), s.dest.label())
-    } else {
-        page_heading(heading).truncate().shrink()
-    });
+    // A title's own page has its name in the picture.
+    if dest_page {
+        title = title.child(dest_heading(dest_icon(s.dest), s.dest.label()));
+    } else if s.open.last().is_none_or(|o| o.person.is_some()) {
+        title = title.child(page_heading(heading).truncate().shrink());
+    }
     let available = (w - page_start() - 32.0).max(0.0);
     let search_width = (available * 0.43).clamp(110.0, 400.0);
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s)));
@@ -3130,7 +3157,7 @@ fn adorn_img(s: &State, card: &Card, mut img: El, width: f32, radius: f32, adorn
     let tv = on_tv();
     let o = adorn.overhang;
     if adorn.owned && (card.owned || card.mine) {
-        img = img.child(el().pin(Some(if tv { 5.0 } else { 6.0 }), None, None, Some(if tv { 7.0 } else { 8.0 })).size(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }, if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 } / 2.0).fill(Color::WHITE).center().help("On your server")
+        img = img.child(el().pin(Some(if tv { 5.0 } else { 6.0 }), None, None, Some(if tv { 7.0 } else { 8.0 })).size(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }, if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 }).radius(if tv { tv_metrics::BADGE_CIRCLE } else { 20.0 } / 2.0).fill(Color::WHITE).center().help("In your library")
             .child(label("✓", if tv { 10.0 } else { 12.0 }, 800.0, Color::BLACK)));
     }
     if adorn.downloaded {
@@ -3377,8 +3404,6 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     // and floated over the poster): playback state reads in the caption line under the card,
     // with the progress bar along the foot of the art.
     let mut adorn = opts.adorn;
-    let files_here = card.mine && s.dest == Dest::Library && desktop_layout() && matches!(opts.kind, CardKind::Poster);
-    adorn.owned &= !files_here;
     if continue_item.is_none() && watching.is_none() && discover.is_none() {
         adorn.downloaded = s.downloaded_title(card.show, card.tmdb);
         adorn.downloading = s.downloading_title(card.show, card.tmdb);
@@ -3530,13 +3555,6 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     if can_save {
         surface = surface.child(card_watchlist_action(s, &target, &key)
             .pin(None, Some(top + height - if tv { 29.0 } else { 34.0 }), Some(if tv { 5.0 } else { 6.0 }), None));
-    }
-    // In the place of the tick, which says nothing in the library. Everywhere else they're in the card's menu.
-    if files_here {
-        let card = target.clone();
-        surface = surface.child(el().key(format!("{key}-files")).size(26.0, 26.0).radius(13.0).center().fill(black(0.58)).border(1.0, white(0.28)).hover_fill(white(0.24)).cursor(Cursor::Pointer)
-            .help("Files, and what this is").on_press(move |s: &mut State| s.open_files(&card, false)).child(icon(&icons::FOLDER, 14.0).color(c(INK)))
-            .pin(Some(6.0), Some(top + height - 34.0), None, None));
     }
     if let Some(item) = watching {
         if !item.identity.is_empty() {
@@ -5269,11 +5287,12 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         // The hero is artwork + identity (logo, tagline, one balanced facts/ratings line).
         // Playback actions and the synopsis sit below it, in their own cleanly spaced section.
         let height = if on_tv() { tv_metrics::title_hero_height(w, h) } else { (inner_h(h) * 0.62).clamp(380.0, ((inner_w(w) * 9.0 / 16.0) * 0.72).max(380.0)) };
+        // What's written over it keeps its room; behind the header there is more picture.
+        let (compact, height) = (height < 500.0, if desktop_layout() { height + header() } else { height });
         let backdrop = card.backdrop.as_deref().or(d.and_then(|d| d.backdrop.as_deref())).or(card.poster.as_deref());
         let logo = d.and_then(|d| d.logo.as_deref()).or(card.logo.as_deref());
         let inner = if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 44.0 };
         let width = (inner_w(w) - page_start() - inner - page_right(inner)).clamp(0.0, if on_tv() { tv_metrics::TITLE_TEXT_MAX_W } else { 920.0 });
-        let compact = height < 500.0;
         let mut head = col().w(width).items_start().gap(10.0)
             .child(title_art(s, logo, &card.title, if on_tv() { width.min(tv_metrics::TITLE_LOGO_MAX_W) } else { width.min(430.0) }, if compact { if on_tv() { tv_metrics::TITLE_LOGO_H_COMPACT } else { 78.0 } } else if on_tv() { tv_metrics::TITLE_LOGO_H } else { 126.0 }));
         if let Some(t) = d.and_then(|d| d.tagline.as_deref()).filter(|t| !t.is_empty()) {
@@ -5306,7 +5325,10 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .linear_gradient(std::f32::consts::PI, [(0.0, wash.alpha(0.0)), (0.58, wash.alpha(0.0)), (1.0, wash)]))
                 .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, wash.alpha(0.85)), (0.45, wash.alpha(0.0)), (1.0, wash.alpha(0.0))])))
+                    .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, wash.alpha(0.85)), (0.45, wash.alpha(0.0)), (1.0, wash.alpha(0.0))]))
+                // The header's words and Back are read over it.
+                .children(desktop_layout().then(|| el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(header() * 1.6)
+                    .linear_gradient(std::f32::consts::PI, [(0.0, black(0.55)), (1.0, black(0.0))]))))
             .child(head.pin(Some(page_start() + inner), None, None, Some(if on_tv() { 22.0 } else { 26.0 })));
 
         let inset_x = page_start() + inner;
@@ -5346,11 +5368,16 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         body = body.child(about(d));
     }
     // A film of this PC's that was taken for another is noticed here.
-    if page.is_some_and(|p| p.own.iter().any(|e| e.media_key.starts_with("own:") && !e.media_key.starts_with("own:jf-"))) {
+    if !desktop_layout() && page.is_some_and(of_this_library) {
         let card = card.clone();
         body = body.child(row().w_full().pl(page_start() + inset).pr(page_right(inset)).child(button("title-wrong", if card.tmdb.is_none() { "Choose what this is" } else if card.show { "Not the right show?" } else { "Not the right film?" }, move |s, _| s.open_files(&card, true))));
     }
     body
+}
+
+/// Whether some of a title's files are the library's own, which can be looked after here (Jellyfin's can't).
+fn of_this_library(page: &TitlePage) -> bool {
+    page.own.iter().any(|e| e.media_key.starts_with("own:") && !e.media_key.starts_with("own:jf-"))
 }
 
 /// Title metadata: one balanced, wrapping line of network/quality marks, facts and ratings
@@ -5644,7 +5671,9 @@ fn play_buttons(
     let show_card = show_card && !only_addons;
     let sources_label = if show_card { "Show sources".to_string() } else if page.addons { "Sources".to_string() } else { format!("Sources · {count}") };
     let play_width = if card.tmdb.is_some() && phone { (width - source_width - 10.0).max(0.0) }
-        else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W } else { 310.0 };
+        else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W }
+        // Small windows keep the row's buttons on one line.
+        else if width < 900.0 { 230.0 } else { 310.0 };
     // Strong white primary pill: the one action that starts playback.
     let mut play = row()
         .key("play")
@@ -5715,6 +5744,15 @@ fn play_buttons(
         actions = actions.child(title_growth_slot(s, "play-on", 58.0 + "Play on".chars().count() as f32 * 9.0,
             title_action(s, "play-on", "Play on", &icons::CAST, false)
                 .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))));
+    }
+    // A phone and a TV have it at the foot of the page.
+    if desktop_layout() && of_this_library(page) {
+        let card = card.clone();
+        let (grow, side) = (card_grow_curve(), 48.0);
+        actions = actions.child(title_growth_slot(s, "title-files", side,
+            glass_live_art(el().key("title-files").size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer), side / 2.0).hover_fill(white(0.18))
+                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help("Manage files")
+                .on_press(move |s: &mut State| s.open_files(&card, false)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
     }
     actions
 }
@@ -5890,19 +5928,19 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
             .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
                 s.pointer_hold(&press_key, pressing, tx);
             })
-            .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| {
+            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
                 s.clear_pointer_hold();
                 tx.focus_when_shown(hold_key.clone(), false);
                 s.set_title_episode_context(&hold_key, &hold_ctx.0, &hold_ctx.1);
-                s.open_tv_context_menu();
+                s.open_context_menu_at(at.window_x, at.window_y);
                 s.play_nav_sound(0);
                 tx.instant();
             })
-            .on_secondary_press(move |s: &mut State, _: rune::PointerPress, tx: &mut Tx| {
+            .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
                 s.clear_pointer_hold();
                 tx.focus_when_shown(sec_key.clone(), false);
                 s.set_title_episode_context(&sec_key, &sec_ctx.0, &sec_ctx.1);
-                s.open_tv_context_menu();
+                s.open_context_menu_at(at.x, at.y);
                 s.play_nav_sound(0);
                 tx.instant();
             });
@@ -7697,7 +7735,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     let emph = is_default || src.preferred || playing_now;
     let measured = probe.as_ref().and_then(|p| p.width.map(|w| match w {
         w if w >= 7500 => 4320, w if w >= 3700 => 2160, w if w >= 2450 => 1440,
-        w if w >= 1850 => 1080, w if w >= 1200 => 720, _ => p.height.unwrap_or(480),
+        w if w >= 1850 => 1080, w if w >= 1200 => 720, w if w >= 640 => 480, _ => p.height.unwrap_or(480),
     }));
     let height = measured.unwrap_or_else(|| if src.resolution > 0 { src.resolution } else {
         match src.res { 4 => 2160, 3 => 1080, 2 => 720, 1 => 480, _ => 0 }

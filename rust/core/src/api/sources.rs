@@ -124,6 +124,7 @@ impl Api {
         policy: SourcePolicy,
     ) -> Value {
         let positions = self.positions(core);
+        self.recall(ix, show, tmdb);
         let probes = self.probes.lock().unwrap().clone();
         let mut out: Vec<Value> = Vec::new();
         let row = |key: &str,
@@ -496,6 +497,7 @@ impl Api {
             position: Option<Value>,
         }
         let positions = self.positions(core);
+        self.recall(ix, true, tmdb);
         let probes = self.probes.lock().unwrap().clone();
         let sizes = self.sizes.lock().unwrap().clone();
         // Specials (season 0) last, then season, then episode: BTreeMap key order is the output order.

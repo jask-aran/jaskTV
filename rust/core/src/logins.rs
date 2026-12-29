@@ -475,6 +475,12 @@ pub fn free_of_others(login: &str) -> bool {
     !state.used_by_others(login, "", now)
 }
 
+/// Whether the one stream the account counts, as it said a moment ago, is a file of ours that closed: it is counted for
+/// minutes after. ([`claimed`] judges the same for the other devices.)
+pub(crate) fn only_the_last(core: &Core, login: &str) -> bool {
+    core.provider.last_count(login).0 == Some(1) && !LOGINS.state.lock().unwrap().just_ended(login, Instant::now()).is_empty()
+}
+
 /// How many players of ours are on `login` now, on any device.
 pub fn watching(login: &str) -> usize {
     let here = GATE.held().iter().filter(|h| h.login == login && h.kind.watched()).count();

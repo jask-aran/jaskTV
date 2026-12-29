@@ -1023,6 +1023,8 @@ pub struct TvContext {
     /// Focused key that opened the menu (the originating card/episode): closing the menu
     /// restores focus here, never to a menu action key (`ctx-0`).
     pub trigger: String,
+    /// Where the pointer opened it, on a computer: the menu hangs there. None: from the keyboard, under its card.
+    pub at: Option<[f32; 2]>,
 }
 
 pub struct State {
@@ -4995,11 +4997,19 @@ impl State {
         let menu = {
             let Some(ctx) = &self.tv_focus_ctx else { return false };
             if ctx.actions.is_empty() { return false; }
-            TvContext { title: ctx.title.clone(), subtitle: ctx.subtitle.clone(), actions: ctx.actions.clone(), trigger: ctx.key.clone() }
+            TvContext { title: ctx.title.clone(), subtitle: ctx.subtitle.clone(), actions: ctx.actions.clone(), trigger: ctx.key.clone(), at: None }
         };
         self.cancel_up_hold();
         self.tv_context = Some(menu);
         true
+    }
+
+    /// The same, where the pointer is.
+    pub fn open_context_menu_at(&mut self, x: f32, y: f32) {
+        self.tv_context = None;
+        if self.open_tv_context_menu() {
+            if let Some(menu) = &mut self.tv_context { menu.at = Some([x, y]); }
+        }
     }
 
     pub fn dismiss_tv_context(&mut self) {
@@ -5713,6 +5723,7 @@ impl State {
                 if o.page.is_none() { o.season = season; }
                 o.page = Some(page.clone());
             }
+            s.read_copies(vec![]);
             if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
                 if !s.imdb_scores.contains_key(&id) {
                     s.imdb_scores.insert(id.clone(), None);
@@ -5760,6 +5771,7 @@ impl State {
         self.images.on_route_change();
         let entry = self.title(card);
         self.open.push(entry);
+        self.read_copies(vec![]);
         self.downloads_open = false;
         self.menu = None;
         self.dismiss_show_sources();
@@ -6005,6 +6017,25 @@ impl State {
                 tx.scroll_to_y("page", 0.0);
             }
         }
+    }
+
+    /// Reads what the open film's copies in the playlists are, one after another, so its Sources say so when they're
+    /// opened. Core keeps what it learns: a film is read once. It stops when the page is left or something plays, and once
+    /// three couldn't be read (`missed`): one can be gone, more means the playlist's one stream is in use.
+    fn read_copies(&mut self, mut missed: Vec<String>) {
+        if self.play.is_some() || stage_static_client() { return; }
+        let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()) else { return };
+        let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
+        let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()) else { return };
+        self.probes.insert(key.clone(), None);
+        net::get(&self.handle, &format!("/api/probe?k={}", enc(&key)), move |s: &mut State, r: Result<model::Probe, String>, tx| {
+            if s.sources.is_none() { tx.live_only(); }
+            match r {
+                Ok(p) => { s.probes.insert(key, Some(p)); }
+                Err(_) => { s.probes.remove(&key); missed.push(key); }
+            }
+            if missed.len() < 3 { s.read_copies(missed); }
+        });
     }
 
     fn show_sources(&mut self, episode: Option<(i64, i64)>) {

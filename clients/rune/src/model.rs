@@ -351,6 +351,8 @@ pub struct Copy {
     pub name: String, pub provider: String, pub ext: String, pub added: i64,
     /// What sets it apart, from the provider's tags: "Spanish · HDR · 4K".
     pub version: String,
+    /// What the file is, when core has read it.
+    pub probe: Option<Probe>,
 }
 
 /// /api/sources: one copy of a title, from wherever (see the server's api/sources.rs).
