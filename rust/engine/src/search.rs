@@ -10,36 +10,95 @@ use unicode_normalization::UnicodeNormalization;
 
 /// What was typed, taken apart once for all the names it's held against.
 pub struct Query {
-    said: Said,
+    said: Name,
     /// The words without a year at the end, and that year.
-    dated: Option<(Said, i64)>,
+    dated: Option<(Name, i64)>,
     /// The letters a name must have, and how many of them slips could account for. Most names are ruled out by it
     /// before anything is made of them: there are 80,000, and a TV's processor is slow.
     needs: u32,
     spare: u32,
+    /// What a name's words begin with, one of which it must have to fit as written.
+    begins: u32,
 }
 
-/// Which of a to z are in it. None with anything beyond ASCII, which may stand for other letters.
-fn letters(text: &str) -> Option<u32> {
-    let mut has = 0;
+/// Where a letter or digit is in a [`Marks`]. The digits are two to a bit, and everything else shares one.
+fn mark(b: u8) -> u32 {
+    match b { b'a'..=b'z' => 1 << (b - b'a'), b'0'..=b'9' => 1 << (26 + (b - b'0') / 2), b' ' => 0, _ => 1 << 31 }
+}
+
+/// What a name has, for ruling it out without reading it: its letters, and those its words begin with.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Marks { pub has: u32, pub begins: u32 }
+
+impl Marks {
+    /// Of a name as [`line`] writes it.
+    pub fn of(line: &str) -> Marks {
+        let mut m = Marks::default();
+        let mut before = b' ';
+        for b in line.bytes() {
+            m.has |= mark(b);
+            if before == b' ' { m.begins |= mark(b); }
+            before = b;
+        }
+        m
+    }
+}
+
+/// A name as it's compared: small letters and digits without accents, one space between words. Kept by whoever has very
+/// many names to search ([`Query::fits`]), so that none is taken apart again for every letter typed.
+pub fn line(name: &str) -> String { words(name).join(" ") }
+
+/// The same of a name as it's written, of a to z alone: perhaps more than its words begin with, never less. None with
+/// anything beyond ASCII, which may stand for other letters.
+fn letters(text: &str) -> Option<Marks> {
+    let mut m = Marks::default();
+    let mut inside = false;
     for b in text.bytes() {
         if b >= 0x80 { return None; }
-        if b.is_ascii_alphabetic() { has |= 1 << (b.to_ascii_lowercase() - b'a'); }
+        if b.is_ascii_alphabetic() {
+            let bit = 1 << (b.to_ascii_lowercase() - b'a');
+            m.has |= bit;
+            if !inside { m.begins |= bit; }
+        } else if b == b'&' { m.begins |= mark(b'a'); }
+        inside = b.is_ascii_alphanumeric();
     }
-    Some(has)
+    Some(m)
 }
 
-/// Words, with what they are together.
+/// Words, with what they are together. One can be used for name after name.
 #[derive(Default)]
-struct Said { words: Vec<String>, line: String, joined: String }
+pub struct Name { line: String, joined: String, at: Vec<(usize, usize)>,
+    /// Each word's letters ([`mark`]), and all of them.
+    has: Vec<u32>, all: u32 }
+
+impl Name {
+    /// Takes up another name, as [`line`] writes it.
+    fn take(&mut self, line: &str) {
+        self.line.clear();
+        self.line.push_str(line);
+        self.joined.clear();
+        self.at.clear();
+        self.has.clear();
+        let mut from = 0;
+        for w in line.split(' ').filter(|w| !w.is_empty()) {
+            self.joined.push_str(w);
+            self.at.push((from, from + w.len()));
+            self.has.push(w.bytes().fold(0, |has, b| has | mark(b)));
+            from += w.len() + 1;
+        }
+        self.all = self.has.iter().fold(0, |a, b| a | b);
+    }
+    fn of(line: &str) -> Name { let mut n = Name::default(); n.take(line); n }
+    fn len(&self) -> usize { self.at.len() }
+    fn word(&self, i: usize) -> &str { &self.line[self.at[i].0..self.at[i].1] }
+    fn words(&self) -> impl Iterator<Item = &str> + '_ { self.at.iter().map(|&(a, b)| &self.line[a..b]) }
+    /// Each word with the next.
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> + '_ { self.words().zip(self.words().skip(1)) }
+}
 
 /// Words that may be left out.
 const SMALL: [&str; 5] = ["the", "a", "an", "of", "and"];
 fn small(w: &str) -> bool { SMALL.contains(&w) }
-
-impl Said {
-    fn of(words: Vec<String>) -> Said { Said { line: words.join(" "), joined: words.concat(), words } }
-}
 
 /// Small letters and digits without accents, a space between words, and "The" at the start off unless it's all there is.
 fn words(text: &str) -> Vec<String> {
@@ -75,32 +134,57 @@ impl Query {
         let all = words(typed);
         if all.is_empty() { return None; }
         let year = all.last().filter(|w| all.len() > 1 && w.len() == 4).and_then(|w| w.parse::<i64>().ok()).filter(|y| (1900..2100).contains(y));
-        let dated = year.map(|y| (Said::of(all[..all.len() - 1].to_vec()), y));
-        // Words that may be left out ask for nothing, unless they're all there is; digits may be written as letters.
-        let asked = |small_too: bool| all.iter().filter(|w| small_too || !small(w)).map(|w| letters(w).unwrap_or(0)).fold(0, |a, b| a | b);
-        let needs = if all.iter().all(|w| small(w)) { asked(true) } else { asked(false) };
+        let dated = year.map(|y| (Name::of(&all[..all.len() - 1].join(" ")), y));
+        // Words that may be left out ask for nothing, unless they're all there is; nor does a year, which may be the name's own.
+        let asked = &all[..all.len() - usize::from(dated.is_some())];
+        let bare = asked.iter().all(|w| small(w));
+        let needs = asked.iter().filter(|w| bare || !small(w)).map(|w| Marks::of(w).has).fold(0, |a, b| a | b);
         // As many as `slipped` could let through: by each word, or by the whole run together.
-        let spare = all.iter().map(|w| if w.chars().count() == 3 { 1 } else { allowed(w.chars().count()) }).sum::<usize>().max(2) as u32;
-        Some(Query { said: Said::of(all), dated, needs, spare })
+        let spare = all.iter().map(|w| if w.chars().count() == 3 && all.len() > 1 { 1 } else { allowed(w.chars().count()) }).sum::<usize>().max(allowed(all.concat().len())) as u32;
+        // Together they start at the first word; apart, the first that counts is the start of one of the name's.
+        let begins = [all.first(), all.iter().find(|w| !small(w))].into_iter().flatten().map(|w| Marks::of(w).begins).fold(0, |a, b| a | b);
+        Some(Query { said: Name::of(&all.join(" ")), dated, needs, spare, begins })
     }
 
     /// Whether the name can't fit, by its letters alone.
-    fn ruled_out(&self, name: &str, spare: u32) -> bool { letters(name).is_some_and(|has| (self.needs & !has).count_ones() > spare) }
+    fn ruled_out(&self, name: &str, close: bool) -> bool {
+        // A number may be written as letters ("II"), so only letters say anything here.
+        let begins = !close && self.begins & !A_TO_Z == 0;
+        letters(name).is_some_and(|m| (self.needs & A_TO_Z & !m.has).count_ones() > if close { self.spare } else { 0 } || begins && self.begins & m.begins == 0)
+    }
 
     /// How well a name fits as it's written. None: it doesn't.
     pub fn score(&self, name: &str, year: Option<i64>) -> Option<i32> {
-        if self.ruled_out(name, 0) { return None; }
-        let name = Said::of(words(name));
-        written(&self.said, &name).max(self.dated.as_ref().filter(|(_, y)| year == Some(*y)).and_then(|(said, _)| written(said, &name)))
+        if self.ruled_out(name, false) { return None; }
+        self.held(&Name::of(&line(name)), year, written)
     }
 
     /// How well a name fits allowing for slips, and for the middle of a word.
     pub fn close(&self, name: &str, year: Option<i64>) -> Option<i32> {
-        if self.ruled_out(name, self.spare) { return None; }
-        let name = Said::of(words(name));
-        slipped(&self.said, &name).max(self.dated.as_ref().filter(|(_, y)| year == Some(*y)).and_then(|(said, _)| slipped(said, &name)))
+        if self.ruled_out(name, true) { return None; }
+        self.held(&Name::of(&line(name)), year, slipped)
+    }
+
+    /// Whether a name with these marks could fit at all ([`fits`](Self::fits)). Nearly every one can't, and this is all
+    /// that's looked at of them.
+    pub fn may_fit(&self, marks: Marks, close: bool) -> bool {
+        let missing = (self.needs & !marks.has).count_ones();
+        if close { missing <= self.spare } else { missing == 0 && self.begins & marks.begins != 0 }
+    }
+
+    /// [`score`](Self::score), or [`close`](Self::close), of a name that was kept as its [`line`]. `room` is used again
+    /// for the next.
+    pub fn fits(&self, line: &str, year: Option<i64>, close: bool, room: &mut Name) -> Option<i32> {
+        room.take(line);
+        self.held(room, year, if close { slipped } else { written })
+    }
+
+    fn held(&self, name: &Name, year: Option<i64>, how: fn(&Name, &Name) -> Option<i32>) -> Option<i32> {
+        how(&self.said, name).max(self.dated.as_ref().filter(|(_, y)| year == Some(*y)).and_then(|(said, _)| how(said, name)))
     }
 }
+
+const A_TO_Z: u32 = (1 << 26) - 1;
 
 /// Where in `line` the words stand side by side, the last perhaps unfinished: (at the start, finished).
 fn together(line: &str, words: &str) -> Option<(bool, bool)> {
@@ -114,13 +198,13 @@ fn together(line: &str, words: &str) -> Option<(bool, bool)> {
 }
 
 /// The same with the spaces off both, from the start of a word: "spiderman" in "ultimate spider man".
-fn run_together(name: &Said, joined: &str) -> Option<(bool, bool)> {
+fn run_together(name: &Name, joined: &str) -> Option<(bool, bool)> {
     let mut at = 0;
     let mut best = None;
-    for (i, w) in name.words.iter().enumerate() {
+    for (i, w) in name.words().enumerate() {
         if name.joined[at..].starts_with(joined) {
             let mut end = at;
-            let whole = name.words[i..].iter().any(|w| { end += w.len(); end == at + joined.len() });
+            let whole = name.words().skip(i).any(|w| { end += w.len(); end == at + joined.len() });
             // "nolan" isn't the start of "No Land", though it could be.
             if !whole && w.len() < 3 { at += w.len(); continue; }
             best = best.max(Some((whole, i == 0)));
@@ -130,64 +214,67 @@ fn run_together(name: &Said, joined: &str) -> Option<(bool, bool)> {
     best.map(|(whole, start)| (start, whole))
 }
 
-fn written(q: &Said, name: &Said) -> Option<i32> {
+fn written(q: &Name, name: &Name) -> Option<i32> {
     if name.line == q.line { return Some(90); }
     if name.joined == q.joined { return Some(88); }
-    let more = |n: usize| (name.words.len().saturating_sub(n) as i32).min(8);
+    let more = |n: usize| (name.len().saturating_sub(n) as i32).min(8);
     if let Some((start, whole)) = together(&name.line, &q.line) {
-        return Some(match (start, whole) { (true, true) => 75, (true, false) => 61, (false, true) => 63, (false, false) => 54 } - more(q.words.len()));
+        return Some(match (start, whole) { (true, true) => 75, (true, false) => 61, (false, true) => 63, (false, false) => 54 } - more(q.len()));
     }
     if q.joined.len() > 2 {
         if let Some((start, whole)) = run_together(name, &q.joined) {
-            return Some(match (start, whole) { (true, true) => 73, (true, false) => 60, (false, true) => 61, (false, false) => 48 } - more(q.words.len()));
+            return Some(match (start, whole) { (true, true) => 73, (true, false) => 60, (false, true) => 61, (false, false) => 48 } - more(q.len()));
         }
     }
     // "lotr", "got": three letters or more, or half of everything would be one.
-    if let [w] = &q.words[..] {
-        if w.len() > 2 && w.len() <= name.words.len() && w.chars().eq(name.words.iter().filter_map(|n| n.chars().next()).take(w.len())) {
-            return Some(if w.len() == name.words.len() { 58 } else { 48 });
+    if q.len() == 1 {
+        let w = q.word(0);
+        if w.len() > 2 && w.len() <= name.len() && w.chars().eq(name.words().filter_map(|n| n.chars().next()).take(w.len())) {
+            return Some(if w.len() == name.len() { 58 } else { 48 });
         }
     }
     // Each somewhere, in any order. One left alone says too little for that.
     let mut whole = true;
     let mut found = 0;
-    for w in q.words.iter() {
-        if name.words.iter().any(|n| n == w) { found += 1; continue; }
+    for w in q.words() {
+        if name.words().any(|n| n == w) { found += 1; continue; }
         if small(w) { continue; }
-        if name.words.iter().any(|n| n.starts_with(w.as_str())) || name.words.windows(2).any(|p| w.strip_prefix(p[0].as_str()).is_some_and(|rest| !rest.is_empty() && (p[1] == rest || p[0].len() > 2 && p[1].starts_with(rest)))) { whole = false; found += 1; continue; }
+        if name.words().any(|n| n.starts_with(w)) || name.pairs().any(|(a, b)| w.strip_prefix(a).is_some_and(|rest| !rest.is_empty() && (b == rest || a.len() > 2 && b.starts_with(rest)))) { whole = false; found += 1; continue; }
         return None;
     }
-    (found > 0 && q.words.iter().any(|w| !small(w))).then(|| (if whole { 56 } else { 46 }) - more(found))
+    (found > 0 && q.words().any(|w| !small(w))).then(|| (if whole { 56 } else { 46 }) - more(found))
 }
 
 /// How many slips a word may have.
 fn allowed(len: usize) -> usize { match len { 0..=3 => 0, 4..=6 => 1, _ => 2 } }
 
-fn slipped(q: &Said, name: &Said) -> Option<i32> {
+fn slipped(q: &Name, name: &Name) -> Option<i32> {
     let (mut slips, mut found) = (0, 0);
-    let last = q.words.len() - 1;
+    let last = q.len() - 1;
     // One word for two, or two for one: tried whole.
-    if q.words.len() > 1 || name.words.len() > 1 {
+    if q.len() > 1 || name.len() > 1 {
         let may = allowed(q.joined.len());
         if let Some(n) = apart(&q.joined, &name.joined, may, false) { return Some(44 - 7 * n as i32); }
     }
-    for (i, w) in q.words.iter().enumerate() {
-        if name.words.iter().any(|n| n.starts_with(w.as_str())) { found += 1; continue; }
+    for (i, w) in q.words().enumerate() {
+        if name.words().any(|n| n.starts_with(w)) { found += 1; continue; }
         if small(w) { continue; }
         // Three letters are too few to guess from, but not beside other words.
         let long = w.chars().count();
-        let may = if long == 3 && q.words.len() > 1 { 1 } else { allowed(long) };
+        let may = if long == 3 && q.len() > 1 { 1 } else { allowed(long) };
         let mut best: Option<usize> = None;
-        for n in &name.words { best = [best, apart(w, n, may, i == last)].into_iter().flatten().min(); }
+        // A letter that isn't there is a slip: most words have too many of those to be worth holding against each other.
+        let near = |has: u32| (q.has[i] & !has).count_ones() as usize <= may;
+        for (n, _) in name.words().zip(&name.has).filter(|(_, has)| near(**has)) { best = [best, apart(w, n, may, i == last)].into_iter().flatten().min(); }
         // "spidrman": the pair as one word.
         if best.is_none() && may > 0 {
-            for p in name.words.windows(2).filter(|p| p[0].as_bytes()[0] == w.as_bytes()[0]) { best = [best, apart(w, &p.concat(), may, i == last)].into_iter().flatten().min(); }
+            for ((a, b), _) in name.pairs().zip(name.has.windows(2)).filter(|((a, _), has)| a.as_bytes()[0] == w.as_bytes()[0] && near(has[0] | has[1])) { best = [best, apart(w, &[a, b].concat(), may, i == last)].into_iter().flatten().min(); }
         }
-        if best.is_none() && w.len() > 3 && name.words.iter().any(|n| n.contains(w.as_str())) { best = Some(2); }
+        if best.is_none() && w.len() > 3 && q.has[i] & !name.all == 0 && name.words().any(|n| n.contains(w)) { best = Some(2); }
         slips += best?;
         found += 1;
     }
-    (found > 0).then(|| 38 - 6 * slips as i32 - (name.words.len().saturating_sub(found) as i32).min(6))
+    (found > 0).then(|| 38 - 6 * slips as i32 - (name.len().saturating_sub(found) as i32).min(6))
 }
 
 /// How many letters are wrong, missing, too many or swapped with the next, if no more than `may`. `unfinished`: `b` may go on.
@@ -247,12 +334,16 @@ mod tests {
     /// The quick look at a name's letters never rules out one that fits.
     #[test]
     fn letters_rule_out_only_what_cannot_fit() {
-        let names = ["The Lord of the Rings: The Two Towers", "Rocky II", "Spider-Man", "WALL·E", "Amélie", "Fast & Furious", "E.T.", "Game of Thrones", "The The", "Se7en", "Breaking Bad", "Up", "Oppenheimer"];
-        for q in ["lotr", "rocky 2", "spidrman", "wal e", "ameile", "fast and furious", "et", "got", "the", "fast furios", "breakign bda", "up", "seven", "oppenhiemer", "lord of teh rings", "gmae of thornes"] {
+        let names = ["The Lord of the Rings: The Two Towers", "Rocky II", "Spider-Man", "WALL·E", "Amélie", "Fast & Furious", "E.T.", "Game of Thrones", "The The", "Se7en", "Breaking Bad", "Up", "Oppenheimer", "Spiderman", "進撃の巨人", "24", "Rocky IV", "Man on Fire", "", "Palme d'Or", "R&B Hits", "2 Fast 2 Furious", "X-Men"];
+        for q in ["lotr", "rocky 2", "spidrman", "wal e", "ameile", "fast and furious", "et", "got", "the", "fast furios", "breakign bda", "up", "seven", "oppenhiemer", "lord of teh rings", "gmae of thornes", "the of", "spider man", "進撃", "24", "2", "s", "of the rings", "rings lord", "seven 1995", "man of the", "and furious", "or", "dor", "e", "rocky ii", "2 fast"] {
             let q = Query::new(q).unwrap();
             for name in names {
-                let said = Said::of(words(name));
-                assert_eq!((q.score(name, None), q.close(name, None)), (written(&q.said, &said), slipped(&q.said, &said)), "{} in {name}", q.said.line);
+                let said = Name::of(&line(name));
+                let all = (written(&q.said, &said), slipped(&q.said, &said));
+                assert_eq!((q.score(name, None), q.close(name, None)), all, "{} in {name}", q.said.line);
+                let (kept, mut room) = (line(name), Name::default());
+                let mut fits = |close: bool| q.fits(&kept, None, close, &mut room).filter(|_| q.may_fit(Marks::of(&kept), close));
+                assert_eq!((fits(false), fits(true)), all, "{} in {name}, kept", q.said.line);
             }
         }
     }
@@ -262,6 +353,8 @@ mod tests {
         let q = Query::new("dune 2021").unwrap();
         assert_eq!((q.score("Dune", Some(2021)), q.score("Dune", Some(1984))), (Some(90), None));
         assert_eq!(Query::new("blade runner 2049").unwrap().score("Blade Runner 2049", Some(2017)), Some(90));
+        let kept = |year| q.fits("dune", Some(year), false, &mut Name::default()).filter(|_| q.may_fit(Marks::of("dune"), false));
+        assert_eq!((kept(2021), kept(1984)), (Some(90), None));
     }
 
     #[test]
