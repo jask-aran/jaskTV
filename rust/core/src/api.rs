@@ -34,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) mod gate;
 mod addons;
 mod catalogue;
+pub(crate) mod coming;
 mod files;
 mod find;
 mod jellyfin;
@@ -54,7 +55,7 @@ use gate::{Kind, Lease, Leave, GATE};
 use source_policy::SourcePolicy;
 use catalogue::{Entry, Index, Keeper, List, Wanted};
 mod warm;
-mod whats_on;
+pub(crate) mod whats_on;
 
 pub struct Api {
     /// The core this belongs to, for answers given from a thread of their own (set by `run`).
@@ -1220,6 +1221,11 @@ impl Api {
                     // Said in so many words, which the page shows: a refusal's own words don't reach it.
                     Err(e) => (200, json!({ "error": e })),
                 });
+            }
+            // What the profile this device is on asked to be told of (reminders.rs).
+            ["reminders"] => {
+                let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or_default();
+                return Some((200, crate::reminders::answer(&core.link, &v, now_ms())));
             }
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),

@@ -463,7 +463,7 @@ impl Link {
         // only for the sign-in this state file still holds: a wiped or signed-out load
         // keeps 0 (a full pull), so another account's sequence can never skip its records.
         // A file from before profiles were read has let them go by: everything is read once more.
-        if signed_in && v["profiles"] == true {
+        if signed_in && v["profiles"] == true && v["reminders"] == true {
             s.seq = v["seq"].as_i64().unwrap_or(0);
         }
         let map = |k: &str| {
@@ -526,7 +526,7 @@ impl Link {
                 // Only local watch state whose signed-out write is queued in pending survives.
                 // Account-shared server records (and every other account-only collection) must not
                 // leak into a signed-out core from a stale synced.json.
-                if !matches!(c, "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref") {
+                if !matches!(c, "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref") {
                     continue;
                 }
                 if !pending_live(c, k) {
@@ -542,7 +542,7 @@ impl Link {
         let _write = self.cache_write.lock().unwrap();
         let v = {
             let s = self.synced.lock().unwrap();
-            json!({ "seq": s.seq, "profiles": true, "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
+            json!({ "seq": s.seq, "profiles": true, "reminders": true, "pl": s.playlists, "st": s.settings, "wp": s.positions, "pendingWp": s.pending_positions,
                 "pending": s.pending.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>(),
                 "shared": s.shared.iter().map(|((c, k), v)| json!([c, k, v])).collect::<Vec<_>>() })
         };
@@ -1793,7 +1793,7 @@ impl Link {
                     synced.pending_positions.remove(key);
                 }
             },
-            "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref" => match value {
+            "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref" => match value {
                 Some(v) => {
                     synced.shared.insert((coll.into(), key.into()), v.clone());
                 }
@@ -1855,6 +1855,8 @@ impl Link {
                 .collect()
         });
         for ((coll, key), value) in pending {
+            // These go up by themselves, newest word last (`send_kept`).
+            if coll == "rm" { continue; }
             let held = self.synced(|s| match coll.as_str() {
                 "pl" => s.playlists.get(&key).cloned(),
                 "st" => s.settings.get(&key).cloned(),
@@ -1889,7 +1891,51 @@ impl Link {
                 }
             }
         }
+        self.send_kept();
         self.retry_positions();
+    }
+
+    /// Writes or removes a record here at once, internet or not, and then in the account, now or when it can be reached.
+    pub fn keep(self: &Arc<Self>, coll: &str, key: &str, value: Option<serde_json::Value>) {
+        {
+            let mut s = self.synced.lock().unwrap();
+            Self::apply_local(&mut s, coll, key, &value);
+            s.pending.insert((coll.into(), key.into()), value);
+        }
+        self.save_synced();
+        crate::notices::look();
+        if !self.has_account() { return; }
+        let me = self.clone();
+        std::thread::spawn(move || me.send_kept());
+    }
+
+    /// Sends the account the reminders set and taken back here that it hasn't been told of. One at a time: of two about the
+    /// same game, the last has to be the one that stays.
+    fn send_kept(&self) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_account() { return; }
+        loop {
+            let next = self.synced(|s| {
+                // A profile made here that the account may have already: `adopt_local_profiles` says which it is first.
+                if s.pending.iter().any(|((c, _), v)| c == "pr" && v.is_some()) { return None; }
+                s.pending.iter().find(|((c, _), _)| c == "rm").map(|(at, v)| (at.clone(), v.clone()))
+            });
+            let Some((at, value)) = next else { return };
+            if let Err(e) = self.write_and_share(&at.0, &at.1, value.clone(), |_| {}, false) {
+                eprintln!("jasktv-core: a reminder still waiting to sync: {e}");
+                return;
+            }
+            let mut s = self.synced.lock().unwrap();
+            // Changed again while this was on its way: the account's answer isn't the last word.
+            match s.pending.get(&at) {
+                Some(now) if *now == value => { s.pending.remove(&at); }
+                Some(now) => { let now = now.clone(); Self::apply_local(&mut s, &at.0, &at.1, &now); }
+                None => {}
+            }
+            drop(s);
+            self.save_synced();
+        }
     }
 
     /// The profile this device is on: "main" unless another was chosen and is still there.
@@ -1912,13 +1958,14 @@ impl Link {
         let at = profile_path(&self.path);
         let done = if id == "main" { std::fs::remove_file(&at).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&at, id) };
         if let Err(e) = done { eprintln!("profiles: not kept for the next start: {e}"); }
+        crate::notices::look();
     }
 
     /// Drops everything a deleted profile had, here at once and then in the account.
     pub fn forget_profile(self: &Arc<Self>, id: &str) {
         let of = |coll: &str, key: &str| match coll {
             "fv" => key.strip_prefix("p:").and_then(|k| k.strip_prefix(id)),
-            "wp" | "cw" | "tv" => key.strip_prefix(id),
+            "wp" | "cw" | "tv" | "rm" => key.strip_prefix(id),
             _ => None,
         }.is_some_and(|rest| rest.starts_with('|'));
         let gone: Vec<(String, String)> = {
@@ -1927,6 +1974,7 @@ impl Link {
             gone.extend(s.shared.keys().filter(|(c, k)| c != "wp" && of(c, k)).cloned());
             s.positions.retain(|k, _| !of("wp", k));
             s.pending_positions.retain(|k, _| !of("wp", k));
+            s.pending.retain(|(c, k), _| !(c == "rm" && of(c, k)));
             gone
         };
         self.save_synced();
@@ -2119,7 +2167,7 @@ impl Link {
             // Signed out: the record is local — applied at once and queued to seed the account on sign-in
             // (see flush_pending). No sealing or LAN sharing without the account key. Core-internal account
             // records (leases, snapshots, commands) mean nothing locally and are dropped.
-            if matches!(coll, "pl" | "st" | "wp" | "fv" | "cw" | "cm" | "tv" | "pr" | "srcpref") {
+            if matches!(coll, "pl" | "st" | "wp" | "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref") {
                 let mut synced = self.synced.lock().unwrap();
                 Self::apply_local(&mut synced, coll, key, &value);
                 synced.pending.insert((coll.into(), key.into()), value);
@@ -2201,7 +2249,7 @@ impl Link {
                         .stamps
                         .insert((coll.to_string(), key.to_string()), stamp);
                 }
-                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
+                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
                     match value {
                         Some(value) => synced.shared.insert((coll.to_string(), key.to_string()), value),
                         None => synced.shared.remove(&(coll.to_string(), key.to_string())),
@@ -2228,7 +2276,7 @@ impl Link {
                 synced
                     .stamps
                     .insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
+                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
                     match r.value {
                         Some(v) => {
                             synced.shared.insert((r.coll, r.key), v);
@@ -2240,7 +2288,7 @@ impl Link {
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr") {
+        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr" | "rm") {
             self.save_synced();
         }
         Ok(())
@@ -2642,6 +2690,7 @@ impl Link {
 
     /// Takes in records read from the account (a catch-up, or a push over the live connection).
     fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
+        if got.iter().any(|r| matches!(r.coll.as_str(), "rm" | "pr" | "fv" | "cw")) { crate::notices::look(); }
         for r in got {
             if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "srcpref" | "sk") {
                 Self::apply_client_record(synced, r);
@@ -2656,7 +2705,7 @@ impl Link {
                 synced.core_record = r.value.clone();
                 continue;
             }
-            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr") {
+            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
                 match r.value {
                     Some(v) => {
                         synced.shared.insert((r.coll, r.key), v);
@@ -2775,7 +2824,7 @@ fn adopt_profiles(s: &mut Synced) -> Vec<(String, String)> {
         let key = |coll: &str, key: &str| -> Option<String> {
             let after = |k: &str| k.strip_prefix(from.as_str()).filter(|r| r.starts_with('|')).map(str::to_owned);
             match coll {
-                "wp" | "cw" | "tv" => after(key).map(|r| format!("{to}{r}")),
+                "wp" | "cw" | "tv" | "rm" => after(key).map(|r| format!("{to}{r}")),
                 "fv" => key.strip_prefix("p:").and_then(after).map(|r| if to == "main" { r[1..].to_string() } else { format!("p:{to}{r}") }),
                 _ => None,
             }
@@ -2980,10 +3029,14 @@ mod tests {
     }
 
     /// An account server that accepts every record written to it, for `count` requests.
-    fn accepting_server(count: usize) -> String {
+    fn accepting_server(count: usize) -> String { account_server(count).0 }
+
+    /// The same, and what it was sent, each record numbered as it hands them on to the account's other devices.
+    fn account_server(count: usize) -> (String, std::sync::mpsc::Receiver<serde_json::Value>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, sent_here) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for seq in 1..=count {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -3001,7 +3054,9 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let mut sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                for r in sent["records"].as_array_mut().unwrap() { r["seq"] = json!(seq); }
+                let _ = tell.send(json!({ "t": "records", "seq": seq, "records": sent["records"] }));
                 let accepted: Vec<_> = sent["records"].as_array().unwrap().iter()
                     .map(|r| serde_json::json!({ "id": r["id"], "seq": seq }))
                     .collect();
@@ -3009,7 +3064,94 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             }
         });
-        url
+        (url, sent_here)
+    }
+
+    /// Two on one account: what one asks for on the TV is on that one's phone and not on the other's, and a phone that goes
+    /// over to them has theirs instead of what it had.
+    #[test]
+    fn a_reminder_reaches_only_the_phone_of_who_set_it() {
+        use crate::reminders::{answer, of};
+        let (url, sent) = account_server(8);
+        let device = |name: &str| load_saved(name, Saved { server: Some(url.clone()), device_id: Some(name.into()), ..complete_saved() }, &url);
+        let ((d1, tv), (d2, alex), (d3, sam)) = (device("tv"), device("phone-alex"), device("phone-sam"));
+        let hand_on = || {
+            let pushed = sent.recv_timeout(Duration::from_secs(5)).expect("the account was told").to_string();
+            assert!(!pushed.contains("Lakers") && !pushed.contains("sam"), "the account server can't read it");
+            for phone in [&alex, &sam] { assert!(phone.take_pushed(&pushed)); }
+        };
+        let now = now_ms();
+        tv.put_record("pr", "sam", json!({ "name": "Sam" })).unwrap();
+        hand_on();
+        tv.set_profile("sam");
+        sam.set_profile("sam");
+        assert_eq!((alex.profile(), sam.profile()), ("main".to_string(), "sam".to_string()));
+
+        let game = json!({ "id": "espn:nba:1", "title": "76ers at Lakers", "at": now + 3_600_000, "keys": ["k"] });
+        answer(&tv, &json!({ "set": game }), now);
+        hand_on();
+        answer(&tv, &json!({ "team": "nba:13", "on": true }), now);
+        hand_on();
+        let on = |l: &Link| { let r = of(l, &l.profile(), now); (r.reminders.iter().map(|r| r.title.clone()).collect::<Vec<_>>(), r.teams) };
+        assert_eq!(on(&sam), (vec!["76ers at Lakers".to_string()], vec!["nba:13".to_string()]));
+        assert_eq!(on(&alex), (vec![], vec![]));
+
+        // Alex's own, and the phone handed to Sam: Sam's only, and back again.
+        answer(&alex, &json!({ "team": "afl:4", "on": true }), now);
+        assert_eq!(on(&alex), (vec![], vec!["afl:4".to_string()]));
+        alex.set_profile("sam");
+        assert_eq!(on(&alex), on(&sam));
+        alex.set_profile("main");
+        assert_eq!(on(&alex), (vec![], vec!["afl:4".to_string()]));
+
+        // Taken back on the TV, gone from the phone.
+        let _ = sent.recv_timeout(Duration::from_secs(5));
+        answer(&tv, &json!({ "unset": "espn:nba:1" }), now);
+        let gone = sent.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The third write here was another phone's, which this one has yet to read: it catches up in life, and here the next.
+        let mut s = sam.synced.lock().unwrap();
+        s.seq = gone["seq"].as_i64().unwrap() - 1;
+        drop(s);
+        assert!(sam.take_pushed(&gone.to_string()));
+        assert_eq!(on(&sam), (vec![], vec!["nba:13".to_string()]));
+        for d in [d1, d2, d3] { let _ = std::fs::remove_dir_all(d); }
+    }
+
+    /// Those an app kept on its own device become the ones of the profile it is on, and none that is there already changes.
+    /// Without the internet they're here all the same, over a restart, and go up later.
+    #[test]
+    fn reminders_from_before_become_the_profiles_and_wait_for_the_internet() {
+        use crate::reminders::{answer, of};
+        // Nothing listens there.
+        let (dir, link) = load_saved("adopt", Saved { server: Some("http://127.0.0.1:9".into()), ..complete_saved() }, "http://127.0.0.1:9");
+        assert!(link.has_account());
+        let now = now_ms();
+        let r = |id: &str, title: &str| json!({ "id": id, "title": title, "at": now + 1000, "keys": [] });
+        answer(&link, &json!({ "set": r("espn:nba:1", "As set since") }), now);
+        let kept = json!({ "reminders": [r("espn:nba:1", "Old"), r("bbc|5", "News on BBC One"), { "id": "espn:nba:2", "title": "Long ago", "at": 5 }], "teams": ["nba:13"] });
+        let got = answer(&link, &json!({ "adopt": kept }), now);
+        assert_eq!(got["reminders"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["News on BBC One", "As set since"]);
+        assert_eq!((&got["teams"], &got["profile"]), (&json!(["nba:13"]), &json!("main")));
+        answer(&link, &json!({ "unset": "bbc|5" }), now);
+        drop(link);
+        let (url, sent) = account_server(4);
+        let state = dir.join("jasktv-core-state.json");
+        std::fs::write(&state, std::fs::read_to_string(&state).unwrap().replace("http://127.0.0.1:9", &url)).unwrap();
+        let link = Link::load(dir.join("jasktv-core-state.json"), &url, 7000, "full", vec![]);
+        let held = of(&link, "main", now);
+        assert_eq!((held.reminders.len(), held.teams.len()), (1, 1), "over a restart, the one taken back too");
+        link.send_kept();
+        assert_eq!(sent.try_iter().count(), 3, "both, and the one taken back");
+        assert!(link.synced(|s| s.pending.is_empty()));
+        assert_eq!(of(&link, "main", now), held);
+        let mut s = Synced::default();
+        s.shared.insert(("pr".into(), "there".into()), json!({ "name": "Sam" }));
+        s.shared.insert(("rm".into(), "here|t|nba:13".into()), json!({}));
+        s.pending.insert(("pr".into(), "here".into()), Some(json!({ "name": "Sam" })));
+        s.pending.insert(("rm".into(), "here|t|nba:13".into()), Some(json!({})));
+        adopt_profiles(&mut s);
+        assert!(s.pending.contains_key(&("rm".into(), "there|t|nba:13".into())), "a profile that joins its namesake brings them");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A setting changed while signed in must read back changed, here and after a restart: keeping only
@@ -3442,7 +3584,7 @@ mod tests {
         // One from before profiles were read passed them by: that start reads everything once more.
         std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
         assert_eq!(Link::load(path.clone(), "https://example.invalid", 7000, "full", vec![]).synced(|s| s.seq), 0);
-        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "reminders": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
         let link = Link::load(
             path.clone(),
             "https://example.invalid",
@@ -3468,7 +3610,7 @@ mod tests {
         let dir = test_dir("synced-seq-signed-out");
         let path = dir.join("jasktv-core-state.json");
         std::fs::write(&path, serde_json::to_string(&Saved::default()).unwrap()).unwrap();
-        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
+        std::fs::write(dir.join("synced.json"), serde_json::json!({ "seq": 42, "profiles": true, "reminders": true, "pl": {}, "st": {}, "wp": {}, "pendingWp": {}, "pending": [], "shared": [] }).to_string()).unwrap();
         let link = Link::load(path, "https://example.invalid", 7000, "full", vec![]);
         assert_eq!(link.synced(|s| s.seq), 0, "signed out: catch up from zero");
         let _ = std::fs::remove_dir_all(&dir);

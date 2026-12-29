@@ -25,6 +25,7 @@ mod update;
 pub use handoff::CastItem;
 mod lanpeer;
 mod nearby;
+pub mod notices;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
 mod link;
@@ -36,6 +37,7 @@ mod matcher;
 mod peers;
 mod provider;
 mod relay;
+mod reminders;
 mod search;
 mod services;
 mod share;
@@ -1170,6 +1172,11 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                 }
             }
         });
+    }
+    // What a phone tells of with the app closed.
+    if notices::wanted() {
+        let core = core.clone();
+        std::thread::spawn(move || api::coming::run(core));
     }
     // Commands from the control panel arrive as records; the live connection wakes core when any record changes.
     {

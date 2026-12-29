@@ -917,7 +917,7 @@ fn wiki_photo(v: &Value) -> Option<String> {
 }
 
 /// Where a schedule's copy is.
-fn kept(dir: &std::path::Path, feed: &Feed) -> PathBuf {
+pub(crate) fn kept(dir: &std::path::Path, feed: &Feed) -> PathBuf {
     dir.join(format!("{}.json", feed.name))
 }
 
@@ -939,7 +939,7 @@ fn patiently<T>(waits: &[u64], ask: impl Fn() -> Result<T, String>) -> Result<T,
 }
 
 /// Downloads schedules, four at a time; the names of those that wouldn't come.
-fn download_all(dir: &std::path::Path, feeds: &[&Feed], waits: &[u64]) -> Vec<String> {
+pub(crate) fn download_all(dir: &std::path::Path, feeds: &[&Feed], waits: &[u64]) -> Vec<String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let refused = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -999,12 +999,12 @@ fn resting(failed: &HashMap<String, Instant>, name: &str) -> bool {
     failed.get(name).is_some_and(|at| at.elapsed() < REST)
 }
 
-fn modified(path: &std::path::Path) -> Option<SystemTime> {
+pub(crate) fn modified(path: &std::path::Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
 
 /// Written beside, then renamed: a crash never leaves half a file.
-fn save(path: &std::path::Path, text: &[u8]) {
+pub(crate) fn save(path: &std::path::Path, text: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
