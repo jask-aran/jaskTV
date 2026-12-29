@@ -1318,7 +1318,7 @@ impl State {
         // Remembered, so the list of streams can say so.
         if let Some(p) = self.play.as_mut().filter(|p| !p.stream_noted) {
             p.stream_noted = true;
-            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": p.nothing }).to_string()); }
+            if let Some(key) = p.item.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": if p.nothing.is_empty() && p.unplayable { "unplayable" } else { p.nothing } }).to_string()); }
         }
         if self.live.spare.is_empty() {
             // The words name one stream, and several were tried.

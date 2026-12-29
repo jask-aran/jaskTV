@@ -278,6 +278,8 @@ pub struct Play {
     /// A live stream that is open but not playing, since when; and whether this one ever did.
     pub stuck_at: Option<f64>,
     pub has_played: bool,
+    /// It's sent, and this device can't play it: the player said so, or it never began. Another device may.
+    pub unplayable: bool,
     pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
@@ -6821,7 +6823,7 @@ impl State {
         #[cfg(engine)]
         let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
-            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, item, queue, offset: start, duration: 0.0,
+            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
@@ -7899,7 +7901,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
             if p.stats_open_active() { changed_stats = true; }
             // Ten seconds in, its size and rate are known: kept, for the list of streams.
-            if p.opened && !p.stream_noted && p.stream.drops.len() >= 10 {
+            // One that only drew its first picture hasn't played.
+            if p.opened && p.has_played && !p.stream_noted && p.stream.drops.len() >= 10 {
                 if let (Some(key), Some(badge)) = (p.item.media_key.strip_prefix("live|"), p.video.as_ref().and_then(|v| v.badge())) {
                     p.stream_noted = true;
                     net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": true, "badge": badge, "kbps": (p.stream.bitrate / 1000.0) as i64 }).to_string());
@@ -8531,8 +8534,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 eprintln!("jasktv: nothing on this live stream: {nothing}, {:.0} s long", v.duration());
                 p.error = Some(if nothing == "black" { "This stream is only a black picture. Try another one.".into() } else { format!("{NOTHING_ON}. Try another one.") });
                 p.nothing = nothing;
-                // It had a picture's record already if it was black for longer than that takes; core has counted its own.
-                p.stream_noted = nothing == "nothing";
+                // It had a picture's record already if it was black for longer than that takes. Core counts its own word once.
+                p.stream_noted = false;
                 p.opened = false;
                 flush_tap(p);
                 reset_tap(p);
@@ -8574,7 +8577,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // Open, with a picture even, and still nothing plays: another one, or this one anew when it did before.
             let stuck = p.stuck_at.is_some_and(|at| now - at > if p.has_played { STUCK } else { NEVER_BEGAN });
             let why = why.or_else(|| stuck.then(|| "it stopped coming".to_string()));
-            if stuck { (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
+            // With seconds of it loaded, waiting for more isn't why.
+            if stuck { p.unplayable |= !p.has_played && v.held().is_some_and(|(_, to)| to - v.time() >= 3.0); (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
             if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
                 let at = p.checkpoint;
@@ -8585,6 +8589,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.
                 if v.engine_unsupported() {
                     eprintln!("jasktv: player cannot play this ({why})");
+                    p.unplayable = true;
                     p.error = Some(format!("Couldn't play this ({why})"));
                     p.offset = p.checkpoint;
                     flush_tap(p);
