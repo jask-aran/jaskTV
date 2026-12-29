@@ -570,7 +570,10 @@ fn about(s: &State) -> Vec<El> {
     #[cfg(not(target_os = "android"))]
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else { "The browser’s" };
     let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
-    if desktop_layout() { rows.push(setting("Keys", Some("Space or K plays and pauses · ← → skip 10 s · ↑ ↓ volume · M mute · F full screen · Esc back"), el()).key("about-keys")); }
+    if desktop_layout() {
+        let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
+        rows.push(setting("Keyboard shortcuts", Some(&keys), button("show-shortcuts", "Show", |s, _| s.keys.list = true)).key("about-keys"));
+    }
     if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a film, episode or channel can do · In a film, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
     else if phone_layout() { rows.push(setting("Touch", Some("Hold a film, episode or channel for what else it can do · Tap twice at the left or right of a film to skip 10 s"), el()).key("about-touch")); }
     // TMDB asks for its sentence, the list for its licence.
