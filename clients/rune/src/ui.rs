@@ -5107,7 +5107,8 @@ fn library_downloads(s: &State, w: f32) -> El {
             poster: rep.and_then(|d| d.poster.clone()), tmdb: *tmdb, show: *show,
             year: rep.and_then(|d| d.year.map(|y| y as i64)), ..Default::default()
         };
-        let detail = if *show { format!("{finished} episode{} downloaded", if finished == 1 { "" } else { "s" }) } else { String::new() };
+        // Under "Downloads on this device": with the word again it took two lines on a TV and was cut short on a phone.
+        let detail = if *show { format!("{finished} episode{}", if finished == 1 { "" } else { "s" }) } else { String::new() };
         media_card(s, &card, width, format!("dl-done-{n}"), Some("library-downloads"), CardOpts {
             kind: CardKind::Poster,
             adorn: Adorn { rank: false, downloaded: true, ..Adorn::default() },
