@@ -18,6 +18,9 @@ mod streams;
 mod whatson;
 
 use feed::*;
+
+/// "Sunday 26 Dec, 12:00 pm", here.
+pub(crate) fn when(t: i64) -> String { let day = day_of(t); format!("{} {}, {}", weekday(day), date_short(day), clock(t)) }
 pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, FoundGame};
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
@@ -1570,6 +1573,18 @@ mod tests {
         let going = top(&format!("{key}-episode")).or_else(|| top(&format!("{key}-poster"))).or_else(|| top(&key)).expect("its own card");
         assert!(going < top("search-0-movie:0").expect("the other films"), "over the others");
         assert!(rt.presented("search-1-movie:1").is_some() && rt.presented("search-2-movie:2").is_none(), "and only there");
+    }
+
+    /// The films and shows are up first, and stay where they are when games, channels and people come after them.
+    #[test]
+    fn a_searchs_titles_stay_put_when_the_rest_comes() {
+        let mut rt = runtime(View::Sport, if on_tv() { (960.0, 540.0) } else if compact() { (412.0, 900.0) } else { (1400.0, 900.0) }, |_| {});
+        rt.update(|s, _| { s.dest = Dest::Home; s.query = rune::TextEdit::new("film"); found_things(s); s.found = Default::default(); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let before = rt.presented("search-0-movie:0").expect("shown before core says which kind is first").0;
+        rt.update(|s, _| { found_things(s); s.bump_listing_rev(); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(before, rt.presented("search-0-movie:0").unwrap().0);
     }
 
     /// Ctrl+F is the search box, from any page.

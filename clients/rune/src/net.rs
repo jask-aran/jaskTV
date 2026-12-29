@@ -767,24 +767,37 @@ mod pool {
         if JOBS.get_or_init(|| start(4)).lock().unwrap().send(job).is_err() { API_DEPTH.fetch_sub(1, Relaxed); }
     }
 
-    static SEARCH: Mutex<Option<Job>> = Mutex::new(None);
-    static SEARCH_READY: std::sync::Condvar = std::sync::Condvar::new();
+    /// A thread that does only the newest of what it's given: what was asked for the letters before is of no use any more.
+    struct Newest { job: Mutex<Option<Job>>, ready: std::sync::Condvar, start: std::sync::Once }
 
-    pub fn get(path: &str, job: Job) {
-        if path.starts_with("/api/search/all?") {
-            static START: std::sync::Once = std::sync::Once::new();
-            START.call_once(|| {
+    impl Newest {
+        const fn new() -> Newest { Newest { job: Mutex::new(None), ready: std::sync::Condvar::new(), start: std::sync::Once::new() } }
+        fn put(&'static self, job: Job) {
+            self.start.call_once(|| {
                 std::thread::spawn(|| loop {
                     let job = {
-                        let mut pending = SEARCH.lock().unwrap();
-                        while pending.is_none() { pending = SEARCH_READY.wait(pending).unwrap(); }
+                        let mut pending = self.job.lock().unwrap();
+                        while pending.is_none() { pending = self.ready.wait(pending).unwrap(); }
                         pending.take().unwrap()
                     };
                     job();
                 });
             });
-            *SEARCH.lock().unwrap() = Some(job);
-            SEARCH_READY.notify_one();
+            *self.job.lock().unwrap() = Some(job);
+            self.ready.notify_one();
+        }
+        fn cancel(&self) { self.job.lock().unwrap().take(); }
+    }
+
+    /// Films and shows, which take a few milliseconds, apart from the rest of a search, which can take much longer.
+    static TITLES: Newest = Newest::new();
+    static SEARCH: Newest = Newest::new();
+
+    pub fn get(path: &str, job: Job) {
+        if path.starts_with("/api/search/all?") {
+            SEARCH.put(job);
+        } else if path.starts_with("/api/search/titles?") {
+            TITLES.put(job);
         } else if path.starts_with("/api/scores/movie/") || path.starts_with("/api/scores/show/") || path.starts_with("/api/card-art/") {
             // Visible card ratings must not queue ahead of navigation and playback requests.
             static RATINGS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
@@ -802,7 +815,7 @@ mod pool {
         }
     }
 
-    pub fn cancel_search() { SEARCH.lock().unwrap().take(); }
+    pub fn cancel_search() { TITLES.cancel(); SEARCH.cancel(); }
 
 
     pub fn analysis(job: Job) {

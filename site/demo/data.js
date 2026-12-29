@@ -147,7 +147,7 @@ async function answer(path, q) {
     case "sources": { const t = find(p[2], p[3]); return t && sources(t); }
     case "scores": return {};
     case "probe": return { duration: CHARGE / 1000 };
-    case "search": { const text = (q.get("q") ?? "").toLowerCase(); const titles = ALL.filter((t) => t.title.toLowerCase().includes(text)).map(card); if (p[2] === "people" || p[2] === "named") return []; if (p[2] !== "all") return titles; const channels = CARDS.filter((c) => text && c.name.toLowerCase().includes(text)).map((c) => ({ ...c, country: "United Kingdom", on: c.on[2] })); return { titles, games: [], channels, order: ["titles", "channels"], sorting: false }; }
+    case "search": { const text = (q.get("q") ?? "").toLowerCase(); const titles = ALL.filter((t) => t.title.toLowerCase().includes(text)).map(card); if (p[2] === "people" || p[2] === "named") return []; if (p[2] === "titles") return { titles, order: ["titles", "games", "channels"], weights: [], guessed: !titles.length }; if (p[2] !== "all") return titles; const channels = CARDS.filter((c) => text && c.name.toLowerCase().includes(text)).map((c) => ({ ...c, country: "United Kingdom", on: c.on[2] })); return { titles, games: [], channels, order: ["titles", "channels"], sorting: false }; }
     case "playlists": return [{ uid: "home", name: "Living room", kind: "xtream", url: "http://example.com", username: "you", macAddress: "", enabled: true }];
     case "settings": return { tmdbKey: { set: true, last4: "demo" }, omdbKey: { set: false }, values: {} };
     case "servers": return [{ name: "Living room PC", reachable: true, public: false, library: [214, 38], lists: 1, failed: 0, matching: {} }];

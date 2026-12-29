@@ -6,6 +6,7 @@ pub(crate) mod settings;
 pub(crate) mod manage;
 #[cfg(test)]
 mod parity;
+pub(crate) mod anime;
 mod sign_in;
 mod syncing;
 pub(crate) mod tv_metrics;
@@ -4992,11 +4993,14 @@ fn search_page(s: &State, w: f32) -> El {
         FIND_CHANNELS => page.child(one("channels").unwrap_or_else(|| words(grid_words.into()))),
         FIND_GAMES => page.child(one("games").unwrap_or_else(|| words(grid_words.into()))),
         FIND_PEOPLE => page.child(one("people").unwrap_or_else(|| words(grid_words.into()))),
-        FIND_ALL if s.search_scope == 0 && games + channels + people + going.len() > 0 => {
+        // With only films and shows too, so that they stay where they are when the others come.
+        FIND_ALL if s.search_scope == 0 => {
             // Enough to see the likeliest without scrolling past them to the rest.
             let first = grid_columns(w - (right_pad() - content_inset())).0 * if on_tv() || desktop_layout() { 1 } else { 2 };
             let (top, rest) = (s.search_listing(first, false), s.search_listing(first, true));
-            for kind in s.found.order.iter().map(String::as_str).chain(["people"]) {
+            // Core hasn't said yet which kind comes first.
+            let unsaid = !s.found.order.iter().any(|k| k == "titles");
+            for kind in unsaid.then_some("titles").into_iter().chain(s.found.order.iter().map(String::as_str)).chain(["people"]) {
                 if kind != "titles" { page = page.children(one(kind)); continue; }
                 if !going.is_empty() {
                     let each = watch_width(w);
@@ -5413,6 +5417,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, open.downloaded_only, card, d, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d, w)); }
     }
+    body = body.children(anime::order(s, open, inset));
     if let Some(d) = d {
         if !d.cast.is_empty() {
             body = body.child(section_title("Cast").pl(page_start() + inset).pr(page_right(inset)).pt(10.0))
@@ -5435,7 +5440,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                     }
                 });
         }
-        body = body.child(about(d));
+        body = body.child(about(d, anime::of(s, card)));
     }
     body
 }
@@ -8184,11 +8189,13 @@ fn ref_card(s: &State, r: &TitleRef, key: String, rotating: bool) -> El {
     slot.child(card)
 }
 
-fn about(d: &Details) -> El {
+fn about(d: &Details, anime: Option<&anime::Anime>) -> El {
     let mut rows: Vec<(String, String)> = Vec::new();
     for p in &d.crew { rows.push((p.role.clone().unwrap_or_default(), p.name.clone())); }
     if !d.genres.is_empty() { rows.push(("Genres".into(), d.genres.join(", "))); }
-    if let Some(n) = &d.next_episode { rows.push(("Next episode".into(), n.clone())); }
+    // An anime's is known to the minute.
+    if let Some(n) = d.next_episode.as_ref().filter(|_| anime.is_none_or(|a| a.next.is_none())) { rows.push(("Next episode".into(), n.clone())); }
+    rows.extend(anime.map(anime::facts).unwrap_or_default());
     if !d.networks.is_empty() { rows.push(("Networks".into(), d.networks.join(", "))); }
     if let (Some(s), Some(v)) = (d.tmdb_score, d.votes) { rows.push(("TMDB".into(), format!("{s:.1} from {v} votes"))); }
     // A focus stop of its own, so a TV remote scrolls down to read it; the

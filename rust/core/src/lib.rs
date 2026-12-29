@@ -39,6 +39,8 @@ mod provider;
 mod relay;
 mod reminders;
 mod search;
+/// How well a title fits what is typed: the app looks through what it already holds with the same rules.
+pub use jasktv_engine::search::Query as TitleQuery;
 mod services;
 mod share;
 mod shared;

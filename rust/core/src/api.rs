@@ -9,7 +9,7 @@
 //!  - GET  /api/library: Keep watching and your own media. GET /api/watching: Keep watching alone.
 //!  - GET  /api/devices: your other devices, whether each is on this network, and what it's playing.
 //!    POST /api/devices/<id>/command: a remote command for one of them (the app's RemoteCommand JSON).
-//!  - GET  /api/search?q=: films and shows by name. /api/search/all and /api/search/people: everything (find.rs).
+//!  - GET  /api/search?q=: films and shows by name. /api/search/titles, /all and /people: everything, in turn (find.rs).
 //!  - GET  /api/title/<movie|show>/<tmdb id>: TMDB's details (logo, cast, age rating, More like this) and what can be
 //!    played (provider copies, provider episodes, your own files), each with its saved position.
 //!  - GET  /api/anime/<movie|show>/<tmdb id>: what AniList adds to an anime's page: its parts in order, the next episode,
@@ -1566,6 +1566,7 @@ impl Api {
                 let q = query.get("q").map(String::as_str).unwrap_or("");
                 (200, find::all(core, search(core, &ix, q), q))
             }
+            ["search", "titles"] => (200, find::titles(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["search", "named"] => (200, find::named(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
@@ -4071,6 +4072,8 @@ impl Api {
                     // watchlist poster's badges draw from the same fields everywhere else.
                     let mut c = info_card(&info, show, ix.best(show, id));
                     c["owned"] = json!(mine.iter().any(|o| o.show == show && o.tmdb == Some(id)));
+                    // Whether there is one to play at all: the app finds these by name itself (its held.rs), as search does.
+                    c["playlists"] = json!(ix.listed(show, id).is_some());
                     cards.push(c);
                 } else if let Some(o) = mine.iter().find(|o| o.show == show && o.tmdb == Some(id)) {
                     cards.push(o.card.clone());
@@ -5301,14 +5304,20 @@ fn own_playing(o: &Owned, f: &Value) -> Value {
 // ---- search, details -------------------------------------------------------------------------------------------
 
 /// Search over the merged catalogue (both kinds), so server-only titles are found too and a title
-/// present in both sources is one hit, not two: the likeliest first (Index::find).
+/// present in both sources is one hit, not two: the likeliest first (Index::find). With what each counts for besides its
+/// name (Index::weigh).
+fn search_here(core: &Core, ix: &Index, q: &str) -> (Vec<Value>, Vec<f64>) {
+    let owned_list = owned_snapshot(core);
+    ix.weigh(&owned_list, q, 120).into_iter().filter_map(|(show, e, weight)| Some((entry_card(&owned_list, show, e)?, weight))).unzip()
+}
+
+/// What is here, and with add-ons what TMDB finds besides.
 fn search(core: &Core, ix: &Index, q: &str) -> Value {
     let q = q.trim();
     if q.is_empty() {
         return json!([]);
     }
-    let owned_list = owned_snapshot(core);
-    let mut hits: Vec<Value> = ix.find(&owned_list, q, 120).into_iter().filter_map(|(show, e)| entry_card(&owned_list, show, e)).collect();
+    let mut hits = search_here(core, ix, q).0;
     // An add-on may have what no playlist has: TMDB's own finds after those.
     if core.api.addons.has(core) && q.chars().count() > 1 {
         let ask = format!("query={}&include_adult=false", crate::search::enc(q));
@@ -5855,6 +5864,13 @@ mod browse_tests {
         let find = |q: &str| -> Vec<(String, bool)> {
             ix.find(&owned_list, q, 10).into_iter().filter_map(|(show, e)| entry_card(&owned_list, show, e)).map(|c| (c["title"].as_str().unwrap().to_string(), c["owned"] == true)).collect()
         };
+        // By their weights and how their names fit they are in the same order: how an app puts them for the next letter.
+        let all = ix.weigh(&owned_list, "a", 10);
+        assert!(!all.is_empty() && find("alpha").len() == 1);
+        let q = jasktv_engine::search::Query::new("alpha").unwrap();
+        let alpha = ix.weigh(&owned_list, "alpha", 10).remove(0).2;
+        assert_eq!(all.iter().find(|(_, e, _)| matches!(e, Entry::Listed { info, .. } if info.title == "Alpha")).unwrap().2, alpha, "a weight is the same whatever is typed");
+        assert_eq!((q.score("Alpha", None), alpha > ix.weigh(&owned_list, "gamma", 10)[0].2), (Some(90), true), "yours weighs more");
         // One in a playlist and among your files is there once, and is yours; one only among your files is there too.
         assert_eq!(find("beta"), [("Beta".to_string(), true)]);
         assert_eq!(find("DELTA"), [("Delta".to_string(), true)]);
