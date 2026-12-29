@@ -7,6 +7,7 @@
 //! rows at most, paired with the titles once for each change of either. A Stremio add-on has no list, and is asked when a
 //! title is opened.
 use super::{own_key, FilmCopy, Info, Login, Owned, SeriesRow, ShowCopy, VodRow, Words};
+use jasktv_engine::search::{line, Marks, Name, Query};
 use rusqlite::{functions::FunctionFlags, params, params_from_iter, types::Value as Sql, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +16,9 @@ use std::sync::{Arc, Mutex};
 const NAME: &str = "catalogue.db";
 /// Another shape of the tables starts it anew: everything in it comes from elsewhere.
 const SHAPE: i64 = 1;
+/// How `names` is written. Another way of writing it, or of taking a name apart (engine's `search::line`), has it made
+/// again from the titles, which takes a second or so on a TV and leaves the rest as it is.
+const NAMES: i64 = 1;
 
 /// The catalogue as it is now, to read from. A change of it makes another.
 pub(super) struct Index {
@@ -24,7 +28,89 @@ pub(super) struct Index {
     counts: [usize; 2],
     db: Mutex<Connection>,
     /// Which owned files are paired with the titles in this connection's own tables.
-    paired: Mutex<Option<Arc<Vec<Owned>>>>,
+    paired: Mutex<Option<Paired>>,
+}
+
+/// Your own files, as they are paired with the titles.
+struct Paired {
+    owned: Arc<Vec<Owned>>,
+    /// The titles that are yours too.
+    titles: HashSet<(bool, i64)>,
+    /// The files that are no playlist's title, written as `names` is, each by its place in `owned`.
+    alone: Vec<u8>,
+}
+
+/// One title as a search needs it. `names` has them one after another in 256 pieces by their ids, so that a title that
+/// changes has its piece written again and no other, and a search reads 3 MB from start to end instead of 79,000 rows.
+struct Known<'a> { show: bool, id: i64, year: Option<i64>, rating: Option<f64>, many: i64, marks: Marks, line: &'a [u8] }
+
+impl<'a> Known<'a> {
+    const HEAD: usize = 30;
+    /// Playlists carry many copies of what many people watch. More than this say no more.
+    const MANY: i64 = 40;
+
+    fn put(out: &mut Vec<u8>, show: bool, id: i64, name: &str, year: Option<i64>, rating: Option<f64>, many: i64) {
+        let mut line = line(name);
+        line.truncate((0..=line.len().min(1000)).rev().find(|n| line.is_char_boundary(*n)).unwrap_or(0));
+        let m = Marks::of(&line);
+        out.extend((line.len() as u16).to_le_bytes());
+        out.extend(year.and_then(|y| i16::try_from(y).ok()).unwrap_or(i16::MIN).to_le_bytes());
+        out.push(u8::from(show));
+        out.push(many.clamp(0, Self::MANY) as u8);
+        out.extend(rating.unwrap_or(0.0).to_le_bytes());
+        out.extend(m.has.to_le_bytes());
+        out.extend(m.begins.to_le_bytes());
+        out.extend(id.to_le_bytes());
+        out.extend(line.as_bytes());
+    }
+
+    /// The first of these, and what comes after it.
+    fn next(all: &'a [u8]) -> Option<(Known<'a>, &'a [u8])> {
+        let (head, rest) = all.split_at_checked(Self::HEAD)?;
+        let (four, eight) = (|at: usize| head[at..at + 4].try_into().ok(), |at: usize| head[at..at + 8].try_into().ok());
+        let (line, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([head[0], head[1]])))?;
+        Some((Known {
+            show: head[4] != 0, id: i64::from_le_bytes(eight(22)?), many: i64::from(head[5]),
+            year: Some(i16::from_le_bytes([head[2], head[3]])).filter(|y| *y != i16::MIN).map(i64::from),
+            rating: Some(f64::from_le_bytes(eight(6)?)).filter(|r| *r > 0.0),
+            marks: Marks { has: u32::from_le_bytes(four(14)?), begins: u32::from_le_bytes(four(18)?) }, line,
+        }, rest))
+    }
+
+    fn each(mut all: &'a [u8], mut f: impl FnMut(Known<'a>, &'a [u8])) {
+        while let Some((one, rest)) = Self::next(all) { f(one, &all[..all.len() - rest.len()]); all = rest; }
+    }
+}
+
+/// Brings `names` in step with the titles: those in `dirty`, or all of them.
+fn write_names(db: &Connection, all: bool) -> rusqlite::Result<()> {
+    let mut pieces: Vec<Option<Vec<u8>>> = vec![None; 256];
+    if all {
+        pieces.fill(Some(Vec::new()));
+    } else {
+        let gone: HashSet<(bool, i64)> = db.prepare_cached("SELECT show, id FROM dirty")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut read = db.prepare_cached("SELECT names FROM names WHERE piece = ?")?;
+        for (_, id) in &gone {
+            let piece = &mut pieces[(id & 255) as usize];
+            if piece.is_some() { continue; }
+            let was: Vec<u8> = read.query_row([id & 255], |r| r.get(0)).optional()?.unwrap_or_default();
+            let mut kept = Vec::with_capacity(was.len() + 64);
+            Known::each(&was, |k, bytes| if !gone.contains(&(k.show, k.id)) { kept.extend(bytes) });
+            *piece = Some(kept);
+        }
+    }
+    let from = if all { "titles t INDEXED BY titles_shown WHERE t.show IN (0, 1)" } else { "dirty d CROSS JOIN titles t ON t.show = d.show AND t.id = d.id WHERE true" };
+    let mut st = db.prepare_cached(&format!("SELECT t.show, t.id, t.lower, t.year, t.rating, (SELECT count(*) FROM copies c WHERE c.show = t.show AND c.id = t.id) FROM {from} AND t.has = 1"))?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(1)?;
+        if let Some(piece) = &mut pieces[(id & 255) as usize] { Known::put(piece, r.get(0)?, id, r.get_ref(2)?.as_str().unwrap_or(""), r.get(3)?, r.get(4)?, r.get(5)?); }
+    }
+    let mut write = db.prepare_cached("INSERT INTO names VALUES (?1, ?2) ON CONFLICT (piece) DO UPDATE SET names = excluded.names WHERE names IS NOT excluded.names")?;
+    for (n, piece) in pieces.iter().enumerate() {
+        if let Some(piece) = piece { write.execute(params![n as i64, piece])?; }
+    }
+    Ok(())
 }
 
 /// What a page of the catalogue is to have. Nothing set: all of it.
@@ -75,6 +161,7 @@ fn tables(db: &Connection) -> rusqlite::Result<()> {
             seen INTEGER GENERATED ALWAYS AS (poster IS NOT NULL AND nsfw = 0) VIRTUAL, PRIMARY KEY (show, id));
         CREATE TABLE IF NOT EXISTS copies (show INTEGER NOT NULL, src TEXT NOT NULL, item TEXT NOT NULL, id INTEGER, hint INTEGER, words INTEGER,
             ext TEXT, quality INTEGER NOT NULL, added INTEGER NOT NULL, name TEXT NOT NULL, cover TEXT, PRIMARY KEY (show, src, item)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS names (piece INTEGER PRIMARY KEY, names BLOB NOT NULL);
     ")
 }
 
@@ -156,7 +243,7 @@ impl Keeper {
             db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = FILE; PRAGMA cache_size = -4096;")?;
             let shape: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if shape != SHAPE {
-                db.execute_batch("DROP TABLE IF EXISTS about; DROP TABLE IF EXISTS lists; DROP TABLE IF EXISTS titles; DROP TABLE IF EXISTS copies;")?;
+                db.execute_batch("DROP TABLE IF EXISTS about; DROP TABLE IF EXISTS lists; DROP TABLE IF EXISTS titles; DROP TABLE IF EXISTS copies; DROP TABLE IF EXISTS names;")?;
                 db.pragma_update(None, "user_version", SHAPE)?;
             }
             tables(&db)?;
@@ -181,7 +268,14 @@ impl Keeper {
 
     /// Whether there is anything to do. A look, no more: it's asked every few seconds.
     pub fn stale(&self, lists: &[List]) -> bool {
-        self.revision == 0 || lists.iter().any(|l| other(&self.db, &self.bad, l).unwrap_or(false)) || self.others(lists) || self.noted().unwrap_or(0) > 0
+        self.revision == 0 || !self.names_are_current() || lists.iter().any(|l| other(&self.db, &self.bad, l).unwrap_or(false)) || self.others(lists) || self.noted().unwrap_or(0) > 0
+    }
+
+    /// Whether `names` was written this way, and for the titles as they are: a version of the app from before it changes
+    /// them without it.
+    fn names_are_current(&self) -> bool {
+        let of: Option<String> = self.db.query_row("SELECT v FROM about WHERE k = 'names'", [], |r| r.get(0)).optional().unwrap_or(None);
+        of == Some(names_mark(self.revision))
     }
 
     /// Whether it has a playlist that is gone.
@@ -194,6 +288,7 @@ impl Keeper {
     /// Takes over what changed. Returns whether anything did, and what the match database noted that is now in: that can go.
     pub fn update(&mut self, lists: &[List]) -> rusqlite::Result<(bool, i64)> {
         let first = self.revision == 0;
+        let unnamed = !self.names_are_current();
         // Read before the rows are, so that nothing written meanwhile is missed.
         let noted = self.noted()?;
         let tx = self.db.transaction()?;
@@ -275,6 +370,8 @@ impl Keeper {
             self.revision += 1;
             tx.execute("INSERT OR REPLACE INTO about VALUES ('revision', ?)", [self.revision])?;
         }
+        write_names(&tx, whole || unnamed)?;
+        tx.execute("INSERT OR REPLACE INTO about VALUES ('names', ?)", [names_mark(self.revision)])?;
         tx.commit()?;
         if whole { let _ = self.db.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);"); }
         self.rest();
@@ -287,6 +384,9 @@ pub(crate) fn shrink(db: &Connection) {
     db.flush_prepared_statement_cache();
     let _ = db.execute_batch("PRAGMA shrink_memory;");
 }
+
+/// What `about` says of `names`: how it was written, and for which titles.
+fn names_mark(revision: i64) -> String { format!("{NAMES}|{revision}") }
 
 fn mark(l: &List) -> String { format!("{}|{}|{}", l.source, l.stamp, u8::from(l.words)) }
 
@@ -461,7 +561,7 @@ impl Index {
     /// Pairs your own files with the playlists' titles, once for each change of either: by TMDB id, else by title and year.
     fn pair(&self, db: &Connection, owned: &Arc<Vec<Owned>>) -> rusqlite::Result<()> {
         let mut paired = self.paired.lock().unwrap();
-        if paired.as_ref().is_some_and(|p| Arc::ptr_eq(p, owned)) { return Ok(()); }
+        if paired.as_ref().is_some_and(|p| Arc::ptr_eq(&p.owned, owned)) { return Ok(()); }
         db.execute_batch("BEGIN; DELETE FROM mine; DELETE FROM pairs;")?;
         {
             let mut st = db.prepare_cached("INSERT INTO mine VALUES (?, ?, ?, ?, ?, ?, ?, ?, tags(?), ?)")?;
@@ -473,34 +573,47 @@ impl Index {
         db.execute_batch("INSERT INTO pairs SELECT t.show, t.id, min(m.slot) FROM mine m CROSS JOIN titles t ON t.show = m.show AND t.id = m.id WHERE t.has = 1 GROUP BY t.show, t.id;
             INSERT OR IGNORE INTO pairs SELECT t.show, t.id, min(m.slot) FROM mine m CROSS JOIN titles t INDEXED BY titles_key ON t.show = m.show AND t.key = m.key WHERE t.has = 1 GROUP BY t.show, t.id;
             COMMIT;")?;
-        *paired = Some(owned.clone());
+        let titles = db.prepare_cached("SELECT show, id FROM pairs")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut alone = Vec::new();
+        let mut st = db.prepare_cached("SELECT show, slot, lower, year, rating FROM mine m WHERE NOT EXISTS (SELECT 1 FROM pairs p WHERE p.show = m.show AND p.slot = m.slot)")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? { Known::put(&mut alone, r.get(0)?, r.get(1)?, r.get_ref(2)?.as_str().unwrap_or(""), r.get(3)?, r.get(4)?, 0); }
+        *paired = Some(Paired { owned: owned.clone(), titles, alone });
         Ok(())
     }
 
-    /// What someone typed, among every film and show of every source: the likeliest first, a title once. Every title is read
-    /// for it, a row at a time, and nothing is kept.
+    /// What someone typed, among every film and show of every source: the likeliest first, a title once. Every title's name
+    /// is read for it (`names`), a piece at a time, and nothing is kept.
     pub fn find(&self, owned: &Arc<Vec<Owned>>, typed: &str, limit: usize) -> Vec<(bool, Entry)> {
+        self.weigh(owned, typed, limit).into_iter().map(|(show, e, _)| (show, e)).collect()
+    }
+
+    /// The same, with what each title counts for besides how well its name fits: the same whatever is typed.
+    pub fn weigh(&self, owned: &Arc<Vec<Owned>>, typed: &str, limit: usize) -> Vec<(bool, Entry, f64)> {
         /// Of a very short word there are thousands. More than this aren't told apart by how many copies they have.
         const WEIGHED: usize = 6000;
         /// With nothing that fits at least this well as it's written, a word may have been a slip.
         const SURE: f64 = 45.0;
-        let Some(q) = jasktv_engine::search::Query::new(typed) else { return Vec::new() };
-        struct Hit { score: f64, show: bool, own: bool, n: i64 }
+        let Some(q) = Query::new(typed) else { return Vec::new() };
+        struct Hit { score: f64, weight: f64, show: bool, own: bool, n: i64, many: i64 }
         self.ask(|db| {
             self.pair(db, owned)?;
+            let paired = self.paired.lock().unwrap();
+            let Some(paired) = paired.as_ref() else { return Ok(Vec::new()) };
             let read = |close: bool| -> rusqlite::Result<Vec<Hit>> {
                 let mut hits = Vec::new();
-                let mut st = db.prepare_cached("SELECT 0, show, id, lower, year, rating FROM titles INDEXED BY titles_shown WHERE show IN (0, 1) AND has = 1
-                    UNION ALL SELECT 1, show, slot, lower, year, rating FROM mine m WHERE NOT EXISTS (SELECT 1 FROM pairs p WHERE p.show = m.show AND p.slot = m.slot)")?;
-                let mut rows = st.query([])?;
-                while let Some(r) = rows.next()? {
-                    let name = r.get_ref(3)?.as_str().unwrap_or("");
-                    let year = r.get(4)?;
-                    let Some(fit) = (if close { q.close(name, year) } else { q.score(name, year) }) else { continue };
+                let mut room = Name::default();
+                let mut look = |all: &[u8], own: bool| Known::each(all, |k, _| {
+                    if !q.may_fit(k.marks, close) { return; }
+                    let Some(fit) = std::str::from_utf8(k.line).ok().and_then(|line| q.fits(line, k.year, close, &mut room)) else { return };
                     // Between names that fit alike, the better liked. Without votes a rating says little, so it's little.
-                    let liked = r.get::<_, Option<f64>>(5)?.filter(|r| *r > 0.0).map_or(-2.0, |r| (r - 6.0).clamp(-3.0, 3.0));
-                    hits.push(Hit { score: f64::from(fit) + liked, own: r.get(0)?, show: r.get(1)?, n: r.get(2)? });
-                }
+                    let liked = k.rating.map_or(-2.0, |r| (r - 6.0).clamp(-3.0, 3.0));
+                    hits.push(Hit { score: f64::from(fit) + liked, weight: liked, own, show: k.show, n: k.id, many: k.many });
+                });
+                let mut st = db.prepare_cached("SELECT names FROM names")?;
+                let mut rows = st.query([])?;
+                while let Some(r) = rows.next()? { look(r.get_ref(0)?.as_blob().unwrap_or_default(), false); }
+                look(&paired.alone, true);
                 Ok(hits)
             };
             let mut hits = read(false)?;
@@ -508,21 +621,24 @@ impl Index {
                 let known: HashSet<(bool, bool, i64)> = hits.iter().map(|h| (h.show, h.own, h.n)).collect();
                 hits.extend(read(true)?.into_iter().filter(|h| !known.contains(&(h.show, h.own, h.n))));
             }
-            let best = |hits: &mut Vec<Hit>| hits.sort_by(|a, b| b.score.total_cmp(&a.score).then((a.own, a.show, a.n).cmp(&(b.own, b.show, b.n))));
-            best(&mut hits);
-            hits.truncate(WEIGHED);
-            // Playlists carry many copies of what many people watch. Your own you chose to have.
-            let mut copies = db.prepare_cached("SELECT (SELECT count(*) FROM copies c WHERE c.show = ?1 AND c.id = ?2), EXISTS (SELECT 1 FROM pairs p WHERE p.show = ?1 AND p.id = ?2)")?;
+            // The likeliest so many, in order.
+            let best = |hits: &mut Vec<Hit>, n: usize| {
+                let order = |a: &Hit, b: &Hit| b.score.total_cmp(&a.score).then((a.own, a.show, a.n).cmp(&(b.own, b.show, b.n)));
+                if hits.len() > n { hits.select_nth_unstable_by(n, order); hits.truncate(n); }
+                hits.sort_unstable_by(order);
+            };
+            best(&mut hits, WEIGHED);
+            // Many copies of what many people watch. Your own you chose to have.
             for h in &mut hits {
-                let (many, mine) = if h.own { (0, true) } else { copies.query_row(params![h.show, h.n], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? };
-                h.score += 6.0 * (1.0 + many.min(40) as f64).log2() + if mine { 8.0 } else { 0.0 };
+                let more = 6.0 * (1.0 + h.many as f64).log2() + if h.own || paired.titles.contains(&(h.show, h.n)) { 8.0 } else { 0.0 };
+                h.score += more;
+                h.weight += more;
             }
-            best(&mut hits);
-            hits.truncate(limit);
+            best(&mut hits, limit);
             let mut title = db.prepare_cached(&format!("SELECT {INFO}, quality, added, EXISTS (SELECT 1 FROM pairs p WHERE p.show = titles.show AND p.id = titles.id) FROM titles WHERE show = ? AND id = ?"))?;
             hits.into_iter().map(|h| Ok((h.show, if h.own { Entry::Owned(h.n as usize) } else {
                 title.query_row(params![h.show, h.n], |r| Ok(Entry::Listed { info: info_of(r)?, quality: r.get(13)?, added: r.get(14)?, owned: r.get(15)? }))?
-            }))).collect()
+            }, h.weight))).collect()
         }).unwrap_or_default()
     }
 
@@ -605,7 +721,7 @@ impl Made {
         self.db.execute("INSERT INTO copies (show, src, item, id, hint, ext, quality, added, name) VALUES (?1, ?2, ?3, ?4, ?4, 'mkv', ?5, ?6, ?7)", params![show, self.logins[login].uid, item, id, quality, added, name]).unwrap();
         self.db.execute("UPDATE titles SET has = 1, quality = max(quality, ?3), added = max(added, ?4) WHERE show = ?1 AND id = ?2", params![show, id, quality, added]).unwrap();
     }
-    pub fn index(&self) -> Index { Index::open(&self.dir, self.logins.clone()).unwrap() }
+    pub fn index(&self) -> Index { write_names(&self.db, true).unwrap(); Index::open(&self.dir, self.logins.clone()).unwrap() }
 }
 
 #[cfg(test)]
@@ -625,17 +741,87 @@ mod tests {
     fn film(db: &Connection, id: i64, title: &str) { db.execute("INSERT OR REPLACE INTO canonical_movies VALUES (?, ?, ?, 2001, 'en', '/p', NULL, 'About it', 'Drama, Sci-Fi', 7.5, 100, 1)", params![id, title, title]).unwrap(); }
     fn is(db: &Connection, item: &str, id: Option<i64>) { db.execute("INSERT OR REPLACE INTO movie_identity_matches VALUES ('pl', ?, 'e', ?, 1.0, 'p', '', 1)", params![item, id]).unwrap(); }
 
-    /// What a real catalogue answers: JASKTV_CATALOGUE is a folder with a copy of one, JASKTV_FIND the words, split by "|".
+    /// What a real catalogue answers, and how long it took: the first time, the middle one of nine,
+    /// and that with its answer written. JASKTV_CATALOGUE is a
+    /// folder with a copy of one, JASKTV_FIND the words, split by "|". JASKTV_ANSWERS: a file for all that was found, to
+    /// hold two ways of looking against each other.
     #[test]
     #[ignore = "needs a real catalogue"]
     fn finds_in_a_real_catalogue() {
-        let ix = Index::open(Path::new(&std::env::var("JASKTV_CATALOGUE").unwrap()), vec![]).unwrap();
-        for q in std::env::var("JASKTV_FIND").unwrap().split('|') {
-            let t = std::time::Instant::now();
-            let found = ix.find(&Arc::new(vec![]), q, 120);
-            let names: Vec<String> = found.iter().take(9).map(|(show, e)| match e { Entry::Listed { info, .. } => format!("{}{} {}", info.title, if *show { " (show)" } else { "" }, info.year.unwrap_or(0)), Entry::Owned(n) => format!("own {n}") }).collect();
-            println!("{q:20} {:4} {:4} ms  {}", found.len(), t.elapsed().as_millis(), names.join(" · "));
+        let dir = std::env::var("JASKTV_CATALOGUE").unwrap();
+        // As an app does that has one from before `names`.
+        let t = std::time::Instant::now();
+        let k = Keeper::open(Path::new(&dir), None).unwrap();
+        if !k.names_are_current() {
+            k.db.execute_batch("BEGIN").unwrap();
+            write_names(&k.db, true).unwrap();
+            k.db.execute("INSERT OR REPLACE INTO about VALUES ('names', ?)", [names_mark(k.revision)]).unwrap();
+            k.db.execute_batch("COMMIT").unwrap();
+            println!("the names are written in {} ms", t.elapsed().as_millis());
         }
+        let ix = Index::open(Path::new(&dir), vec![]).unwrap();
+        let own = Arc::new(vec![]);
+        let mut all = String::new();
+        for q in std::env::var("JASKTV_FIND").unwrap().split('|') {
+            let mut took: Vec<f64> = (0..9).map(|_| { let t = std::time::Instant::now(); ix.find(&own, q, 120); t.elapsed().as_secs_f64() * 1000.0 }).collect();
+            let first = took[0];
+            took.sort_by(f64::total_cmp);
+            let found = ix.find(&own, q, 120);
+            let names: Vec<String> = found.iter().map(|(show, e)| match e { Entry::Listed { info, .. } => format!("{}{} {}", info.title, if *show { " (show)" } else { "" }, info.year.unwrap_or(0)), Entry::Owned(n) => format!("own {n}") }).collect();
+            // With the cards made of them and written, as they are sent.
+            let mut sent: Vec<(f64, usize)> = (0..9).map(|_| {
+                let t = std::time::Instant::now();
+                let cards: Vec<_> = ix.find(&own, q, 120).into_iter().filter_map(|(show, e)| super::super::entry_card(&own, show, e)).collect();
+                let bytes = serde_json::to_vec(&cards).unwrap().len();
+                (t.elapsed().as_secs_f64() * 1000.0, bytes >> 10)
+            }).collect();
+            sent.sort_by(|a, b| a.0.total_cmp(&b.0));
+            println!("{q:20} {:4} {first:6.1} {:6.1} {:6.1} ms {:4} KB  {}", found.len(), took[4], sent[4].0, sent[4].1, names[..names.len().min(6)].join(" · "));
+            all += &format!("{q}: {}\n", names.join(" · "));
+        }
+        if let Ok(file) = std::env::var("JASKTV_ANSWERS") { std::fs::write(file, all).unwrap(); }
+    }
+
+    /// Everything `names` has, in one order.
+    fn names(db: &Connection) -> Vec<(bool, i64, String, i64)> {
+        let mut st = db.prepare("SELECT names FROM names").unwrap();
+        let mut all = Vec::new();
+        for piece in st.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap() {
+            Known::each(&piece.unwrap(), |k, _| all.push((k.show, k.id, String::from_utf8(k.line.to_vec()).unwrap(), k.many)));
+        }
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_catalogue_from_before_is_searched_without_being_made_again() {
+        let dir = std::env::temp_dir().join(format!("jasktv-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = matches(&dir);
+        film(&m, 1, "Amélie");
+        is(&m, "10", Some(1));
+        let vod = dir.join("vod.json");
+        std::fs::write(&vod, json!([{ "stream_id": 10, "name": "4K | Amelie" }]).to_string()).unwrap();
+        let lists = [List { src: "a".into(), source: "pl".into(), shows: false, stamp: "one".into(), file: Some(vod), words: false }];
+        let open = || Keeper::open(&dir, Some(&dir.join("core.db"))).unwrap();
+        let mut k = open();
+        k.update(&lists).unwrap();
+        m.execute("DELETE FROM touched", []).unwrap();
+        let found = || Index::open(&dir, vec![login("a")]).unwrap().find(&Arc::new(vec![]), "amelie", 9).len();
+        // As it was before there were names, and as a version from then leaves it that has changed the titles since.
+        for before in ["DROP TABLE names; DELETE FROM about WHERE k = 'names'", "DELETE FROM names; UPDATE about SET v = v + 1 WHERE k = 'revision'"] {
+            assert!(!k.stale(&lists));
+            k.db.execute_batch(before).unwrap();
+            drop(k);
+            // Without the list being read again: it's gone.
+            let _ = std::fs::remove_file(dir.join("vod.json"));
+            k = open();
+            assert!(k.stale(&lists));
+            assert!(!k.update(&lists).unwrap().0, "nothing else changed");
+            assert_eq!((found(), k.stale(&lists)), (1, false));
+        }
+        drop(k);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -657,6 +843,11 @@ mod tests {
             let (changed, noted) = k.update(l).unwrap();
             m.execute("DELETE FROM touched WHERE n <= ?", [noted]).unwrap();
             assert!(!k.stale(l), "nothing is left to do");
+            let kept = names(&k.db);
+            k.db.execute_batch("BEGIN; DELETE FROM names;").unwrap();
+            write_names(&k.db, true).unwrap();
+            assert_eq!(kept, names(&k.db), "what a search reads is what there is");
+            k.db.execute_batch("ROLLBACK").unwrap();
             changed
         };
         assert!(go(&mut k, &lists("one", false)));

@@ -10,6 +10,7 @@
 //! A small threaded server, no async runtime. Builds for Linux and Windows (build.sh).
 
 mod access;
+mod anime;
 mod api;
 mod cache;
 mod deltas;
@@ -36,6 +37,8 @@ mod peers;
 mod provider;
 mod relay;
 mod search;
+/// How well a title fits what is typed: the app looks through what it already holds with the same rules.
+pub use jasktv_engine::search::Query as TitleQuery;
 mod services;
 mod share;
 mod shared;
@@ -645,6 +648,8 @@ struct Core {
     tv: tv::Receivers,
     images: Arc<images::Images>,
     meta: Arc<meta::Meta>,
+    /// AniList, asked by one queue for the whole of core.
+    anime: Arc<anime::Anime>,
     library: Option<Arc<library::Library>>,
     media: Option<Arc<media::Media>>,
     api: Arc<api::Api>,
@@ -1062,6 +1067,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         tv: Default::default(),
         images,
         meta: Arc::new(meta::Meta::new(base_dir().join("cache").join("meta"))),
+        anime: anime::Anime::new(base_dir().join("cache").join("meta").join("anilist")),
         library,
         media,
         api: api::Api::new(base_dir().join("cache").join("api")),
@@ -2213,7 +2219,7 @@ impl Core {
             self.meta
                 .tmdb(path, q, &key)
                 .and_then(|b| serde_json::from_slice(&b).ok())
-        });
+        }, &self.anime);
         self.api.warm_library();
     }
 
@@ -2329,12 +2335,12 @@ impl Core {
         let (Some(m), key) = (self.media.clone(), self.tmdb_key()) else {
             return;
         };
-        let (api, meta) = (self.api.clone(), self.meta.clone());
+        let (api, meta, anime) = (self.api.clone(), self.meta.clone(), self.anime.clone());
         std::thread::spawn(move || {
             m.scan(&|p: &str, q: &str| {
                 meta.tmdb(p, q, &key)
                     .and_then(|b| serde_json::from_slice(&b).ok())
-            });
+            }, &anime);
             api.warm_library();
         });
     }

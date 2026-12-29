@@ -5,6 +5,7 @@
 mod icons;
 mod model;
 mod nav_grid;
+mod held;
 mod in_use;
 mod net;
 mod sound;
@@ -78,6 +79,8 @@ pub struct Found {
     pub sorting: bool,
     /// Nothing has the words as they were typed: `titles` are what nearly does, if anything.
     pub guessed: bool,
+    /// Of `titles` one by one: what each counts for besides how well its name fits. Only with the titles alone.
+    pub weights: Vec<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1200,6 +1203,9 @@ pub struct State {
     /// How often these words were asked for again while the channels were being sorted.
     search_waits: u8,
     search_generation: u64,
+    /// The whole answer for these words is in, not only its films and shows.
+    search_whole: bool,
+    search_weights: held::Weights,
     pub results: Option<Vec<Card>>,
     /// What else the search found, beside the films and shows in `results`.
     pub found: Found,
@@ -1275,6 +1281,8 @@ pub struct State {
     pub watchlist_note: Option<String>,
     pub watching_note: Option<String>,
     pub imdb_scores: HashMap<String, Option<String>>,
+    /// What AniList adds to a title's page, once asked; None while it hasn't answered.
+    pub(crate) anime_pages: HashMap<(bool, i64), Option<ui::anime::Anime>>,
     /// By (show, TMDB id); none: it has no score. One that isn't here hasn't been answered yet.
     pub card_imdb_scores: HashMap<(bool, i64), Option<String>>,
     card_scores_asked: HashSet<(bool, i64)>,
@@ -5920,8 +5928,22 @@ impl State {
                 }
             }
             if show { s.fetch_guide(id, season); }
+            if page.details.as_ref().is_some_and(|d| d.genres.iter().any(|g| g == "Animation")) { s.fetch_anime(show, id); }
         });
         entry
+    }
+
+    /// Asked once the page is up, which never waits for it. What can't be had now is asked the next time the title opens.
+    fn fetch_anime(&mut self, show: bool, id: i64) {
+        if self.anime_pages.contains_key(&(show, id)) { return; }
+        self.anime_pages.insert((show, id), None);
+        net::get(&self.handle, &format!("/api/anime/{}/{id}", if show { "show" } else { "movie" }), move |s, r: Result<ui::anime::Anime, String>, tx| {
+            if s.open.is_empty() { tx.live_only(); }
+            match r {
+                Ok(a) if a.later.is_none() => { s.anime_pages.insert((show, id), Some(a)); }
+                _ => { s.anime_pages.remove(&(show, id)); }
+            }
+        });
     }
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
@@ -7850,7 +7872,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Takes up what's typed in the search field at once, but waits for a pause in typing before asking core.
+/// Takes up what's typed in the search field at once. What the app holds is matched on the letter itself, core is asked for
+/// films and shows right away, and for the rest (games, channels, people) after a pause in typing.
 fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.keep_tv_search();
     let q = s.query.text.trim().to_string();
@@ -7862,19 +7885,26 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.searched = q.clone();
         s.images.on_route_change();
         s.search_generation = s.search_generation.wrapping_add(1);
-        (s.search_due, s.search_waits) = (None, 0);
+        (s.search_due, s.search_waits, s.search_whole) = (None, 0, false);
         net::cancel_search();
         // What the last words found stays up until these have something, rather than an empty page at every letter.
         if q.is_empty() {
             s.results = None;
             s.found = Found::default();
             s.bump_listing_rev();
+        } else {
+            let held = held::at_once(s, &q);
+            if !held.is_empty() { s.results = Some(held); s.bump_listing_rev(); }
         }
         // A new search leaves any open title page (and its show overview) behind.
         s.dismiss_show_sources();
         if !q.is_empty() {
             s.open.clear();
             s.search_due = Some(now + 0.2);
+            let generation = s.search_generation;
+            net::get(&s.handle, &format!("/api/search/titles?q={}", enc(&q)), move |s: &mut State, r: Result<Found, String>, _| {
+                if s.search_generation == generation { s.take_titles(r); }
+            });
         } else if s.dest.is_live_page() { s.open.clear(); }
         // Search state just changed: an engaged search holds the TV bar at full
         // opacity, a cleared one lets its scroll dim apply again (desktop title fade
@@ -7889,15 +7919,8 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             net::get(&s.handle, &format!("/api/search/all?q={}", enc(&s.searched)), move |s: &mut State, r: Result<Found, String>, _| {
                 if s.search_generation != generation { return; }
                 // Not "nothing matches": it wasn't looked for. Again in a moment.
-                let Ok(mut found) = r else { s.search_due = Some(s.clock + 3.0); return };
-                // Asked again only for the channels: the titles are here, and may have been added to.
-                let titles = std::mem::take(&mut found.titles);
-                if s.search_waits == 0 || s.results.is_none() { s.results = Some(titles); }
-                found.people = std::mem::take(&mut s.found.people);
-                s.found = found;
-                s.bump_listing_rev();
-                // Asked again until they're sorted, but not for ever: a list may not come.
-                if s.found.sorting && s.search_waits < 20 { s.search_waits += 1; s.search_due = Some(s.clock + 1.5); }
+                let Ok(found) = r else { s.search_due = Some(s.clock + 3.0); return };
+                s.take_found(found);
                 if s.search_waits > 1 { return; }
                 // It may go by another name, which core has to ask TMDB for. What has that name goes before the guesses.
                 if s.found.guessed {
@@ -7919,6 +7942,39 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed
+}
+
+impl State {
+    /// Core's films and shows for what is typed (`/api/search/titles`), before the rest of the search.
+    fn take_titles(&mut self, r: Result<Found, String>) {
+        // The whole answer has these and perhaps more, and says itself when there are none.
+        if self.search_whole { return; }
+        let Ok(found) = r else { return };
+        // Another kind goes over the films and shows, or none of those has the words: no waiting for a pause in typing.
+        if found.titles.is_empty() || found.guessed || found.order.first().is_some_and(|k| k != "titles") { self.search_due = self.search_due.map(|due| due.min(self.clock)); }
+        // Until it's known whether anything else has these words, what was there stays.
+        if found.titles.is_empty() { return; }
+        self.search_weights = found.titles.iter().map(|c| c.key.clone()).zip(found.weights).collect();
+        self.results = Some(found.titles);
+        // Where the games and channels will go, so that these stay where they are when those come.
+        if !found.order.is_empty() { self.found.order = found.order; }
+        self.bump_listing_rev();
+    }
+
+    /// Everything core found for what is typed (`/api/search/all`).
+    fn take_found(&mut self, mut found: Found) {
+        // Asked again only for the channels: the titles are here, and may have been added to.
+        let titles = std::mem::take(&mut found.titles);
+        // Mostly they're the ones that are up already, which needn't be laid out again.
+        let same = self.results.as_ref().is_some_and(|r| r.len() == titles.len() && r.iter().zip(&titles).all(|(a, b)| a.key == b.key));
+        if (self.search_waits == 0 || self.results.is_none()) && !same { self.results = Some(titles); }
+        self.search_whole = true;
+        found.people = std::mem::take(&mut self.found.people);
+        self.found = found;
+        self.bump_listing_rev();
+        // Asked again until they're sorted, but not for ever: a list may not come.
+        if self.found.sorting && self.search_waits < 20 { self.search_waits += 1; self.search_due = Some(self.clock + 1.5); }
+    }
 }
 
 /// `poll_inner` for a scene of the website's that is only watched (demo.rs): its pictures, what Live TV shows, and its film.
@@ -9979,7 +10035,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None, search_waits: 0,
-        search_generation: 0,
+        search_generation: 0, search_whole: false, search_weights: held::Weights::new(),
         results: None, found: Found::default(), search_scope: 0, search_type: 0,
         homes: [None, None],
         library: None, downloads: vec![], title_lookups: TitleLookups::default(), listing_cache: RefCell::new(ListingCache::default()), listing_rev: 0, downloads_free: 0.0, downloads_at: 0.0,
@@ -9995,6 +10051,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         watchlist_note: None,
         watching_note: None,
         imdb_scores: HashMap::new(),
+        anime_pages: HashMap::new(),
         card_imdb_scores: HashMap::new(),
         card_scores_asked: HashSet::new(),
         card_artwork: HashMap::new(),

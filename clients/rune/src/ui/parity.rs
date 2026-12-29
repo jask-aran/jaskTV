@@ -167,3 +167,41 @@ fn about_says_how_it_is_used() {
     let there = ["about-keys", "about-touch", "about-remote"].map(|k| rt.presented(k).is_some());
     assert_eq!(there, [desktop_layout(), forced_phone(), on_tv()]);
 }
+
+/// An anime's page has its parts in order: one of this show's seasons goes to that season, a film to its own page.
+#[test]
+fn an_animes_parts_are_in_order_on_its_page() {
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        page.own.push(Episode { season: 2, episode: 1, label: "S2 E1".into(), media_key: "own:2".into(), ..Default::default() });
+        page.details = Some(Details::default());
+        s.anime_pages.insert((true, 7), Some(serde_json::from_value(serde_json::json!({
+            "names": { "english": "A title", "romaji": "Taitoru", "native": "\u{30bf}" }, "studio": "A Studio", "score": 90, "next": { "at": 1806840000, "season": 2, "number": 4, "episode": 4 },
+            "parts": [
+                { "id": 1, "title": "A title", "kind": "Series", "main": true, "here": true, "season": { "number": 1, "from": 1, "to": 12 }, "episodes": 12, "start": "2020-01-01", "status": "finished" },
+                { "id": 2, "title": "A title: the film", "kind": "Film", "main": true, "here": false, "tmdb": { "show": false, "id": 99 }, "season": null, "start": "2021", "status": "finished" },
+                { "id": 3, "title": "A title, again", "kind": "Series", "main": true, "here": true, "season": { "number": 2, "from": null, "to": null }, "start": null, "status": "airing" },
+                { "id": 4, "title": "A recap", "kind": "Special", "main": false, "here": false }]
+        })).unwrap()));
+        s.open.push(open);
+    });
+    assert!(rt.presented("part-4").is_none(), "extras are left out");
+    for key in ["part-1", "part-2", "part-3"] { rt.update(move |_, tx| tx.focus_when_shown(key, false)); frames(&mut rt, 40); }
+    let facts = ui_facts(&rt.state);
+    assert!(facts.iter().any(|(k, v)| k == "Next episode" && v.starts_with("S2 E4 · ")) && facts.iter().any(|(k, v)| k == "Also known as" && v.starts_with("Taitoru")), "{facts:?}");
+    let press = |rt: &mut Runtime<State>, key: &'static str| {
+        rt.update(move |_, tx| tx.focus_when_shown(key, true));
+        frames(rt, 40);
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        frames(rt, 40);
+    };
+    press(&mut rt, "part-3");
+    assert_eq!((rt.state.open.len(), rt.state.open[0].season), (1, 2));
+    press(&mut rt, "part-2");
+    assert_eq!(rt.state.open.last().and_then(|o| o.card.tmdb), Some(99));
+    assert!(!rt.state.open.last().unwrap().card.show);
+}
+
+fn ui_facts(s: &State) -> Vec<(String, String)> { anime::facts(anime::of(s, &s.open[0].card).unwrap()) }
