@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crate::anime::{Anime, Asked, At, Later, Why};
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct MediaFile {
@@ -61,9 +63,21 @@ pub struct MediaFile {
     pub credits: Option<[f64; 2]>,
     pub duration: Option<f64>,
     pub skips: u32,
+    /// AniList's id, for a file TMDB's search had nothing for and AniList knew. Without `tmdb`, the title, picture and
+    /// the rest are AniList's.
+    pub anilist: Option<i64>,
+    /// The season and episode its name says, where its match put it elsewhere ("- 30" is the fifth of season 2).
+    pub named: Option<(Option<i32>, Option<i32>)>,
+    /// TMDB's search had nothing for its name, or something that plainly isn't it: AniList is still to be asked.
+    pub unsure: bool,
 }
 
 impl MediaFile {
+    /// Its match is to be somebody else's than AniList's: what the name says counts again.
+    fn drop_anilist(&mut self) {
+        if let Some((season, episode)) = self.named.take() { (self.season, self.episode) = (season, episode); }
+        (self.anilist, self.unsure) = (None, false);
+    }
     fn take_match(&mut self, k: &MediaFile) {
         (
             self.tmdb,
@@ -416,7 +430,7 @@ impl Media {
 
     pub fn status(&self) -> Value {
         let s = self.state.lock().unwrap();
-        let matched = s.files.iter().filter(|f| f.tmdb.is_some()).count();
+        let matched = s.files.iter().filter(|f| f.tmdb.or(f.anilist).is_some()).count();
         let intros = s.files.iter().filter(|f| f.intro.is_some()).count();
         let credits = s.files.iter().filter(|f| f.credits.is_some()).count();
         let checked = s
@@ -494,7 +508,7 @@ impl Media {
             let name = f.path.rsplit(['\\', '/']).next().unwrap_or("");
             let wanted = match &q {
                 Some(q) => [f.title.as_deref().unwrap_or(""), &f.guess_title, name].iter().any(|t| t.to_lowercase().contains(q.as_str())),
-                None => f.tmdb.is_none(),
+                None => f.tmdb.or(f.anilist).is_none(),
             };
             if !wanted { continue; }
             if f.kind == "episode" {
@@ -507,7 +521,7 @@ impl Media {
         let all = rows.len();
         let rows = rows.into_iter().take(most).map(|(f, n)| json!({
             "id": f.id, "show": f.kind == "episode", "title": f.title.as_deref().unwrap_or(&f.guess_title), "guess": f.guess_title,
-            "year": f.year.or(f.guess_year), "poster": f.poster, "known": f.tmdb.is_some(), "manual": f.manual, "files": n, "path": f.path }));
+            "year": f.year.or(f.guess_year), "poster": f.poster, "known": f.tmdb.or(f.anilist).is_some(), "manual": f.manual, "files": n, "path": f.path }));
         (rows.collect(), all)
     }
 
@@ -551,7 +565,8 @@ impl Media {
     }
 
     /// Looks through every folder for new, changed and removed files, then matches the new ones to TMDB.
-    pub fn scan(&self, tmdb: Ask) {
+    /// Those it has nothing for are looked for in AniList.
+    pub fn scan(&self, tmdb: Ask, anime: &Anime) {
         if self.scanning.swap(true, Ordering::SeqCst) {
             self.again.store(true, Ordering::SeqCst);
             return;
@@ -559,6 +574,7 @@ impl Media {
         loop {
             self.again.store(false, Ordering::SeqCst);
             self.scan_once(tmdb);
+            self.ask_anilist(tmdb, anime);
             if !self.again.load(Ordering::SeqCst) {
                 break;
             }
@@ -649,6 +665,10 @@ impl Media {
                     && k.guess_year == f.guess_year
                 {
                     f.take_match(k);
+                    (f.anilist, f.unsure) = (k.anilist, k.unsure);
+                    if k.named == Some((f.season, f.episode)) {
+                        (f.season, f.episode, f.named) = (k.season, k.episode, k.named);
+                    }
                     if k.season == f.season && k.episode == f.episode {
                         f.take_details(k);
                     }
@@ -660,7 +680,9 @@ impl Media {
         let mut was: Was = known.values().map(|f| (f.path.clone(), (f.manual, f.tmdb))).collect();
         drop(known);
         // Another file of the same show that's already matched (its specials, a new episode) is followed.
-        let matched: HashMap<String, MediaFile> = files.iter().filter(|f| f.kind == "episode" && f.tmdb.is_some()).map(|f| (f.guess_title.clone(), f.clone())).collect();
+        let matched: HashMap<String, MediaFile> = files.iter().filter(|f| f.kind == "episode" && f.tmdb.is_some() && f.anilist.is_none()).map(|f| (f.guess_title.clone(), f.clone())).collect();
+        // Those AniList knew are asked of it again, so each finds its own season.
+        let anilists: std::collections::HashSet<String> = files.iter().filter(|f| f.kind == "episode" && f.anilist.is_some()).map(|f| f.guess_title.clone()).collect();
         // The rest: one search per film, one per show.
         let mut jobs: Vec<Vec<usize>> = Vec::new();
         let mut of: HashMap<String, usize> = HashMap::new();
@@ -668,8 +690,9 @@ impl Media {
             let f = &files[i];
             if f.tmdb.is_some() || f.manual || f.guess_title.is_empty() { continue; }
             if f.kind == "episode" {
-                if let Some(o) = matched.get(&f.guess_title) { files[i].take_match(o); continue; }
+                if let Some(o) = matched.get(&f.guess_title) { files[i].take_match(o); files[i].unsure = o.unsure; continue; }
             }
+            if f.anilist.is_some() || (f.kind == "episode" && anilists.contains(&f.guess_title)) { files[i].unsure = true; continue; }
             let key = if f.kind == "episode" { format!("tv|{}", f.guess_title.to_lowercase()) } else { format!("movie|{}|{:?}", f.guess_title.to_lowercase(), f.guess_year) };
             let at = *of.entry(key).or_insert_with(|| { jobs.push(Vec::new()); jobs.len() - 1 });
             jobs[at].push(i);
@@ -682,13 +705,22 @@ impl Media {
             (files[job[0]].kind == "episode", names)
         }).collect();
         let (mut done, mut given) = (0, std::time::Instant::now());
-        each(asks.len(), |n| asks[n].1.iter().find_map(|(title, alt, year)| {
-            if !asks[n].0 { return search(tmdb, "movie", title, *year); }
-            search(tmdb, "tv", title, *year).or_else(|| (!alt.is_empty() && alt != title).then(|| search(tmdb, "tv", alt, *year)).flatten())
-        }), |n, hit| {
+        each(asks.len(), |n| {
+            // Nothing found, or nothing heard: AniList is no stand-in for a TMDB that is away.
+            let silent = AtomicBool::new(false);
+            let tmdb = |p: &str, q: &str| { let v = tmdb(p, q); if v.is_none() { silent.store(true, Ordering::Relaxed); } v };
+            let hit = asks[n].1.iter().find_map(|(title, alt, year)| {
+                if !asks[n].0 { return search(&tmdb, "movie", title, *year); }
+                search(&tmdb, "tv", title, *year).or_else(|| (!alt.is_empty() && alt != title).then(|| search(&tmdb, "tv", alt, *year)).flatten())
+            });
+            (hit, silent.into_inner())
+        }, |n, (hit, silent)| {
             done += 1;
             *self.progress.lock().unwrap() = format!("Finding out what they are: {done} of {}", asks.len());
-            for i in jobs[n].iter().filter(|_| hit.is_some()) { apply(&mut files[*i], hit.as_ref().unwrap()); }
+            for i in &jobs[n] {
+                files[*i].unsure = !silent && hit.as_ref().is_none_or(|h| isnt_it(&files[*i], h));
+                if let Some(h) = &hit { apply(&mut files[*i], h); }
+            }
             // They join the library as they're found.
             if given.elapsed().as_millis() > 600 {
                 self.give(&mut files, &mut was);
@@ -712,6 +744,78 @@ impl Media {
         self.save(&s);
         self.bump();
         drop(s);
+        *self.progress.lock().unwrap() = String::new();
+    }
+
+    /// Asks AniList about the files TMDB had nothing for, or something that plainly isn't it. The library already has them,
+    /// so nobody waits for this. What was set by hand meanwhile stands, and what can't be asked now is asked by the next scan.
+    fn ask_anilist(&self, tmdb: Ask, anime: &Anime) {
+        let mut jobs: Vec<Vec<MediaFile>> = Vec::new();
+        let mut of: HashMap<(bool, String, String, Option<i32>), usize> = HashMap::new();
+        for f in self.list_full().into_iter().filter(|f| f.unsure && !f.manual) {
+            let film = f.kind != "episode";
+            let at = *of.entry((film, f.guess_title.clone(), if film { String::new() } else { f.alt_title.clone() }, f.guess_year)).or_insert_with(|| { jobs.push(Vec::new()); jobs.len() - 1 });
+            jobs[at].push(f);
+        }
+        let mut waits = 0;
+        for (n, mut files) in jobs.iter().cloned().enumerate() {
+            *self.progress.lock().unwrap() = format!("Looking for anime: {} of {}", n + 1, jobs.len());
+            let asked = Asked {
+                film: files[0].kind != "episode",
+                names: anime_names(&files[0]),
+                year: files[0].guess_year,
+                files: files.iter().map(|f| f.named.unwrap_or((f.season, f.episode))).collect(),
+            };
+            let had = files[0].tmdb.filter(|_| files[0].anilist.is_none());
+            let said = loop {
+                match anime.identify(&asked, had, tmdb) {
+                    Ok(said) => break Some(said),
+                    // Its limit: over in a minute. It's waited for a few times in a scan, and not when there is another to do.
+                    // Away, it isn't waited for at all.
+                    Err(Why::Anilist(Later { seconds: s, limit: true })) if s <= 90 && waits < 5 => {
+                        waits += 1;
+                        let until = std::time::Instant::now() + std::time::Duration::from_secs(s);
+                        while std::time::Instant::now() < until && !self.again.load(Ordering::SeqCst) { std::thread::sleep(std::time::Duration::from_millis(250)); }
+                        if self.again.load(Ordering::SeqCst) { break None; }
+                    }
+                    Err(Why::Anilist(_)) => break None,
+                    Err(Why::Away) => break Some(Vec::new()),
+                }
+            };
+            let Some(said) = said else { break };
+            if said.is_empty() { continue; }
+            for (f, at) in files.iter_mut().zip(said) {
+                f.unsure = false;
+                let named = f.named.unwrap_or((f.season, f.episode));
+                match at {
+                    At::Tmdb(title, place, id) => {
+                        let new = place.map_or(named, |(s, e)| (Some(s), Some(e)));
+                        apply(f, &title);
+                        f.clear_details();
+                        (f.season, f.episode, f.named) = (new.0, new.1, (new != named).then_some(named));
+                        f.anilist = Some(id);
+                    }
+                    // Of a show TMDB has, but it doesn't say where: it stays there.
+                    At::Own(_) if f.tmdb.is_some() && f.anilist.is_none() && !unlike(f, &json!({ "title": f.title })) => {}
+                    At::Own(title) => {
+                        f.clear_details();
+                        f.drop_anilist();
+                        own_title(f, &title);
+                    }
+                    At::No => {}
+                }
+            }
+            details(&mut files, tmdb, &self.progress);
+            let mut s = self.state.lock().unwrap();
+            for (mut f, was) in files.into_iter().zip(&jobs[n]) {
+                if let Some(held) = s.files.iter_mut().find(|h| h.id == f.id && !h.manual && h.tmdb == was.tmdb && h.unsure && h.guess_title == f.guess_title) {
+                    f.take_skips(held);
+                    *held = f;
+                }
+            }
+            self.save(&s);
+            self.bump();
+        }
         *self.progress.lock().unwrap() = String::new();
     }
 
@@ -916,6 +1020,7 @@ impl Media {
         let mut files: Vec<MediaFile> = s.files.iter().filter(of_it).cloned().collect();
         drop(s);
         for f in &mut files {
+            f.drop_anilist();
             apply(f, &hit);
             f.clear_details();
             f.manual = true;
@@ -955,6 +1060,7 @@ impl Media {
             f.year = None;
             f.poster = None;
             f.manual = false;
+            f.drop_anilist();
             f.clear_details();
         }
         self.save(&s);
@@ -1059,6 +1165,65 @@ fn apply(f: &mut MediaFile, h: &Value) {
         .as_str()
         .map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
     f.overview = h["overview"].as_str().map(Into::into);
+}
+
+/// Takes AniList's word for what a file is, where TMDB hasn't the title.
+fn own_title(f: &mut MediaFile, m: &Value) {
+    let said = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    f.anilist = m["id"].as_i64();
+    f.tmdb = None;
+    f.title = said(&m["title"]["english"]).or_else(|| said(&m["title"]["romaji"])).or_else(|| said(&m["title"]["native"]));
+    f.year = m["startDate"]["year"].as_i64().map(|y| y as i32);
+    f.poster = said(&m["coverImage"]["large"]);
+    f.backdrop = said(&m["bannerImage"]);
+    // It comes with a page's marks in it, and where it was taken from.
+    let text = Regex::new(r"(?i)<br\s*/?>").unwrap().replace_all(m["description"].as_str().unwrap_or(""), "\n").into_owned();
+    let text = Regex::new(r"<[^>]*>|\((?i:source)[:\s][^)]*\)").unwrap().replace_all(&text, "").into_owned();
+    let text = text.replace("&quot;", "\"").replace("&#039;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    f.overview = Some(text.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")).filter(|t| !t.is_empty());
+    f.genres = m["genres"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(Into::into)).collect();
+    f.rating = m["averageScore"].as_f64().filter(|s| *s > 0.0).map(|s| s / 10.0);
+    f.nsfw = m["isAdult"] == true;
+    f.original_language = match m["countryOfOrigin"].as_str() { Some("JP") => Some("ja"), Some("KR") => Some("ko"), Some("CN" | "TW") => Some("zh"), _ => None }.map(Into::into);
+}
+
+/// Whether what TMDB's search gave plainly isn't what the file's name says: nothing to do with it, or an anime where the
+/// name says more than the show's ("Nisemonogatari - 02" isn't the second episode of Monogatari). TMDB knows titles by
+/// other names too, so this is only a reason to ask AniList.
+fn isnt_it(f: &MediaFile, hit: &Value) -> bool {
+    let anime = matches!(hit["original_language"].as_str(), Some("ja" | "zh" | "cn" | "ko")) && hit["genre_ids"].as_array().is_some_and(|g| g.iter().any(|g| g == 16));
+    unlike(f, hit) || (anime && anime_names(f).first().is_some_and(|n| !hit_names(hit).iter().any(|h| crate::anime::same(n, h))))
+}
+
+fn hit_names(hit: &Value) -> Vec<&str> {
+    ["title", "name", "original_title", "original_name"].iter().filter_map(|k| hit[k].as_str()).collect()
+}
+
+/// No word of either in the other, or a film of another year.
+fn unlike(f: &MediaFile, hit: &Value) -> bool {
+    let names = hit_names(hit);
+    let said = [&f.guess_title, &f.alt_title];
+    let alike = said.iter().filter(|s| !s.is_empty()).any(|s| names.iter().any(|n| crate::anime::alike(s, n)));
+    let year = hit["release_date"].as_str().and_then(|d| d.get(..4)?.parse::<i32>().ok());
+    !alike || (f.kind == "movie" && f.guess_year.zip(year).is_some_and(|(a, b)| (a - b).abs() > 1))
+}
+
+/// The names to look for a file by, the likeliest first: an episode's own, which can say more than its folder's (a season
+/// named as a title of its own), then the folder's.
+fn anime_names(f: &MediaFile) -> Vec<String> {
+    let mut names = Vec::new();
+    if f.kind == "episode" {
+        // One that has nothing to do with the folder is as likely an episode's name.
+        if f.alt_title.chars().count() > 9 || crate::anime::alike(&f.alt_title, &f.guess_title) { names.push(f.alt_title.clone()); }
+        names.push(f.guess_title.clone());
+    } else {
+        names.push(f.guess_title.clone());
+        // "Jujutsu Kaisen - Movie 01 - Jujutsu Kaisen 0"
+        names.extend(f.guess_title.rsplit(" - ").filter(|p| p.chars().count() > 9 && *p != f.guess_title).map(String::from));
+    }
+    names.retain(|n| !n.is_empty());
+    names.dedup();
+    names
 }
 
 /// TMDB's best result for a title: the first whose year is within one of [year] when there is one, else the first.
@@ -1249,7 +1414,8 @@ mod scan_tests {
         let m = std::sync::Arc::new(Media::new(&at.join("data")));
         m.add_folder(at.join("films").to_str().unwrap(), "movies").unwrap();
         m.add_folder(at.join("shows").to_str().unwrap(), "shows").unwrap();
-        let scan = { let m = m.clone(); std::thread::spawn(move || m.scan(&tmdb)) };
+        let anime = Anime::nobody(&at.join("anilist"));
+        let scan = { let m = m.clone(); std::thread::spawn(move || m.scan(&tmdb, &anime)) };
         let began = std::time::Instant::now();
         while m.list_full().is_empty() && began.elapsed().as_secs() < 20 { std::thread::sleep(std::time::Duration::from_millis(5)); }
         assert_eq!(m.status()["scanning"], true, "the first are there while it goes on");

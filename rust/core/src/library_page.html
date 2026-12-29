@@ -51,7 +51,7 @@ function titles(){
   const m=new Map();
   for(const f of data.files){
     const key=(f.kind==='movie'?'m':'s')+(f.tmdb?':'+f.tmdb:'?'+f.guess_title.toLowerCase()+(f.kind==='movie'?'|'+f.path:''));
-    let t=m.get(key); if(!t){t={key,kind:f.kind==='movie'?'movie':'show',files:[],title:f.title||f.guess_title,year:f.year??f.guess_year,poster:f.poster,backdrop:f.backdrop,overview:f.overview,tmdb:f.tmdb,manual:f.manual,added:0};m.set(key,t)}
+    let t=m.get(key); if(!t){t={key,kind:f.kind==='movie'?'movie':'show',files:[],title:f.title||f.guess_title,year:f.year??f.guess_year,poster:f.poster,backdrop:f.backdrop,overview:f.overview,tmdb:f.tmdb,known:f.tmdb||f.anilist,manual:f.manual,added:0};m.set(key,t)}
     t.files.push(f); t.added=Math.max(t.added,f.added||0);
   }
   return [...m.values()];
@@ -59,11 +59,11 @@ function titles(){
 function render(){
   $('#folders').innerHTML=data.folders.map(f=>`<span class=chip>${f.kind==='shows'?'TV shows':'Movies'} · <code>${esc(f.path)}</code><button title="Stop using this folder" data-rm="${esc(f.path)}">✕</button></span>`).join('')+
     `<form id=add class=chip style="padding:3px 4px 3px 10px"><input name=path placeholder="E:\\Movies" size=18 required style="border:0;background:none;padding:2px"><select name=kind style="border:0"><option value=movies>Movies</option><option value=shows>TV shows</option></select><button>Add folder</button></form>`;
-  let list=titles().filter(t=>kind==='unmatched'?!t.tmdb:(t.kind===kind));
+  let list=titles().filter(t=>kind==='unmatched'?!t.known:(t.kind===kind));
   const q=$('#filter').value.toLowerCase(); if(q) list=list.filter(t=>t.title.toLowerCase().includes(q));
   const s=$('#sort').value; list.sort(s==='az'?(a,b)=>a.title.localeCompare(b.title):s==='year'?(a,b)=>(b.year||0)-(a.year||0):(a,b)=>b.added-a.added);
   $('#grid').innerHTML=list.map((t,i)=>`<div class=tile data-i=${i}><div class="art${t.poster?'':' noart'}" style="${t.poster?`background-image:url('${esc(t.poster)}')`:''}">${t.poster?'':esc(t.title)}</div>
-    ${t.tmdb?'':'<span class=flag>Fix</span>'}${t.kind==='show'?`<span class=count>${t.files.length}</span>`:''}
+    ${t.known?'':'<span class=flag>Fix</span>'}${t.kind==='show'?`<span class=count>${t.files.length}</span>`:''}
     <div class=t>${esc(t.title)}</div><div class=y>${t.year||''}</div></div>`).join('')||'<p class=dim>Nothing here yet.</p>';
   $('#grid').onclick=e=>{const el=e.target.closest('.tile'); if(el) open(list[+el.dataset.i])};
 }
