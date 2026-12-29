@@ -1,0 +1,21 @@
+rune-load-resized-into: load_keyed_into (0041) for a picture decoded to the size it is drawn at
+
+---
+--- a/crates/rune-image/src/cache/load.rs
++++ b/crates/rune-image/src/cache/load.rs
+@@ -186,6 +186,15 @@ impl ImageCache {
+         (image, adopted)
+     }
+ 
++    /// [`Self::load_resized`] into a handle elements already draw, as [`Self::load_keyed_into`].
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
++    pub fn load_resized_into(&self, bytes: impl Into<Arc<[u8]>>, size_pt: [f32; 2], scale: f32, fit: SurfaceFit, pixels: &crate::Pixels) -> (Image, bool) {
++        *self.adopt.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::thread::current().id(), pixels.clone()));
++        let image = self.load_resized(bytes, size_pt, scale, fit);
++        let adopted = self.adopt.lock().unwrap_or_else(|e| e.into_inner()).take().is_none();
++        (image, adopted)
++    }
++
+     fn load_keyed_unbounded(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+         let svg_fonts = SvgFontSnapshot::capture();
+         let mut hash = rune_core::blake3::Hasher::new();

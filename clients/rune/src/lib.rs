@@ -2741,7 +2741,8 @@ fn prune_visible_pin() -> bool {
 fn prune_limits() -> (u64, usize, usize) {
     const BUDGET: u64 = if cfg!(target_os = "windows") { 128 << 20 }
         else if cfg!(target_os = "android") { 96 << 20 } else { 256 << 20 };
-    const MAX_ENTRIES: usize = if cfg!(target_os = "windows") { 192 }
+    // Hundreds of channel logos weigh less than one backdrop: on a computer it is the weight that counts.
+    const MAX_ENTRIES: usize = if cfg!(target_os = "windows") { 600 }
         else if cfg!(target_os = "android") { 160 } else { 384 };
     const MIN_KEEP: usize = if cfg!(target_os = "windows") { 32 }
         else if cfg!(target_os = "android") { 48 } else { 96 };
@@ -2878,7 +2879,7 @@ fn slot_prune_weight<T>(image: Option<&T>, prev: Option<&T>, weight_of: impl Fn(
 
 /// Estimated decoded GPU bytes of `image` including mip levels (the prune estimate).
 fn image_decoded_weight(image: &Image) -> u64 {
-    image.size().map_or(2 << 20, |[w, h]| u64::from(w) * u64::from(h) * 6)
+    image.size().map_or(2 << 20, |[w, h]| u64::from(w) * u64::from(h) * 16 / 3)
 }
 
 fn decrement_visible_url(urls: &mut HashMap<String, u32>, url: &str, by: u32) {
@@ -2912,7 +2913,9 @@ fn prune_victims_with_pin(entries: &[PruneEntry], cur_gen: u64, cur_epoch: u64, 
         else { 3 }
     }
     let mut ordered: Vec<&PruneEntry> = entries.iter().filter(|entry| !pin_visible || !entry.visible).collect();
-    ordered.sort_by(|a, b| class(a, cur_gen, cur_epoch).cmp(&class(b, cur_gen, cur_epoch)).then_with(|| a.used.cmp(&b.used)));
+    // Of the pages left behind the backdrops go first: one is as much as fifty posters, which are what a page is seen to lack.
+    let small = |e: &PruneEntry| e.weight <= 4 << 20;
+    ordered.sort_by_key(|e| { let c = class(e, cur_gen, cur_epoch); (c, c == 0 && small(e), e.used) });
     let mut bytes: u64 = entries.iter().map(|e| e.weight).sum();
     let mut count = entries.len();
     let mut victims = Vec::new();
@@ -5693,7 +5696,7 @@ impl State {
             s.images.redraw_soon(tx);
             match result {
                 Ok(art) => {
-                    if let Some(src) = &art.backdrop { s.images.request(&s.handle, &net::image(src, "w780"), false); }
+                    if let Some(src) = &art.backdrop { s.images.request(&s.handle, &net::wide(src), false); }
                     s.card_artwork.insert(title, Some(art));
                 }
                 Err(_) => { s.card_artwork.remove(&title); }
@@ -5719,9 +5722,9 @@ impl State {
     fn warm_art(&self, card: &Card, details: Option<&Details>, ahead: bool) {
         let backdrop = card.backdrop.as_ref().or_else(|| details?.backdrop.as_ref()).or(card.poster.as_ref());
         let logo = details.and_then(|d| d.logo.as_ref()).or(card.logo.as_ref());
-        for (src, size) in [(backdrop, "w1280"), (logo, "w500")] {
-            if let Some(src) = src { self.images.request(&self.handle, &net::image(src, size), ahead); }
-        }
+        // As the page will ask for them (`ui::hero_art`), or they are fetched and decoded for nothing.
+        let backdrop = backdrop.map(|b| if ui::phone_layout() { net::image(b, "w1280") } else { ui::hero_url(b, ui::window_width(), false) });
+        for url in backdrop.into_iter().chain(logo.map(|l| net::image(l, "w500"))) { self.images.request(&self.handle, &url, ahead); }
     }
 
     /// Warm the Discovery home hero at the same rendition `ui::hero_art` asks for (the phone
@@ -5729,12 +5732,11 @@ impl State {
     /// backdrop decode).
     fn warm_discovery_hero(&self, card: &Card, ahead: bool) {
         let backdrop = card.backdrop.as_ref().or(card.poster.as_ref());
-        let size = if ui::phone_layout() { "w780" } else { "w1280" };
         // The on-screen hero is the top art priority (`ui::hero_art` asks Focused): start
         // it at Focused immediately so a live/cached home's hero is not waiting behind
         // card/first-shelf Visible requests. An off-route home stays Speculative.
         let priority = if ahead { net::ImagePriority::Speculative } else { net::ImagePriority::Focused };
-        if let Some(src) = backdrop { self.images.request_prio(&self.handle, &net::image(src, size), priority); }
+        if let Some(src) = backdrop { self.images.request_prio(&self.handle, &ui::hero_url(src, ui::window_width(), ui::phone_layout()), priority); }
         if let Some(logo) = card.logo.as_ref() { self.images.request_prio(&self.handle, &net::image(logo, "w500"), priority); }
     }
 
@@ -9609,6 +9611,10 @@ fn fill(s: &mut State) {
     // so hundreds of them don't hold hundreds of MB of pixels in system memory.
     let limits = rune::ImageLimits::new().with_gpu_only(gpu_only()).with_first_frame_only(true);
     if let Some(waker) = s.waker.clone() { s.images.cache = Some(ImageCache::new(waker).with_default_limits(limits)); }
+    // What `Images` keeps stays on the graphics card too. Rune frees a picture as soon as nothing draws it otherwise, and each
+    // switch of tabs decoded a page of them again. Not on a phone or a TV, whose graphics memory is the system's.
+    #[cfg(windows)]
+    ImageCache::set_gpu_budget(Some(rune::GpuBudget { resident: prune_limits().0, volatile: 0 }));
     if !s.prefs.server_base.is_empty() {
         net::set_manual(s.prefs.server_base.clone(), s.prefs.server_secret.clone());
         s.server_addr_edit = TextEdit::new(s.prefs.server_base.clone());
@@ -10812,6 +10818,13 @@ mod tests {
             prune_victims_with_pin(&entries, 5, 2, 20, 99, 2, true),
             prune_victims(&entries, 5, 2, 20, 99, 2),
         );
+    }
+
+    #[test]
+    fn a_backdrop_left_behind_goes_before_the_posters() {
+        let mut entries: Vec<_> = (0..5).map(|i| prune_entry(&format!("poster-{i}"), i, 1, 1, false, false)).collect();
+        entries.push(PruneEntry { weight: 20 << 20, ..prune_entry("backdrop", 9, 1, 1, false, false) });
+        assert_eq!(prune_victims(&entries, 5, 2, 1 << 20, 99, 0), ["backdrop"]);
     }
 
     #[test]

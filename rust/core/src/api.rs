@@ -1197,6 +1197,11 @@ impl Api {
         }
         // Your other devices and their remote (lanpeer.rs): answered before the catalogue is ready.
         match parts {
+            // What is held in memory, for whoever is looking for it. ?tidy=1 gives back what is free first.
+            ["memory"] => {
+                if query.contains_key("tidy") { crate::give_back_memory(); }
+                return Some((200, json!({ "heap": crate::heap_in_use(), "live": self.live.weight(), "channels": self.whats_on.channels().map(|c| c.channels.len()) })));
+            }
             ["profiles"] => {
                 let Some(b) = body else { return Some((200, self.profiles(core))) };
                 return Some(match serde_json::from_slice::<Value>(b).map_err(|e| e.to_string()).and_then(|v| self.set_profile(core, &v)) {

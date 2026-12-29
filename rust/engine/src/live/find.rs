@@ -128,7 +128,8 @@ impl Titles {
 }
 
 /// A programme in a guide: start, end, title.
-pub type Programme = (i64, i64, String);
+/// Start, end and title. A title is on many channels, many times over, so each is kept once.
+pub type Programme = (i64, i64, std::sync::Arc<str>);
 
 pub struct Finder<'a> {
     channels: &'a Channels,

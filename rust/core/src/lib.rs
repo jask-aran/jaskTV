@@ -110,6 +110,47 @@ pub(crate) fn give_back_memory() {
     }
 }
 
+/// What this process has asked its allocator for, and what that holds to give it, by the size of the pieces: (up to so many
+/// bytes, pieces, bytes in use), then the bytes free in between. Windows only, and it stops the others while it counts.
+#[cfg(windows)]
+pub(crate) fn heap_in_use() -> Value {
+    #[repr(C)]
+    struct Entry { data: *mut std::ffi::c_void, size: u32, overhead: u8, region: u8, flags: u16, more: [usize; 4] }
+    extern "system" {
+        fn GetProcessHeap() -> *mut std::ffi::c_void;
+        fn HeapLock(heap: *mut std::ffi::c_void) -> i32;
+        fn HeapUnlock(heap: *mut std::ffi::c_void) -> i32;
+        fn HeapWalk(heap: *mut std::ffi::c_void, entry: *mut Entry) -> i32;
+    }
+    const STEPS: [u32; 9] = [32, 64, 128, 256, 1024, 8192, 65_536, 1 << 20, u32::MAX];
+    let (mut busy, mut free, mut gaps) = ([(0u64, 0u64); 9], 0u64, 0u64);
+    // The large ones by their exact size: many of one size are many of one thing.
+    let mut large = [(0u32, 0u32); 1024];
+    // SAFETY: the process's own heap, locked for the walk, during which nothing here allocates.
+    unsafe {
+        let heap = GetProcessHeap();
+        if HeapLock(heap) == 0 { return Value::Null; }
+        let mut e: Entry = std::mem::zeroed();
+        while HeapWalk(heap, &mut e) != 0 {
+            if e.flags & 4 != 0 {
+                let n = STEPS.iter().position(|s| e.size <= *s).unwrap_or(8);
+                busy[n].0 += 1;
+                busy[n].1 += u64::from(e.size) + u64::from(e.overhead);
+                if e.size >= 65_536 {
+                    if let Some(l) = large.iter_mut().find(|l| l.0 == e.size || l.0 == 0) { *l = (e.size, l.1 + 1); }
+                }
+            } else if e.flags & 3 == 0 { free += u64::from(e.size); } else if e.flags & 2 != 0 { gaps += u64::from(e.size); }
+        }
+        HeapUnlock(heap);
+    }
+    large.sort_by_key(|l| std::cmp::Reverse(u64::from(l.0) * u64::from(l.1)));
+    let mb = |b: u64| (b as f64 / 104_857.6).round() / 10.0;
+    json!({ "usedMb": mb(busy.iter().map(|b| b.1).sum()), "freeMb": mb(free), "givenBackMb": mb(gaps), "large": large[..24].iter().filter(|l| l.0 > 0).collect::<Vec<_>>(),
+        "sizes": STEPS.iter().zip(busy).map(|(s, (n, b))| json!([s, n, mb(b)])).collect::<Vec<_>>() })
+}
+#[cfg(not(windows))]
+pub(crate) fn heap_in_use() -> Value { Value::Null }
+
 /// A page first-view key, matching the API's own cache key.
 pub fn view_key(parts: &[&str], query: &[(&str, &str)]) -> String {
     cache::key(parts, query)

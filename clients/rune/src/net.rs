@@ -456,6 +456,38 @@ pub struct PreparedImage {
 /// The address of a picture wanted no larger than `edge` pixels: a logo comes 500 wide and is drawn at 40. Small ones share
 /// one texture, so a page full of them is a few draws instead of one each. The file fetched is the same.
 pub fn small(url: &str, edge: u32) -> String { format!("{url}#{edge}") }
+
+/// Device pixels per point of the window, as the last build had it; until then as many as any screen has.
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4f32.to_bits());
+/// Not in tests: they run side by side, and each has a screen of its own.
+pub fn set_scale(k: f32) { if !cfg!(test) { SCALE.store(k.to_bits(), Ordering::Relaxed); } }
+
+/// `url`, `comes` pixels at its longest, decoded no larger than it is drawn, `points` at its longest: a poster comes 342 x 513
+/// and is drawn at half that, which is a quarter of the memory. On a computer only: a phone draws them larger than they come,
+/// and a TV is not tried.
+fn drawn_at(url: String, comes: f32, points: f32) -> String {
+    let px = (points * f32::from_bits(SCALE.load(Ordering::Relaxed)) / 32.0).ceil() * 32.0;
+    if cfg!(any(target_os = "android", target_arch = "wasm32")) || px >= comes || url.contains('#') { return url; }
+    small(&url, px as u32)
+}
+
+/// A poster on a card, up to 160 points wide.
+pub fn poster(src: &str) -> String { drawn_at(image(src, "w342"), 513.0, 240.0) }
+/// A wide card's picture, up to 340 points wide.
+pub fn wide(src: &str) -> String { drawn_at(image(src, "w780"), 780.0, 340.0) }
+/// The picture across the top of a page `w` points wide. TMDB has nothing between 1280 and the original, which is 3840 wide and
+/// 44 MB decoded: that is brought down to the window's size, in steps, so that dragging its edge doesn't fetch it over and over.
+pub fn hero(src: &str, w: f32) -> String { hero_at(src, w * f32::from_bits(SCALE.load(Ordering::Relaxed))) }
+/// The same for a window `px` device pixels wide.
+pub fn hero_at(src: &str, px: f32) -> String {
+    if cfg!(target_os = "android") || px <= 1400.0 { return image(src, "w1280"); }
+    let url = image(src, "original");
+    match [1920.0, 2560.0, 3840.0].into_iter().find(|e| px <= *e) {
+        Some(e) if !cfg!(target_arch = "wasm32") => small(&url, e as u32),
+        _ => url,
+    }
+}
+
 fn edge_of(url: &str) -> Option<u32> { url.split_once('#').and_then(|(_, e)| e.parse().ok()) }
 
 impl PreparedImage {
@@ -470,7 +502,7 @@ impl PreparedImage {
     /// [`Self::load`] into a handle cards already show (`Images::filling`); `false` when it could not be used.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_into(&self, cache: &rune::ImageCache, pixels: &rune::Pixels) -> (rune::Image, bool) {
-        if self.edge.is_some() { return (self.load(cache), false); }
+        if let Some(e) = self.edge { return cache.load_resized_into(self.bytes.clone(), [e as f32, e as f32], 1.0, rune::SurfaceFit::Fit, pixels); }
         cache.load_keyed_into(self.key, self.bytes.clone(), pixels)
     }
 }

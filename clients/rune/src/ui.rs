@@ -62,6 +62,10 @@ fn player_controls_fit(w: f32, h: f32) -> bool {
 }
 
 /// Last view's [`player_controls_fit`], read by `Play::controls_shown` (lib.rs).
+/// How wide the window was at the last build, in points: what a page's hero will be asked for at.
+static WINDOW_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn window_width() -> f32 { f32::from_bits(WINDOW_WIDTH.load(std::sync::atomic::Ordering::Relaxed)) }
+
 static PLAYER_WINDOW_FITS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
@@ -1128,13 +1132,13 @@ pub(crate) fn art(s: &State, src: Option<&str>, size: &str, b: El) -> El {
 /// Reports visibility like `art` (owner keyed by the rendition URL): rotating the hero
 /// swaps in a new keyed picture element, whose `on_visible` registers the new URL while
 /// the stale-owner sweep releases the previous featured title's.
-fn hero_rendition(w: f32, phone: bool) -> &'static str {
-    if phone { "w780" } else if w > 1400.0 { "original" } else { "w1280" }
+pub(crate) fn hero_url(src: &str, w: f32, phone: bool) -> String {
+    if phone { net::image(src, "w780") } else { net::hero(src, w) }
 }
 
 /// `cover` fills the hero with the art, cropping its sides: a phone's hero is far taller than 16:9.
 fn hero_art(s: &State, src: Option<&str>, w: f32, cover: bool) -> El {
-    let url = src.filter(|x| !x.is_empty()).map(|u| net::image(u, if cover { "w1280" } else { hero_rendition(w, phone_layout()) }));
+    let url = src.filter(|x| !x.is_empty()).map(|u| if cover { net::image(u, "w1280") } else { hero_url(u, w, phone_layout()) });
     let image = url.as_ref().and_then(|u| s.images.get_focused(&s.handle, u));
     let owner = url.as_ref().map(|u| format!("hero-art|{u}"));
     if let (Some(owner), Some(url)) = (owner.as_ref(), url.as_ref()) { s.images.note_present(owner, url); }
@@ -1177,8 +1181,8 @@ fn card_picture(b: El, image: Option<rune::Image>, filling: Option<crate::Fillin
 }
 
 pub(crate) fn card_image(card: &Card, wide: bool) -> Option<String> {
-    if wide { card.backdrop.as_ref().or(card.poster.as_ref()).map(|src| net::image(src, "w780")) }
-    else { card.poster.as_ref().map(|src| net::image(src, "w342")) }
+    if wide { card.backdrop.as_ref().or(card.poster.as_ref()).map(|src| net::wide(src)) }
+    else { card.poster.as_ref().map(|src| net::poster(src)) }
 }
 
 /// The one construction for a card rendition's visible-owner/fallback base:
@@ -1263,7 +1267,7 @@ mod library_entry_tests {
 // recovers instead of sitting on the placeholder (its `on_visible` fired once, when
 // it became visible).
 fn card_art(s: &State, card: &Card, wide: bool, override_art: Option<&str>, b: El, owner: &str) -> El {
-    let url = override_art.filter(|src| !src.is_empty()).map(|src| net::image(src, "w780")).or_else(|| card_image(card, wide));
+    let url = override_art.filter(|src| !src.is_empty()).map(net::wide).or_else(|| card_image(card, wide));
     let logo = card.network_logo.as_ref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154"));
     let main_base = art_owner_base(owner, &card.key, "");
     let owner_main = url.as_ref().map(|u| format!("{main_base}|{u}"));
@@ -1423,6 +1427,9 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     // experimental A/B against the token layout; unset it is exactly 1.0 here. `on_tv()`
     // reads CHROME, which on Android is set below in this same call, so there also accept
     // the not-touch answer the CHROME branch itself uses, engaging from frame one.
+    // What pictures are made for (`net::drawn_at`). The first build has the screen's scale without the zoom yet.
+    net::set_scale(cx.env().scale.max(zoom));
+    WINDOW_WIDTH.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "android")]
     let tv_now = on_tv() || !cx.touch_controls();
     #[cfg(not(target_os = "android"))]
@@ -3205,7 +3212,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
     // Deliberately the strict `visible_image`, not the fallback peek: `branded` gates
     // swapping the poster for the backdrop, so a stale last-good backdrop must not
     // trigger the swap before the new backdrop itself has loaded.
-    let branded = artwork.and_then(|art| art.backdrop.as_deref()).filter(|src| landscape && s.images.visible_image(&s.handle, &net::image(src, "w780")).is_some());
+    let branded = artwork.and_then(|art| art.backdrop.as_deref()).filter(|src| landscape && s.images.visible_image(&s.handle, &net::wide(src)).is_some());
 
     // Clip the image and its text gradient, not the frosted adornments hanging over the corners.
     // A Continue card clips two arts into the one surface: the poster's 2:3 on the left, the
@@ -3221,9 +3228,9 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                 .child(icon(&icons::CHEVRON_DOWN, icon_size).color(white(0.85)))
                 .child(label("Discover more", label_size, 600.0, Color::WHITE)))
     } else if let Some(item) = continue_item {
-        let poster_url = card.poster.as_ref().map(|src| net::image(src, "w342"));
+        let poster_url = card.poster.as_ref().map(|src| net::poster(src));
         let landscape_url = item.art.as_deref().filter(|x| !x.is_empty())
-            .or(card.backdrop.as_deref()).or(card.poster.as_deref()).map(|src| net::image(src, "w780"));
+            .or(card.backdrop.as_deref()).or(card.poster.as_deref()).map(net::wide);
         // Each half (poster, episode landscape) registers visible ownership under
         // its own `art_owner_base` plus `|{url}`; `visible_image_fb` re-requests a
         // lost slot at build while visible and shows the half's own last-good art
@@ -3896,6 +3903,8 @@ fn personal_sections(s: &State, kind: Option<bool>, mut page: El, w: f32, discov
             if !keys.is_empty() { heading = heading.row_entry(keys.clone(), Some(carousel_key.clone()), Some(line.clone())); }
             // Lazy on TV past the shelf threshold (see the Continue shelf above and
             // `carousel_keys_virtual`); every other case keeps the eager cards.
+            // A card asks for its picture once half of it shows: the one cut off at the edge is asked for by the one before it.
+            let ahead = Lookahead { urls: mine.iter().map(|c| card_image(c, false)).collect(), count: 2 };
             let carousel_el = if shelf_virtual_eligible(s, keys.len()) || shelf_goes_round(s, keys.len(), width, w) {
                 let items: std::rc::Rc<[Card]> = mine.iter().map(|card| (*card).clone()).collect::<Vec<_>>().into();
                 let count = mine.len();
@@ -3904,13 +3913,13 @@ fn personal_sections(s: &State, kind: Option<bool>, mut page: El, w: f32, discov
                 carousel_round(s, carousel_key.clone(), page_start() + content_inset(), keys.clone(), width, w,
                     move |s: &State, n, key| {
                         if n < count {
-                            watchlist_card(s, &items[n], width, key, Some(&line_c), rotating)
+                            ahead.on(n, watchlist_card(s, &items[n], width, key, Some(&line_c), rotating))
                         } else {
                             discovery_end_card(s, width, key, Some(&line_c), DiscoverShape::Poster, target.as_deref().unwrap_or_default(), rotating)
                         }
                     })
             } else {
-                let mut cards: Vec<El> = mine.iter().enumerate().map(|(n, card)| watchlist_card(s, card, width, format!("saved-{}-{n}", card.key), Some(&line), rotating)).collect();
+                let mut cards: Vec<El> = mine.iter().enumerate().map(|(n, card)| ahead.on(n, watchlist_card(s, card, width, format!("saved-{}-{n}", card.key), Some(&line), rotating))).collect();
                 if end_card {
                     cards.push(discovery_end_card(s, width, format!("watchlist-discovery-{scope}"), Some(&line), DiscoverShape::Poster, discovery.unwrap_or_default(), rotating));
                 }
@@ -4180,7 +4189,7 @@ fn discovery_shelves_virtual(s: &State, page_i: usize, descs: std::rc::Rc<[Disco
 
 #[cfg(test)]
 mod discovery_virtual_tests {
-    use super::{consume_skip_memory, discovery_end_target_with, discovery_rows_version, discovery_shelf_height_for, discovery_virtual_row_target, hero_rendition, is_tv_nav_focus, nav_exit_returns_to_top, phone_layout_for, remembered_focus_scope, reveal_remembered_card, rotating_entry_index, row_entry_redirect, Card, DiscoveryShelf, Home, Shelf};
+    use super::{consume_skip_memory, discovery_end_target_with, discovery_rows_version, discovery_shelf_height_for, discovery_virtual_row_target, hero_url, is_tv_nav_focus, nav_exit_returns_to_top, phone_layout_for, remembered_focus_scope, reveal_remembered_card, rotating_entry_index, row_entry_redirect, Card, DiscoveryShelf, Home, Shelf};
 
     fn desc(page: usize, id: &str, count: usize) -> DiscoveryShelf {
         DiscoveryShelf {
@@ -4316,11 +4325,13 @@ mod discovery_virtual_tests {
     }
 
     #[test]
-    fn hero_rendition_uses_small_backdrop_on_phone() {
-        assert_eq!(hero_rendition(400.0, true), "w780");
-        assert_eq!(hero_rendition(1600.0, true), "w780");
-        assert_eq!(hero_rendition(1000.0, false), "w1280");
-        assert_eq!(hero_rendition(1600.0, false), "original");
+    fn hero_uses_small_backdrop_on_phone() {
+        assert!(hero_url("/a.jpg", 400.0, true).ends_with("/t/p/w780/a.jpg") && hero_url("/a.jpg", 1600.0, true).ends_with("/t/p/w780/a.jpg"));
+        let of = |px| { let url = crate::net::hero_at("/a.jpg", px); url[url.find("/t/p/").unwrap()..].to_string() };
+        assert_eq!(of(1000.0), "/t/p/w1280/a.jpg");
+        // The original is 3840 wide: no more of it is kept than the window shows.
+        assert_eq!(of(1600.0), "/t/p/original/a.jpg#1920");
+        assert_eq!(of(2560.0), "/t/p/original/a.jpg#2560");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read};
 
 const LIVE: &str = "get_live_streams";
 const HOUR: i64 = 3_600_000;
-pub(super) type Programme = (i64, i64, String);
+pub(super) use jasktv_engine::live::find::Programme;
 
 #[derive(Default)]
 pub(super) struct Guide {
@@ -22,11 +22,106 @@ struct Listing {
     lists: Vec<(PathBuf, SystemTime)>,
     guides: Vec<(PathBuf, SystemTime)>,
     guide_pending: bool,
-    stations: Vec<Value>,
+    stations: List,
     categories: HashMap<String, String>,
     schedules: Arc<HashMap<String, Vec<Programme>>>,
     aliases: HashMap<String, String>,
     normalized_aliases: HashMap<String, String>,
+}
+
+/// A playlist's channels, with all their words in one text. There are tens of thousands, of which a page shows a few: as JSON
+/// objects 58,000 of them took 170 MB, and take 9 MB so.
+#[derive(Default)]
+struct List {
+    text: String,
+    stations: Vec<Station>,
+}
+
+/// Where a word is in the text, and how long it is.
+type Word = (u32, u32);
+
+struct Station {
+    id: Word,
+    name: Word,
+    category: Word,
+    epg: Word,
+    logo: Word,
+    /// Where it plays from, in a list that says so (an M3U's address, a Stalker portal's command).
+    link: Word,
+    archive_days: u8,
+    adult: bool,
+}
+
+/// A field as providers send them: a word, a number for one, or nothing.
+#[derive(Default)]
+struct Loose(String);
+
+impl<'de> serde::Deserialize<'de> for Loose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Loose;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a word or a number") }
+            fn visit_str<E>(self, v: &str) -> Result<Loose, E> { Ok(Loose(v.to_string())) }
+            fn visit_string<E>(self, v: String) -> Result<Loose, E> { Ok(Loose(v)) }
+            fn visit_u64<E>(self, v: u64) -> Result<Loose, E> { Ok(Loose(v.to_string())) }
+            fn visit_i64<E>(self, v: i64) -> Result<Loose, E> { Ok(Loose(v.to_string())) }
+            fn visit_f64<E>(self, v: f64) -> Result<Loose, E> { Ok(Loose(v.to_string())) }
+            fn visit_bool<E>(self, _: bool) -> Result<Loose, E> { Ok(Loose::default()) }
+            fn visit_unit<E>(self) -> Result<Loose, E> { Ok(Loose::default()) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Loose, A::Error> { while a.next_element::<serde::de::IgnoredAny>()?.is_some() {} Ok(Loose::default()) }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Loose, A::Error> { while a.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {} Ok(Loose::default()) }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Sent {
+    stream_id: Loose,
+    name: Loose,
+    category_id: Loose,
+    epg_channel_id: Loose,
+    stream_icon: Loose,
+    is_adult: Loose,
+    tv_archive: Loose,
+    tv_archive_duration: Loose,
+    url: Loose,
+    cmd: Loose,
+}
+
+impl List {
+    fn read(path: Option<PathBuf>) -> List {
+        let Some(file) = path.and_then(|p| std::fs::File::open(p).ok()) else { return List::default() };
+        List::from_reader(BufReader::new(file)).unwrap_or_default()
+    }
+
+    /// One channel at a time, so that reading takes no more than what is kept.
+    fn from_reader(from: impl Read) -> Result<List, serde_json::Error> {
+        struct V(List, HashMap<String, Word>);
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = List;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a list of channels") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut a: A) -> Result<List, A::Error> {
+                while let Some(s) = a.next_element::<Sent>()? {
+                    let mut put = |w: &str| { let at = self.0.text.len() as u32; self.0.text.push_str(w); (at, w.len() as u32) };
+                    let category = *self.1.entry(s.category_id.0).or_insert_with_key(|c| put(c));
+                    let days = if s.tv_archive.0 == "1" { s.tv_archive_duration.0.parse::<i64>().unwrap_or(0).clamp(1, 30) as u8 } else { 0 };
+                    let logo = if s.stream_icon.0.starts_with("http") { put(&s.stream_icon.0) } else { (0, 0) };
+                    let link = put(if s.url.0.is_empty() { &s.cmd.0 } else { &s.url.0 });
+                    let station = Station { id: put(&s.stream_id.0), name: put(&s.name.0), epg: put(&s.epg_channel_id.0), category, logo, link, archive_days: days, adult: s.is_adult.0 == "1" };
+                    self.0.stations.push(station);
+                }
+                self.0.text.shrink_to_fit();
+                self.0.stations.shrink_to_fit();
+                Ok(self.0)
+            }
+        }
+        serde::Deserializer::deserialize_seq(&mut serde_json::Deserializer::from_reader(from), V(List::default(), HashMap::new()))
+    }
+
+    fn word(&self, (at, len): Word) -> &str { &self.text[at as usize..(at + len) as usize] }
 }
 
 fn rows(path: Option<PathBuf>) -> Vec<Value> {
@@ -58,7 +153,7 @@ impl Listing {
         let lists = versions(&paths);
         if lists != self.lists {
             self.lists = lists;
-            self.stations = rows(paths[0].clone());
+            self.stations = List::read(paths[0].clone());
             self.categories = rows(paths[1].clone())
                 .iter()
                 .map(|v| (text(&v["category_id"]), text(&v["category_name"])))
@@ -74,19 +169,19 @@ impl Listing {
             .filter(|(_, name)| name.to_uppercase().contains("ADULT") || is_hidden(name, hidden))
             .map(|(id, _)| id)
             .collect();
-        for v in &self.stations {
-            let id = text(&v["stream_id"]);
+        for s in &self.stations.stations {
+            let word = |w: Word| self.stations.word(w);
+            let id = word(s.id);
             let key = format!("{uid}|{id}");
             let mark = marks.get(&key).unwrap_or(&Value::Null);
-            let category = text(&v["category_id"]);
-            let adult = text(&v["is_adult"]) == "1";
-            if !playable(&id, xtream) || mark["h"] == true || adult || unseen.contains(&category) {
+            let category = word(s.category);
+            if !playable(id, xtream) || mark["h"] == true || s.adult || unseen.iter().any(|u| *u == category) {
                 continue;
             }
-            let category = self.categories.get(&category).cloned().unwrap_or_default();
-            let name = text(&v["name"]);
+            let category = self.categories.get(category).cloned().unwrap_or_default();
+            let name = word(s.name).to_string();
             // The provider's own id, then the guide that lists this very name (core's network guide does).
-            let mut guides = vec![text(&v["epg_channel_id"])];
+            let mut guides = vec![word(s.epg).to_string()];
             guides.extend(self.aliases.get(&name.to_lowercase()).cloned());
             guides.retain(|g| !g.is_empty());
             out.push(Row {
@@ -94,21 +189,24 @@ impl Listing {
                 name: mark["n"].as_str().map_or(name, str::to_string),
                 category,
                 guides,
-                logo: v["stream_icon"].as_str().filter(|s| s.starts_with("http")).map(str::to_string),
-                archive_days: if num(&v["tv_archive"]) == 1 { num(&v["tv_archive_duration"]).clamp(1, 30) as u32 } else { 0 },
+                logo: Some(word(s.logo)).filter(|l| !l.is_empty()).map(str::to_string),
+                archive_days: s.archive_days.into(),
             });
         }
     }
 
     fn read_guides(&mut self, paths: &[(PathBuf, SystemTime)]) {
         let mut schedules: HashMap<String, Vec<Programme>> = HashMap::new();
+        // A title is on many times a week and on many channels: 320,000 programmes had 57,000.
+        let mut titles: HashSet<Arc<str>> = HashSet::new();
         for (path, _) in paths {
             // Keep the provider's schedule when the supplementary guide has the same id.
             let mut programmes = HashMap::new();
-            if self.read_xml(path, &mut programmes).is_ok() {
+            if self.read_xml(path, &mut programmes, &mut titles).is_ok() {
                 for (id, mut list) in programmes {
                     list.sort_unstable();
                     list.dedup_by_key(|p| p.0);
+                    list.shrink_to_fit();
                     schedules.entry(id).or_insert(list);
                 }
             }
@@ -120,6 +218,7 @@ impl Listing {
         &mut self,
         path: &PathBuf,
         out: &mut HashMap<String, Vec<Programme>>,
+        titles: &mut HashSet<Arc<str>>,
     ) -> Result<(), quick_xml::Error> {
         let mut file = BufReader::new(std::fs::File::open(path)?);
         let input: Box<dyn Read> = if file.fill_buf()?.starts_with(&[31, 139]) {
@@ -169,11 +268,11 @@ impl Listing {
                     b"display-name" | b"title" => match field.take() {
                         Some(true) if !value.is_empty() => {
                             if let Some((id, start, end)) = programme.take() {
-                                out.entry(id).or_default().push((
-                                    start,
-                                    end,
-                                    std::mem::take(&mut value),
-                                ));
+                                let title = match titles.get(value.as_str()) {
+                                    Some(t) => t.clone(),
+                                    None => { let t: Arc<str> = value.as_str().into(); titles.insert(t.clone()); t }
+                                };
+                                out.entry(id).or_default().push((start, end, title));
                             }
                         }
                         Some(false) if !value.is_empty() => {
@@ -211,6 +310,14 @@ impl Listing {
 }
 
 impl Guide {
+    /// How many of each thing are held.
+    pub(super) fn weight(&self) -> Value {
+        let all = self.listings.lock().unwrap();
+        json!(all.values().map(|l| json!({ "stations": l.stations.stations.len(), "stationBytes": l.stations.text.len() + l.stations.stations.len() * std::mem::size_of::<Station>(), "schedules": l.schedules.len(), "programmes": l.schedules.values().map(Vec::len).sum::<usize>(),
+            "titleBytes": l.schedules.values().flatten().map(|p| p.2.len()).sum::<usize>(), "titles": l.schedules.values().flatten().map(|p| &*p.2).collect::<HashSet<_>>().len(),
+            "aliases": l.aliases.len(), "normalized": l.normalized_aliases.len() })).collect::<Vec<_>>())
+    }
+
     /// Return station lists immediately while a large guide is parsed on a background thread.
     /// Install the completed snapshot as one operation and keep previous programmes during refresh.
     fn refresh_guide(&self, core: &Core, source: &str, listing: &mut Listing) -> bool {
@@ -323,24 +430,27 @@ impl Guide {
             let listing = cache.entry(source.clone()).or_default();
             listing.refresh_lists(core, &source);
             guide_loading |= self.refresh_guide(core, &source, listing);
-            stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.is_empty();
+            stale |= core.provider.file(&source, LIVE).is_none() && !listing.stations.stations.is_empty();
             // Partial event-slot refreshes live in Deltas until the next full list.
             let changes = renamed(core, &source);
             let slots: HashMap<_, _> = changes.iter().map(|v| (text(&v["stream_id"]), v)).collect();
             let mut ids = HashMap::new();
-            for station in &listing.stations {
-                let id = text(&station["stream_id"]);
-                if !playable(&id, p["kind"] == "XTREAM") {
+            for station in &listing.stations.stations {
+                let word = |w: Word| listing.stations.word(w);
+                let id = word(station.id);
+                if !playable(id, p["kind"] == "XTREAM") {
                     continue;
                 }
-                let v = slots.get(&id).copied().unwrap_or(station);
+                let slot = slots.get(id);
+                // What the slot is called now, else what the list says.
+                let said = |field: &str, w: Word| slot.map_or_else(|| word(w).to_string(), |v| text(&v[field]));
                 let key = format!("{uid}|{id}");
                 let marks = channel_marks.get(&key).unwrap_or(&Value::Null);
                 if marks["h"] == true {
                     continue;
                 }
-                let name = text(&v["name"]);
-                let epg = text(&v["epg_channel_id"]);
+                let name = said("name", station.name);
+                let epg = said("epg_channel_id", station.epg);
                 let guide = listing
                     .schedules
                     .get_key_value(&epg)
@@ -367,12 +477,10 @@ impl Guide {
                 });
                 let category = listing
                     .categories
-                    .get(&text(&v["category_id"]))
+                    .get(&said("category_id", station.category))
                     .map(String::as_str)
                     .unwrap_or("Other");
-                let logo = v["stream_icon"]
-                    .as_str()
-                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+                let logo = Some(said("stream_icon", station.logo)).filter(|s| s.starts_with("https://") || s.starts_with("http://"));
                 let saved = saved_tv.get(&key);
                 channels.push(json!({"key":key,"name":marks["n"].as_str().or_else(|| saved.map(|(_, label)| label.as_str()).filter(|label| !label.is_empty())).unwrap_or(&name),"category":category,
                     "logo":logo,"favourite":marks["f"]==true,"saved_order":saved.map(|(order, _)| order),"schedule":schedule}));
@@ -486,20 +594,14 @@ impl Guide {
         out.into_iter().collect()
     }
 
-    /// One station's synthesised entry (an M3U direct URL, a Stalker's portal cmd), by stream id.
-    fn station(&self, source: &str, id: &str) -> Option<Value> {
+    /// Where a station plays from in a list that says so (an M3U's address, a Stalker portal's command), by stream id.
+    fn link(&self, source: &str, id: &str) -> Option<String> {
         let listings = self.listings.lock().unwrap();
         let listing = listings.get(source)?;
-        listing
-            .stations
-            .iter()
-            .find(|s| text_station(s) == id)
-            .cloned()
+        let list = &listing.stations;
+        let s = list.stations.iter().find(|s| list.word(s.id) == id)?;
+        Some(list.word(s.link)).filter(|l| !l.is_empty()).map(str::to_string)
     }
-}
-
-fn text_station(v: &Value) -> String {
-    v["stream_id"].as_str().unwrap_or("").to_string()
 }
 
 pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
@@ -526,17 +628,13 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
                 ))
             })?;
             let source = crate::provider::source_key(&kind, &copied.0, &copied.1);
-            let entry = core.api.live.station(&source, id)?;
+            let link = core.api.live.link(&source, id)?;
             if kind == "M3U" {
-                return entry["url"]
-                    .as_str()
-                    .filter(|u| !u.is_empty())
-                    .map(str::to_string);
+                return Some(link);
             }
-            let cmd = entry["cmd"].as_str().filter(|c| !c.is_empty())?;
             return core
                 .provider
-                .stalker_link(&copied.0, &copied.2, &copied.3, cmd);
+                .stalker_link(&copied.0, &copied.2, &copied.3, &link);
         }
     }
     let id = id.parse::<u64>().ok()?;
@@ -589,6 +687,24 @@ mod tests {
         assert!(!is_hidden("UK| NEWS ᴴᴰ", &[]));
     }
 
+    #[test]
+    fn a_list_is_read_whatever_way_its_provider_writes_it() {
+        let sent = r#"[{"num":1,"name":"UK| ONE","stream_id":7,"stream_icon":"http://a/l.png","epg_channel_id":null,"category_id":"3","is_adult":"0","tv_archive":1,"tv_archive_duration":"4","category_ids":[3]},
+            {"name":"Two","stream_id":"8","stream_icon":"","epg_channel_id":"two.uk","category_id":3,"is_adult":1,"tv_archive":0,"tv_archive_duration":0},
+            {"name":"Three","stream_id":"tvg:x","url":"http://m/3.ts","category_id":"4"},{"name":"Four","stream_id":"p1","cmd":"ffrt http://p/4","extra":{"a":[1]}}]"#;
+        let l = List::from_reader(sent.as_bytes()).unwrap();
+        let of = |n: usize| { let s = &l.stations[n]; [s.id, s.name, s.category, s.epg, s.logo, s.link].map(|w| l.word(w)) };
+        assert_eq!(of(0), ["7", "UK| ONE", "3", "", "http://a/l.png", ""]);
+        assert_eq!((of(1), l.stations[1].adult, l.stations[0].archive_days, l.stations[1].archive_days), (["8", "Two", "3", "two.uk", "", ""], true, 4, 0));
+        assert_eq!((of(2)[5], of(3)[5], of(3)[2]), ("http://m/3.ts", "ffrt http://p/4", ""));
+        assert!(List::from_reader(&b"{\"user_info\":1}"[..]).is_err() && List::from_reader(&b"[]"[..]).unwrap().stations.is_empty());
+        // The rows made of it, as the channels are sorted from.
+        let listing = Listing { stations: l, categories: HashMap::from([("3".to_string(), "UK| NEWS".to_string())]), ..Default::default() };
+        let mut out = Vec::new();
+        listing.rows("p", false, &HashMap::new(), &[], &mut out);
+        assert_eq!(out.iter().map(|r| (r.id.as_str(), r.category.as_str(), r.archive_days)).collect::<Vec<_>>(), [("p|7", "UK| NEWS", 4), ("p|tvg:x", "", 0), ("p|p1", "", 0)]);
+    }
+
     /// `JASKTV_LIVE=<provider folder>:<guide.xml.gz>:<catalogue.json> cargo test --release -- --ignored whats_on`:
     /// what is on now in real lists and guides, for regions the account needn't have picked.
     #[test]
@@ -599,7 +715,7 @@ mod tests {
         let [dir, guide, known] = given.split(':').map(PathBuf::from).collect::<Vec<_>>().try_into().unwrap();
         let t = std::time::Instant::now();
         let mut l = Listing {
-            stations: rows(Some(dir.join("get_live_streams.json"))),
+            stations: List::read(Some(dir.join("get_live_streams.json"))),
             categories: rows(Some(dir.join("get_live_categories.json")))
                 .iter()
                 .map(|v| (text(&v["category_id"]), text(&v["category_name"])))

@@ -830,19 +830,19 @@ fn tv_page(shown: &Shown, homes: &[String], mine: &[(usize, String)], index: Opt
     let nights: Vec<(&String, u32, Vec<Night>)> = homes.iter().filter_map(|r| last_night(shown, r, &lead)).collect();
     let loops: Vec<(String, &LiveChannel)> = all.loops.iter().map(|c| (loop_name(&c.name), c)).collect();
     let ahead = |i: usize| shown.programmes(i).iter().take_while(move |p| p.0 < now + 7 * HOUR);
-    let titles = lead.iter().map(|l| l.0).chain(mains.iter().copied()).chain(lists.iter().flatten().copied()).flat_map(ahead).map(|p| p.2.as_str());
+    let titles = lead.iter().map(|l| l.0).chain(mains.iter().copied()).chain(lists.iter().flatten().copied()).flat_map(ahead).map(|p| &*p.2);
     let titles = titles
-        .chain(films.iter().map(|f| f.1 .2.as_str()))
-        .chain(nights.iter().flat_map(|n| &n.2).map(|n| n.programme.2.as_str()))
+        .chain(films.iter().map(|f| &*f.1 .2))
+        .chain(nights.iter().flat_map(|n| &n.2).map(|n| &*n.programme.2))
         .chain(loops.iter().map(|l| l.0.as_str()));
     let known = look_up(index, titles);
 
     // Good films elsewhere, the latest to start first.
-    let rating = |p: &Programme| known.get(p.2.as_str()).and_then(|a| a.0.as_ref()?["rating"].as_f64()).unwrap_or(0.0);
+    let rating = |p: &Programme| known.get(&*p.2).and_then(|a| a.0.as_ref()?["rating"].as_f64()).unwrap_or(0.0);
     let mut films: Vec<_> = films.into_iter().filter(|(_, p)| rating(p) >= 7.0).collect();
     films.sort_by_key(|(_, p)| std::cmp::Reverse(p.0));
     let mut told = HashSet::new();
-    films.retain(|(_, p)| told.insert(p.2.as_str()));
+    films.retain(|(_, p)| told.insert(&*p.2));
     films.truncate(LIST);
 
     // Each channel once, whichever lists it is in.
@@ -852,8 +852,8 @@ fn tv_page(shown: &Shown, homes: &[String], mine: &[(usize, String)], index: Opt
     let mut place = |i: usize, first: Option<&str>| {
         *at.entry(i).or_insert_with(|| {
             for p in ahead(i) {
-                if let Some(a) = known.get(p.2.as_str()).filter(|_| !art.contains_key(&p.2)) {
-                    art.insert(p.2.clone(), json!(a));
+                if let Some(a) = known.get(&*p.2).filter(|_| !art.contains_key(&*p.2)) {
+                    art.insert(p.2.to_string(), json!(a));
                 }
             }
             cards.push(shown.card(i, first));
@@ -871,7 +871,7 @@ fn tv_page(shown: &Shown, homes: &[String], mine: &[(usize, String)], index: Opt
             .iter()
             .map(|n| {
                 let p = n.programme;
-                let info = known.get(p.2.as_str()).and_then(|(film, show)| film.as_ref().filter(|_| p.1 - p.0 >= FILM).or(show.as_ref()));
+                let info = known.get(&*p.2).and_then(|(film, show)| film.as_ref().filter(|_| p.1 - p.0 >= FILM).or(show.as_ref()));
                 let info = info.unwrap_or(&Value::Null);
                 ((info["backdrop"].is_null(), n.rank, p.0), json!({
                     "title": bare_title(&p.2).0, "start": p.0, "end": p.1, "channel": shown.name(n.channel),
