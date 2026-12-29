@@ -36,6 +36,7 @@ mod files;
 mod jellyfin;
 mod live;
 mod live_look;
+mod live_made;
 mod live_pages;
 pub(crate) mod manage;
 mod remote_media;

@@ -120,21 +120,27 @@ fn is_list(url: &str) -> bool {
     url.split('?').next().is_some_and(|p| p.ends_with(".m3u8"))
 }
 
-/// Reads up to `most` bytes, for a few seconds: how many there were, and whether that was all of it.
-fn some_of(r: ureq::Response, most: usize) -> (usize, bool) {
+/// Reads up to `most` bytes, for a few seconds: how many there were, and whether that was all of it. `head`: the first.
+fn some_of(r: ureq::Response, most: usize, head: &mut Vec<u8>) -> (usize, bool) {
     let (mut from, mut buf, mut n, end) = (r.into_reader(), [0u8; 16 * 1024], 0, Instant::now() + Duration::from_secs(4));
     while n < most && Instant::now() < end {
         match std::io::Read::read(&mut from, &mut buf) {
             Ok(0) => return (n, true),
-            Ok(k) => n += k,
+            Ok(k) => {
+                if n < 16 * 1024 {
+                    head.extend_from_slice(&buf[..k]);
+                }
+                n += k;
+            }
             Err(_) => break,
         }
     }
     (n, false)
 }
 
-/// The whole look: whether the stream is sent, and whether its picture moves.
-fn look(url: &str, agent: &str) -> Found {
+/// The whole look: whether the stream is sent, and whether its picture moves. `made`: what it's made of, from the piece
+/// that is read for that.
+fn look(url: &str, agent: &str, made: &mut String) -> Found {
     let (part, long) = if is_list(url) {
         match glance(url, agent) {
             (Found::On(_), Some(p)) => p,
@@ -154,7 +160,9 @@ fn look(url: &str, agent: &str) -> Found {
     }
     // Its size says how much moves in it. Where the server doesn't say, as much is read as a still picture never has.
     let most = if size.is_some() || long <= 0.5 { 32 * 1024 } else { (f64::from(STILL) * 125.0 * long.min(12.0)) as usize + 1 };
-    let (read, all) = some_of(r, most);
+    let mut head = Vec::new();
+    let (read, all) = some_of(r, most, &mut head);
+    *made = super::live_made::made(&head).unwrap_or_default();
     if read < 8 * 1024 {
         return Found::Nothing;
     }
@@ -197,14 +205,16 @@ pub(super) fn tour(core: &Core, games: Vec<Vec<String>>) {
                 let Some(lease) = (left > 0).then(|| background(&core, &login, Kind::Look, Duration::ZERO)).flatten() else { break 'all };
                 left -= 1;
                 let Some(url) = live::direct(&core, &full) else { continue };
-                let found = look(&url, &agent_of(&core, &key));
+                let mut made = String::new();
+                let found = look(&url, &agent_of(&core, &key), &mut made);
                 // Someone pressed play meanwhile: whatever was seen may be the provider turning one of the two away.
                 if !lease.ok() {
                     break 'all;
                 }
                 drop(lease);
-                live_pages::found(&core, &key, found);
-                if !found.dead() {
+                live_pages::found(&core, &key, found, &made);
+                // On, and not to be played here: one that is may still be found.
+                if !found.dead() && live_pages::looked(&core, &key) != Some(false) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -225,7 +235,7 @@ pub(super) fn empty(core: &Core, key: &str, url: &str) -> bool {
     }
     let found = glance(url, &agent_of(core, key)).0;
     if found.dead() {
-        live_pages::found(core, key, found);
+        live_pages::found(core, key, found, "");
     }
     found.dead()
 }
@@ -281,7 +291,7 @@ mod tests {
                 let _ = r.respond(tiny_http::Response::from_data(body).with_chunked_threshold(whole).with_status_code(code));
             }
         });
-        let at = |p: &str| look(&format!("{base}{p}"), "");
+        let at = |p: &str| look(&format!("{base}{p}"), "", &mut String::new());
         assert!(matches!(at("/game.m3u8"), Found::On(_)));
         assert_eq!(at("/clip.m3u8"), Found::Clip);
         assert_eq!(at("/black.m3u8"), Found::Still(80));
