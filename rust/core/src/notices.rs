@@ -107,7 +107,12 @@ pub(crate) fn put(base: &Path, mut plan: Plan, now: i64) {
         plan.entries = entries(&plan, &events(base, &plan, now), now);
         write(base, &plan)
     };
-    if changed { if let Some(tell) = TOLD.get() { tell(); } }
+    if changed { tell(); }
+}
+
+/// Has the phone look at the file.
+pub(crate) fn tell() {
+    if let Some(tell) = TOLD.get() { tell(); }
 }
 
 /// Reads the schedules the plan needs again, those whose copies are old, and works the times out anew. Whether anything is
@@ -187,10 +192,9 @@ fn entries(plan: &Plan, events: &[SportEvent], now: i64) -> Vec<Entry> {
     for r in &plan.reminders {
         if is_programme(&r.id) {
             if !plan.wants.programmes { continue; }
-            let channel = r.id.rsplit_once('|').map_or("", |(c, _)| c);
             out.push(Entry {
                 id: format!("programme|{}", r.id), kind: "programme".into(), at: r.at, day: None, until: r.at + 30 * MINUTE,
-                title: r.title.clone(), text: "Starting now".into(), open: format!("channel/{}", enc(channel)),
+                title: r.title.clone(), text: "Starting now".into(), open: format!("channel/{}/{}", r.keys.first().map(|k| enc(k)).unwrap_or_default(), enc(&r.title)),
             });
         } else if plan.wants.games {
             // As its schedule has it now. A start that only gives the day says nothing of the hour.

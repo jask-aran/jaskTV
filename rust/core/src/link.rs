@@ -1836,6 +1836,7 @@ impl Link {
         synced.pending = pending;
         drop(synced);
         self.save_synced();
+        crate::notices::look();
     }
 
     /// Uploads what was written while signed out, once signed in. The account's records were caught up first
@@ -1959,6 +1960,7 @@ impl Link {
         let done = if id == "main" { std::fs::remove_file(&at).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) } else { std::fs::write(&at, id) };
         if let Err(e) = done { eprintln!("profiles: not kept for the next start: {e}"); }
         crate::notices::look();
+        crate::typing::on(&self.profile());
     }
 
     /// Drops everything a deleted profile had, here at once and then in the account.

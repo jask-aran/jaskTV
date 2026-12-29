@@ -46,6 +46,7 @@ pub use share::{act, glance, share};
 mod skips;
 mod torrent;
 mod torrents;
+pub mod typing;
 mod tv;
 pub use library::{on_saving, Saved, Saving};
 pub use tv::{offer_screens, on_feeding, screen_page, set_sound_maker, stop_feeding, toggle_feeding, Feeding, Maker as SoundMaker};

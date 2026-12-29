@@ -51,7 +51,7 @@ fn another_profile_leaves_nothing_of_the_last_ones() {
     let dir = folder("switch");
     let of = |profile: &str, id: &str| Plan { profile: profile.into(), wants: all(), reminders: vec![Reminder { id: id.into(), title: id.into(), at: NOW + HOUR, keys: vec![] }], ..Default::default() };
     put(&dir, of("sam", "bbc one|1798635600000"), NOW);
-    assert_eq!((read(&dir).entries[0].kind.as_str(), read(&dir).entries[0].open.as_str()), ("programme", "channel/bbc%20one"));
+    assert_eq!((read(&dir).entries[0].kind.as_str(), read(&dir).entries[0].open.as_str()), ("programme", "channel//bbc%20one%7C1798635600000"));
     put(&dir, of("alex", "itv|1798635600000"), NOW);
     let now = read(&dir);
     assert_eq!((now.profile.as_str(), now.entries.len(), now.entries[0].title.as_str()), ("alex", 1, "itv|1798635600000"));

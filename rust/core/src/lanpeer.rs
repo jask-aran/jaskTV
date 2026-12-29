@@ -446,6 +446,11 @@ impl LanPeer {
         for (id, p) in crate::logins::far() {
             if !linked.contains(&id) { presence.insert(id, p); }
         }
+        for (id, name, entry) in crate::relay::texts() {
+            if linked.contains(&id) { continue; }
+            let p = presence.entry(id).or_insert_with(|| json!({ "name": name }));
+            (p["textEntry"], p["received"]) = (entry, json!(now()));
+        }
         let who = self.link.profile();
         for p in presence.values_mut().filter(|p| p["who"].is_object()) { p["mine"] = json!(p["who"]["id"] == who.as_str()); }
         let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
@@ -973,6 +978,7 @@ impl LanPeer {
                 if let Some(heard) = self.heard.get() {
                     heard(&device, &p);
                 }
+                crate::typing::heard(&self.link.profile(), &device, &p);
                 self.presence.lock().unwrap().insert(device.clone(), p);
             }
             if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
@@ -998,6 +1004,7 @@ impl LanPeer {
         let closed = !writers.contains_key(&device);
         drop(writers);
         if closed {
+            crate::typing::gone(&self.link.profile(), &device);
             crate::logins::link_closed(&device);
         }
         if server {

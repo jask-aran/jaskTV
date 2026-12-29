@@ -1488,7 +1488,8 @@ impl Api {
                                 }
                             } else if let Some(answer) = core.tv.command(id, &c) {
                                 answer
-                            } else if core.lan.command(id, c) {
+                            // Text for a TV's box goes over the account server too, sealed: nothing else does but a stop.
+                            } else if core.lan.command(id, c.clone()) || (c["type"] == "text" && crate::relay::send_text(core, id, &c)) {
                                 (200, json!({ "sent": true }))
                             } else {
                                 (

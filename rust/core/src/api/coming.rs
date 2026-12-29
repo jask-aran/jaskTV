@@ -18,6 +18,8 @@ pub(crate) fn run(core: Arc<Core>) {
     if !notices::wanted() { return; }
     let base = crate::base_dir();
     let mut asked: Option<(String, Vec<(i64, String)>, Instant)> = None;
+    // Whatever the file says, once: an app that was force-stopped has lost its alarms.
+    notices::tell();
     loop {
         let now = now_ms();
         let profile = core.link.profile();
@@ -86,7 +88,7 @@ fn coming(tmdb: i64, name: &str, details: &Value, next: &Value, here: impl Fn(i6
     let entry = |what: String, at: i64, day: Option<String>, text: String| {
         let last = day.as_deref().and_then(noon).unwrap_or(at).max(at);
         (last < now + AHEAD).then(|| Entry {
-            id: format!("episode|{tmdb}|{what}"), kind: "episode".into(), at, day, until: last + 2 * DAY_MS, title: name.into(), text, open: format!("show/{tmdb}"),
+            id: format!("episode|{tmdb}|{what}"), kind: "episode".into(), at, day, until: last + 2 * DAY_MS, title: name.into(), text, open: format!("show/{tmdb}/{}", crate::search::enc(name)),
         })
     };
     if let Some(at) = next["at"].as_i64().map(|s| s * 1000).filter(|at| *at > now - DAY_MS) {
@@ -124,7 +126,7 @@ mod tests {
         assert_eq!(noon("2026-12-30"), Some(NOW));
         let show = json!({ "name": "A Show", "origin_country": ["GB"], "next_episode_to_air": { "season_number": 2, "episode_number": 5, "air_date": "2026-12-31" } });
         let e = coming(9, "", &show, &Value::Null, |_, _| false, NOW).unwrap();
-        assert_eq!((e.id.as_str(), e.day.as_deref(), e.at, e.text.as_str(), e.open.as_str()), ("episode|9|2|5", Some("2026-12-31"), NOW + DAY_MS, "New episode, S2 E5", "show/9"));
+        assert_eq!((e.id.as_str(), e.day.as_deref(), e.at, e.text.as_str(), e.open.as_str()), ("episode|9|2|5", Some("2026-12-31"), NOW + DAY_MS, "New episode, S2 E5", "show/9/A%20Show"));
         // In the catalogue already: said now, under the same name, so not a second time that evening.
         let ready = coming(9, "", &show, &Value::Null, |s, n| (s, n) == (2, 5), NOW).unwrap();
         assert_eq!((ready.id, ready.at, ready.day, ready.text.as_str()), (e.id, NOW, None, "S2 E5 is ready to watch"));
