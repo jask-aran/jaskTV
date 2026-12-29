@@ -585,12 +585,17 @@ impl Index {
     /// What someone typed, among every film and show of every source: the likeliest first, a title once. Every title's name
     /// is read for it (`names`), a piece at a time, and nothing is kept.
     pub fn find(&self, owned: &Arc<Vec<Owned>>, typed: &str, limit: usize) -> Vec<(bool, Entry)> {
+        self.weigh(owned, typed, limit).into_iter().map(|(show, e, _)| (show, e)).collect()
+    }
+
+    /// The same, with what each title counts for besides how well its name fits: the same whatever is typed.
+    pub fn weigh(&self, owned: &Arc<Vec<Owned>>, typed: &str, limit: usize) -> Vec<(bool, Entry, f64)> {
         /// Of a very short word there are thousands. More than this aren't told apart by how many copies they have.
         const WEIGHED: usize = 6000;
         /// With nothing that fits at least this well as it's written, a word may have been a slip.
         const SURE: f64 = 45.0;
         let Some(q) = Query::new(typed) else { return Vec::new() };
-        struct Hit { score: f64, show: bool, own: bool, n: i64, many: i64 }
+        struct Hit { score: f64, weight: f64, show: bool, own: bool, n: i64, many: i64 }
         self.ask(|db| {
             self.pair(db, owned)?;
             let paired = self.paired.lock().unwrap();
@@ -603,7 +608,7 @@ impl Index {
                     let Some(fit) = std::str::from_utf8(k.line).ok().and_then(|line| q.fits(line, k.year, close, &mut room)) else { return };
                     // Between names that fit alike, the better liked. Without votes a rating says little, so it's little.
                     let liked = k.rating.map_or(-2.0, |r| (r - 6.0).clamp(-3.0, 3.0));
-                    hits.push(Hit { score: f64::from(fit) + liked, own, show: k.show, n: k.id, many: k.many });
+                    hits.push(Hit { score: f64::from(fit) + liked, weight: liked, own, show: k.show, n: k.id, many: k.many });
                 });
                 let mut st = db.prepare_cached("SELECT names FROM names")?;
                 let mut rows = st.query([])?;
@@ -625,13 +630,15 @@ impl Index {
             best(&mut hits, WEIGHED);
             // Many copies of what many people watch. Your own you chose to have.
             for h in &mut hits {
-                h.score += 6.0 * (1.0 + h.many as f64).log2() + if h.own || paired.titles.contains(&(h.show, h.n)) { 8.0 } else { 0.0 };
+                let more = 6.0 * (1.0 + h.many as f64).log2() + if h.own || paired.titles.contains(&(h.show, h.n)) { 8.0 } else { 0.0 };
+                h.score += more;
+                h.weight += more;
             }
             best(&mut hits, limit);
             let mut title = db.prepare_cached(&format!("SELECT {INFO}, quality, added, EXISTS (SELECT 1 FROM pairs p WHERE p.show = titles.show AND p.id = titles.id) FROM titles WHERE show = ? AND id = ?"))?;
             hits.into_iter().map(|h| Ok((h.show, if h.own { Entry::Owned(h.n as usize) } else {
                 title.query_row(params![h.show, h.n], |r| Ok(Entry::Listed { info: info_of(r)?, quality: r.get(13)?, added: r.get(14)?, owned: r.get(15)? }))?
-            }))).collect()
+            }, h.weight))).collect()
         }).unwrap_or_default()
     }
 

@@ -1,5 +1,8 @@
 //! One search over everything there is to watch, whatever page it's asked from:
 //!
+//!  - `GET /api/search/titles?q=`: films and shows alone, which take a few milliseconds and wait for nothing else, and in
+//!    which order the kinds are to be shown once the others are there. `weights`: what each title counts for besides its
+//!    name, so that whoever shows them can put them in order for the next letter before this has answered again.
 //!  - `GET /api/search/all?q=`: films and shows, games and channels, each the likeliest first, and in which order the kinds
 //!    are to be shown.
 //!  - `GET /api/search/people?q=`: people TMDB knows. Asked apart, as it's over the internet and the rest is here.
@@ -30,13 +33,30 @@ fn fitting<T>(all: &[T], guess: bool, score: impl Fn(&T, bool) -> Option<i32>) -
     if found.is_empty() && guess { look(true) } else { found }
 }
 
+/// The games Live TV last found.
+fn on_offer(held: &Option<std::sync::Arc<Value>>) -> &[Value] {
+    held.as_ref().and_then(|v| v["listings"].as_array()).map_or(&[], Vec::as_slice)
+}
+
+pub(super) fn titles(core: &Core, ix: &super::Index, typed: &str) -> Value {
+    let Some(q) = Query::new(typed) else { return json!({"titles": [], "order": [], "weights": []}) };
+    let (titles, weights) = super::search_here(core, ix, typed.trim());
+    let written = titles.first().and_then(|t| t["title"].as_str()).and_then(|t| best(&q, [t], false));
+    // Where nothing fits as written the others are guessed at as well, which takes them longer: `all` says.
+    let order = written.map_or_else(Vec::new, |fit| {
+        let held = core.api.whats_on.held(core);
+        order(fit, games(&q, false, on_offer(&held)).1, live_pages::fit(core, &q))
+    });
+    json!({"titles": titles, "weights": weights, "order": order, "guessed": written.is_none()})
+}
+
 pub(super) fn all(core: &Core, titles: Value, typed: &str) -> Value {
     let Some(q) = Query::new(typed) else { return json!({"titles": [], "games": [], "channels": [], "order": []}) };
     let first = titles.as_array().and_then(|t| t.first()).and_then(|t| t["title"].as_str());
     let written = first.and_then(|t| best(&q, [t], false));
     // With a film or show of that name, the word wasn't a slip.
     let guess = written.is_none();
-    let (games, game_fit) = games(&q, guess, core.api.whats_on.held(core).as_ref().and_then(|v| v["listings"].as_array()).map_or(&[], Vec::as_slice));
+    let (games, game_fit) = games(&q, guess, on_offer(&core.api.whats_on.held(core)));
     let (channels, channel_fit) = live_pages::find(core, &q, guess, CHANNELS);
     let title_fit = written.or_else(|| first.and_then(|t| best(&q, [t], true))).unwrap_or(0);
     // The channels are sorted the first time anything asks for them, which takes a few seconds.

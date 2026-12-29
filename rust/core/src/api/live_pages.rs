@@ -771,6 +771,19 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     })
 }
 
+/// How well the best channel's name fits, as [`find`] says it, without its guides: a look at the names alone.
+pub(super) fn fit(core: &Core, q: &jasktv_engine::search::Query) -> i32 {
+    let Some(all) = core.api.whats_on.channels() else { return 0 };
+    best_name(&all, q)
+}
+
+fn best_name(all: &Channels, q: &jasktv_engine::search::Query) -> i32 {
+    all.channels.iter().enumerate().filter(|(_, c)| c.side_feed.is_none()).filter_map(|(i, c)| {
+        let shown = match all.lineup.place(i) { Some((_, _, false)) => return None, Some((_, e, true)) => e.name, None => &c.name };
+        q.score(shown, None).max(q.score(&c.name, None))
+    }).max().unwrap_or(0)
+}
+
 /// Channels by name, and those with a programme of that name on now, the viewer's countries' first. And how well the best
 /// name fits. None until the list is sorted, which this starts.
 pub(super) fn find(core: &Core, q: &jasktv_engine::search::Query, guess: bool, most: usize) -> (Vec<Value>, i32) {
@@ -1350,6 +1363,17 @@ mod tests {
 
     fn went(good: f32, bad: f32) -> Seen {
         Seen { ok: good > 0.0, good, bad, at: 1000, ..Default::default() }
+    }
+
+    /// What decides whether channels go over the films and shows: the best name's fit, a version's by the name it's shown by.
+    #[test]
+    fn a_channels_name_is_weighed_without_its_guide() {
+        use jasktv_engine::live::channels::{build, Row};
+        let row = |name: &str, category: &str| Row { id: name.into(), name: name.into(), category: category.into(), ..Default::default() };
+        let all = build(&[row("US: ESPN HD", "US| SPORTS"), row("US: ESPN 2 HD", "US| SPORTS"), row("UK: BBC ONE WALES", "UK| ENTERTAINMENT"), row("UK: BBC 1 HD", "UK| ENTERTAINMENT")], &Default::default());
+        let fit = |typed: &str| best_name(&all, &jasktv_engine::search::Query::new(typed).unwrap());
+        assert_eq!((fit("espn"), fit("bbc one"), fit("the bear")), (90, 90, 0));
+        assert!(fit("esp") > 0 && fit("esp") < 75);
     }
 
     /// An evening's NBA: PASS had a clip of nothing on two streams, and the other group the game.
