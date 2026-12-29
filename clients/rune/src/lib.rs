@@ -275,6 +275,9 @@ pub struct Play {
     pub waits: Option<in_use::Waiting>,
     /// When (poll clock) it last did.
     pub refused_at: f64,
+    /// A live stream that is open but not playing, since when; and whether this one ever did.
+    pub stuck_at: Option<f64>,
+    pub has_played: bool,
     pub player: Option<Player>,
     pub item: Playing,
     pub queue: Vec<Playing>,
@@ -6818,7 +6821,7 @@ impl State {
         #[cfg(engine)]
         let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
-            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, item, queue, offset: start, duration: 0.0,
+            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, item, queue, offset: start, duration: 0.0,
             saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
@@ -7179,6 +7182,12 @@ const MOST_COPIES: u32 = 8;
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct OpenedCopy { copy: Option<String>, note: Option<String> }
+
+/// How long (s) a live stream may stand still before it is opened again, and one that never played before it is given up.
+#[cfg(engine)]
+const STUCK: f64 = 25.0;
+#[cfg(engine)]
+const NEVER_BEGAN: f64 = 10.0;
 
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }
@@ -8493,6 +8502,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let t = v.time();
                 // It caught up with what there is: live is that much later from here on.
                 let dry = v.stalled() && v.held().is_none_or(|(_, to)| t > to - 5.0);
+                if v.playing() { p.has_played = true; }
+                p.stuck_at = if p.opened && v.stalled() { p.stuck_at.or(Some(now)) } else { None };
                 if !p.opened { p.lead = f64::NEG_INFINITY; } else if dry { p.lead = t - now; } else if v.playing() { p.lead = p.lead.max(t - now); }
             }
             // Drawn again then, even with the controls hidden: the ring and the black behind it have to go.
@@ -8560,10 +8571,15 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             let why = v.failed().or_else(|| (v.open_timed_out() && now - p.refused_at > 20.0).then(|| "5XX: open timed out".to_string()));
+            // Open, with a picture even, and still nothing plays: another one, or this one anew when it did before.
+            let stuck = p.stuck_at.is_some_and(|at| now - at > if p.has_played { STUCK } else { NEVER_BEGAN });
+            let why = why.or_else(|| stuck.then(|| "it stopped coming".to_string()));
+            if stuck { (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
             if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
                 let at = p.checkpoint;
-                let was_playing = v.playing();
+                // Standing still isn’t paused: it plays again once it is back.
+                let was_playing = v.playing() || stuck;
                 let was_opened = p.opened;
                 // ExoPlayer cannot play this stream at all (unsupported container/manifest/
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.

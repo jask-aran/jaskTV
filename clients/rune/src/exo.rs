@@ -557,7 +557,11 @@ fn rate_step(s: &Snapshot, ready: u32) -> RateStep {
     // The declared one is this file's own from the moment it is there; the measured one from its first picture.
     let milli = if s.declared_fps_milli > 0 { s.declared_fps_milli } else if s.first_frame { s.fps_milli } else { 0 };
     if milli > 0 { return snap_fps(milli as f64 / 1000.0).map_or(RateStep::GiveUp, RateStep::Known); }
-    if s.state != 3 { return if s.state == 4 { RateStep::GiveUp } else { RateStep::Loading }; }
+    if s.state == 4 { return RateStep::GiveUp; }
+    // Held paused, a stream whose Dolby sound goes to the TV as it is may never say that it is ready: a picture and three
+    // seconds after it are enough. (Two that waited for each other showed a ring for good.)
+    let enough = s.first_frame && s.buf_ms - s.pos_ms >= 3_000;
+    if s.state != 3 && !enough { return RateStep::Loading; }
     // Sound alone, or four seconds of playing with nothing to go on: leave the display as it is.
     if (s.video_w == 0 && s.video_codec.is_empty()) || ready >= 90 { return RateStep::GiveUp; }
     RateStep::Ready { play: ready >= 10 }
@@ -805,6 +809,12 @@ mod tests {
         assert_eq!(rate_step(&shot(3, true, 0, 0), 10), RateStep::Ready { play: true });
         assert_eq!(rate_step(&shot(3, true, 25_010, 0), 40), RateStep::Known(25.0));
         assert_eq!(rate_step(&shot(3, true, 0, 0), 90), RateStep::GiveUp);
+        // Never ready, though there is a picture and enough after it: as if it were.
+        let held = |ahead: i64| Snapshot { pos_ms: 40_320, buf_ms: 40_320 + ahead, ..shot(2, true, 0, 0) };
+        assert_eq!(rate_step(&held(1_000), 0), RateStep::Loading);
+        assert_eq!(rate_step(&held(19_200), 0), RateStep::Ready { play: false });
+        assert_eq!(rate_step(&held(19_200), 10), RateStep::Ready { play: true });
+        assert_eq!(rate_step(&held(19_200), 90), RateStep::GiveUp);
         // Another file's measured rate, before this one's first picture.
         assert_eq!(rate_step(&shot(2, false, 25_000, 0), 0), RateStep::Loading);
         // Sound alone, and a file that failed.

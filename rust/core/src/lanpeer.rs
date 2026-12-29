@@ -47,6 +47,7 @@ pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
 }
 
 pub fn set_presence(playing: Value) {
+    crate::skips::note_front(playing["remote"] == true);
     let far = crate::relay::differs(&LOCAL.lock().unwrap(), &playing);
     *LOCAL.lock().unwrap() = playing;
     CHANGED.notify_all();

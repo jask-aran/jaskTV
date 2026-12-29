@@ -80,8 +80,9 @@ pub fn playback_wanted() -> bool {
     now.saturating_sub(last) < 120_000
 }
 
-/// How long the account's devices have been quiet before anything is read in the background again.
-const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long every device of the account, this one too, has been idle before anything is read in the background: the
+/// provider goes on counting such a read for about five minutes after, and may refuse whoever comes back meanwhile.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 static DEVICE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// Another device of the account has its app in front, or plays (its presence, lanpeer.rs): the playlist's one stream
@@ -91,8 +92,36 @@ pub fn note_device() {
     crate::api::gate::GATE.played();
 }
 
-/// Whether reading in the background waits: something plays here, or a device is in use or was minutes ago.
+/// This device's own app came to the front, or left it.
+static IN_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn note_front(front: bool) {
+    let was = IN_FRONT.swap(front, std::sync::atomic::Ordering::SeqCst);
+    if front || was { note_device(); }
+}
+
+/// How long nobody has touched this computer: its app can stay in front on one that everyone has left. A phone or TV
+/// goes to sleep by itself.
+fn untouched() -> std::time::Duration {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct LastInput { size: u32, time: u32 }
+        #[link(name = "user32")]
+        extern "system" { fn GetLastInputInfo(info: *mut LastInput) -> i32; }
+        #[link(name = "kernel32")]
+        extern "system" { fn GetTickCount() -> u32; }
+        let mut last = LastInput { size: 8, time: 0 };
+        // SAFETY: it fills in the one number, of a struct that says its size.
+        if unsafe { GetLastInputInfo(&mut last) } != 0 {
+            return std::time::Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(last.time)));
+        }
+    }
+    std::time::Duration::ZERO
+}
+
+/// Whether reading in the background waits: something plays here, or a device is in use or was a while ago.
 pub fn idle_rests() -> bool {
+    if IN_FRONT.load(std::sync::atomic::Ordering::SeqCst) && untouched() < QUIET { return true; }
     playback_wanted() || DEVICE_AT.lock().unwrap().is_some_and(|at| at.elapsed() < QUIET)
 }
 
