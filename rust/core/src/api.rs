@@ -11,7 +11,8 @@
 //!    POST /api/devices/<id>/command: a remote command for one of them (the app's RemoteCommand JSON).
 //!  - GET  /api/search?q=: films and shows by name. /api/search/titles, /all and /people: everything, in turn (find.rs).
 //!  - GET  /api/title/<movie|show>/<tmdb id>: TMDB's details (logo, cast, age rating, More like this) and what can be
-//!    played (provider copies, provider episodes, your own files), each with its saved position.
+//!    played (provider copies, provider episodes, your own files), each with its saved position. With now=1, at once, what
+//!    is known here: "coming" says what else a page asked for without it will have ("details", "files").
 //!  - GET  /api/anime/<movie|show>/<tmdb id>: what AniList adds to an anime's page: its parts in order, the next episode,
 //!    its names, studio and score (anime/page.rs). Asked for once the page is up.
 //!  - GET  /api/season/<tmdb id>/<n>: TMDB's episode guide for a show nothing can play.
@@ -1504,7 +1505,8 @@ impl Api {
                 }
             }
         }
-        if body.is_none() && self.settling(core) {
+        let now = matches!(parts, ["title", ..]) && query.contains_key("now");
+        if body.is_none() && !now && self.settling(core) {
             if let Some(v) = Self::from_server(core, parts, query).or_else(|| Self::from_device(core, parts)) {
                 return Some((200, v));
             }
@@ -1562,7 +1564,14 @@ impl Api {
             ["search", "titles"] => (200, find::titles(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["search", "named"] => (200, find::named(core, &ix, query.get("q").map(String::as_str).unwrap_or(""))),
             ["title", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
-                Ok(id) => (200, self.title(core, &ix, *kind == "show", id, policy)),
+                Ok(id) => {
+                    let mut page = self.title(core, &ix, *kind == "show", id, policy, !now);
+                    // The library isn't whole yet, so what it lacks may only be on its way.
+                    if now && self.settling(core) && !page["coming"].as_array().is_some_and(|c| c.iter().any(|w| w == "files")) {
+                        page["coming"].as_array_mut().unwrap().push(json!("files"));
+                    }
+                    (200, page)
+                }
                 Err(_) => (400, json!({ "error": "bad id" })),
             },
             ["season", id, n] => (200, season(core, id, n)),
@@ -3617,13 +3626,38 @@ impl Api {
         })
     }
 
-    fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy) -> Value {
+    /// A title's page. Unless it may `wait`, it is what is known here, and "coming" says what else there will be: TMDB's
+    /// "details", and "files", when what can be played isn't all known.
+    fn title(&self, core: &Core, ix: &Index, show: bool, id: i64, policy: SourcePolicy, wait: bool) -> Value {
         self.recall(ix, show, id);
         let policy = policy.of(ix, show, id);
-        let d = details(core, show, id);
+        let positions = self.positions(core);
+        let mut coming: Vec<&str> = Vec::new();
+        // The versions of a show whose episodes are read: the one to play, and the one watched last.
+        let pref = pref_value(core, show, id, None);
+        let recent = if show { Self::recent_show(ix, id, &positions) } else { None };
+        let preferred = if show { Self::chosen_show(ix, id, pref.as_deref(), policy) } else { None };
+        // Keep the exact version for a resume, but offer suitable versions of unwatched episodes.
+        let resumed = recent.as_ref().filter(|c| preferred.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series)).filter(|c| {
+            let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
+            positions.iter().any(|(k, p)| k.starts_with(&prefix) && meaningful(p))
+        });
+        let read: Vec<&ShowCopy> = preferred.iter().chain(resumed).collect();
+        let unread: Vec<&ShowCopy> = read.iter().copied().filter(|c| !self.series_here(ix, c.login, &c.series)).collect();
+        // TMDB and the playlists have nothing to do with each other: whoever isn't known yet is asked at the same time.
+        let d = if wait {
+            std::thread::scope(|scope| {
+                for c in &unread {
+                    scope.spawn(|| self.series_info(core, ix, c.login, &c.series, true));
+                }
+                details(core, show, id)
+            })
+        } else {
+            if !unread.is_empty() { coming.push("files"); }
+            if details_here(core, show, id) { details(core, show, id) } else { coming.push("details"); None }
+        };
         let info = ix.info(show, id);
         let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
-        let positions = self.positions(core);
         let snapshot = owned_snapshot(core);
         let mine: Vec<&Owned> = snapshot
             .iter()
@@ -3717,40 +3751,21 @@ impl Api {
             }
             out["copies"] = json!(copies);
         } else {
-            let recent = Self::recent_show(ix, id, &positions);
-            let pref = pref_value(core, true, id, None);
-            let preferred = pref
-                .as_deref()
-                .and_then(pref_series)
-                .and_then(|(uid, series)| {
-                    ix.shows(id).into_iter().find(|c| ix.logins[c.login].uid == uid && c.series == series)
-                })
-                .or_else(|| Self::preferred_show(ix, id, policy));
-            let mut episodes = preferred
-                .as_ref()
-                .map(|c| self.provider_episodes(core, ix, c.login, &c.series, &positions))
-                .unwrap_or_default();
-            if let Some(c) = recent
-                .as_ref()
-                .filter(|c| preferred.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series))
-            {
-                // Keep the exact version for a resume, but offer suitable versions of unwatched episodes.
-                let prefix = format!("ep|{}|{}/", ix.logins[c.login].uid, c.series);
-                if positions
-                    .iter()
-                    .any(|(k, p)| k.starts_with(&prefix) && meaningful(p))
-                {
-                    episodes
-                        .extend(self.provider_episodes(core, ix, c.login, &c.series, &positions));
-                }
-            }
+            let mut episodes: Vec<Value> = read.iter().flat_map(|c| {
+                // One that couldn't be had just now isn't asked for twice.
+                if self.series_here(ix, c.login, &c.series) { self.provider_episodes(core, ix, c.login, &c.series, &positions) }
+                else { self.provider_episodes_cached(core, ix, c.login, &c.series, &positions) }
+            }).collect();
             for c in ix.shows(id).iter().filter(|c| {
                 [&preferred, &recent].iter().all(|p| p.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series))
             }) {
                 episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
             }
             let set = pref.as_deref().and_then(addons::Key::parse);
-            if with_addons || set.is_some() || !addons::positions_of(&positions, true, id).is_empty() {
+            let from_addons = with_addons || set.is_some() || !addons::positions_of(&positions, true, id).is_empty();
+            if from_addons && !wait && !addons::episodes_here(core, id) {
+                if !coming.contains(&"files") { coming.push("files"); }
+            } else if from_addons {
                 episodes = self.with_addon_episodes(core, id, &own_files, episodes, &positions, set, policy);
             }
             let probes = self.probes.lock().unwrap();
@@ -3773,7 +3788,26 @@ impl Api {
             }
             out["episodes"] = json!(episodes);
         }
+        if !wait { out["coming"] = json!(coming); }
         out
+    }
+
+    /// The version of a show its episodes are taken from: the one that was set, else the most suitable.
+    fn chosen_show(ix: &Index, id: i64, pref: Option<&str>, policy: SourcePolicy) -> Option<ShowCopy> {
+        pref.and_then(pref_series)
+            .and_then(|(uid, series)| ix.shows(id).into_iter().find(|c| ix.logins[c.login].uid == uid && c.series == series))
+            .or_else(|| Self::preferred_show(ix, id, policy))
+    }
+
+    fn series_file(&self, l: &Login, series: &str) -> PathBuf {
+        self.dir.join("series").join(format!("{}-{}.json", &crate::provider::source_key("XTREAM", &l.url, &l.user)[..16], series.replace(['/', '\\'], "")))
+    }
+
+    /// Whether [`Self::series_info`] has a show's episodes here, and won't wait for its playlist.
+    fn series_here(&self, ix: &Index, login: usize, series: &str) -> bool {
+        let Some(l) = ix.logins.get(login) else { return true };
+        let held = self.series.lock().unwrap().get(&format!("{}|{series}", l.uid)).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(6 * 3600));
+        held || self.series_file(l, series).exists()
     }
 
     fn series_info(
@@ -3793,11 +3827,7 @@ impl Api {
                 return Some(v.clone());
             }
         }
-        let file = self.dir.join("series").join(format!(
-            "{}-{}.json",
-            &crate::provider::source_key("XTREAM", &l.url, &l.user)[..16],
-            series.replace(['/', '\\'], "")
-        ));
+        let file = self.series_file(l, series);
         let disk = std::fs::read(&file)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -4446,12 +4476,7 @@ impl Api {
             .get(&key)
             .map(|(_, v)| v.clone());
         let info = cached.or_else(|| {
-            let file = self.dir.join("series").join(format!(
-                "{}-{}.json",
-                &crate::provider::source_key("XTREAM", &l.url, &l.user)[..16],
-                series.replace(['/', '\\'], "")
-            ));
-            std::fs::read(file)
+            std::fs::read(self.series_file(l, series))
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .map(|v| Arc::new(series::read(&v)))
@@ -5350,6 +5375,20 @@ fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {
         .filter(|v| v["success"] != json!(false))
 }
 
+/// Whether TMDB's answer about a title is here, so [`tmdb`] gives it without waiting (an old one is asked for again behind).
+fn tmdb_here(core: &Core, show: bool, id: i64, query: &str) -> bool {
+    if core.tmdb_key().is_empty() {
+        // Nobody is asked then, or Cinemeta.
+        return !core.api.addons.has(core) || core.meta.has_cinemeta(show, id);
+    }
+    core.meta.has_tmdb(&format!("{}/{id}", if show { "tv" } else { "movie" }), query)
+}
+
+/// Whether [`details`] has its answer here.
+fn details_here(core: &Core, show: bool, id: i64) -> bool {
+    id <= 0 || id >= MADE_UP || tmdb_here(core, show, id, if show { SHOW_QUERY } else { FILM_QUERY })
+}
+
 /// What is asked of TMDB about a show, the same everywhere so its answer is kept once.
 const SHOW_QUERY: &str = "append_to_response=aggregate_credits,images,content_ratings,recommendations,reviews,external_ids&include_image_language=en,null";
 
@@ -6128,6 +6167,24 @@ mod home_no_wait_tests {
             *api.index.write().unwrap() = Some(ix.clone());
         }
         api.index_cv.notify_all();
+    }
+
+    /// Which is what decides whether a title's page waits for a playlist.
+    #[test]
+    fn a_shows_episodes_are_here_once_they_were_read() {
+        let (api, dir) = api_no_index("series-here");
+        let login = |uid: &str| Login { uid: uid.into(), url: "http://p.example".into(), user: uid.into(), pass: String::new(), agent: String::new(), name: uid.into() };
+        let ix = catalogue::Made::new(vec![login("one"), login("two")]).index();
+        assert!(!api.series_here(&ix, 0, "7"));
+        let file = api.series_file(&ix.logins[0], "7");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert!(api.series_here(&ix, 0, "7"));
+        assert!(!api.series_here(&ix, 1, "7") && !api.series_here(&ix, 0, "8"), "another login's, or another show's, are not");
+        api.series.lock().unwrap().insert("two|8".into(), (Instant::now(), Arc::new(vec![])));
+        assert!(api.series_here(&ix, 1, "8"), "held in memory");
+        assert!(api.series_here(&ix, 9, "7"), "nobody to ask");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

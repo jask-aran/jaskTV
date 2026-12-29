@@ -5310,13 +5310,18 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     let phone = compact();
     // TV aligns the title page with Home's 16pt inner inset (page_start() + 16); desktop keeps 44.
     let inset = if phone { 16.0 } else if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 44.0 };
-    let overview = d.and_then(|d| d.overview.as_deref()).or(card.overview.as_deref()).filter(|o| !o.is_empty());
+    // What was shown first stays: the card's own words and picture, then the catalogue's, then TMDB's.
+    let known = page.map(|p| &p.card);
+    let words = |o: Option<&'_ String>| o.filter(|o| !o.is_empty()).cloned();
+    let overview = words(card.overview.as_ref()).or_else(|| words(known.and_then(|k| k.overview.as_ref()))).or_else(|| words(d.and_then(|d| d.overview.as_ref())));
+    let own_backdrop = card.backdrop.as_deref().or(known.and_then(|k| k.backdrop.as_deref()));
+    let files_known = page.filter(|p| !p.waits_for("files"));
     let mut body = if phone {
         // Phone title details match Compose's JaskHero: protect the artwork, then stack the title,
         // centered facts, actions and synopsis vertically. No controls cover the faces.
         let wash = c(0x1C1B1A);
         let art_height = (w / 0.92).max(220.0);
-        let backdrop = d.and_then(|d| d.backdrop.as_deref()).or(card.backdrop.as_deref())
+        let backdrop = own_backdrop.or(d.and_then(|d| d.backdrop.as_deref()))
             .or(d.and_then(|d| d.poster.as_deref())).or(card.poster.as_deref());
         let backdrop_url = backdrop.map(|u| net::image(u, "w1280"));
         let backdrop_owner = backdrop_url.as_ref().map(|u| format!("title-backdrop|{u}"));
@@ -5334,15 +5339,17 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         let width = (w - inset * 2.0).max(100.0);
         let logo = d.and_then(|d| d.logo.as_deref()).or(card.logo.as_deref());
         let mut info = col().w_full().px(inset).gap(12.0).items_center()
-            .child(if let Some(logo) = logo {
+            // As high as a logo, which can come after the name.
+            .child(col().key("title-name").min_h(45.0).items_center().justify_center().child(if let Some(logo) = logo {
                 title_art(s, Some(logo), &card.title, width.min(250.0), 45.0)
-            } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) })
-            .child(title_badges(s, card, page, d));
-        if let Some(p) = page { info = info.child(play_buttons(s, p, card, &eps, width)); }
+            } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
+            // A show's facts are two lines once TMDB's are among them.
+            .child(title_badges(s, card, page, d).key("title-facts").min_h(if open.late && card.show { 46.0 } else { 0.0 }));
+        info = info.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, width), None => actions_room(s, page, width) });
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
         if let Some(o) = overview {
-            body = body.child(label(o, 14.0, 400.0, c(0xE2E2E2)).wrap().w_full().px(inset).pt(4.0));
+            body = body.child(label(o, 14.0, 400.0, c(0xE2E2E2)).wrap().w_full().px(inset).pt(4.0).key("title-overview"));
         }
         body
     } else {
@@ -5351,7 +5358,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         let height = if on_tv() { tv_metrics::title_hero_height(w, h) } else { (inner_h(h) * 0.62).clamp(380.0, ((inner_w(w) * 9.0 / 16.0) * 0.72).max(380.0)) };
         // What's written over it keeps its room; behind the header there is more picture.
         let (compact, height) = (height < 500.0, if desktop_layout() { height + header() } else { height });
-        let backdrop = card.backdrop.as_deref().or(d.and_then(|d| d.backdrop.as_deref())).or(card.poster.as_deref());
+        let backdrop = own_backdrop.or(d.and_then(|d| d.backdrop.as_deref())).or(card.poster.as_deref());
         let logo = d.and_then(|d| d.logo.as_deref()).or(card.logo.as_deref());
         let inner = if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 44.0 };
         let width = (inner_w(w) - page_start() - inner - page_right(inner)).clamp(0.0, if on_tv() { tv_metrics::TITLE_TEXT_MAX_W } else { 920.0 });
@@ -5360,8 +5367,12 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         if let Some(t) = d.and_then(|d| d.tagline.as_deref()).filter(|t| !t.is_empty()) {
             let tag_size = if on_tv() { 13.0 } else { 15.5 };
             head = head.child(label(t, tag_size, 400.0, white(0.82)).font(TextStyle::new(tag_size, 400.0).italic()).w_full().truncate());
+        } else if open.late {
+            // Its line, or the name would jump up when it comes, or down when there turns out to be none.
+            let tag_size = if on_tv() { 13.0 } else { 15.5 };
+            head = head.child(label("\u{a0}", tag_size, 400.0, white(0.0)).font(TextStyle::new(tag_size, 400.0).italic()));
         }
-        head = head.child(title_badges(s, card, page, d));
+        head = head.child(title_badges(s, card, page, d).key("title-facts"));
 
         let wash = c(CANVAS);
         let hero = el().key("title-hero").w_full().h(height)
@@ -5396,8 +5407,9 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         let inset_x = page_start() + inner;
         let content_w = (inner_w(w) - inset_x - page_right(inner)).max(240.0);
         let mut below = col().key("title-below-hero").w_full().pl(inset_x).pr(page_right(inner)).pt(if on_tv() { 15.0 } else { 18.0 }).gap(if on_tv() { 12.0 } else { 14.0 });
-        if let Some(p) = page {
-            below = below.child(play_buttons(s, p, card, &eps, if on_tv() { content_w.min(tv_metrics::TITLE_ACTIONS_MAX_W) } else { content_w.min(980.0) }));
+        let actions_w = if on_tv() { content_w.min(tv_metrics::TITLE_ACTIONS_MAX_W) } else { content_w.min(980.0) };
+        below = below.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, actions_w), None => actions_room(s, page, actions_w) });
+        if files_known.is_some() {
             if let Some(note) = &s.watchlist_note { below = below.child(label(note.clone(), 12.5, 400.0, c(DIM))); }
         }
         if let Some(o) = overview {
@@ -5405,11 +5417,12 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             // body from `tv_metrics`); desktop keeps 900/4.
             let (ov_size, ov_lh, ov_w, ov_lines) = if on_tv() { (tv_metrics::OVERVIEW_SIZE, tv_metrics::OVERVIEW_LH, tv_metrics::OVERVIEW_W, 3usize) } else { (15.0, 22.0, 900.0, 4) };
             below = below.child(label(o, ov_size, 400.0, c(0xDEDEDE)).font(TextStyle::new(ov_size, 400.0).lh(ov_lh))
-                .w_full().max_w(ov_w).wrap().max_lines(ov_lines));
+                .w_full().max_w(ov_w).wrap().max_lines(ov_lines).key("title-overview"));
         }
         col().w_full().pb(60.0).gap(0.0).child(hero).child(below)
     };
-    if page.is_none() && card.tmdb.is_some() { body = body.child(el().pl(page_start() + inset).pr(page_right(inset)).child(label(if s.page_retry.is_some() { "Couldn’t load this. Trying again…" } else { "Loading…" }, 14.0, 400.0, c(DIM)).wrap())); }
+    // The episodes come above the rest of the page, so that waits with them.
+    if files_known.is_none() { return body; }
     if card.show && page.is_some() {
         if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, open.downloaded_only, card, d, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d, w)); }
@@ -5653,6 +5666,19 @@ fn title_action(s: &State, key: &str, text: &str, glyph: &'static rune::Icon, ac
         .focusable(true).press_on_return().help(text.to_owned())
         .child(icon(glyph, if on_tv() { 15.0 } else { 18.0 }).color(Color::WHITE))
         .child(label(text, if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).truncate())
+}
+
+/// The room of [`play_buttons`] until it's known what can be played, so nothing under them moves when they come.
+fn actions_room(s: &State, page: Option<&TitlePage>, width: f32) -> El {
+    let pill = if on_tv() { tv_metrics::TITLE_PILL_H } else { 48.0 };
+    let line = pill + 2.0 * (pill * (card_grow(s) - 1.0).max(0.0) * 0.5 + 1.0);
+    // A phone has Play and Sources on one line and Watchlist on the next.
+    let high = if compact() { 2.0 * line + 10.0 } else { line };
+    let mut room = row().key("title-room").w(width).h(high).items_center();
+    if compact() { room = room.justify_center(); }
+    // What is at hand comes within a frame or two: no words for that long.
+    let said = if s.page_retry.is_some() { "Couldn’t load this. Trying again…" } else if page.is_some() { "Loading…" } else { return room };
+    room.child(label(said, 14.0, 400.0, c(DIM)).wrap())
 }
 
 fn play_buttons(

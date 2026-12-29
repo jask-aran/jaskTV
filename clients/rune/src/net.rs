@@ -806,6 +806,10 @@ mod pool {
             // playback mustn't wait behind them. The player's own (play=1) goes with the rest.
             static PROBES: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
             let _ = PROBES.get_or_init(|| start(2)).lock().unwrap().send(job);
+        } else if path.starts_with("/api/title/") && path.ends_with(super::AT_HAND) {
+            // Answered in a few milliseconds, so never behind pages that wait for the internet.
+            static AT_HAND: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+            let _ = AT_HAND.get_or_init(|| start(1)).lock().unwrap().send(job);
         } else if path == "/health" || path == "/api/devices" || path.starts_with("/api/skips?") {
             static CONTROL: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
             let _ = CONTROL.get_or_init(|| start(2)).lock().unwrap().send(job);
@@ -1066,6 +1070,9 @@ fn answer<T>(target: &str, r: Result<T, ureq::Error>) -> Result<T, String> {
     }
     r.map_err(|e| e.to_string())
 }
+
+/// Ends the address of a title's page asked for as core knows it, without waiting for anyone.
+pub const AT_HAND: &str = "&now=1";
 
 /// GETs `path` from the server and hands the parsed answer to `apply` on the UI thread.
 pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path: &str,
@@ -1697,12 +1704,18 @@ mod tests {
             pool::get(&format!("/api/probe?k=movie%7C{i}"), Box::new(move || { let _ = held.lock().unwrap().recv(); }));
         }
         let (done, page) = std::sync::mpsc::channel();
-        for path in ["/api/title/movie/1", "/api/probe?k=movie%7C1&play=1"] {
+        // Nor do pages that wait for the internet hold up what is known of another.
+        let waiting: Vec<_> = (0..8).map(|i| {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            if i < 3 { pool::get("/api/title/show/2", Box::new(move || { let _ = wait.recv(); })); }
+            go
+        }).collect();
+        for path in ["/api/title/movie/1?maxHeight=1080&now=1", "/api/title/movie/1", "/api/probe?k=movie%7C1&play=1"] {
             let done = done.clone();
             pool::get(path, Box::new(move || { let _ = done.send(()); }));
             assert!(page.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "{path}");
         }
-        drop(release);
+        drop((release, waiting));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

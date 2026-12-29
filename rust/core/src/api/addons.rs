@@ -984,15 +984,25 @@ pub(super) fn positions_of(positions: &serde_json::Map<String, Value>, show: boo
 
 /// A show's episodes that have been on, from TMDB, each to be played from an add-on: where it was played from
 /// before, else as `follow` was, else the best there is. Without the specials.
+/// TMDB gives up to twenty seasons at once: what to ask for each of a show's lots of them.
+fn season_asks(show: &Value) -> (Vec<i64>, Vec<String>) {
+    let seasons: Vec<i64> = show["seasons"].as_array().into_iter().flatten().filter_map(|s| s["season_number"].as_i64()).filter(|n| *n > 0).collect();
+    let asks = seasons.chunks(20).map(|some| format!("append_to_response={}", some.iter().map(|n| format!("season/{n}")).collect::<Vec<_>>().join(","))).collect();
+    (seasons, asks)
+}
+
+/// Whether [`episodes`] has all it needs here, and won't wait for TMDB.
+pub(super) fn episodes_here(core: &Core, tmdb: i64) -> bool {
+    let path = format!("tv/{tmdb}");
+    super::tmdb_here(core, true, tmdb, SHOW_QUERY)
+        && super::tmdb(core, &path, SHOW_QUERY).is_none_or(|show| season_asks(&show).1.iter().all(|ask| super::tmdb_here(core, true, tmdb, ask)))
+}
+
 pub(super) fn episodes(core: &Core, tmdb: i64, positions: &serde_json::Map<String, Value>, follow: Option<&Key>, policy: SourcePolicy) -> Vec<Value> {
     let Some(show) = super::tmdb(core, &format!("tv/{tmdb}"), SHOW_QUERY) else { return vec![] };
-    let seasons: Vec<i64> = show["seasons"].as_array().into_iter().flatten().filter_map(|s| s["season_number"].as_i64()).filter(|n| *n > 0).collect();
+    let (seasons, asks) = season_asks(&show);
     let answers: Vec<Value> = std::thread::scope(|scope| {
-        // TMDB gives up to twenty at once.
-        let jobs: Vec<_> = seasons.chunks(20).map(|some| {
-            let ask = some.iter().map(|n| format!("season/{n}")).collect::<Vec<_>>().join(",");
-            scope.spawn(move || super::tmdb(core, &format!("tv/{tmdb}"), &format!("append_to_response={ask}")))
-        }).collect();
+        let jobs: Vec<_> = asks.iter().map(|ask| scope.spawn(move || super::tmdb(core, &format!("tv/{tmdb}"), ask))).collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
     let today = time::OffsetDateTime::from_unix_timestamp(now_ms() / 1000).map(|t| t.date().to_string()).unwrap_or_default();

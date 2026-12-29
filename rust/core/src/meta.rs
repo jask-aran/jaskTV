@@ -62,12 +62,7 @@ impl Meta {
         if !ok || key.is_empty() {
             return None;
         }
-        let mut params: Vec<&str> = query
-            .split('&')
-            .filter(|p| !p.is_empty() && !p.starts_with("api_key="))
-            .collect();
-        params.sort_unstable();
-        let own = params.join("&");
+        let own = own(query);
         if own.len() > 400 {
             return None;
         }
@@ -81,6 +76,11 @@ impl Meta {
             if own.is_empty() { "" } else { "&" }
         );
         self.cached(&format!("tmdb {path}?{own}"), keep, &url)
+    }
+
+    /// Whether that answer is kept here, however old, so that asking for it won't wait for TMDB.
+    pub fn has_tmdb(&self, path: &str, query: &str) -> bool {
+        self.file(&format!("tmdb {path}?{}", own(query))).exists()
     }
 
     /// OMDb's answer for an IMDb id ("tt0903747").
@@ -98,10 +98,12 @@ impl Meta {
         )
     }
 
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{:x}.json", Sha256::digest(name.as_bytes())))
+    }
+
     fn cached(&self, name: &str, keep: u64, url: &str) -> Option<Vec<u8>> {
-        let file = self
-            .dir
-            .join(format!("{:x}.json", Sha256::digest(name.as_bytes())));
+        let file = self.file(name);
         if let Ok(body) = std::fs::read(&file) {
             let age = std::fs::metadata(&file)
                 .and_then(|m| m.modified())
@@ -168,6 +170,13 @@ impl Meta {
     }
 }
 
+/// A query's own parameters, in one order whatever order they came in.
+fn own(query: &str) -> String {
+    let mut params: Vec<&str> = query.split('&').filter(|p| !p.is_empty() && !p.starts_with("api_key=")).collect();
+    params.sort_unstable();
+    params.join("&")
+}
+
 fn fetch(http: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     let r = http.get(url).call().ok()?;
     let mut body = Vec::new();
@@ -177,4 +186,28 @@ fn fetch(http: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     )
     .ok()?;
     Some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_is_known_without_asking() {
+        let dir = std::env::temp_dir().join(format!("jasktv-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Meta::new(dir.clone());
+        assert!(!m.has_tmdb("movie/7", "b=2&a=1"));
+        std::fs::write(m.file("tmdb movie/7?a=1&b=2"), "{\"id\":7}").unwrap();
+        assert!(m.has_tmdb("movie/7", "b=2&a=1") && m.has_tmdb("movie/7", "a=1&api_key=x&b=2"), "in whatever order it is asked");
+        assert!(!m.has_tmdb("movie/7", "a=1") && !m.has_tmdb("tv/7", "a=1&b=2"));
+        assert_eq!(m.tmdb("movie/7", "b=2&a=1", "key").as_deref(), Some(&b"{\"id\":7}"[..]), "and that is the one it answers with");
+        // Cinemeta can't be asked about a title it never named, so there is nothing to wait for.
+        assert!(m.has_cinemeta(false, 7));
+        std::fs::write(dir.join("cinemeta-ids.json"), "{\"movie:7\":\"tt7\"}").unwrap();
+        assert!(!m.has_cinemeta(false, 7) && m.has_cinemeta(true, 7));
+        std::fs::write(m.file("cinemeta meta/movie/tt7.json"), "{}").unwrap();
+        assert!(m.has_cinemeta(false, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

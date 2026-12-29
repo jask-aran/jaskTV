@@ -304,3 +304,13 @@ fn a_renamed_file_is_told_by_its_release() {
     let s = read_streams(&json!({ "streams": [{ "name": "A", "title": "Film 1968 2160p HDR10\n👤 4", "url": "https://a.example/1", "behaviorHints": { "filename": "Film 1968.mkv" } }] }));
     assert_eq!((s[0].file.as_str(), s[0].quality), ("Film 1968 2160p HDR10", 400));
 }
+
+#[test]
+fn seasons_are_asked_for_twenty_at_a_time() {
+    let show = json!({ "seasons": (0..=21).map(|n| json!({ "season_number": n })).collect::<Vec<_>>() });
+    let (seasons, asks) = season_asks(&show);
+    assert_eq!((seasons.len(), asks.len()), (21, 2), "without the specials");
+    assert!(asks[0].starts_with("append_to_response=season/1,season/2,") && asks[0].ends_with(",season/20"));
+    assert_eq!(asks[1], "append_to_response=season/21");
+    assert!(season_asks(&Value::Null).1.is_empty());
+}

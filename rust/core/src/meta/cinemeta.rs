@@ -84,6 +84,10 @@ fn title(m: &Value, show: bool, id: i64, query: &str, now: &str) -> Value {
     out
 }
 
+fn meta_path(show: bool, imdb: &str) -> String {
+    format!("meta/{}/{imdb}.json", if show { "series" } else { "movie" })
+}
+
 fn images(m: &Value) -> Value {
     let logo: Vec<Value> = m["logo"].as_str().map(|l| json!({ "file_path": l, "iso_639_1": "en", "vote_average": 1.0 })).into_iter().collect();
     json!({ "logos": logo, "backdrops": [] })
@@ -121,6 +125,12 @@ impl Meta {
             [_, id, "images"] => Some(images(&self.meta_of(show, id)?)),
             _ => None,
         }
+    }
+
+    /// Whether a title's page can be made without waiting: it is kept here, or Cinemeta isn't asked, its id not being known.
+    pub fn has_cinemeta(&self, show: bool, id: i64) -> bool {
+        let Some(imdb) = self.cinemeta_ids().remove(&format!("{}:{id}", if show { "show" } else { "movie" })) else { return true };
+        self.file(&format!("cinemeta {}", meta_path(show, &imdb))).exists()
     }
 
     fn cinemeta_file(&self) -> std::path::PathBuf {
@@ -180,7 +190,7 @@ impl Meta {
         if !imdb.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
-        let mut v = self.cinemeta_get(&format!("meta/{}/{imdb}.json", if show { "series" } else { "movie" }), 3 * DAY)?;
+        let mut v = self.cinemeta_get(&meta_path(show, imdb), 3 * DAY)?;
         Some(v["meta"].take()).filter(Value::is_object)
     }
 }

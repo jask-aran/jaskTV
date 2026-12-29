@@ -157,6 +157,8 @@ pub struct Open {
     /// Show only downloaded episodes in the Episodes list (title page).
     pub downloaded_only: bool,
     pub guide: Vec<GuideEpisode>,
+    /// It was shown before TMDB's details of it were there: what they may add over other things keeps its room.
+    pub late: bool,
     sources: Option<SourcesSheet>,
     /// A cast or crew member's page in place of a title: their TMDB id and, once loaded, what TMDB has on them.
     pub person: Option<(i64, Option<PersonPage>)>,
@@ -247,6 +249,8 @@ impl SampleBuf {
 fn only_edges_lost(screen: f32, picture: f32) -> bool { (screen / picture).min(picture / screen) >= 0.875 }
 
 pub struct Play {
+    /// When Play was pressed (wall clock, ms), for the log's "first picture".
+    pressed: i64,
     pub volume: f32,
     pub muted: bool,
     pub fill: bool,
@@ -1115,6 +1119,8 @@ pub struct State {
     pub approve_pending: Option<(String, String, String)>,
     /// The last sign-in code that was scanned, and the key its QR code has.
     approve_scanned: Option<(String, String)>,
+    /// When a title was opened whose page isn't here yet (wall clock, ms), for the log's "title page".
+    title_pressed: Option<i64>,
     /// When a title or person page that couldn't be loaded is asked for again (on `clock`).
     pub(crate) page_retry: Option<f64>,
     /// A join invitation this signed-in device is showing (code, QR module rows, poll deadline).
@@ -5850,7 +5856,7 @@ impl State {
     }
 
     fn title(&mut self, card: Card) -> Open {
-        let entry = Open { card, page: None, season: 1, downloaded_only: false, guide: vec![], sources: None, person: None };
+        let entry = Open { card, page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None };
         if stage_static_client() { return entry; } // diagnostic: fixture cards never fetch a title page
         let Some(id) = entry.card.tmdb else {
             if entry.card.mine {
@@ -5871,51 +5877,76 @@ impl State {
         let stamp = self.clock;
         self.titles.retain(|(at, _)| stamp - at < 120.0);
         if let Some((_, cached)) = self.titles.iter().find(|(_, o)| matches(o)) {
-            let entry = Open { card: entry.card, ..cached.clone() };
+            let entry = Open { card: entry.card, late: cached.page.as_ref().is_none_or(|p| p.waits_for("details")), ..cached.clone() };
             self.warm_art(&entry.card, entry.page.as_ref().and_then(|p| p.details.as_ref()), false);
             return entry;
         }
         self.warm_art(&entry.card, None, false);
         if self.titles.len() == 64 { self.titles.pop_front(); }
         self.titles.push_back((stamp, entry.clone()));
+        self.ask_title(stamp, show, id, true);
+        entry
+    }
+
+    /// What core has at hand comes first (`now`), in a few milliseconds. Only when something of it is still to come is the
+    /// whole page asked for, which waits for TMDB and the playlist.
+    fn ask_title(&mut self, stamp: f64, show: bool, id: i64, now: bool) {
         let kind = if show { "show" } else { "movie" };
-        net::get(&self.handle, &format!("/api/title/{kind}/{id}?{}", self.source_query()), move |s, r: Result<TitlePage, String>, tx| {
+        net::get(&self.handle, &format!("/api/title/{kind}/{id}?{}{}", self.source_query(), if now { net::AT_HAND } else { "" }), move |s: &mut State, r, tx| {
             // Asked for ahead, while its card has focus: only an open title page shows any of it.
             if s.open.is_empty() { tx.live_only(); }
-            let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
-            let Ok(page) = r else { s.titles.retain(|item| !current(item)); s.page_retry = Some(s.clock + 3.0); return };
-            let eps = page.merged();
-            let season = page.continuation.as_ref().and_then(|w| w.season).or_else(|| eps.first().map(|(e, _)| e.season)).unwrap_or(1);
-            if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
-                cached.season = season;
-                cached.page = Some(page.clone());
-            }
-            for o in s.open.iter_mut().filter(|o| matches(o)) {
-                if o.page.is_none() { o.season = season; }
-                o.page = Some(page.clone());
-            }
-            s.read_copies(vec![], false);
-            if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
-                if !s.imdb_scores.contains_key(&id) {
-                    s.imdb_scores.insert(id.clone(), None);
-                    net::get(&s.handle, &format!("/api/scores/{}", enc(&id)), move |s, result: Result<serde_json::Value, String>, tx| {
-                        if s.open.is_empty() { tx.live_only(); }
-                        match result {
-                            Ok(v) => { s.imdb_scores.insert(id, v["imdb"].as_str().map(str::to_owned)); }
-                            Err(_) => { s.imdb_scores.remove(&id); }
-                        }
-                    });
-                }
-            }
-            if let Some(d) = &page.details {
-                if let Some((_, o)) = s.titles.iter().find(|item| current(item)) {
-                    s.warm_art(&o.card, Some(d), false);
-                }
-            }
-            if show { s.fetch_guide(id, season); }
-            if page.details.as_ref().is_some_and(|d| d.genres.iter().any(|g| g == "Animation")) { s.fetch_anime(show, id); }
+            if s.take_title(stamp, show, id, now, r) { s.ask_title(stamp, show, id, false); }
         });
-        entry
+    }
+
+    /// Takes over an answer of [`Self::ask_title`]. True when the whole page is still to be asked for.
+    fn take_title(&mut self, stamp: f64, show: bool, id: i64, now: bool, r: Result<TitlePage, String>) -> bool {
+        let s = self;
+        let matches = move |o: &Open| o.card.tmdb == Some(id) && o.card.show == show;
+        let current = |(at, o): &(f64, Open)| *at == stamp && matches(o);
+        let page = match r {
+            Ok(page) => page,
+            Err(_) if now => return true,
+            Err(_) => { s.titles.retain(|item| !current(item)); s.page_retry = Some(s.clock + 3.0); return false }
+        };
+        let eps = page.merged();
+        let season = page.continuation.as_ref().and_then(|w| w.season).or_else(|| eps.first().map(|(e, _)| e.season)).unwrap_or(1);
+        if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
+            cached.season = season;
+            cached.page = Some(page.clone());
+        }
+        for o in s.open.iter_mut().filter(|o| matches(o)) {
+            // Its seasons aren't shown before its files are known, so none was chosen yet.
+            if o.page.as_ref().is_none_or(|p| p.waits_for("files")) { o.season = season; }
+            o.page = Some(page.clone());
+        }
+        if let Some(at) = s.title_pressed.filter(|_| s.open.last().is_some_and(matches)) {
+            eprintln!("jasktv: title page {} ms after the press ({})", net::wall_ms() - at, if page.coming.is_empty() { "whole" } else { "what is at hand" });
+            if page.coming.is_empty() { s.title_pressed = None; }
+        }
+        if !page.coming.is_empty() { return true; }
+        s.read_copies(vec![], false);
+        if let Some(id) = page.details.as_ref().and_then(|d| d.imdb.clone()) {
+            if !s.imdb_scores.contains_key(&id) {
+                s.imdb_scores.insert(id.clone(), None);
+                net::get(&s.handle, &format!("/api/scores/{}", enc(&id)), move |s, result: Result<serde_json::Value, String>, tx| {
+                    if s.open.is_empty() { tx.live_only(); }
+                    match result {
+                        Ok(v) => { s.imdb_scores.insert(id, v["imdb"].as_str().map(str::to_owned)); }
+                        Err(_) => { s.imdb_scores.remove(&id); }
+                    }
+                });
+            }
+        }
+        if let Some(d) = &page.details {
+            if let Some((_, o)) = s.titles.iter().find(|item| current(item)) {
+                s.warm_art(&o.card, Some(d), false);
+            }
+        }
+        // Only shown for a show with nothing to play.
+        if show && eps.is_empty() { s.fetch_guide(id, season); }
+        if page.details.as_ref().is_some_and(|d| d.genres.iter().any(|g| g == "Animation")) { s.fetch_anime(show, id); }
+        false
     }
 
     /// Asked once the page is up, which never waits for it. What can't be had now is asked the next time the title opens.
@@ -5955,6 +5986,7 @@ impl State {
         self.hover = None;
         self.images.on_route_change();
         let entry = self.title(card);
+        self.title_pressed = entry.page.is_none().then(net::wall_ms);
         self.open.push(entry);
         self.read_copies(vec![], false);
         self.downloads_open = false;
@@ -6001,7 +6033,7 @@ impl State {
         self.images.on_route_change();
         let id = p.id;
         let card = Card { key: format!("person:{id}"), title: p.name.clone(), poster: p.photo.clone(), ..Default::default() };
-        self.open.push(Open { card, page: None, season: 1, downloaded_only: false, guide: vec![], sources: None, person: Some((id, None)) });
+        self.open.push(Open { card, page: None, season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: Some((id, None)) });
         self.downloads_open = false;
         self.menu = None;
         self.dismiss_show_sources();
@@ -6209,7 +6241,8 @@ impl State {
     /// three couldn't be read (`missed`): one can be gone, more means the playlist's one stream is in use.
     fn read_copies(&mut self, mut missed: Vec<String>, mut learned: bool) {
         if self.play.is_some() || stage_static_client() { return; }
-        let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()) else { return };
+        // Once, when the whole page is there: its copies are read one after another.
+        let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()).filter(|p| p.coming.is_empty()) else { return };
         let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
         let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()).filter(|_| missed.len() < 3) else {
             if learned { self.choose_copy_again(); }
@@ -6908,7 +6941,7 @@ impl State {
         let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
             player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
-            saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
+            pressed: net::wall_ms(), saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
             tap32_from: 0, head32_buf: SampleBuf::default(), tail32_buf: SampleBuf::default(), pcm_head_done: start >= 30.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
@@ -8186,7 +8219,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = s.title_entry_at {
         let ready = match s.open.last() {
             Some(o) if o.person.is_some() => o.person.as_ref().is_some_and(|(_, p)| p.is_some()),
-            Some(o) => o.page.is_some(),
+            Some(o) => o.page.as_ref().is_some_and(|p| !p.waits_for("files")),
             None => false,
         };
         let stop = title_entry_stop_key(s);
@@ -8574,7 +8607,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = s.page_retry {
         if now >= at {
             s.page_retry = None;
-            match s.open.last().map(|o| (o.card.clone(), o.page.is_none(), o.person.as_ref().map(|(id, page)| (*id, page.is_none())))) {
+            match s.open.last().map(|o| (o.card.clone(), o.page.as_ref().is_none_or(|p| !p.coming.is_empty()), o.person.as_ref().map(|(id, page)| (*id, page.is_none())))) {
                 Some((_, _, Some((id, true)))) => s.load_person(id),
                 Some((card, true, None)) => { let _ = s.title(card); }
                 _ => {}
@@ -8686,7 +8719,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if !p.opened { p.lead = f64::NEG_INFINITY; } else if dry { p.lead = t - now; } else if v.playing() { p.lead = p.lead.max(t - now); }
             }
             // Drawn again then, even with the controls hidden: the ring and the black behind it have to go.
-            if !p.opened && has_opened(v.loading(), v.failed().is_some()) { p.opened = true; changed = true; }
+            if !p.opened && has_opened(v.loading(), v.failed().is_some()) {
+                if v.failed().is_none() { eprintln!("jasktv: first picture {} ms after Play ({})", net::wall_ms() - p.pressed, p.item.media_key.split('|').next().unwrap_or("")); }
+                p.opened = true;
+                changed = true;
+            }
             // Source attempts are preserved until this source is actually playing — a
             // first picture on a backend that then fails must not forget what was tried.
             if p.opened && v.playing() && p.error.is_none() { p.tried_sources.clear(); }
@@ -10005,7 +10042,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
-        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
+        tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, title_pressed: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,

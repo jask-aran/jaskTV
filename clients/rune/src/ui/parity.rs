@@ -77,7 +77,7 @@ fn two_presses_on_the_picture() {
 fn library_title(show: bool) -> crate::Open {
     let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), show, ..Default::default() };
     let own = Episode { season: 1, episode: 1, label: "S1 E1".into(), media_key: "own:1".into(), ..Default::default() };
-    crate::Open { page: Some(TitlePage { card: card.clone(), own: vec![own], ..Default::default() }), card, season: 1, downloaded_only: false, guide: vec![], sources: None, person: None }
+    crate::Open { page: Some(TitlePage { card: card.clone(), own: vec![own], ..Default::default() }), card, season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }
 }
 
 /// A library title's files are behind the same words on its page and in its menu.
@@ -205,3 +205,63 @@ fn an_animes_parts_are_in_order_on_its_page() {
 }
 
 fn ui_facts(s: &State) -> Vec<(String, String)> { anime::facts(anime::of(s, &s.open[0].card).unwrap()) }
+
+/// A title's page is up on the press with what its card says; what can be played, then TMDB's details, come into the room
+/// kept for them.
+#[test]
+fn nothing_moves_as_a_titles_page_fills() {
+    for show in [false, true] {
+        for tagline in [None, Some("They came by night.".to_string())] {
+            let mut open = library_title(show);
+            let known = open.page.take().unwrap();
+            open.card.overview = Some("Something happens to someone. ".repeat(8));
+            (open.card.year, open.late) = (Some(2020), true);
+            let mut rt = runtime(|s| s.open.push(open));
+            let keys = ["title-facts", "title-overview"];
+            let places = |rt: &Runtime<State>| keys.map(|k| { let r = at(rt, k); (r[1].round(), k) });
+            let before = places(&rt);
+            assert!(rt.presented("play").is_none() && rt.presented("title-room").is_some());
+            let then = |rt: &mut Runtime<State>, page: TitlePage| { rt.update(|s, tx| { s.open[0].page = Some(page); tx.instant(); }); frames(rt, 30); };
+            // A show's episodes aren't known yet.
+            then(&mut rt, TitlePage { own: vec![], coming: vec!["files".into(), "details".into()], ..known.clone() });
+            assert_eq!(places(&rt), before, "show {show}: before its files are known");
+            assert!(rt.presented("play").is_none(), "nothing says there is nothing to play");
+            then(&mut rt, TitlePage { coming: vec!["details".into()], ..known.clone() });
+            assert!(rt.presented("play").is_some());
+            assert_eq!(places(&rt), before, "show {show}: its files are known");
+            let play = at(&rt, "play")[1];
+            let details = Details { tagline: tagline.clone(), overview: Some("Other words.".into()), runtime: Some(55), seasons: Some(5), status: Some("Returning Series".into()),
+                age_rating: Some("TV-MA".into()), tmdb_score: Some(8.1), genres: vec!["Drama".into()], ..Default::default() };
+            then(&mut rt, TitlePage { details: Some(details), ..known });
+            assert_eq!(places(&rt), before, "show {show}, tagline {}: TMDB's details", tagline.is_some());
+            assert_eq!(at(&rt, "play")[1], play);
+        }
+    }
+}
+
+/// What core has at hand is shown, the rest is asked for once, and a page that could not be had is asked for again.
+#[test]
+fn a_titles_page_comes_in_two_answers() {
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        (open.page, open.late) = (None, true);
+        s.titles.push_back((5.0, open.clone()));
+        s.open.push(open);
+    });
+    let s = &mut rt.state;
+    let answer = |season, coming: &[&str]| TitlePage { own: (season > 0).then(|| Episode { season, episode: 1, media_key: "own:1".into(), ..Default::default() }).into_iter().collect(),
+        coming: coming.iter().map(|c| c.to_string()).collect(), ..Default::default() };
+    assert!(s.take_title(5.0, true, 7, true, Err("busy".into())), "an app without it at hand waits for the whole");
+    assert!(s.page_retry.is_none() && s.titles.len() == 1);
+    assert!(s.take_title(5.0, true, 7, true, Ok(answer(0, &["files", "details"]))));
+    assert!(s.open[0].page.as_ref().is_some_and(|p| p.waits_for("files")));
+    assert!(!s.take_title(5.0, true, 7, false, Ok(answer(3, &[]))));
+    assert_eq!((s.open[0].season, s.titles[0].1.season), (3, 3), "the season is chosen once its episodes are known");
+    s.open[0].season = 1;
+    assert!(s.take_title(5.0, true, 7, true, Ok(answer(3, &["details"]))));
+    assert!(!s.take_title(5.0, true, 7, false, Ok(answer(3, &[]))));
+    assert_eq!(s.open[0].season, 1, "and what was chosen since stays");
+    assert!(!s.take_title(5.0, true, 7, true, Ok(answer(3, &[]))), "all at hand: nothing more is asked");
+    assert!(!s.take_title(5.0, true, 7, false, Err("gone".into())));
+    assert!(s.page_retry.is_some() && s.titles.is_empty() && s.open[0].page.is_some(), "what is shown stays");
+}

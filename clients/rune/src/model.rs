@@ -604,6 +604,8 @@ pub struct TitlePage {
     pub addons: bool,
     /// Torrents can be looked for, and played.
     pub torrents: bool,
+    /// What core didn't have at hand, which a second answer brings: "details" (TMDB's), "files" (all that can be played).
+    pub coming: Vec<String>,
 }
 
 /// Someone who watches here (/api/profiles). The first one has no name until it's given.
@@ -648,6 +650,8 @@ pub struct GuideEpisode { pub season: i64, pub episode: i64, pub name: Option<St
 impl TitlePage {
     /// A show's episodes from every source, one per (season, episode): your own file where there is one, else the
     /// playlist's. Each comes with how many sources have it. In season and episode order.
+    pub fn waits_for(&self, what: &str) -> bool { self.coming.iter().any(|c| c == what) }
+
     pub fn merged(&self) -> Vec<(Episode, usize)> {
         // There can be several library files for the same episode too. Keep their individual
         // playback keys in own/episodes for Sources, and just one entry in the queue.
