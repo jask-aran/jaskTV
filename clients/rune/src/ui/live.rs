@@ -1469,6 +1469,26 @@ mod tests {
         }
     }
 
+    /// The TV page says whose channels it shows and where to choose others, on a phone too, and one with none of its own
+    /// channels on still leads to choosing them.
+    #[test]
+    fn the_tv_page_leads_to_its_countries() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Tv, size, |g| {
+            g.tv = serde_json::from_value(serde_json::json!({ "regions": ["GB", "US"], "mine": true, "cards": [{ "key": "GB:one", "name": "One", "keys": ["p|1"] }], "news": [0] })).unwrap();
+            (g.tv.loaded, g.tv_at) = (true, f64::MAX);
+        });
+        let edit = rt.presented("tv-edit").expect("choosing your own channels").0;
+        let whose = rt.presented("tv-regions").expect("whose channels").0;
+        if crate::ui::forced_phone() { assert!(edit[3] >= TOUCH && whose[3] >= TOUCH && whose[0] + whose[2] <= size.0, "{edit:?} {whose:?}"); }
+        let (x, y) = (whose[0] + whose[2] / 2.0, whose[1] + whose[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.view == View::Choose);
+    }
+
     /// The guide's own controls fit across a narrow phone, whatever the list of channels is called.
     #[test]
     fn a_guides_controls_fit_a_phone() {
