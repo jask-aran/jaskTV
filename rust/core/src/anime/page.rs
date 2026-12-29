@@ -27,13 +27,13 @@ impl Anime {
         if seeds.is_empty() {
             match title.as_ref().map(|t| self.by_name(show, t)) {
                 Some(Ok(Some(id))) => seeds.push(id),
-                Some(Err(Later(s))) => return json!({ "later": s }),
+                Some(Err(Later { seconds: s, .. })) => return json!({ "later": s }),
                 _ => return json!({}),
             }
         }
         let family = match self.family(show, tmdb, seeds.clone()) {
             Ok(f) => f,
-            Err(Later(s)) => return json!({ "later": s }),
+            Err(Later { seconds: s, .. }) => return json!({ "later": s }),
         };
         let all = family.as_array().map(Vec::as_slice).unwrap_or_default();
         let ids: HashSet<i64> = all.iter().filter_map(|m| m["id"].as_i64()).collect();
@@ -126,13 +126,18 @@ fn date(d: &Value) -> Value {
     json!(match (m, day) { (Some(m), Some(d)) => format!("{y}-{m:02}-{d:02}"), (Some(m), None) => format!("{y}-{m:02}"), _ => y.to_string() })
 }
 
-/// Which of TMDB's episodes a part is: the season, its first and its last there. Only where the days or counts of both agree.
-fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Option<(i64, i64, Option<i64>)> {
+/// Which of TMDB's episodes a part is: the season, its first and its last there. Only where the days and counts of both
+/// agree; without the first, it's in that season and which episodes can't be told.
+type Placed = (i64, Option<i64>, Option<i64>);
+
+fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Option<Placed> {
     let first = day(&m["startDate"]);
     let count = m["episodes"].as_i64();
     let seasons: Vec<(i64, i64, Option<i64>)> = title["seasons"].as_array()?.iter().filter_map(|s| Some((s["season_number"].as_i64()?, s["episode_count"].as_i64()?, tmdb_day(&s["air_date"])))).filter(|s| s.0 > 0).collect();
-    let fits = |s: &(i64, i64, Option<i64>), offset: i64| offset + count.unwrap_or(1) <= s.1;
-    let to = |s: i64, offset: i64| (s, offset + 1, count.map(|c| offset + c));
+    // One with no end yet can be over many of TMDB's seasons (One Piece), unless this is the last of them.
+    let last = seasons.iter().map(|s| s.0).max();
+    let fits = |s: &(i64, i64, Option<i64>), offset: i64| offset + count.unwrap_or(1) <= s.1 && (count.is_some() || Some(s.0) == last);
+    let to = |s: i64, offset: i64| (s, Some(offset + 1), count.map(|c| offset + c));
     if let Some((r, s)) = row.and_then(|r| Some((r, seasons.iter().find(|s| Some(s.0) == r.season)?))) {
         // Further into a season TMDB doesn't say the day: the count has to do.
         if fits(s, r.offset) && (r.offset > 0 || near(s.2, first)) { return Some(to(s.0, r.offset)); }
@@ -142,7 +147,9 @@ fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Opt
     let mut offset = 0;
     for b in before.iter().filter(|b| day(&b["startDate"]).is_some_and(|d| d + 3 >= s.2.unwrap_or(0))) { offset += b["episodes"].as_i64()?; }
     // The first of a season has to begin with it.
-    (fits(s, offset) && (offset > 0 || near(s.2, Some(first)))).then(|| to(s.0, offset))
+    if fits(s, offset) && (offset > 0 || near(s.2, Some(first))) { return Some(to(s.0, offset)); }
+    // It begins the season, and has more than is in it: TMDB has the rest elsewhere.
+    (count.is_some() && offset == 0 && s.2.is_some_and(|d| (d - first).abs() <= 3)).then_some((s.0, None, None))
 }
 
 /// The answer, from all that is around a title:
@@ -152,7 +159,8 @@ fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Opt
 ///  - `next` {at (unix seconds), episode, id, season, number}: the next episode to air, of which part, and which of TMDB's.
 ///  - `parts`: everything of the series, in the order it came out. Each: `id` (AniList's), `title`, `names`, `kind` (Series,
 ///    Film, OVA, ONA, Special, Shorts), `main` (of the story's line; else an extra), `here` (part of this very title),
-///    `tmdb` {show, id} where it's known, `season` {number, from, to} in TMDB's seasons, `episodes`, `minutes`, `start`,
+///    `tmdb` {show, id} where it's known, `season` {number, from, to} in this title's seasons at TMDB (null where it can't be
+///    told, and for parts that aren't `here`; `from` and `to` are null where only the season can be), `episodes`, `minutes`, `start`,
 ///    `end`, `status` (airing, finished, upcoming), `score`, `studio`, `link`.
 ///  - `before`, `after`: the ids of the parts whose story comes right before and after this title.
 fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<&Value>, now: i64) -> Value {
@@ -175,7 +183,7 @@ fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<
     }
     let own: Vec<&Value> = all.iter().copied().filter(|m| regular(m)).collect();
     let empty = Value::Null;
-    let places: HashMap<i64, (i64, i64, Option<i64>)> = own.iter().enumerate().filter(|(_, m)| title.is_some() && m["format"] != "MOVIE")
+    let places: HashMap<i64, Placed> = own.iter().enumerate().filter(|(_, m)| title.is_some() && m["format"] != "MOVIE")
         .filter_map(|(i, m)| Some((id(m), season(m, rows.get(&id(m)), title.unwrap_or(&empty), &own[..i])?))).collect();
     let names = |m: &Value| json!({ "english": m["title"]["english"], "romaji": m["title"]["romaji"], "native": m["title"]["native"] });
     let parts: Vec<Value> = all.iter().map(|m| {
@@ -193,15 +201,22 @@ fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<
     }).collect();
     let next = all.iter().filter(|m| here(m)).filter_map(|m| Some((m["nextAiringEpisode"]["airingAt"].as_i64().filter(|t| *t > now)?, *m))).min_by_key(|(t, _)| *t).map(|(at, m)| {
         let episode = m["nextAiringEpisode"]["episode"].as_i64();
-        let place = places.get(&id(m)).zip(episode).map(|((s, from, _), e)| (*s, from + e - 1));
+        let place = places.get(&id(m)).zip(episode).and_then(|((s, from, _), e)| Some((*s, (*from)? + e - 1)));
         json!({ "at": at, "episode": episode, "id": id(m), "season": place.map(|p| p.0), "number": place.map(|p| p.1) })
     });
-    let beside = |way: &str| -> Vec<i64> {
-        let mut out: Vec<&Value> = all.iter().filter(|m| here(m)).flat_map(|m| joined(m)).filter(|(kind, to, _)| *kind == way && !seeds.contains(to)).filter_map(|(_, to, _)| by_id.get(&to).copied()).collect();
+    // From its first part back, and from its last on, past parts of its own: a film between two seasons is neither.
+    let beside = |way: &str, from: i64| -> Vec<i64> {
+        let (mut out, mut seen, mut look): (Vec<&Value>, HashSet<i64>, Vec<i64>) = (Vec::new(), HashSet::new(), vec![from]);
+        while let Some(at) = look.pop() {
+            if !seen.insert(at) { continue; }
+            for (_, to, _) in by_id.get(&at).into_iter().flat_map(|m| joined(m)).filter(|(kind, ..)| *kind == way) {
+                if seeds.contains(&to) { look.push(to); } else if let Some(m) = by_id.get(&to) { out.push(m); }
+            }
+        }
         out.sort_by_key(|m| when(m));
         out.dedup_by_key(|m| id(m));
         out.into_iter().map(id).collect()
     };
     json!({ "names": names(first), "studio": first["studios"]["nodes"][0]["name"], "score": first["averageScore"], "link": first["siteUrl"], "next": next,
-        "parts": parts, "before": beside("PREQUEL"), "after": beside("SEQUEL") })
+        "parts": parts, "before": beside("PREQUEL", id(first)), "after": beside("SEQUEL", id(own.last().unwrap_or(first))) })
 }

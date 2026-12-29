@@ -21,7 +21,7 @@ pub struct Reply {
 pub type Post = Box<dyn Fn(&Value) -> Reply + Send + Sync>;
 
 struct Pace {
-    until: Option<Instant>,
+    until: Option<(Instant, bool)>,
     last: Option<Instant>,
     limit: u64,
     left: u64,
@@ -34,9 +34,12 @@ pub struct Queue {
     pace: Mutex<Pace>,
 }
 
-/// It can't be asked now: try again in so many seconds.
+/// It can't be asked now: try again in so many seconds. `limit`: it's there, and has been asked all it allows for now.
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub struct Later(pub u64);
+pub struct Later {
+    pub seconds: u64,
+    pub limit: bool,
+}
 
 impl Queue {
     pub fn new(post: Post, gap: Duration) -> Self {
@@ -45,8 +48,8 @@ impl Queue {
 
     pub fn ask(&self, query: &str, variables: Value) -> Result<Value, Later> {
         let mut pace = self.pace.lock().unwrap();
-        if let Some(left) = pace.until.and_then(|t| t.checked_duration_since(Instant::now())) {
-            return Err(Later(left.as_secs() + 1));
+        if let Some((left, limit)) = pace.until.and_then(|(t, limit)| Some((t.checked_duration_since(Instant::now())?, limit))) {
+            return Err(Later { seconds: left.as_secs() + 1, limit });
         }
         // Quick for a page's two or three questions; evenly spread over the minute once most of it is spent.
         let gap = if pace.left * 2 > pace.limit { self.gap } else { self.gap.max(Duration::from_secs(60) / pace.limit.max(1) as u32).min(self.gap * 4) };
@@ -60,7 +63,7 @@ impl Queue {
         let hold = match reply.status {
             200 if reply.body["data"].is_object() => {
                 // The next would be refused.
-                pace.until = (reply.left == Some(0)).then(|| Instant::now() + Duration::from_secs(60));
+                pace.until = (reply.left == Some(0)).then(|| (Instant::now() + Duration::from_secs(60), true));
                 return Ok(reply.body["data"].clone());
             }
             429 => reply.wait.unwrap_or(60).clamp(1, 3600),
@@ -69,8 +72,9 @@ impl Queue {
             400..=499 => 600,
             _ => 60,
         };
-        pace.until = Some(Instant::now() + Duration::from_secs(hold));
-        Err(Later(hold))
+        let limit = reply.status == 429;
+        pace.until = Some((Instant::now() + Duration::from_secs(hold), limit));
+        Err(Later { seconds: hold, limit })
     }
 }
 
@@ -104,8 +108,8 @@ mod tests {
             _ => panic!("asked while it had said to wait"),
         }), Duration::ZERO);
         assert_eq!(q.ask("", json!({})).unwrap()["a"], 1);
-        assert_eq!(q.ask("", json!({})), Err(Later(30)));
-        assert!(q.ask("", json!({})).is_err_and(|l| l.0 <= 31));
+        assert_eq!(q.ask("", json!({})), Err(Later { seconds: 30, limit: true }));
+        assert!(q.ask("", json!({})).is_err_and(|l| l.seconds <= 31 && l.limit));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 

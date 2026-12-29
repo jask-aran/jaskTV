@@ -18,7 +18,7 @@ fn title(id: i64, format: &str, eps: i64, start: &str, end: &str, [romaji, engli
 fn titles() -> Vec<Value> {
     vec![
         title(16498, "TV", 25, "2013-04-07", "2013-09-29", ["Shingeki no Kyojin", "Attack on Titan", "進撃の巨人"], &["SnK"], &[("SEQUEL", 20958, "TV")]),
-        title(20958, "TV", 12, "2017-04-01", "2017-06-17", ["Shingeki no Kyojin Season 2", "Attack on Titan Season 2", "進撃の巨人 Season２"], &["SnK 2"], &[("PREQUEL", 16498, "TV")]),
+        title(20958, "TV", 12, "2017-04-01", "2017-06-17", ["Shingeki no Kyojin Season 2", "Attack on Titan Season 2", "進撃の巨人 Season２"], &["SnK 2", "Attack on Titan Wit Arc"], &[("PREQUEL", 16498, "TV")]),
         title(113415, "TV", 24, "2020-10-03", "2021-03-27", ["Jujutsu Kaisen", "JUJUTSU KAISEN", "呪術廻戦"], &["JJK"], &[("PREQUEL", 131573, "MOVIE"), ("SEQUEL", 145064, "TV"), ("OTHER", 147463, "ONA")]),
         title(145064, "TV", 23, "2023-07-06", "2023-12-28", ["Jujutsu Kaisen 2nd Season", "JUJUTSU KAISEN Season 2", "呪術廻戦 第2期"], &[], &[("PREQUEL", 113415, "TV")]),
         title(131573, "MOVIE", 1, "2021-12-24", "2021-12-24", ["Jujutsu Kaisen 0", "JUJUTSU KAISEN 0", "呪術廻戦 0"], &["Jujutsu Kaisen Movie"], &[("SEQUEL", 113415, "TV")]),
@@ -55,6 +55,8 @@ fn season(first: i64, runs: &[(i64, &str)]) -> Value {
 fn tmdb(path: &str, q: &str) -> Option<Value> {
     let show = |id: i64, name: &str, first: &str, seasons: Value| json!({ "id": id, "name": name, "first_air_date": first, "poster_path": "/p.jpg", "genres": [{ "id": 16, "name": "Animation" }], "original_language": "ja", "seasons": seasons });
     let q = q.to_lowercase();
+    // An arc by its own name: TMDB gives the show.
+    if path == "search/tv" && q.contains("wit+arc") || q.contains("wit%20arc") { return Some(json!({ "results": [{ "id": 1429, "name": "Attack on Titan", "original_name": "進撃の巨人", "original_language": "ja", "genre_ids": [16], "first_air_date": "2013-04-07" }] })); }
     Some(match path {
         "search/tv" => json!({ "results": if q.contains("attack") { vec![json!({ "id": 1429, "name": "Attack on Titan", "first_air_date": "2013-04-07" })] } else if q.contains("second") { vec![json!({ "id": 5, "name": "The Second Wife", "first_air_date": "1990-01-01" })] } else { vec![] } }),
         "search/movie" => json!({ "results": [] }),
@@ -217,6 +219,14 @@ fn what_tmdb_gave_that_plainly_isnt_it_is_put_right_only_by_a_proper_name() {
     r.media.scan(&tmdb, &r.anime(anilist));
     assert_eq!(r.is("Kaisen Second"), (Some(95479), Some(1), Some(25)));
     assert_eq!(r.is("of Nothing").0, Some(5), "left as TMDB had it");
+}
+
+#[test]
+fn an_arc_with_a_name_of_its_own_isnt_the_shows_first_season() {
+    let r = Rig::new("arc", &["shows/Attack on Titan Wit Arc/Attack on Titan Wit Arc - 02.mkv", "shows/Attack on Titan Wit Arcs/Attack on Titan Wit Arcs - 02.mkv"]);
+    r.media.scan(&tmdb, &r.anime(anilist));
+    assert_eq!(r.is("Arc - 02"), (Some(1429), Some(2), Some(2)));
+    assert_eq!(r.is("Arcs - 02"), (Some(1429), Some(1), Some(2)), "AniList has none of that name: as TMDB had it");
 }
 
 #[test]

@@ -121,7 +121,7 @@ impl Anime {
             Ok(match place(&show, begins, row.as_ref(), &m, &name, *f)? {
                 Place::Known(at) => At::Tmdb(title.clone(), at, anilist),
                 // It's this anime, and TMDB doesn't have it where the list says.
-                Place::Unknown if own(&m, *f) && (had.is_none() || proper) => At::Own(m.clone()),
+                Place::Unknown if own(&m, *f) && had != Some(id) && (had.is_none() || proper) => At::Own(m.clone()),
                 _ => At::No,
             })
         }).collect()
@@ -159,6 +159,10 @@ fn place(show: &Show, begins: Option<(bool, i64)>, row: Option<&Row>, m: &Value,
     // The show's extras are numbered in ways of their own.
     if season == 0 { return Ok(Place::Known(None)); }
     let later = name.season > 1 || name.part > 1 || begins.is_some_and(|(regular, at)| !regular || at > 0);
+    // "Final Season Part 2 S04E20": TMDB's own season, said outright.
+    if season > 1 && row.is_some_and(|r| r.season == Some(season)) && show.seasons.iter().any(|s| s.0 == season) && show.episodes(season)?.iter().any(|e| e.0 == n) {
+        return Ok(Place::Known(None));
+    }
     let within = season == 1 || season == name.season || row.is_some_and(|r| r.season == Some(season) && later);
     if !within {
         // "Shingeki no Kyojin S02E05": the show's own name, and a season of TMDB's.

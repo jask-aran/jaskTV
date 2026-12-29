@@ -22,7 +22,7 @@ mod page;
 
 pub use ask::Later;
 pub use files::{Asked, At, Why};
-pub use names::alike;
+pub use names::{alike, same};
 use list::{List, Row};
 
 /// How TMDB is asked: a path and a query.
@@ -84,7 +84,7 @@ impl Anime {
             let names: serde_json::Map<String, Value> = some.iter().enumerate().map(|(i, n)| (format!("q{i}"), json!(n))).collect();
             let v = self.queue.ask(&format!("query({}){{{}}}", params.join(","), pages.join(" ")), Value::Object(names))?;
             for (i, n) in some.iter().enumerate() {
-                let Some(all) = v[format!("q{i}")]["media"].as_array() else { return Err(Later(60)) };
+                let Some(all) = v[format!("q{i}")]["media"].as_array() else { return Err(Later { seconds: 60, limit: false }) };
                 self.keep(&file(n), &json!(all));
                 out.insert(n.clone(), all.clone());
             }

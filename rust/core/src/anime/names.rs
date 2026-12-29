@@ -78,6 +78,10 @@ pub fn name(s: &str) -> Name {
     Name { text: text.replace("ou", "o").replace("oo", "o").replace("uu", "u"), season: season.unwrap_or(1), part: part.unwrap_or(1) }
 }
 
+pub fn same(a: &str, b: &str) -> bool {
+    name(a) == name(b)
+}
+
 /// The words of a name that tell it from others.
 fn telling(s: &str) -> Vec<String> {
     let common = ["the", "and", "movie", "film", "season", "series", "part", "first", "second", "third", "final", "special", "specials", "ova", "episode", "anime"];

@@ -771,7 +771,8 @@ impl Media {
                 match anime.identify(&asked, had, tmdb) {
                     Ok(said) => break Some(said),
                     // Its limit: over in a minute. It's waited for a few times in a scan, and not when there is another to do.
-                    Err(Why::Anilist(Later(s))) if s <= 90 && waits < 5 => {
+                    // Away, it isn't waited for at all.
+                    Err(Why::Anilist(Later { seconds: s, limit: true })) if s <= 90 && waits < 5 => {
                         waits += 1;
                         let until = std::time::Instant::now() + std::time::Duration::from_secs(s);
                         while std::time::Instant::now() < until && !self.again.load(Ordering::SeqCst) { std::thread::sleep(std::time::Duration::from_millis(250)); }
@@ -794,6 +795,8 @@ impl Media {
                         (f.season, f.episode, f.named) = (new.0, new.1, (new != named).then_some(named));
                         f.anilist = Some(id);
                     }
+                    // Of a show TMDB has, but it doesn't say where: it stays there.
+                    At::Own(_) if f.tmdb.is_some() && f.anilist.is_none() && !unlike(f, &json!({ "title": f.title })) => {}
                     At::Own(title) => {
                         f.clear_details();
                         f.drop_anilist();
@@ -1184,10 +1187,21 @@ fn own_title(f: &mut MediaFile, m: &Value) {
     f.original_language = match m["countryOfOrigin"].as_str() { Some("JP") => Some("ja"), Some("KR") => Some("ko"), Some("CN" | "TW") => Some("zh"), _ => None }.map(Into::into);
 }
 
-/// Whether what TMDB's search gave plainly isn't what the file's name says: no word of either in the other, or a film of
-/// another year. TMDB knows titles by other names too, so this is only a reason to ask AniList.
+/// Whether what TMDB's search gave plainly isn't what the file's name says: nothing to do with it, or an anime where the
+/// name says more than the show's ("Nisemonogatari - 02" isn't the second episode of Monogatari). TMDB knows titles by
+/// other names too, so this is only a reason to ask AniList.
 fn isnt_it(f: &MediaFile, hit: &Value) -> bool {
-    let names: Vec<&str> = ["title", "name", "original_title", "original_name"].iter().filter_map(|k| hit[k].as_str()).collect();
+    let anime = matches!(hit["original_language"].as_str(), Some("ja" | "zh" | "cn" | "ko")) && hit["genre_ids"].as_array().is_some_and(|g| g.iter().any(|g| g == 16));
+    unlike(f, hit) || (anime && anime_names(f).first().is_some_and(|n| !hit_names(hit).iter().any(|h| crate::anime::same(n, h))))
+}
+
+fn hit_names(hit: &Value) -> Vec<&str> {
+    ["title", "name", "original_title", "original_name"].iter().filter_map(|k| hit[k].as_str()).collect()
+}
+
+/// No word of either in the other, or a film of another year.
+fn unlike(f: &MediaFile, hit: &Value) -> bool {
+    let names = hit_names(hit);
     let said = [&f.guess_title, &f.alt_title];
     let alike = said.iter().filter(|s| !s.is_empty()).any(|s| names.iter().any(|n| crate::anime::alike(s, n)));
     let year = hit["release_date"].as_str().and_then(|d| d.get(..4)?.parse::<i32>().ok());
