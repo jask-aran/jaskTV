@@ -7,12 +7,14 @@ const FRAME: f64 = 1.0 / 60.0;
 
 fn size() -> (f32, f32) { if on_tv() { (960.0, 540.0) } else if forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) } }
 
-fn runtime(fill: impl FnOnce(&mut State)) -> Runtime<State> {
-    let app = App::new(AppSpec::without_init("t", size(), view));
+fn runtime(fill: impl FnOnce(&mut State)) -> Runtime<State> { runtime_of(size(), fill) }
+
+fn runtime_of(size: (f32, f32), fill: impl FnOnce(&mut State)) -> Runtime<State> {
+    let app = App::new(AppSpec::without_init("t", size, view));
     let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
     s.library = Some(Library::default());
     fill(&mut s);
-    let mut rt = Runtime::new(s, view, size(), rune::Env::new(true, 1.0));
+    let mut rt = Runtime::new(s, view, size, rune::Env::new(true, 1.0));
     rt.hooks.on_key_capture = Some(crate::on_key);
     rt.hooks.on_key_up_capture = Some(crate::on_key_up);
     frames(&mut rt, 30);
@@ -70,6 +72,55 @@ fn two_presses_on_the_picture() {
     twice(&mut rt, 0.5);
     assert_eq!(time(&rt), 590.0, "nothing in the middle");
     assert!(!rt.state.fullscreen);
+}
+
+fn library_title(show: bool) -> crate::Open {
+    let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), show, ..Default::default() };
+    let own = Episode { season: 1, episode: 1, label: "S1 E1".into(), media_key: "own:1".into(), ..Default::default() };
+    crate::Open { page: Some(TitlePage { card: card.clone(), own: vec![own], ..Default::default() }), card, season: 1, downloaded_only: false, guide: vec![], sources: None, person: None }
+}
+
+/// An episode in Show sources has the menu the title page's has: a right click, a held finger, or OK held.
+#[test]
+fn an_episode_in_show_sources_has_its_menu() {
+    let mut rt = runtime(|s| {
+        s.open.push(library_title(true));
+        s.show_sources = Some(serde_json::from_value(serde_json::json!({ "sources": [], "seasons": [{ "season": 1, "episodes": [{ "season": 1, "episode": 2, "name": "Two", "sources": 3 }] }] })).unwrap());
+        (s.show_sources_open, s.show_sources_season) = (true, 1);
+    });
+    let key = "show-src-ep-1-2";
+    let (x, y) = middle(at(&rt, key));
+    if on_tv() {
+        rt.update(move |_, tx| tx.focus_when_shown(key, true));
+        frames(&mut rt, 10);
+        rt.key(rune::KeyEvent { key: rune::Key::ContextMenu, mods: Default::default() });
+    } else if phone_layout() {
+        rt.touch(1, rune::TouchPhase::Started, x, y, 1.0);
+        frames(&mut rt, 50);
+        rt.touch(1, rune::TouchPhase::Ended, x, y, 1.9);
+    } else {
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+    }
+    frames(&mut rt, 20);
+    assert!(rt.presented("ctx-0").is_some(), "its menu is open");
+    assert!(rt.state.open[0].sources.is_none(), "and the press itself did nothing");
+}
+
+/// A small window's sidebar has Continue watching as rows, with the menu its pictures have.
+#[test]
+fn a_small_sidebars_rows_have_their_menu() {
+    if !desktop_layout() { return; }
+    let mut rt = runtime_of((680.0, 640.0), |s| {
+        s.watching = vec![serde_json::from_value(serde_json::json!({ "identity": "x", "name": "A film", "card": { "key": "movie:7", "title": "A film", "tmdb": 7 } })).unwrap()];
+    });
+    let (x, y) = middle(at(&rt, "kw-0"));
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    frames(&mut rt, 20);
+    assert!(rt.presented("context-menu").is_some() && rt.state.open.is_empty());
 }
 
 /// Nothing a finger presses is lower than 44 points on the library's page, a menu of its and in Settings.

@@ -271,40 +271,9 @@ impl Tv for El {
     /// is down the card's hold ring tracks the press progress (`tv_hold_ring`, drawn in `browse`).
     /// Pointer long-press suppresses the normal card press, as Rune does.
     fn tv_pointer_context(self, card: &std::rc::Rc<Card>, watching: Option<&Watching>, me: &str) -> El {
-        // One Rc share for both press handlers: this is built per card per rebuild, and the
-        // old triple `make()` deep-cloned the card/watching three times (one clone was
-        // thrown away just to borrow the key string). The pressing handler needs only the
-        // key, cloned as a bare String.
-        let shared = std::rc::Rc::new((card.clone(), watching.cloned(), me.to_string()));
-        let pressing_key = me.to_string();
-        let long_shared = shared.clone();
-        self.long_press_delay(std::time::Duration::from_millis(550))
-            .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                s.pointer_hold(&pressing_key, pressing, tx);
-            })
-            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                // Queue focus on the held card (no ring for pointer) so the modal restores to it
-                // on dismiss even when the hold began on an unfocused card (touch/right-click).
-                let (c, w, m) = &*long_shared;
-                tx.focus_when_shown(m.clone(), false);
-                s.set_card_context(m, c, w.as_ref());
-                s.open_context_menu_at(at.window_x, at.window_y);
-                s.play_nav_sound(0);
-                tx.instant();
-            })
-            .on_secondary_press({
-                let shared = shared.clone();
-                move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
-                    s.clear_pointer_hold();
-                    let (c, w, m) = &*shared;
-                    tx.focus_when_shown(m.clone(), false);
-                    s.set_card_context(m, c, w.as_ref());
-                    s.open_context_menu_at(at.x, at.y);
-                    s.play_nav_sound(0);
-                    tx.instant();
-                }
-            })
+        // One Rc share: this is built per card per rebuild.
+        let shared = std::rc::Rc::new((card.clone(), watching.cloned()));
+        held_menu(self, me, move |s, me| s.set_card_context(me, &shared.0, shared.1.as_ref()))
     }
     /// Down from a shelf heading / View all enters the shelf at the card it currently sits on:
     /// a rotating carousel keeps its remembered active card (already at the fixed slot, so the
@@ -333,6 +302,29 @@ impl Tv for El {
             true
         })
     }
+}
+
+/// Holding `e` (its key is `me`) with a mouse or a finger, or a right click, opens the menu that holding OK or Menu opens on a
+/// TV: `offer` says what is in it. While the pointer is down the hold ring follows it, and the press itself doesn't run.
+fn held_menu(e: El, me: &str, offer: impl Fn(&mut State, &str) + 'static) -> El {
+    let me: std::rc::Rc<str> = me.into();
+    let open = std::rc::Rc::new({
+        let me = me.clone();
+        move |s: &mut State, x: f32, y: f32, tx: &mut Tx| {
+            s.clear_pointer_hold();
+            // Focused first (no ring for a pointer), so closing the menu comes back here though it wasn't focused before.
+            tx.focus_when_shown(me.to_string(), false);
+            offer(s, &me);
+            s.open_context_menu_at(x, y);
+            s.play_nav_sound(0);
+            tx.instant();
+        }
+    });
+    let mouse = open.clone();
+    e.long_press_delay(std::time::Duration::from_millis(550))
+        .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| s.pointer_hold(&me, pressing, tx))
+        .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| open(s, at.window_x, at.window_y, tx))
+        .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| mouse(s, at.x, at.y, tx))
 }
 
 /// The reveal selector for a Continue card's episode stop: `"{wk}-episode"` is a
@@ -3023,7 +3015,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
     let shared = std::rc::Rc::new(w.card.clone());
     let mut open = row().key(format!("kw-{i}")).grow(1.0).shrink().gap(8.0).items_center().cursor(Cursor::Pointer)
         .on_hover_change(hover(&shared)).tv_follow(&shared, None, &format!("kw-{i}"))
-        .tv_context(&shared, Some(w), &format!("kw-{i}"))
+        .tv_context(&shared, Some(w), &format!("kw-{i}")).tv_pointer_context(&shared, Some(w), &format!("kw-{i}"))
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
@@ -5989,13 +5981,8 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         // fresh Card+Episode clone per closure); lib copies the data at call time as before.
         let ctx: std::rc::Rc<(Card, Episode)> = std::rc::Rc::new((card.clone(), (*e).clone()));
         let ctx_key = format!("ep-play-{}-{}", e.season, e.episode);
-        let focus_ctx = ctx.clone();
-        let hold_ctx = ctx.clone();
-        let sec_ctx = ctx;
-        let hold_key = ctx_key.clone();
-        let sec_key = ctx_key.clone();
-        let press_key = ctx_key.clone();
-        let mut play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
+        let (focus_ctx, held_ctx, held_key) = (ctx.clone(), ctx, ctx_key.clone());
+        let play = row().key(ctx_key.clone()).grow(1.0).shrink().px(if on_tv() { 9.0 } else { 10.0 }).py(if on_tv() { 9.0 } else { 10.0 }).gap(if on_tv() { 10.0 } else { 12.0 }).radius(if on_tv() { 10.0 } else { 12.0 }).cursor(Cursor::Pointer)
             .hover(white(0.04)).press(white(0.10)).no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
             .tv().on_press(move |s: &mut State| play_title(s, &item, episode)).child(still).child(text)
             // `tv_focus_ctx` is read at menu-open/event time, never by `view` (see
@@ -6011,26 +5998,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         // can't also start Play. A hold (or right-click) opens the episode's context menu —
         // Choose sources lives there — and the hold ring tracks the pointer while it is down,
         // as on cards. Focus (no ring) is queued first so the modal restores to this tile.
-        play = play.long_press_delay(std::time::Duration::from_millis(550))
-            .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| {
-                s.pointer_hold(&press_key, pressing, tx);
-            })
-            .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                tx.focus_when_shown(hold_key.clone(), false);
-                s.set_title_episode_context(&hold_key, &hold_ctx.0, &hold_ctx.1);
-                s.open_context_menu_at(at.window_x, at.window_y);
-                s.play_nav_sound(0);
-                tx.instant();
-            })
-            .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
-                s.clear_pointer_hold();
-                tx.focus_when_shown(sec_key.clone(), false);
-                s.set_title_episode_context(&sec_key, &sec_ctx.0, &sec_ctx.1);
-                s.open_context_menu_at(at.x, at.y);
-                s.play_nav_sound(0);
-                tx.instant();
-            });
+        let play = held_menu(play, &held_key, move |s, me| s.set_title_episode_context(me, &held_ctx.0, &held_ctx.1));
         if (*copies == 1 && !addons) || card.tmdb.is_none() { return tile.child(play); }
         let choose = row().key(format!("ep-sources-{}-{}", e.season, e.episode)).self_center()
             .h(if on_tv() { tv_metrics::EP_SOURCE_H } else if compact() { TOUCH } else { 36.0 }).px(if on_tv() { 10.0 } else { 9.0 }).gap(4.0).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 18.0 }).items_center().fill(white(0.08)).hover_fill(white(0.18))
@@ -7326,9 +7294,9 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                         // inside one another: Left/Right moves between main, quick-download and
                         // Sources rather than hiding the buttons inside the row's box.
                         let row_key = format!("show-src-ep-{se}-{number}");
-                        let ctx_key = row_key.clone();
-                        let ctx_card = card.clone();
-                        let ctx_ep = (*ep).clone();
+                        let (ctx_key, held_key) = (row_key.clone(), row_key.clone());
+                        let ctx = std::rc::Rc::new((card.clone(), (*ep).clone()));
+                        let held_ctx = ctx.clone();
                         let main = row().key(row_key).grow(1.0).shrink().min_w(0.0).gap(10.0).items_center()
                             .cursor(Cursor::Pointer).no_focus_ring().focus_fill(white(0.16))
                             .focusable(true).press_on_return().tv()
@@ -7336,10 +7304,11 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                             // As the episode tile above: the context is event-time state
                             // `view` never reads, so TV focus gains stay live-only.
                             .chain_on_focus_change(move |s: &mut State, on, tx| {
-                                if on { s.set_show_episode_context(&ctx_key, &ctx_card, &ctx_ep); }
+                                if on { s.set_show_episode_context(&ctx_key, &ctx.0, &ctx.1); }
                                 if on_tv() { tx.live_only(); }
                             })
                             .child(thumb).child(text);
+                        let main = held_menu(main, &held_key, move |s, me| s.set_show_episode_context(me, &held_ctx.0, &held_ctx.1));
                         // On a compact panel the actions beside the 72pt thumb squeezed the
                         // title/overview to a sliver; stack them under the text instead.
                         list = if short {
