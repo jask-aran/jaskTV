@@ -96,7 +96,7 @@ fn shade() -> El {
 pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // The bar is the same on every page, also on one drawn smaller.
     let u = unit();
-    let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
+    let on = |d: Dest| d == s.dest && !searching(s) && s.open.is_empty();
     // Sized for the 904pt bar (960dp logical width less 2×28pt top-bar inset at native
     // scale): the cuts here and in the tabs below bring the bar's intrinsic width to
     // ~879pt, leaving ~25pt of slack for the two growing spacers instead of
@@ -135,8 +135,8 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // selected Settings gear and the active downloads pill are marked; focus itself stays the
     // glass wash, so the two never read as one state.
     let mut search = glass_circle(&icons::SEARCH, "Search", tv_metrics::TOPBAR_CIRCLE * u).key("nav-search").tv()
-        .on_press(|s: &mut State| s.open_tv_keyboard("search"));
-    if !s.searched.is_empty() || (s.tv_keys && s.tv_field_key == "search") {
+        .on_press(|s: &mut State, tx: &mut Tx| s.open_tv_search(tx));
+    if searching(s) || (s.tv_keys && s.tv_field_key == "search") {
         search = search.border(1.5, white(0.5));
     }
     let downloads = downloads_pill(s);
@@ -321,6 +321,46 @@ fn system_field(s: &State, hint: &str) -> El {
         .min_w(0.0)
         .autofocus()
         .on_edit(pick)
+}
+
+/// How wide the search's keys are, with the space around them.
+pub(super) const FIND_KEYS_W: f32 = 292.0;
+
+/// The search's keys: a column at the left of its results, so both are seen. Right of the last key is the first result, as
+/// is Done.
+pub(super) fn find_keys(s: &State) -> El {
+    const GAP: f32 = 5.0;
+    let wide = FIND_KEYS_W - page_start() - content_inset();
+    let key = (wide - 5.0 * GAP) / 6.0;
+    let press = |id: String, caption: &str, w: f32, size: f32, strong: bool| key_button(id, caption, w, size, strong).h(36.0).radius(9.0).tv();
+    let text = &s.query.text;
+    let mut keys = col().key("find-keys").w(FIND_KEYS_W).h_full().shrink_by(0.0).pl(page_start() + content_inset()).pt(page_header() + 8.0).gap(GAP)
+        .child(row().w(wide).h(42.0).px(12.0).gap(8.0).mb(5.0).radius(11.0).items_center().fill(white(0.07)).border(1.0, white(0.14))
+            .child(icon(&icons::SEARCH, 15.0).color(white(0.6)))
+            .child(label(if text.is_empty() { "Search".to_string() } else { text.clone() }, 15.0, 500.0, if text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
+    for line in ["abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234", "567890"] {
+        keys = keys.child(row().gap(GAP).children(line.chars().map(|ch| {
+            press(kb_id(ch), &ch.to_string(), key, 15.0, false).on_press(move |s: &mut State| s.tv_keyboard_char(ch))
+        })));
+    }
+    let third = (wide - 2.0 * GAP) / 3.0;
+    let half = (wide - GAP) / 2.0;
+    keys = keys
+        .child(row().gap(GAP)
+            .child(press("kb-space".into(), "Space", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_char(' ')))
+            .child(press("kb-back".into(), "⌫", third, 14.0, false).help("Backspace").on_press(|s: &mut State| s.tv_keyboard_backspace()))
+            .child(press("kb-clear".into(), "Clear", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_clear())))
+        .child(row().gap(GAP)
+            .child(press("tv-kb-system".into(), "Keyboard", half, 12.5, false).help("Type with the system keyboard").on_press(|s: &mut State, tx: &mut Tx| { s.open_tv_keyboard("search"); s.tv_keyboard_system = true; tx.focus("tv-kb-input", true); }))
+            .child(press("kb-done".into(), "Done", half, 12.5, true).on_press(|s: &mut State, tx: &mut Tx| if let Some(first) = first_found(s) { tx.focus_when_shown(first, true); })));
+    // Someone's phone nearby can be typed on instead.
+    #[cfg(linked)]
+    if let Some((id, name)) = crate::devices::text_remote_target(s) {
+        keys = keys.child(row().key("tv-kb-remote").w(wide).h(36.0).px(12.0).gap(8.0).radius(9.0).items_center().fill(white(0.1)).border(1.0, white(0.16)).cursor(Cursor::Pointer).tv()
+            .on_press(move |s: &mut State, _tx: &mut Tx| crate::devices::open_text_remote(s, &id))
+            .child(icon(&icons::PHONE, 15.0).color(Color::WHITE)).child(label(format!("Type on {name}"), 12.5, 600.0, Color::WHITE).truncate().grow(1.0).shrink()));
+    }
+    keys
 }
 
 /// The generic in-app TV keyboard for every TV text field: a character grid the arrows move over,

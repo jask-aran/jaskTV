@@ -1639,6 +1639,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             Some((_, p)) => person_page(s, &open.card, p.as_ref(), w),
             None => title_page(s, open, w, h),
         }
+    } else if tv_finding(s) {
+        search_page(s, w - tv::FIND_KEYS_W)
     } else if searching(s) {
         search_page(s, w)
     } else if let Some(collection) = s.personal_collection {
@@ -1692,6 +1694,9 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     };
     // Pages keep clear of the phone bottom bar (foot is 0 on desktop/TV/wide layouts).
     let content = content.pb(foot());
+    let content = if tv_finding(s) {
+        row().w_full().h_full().child(tv::find_keys(s)).child(el().grow(1.0).shrink().min_w(0.0).h_full().child(content))
+    } else { content };
     // Settings keeps its list of pages beside the one that's open.
     let content = if s.dest == Dest::Settings && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() && s.personal_collection.is_none() && settings::beside() {
         row().w_full().h_full().child(settings::list(s, header_height, under_header)).child(el().grow(1.0).shrink().min_w(0.0).h_full().child(content))
@@ -1846,7 +1851,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             root = root.child(sources_sheet(s, &o.card, page, sheet, w, clear_h, page_start(), 0.0));
         }
     }
-    if s.tv_keys && on_tv() {
+    if s.tv_typing() && on_tv() {
         root = root.child(tv::tv_keyboard(s, w));
     }
     if let Some(e) = &s.pin_entry {
@@ -2864,7 +2869,28 @@ fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<
 const SEARCH_WORDS: &str = "Films, shows, channels, games";
 
 /// A search's results are up, whichever page it was asked from.
-pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (s.results.is_some() || !s.searched.is_empty()) }
+pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (s.results.is_some() || !s.searched.is_empty() || tv_finding(s)) }
+
+/// A TV's search is what shows: its keys at the left, and beside them what they find.
+pub(crate) fn tv_finding(s: &State) -> bool {
+    on_tv() && s.open.is_empty() && !s.show_sign_in && !s.welcome_shown() && !s.tv_typing() && (s.tv_keys || s.results.is_some() || !s.searched.is_empty())
+}
+
+/// The first thing found, for a remote to land on: of the kind that is shown first.
+fn first_found(s: &State) -> Option<String> {
+    let row = |kind: &str| match kind {
+        "games" if !s.found.games.is_empty() => Some("found-game-0".to_string()),
+        "channels" if !s.found.channels.is_empty() => Some("found-channel-0".to_string()),
+        "people" if !s.found.people.is_empty() => Some("cast-0".to_string()),
+        _ => None,
+    };
+    let title = || s.search_listing(1, false).first().map(|x| format!("search-0-{}", x.key));
+    match s.search_type {
+        FIND_CHANNELS => row("channels"), FIND_GAMES => row("games"), FIND_PEOPLE => row("people"),
+        FIND_ALL if s.search_scope == 0 => s.found.order.iter().map(String::as_str).chain(["people"]).find_map(|k| if k == "titles" { title() } else { row(k) }).or_else(title),
+        _ => title(),
+    }
+}
 
 /// Whether posters have their titles under them: always among a search's results, which are read rather than recognised.
 fn titles_under(s: &State) -> bool { searching(s) || s.prefs.show_card_titles(on_tv()) }
@@ -2890,7 +2916,7 @@ fn search_field(s: &State, wide: f32) -> El {
             .border(1.0, white(0.1))
             .cursor(Cursor::Pointer)
             .tv()
-            .on_press(|s: &mut State| s.open_tv_keyboard("search"))
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_tv_search(tx))
             .child(icon(&icons::SEARCH, 15.0).color(c(0xD8D8D8)))
             .child(
                 label(
@@ -4930,6 +4956,13 @@ const FIND_PEOPLE: u8 = 5;
 fn search_page(s: &State, w: f32) -> El {
     let q = s.query.text.trim().to_string();
     let inset = page_start() + content_inset();
+    // A TV's search opens before there is anything to look for.
+    if q.is_empty() {
+        let saved: std::rc::Rc<[Card]> = s.library.as_ref().map_or(&[][..], |l| &l.watchlist).iter().take(12).cloned().collect();
+        let page = col().w_full().pt(page_header() + 8.0).pb(40.0).gap(14.0);
+        return if saved.is_empty() { page.child(el().pl(inset).pr(right_pad()).child(label(SEARCH_WORDS, 14.0, 400.0, c(DIM)).wrap())) }
+            else { page.child(el().pl(inset).pr(right_pad()).child(section_title("Your watchlist"))).child(card_grid(s, saved, w, "search-saved")) };
+    }
     let mut page = col().w_full().pt(page_header() + 8.0).pb(40.0).gap(14.0).child(el().pl(inset).pr(right_pad()).child(section_title(&format!("Results for “{q}”")).wrap()));
     let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
     let Some(results) = &s.results else { return page.child(words("Searching…".into())) };

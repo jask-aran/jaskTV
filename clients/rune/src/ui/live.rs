@@ -1468,6 +1468,76 @@ mod tests {
         }
     }
 
+    fn found_things(s: &mut State) {
+        let found: crate::Found = serde_json::from_value(serde_json::json!({
+            "order": ["titles", "games", "channels"],
+            "titles": (0..12).map(|n| serde_json::json!({ "key": format!("movie:{n}"), "title": format!("Film {n}"), "tmdb": n + 1, "show": false })).collect::<Vec<_>>(),
+            "channels": [{ "key": "US:espn", "name": "ESPN", "country": "United States", "logo": null, "keys": ["p|1"], "on": null }],
+        })).unwrap();
+        s.found = found;
+        s.results = Some(std::mem::take(&mut s.found.titles));
+        s.searched = s.query.text.clone();
+    }
+
+    /// Ctrl+F is the search box, from any page.
+    #[test]
+    fn ctrl_f_goes_to_the_search() {
+        if on_tv() { return; }
+        for dest in [Dest::Home, Dest::Movies, Dest::Library, Dest::Settings] {
+            let mut rt = runtime(View::Sport, if compact() { (412.0, 900.0) } else { (1400.0, 900.0) }, |_| {});
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            rt.update(move |s, _| s.dest = dest);
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { ctrl: true, cmd: true, ..Default::default() } });
+            for _ in 0..10 { rt.frame(1.0 / 60.0); }
+            assert!(rt.core().focused_key().is_some_and(|k| k.contains("search")), "{dest:?}: {:?}", rt.core().focused_key());
+            rt.key_up(rune::KeyEvent { key: rune::Key::Command('f'), mods: Default::default() });
+            rt.key(rune::KeyEvent { key: rune::Key::Command('3'), mods: rune::Mods { ctrl: true, cmd: true, ..Default::default() } });
+            for _ in 0..3 { rt.frame(1.0 / 60.0); }
+            assert_eq!(rt.state.dest, Dest::ALL[2], "from {dest:?}");
+        }
+    }
+
+    /// A TV's search: its keys beside the results, Right and Done to the first of them, Back to the keys and then out.
+    #[test]
+    fn a_tvs_search_is_typed_beside_what_it_finds() {
+        if !on_tv() { return; }
+        let mut rt = runtime(View::Sport, (960.0, 540.0), |_| {});
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        let settle = |rt: &mut rune::Runtime<State>| for _ in 0..30 { rt.frame(1.0 / 60.0); };
+        let focused = |rt: &rune::Runtime<State>| rt.core().focused_key().unwrap_or_default().to_string();
+        // Arrows closer together than a thumb can press them are dropped, by the real clock.
+        let press = |rt: &mut rune::Runtime<State>, key: rune::Key| {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+            rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        };
+        rt.update(|s, tx| { s.dest = Dest::Home; s.open_tv_search(tx); });
+        settle(&mut rt);
+        assert_eq!(focused(&rt), "kb-a");
+        press(&mut rt, rune::Key::Right);
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.query.text, "b");
+        rt.update(|s, _| found_things(s));
+        settle(&mut rt);
+        let (key, card) = (rt.presented("kb-f").expect("the keys stay").0, rt.presented("search-0-movie:0").expect("the first film").0);
+        assert!(key[0] + key[2] <= card[0] && card[1] < 300.0, "beside each other: {key:?} {card:?}");
+        assert!(rt.presented("kb-done").unwrap().0[1] + 36.0 <= 540.0, "all of the keys are on the screen");
+        // Along the row of keys and into the results.
+        for _ in 0..5 { press(&mut rt, rune::Key::Right); }
+        assert!(!focused(&rt).starts_with("kb-"), "{}", focused(&rt));
+        press(&mut rt, rune::Key::Escape);
+        assert_eq!(focused(&rt), "kb-a", "Back is the keys");
+        rt.update(|_, tx| tx.focus("kb-done", true));
+        settle(&mut rt);
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(focused(&rt), "search-0-movie:0", "Done is the first result");
+        press(&mut rt, rune::Key::Escape);
+        press(&mut rt, rune::Key::Escape);
+        assert!(!rt.state.tv_keys && rt.state.query.text.is_empty(), "and Back again is out of it");
+    }
+
     /// A live stream that can be gone back in has a short bar that ends at Live; a recorded channel has its programme
     /// instead, from its start, and Live to come back by.
     #[test]

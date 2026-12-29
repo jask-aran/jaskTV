@@ -4986,6 +4986,7 @@ impl State {
         }
         self.personal_collection = None;
         self.phone_search = false;
+        if self.tv_keys && self.tv_field_key == "search" { self.close_tv_keyboard(); }
         // Live TV opens on its tab, not on the page last left inside it.
         self.live.close();
         if d.is_live_page() && !stage_static_client() { self.poll_live(tx); }
@@ -5256,7 +5257,7 @@ impl State {
     /// else. (TV layout itself is checked by callers: the jump only arms inside the
     /// TV branch of `on_key`, and poll adds its own layout test.)
     fn up_hold_blocked(&self) -> bool {
-        let blocked = self.play.is_some() || self.tv_keys || self.tv_keyboard_system
+        let blocked = self.play.is_some() || self.tv_typing() || self.tv_keyboard_system
             || self.show_sign_in || self.welcome_shown() || self.scanning_qr
             || self.pin_entry.is_some() || self.asking() || self.menu.is_some() || self.downloads_open || self.syncing_open || self.account_open || self.files_open() || self.tv_context.is_some()
             || self.open.last().is_some_and(|o| o.sources.is_some())
@@ -5602,6 +5603,7 @@ impl State {
 
     /// Opens the in-app TV keyboard for a field key ("search" or a Settings/sign-in field key).
     pub fn open_tv_keyboard(&mut self, field: &'static str) {
+        if field == "search" { self.open.clear(); }
         self.tv_field_key = field;
         self.tv_keys = true;
         self.tv_keyboard_shift = false;
@@ -5609,6 +5611,30 @@ impl State {
         self.cancel_tv_holds();
         // Search engaged: the TV bar restores to full opacity (see `sync_header_opacity`).
         self.sync_desktop_header();
+    }
+
+    /// The keyboard is over the page, for a field. The search's own keys stand beside its results and are part of the page.
+    pub(crate) fn tv_typing(&self) -> bool { self.tv_keys && (self.tv_field_key != "search" || self.tv_keyboard_system) }
+
+    /// A TV's search, with the remote on its first key.
+    pub(crate) fn open_tv_search(&mut self, tx: &mut Tx) {
+        self.open_tv_keyboard("search");
+        tx.focus_when_shown("kb-a", true);
+    }
+
+    /// Out of a TV's search, to the page it was opened over.
+    fn leave_tv_search(&mut self, tx: &mut Tx) {
+        self.close_tv_keyboard();
+        self.query = TextEdit::new("");
+        tx.focus_when_shown("nav-search", true);
+    }
+
+    /// The keys are there with the results, and gone while a title or a film is open over them.
+    fn keep_tv_search(&mut self) {
+        if !ui::on_tv() || self.tv_typing() { return; }
+        let clear = self.open.is_empty() && self.play.is_none();
+        if self.tv_keys && !clear { self.close_tv_keyboard(); }
+        else if !self.tv_keys && clear && !self.searched.is_empty() && !self.query.text.trim().is_empty() { self.open_tv_keyboard("search"); }
     }
 
     pub fn close_tv_keyboard(&mut self) {
@@ -7784,6 +7810,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 /// Takes up what's typed in the search field at once, but waits for a pause in typing before asking core.
 fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    s.keep_tv_search();
     let q = s.query.text.trim().to_string();
     let mut changed = false;
     if q != s.searched {
@@ -8119,7 +8146,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let elapsed = (now - started).max(0.0);
         if elapsed >= 0.55 && !s.tv_long_fired {
             let matches = s.tv_focus_ctx.as_ref().is_some_and(|ctx| ctx.key == key);
-            if matches && s.tv_context.is_none() && !s.tv_keys && !s.tv_keyboard_system && s.pin_entry.is_none() && !s.asking()
+            if matches && s.tv_context.is_none() && !s.tv_typing() && s.pin_entry.is_none() && !s.asking()
                 && s.menu.is_none() && !s.downloads_open && !s.open.last().is_some_and(|o| o.sources.is_some()) {
                 if s.open_tv_context_menu() { play_tv_sound(s, sound::NAV); }
             }
@@ -8140,7 +8167,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Some((started, key)) = s.tv_ok_down.clone() {
             let due = started + 0.55;
             if now >= due {
-                if tx.focused() == Some(key.as_str()) && !s.tv_keyboard_system && !s.tv_keys {
+                if tx.focused() == Some(key.as_str()) && !s.tv_typing() {
                     if s.open_held(tx) { play_tv_sound(s, sound::NAV); changed = true; }
                 }
                 s.tv_long_fired = true;
@@ -8176,7 +8203,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.tv_context.is_none() && s.play.is_none() {
         if let Some(key) = s.tv_context_restore.take() {
             let still_trigger = s.tv_focus_ctx.as_ref().is_some_and(|c| c.key == key);
-            let modal_open = s.menu.is_some() || s.files_open() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_keys
+            let modal_open = s.menu.is_some() || s.files_open() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_typing()
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
             #[cfg(linked)]
             let modal_open = modal_open || s.devices.open;
@@ -9061,7 +9088,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.key == Key::Escape && !tx.key_repeat() { play_tv_sound(s, sound::NAV); }
         if ev.key == Key::Enter && !tx.key_repeat() {
             let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift;
-            let hold = plain && s.play.is_none() && s.tv_context.is_none() && !s.tv_keys && s.pin_entry.is_none() && !s.asking()
+            let hold = plain && s.play.is_none() && s.tv_context.is_none() && !s.tv_typing() && s.pin_entry.is_none() && !s.asking()
                 && s.menu.is_none() && !s.downloads_open && !s.open.last().is_some_and(|o| o.sources.is_some())
                 && s.tv_focus_ctx.as_ref().is_some_and(|ctx| tx.focused() == Some(ctx.key.as_str()));
             if !hold { play_tv_sound(s, sound::SELECT); }
@@ -9350,7 +9377,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // that attached a context target; a short release sends one synthetic Return so the normal
     // primary press runs, while repeats during the hold are consumed.
     if ui::tv_layout() && s.play.is_none() {
-        let blocked = s.tv_keys || s.pin_entry.is_some() || s.asking() || s.tv_context.is_some() || s.menu.is_some()
+        let blocked = s.tv_typing() || s.pin_entry.is_some() || s.asking() || s.tv_context.is_some() || s.menu.is_some()
             || s.downloads_open || s.open.last().is_some_and(|o| o.sources.is_some());
         if !blocked {
             let plain = ev.mods == rune::Mods::default();
@@ -9384,7 +9411,12 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if matches!(&ev.key, Key::Escape) && s.pin_entry.take().is_some() { return true; }
-    if matches!(&ev.key, Key::Escape) && s.tv_keys {
+    // From the results to the keys, and from the keys out of the search. A menu or panel over them closes first.
+    if matches!(&ev.key, Key::Escape) && ui::tv_finding(s) && s.play.is_none() && s.tv_context.is_none() && s.menu.is_none() && !s.downloads_open && !s.syncing_open && !s.account_open && !s.files_open() && !s.asking() {
+        if tx.focused().is_some_and(|k| k.starts_with("found-") || k.starts_with("search-") || k.starts_with("cast-")) { tx.focus("kb-a", true); } else { s.leave_tv_search(tx); }
+        return true;
+    }
+    if matches!(&ev.key, Key::Escape) && s.tv_typing() {
         if s.tv_keyboard_system {
             s.tv_keyboard_system = false;
             tx.focus("kb-a", true);
@@ -9416,7 +9448,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // menu and TV keyboard are all modals now, so Escape/Back dismisses (and restores focus)
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
-        || s.downloads_open || s.syncing_open || s.account_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_keys || s.pin_entry.is_some() || s.asking() { return false; }
+        || s.downloads_open || s.syncing_open || s.account_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_typing() || s.pin_entry.is_some() || s.asking() { return false; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {
@@ -9424,18 +9456,16 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.blur();
         return true;
     }
-    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    // A shortcut comes as a command of its own, not as the letter with Ctrl held.
+    if let (Key::Command(ch), false) = (&ev.key, tx.key_repeat()) {
+        match ch.to_ascii_lowercase() {
+            'f' => { if ui::tv_layout() { s.open_tv_search(tx); } else { s.phone_search |= ui::phone_layout(); tx.focus_when_shown("search", true); } return true; }
+            ',' => { s.select(Dest::Settings, tx); return true; }
+            n @ '1'..='5' => { if let Some(d) = Dest::ALL.get(n as usize - '1' as usize).copied() { s.select(d, tx); } return true; }
+            _ => {}
+        }
+    }
     match &ev.key {
-        Key::Text(t) if ctrl && !tx.key_repeat() && t.eq_ignore_ascii_case("f") => {
-            if ui::tv_layout() { s.open_tv_keyboard("search"); } else { tx.focus("search", true); }
-            true
-        }
-        Key::Text(t) if ctrl && !tx.key_repeat() && t == "," => { s.select(Dest::Settings, tx); true }
-        Key::Text(t) if ctrl && !tx.key_repeat() && ["1", "2", "3", "4", "5"].contains(&t.as_str()) => {
-            let i: usize = t.parse().unwrap_or(1);
-            if let Some(d) = Dest::ALL.get(i.wrapping_sub(1)).copied() { s.select(d, tx); }
-            true
-        }
         // Remote Guide (F9 carrier, see REMOTE_GUIDE_FUNCTION): works from any browse page;
         // modals above already returned false, so an open sheet/keyboard keeps its keys.
         // PageUp/PageDown deliberately have no arm here: browsing keeps Rune's scroll fallthrough.
