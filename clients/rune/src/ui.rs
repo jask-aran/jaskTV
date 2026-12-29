@@ -5346,8 +5346,8 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             .child(col().key("title-name").min_h(45.0).items_center().justify_center().child(if let Some(logo) = logo {
                 title_art(s, Some(logo), &card.title, width.min(250.0), 45.0)
             } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
-            // A show's facts are two lines once TMDB's are among them.
-            .child(title_badges(s, card, page, d).key("title-facts").min_h(if open.late && card.show { 46.0 } else { 0.0 }));
+            // As high as they are once TMDB's are among them: a show's are two lines.
+            .child(title_badges(s, card, page, d).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 20.0, _ => 50.0 }));
         info = info.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, width), None => actions_room(s, page, width) });
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
