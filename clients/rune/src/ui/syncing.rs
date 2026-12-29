@@ -154,9 +154,10 @@ mod tests {
         assert!(runtime(|_| {}).presented("ask-card").is_none());
     }
 
-    /// Every full-window page has the strip that moves the window.
+    /// On a computer every full-window page has the strip that moves the window.
     #[test]
     fn a_page_without_the_sidebar_moves_the_window() {
+        if !crate::ui::on_computer() { return; }
         let page = |fill: fn(&mut State)| runtime(fill).presented("drag").is_some_and(|r| r.0[3] > 20.0);
         assert!(page(|s| { s.prefs.welcomed = false; s.account = Some(Account { account: "standalone".into(), ..Default::default() }); s.playlists = Some(vec![]); }), "welcome");
         assert!(page(|s| s.show_sign_in = true), "sign in");

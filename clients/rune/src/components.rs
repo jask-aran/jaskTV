@@ -1265,7 +1265,7 @@ pub fn downloads_popover(s: &State, anchor: &str, side: rune::Side, align: rune:
 #[cfg(test)]
 mod tests {
     use super::{
-        CAROUSEL, RAIL_GAP, VIRTUAL_SHELF_MIN, blur_sigma_for, flat_tint_alpha_for,
+        CAROUSEL, VIRTUAL_SHELF_MIN, blur_sigma_for, flat_tint_alpha_for,
         glass_live_available_for, live_tint_alpha_for, panel_fill_alpha_for,
         phone_live_sigma_for, rail_spacer_width, rail_target, shelf_end_padding_for_extra,
         shelf_virtual_eligible_for, sidebar_fill_alpha_for, unblurred_tint_alpha,
@@ -1370,15 +1370,16 @@ mod tests {
     #[test]
     fn rail_target_sums_measured_slot_widths_and_gaps() {
         // Rotating slots are stored exactly as measured (constant padded widths), so the
-        // target for card `idx` is the plain sum of the preceding widths plus RAIL_GAP each.
+        // target for card `idx` is the plain sum of the preceding widths plus the gap each.
         let key = "test-rail-target-widths";
         CAROUSEL.with(|s| { let w = &s.rail_widths;
             w.borrow_mut().insert(key.to_string(), vec![100.0, 200.0, 50.0]);
         });
         assert_eq!(rail_target(key, 0), Some(0.0));
-        assert_eq!(rail_target(key, 1), Some(100.0 + RAIL_GAP));
-        assert_eq!(rail_target(key, 2), Some(100.0 + RAIL_GAP + 200.0 + RAIL_GAP));
-        assert_eq!(rail_target(key, 3), Some(100.0 + RAIL_GAP + 200.0 + RAIL_GAP + 50.0 + RAIL_GAP));
+        let gap = super::rail_gap();
+        assert_eq!(rail_target(key, 1), Some(100.0 + gap));
+        assert_eq!(rail_target(key, 2), Some(300.0 + 2.0 * gap));
+        assert_eq!(rail_target(key, 3), Some(350.0 + 3.0 * gap));
         assert_eq!(rail_target("test-rail-target-unknown", 1), None);
     }
 
@@ -1432,6 +1433,7 @@ mod round_tests {
     /// a drag move it, past its end as well. Posters too narrow for one line have two.
     #[test]
     fn posters_go_round_and_the_wheel_leaves_them() {
+        if !crate::ui::on_computer() { return; }
         use crate::{Card, Home, Shelf};
         let size = (1440.0, 900.0);
         let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));

@@ -893,6 +893,9 @@ fn phone_layout_for(forced: bool, android: bool, initialized: bool, tv: bool) ->
 }
 /// Phone browser layout: Android non-TV (phone/tablet) or the desktop phone preview.
 /// Used for phone-only lazy mounting and artwork sizing; TV and desktop keep their existing paths.
+/// For a test of something only a computer has: the tests run as a phone and a TV as well.
+#[cfg(test)]
+pub(crate) fn on_computer() -> bool { !forced_phone() && !on_tv() }
 pub(crate) fn phone_layout() -> bool {
     phone_layout_for(forced_phone(), cfg!(target_os = "android"), chrome_initialized(), on_tv())
 }

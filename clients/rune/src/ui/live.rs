@@ -1533,6 +1533,7 @@ mod tests {
     /// In a small window the player's row has no volume slider: its button opens one. In a wide one it mutes, as before.
     #[test]
     fn a_small_player_opens_its_volume() {
+        if !crate::ui::on_computer() { return; }
         let open = |w: f32, h: f32| {
             let mut rt = runtime(View::Sport, (w, h), |_| {});
             rt.update(|s, _| { s.play(crate::Playing { media_key: "live|p|1".into(), title: "A game".into(), ..Default::default() }, vec![]); s.play.as_mut().unwrap().volume = 0.5; });
@@ -1696,14 +1697,17 @@ mod tests {
             let slim = rt.presented("week-panel").unwrap().0;
             assert_eq!(rt.presented("outlook").is_some(), !over, "one to come says how its sides are going");
             assert!(slim[3] < 345.0 && rt.presented("game-standings").is_none(), "{slim:?}");
-            assert_eq!((rt.presented("way-2").is_some(), rt.presented("ways-more").is_some(), rt.presented("way-11").is_some()), (!over, !over, false));
+            // Two lines of them, and a way to the rest. A TV has no sidebar, so there they may all fit.
+            let (more, last) = (rt.presented("ways-more").is_some(), rt.presented("way-11").is_some());
+            assert_eq!(rt.presented("way-2").is_some(), !over);
+            assert!(if over { !more && !last } else if crate::ui::on_tv() { more != last } else { more && !last }, "{more} {last}");
             assert!(rt.presented("week-panel-more").is_some());
             // Not by a press: that writes this computer's settings.
             rt.update(|s, _| s.prefs.game_detail = true);
             for _ in 0..90 { rt.frame(1.0 / 60.0); }
             let at = |key: &str| rt.presented(key).map(|r| r.0);
             let (panel, table) = (at("week-panel").unwrap(), at("game-standings").expect("the table"));
-            assert!(table[3] > 330.0, "every team is there: {table:?}");
+            assert!(table[3] > if crate::ui::on_tv() { 310.0 } else { 330.0 }, "every team is there: {table:?}"); // lower rows on a TV
             assert_eq!(at("way-0").is_some(), !over);
             if let Some(way) = at("way-0") {
                 // Under everything, or in a narrow window under the score, beside the table.
@@ -1720,6 +1724,7 @@ mod tests {
     /// scrolls; the days and the sport stay over the games, and what has nothing on is last.
     #[test]
     fn a_weeks_days_stay_as_it_scrolls() {
+        if !crate::ui::on_computer() { return; }
         for (w, titled) in [(1440.0, true), (1100.0, true), (900.0, false), (700.0, false)] {
             let mut rt = runtime(View::Sport, (w, 420.0), |g| {
                 let info = |key: &str| SportInfo { key: key.into(), label: key.into(), teams: true, ..Default::default() };
@@ -1900,6 +1905,7 @@ mod tests {
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         let chart = rt.presented("season-run").expect("its chart").0;
         assert!(rt.presented("season-track").is_some());
+        if crate::ui::on_tv() { return; } // nothing points at it there
         // The rounds are a third of the way each, between the points' names and the drivers'.
         rt.pointer_move(chart[0] + 38.0 + (chart[2] - 130.0) * 2.0 / 3.0, chart[1] + 60.0);
         rt.frame(1.0 / 60.0);
@@ -1984,10 +1990,29 @@ mod tests {
         assert_eq!((rt.state.live.week, shown(&rt)), (0, [false, true]));
     }
 
+    /// A TV's week, up and down it by the remote: Rune checks each picture it carries over against a fresh one.
+    #[test]
+    fn a_tvs_week_is_drawn_right_as_it_scrolls() {
+        if !crate::ui::on_tv() { return; }
+        for (w, h) in [(960.0, 540.0), (1920.0, 1080.0)] {
+            let mut rt = runtime(View::Sport, (w, h), |g| {
+                let game = |d: i64, i: i64| Event { id: format!("{d}-{i}"), ways: vec![Way { title: "NBA".into(), keys: vec![format!("k-{d}-{i}")], count: 1, ..Default::default() }], sport: "nba".into(),
+                    title: format!("Game {d}-{i}"), start: g.now + d * DAY, days: 1, ..Default::default() };
+                g.sport = SportFeed { loaded: true, followed: vec!["nba".into()], sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), ..Default::default() }],
+                    events: (0..7).flat_map(|d| (0..4).map(move |i| (d, i))).map(|(d, i)| game(d, i)).collect(), ..Default::default() };
+                g.sport_at = f64::MAX;
+            });
+            for (key, times) in [(rune::Key::Down, 14), (rune::Key::Up, 14), (rune::Key::Down, 5)] {
+                for _ in 0..times { rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() }); for _ in 0..12 { rt.frame(1.0 / 60.0); } }
+            }
+        }
+    }
+
     /// A phone's week is one page: the day strip marks the day scrolled to, a day pressed comes up under it, and games
     /// nothing shows wait to be asked for.
     #[test]
     fn a_phones_week_is_one_timeline() {
+        if crate::ui::on_tv() { return; }
         let mut rt = runtime(View::Sport, (412.0, 892.0), |g| {
             let way = |id: &str| Way { title: "NBA".into(), keys: vec![format!("k-{id}")], count: 1, ..Default::default() };
             let game = |id: String, n: i64, have: bool| Event { ways: if have { vec![way(&id)] } else { vec![] }, sport: "nba".into(), title: format!("Game {id}"), start: g.now + n * DAY, days: 1, id, ..Default::default() };
