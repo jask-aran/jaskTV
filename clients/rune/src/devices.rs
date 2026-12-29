@@ -55,6 +55,9 @@ pub(crate) struct Devices {
     /// Last text-entry presence signature sent to LAN peers (so opening/closing the TV keyboard
     /// updates presence immediately even when nothing is playing).
     reported_text: Option<String>,
+    /// The field that is open to type in here, what was in it when it opened, and whether it has been changed since: then
+    /// nobody's phone need offer to do it.
+    typing: Option<(&'static str, String, bool)>,
     /// Next time to scan /api/devices for a nearby remote-capable client while a TV keyboard is open.
     candidates_at: f64,
     /// (device id, display name) of the nearby client offered as the TV text-entry remote.
@@ -212,6 +215,8 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
     let text_field = if text_entry.is_some() { s.tv_field_key } else { "" };
     let text_sig = text_entry.as_ref().map(|(title, label, secure, text)| format!("{title}\u{1f}{label}\u{1f}{secure}\u{1f}{text_field}\u{1f}{text}"));
     let text_changed = s.devices.reported_text != text_sig;
+    let typed = text_entry.is_some() && typed_here(s);
+    if text_entry.is_none() { s.devices.typing = None; }
     if s.devices.reported_focus != Some(s.devices.focused) || s.devices.playing != playing || text_changed || (playing.is_some() && s.clock >= s.devices.presence_at) {
         s.devices.reported_focus = Some(s.devices.focused);
         s.devices.playing = playing;
@@ -231,9 +236,9 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
             // "field" is only the field's key name (no content), so it is safe for secure
             // fields too; the text itself is still never sent for those.
             presence["textEntry"] = if *secure {
-                json!({"title": title, "label": label, "secure": true, "field": text_field})
+                json!({"title": title, "label": label, "secure": true, "field": text_field, "typed": typed})
             } else {
-                json!({"title": title, "label": label, "secure": false, "field": text_field, "text": text})
+                json!({"title": title, "label": label, "secure": false, "field": text_field, "typed": typed, "text": text})
             };
         }
         #[cfg(engine)]
@@ -241,6 +246,24 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
         #[cfg(not(engine))]
         crate::demo::set_presence(presence);
     }
+}
+
+/// Whether something has been typed in the field that is open. A search that comes back with its words was typed already.
+fn typed_here(s: &mut State) -> bool {
+    let field = s.tv_field_key;
+    let text = s.tv_field_text(field).to_string();
+    let was = s.devices.typing.take().filter(|t| t.0 == field);
+    let now = was.map_or_else(|| { let full = field == "search" && !text.is_empty(); (field, text.clone(), full) }, |(f, first, typed)| { let typed = typed || first != text; (f, first, typed) });
+    let typed = now.2;
+    s.devices.typing = Some(now);
+    typed
+}
+
+/// From a notification: that TV's remote, with the box to type in it ready.
+pub(crate) fn type_for(s: &mut State, id: &str, tx: &mut Tx) {
+    show(s, None);
+    s.devices.remote = Some(id.to_string());
+    tx.focus_when_shown("remote-text-input", true);
 }
 
 /// The poster of what plays here, by its name in the film database: the others show it.

@@ -94,6 +94,9 @@ impl Offer {
         Offer { title: name.to_string(), ways: vec![(name.to_string(), vec![key.to_string()])], game: None, channel: Some(format!("stream={}", crate::enc(key))) }
     }
 
+    /// The same, from outside live TV. Without a stream named only the title is known.
+    pub(crate) fn of_stream(key: &str, name: &str) -> Offer { Offer::stream(key, name) }
+
     pub(super) fn count(&self) -> usize { self.ways.iter().map(|w| w.1.len()).sum() }
     /// Whether there may be anything to choose between.
     pub(crate) fn many(&self) -> bool { self.channel.is_some() || self.count() > 1 }
