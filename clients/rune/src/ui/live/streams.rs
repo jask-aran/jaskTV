@@ -16,8 +16,8 @@ pub struct Offer {
     pub channel: Option<String>,
 }
 
-/// How many more of a game's streams are tried by themselves when the first has nothing on it.
-const MOST_TRIED: usize = 9;
+/// How many of a game's or channel's streams are tried by themselves, the first one with them.
+const MOST_TRIED: usize = 15;
 
 /// One row of the list.
 #[derive(Clone, Default)]
@@ -41,6 +41,12 @@ impl Sheet {
     /// The player's list of what else is on.
     pub(super) fn on_now(rows: Vec<Choice>) -> Sheet { Sheet { offer: Offer { title: "On now".into(), ..Default::default() }, rows, over: true } }
     pub(super) fn is_on_now(&self) -> bool { self.over && self.offer.ways.is_empty() }
+    /// The player went on from one stream to another by itself while this was open.
+    pub(super) fn moved(&mut self, from: &str, to: &str) {
+        for r in self.rows.iter_mut().filter(|r| r.go.is_none() && r.keys.len() == 1) {
+            if r.keys[0] == from { r.note = FAILED; } else if r.keys[0] == to { r.note = player::PLAYING; }
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -65,7 +71,17 @@ pub(super) fn about_stream(x: &Stream) -> Vec<String> {
     out
 }
 
-pub(super) fn trouble(x: &Stream) -> &'static str { if x.seen.as_ref().is_some_and(|s| !s.ok) { "Didn’t open last time" } else { "" } }
+const FAILED: &str = "Didn’t open last time";
+pub(super) fn trouble(x: &Stream) -> &'static str { if x.seen.as_ref().is_some_and(|s| !s.ok) { FAILED } else { "" } }
+
+/// The other streams of the channel that `key` is one of, those that had trouble last time last. Only its own country's: a
+/// channel of the same name elsewhere has something else on.
+pub(super) fn same_channel(all: &[Stream], key: &str) -> Vec<String> {
+    let Some(on) = all.iter().find(|x| x.key == key) else { return vec![] };
+    let mut left: Vec<&Stream> = all.iter().filter(|x| x.key != key && x.region == on.region).collect();
+    left.sort_by_key(|x| !trouble(x).is_empty());
+    left.into_iter().map(|x| x.key.clone()).collect()
+}
 
 impl Offer {
     /// One channel, by its own key.
@@ -166,6 +182,7 @@ impl State {
         let others = offer.game.as_ref().and_then(|id| self.live.event(id)).map(|e| sport::others(e, keys)).unwrap_or_default();
         self.watch_keys(&offer.title, name, keys);
         self.live.or_else(others);
+        self.live.or_else(later(name, keys));
         self.keep_offer(offer.clone());
     }
 
@@ -197,7 +214,8 @@ impl State {
             return;
         }
         // One picked by hand is the first to be tried, not the only one: the rest of the list is next if it never starts.
-        let others = self.live.sheet.as_ref().map(|x| after(&x.rows, i)).unwrap_or_default();
+        let mut others = self.live.sheet.as_ref().map(|x| after(&x.rows, i)).unwrap_or_default();
+        others.extend(later(&row.on, &row.keys));
         let Some(title) = self.play.as_ref().map(|p| p.item.title.clone()) else {
             self.watch_keys(&offer.title, &row.on, &row.keys);
             self.live.or_else(others);
@@ -241,12 +259,26 @@ fn after(rows: &[Choice], picked: usize) -> Vec<(String, String)> {
     left.iter().map(|r| (r.on.clone(), r.keys[0].clone())).collect()
 }
 
+/// The streams of a way past the first few, which come after the other ways'.
+fn later(way: &str, keys: &[String]) -> Vec<(String, String)> { keys.iter().skip(FIRST).map(|k| (way.to_string(), k.clone())).collect() }
+
 impl Guide {
-    /// More streams to go on to, after those the player already has to try.
-    pub(super) fn or_else(&mut self, others: Vec<(String, String)>) {
-        for o in others { if !self.spare.iter().any(|s| s.1 == o.1) { self.spare.push(o); } }
-        self.spare.truncate(MOST_TRIED);
+    /// Something else is about to be played: what was tried and left of the last thing goes.
+    pub(super) fn anew(&mut self) {
+        self.spare.clear();
+        self.given_up.clear();
     }
+
+    /// More streams to go on to, after those the player already has to try. None twice.
+    pub(super) fn or_else(&mut self, others: Vec<(String, String)>) {
+        for o in others {
+            if self.trying.1 != o.1 && !self.spare.iter().any(|s| s.1 == o.1) && !self.given_up.iter().any(|x| x.key == o.1) { self.spare.push(o); }
+        }
+        self.spare.truncate(MOST_TRIED.saturating_sub(1 + self.given_up.len()));
+    }
+
+    #[cfg_attr(not(engine), allow(dead_code))]
+    pub(crate) fn more_to_try(&self) -> bool { !self.spare.is_empty() }
 }
 
 /// Holding `e` (OK, a finger) or a right click lists its streams, when it has several. A plain press stays its own.

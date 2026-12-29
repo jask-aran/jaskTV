@@ -421,6 +421,7 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
             if s.play.is_some() { s.stop(tx); }
             close(s);
             s.dismiss_sources();
+            if let Some(key) = media_key.strip_prefix("live|") { return s.watch_key(&item.title, key); }
             s.play(Playing { media_key, title:item.title, start:Some(pos), ..Default::default() }, vec![]);
         };
         if let Some((id, at)) = from {
