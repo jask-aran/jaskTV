@@ -3403,17 +3403,20 @@ impl Api {
             }
         }
         let lists = ranking_lists(shows);
-        // Cold path only (≤6h cache): the three lists fetch concurrently, pages within a list stay in
-        // order and stop at the first failed page, exactly as the sequential version did.
+        // Cold path only (≤6h cache): the three lists and their pages are fetched all at once. A list is in its pages' order
+        // and ends before the first that failed.
         let started = Instant::now();
         let got: Vec<(&'static str, Vec<i64>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = lists
                 .iter()
                 .map(|(name, path)| {
                     scope.spawn(move || {
+                        let pages: Vec<Option<Value>> = std::thread::scope(|scope| {
+                            let asked: Vec<_> = (1..=3).map(|page| scope.spawn(move || tmdb(core, path, &format!("page={page}")))).collect();
+                            asked.into_iter().map(|h| h.join().ok().flatten()).collect()
+                        });
                         let mut ids = Vec::new();
-                        for page in 1..=3 {
-                            let Some(v) = tmdb(core, path, &format!("page={page}")) else { break };
+                        for v in pages.into_iter().map_while(|page| page) {
                             for r in v["results"].as_array().into_iter().flatten() {
                                 if let Some(id) = r["id"].as_i64() {
                                     if !ids.contains(&id) {
