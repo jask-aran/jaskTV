@@ -243,7 +243,7 @@ impl Api {
                                     self.provider_episodes(core, ix, c.login, &c.series, &positions)
                                 } else {
                                     self.provider_episodes_cached(
-                                        core, ix, c.login, &c.series, &positions,
+                                        ix, c.login, &c.series, &positions,
                                     )
                                 };
                                 (c, episodes)
@@ -641,7 +641,7 @@ impl Api {
         let mut copies: Vec<(ShowCopy, String, Vec<Value>)> = Vec::new();
         for c in ix.shows(tmdb) {
             let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
-            let episodes = self.provider_episodes_cached(core, ix, c.login, &c.series, &positions);
+            let episodes = self.provider_episodes_cached(ix, c.login, &c.series, &positions);
             copies.push((c, name, episodes));
         }
         copies.sort_by_key(|(c, name, _)| {
@@ -839,7 +839,7 @@ impl Api {
         for c in ix.shows(tmdb) {
             let name = ix.show_of(c.login, &c.series).map_or(String::new(), |s| s.1);
             let episodes: Vec<Value> = self
-                .provider_episodes_cached(core, ix, c.login, &c.series, &positions)
+                .provider_episodes_cached(ix, c.login, &c.series, &positions)
                 .into_iter()
                 .filter(|e| e["season"].as_i64() == Some(season))
                 .collect();

@@ -1548,7 +1548,7 @@ impl Api {
                     (200, Value::Array(watching))
                 } else {
                     let mine = owned_snapshot(core);
-                    let watched = self.watched_of(core, &ix, &mine);
+                    let watched = self.watched_of(&self.positions(core), &ix, &mine);
                     let cards = mine
                         .iter()
                         .zip(watched.iter())
@@ -3773,12 +3773,12 @@ impl Api {
             let mut episodes: Vec<Value> = read.iter().flat_map(|c| {
                 // One that couldn't be had just now isn't asked for twice.
                 if self.series_here(ix, c.login, &c.series) { self.provider_episodes(core, ix, c.login, &c.series, &positions) }
-                else { self.provider_episodes_cached(core, ix, c.login, &c.series, &positions) }
+                else { self.provider_episodes_cached(ix, c.login, &c.series, &positions) }
             }).collect();
             for c in ix.shows(id).iter().filter(|c| {
                 [&preferred, &recent].iter().all(|p| p.as_ref().is_none_or(|p| p.login != c.login || p.series != c.series))
             }) {
-                episodes.extend(self.provider_episodes_cached(core, ix, c.login, &c.series, &positions));
+                episodes.extend(self.provider_episodes_cached(ix, c.login, &c.series, &positions));
             }
             let set = pref.as_deref().and_then(addons::Key::parse);
             let from_addons = with_addons || set.is_some() || !addons::positions_of(&positions, true, id).is_empty();
@@ -4265,23 +4265,24 @@ impl Api {
             })
     }
 
-    /// Which of the library's titles this profile has seen to the end, whatever copy of them it was. Worked out again only
-    /// when something was finished, or the library or the catalogue changed: the app asks for the library twice a minute.
-    fn watched_of(&self, core: &Core, ix: &Arc<Index>, mine: &Arc<Vec<Owned>>) -> Arc<Vec<bool>> {
-        let positions = self.positions(core);
+    /// Which of the library's titles the profile of these positions has seen to the end, whatever copy of them it was. Worked
+    /// out again only when something was finished, the library or the catalogue changed, or a show's episodes that weren't
+    /// here came: the app asks for the library twice a minute.
+    fn watched_of(&self, positions: &serde_json::Map<String, Value>, ix: &Arc<Index>, mine: &Arc<Vec<Owned>>) -> Arc<Vec<bool>> {
         let done: HashSet<&str> = positions.iter().filter(|(_, p)| finished(p)).map(|(k, _)| k.as_str()).collect();
         // The same whatever order they come in: a map's keys are in one order.
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (k, _) in positions.iter().filter(|(_, p)| finished(p)) { std::hash::Hash::hash(k, &mut h); }
         let of = std::hash::Hasher::finish(&h);
         let mut held = self.watched.lock().unwrap();
-        if let Some(w) = held.as_ref().filter(|w| w.of == of && Arc::ptr_eq(&w.index, ix) && Arc::ptr_eq(&w.mine, mine)) {
+        if let Some(w) = held.as_ref().filter(|w| w.of == of && Arc::ptr_eq(&w.index, ix) && Arc::ptr_eq(&w.mine, mine)
+            && !w.away.iter().any(|(login, of)| self.series_here(ix, *login, of))) {
             return w.titles.clone();
         }
         // A playlist's or an add-on's copies count for the title they are of.
         let (mut films, mut episodes) = (HashSet::new(), HashSet::new());
         let own_shows: HashSet<i64> = mine.iter().filter(|o| o.show).filter_map(|o| o.tmdb).collect();
-        let mut series = HashSet::new();
+        let (mut series, mut away) = (HashSet::new(), Vec::new());
         for key in &done {
             if let Some(k) = addons::Key::parse(key) {
                 match k.at { Some((s, e)) => { episodes.insert((k.tmdb, s, e)); } None => { films.insert(k.tmdb); } }
@@ -4294,14 +4295,16 @@ impl Api {
                 ("movie", _) => films.extend(ix.film_of(login, id)),
                 ("ep", Some((of, _))) if series.insert((login, of)) => {
                     let Some(tmdb) = ix.show_of(login, of).and_then(|s| s.0).filter(|t| own_shows.contains(t)) else { continue };
-                    let all = self.provider_episodes_cached(core, ix, login, of, &positions);
+                    // Finished on another device: which episodes they were isn't known until this one has the show's list.
+                    if !self.series_here(ix, login, of) { away.push((login, of.to_string())); continue; }
+                    let all = self.provider_episodes_cached(ix, login, of, positions);
                     episodes.extend(all.iter().filter(|e| finished(&e["position"])).filter_map(|e| Some((tmdb, e["season"].as_i64()?, e["episode"].as_i64()?))));
                 }
                 _ => {}
             }
         }
         let titles = Arc::new(watched_titles(mine, &done, films, episodes));
-        *held = Some(Watched { of, index: ix.clone(), mine: mine.clone(), titles: titles.clone() });
+        *held = Some(Watched { of, index: ix.clone(), mine: mine.clone(), away, titles: titles.clone() });
         titles
     }
 
@@ -4376,7 +4379,7 @@ impl Api {
                     }
                     if let Some(c) = Self::preferred_show(ix, id, policy) {
                         episodes.extend(
-                            self.provider_episodes_cached(core, ix, c.login, &c.series, &positions),
+                            self.provider_episodes_cached(ix, c.login, &c.series, &positions),
                         );
                     }
                 }
@@ -4528,7 +4531,7 @@ impl Api {
                 json!({ "key": format!("series:{uid}:{series}"), "title": title,
             "poster": cover, "show": true, "originalLanguage": Value::Null, "nsfw": false })
             });
-        let episodes = self.provider_episodes_cached(core, ix, login, series, positions);
+        let episodes = self.provider_episodes_cached(ix, login, series, positions);
         Some((
             json!({ "key": key, "card": card, "name": title, "art": info.and_then(|i| i.backdrop) }),
             episodes,
@@ -4540,13 +4543,11 @@ impl Api {
     /// provider about twenty shows each time it's drawn).
     fn provider_episodes_cached(
         &self,
-        core: &Core,
         ix: &Index,
         login: usize,
         series: &str,
         positions: &serde_json::Map<String, Value>,
     ) -> Vec<Value> {
-        let _ = core;
         let l = &ix.logins[login];
         let key = format!("{}|{series}", l.uid);
         let cached = self
@@ -4720,7 +4721,8 @@ fn lent(mut v: Value, profile: &str) -> Value {
 }
 
 /// [`Api::watched_of`]'s last answer, and what it was made from.
-struct Watched { of: u64, index: Arc<Index>, mine: Arc<Vec<Owned>>, titles: Arc<Vec<bool>> }
+/// `away`: the shows whose episodes weren't here then, as login and series.
+struct Watched { of: u64, index: Arc<Index>, mine: Arc<Vec<Owned>>, away: Vec<(usize, String)>, titles: Arc<Vec<bool>> }
 
 /// For each title whether it was seen to the end: a film in any copy, a show when none of the episodes that are here is left.
 /// Specials don't hold a show back, unless they are all there is. `films` and `episodes` are those finished elsewhere.
@@ -6324,6 +6326,32 @@ mod home_no_wait_tests {
         api.series.lock().unwrap().insert("two|8".into(), (Instant::now(), Arc::new(vec![])));
         assert!(api.series_here(&ix, 1, "8"), "held in memory");
         assert!(api.series_here(&ix, 9, "7"), "nobody to ask");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Finished on another device: the show counts as soon as this one has its episodes, not before something else is finished.
+    #[test]
+    fn a_show_finished_from_a_playlist_is_watched_once_its_episodes_are_here() {
+        let (api, dir) = api_no_index("watched");
+        let login = Login { uid: "one".into(), url: "http://p.example".into(), user: "one".into(), pass: String::new(), agent: String::new(), name: "one".into() };
+        let made = catalogue::Made::new(vec![login]);
+        made.copy(true, 0, "7", 10, 0, 0, "Show");
+        made.copy(false, 0, "f", 20, 0, 0, "Film");
+        let ix = Arc::new(made.index());
+        let card = |show: bool, tmdb: i64, files: Value| Owned { card: json!({}), show, tmdb: Some(tmdb), own_key: String::new(), title_lower: String::new(), files: files.as_array().unwrap().clone() };
+        let mine = Arc::new(vec![
+            card(true, 10, json!([{ "season": 1, "episode": 1, "mediaKey": "own:1" }, { "season": 1, "episode": 2, "mediaKey": "own:2" }])),
+            card(false, 20, json!([{ "mediaKey": "own:3" }])),
+        ]);
+        let at = |keys: &[(&str, i64)]| keys.iter().map(|(k, p)| (k.to_string(), json!({ "p": p, "d": 100 }))).collect::<serde_json::Map<_, _>>();
+        let seen = |p: &serde_json::Map<String, Value>| api.watched_of(p, &ix, &mine).to_vec();
+        let both = at(&[("own:1", 99), ("ep|one|7/12", 99), ("movie|one|f", 99)]);
+        assert_eq!(seen(&both), [false, true]);
+        let file = api.series_file(&ix.logins[0], "7");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json!({ "episodes": { "1": [{ "id": "11", "episode_num": 1, "season": 1, "title": "a" }, { "id": "12", "episode_num": 2, "season": 1, "title": "b" }] } }).to_string()).unwrap();
+        assert_eq!(seen(&both), [true, true], "its episodes came");
+        assert_eq!(seen(&at(&[("own:1", 99), ("ep|one|7/12", 50), ("movie|one|f", 50)])), [false, false], "part of the way isn't the end");
         let _ = std::fs::remove_dir_all(dir);
     }
 

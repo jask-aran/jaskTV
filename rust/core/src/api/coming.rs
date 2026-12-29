@@ -76,7 +76,7 @@ impl Api {
         // Only what the list has by number: a name isn't sent out for this.
         let anime = if core.anime.listed(true, tmdb) { core.anime.page(true, tmdb, || Some(details.clone())) } else { Value::Null };
         let here = |season: i64, episode: i64| ix.shows(tmdb).iter().any(|c| {
-            self.provider_episodes_cached(core, ix, c.login, &c.series, &Default::default()).iter().any(|e| e["season"] == season && e["episode"] == episode)
+            self.provider_episodes_cached(ix, c.login, &c.series, &Default::default()).iter().any(|e| e["season"] == season && e["episode"] == episode)
         });
         coming(tmdb, name, &details, &anime["next"], here, now)
     }
