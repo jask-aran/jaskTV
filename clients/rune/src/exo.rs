@@ -865,6 +865,20 @@ impl Backend for Exo {
     fn set_playing(&self, play: bool) {
         self.want_playing.store(play, Ordering::Release);
         if play { let _ = STOPPED_GENS[usize::from(self.slot)].compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed); }
+        // The host applies this on its main thread and publishes a new snapshot later; update the cache now so
+        // the panel and an open room asking at once see the state that was asked for, not the old one.
+        {
+            let mut cache = self.snap_cache.lock().unwrap();
+            if cache.1.live {
+                let mut s = (*cache.1).clone();
+                s.is_playing = play;
+                s.play_when_ready = play;
+                // Playing again after the end: the host's next snapshot will say where it is, not ended.
+                if play && s.state == 4 { s.state = 3; }
+                cache.1 = Arc::new(s);
+                cache.0 = Instant::now();
+            }
+        }
         // While the display is matched the open thread holds the file, and goes by `want_playing` after.
         if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_playing_slot(self.slot, self.generation, play); }
     }

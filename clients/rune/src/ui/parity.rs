@@ -1567,6 +1567,63 @@ fn a_pause_from_the_media_controls_tells_the_room() {
         "the media controls' pause tells the room: {:?}", crate::rooms::sent_log());
 }
 
+/// A media pause tells the room `playing:false` without waiting for the engine to publish the pause: its visible
+/// state may still show the snapshot from before.
+#[cfg(engine)]
+#[test]
+fn a_media_pause_tells_the_room_paused_when_the_engine_snapshot_lags() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::backend::{self, Backend};
+    use rune::NativeSurface;
+
+    struct Lagging { surface: NativeSurface, playing: Arc<AtomicBool>, shown: std::sync::Mutex<bool>, at: f64 }
+    impl Lagging {
+        fn new(playing: Arc<AtomicBool>, at: f64) -> Lagging {
+            Lagging { surface: NativeSurface::new(), playing, shown: std::sync::Mutex::new(true), at }
+        }
+    }
+    impl Backend for Lagging {
+        fn surface(&self) -> &NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { *self.shown.lock().unwrap() }
+        fn time(&self) -> f64 { self.at }
+        fn duration(&self) -> f64 { 6000.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, play: bool) { self.playing.store(play, Ordering::Relaxed); }
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> Arc<[backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    let playing = Arc::new(AtomicBool::new(true));
+    let engine_playing = playing.clone();
+    let mut rt = runtime(move |s| {
+        crate::test_backend(Box::new(Lagging::new(engine_playing, 42.0)));
+        guest_room_state(s);
+    });
+    crate::rooms::clear_sent();
+    rt.update(|s, tx| crate::outside::media_button(s, tx, 1, 0));
+    assert!(!playing.load(Ordering::Relaxed), "the media pause paused the engine");
+    let log = crate::rooms::sent_log();
+    let plays: Vec<_> = log.iter().filter(|(p, _)| p == "/api/room/play").collect();
+    assert_eq!(plays.len(), 1, "the media pause tells the room it paused: {log:?}");
+    let body: serde_json::Value = serde_json::from_str(&plays[0].1).expect("the room play body is JSON");
+    assert_eq!(body["playing"], serde_json::Value::Bool(false), "the room is told the phone paused: {body}");
+}
+
 /// Without an engine the media pause goes through the browser's player, which tells the room itself; the button must
 /// not tell the room a second time.
 #[cfg(not(engine))]
