@@ -13,16 +13,11 @@ Your movies, shows and live channels in one app, on your computer, phone and TV.
 
 zedTV comes with no movies or channels of its own: you bring yours.
 
-## Get it
+## Download
 
-| | |
-|---|---|
-| **Windows** | Unzip it anywhere and open `zedTV.exe` |
-| **Mac** | Apple silicon, macOS 15 or newer. The first time, allow it in System Settings, Privacy & Security |
-| **Android phone** | Open the APK and allow installing it |
-| **Fire TV, Android TV** | In the Downloader app, enter `zedtv.jask-aran.com/app` |
+**[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Android](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android.apk)** · **[Fire TV and Android TV](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk)** · [All versions](https://github.com/jask-aran/jaskTV/releases)
 
-It's early: every version so far is a development version. The first release with all of these isn't out yet; the website has the Mac and TV apps today.
+On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
 
 ## Build it
 
