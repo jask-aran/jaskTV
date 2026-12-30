@@ -7,9 +7,10 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "main": "server/index.js",
-  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*", "/site/app/app_bg.wasm"] },
+  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*", "/site/app/app_bg.wasm", "/site/legacy/app/app_bg.wasm"] },
   "routes": [
     { "pattern": "jasktv.jask-aran.com/", "zone_name": "jask-aran.com" },
+    { "pattern": "jasktv.jask-aran.com/legacy", "zone_name": "jask-aran.com" },
     { "pattern": "jasktv.jask-aran.com/site/*", "zone_name": "jask-aran.com" }
   ]
 }

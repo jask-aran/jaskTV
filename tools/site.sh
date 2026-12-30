@@ -14,10 +14,12 @@ if [ "${1:-}" != deploy ]; then
   rm -r "$out/site" "$out/index.html"; ln -s "$PWD/site" "$out/site"; ln -s "$PWD/site/index.html" "$out/index.html"
   exec python3 -m http.server "${1:-8791}" --bind 127.0.0.1 -d "$out"
 fi
-[ site/app/app_bg.wasm.br -nt site/app/app_bg.wasm ] || brotli -f -q 11 -w 24 -o site/app/app_bg.wasm.br site/app/app_bg.wasm && touch site/app/app_bg.wasm.br
+[ site/app/app_bg.wasm.br -nt site/app/app_bg.wasm ] || node -e 'const z=require("zlib"),f=require("fs"),c=z.constants,b=f.readFileSync("site/app/app_bg.wasm");f.writeFileSync("site/app/app_bg.wasm.br",z.brotliCompressSync(b,{params:{[c.BROTLI_PARAM_QUALITY]:11,[c.BROTLI_PARAM_LGWIN]:24,[c.BROTLI_PARAM_SIZE_HINT]:b.length}}))'
 [ site/devices/first-desktop.webp -nt site/app/app_bg.wasm ] || node tools/site-stills.mjs
 node tools/site-seasons.mjs || echo "the seasons are as they were: this PC's server didn't answer" >&2
 rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --exclude server --exclude check.js site/ "$out/site/"
 cp site/_headers "$out/"
+# The site as it was before 2026-12-30, at /legacy to compare with: a copy of what was live, kept out of the repository.
+if [ -d .local/site-legacy ]; then rsync -a --exclude index.html .local/site-legacy/ "$out/site/legacy/"; cp .local/site-legacy/index.html "$out/legacy.html"; fi
 big=$(find "$out" -size +25M); [ -z "$big" ] || { echo "over Cloudflare's 25 MiB a file: $big" >&2; exit 1; }
 cd site && exec npx --yes wrangler@4 deploy --config wrangler.jsonc

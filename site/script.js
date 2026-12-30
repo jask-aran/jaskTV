@@ -219,7 +219,8 @@ class Hand {
   /** Types a word, letter by letter: on a phone each key is pressed. */
   async type(word) {
     for (let i = 1; i <= word.length; i++) {
-      if (!this.touch) { await this.rest(170); this.letter(word.slice(0, i)); await this.rest(150); continue; }
+      // As a person does: not evenly, and with a breath after a space.
+      if (!this.touch) { await this.rest(170 + ((i * 97) % 5) * 45 + (word[i - 2] === " " ? 220 : 0)); this.letter(word.slice(0, i)); continue; }
       const key = this.letters.querySelector(`[data-key="${word[i - 1]}"]`), k = key.getBoundingClientRect(), c = this.canvas.getBoundingClientRect();
       await this.to(k.x - c.x + k.width / 2, k.y - c.y + k.height / 2); await this.rest(90);
       this.apart = true; this.on = `the key ${word[i - 1]}`; this.put(); key.classList.add("on"); this.letter(word.slice(0, i));
@@ -227,6 +228,8 @@ class Hand {
       await this.rest(70);
     }
   }
+  /** Takes a word out again, letter by letter, as a held key does. */
+  async rub(word) { for (let i = word.length - 1; i >= 0; i--) { await this.rest(65); this.letter(word.slice(0, i)); } await this.rest(450); }
   letter(so) { scene_do(this.id, `${this.into ?? "type"}:${so}`); }
   /** Puts a TV's highlight on a component, by its key, as if that button had got it there. */
   async aim(keys, button = "Down") {
@@ -234,10 +237,12 @@ class Hand {
     this.pad?.light(button, true); scene_do(this.id, `focus:${key}`); try { await this.rest(140); } finally { this.pad?.light(button, false); } await this.rest(420); }
   /** Takes a TV's highlight to a component with the remote's own arrows, one press after another, asking the app where it is. */
   async seek(key, pace = 150) {
-    const on = () => Promise.race([scenes.scene_focus(this.id), wait(500)]);
+    const on = () => Promise.race([scenes.scene_focus(this.id), wait(120)]), end = performance.now() + 4000;
     if (/^nav-/.test(key)) await this.keys("Top", 250);
-    for (let i = 0, last, tried = 0; i < 22; i++) {
+    for (let i = 0, last, tried = 0; i < 22 && performance.now() < end; i++) {
       const now = await on(); if (now === key) return;
+      // It can't say where it is: straight there.
+      if (!now && i > 1) break;
       const a = now && (await this.where(now)), b = await this.where(key);
       let way = !a ? "Down" : !b ? "Down" : Math.abs(b.y - a.y) > 14 * a.z ? (b.y > a.y ? "Down" : "Up") : b.x > a.x ? "Right" : "Left";
       // Nothing further that way: along the line first.
@@ -246,7 +251,8 @@ class Hand {
       for (let j = 0; j < 8 && (await on()) === now; j++) await this.rest(40);
       await this.rest(pace);
     }
-    throw new Lost(`${this.id}: the remote couldn't get to ${key}`);
+    if (!(await this.where(key))) throw new Lost(`${this.id}: the remote couldn't get to ${key}`);
+    await this.aim(key);
   }
   /** One of a remote's buttons, down and up again. */
   async key(name, down = 90) {
@@ -279,7 +285,7 @@ const PARTS = !alone ? [
   { id: "home", by: "desktop", at: "home", s: 5, says: "Saturday morning.\nBack to what you were watching" },
   { id: "discover", by: "desktop", at: "movies", s: 14, says: "Find something new, picked\nfrom what you watch" },
   { id: "copies", by: "desktop", at: `title:${FILM}`, s: 9, says: "See every copy you have,\nfrom every source", room: "desktop" },
-  { id: "search", by: "desktop", at: "home", s: 17, says: "One search for a show, a voice\nyou know, a channel or a team", room: "desktop" },
+  { id: "search", by: "desktop", at: "home", s: 30, says: "One search for a show, a voice\nyou know, a channel or a team", room: "desktop" },
   { id: "guide", by: "tv", at: "live", s: 9, says: "Afternoon. See what’s on\nacross your channels", room: "tv" },
   { id: "game", by: "tv", at: "live", s: 11, says: "Open a game for the score\nand the channels showing it", room: "tv", game: true },
   { id: "typed", by: "tv", at: "home", s: 12, says: "Type on your phone,\nfind it on your TV", room: "tv", lit: ["tv", "phone"] },
@@ -334,7 +340,7 @@ const STORIES = {
           if (!(await h.where("hero-0"))) await h.press(PAGE.movies);
           await h.rest(900); await h.bring("hero-0", 0.1, 1700); await h.rest(700); await h.press("hero-next"); await h.rest(1300); await h.press("hero-next"); await h.rest(1200);
           await h.bring("for-you-because-45745-0", 0.2, 1700); await h.rest(1100); await h.bring("new-0", 0.24, 1800); await h.rest(1000); await h.bring("trending-2", 0.3, 1300);
-        }, async () => { await tv.rest(1200); await picks(PAGE.shows); await tv.rest(1300); await tv.keys("Down Down Down Down Right Right Right", 1050); },
+        }, async () => { await tv.rest(500); await tv.keys("Top Right Right", 420); await tv.key("OK"); await tv.rest(1300); await tv.keys("Down Down Right Down Right Down Right Down Right", 1150); },
         async () => {
           await phone.rest(700); await phone.press(PAGE.movies); await phone.rest(1100);
           for (let i = 0; i < 5; i++) { if (await phone.where("hero-0")) { await phone.bring("hero-0", 0.2, 1000); break; } await phone.scroll(360, 900); }
@@ -348,10 +354,11 @@ const STORIES = {
         await h.press("close-sources"); await h.rest(300);
       },
       async search() {
-        await h.press("search"); await h.rest(500);
-        const team = next?.event.sides[0].names[0]?.toLowerCase().match(/^[\p{L}\p{N}]+/u)?.[0].slice(0, 7);
-        for (const [word, found] of [["vio", "search-0-show:75214"], ["hal", "cast-0"], ["reel", "found-channel-0"], team && [team, "found-game-0"]].filter(Boolean)) {
-          await h.type(word); if (!(await h.find(found))) throw new Lost(`${h.id}: ${found}`); await h.rest(500); await h.over(found); await h.rest(1100);
+        await h.press("search"); await h.rest(900);
+        const team = next?.event.sides[0].names[0]?.toLowerCase().match(/^[\p{L}\p{N}]+/u)?.[0].slice(0, 9);
+        for (const [word, found] of [["violet", "search-0-show:75214"], ["halina", "cast-0"], ["reel", "found-channel-0"], team && [team, "found-game-0"]].filter(Boolean)) {
+          // One that finds nothing this time is passed over. Time to read what it found, before the next.
+          await h.type(word); if (await h.find(found)) { await h.rest(900); await h.over(found); await h.rest(2400); } await h.rub(word);
         }
         await h.press("search-close"); await h.rest(500);
       },
@@ -443,7 +450,7 @@ const STORIES = {
         await phone.press("devices-back"); await phone.rest(600); await phone.press(`watch-here-${tv.id}`); phone.leave(60); await playsOn(phone); await phone.rest(3800);
         // A press on the picture brings its buttons.
         await phone.to(phone.canvas.clientWidth * 0.5, phone.canvas.clientHeight * 0.6); phone.on = "the picture"; await phone.rest(200); phone.put(); try { await phone.rest(90); } finally { phone.lift(); }
-        await phone.rest(450); await phone.press("player-back"); await phone.rest(600);
+        await phone.rest(300); await phone.press("player-back"); await phone.rest(600);
       },
       async game() {
         await h.rest(hero ? 600 : 200); await h.press(PAGE.live); await h.rest(1200);
@@ -461,7 +468,7 @@ const STORIES = {
     // A phone by itself has no other to send a movie to, and without the internet there are channels, but no games.
     const parts = PARTS.filter((p) => (hero || !p.linked) && (next || !p.game)).map((p) => (p.id === "game" && !next ? { ...p, says: "Later, what’s on now\non your channels" } : p)), from = (id) => Math.max(0, parts.findIndex((p) => p.id === id));
     bar.has(parts.map((p) => p.id));
-    for (let i = 0; i < parts.length; ) {
+    for (let i = 0, slips = 0; i < parts.length; ) {
       if (chosen) {
         i = from(chosen); chosen = null; const { at, by } = parts[i], who1 = who[by] ?? h;
         // Everyone has stopped by now, wherever they were. Their screens go dark for a moment, and come back on the right page.
@@ -471,10 +478,10 @@ const STORIES = {
       bar.at(p.id); if (hero) { lead(p.room, p.lit); say(p.by, p.says); }
       try { await does[p.id](); i++; }
       catch (e) {
-        if (!(e instanceof Skip || e instanceof Lost)) throw e;
+        if (e instanceof Left || (!(e instanceof Skip || e instanceof Lost) && ++slips > 5)) throw e;
         for (const x of all) x.stop();
         // Without what it was to press, on to the next that needs nothing from this one.
-        if (e instanceof Lost) { console.debug(e.message); chosen ??= (parts.slice(i + 1).find((x) => x.at && !x.at.startsWith("sources")) ?? parts[0]).id; }
+        if (!(e instanceof Skip)) { console.debug(e.message); chosen ??= (parts.slice(i + 1).find((x) => x.at && !x.at.startsWith("sources")) ?? parts[0]).id; }
         await wait(300);
       }
     }
@@ -559,7 +566,8 @@ async function play(section) {
     for (const c of section.querySelectorAll("canvas")) hands.get(c)?.stop();
     if (e instanceof Left) return;
     console.error(e);
-    for (const s of $$(".screen")) s.classList.add("failed");
+    // One that shows the app did start.
+    for (const s of $$(".screen")) if (!s.classList.contains("drawn")) s.classList.add("failed");
   } finally {
     playing.delete(section);
     // It came back on show while it was ending.

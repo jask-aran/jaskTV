@@ -36,7 +36,7 @@ async function packed(request, env) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
-    if (url.pathname === "/site/app/app_bg.wasm") return packed(request, env);
+    if (/^\/site\/(legacy\/)?app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });
     if (!/^i\/(espn\/)?(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });
