@@ -353,7 +353,7 @@ pub(super) fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut T
             if tenth == 0 || long > 0.0 { s.seek_to(long * tenth as f64 / 10.0); }
         }
         Do::Subtitles => subtitles(s, tx),
-        Do::Pause => s.play.as_mut()?.toggle(),
+        Do::Pause => { s.play.as_ref()?; s.toggle_player(); }
         Do::Volume(by) => s.play.as_mut()?.adjust_volume(Some(by as f32 * 0.05)),
         Do::Mute => s.play.as_mut()?.adjust_volume(None),
         Do::Fill => { let p = s.play.as_mut()?; let fill = !p.fill; p.set_filled(fill, &mut s.prefs); }

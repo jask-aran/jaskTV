@@ -40,7 +40,7 @@ pub(super) fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     if !nothing {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
             .child(button("pause", if going { &icons::PAUSE } else { &icons::PLAY }, &shortcuts::hint(if going { "Pause" } else { "Play" }, shortcuts::Do::Pause), 52.0)
-                .on_press(move |s: &mut State| { if let Some(p) = &mut s.play { p.toggle(); } stir(s); })));
+                .on_press(move |s: &mut State| { s.toggle_player(); stir(s); })));
     }
     let part = if p.is_live() || p.duration <= 0.0 { 0.0 } else { (p.time() / p.duration).clamp(0.0, 1.0) as f32 };
     root.child(el().pin(Some(10.0), Some(10.0), None, None).child(button("small-full", &icons::FULLSCREEN, &shortcuts::hint("Back to the full player", shortcuts::Do::Small), TARGET)

@@ -559,9 +559,9 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
             let key = match code {
                 19 => Key::Up, 20 => Key::Down, 21 => Key::Left, 22 => Key::Right,
                 23 | 66 => Key::Enter, 4 => Key::Escape,
-                85 => { if let Some(p) = &mut s.play { p.toggle(); } return; }
-                126 => { if let Some(p) = &mut s.play { if !p.playing() { p.toggle(); } } return; }
-                127 => { if let Some(p) = &mut s.play { if p.playing() { p.toggle(); } } return; }
+                85 => { if s.play.is_some() { s.toggle_player(); } return; }
+                126 => { if s.play.as_ref().is_some_and(|p| !p.playing()) { s.toggle_player(); } return; }
+                127 => { if s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); } return; }
                 86 => { if s.play.is_some() { s.stop(tx); } return; }
                 89 | 90 => {
                     let at = s.play.as_ref().map(|p| p.time() + if code == 90 { 10.0 } else { -10.0 });
@@ -586,10 +586,11 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
         }
         // Settings changed on this account from another device: refresh only what it named.
         "settingsChanged" => crate::ext::settings_changed(s, tx.clock(), cmd["what"].as_str().unwrap_or("")),
+        _ if matches!(kind, "playPause" | "pause") && s.play.is_some() => {
+            if kind == "playPause" || s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
+        }
         _ => if let Some(p) = &mut s.play {
             match kind {
-                "playPause" => p.toggle(),
-                "pause" if p.playing() => p.toggle(),
                 "volume" => p.adjust_volume(Some(if ms < 0 { -0.05 } else { 0.05 })),
                 "seek" | "seekTo" => {
                     let base = if kind == "seek" { p.time() } else { 0.0 };

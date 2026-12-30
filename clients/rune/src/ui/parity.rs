@@ -1159,3 +1159,60 @@ fn a_tv_types_debrid_and_import_fields_and_masks_their_secrets() {
         assert_eq!(rt.state.query.text, "", "search is left alone");
     }
 }
+
+fn guest_room_state(s: &mut State) {
+    s.clock = 1.0;
+    s.play(crate::Playing { media_key: "movie|tmdb|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+    if let Some(p) = &mut s.play { p.duration = 6000.0; p.shown_until = 10.0; }
+    let snap: crate::rooms::Snapshot = serde_json::from_value(serde_json::json!({
+        "open": true, "role": "guest", "you": "g", "state": "joined", "code": "ABCD2345", "rev": 1,
+        "view": { "id": "r", "title": "Dune", "code": "ABCD2345",
+            "members": [
+                { "id": "h", "name": "Sam", "host": true, "here": true, "has": "own", "device": "pc" },
+                { "id": "g", "name": "Ada", "host": false, "here": true, "has": "own", "device": "phone" }
+            ],
+            "playback": { "media": { "kind": "movie", "title": "Dune" }, "playing": true, "atMs": 0, "hostMs": 0, "seq": 2, "by": "h", "what": "played" },
+            "hostOnly": false, "sharing": { "on": false, "upBps": 0, "fits": true }, "seq": 2 }
+    })).unwrap();
+    crate::rooms::adopt(s, snap);
+    crate::rooms::clear_sent();
+}
+
+fn small_guest_view(s: &State, cx: &mut Cx<State>) -> El {
+    let (w, h) = cx.window_size();
+    match &s.play { Some(p) => super::small::player(s, p, w, h), None => el().key("none") }
+}
+
+/// Pausing through the shortcut, another device's remote, the remote's media commands or the small player's button
+/// tells an open room, as the full player's own button does.
+#[test]
+fn a_pause_from_every_other_control_tells_the_room() {
+    let told = |rt: &Runtime<State>| crate::rooms::sent_log().iter().any(|(p, _)| p == "/api/room/play" || p == "/api/room/jump");
+    let mut rt = runtime(guest_room_state);
+    rt.update(|s, tx| {
+        let ev = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        let _ = super::shortcuts::act(s, super::shortcuts::Do::Pause, 0, &ev, tx);
+    });
+    assert!(told(&rt), "the pause shortcut tells the room: {:?}", crate::rooms::sent_log());
+
+    let mut rt = runtime(guest_room_state);
+    rt.update(|s, tx| { s.devices.focused = true; crate::devices::receive(s, tx, serde_json::json!({ "type": "key", "key": 85 })); });
+    assert!(told(&rt), "a remote's play/pause key tells the room: {:?}", crate::rooms::sent_log());
+
+    let mut rt = runtime(guest_room_state);
+    rt.update(|s, tx| crate::devices::receive(s, tx, serde_json::json!({ "type": "playPause" })));
+    assert!(told(&rt), "a play/pause command from another device tells the room: {:?}", crate::rooms::sent_log());
+
+    let app = App::new(AppSpec::without_init("t", (360.0, 240.0), small_guest_view));
+    let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+    s.library = Some(Library::default());
+    guest_room_state(&mut s);
+    let mut rt = Runtime::new(s, small_guest_view, (360.0, 240.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 10);
+    let at = rt.presented("pause").expect("the small player's pause").0;
+    rt.pointer_down(at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+    frames(&mut rt, 2);
+    assert!(told(&rt), "the small player's pause tells the room: {:?}", crate::rooms::sent_log());
+}

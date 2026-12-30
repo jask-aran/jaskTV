@@ -168,10 +168,11 @@ mod phone {
         app.update(move |s, tx| {
             let t = Now::of(s).map_or(0.0, |n| n.at);
             match button {
-                0..=2 => if let Some(p) = &mut s.play {
+                0..=2 => if s.play.is_some() {
                     // One that waits for more of the film is paused by it too.
-                    let on = match button { 0 => true, 1 => false, _ => !p.going() };
-                    if !on { if let Some(v) = &p.video { v.set_playing(false); } } else if !p.playing() { p.toggle(); }
+                    let on = match button { 0 => true, 1 => false, _ => s.play.as_ref().is_some_and(|p| !p.going()) };
+                    if !on { if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); } }
+                    else if !s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
                 }
                 3 => skip_to(s, t - 10.0),
                 4 => skip_to(s, t + 10.0),
