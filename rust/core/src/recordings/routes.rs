@@ -837,10 +837,8 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
         "avi" => "video/x-msvideo",
         _ => "video/mp4",
     };
-    // Match tiny_http's framing: short known ranges get a length, others go in chunks.
-    let small = usize::try_from(count).ok().filter(|&n| n < 32_768);
-    let chunked = (major, minor) > (1, 0) && small.is_none();
-    let length = if chunked { None } else { small };
+    // A growing response never has a fixed length: HTTP/1.1 chunks it to EOF, HTTP/1.0 closes at EOF.
+    let chunked = (major, minor) > (1, 0);
     let last = start.saturating_add(count).saturating_sub(1);
     let mut head = format!("HTTP/{major}.{minor} {status} {}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\n", if status == 206 { "Partial Content" } else { "OK" });
     if status == 206 {
@@ -848,8 +846,6 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
     }
     if chunked {
         head.push_str("Transfer-Encoding: chunked\r\n");
-    } else if let Some(n) = length {
-        head.push_str(&format!("Content-Length: {n}\r\n"));
     } else {
         head.push_str("Connection: close\r\n");
     }
@@ -863,16 +859,12 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
     }
     let mut left = count;
     let mut buf = vec![0u8; 64 * 1024];
-    let mut ok = true;
     while left > 0 {
         let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let n = match reader.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(_) => {
-                ok = false;
-                break;
-            }
+            Err(_) => break,
         };
         let wrote = if chunked {
             write!(out, "{n:x}\r\n").is_ok() && out.write_all(&buf[..n]).is_ok() && out.write_all(b"\r\n").is_ok() && out.flush().is_ok()
@@ -880,12 +872,12 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
             out.write_all(&buf[..n]).is_ok() && out.flush().is_ok()
         };
         if !wrote {
-            ok = false;
             break;
         }
         left -= n as u64;
     }
-    if ok && chunked {
+    if chunked {
+        // Terminate a chunked response even after an early EOF or read error, so the client isn't left waiting.
         let _ = out.write_all(b"0\r\n\r\n");
         let _ = out.flush();
     }
@@ -1508,6 +1500,57 @@ mod tests {
         assert!(matches!(super::growth(Some("bytes=-0"), 100), Growth::Outside));
         assert!(matches!(super::growth(Some("bytes=0-"), 100), Growth::Bytes { start: 0, count: u64::MAX }));
         assert_eq!(super::growth(Some("bytes=0-999"), 100), Growth::Bytes { start: 0, count: 1_000 });
+    }
+
+    #[test]
+    fn a_growing_finite_range_uses_chunked_framing_and_ends_at_eof() {
+        let dir = temp("grow-finite");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, vec![0x47u8; 188]).unwrap();
+        let job_id = format!("growf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let job2 = job_id.clone();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-999\r\nConnection: close\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            c.read_to_end(&mut all).unwrap();
+            all
+        });
+        let stop = {
+            let ap = ap.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = std::fs::write(&ap, b"[]");
+            })
+        };
+        let request = server.recv().unwrap();
+        file(&core, request, &job_id, &Query::new());
+        let all = client.join().unwrap();
+        let _ = stop.join();
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = std::fs::write(&ap, old);
+        }
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&all[..at]);
+        let body = &all[at + 4..];
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(!head.contains("Content-Length"), "a growing response has no fixed length: {head}");
+        assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+        assert!(body.ends_with(b"0\r\n\r\n"), "the chunked response ends cleanly at EOF");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
