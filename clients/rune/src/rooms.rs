@@ -1644,7 +1644,7 @@ pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut T
     let snap = snapshot(s);
     if ui(|u| u.made_up || u.following) { return; }
     // A live player is only kept in step when the host sends their stream.
-    if s.play.as_ref().is_some_and(item_live) && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return; }
+    if s.play.as_ref().is_some_and(|p| item_live(&p.item)) && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return; }
     if snap.open && snap.state == "joined" && snap.role == "guest" {
         if may_control(&snap) {
             let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);

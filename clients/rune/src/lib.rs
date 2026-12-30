@@ -7255,7 +7255,7 @@ impl State {
         let asked = path.clone();
         self.slow_sources_asked = Some((asked.clone(), now + 10.0));
         let key = p.item.media_key.clone();
-        net::get(&self.handle, &asked, move |s: &mut State, r: Result<model::Sources, String>, tx| {
+        net::get(&self.handle, &asked.clone(), move |s: &mut State, r: Result<model::Sources, String>, tx| {
             if let Ok(list) = r {
                 if s.play.as_ref().is_some_and(|p| p.item.media_key == key || p.copy.as_deref() == Some(key.as_str())) {
                     s.sources = Some((asked, list));
