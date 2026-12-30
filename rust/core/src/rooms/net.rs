@@ -6,16 +6,17 @@
 
 use super::state::{Down, Follower, Has, Media, Member, No, Room, To, Up, View};
 use crate::Core;
-use iroh::endpoint::{presets, Connection, SendStream};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -128,6 +129,68 @@ struct Ack {
     seat: String,
     #[serde(default)]
     resume: String,
+}
+
+/// What a guest asks the host for: the sharing ticket, the item and playback generation it was granted for, and
+/// optionally a byte range. Nothing else is accepted.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+struct MediaAsk {
+    ticket: String,
+    item: String,
+    generation: u64,
+    #[serde(default)]
+    range: Option<MediaRange>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct MediaRange {
+    from: u64,
+    #[serde(default)]
+    to: Option<u64>,
+}
+
+/// The host's small answer before the bytes: status, whole length when known, the range it serves, and content type.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct MediaHead {
+    status: u16,
+    #[serde(default)]
+    length: Option<u64>,
+    #[serde(default)]
+    from: u64,
+    #[serde(default)]
+    to: u64,
+    #[serde(default)]
+    content_type: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl MediaHead {
+    fn refused(status: u16, why: &str) -> Self {
+        MediaHead { status, error: Some(why.to_string()), ..MediaHead::default() }
+    }
+}
+
+/// Parses a player's Range header into the ask's inclusive range. Invalid or multi-part ranges ask for the whole.
+fn range_header(value: Option<&str>) -> Option<MediaRange> {
+    let raw = value?.trim();
+    let (unit, rest) = raw.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || rest.contains(',') { return None; }
+    let (first, last) = rest.trim().split_once('-')?;
+    if first.is_empty() { return None; }
+    let from = first.parse::<u64>().ok()?;
+    let to = if last.is_empty() { None } else { Some(last.parse::<u64>().ok().filter(|t| *t >= from)?) };
+    Some(MediaRange { from, to })
+}
+
+/// Content-Range header value for a part.
+fn content_range(head: &MediaHead) -> String {
+    match head.length {
+        Some(len) => format!("bytes {}-{}/{len}", head.from, head.to),
+        None => format!("bytes {}-{}/*", head.from, head.to),
+    }
 }
 
 fn frame_bytes<T: Serialize>(v: &T) -> Vec<u8> {
@@ -484,6 +547,28 @@ fn share_item(media: Option<&Media>) -> Option<String> {
     media.map(Media::identity)
 }
 
+/// What the host can read for a guest: its own file, or a live channel pulled once. Anything else is refused plainly.
+fn host_source(media: &Media) -> Result<super::share::Source, Fail> {
+    let key = media.ids.iter().find(|(k, _)| k == "key").map(|(_, v)| v.as_str());
+    if let Some(key) = key {
+        if let Some(id) = key.strip_prefix("own:") {
+            let core = crate::share::core();
+            let path = core.as_ref().and_then(|core| {
+                core.media.as_ref().and_then(|m| m.file(id))
+                    .or_else(|| core.library.as_ref().and_then(|l| l.file(id).map(|p| p.0)))
+            });
+            let Some(path) = path.filter(|p| std::fs::metadata(p).is_ok()) else {
+                return Err(Fail::unavailable("That file isn't on this device to send."));
+            };
+            return Ok(super::share::Source::File(path));
+        }
+        if key.starts_with("live|") {
+            return Ok(super::share::Source::Live(key.to_string()));
+        }
+    }
+    Err(Fail::unavailable("Only your own files and live channels can be sent to the room."))
+}
+
 impl HostState {
     /// The host's player report: a changed item or playback generation also ends sharing and every live pull, in
     /// the same locked operation as the room change, so no route can leave a ticket alive.
@@ -558,6 +643,18 @@ struct Shared {
     rev: u64,
 }
 
+/// The guest's one local address for the host's stream while sharing is on, with ranges only for a film.
+fn guest_media(g: &GuestState) -> Option<Value> {
+    if g.status != GuestStatus::Joined { return None; }
+    let v = g.view.as_ref()?;
+    if !v.sharing.on { return None; }
+    let media = v.playback.media.as_ref()?;
+    if v.sharing.ticket.is_none() || v.sharing.item.is_none() { return None; }
+    let core = crate::share::core()?;
+    let url = format!("{}{}", core.link.local_url(), "/api/room/media");
+    Some(json!({ "url": url, "item": v.sharing.item.clone(), "generation": v.sharing.generation, "live": media.kind == super::state::Kind::Live, "ranges": media.kind != super::state::Kind::Live }))
+}
+
 /// One open room on this device: its endpoint, its role, and the state the local app reads.
 struct Node {
     net: Arc<Net>,
@@ -575,6 +672,8 @@ struct Node {
     resumed: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     rejoin_waits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    live_source: Mutex<Option<Arc<dyn Fn() -> io::Result<super::share::Upstream> + Send + Sync>>>,
 }
 
 struct AnswerPlan {
@@ -642,6 +741,8 @@ impl Node {
             resumed: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            live_source: Mutex::new(None),
         });
         node.start_accept();
         node.schedule_expiry();
@@ -690,6 +791,8 @@ impl Node {
             resumed: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            live_source: Mutex::new(None),
         })
     }
 
@@ -828,11 +931,12 @@ impl Node {
                 let in_room = matches!(g.status, GuestStatus::Joined | GuestStatus::Reconnecting);
                 let wanted = in_room.then(|| g.follower.wanted_while(clock(), 0, g.waiting).map(|(playing, at)| json!({ "playing": playing, "atMs": at }))).flatten();
                 let open = matches!(g.status, GuestStatus::Waiting | GuestStatus::Connecting | GuestStatus::Joined | GuestStatus::Reconnecting);
+                let live_media = in_room.then(|| guest_media(g)).flatten();
                 json!({
                     "open": open, "ended": g.status == GuestStatus::Ended, "role": "guest", "you": g.seat.clone().unwrap_or_else(|| g.id.clone()), "code": g.code.clone(),
                     "state": g.status.name(), "view": if in_room { g.view.clone() } else { None },
                     "sync": wanted, "chat": g.chat.clone(), "reaction": g.reaction.clone(), "refusal": g.refusal.clone(),
-                    "error": g.error.clone(), "rev": s.rev,
+                    "error": g.error.clone(), "media": live_media, "rev": s.rev,
                 })
             }
         }
@@ -1078,7 +1182,11 @@ impl Node {
                     let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
                     let Me::Host(h) = &mut s.me else { return; };
                     if h.ended { h.sweep = false; return; }
+                    let before: Vec<String> = h.room.view().members.iter().filter(|m| !m.host).map(|m| m.id.clone()).collect();
                     let outs = h.room.tick(node.now());
+                    for gone in before.iter().filter(|id| !h.room.view().members.iter().any(|m| &m.id == *id && !m.host)) {
+                        h.share.left(gone);
+                    }
                     let again = h.room.view().members.iter().any(|m| !m.here);
                     if !again { h.sweep = false; }
                     (outs, again)
@@ -1333,18 +1441,51 @@ impl Node {
         Ok(())
     }
 
-    fn set_sharing(&self, on: bool, _up_bps: u64, _fits: bool) -> Result<(), Fail> {
+    fn set_sharing(&self, on: bool, up_bps: u64, fits: bool) -> Result<(), Fail> {
         let outs = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can send their stream.")); };
             if h.ended { return Err(Fail::conflict("The room has ended.")); }
             if on {
-                // No authenticated media transport exists yet: refuse rather than promise guests a stream nobody can play.
-                return Err(Fail::unavailable("Sending the host's stream isn't available yet."));
+                let media = h.room.view().playback.media.clone().ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
+                let item = media.identity();
+                let generation = h.room.media_generation();
+                let source = host_source(&media)?;
+                let path = match source { super::share::Source::File(_) => "video", super::share::Source::Live(_) => "live" };
+                // A line the app has measured seeds the upload figure; until then nobody is let in.
+                if up_bps > 0 && h.share.pace().bps(Instant::now()) == 0 {
+                    h.share.sent((up_bps / 8).max(1), Duration::from_secs(1), Instant::now());
+                }
+                let token = h.share.enable_for(&item, path, generation, source);
+                h.taps.cancel_all();
+                let outs = h.room.set_sharing_with(true, up_bps, fits, Some(&token), Some(&item), generation);
+                self.bump_locked(&mut s);
+                outs
+            } else {
+                h.share.disable();
+                h.taps.cancel_all();
+                let outs = h.room.set_sharing_with(false, 0, true, None, None, 0);
+                self.bump_locked(&mut s);
+                outs
             }
-            h.share.disable();
+        };
+        deliver_host(self, outs);
+        Ok(())
+    }
+
+    /// Test hook: turns sharing on with a source chosen by the test, as set_sharing does after resolving the host's item.
+    #[cfg(test)]
+    fn set_sharing_source(&self, path: &str, source: super::share::Source) -> Result<(), Fail> {
+        let outs = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can send their stream.")); };
+            if h.ended { return Err(Fail::conflict("The room has ended.")); }
+            let media = h.room.view().playback.media.clone().ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
+            let item = media.identity();
+            let generation = h.room.media_generation();
+            let token = h.share.enable_for(&item, path, generation, source);
             h.taps.cancel_all();
-            let outs = h.room.set_sharing(false, 0, true);
+            let outs = h.room.set_sharing_with(true, 0, true, Some(&token), Some(&item), generation);
             self.bump_locked(&mut s);
             outs
         };
@@ -1817,6 +1958,22 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         old.conn.close(1u8.into(), b"replaced");
     }
     deliver_host(&node, outs);
+    let media_accept = {
+        let node = node.clone();
+        let guest = id.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                match conn.accept_bi().await {
+                    Ok((send, recv)) => {
+                        let (node, guest) = (node.clone(), guest.clone());
+                        tokio::spawn(async move { host_media(node, guest, send, recv).await; });
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
     let mut recent: VecDeque<Instant> = VecDeque::new();
     loop {
         let Ok(Some(bytes)) = read_frame(&mut recv, MOST).await else { break; };
@@ -1855,6 +2012,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             (Vec::new(), ended)
         }
     };
+    media_accept.abort();
     deliver_host(&node, outs);
     node.ensure_tick();
     if ended {
@@ -1866,6 +2024,346 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let _ = tokio::time::timeout(LAST_WAIT, writer).await;
         let _ = conn.close(1u8.into(), b"gone");
     }
+}
+
+/// Serves one guest's media stream on the connection the room already authenticated. Only a ticket, item, generation
+/// and optional range are accepted; the bytes come from a file opened here or from the one shared live pull.
+async fn host_media(node: Arc<Node>, guest: String, mut send: SendStream, mut recv: RecvStream) {
+    let ask = match tokio::time::timeout(WITHIN, read_frame(&mut recv, HELLO_MOST)).await {
+        Ok(Ok(Some(bytes))) => serde_json::from_slice::<MediaAsk>(&bytes).ok(),
+        _ => None,
+    };
+    let Some(ask) = ask else { return; };
+    let begun = {
+        let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Me::Host(h) = &mut s.me else { return; };
+        if h.ended {
+            Err((410, "The room has ended.".to_string()))
+        } else if !h.room.view().members.iter().any(|m| m.id == guest && !m.host) {
+            Err((403, "You aren't in this room.".to_string()))
+        } else {
+            let path = match h.share.source() {
+                Some(super::share::Source::File(_)) => Some("video"),
+                Some(super::share::Source::Live(_)) => Some("live"),
+                None => None,
+            };
+            match path {
+                None => Err((409, "The host isn't sending their stream.".to_string())),
+                Some(path) => {
+                    let source = h.share.source().cloned().unwrap_or(super::share::Source::Live(String::new()));
+                    let taps = h.taps.clone();
+                    match h.share.begin(&guest, &ask.ticket, &ask.item, path, ask.generation, Instant::now()) {
+                        Ok((id, stop)) => Ok((id, stop, source, taps)),
+                        Err(r) => Err((403, r.words().to_string())),
+                    }
+                }
+            }
+        }
+    };
+    let (stream_id, stop, source, taps) = match begun {
+        Ok(v) => v,
+        Err((status, why)) => { let _ = write_last(&mut send, &frame_bytes(&MediaHead::refused(status, &why))).await; return; }
+    };
+    let mut sent_bytes = 0u64;
+    let mut transferred = Duration::ZERO;
+    let mut live_sub: Option<(String, String)> = None;
+    let cancelled;
+    let head_result: Result<(MediaHead, Option<Box<dyn Read + Send>>), (u16, String)> = match source {
+        super::share::Source::File(path) => {
+            match super::share::open_file(&path, ask.range.map(|r| (r.from, r.to))) {
+                Ok(super::share::FileRange::Whole { len, reader }) => {
+                    let head = MediaHead { status: 200, length: Some(len), from: 0, to: len.saturating_sub(1), content_type: super::share::content_type(&path).into(), error: None };
+                    Ok((head, Some(reader)))
+                }
+                Ok(super::share::FileRange::Part { len, from, to, reader }) => {
+                    let head = MediaHead { status: 206, length: Some(len), from, to, content_type: super::share::content_type(&path).into(), error: None };
+                    Ok((head, Some(reader)))
+                }
+                Ok(super::share::FileRange::Outside { len }) => Ok((MediaHead { status: 416, length: Some(len), content_type: super::share::content_type(&path).into(), ..MediaHead::default() }, None)),
+                Err(_) => Err((404, "That file can't be read.".to_string())),
+            }
+        }
+        super::share::Source::Live(channel) => {
+            if ask.range.is_some() {
+                Err((400, "Ranges aren't available for a live stream.".to_string()))
+            } else {
+                let sub = format!("{guest}#{stream_id}");
+                let node_core = node.clone();
+                let channel_key = channel.clone();
+                let sub_key = sub.clone();
+                let taps_live = taps.clone();
+                let watched = tokio::task::spawn_blocking(move || live_watch(&node_core, &sub_key, &channel_key, &taps_live)).await;
+                match watched {
+                    Ok(Ok(rx)) => {
+                        live_sub = Some((sub, channel));
+                        Ok((MediaHead { status: 200, length: None, from: 0, to: 0, content_type: "video/mp2t".into(), error: None }, Some(Box::new(ChannelRead::from_live(rx)) as Box<dyn Read + Send>)))
+                    }
+                    Ok(Err(e)) => Err((502, format!("The channel couldn't be opened: {e}"))),
+                    Err(_) => Err((502, "The channel couldn't be opened.".to_string())),
+                }
+            }
+        }
+    };
+    let (head, reader) = match head_result {
+        Ok(v) => v,
+        Err((status, why)) => {
+            let _ = write_last(&mut send, &frame_bytes(&MediaHead::refused(status, &why))).await;
+            finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
+            return;
+        }
+    };
+    if write_frame(&mut send, &frame_bytes(&head)).await.is_err() {
+        finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
+        return;
+    }
+    if let Some(reader) = reader {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
+        let reader = std::sync::Mutex::new(reader);
+        let feeder = std::thread::Builder::new().name("room-media-read".into()).spawn(move || {
+            let mut buf = vec![0u8; 64 << 10];
+            loop {
+                let got = { let mut r = reader.lock().unwrap_or_else(|e| e.into_inner()); r.read(&mut buf) };
+                match got {
+                    Ok(0) => break,
+                    Ok(n) => { if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() { break; } }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => { let _ = tx.blocking_send(Err(e)); break; }
+                }
+            }
+        }).ok();
+        cancelled = pump_host_media(&node, &stop, &mut send, &mut rx, &mut sent_bytes, &mut transferred).await;
+        drop(rx);
+        if let Some(feeder) = feeder { let _ = feeder.join(); }
+    } else {
+        cancelled = false;
+    }
+    if !cancelled {
+        let _ = finish_stream(&mut send, LAST_WAIT).await;
+    }
+    finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
+}
+
+/// Watches one guest's part of a live pull: the channel is opened once under the provider gate and split by `Taps`.
+fn live_watch(node: &Arc<Node>, sub: &str, channel: &str, taps: &super::share::Taps) -> io::Result<mpsc::Receiver<super::share::Outcome>> {
+    #[cfg(test)]
+    {
+        let hook = node.live_source.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            return taps.watch(sub, channel, || Ok(Box::new(()) as Box<dyn Send>), move || hook());
+        }
+    }
+    let _ = node;
+    let core = crate::share::core().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no host core"))?;
+    let key = channel.to_string();
+    let login = core.api.login_of_key(&core, &key);
+    let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+    let gate_login = login.clone();
+    let gate_key = key.clone();
+    let gate = move || -> io::Result<Box<dyn Send>> {
+        let Some(login) = gate_login.as_deref() else { return Ok(Box::new(()) as Box<dyn Send>) };
+        match crate::api::gate::GATE.play_checked(login, &gate_key, crate::api::gate::Player::Near(None), allowed, false) {
+            Some(_) => Ok(Box::new(()) as Box<dyn Send>),
+            None => Err(io::Error::new(io::ErrorKind::PermissionDenied, "the login is in use")),
+        }
+    };
+    let source = move || -> io::Result<super::share::Upstream> {
+        let (url, agent) = core.api.upstream(&core, &key, false).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no channel address"))?;
+        let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
+        let mut req = http.get(&url);
+        if !agent.is_empty() { req = req.set("User-Agent", &agent); }
+        let reply = req.call().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        Ok(super::share::Upstream::new(reply.into_reader(), super::share::Cancel::new(|| {})))
+    };
+    taps.watch(sub, channel, gate, source)
+}
+
+/// Copies bounded chunks to the guest, counting write time both ways for the upload figure; a pause only waits.
+async fn pump_host_media(node: &Arc<Node>, stop: &super::share::Stop, send: &mut SendStream, rx: &mut tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>, sent: &mut u64, took: &mut Duration) -> bool {
+    let mut window_bytes = 0u64;
+    let mut window_took = Duration::ZERO;
+    loop {
+        let chunk = tokio::select! {
+            _ = stop.stopped_async() => return true,
+            got = rx.recv() => got,
+        };
+        let Some(Ok(chunk)) = chunk else { return stop.stopped(); };
+        if stop.stopped() { return true; }
+        let at = Instant::now();
+        let written = tokio::select! {
+            _ = stop.stopped_async() => return true,
+            r = send.write_all(&chunk) => r,
+        };
+        let elapsed = at.elapsed();
+        *took = took.saturating_add(elapsed);
+        if written.is_err() { return true; }
+        *sent = sent.saturating_add(chunk.len() as u64);
+        window_bytes = window_bytes.saturating_add(chunk.len() as u64);
+        window_took = window_took.saturating_add(elapsed);
+        if window_bytes >= super::share::FEW && window_took >= super::share::LEAST {
+            let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Me::Host(h) = &mut s.me { h.share.sent(window_bytes, window_took, Instant::now()); }
+            window_bytes = 0;
+            window_took = Duration::ZERO;
+        }
+    }
+}
+
+fn finish_host_stream(node: &Arc<Node>, taps: &super::share::Taps, guest: &str, id: u64, live: Option<(String, String)>, bytes: u64, took: Duration) {
+    if let Some((sub, channel)) = live { taps.leave(&sub, &channel); }
+    let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Me::Host(h) = &mut s.me {
+        h.share.finish(guest, id);
+        if bytes > 0 { h.share.sent(bytes, took, Instant::now()); }
+    }
+}
+
+/// Reads live chunks from a blocking receiver for tiny_http on the guest's own local server.
+struct ChannelRead {
+    rx: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    rest: Vec<u8>,
+    at: usize,
+}
+
+impl ChannelRead {
+    fn from_live(rx: mpsc::Receiver<super::share::Outcome>) -> Self {
+        let (tx, out) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
+        std::thread::Builder::new().name("room-live-read".into()).spawn(move || {
+            for got in rx {
+                let item = match got {
+                    Ok(chunk) => Ok(chunk.to_vec()),
+                    Err(e) => Err(e),
+                };
+                if tx.blocking_send(item).is_err() { break; }
+            }
+        }).ok();
+        ChannelRead { rx: out, rest: Vec::new(), at: 0 }
+    }
+
+    fn new(rx: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>) -> Self {
+        ChannelRead { rx, rest: Vec::new(), at: 0 }
+    }
+}
+
+impl Read for ChannelRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        while self.at >= self.rest.len() {
+            match self.rx.blocking_recv() {
+                None => return Ok(0),
+                Some(Ok(chunk)) => { self.rest = chunk; self.at = 0; }
+                Some(Err(e)) => return Err(e),
+            }
+        }
+        let n = (self.rest.len() - self.at).min(buf.len());
+        buf[..n].copy_from_slice(&self.rest[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Opens a guest's stream on the room's own connection and returns the host's head and the byte stream.
+async fn open_guest_media(conn: Connection, ask: &MediaAsk) -> Result<(MediaHead, RecvStream), String> {
+    let (mut send, mut recv) = tokio::time::timeout(WITHIN, conn.open_bi()).await.map_err(|_| "the host didn't answer".to_string())?.map_err(|e| e.to_string())?;
+    let bytes = frame_bytes(ask);
+    if bytes.is_empty() { return Err("the ask is too large".into()); }
+    tokio::time::timeout(WITHIN, write_frame(&mut send, &bytes)).await.map_err(|_| "the host didn't answer".to_string())?.map_err(|e| e.to_string())?;
+    let raw = match tokio::time::timeout(WITHIN, read_frame(&mut recv, HELLO_MOST)).await {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) | Ok(Err(_)) => return Err("the host closed the stream".into()),
+        Err(_) => return Err("the host didn't answer".into()),
+    };
+    let head: MediaHead = serde_json::from_slice(&raw).map_err(|_| "the host's answer was unreadable".to_string())?;
+    Ok((head, recv))
+}
+
+/// A guest's local HTTP address for the host's stream: `/s/<secret>/api/room/media`, answered only while in the room.
+pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix: &str) {
+    let _ = core;
+    let Some(node) = current_node() else { let _ = request.respond(tiny_http::Response::from_string("no room").with_status_code(404)); return; };
+    let range = range_header(request.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str()));
+    let prepared: Result<(Connection, MediaAsk), (String, u16)> = {
+        let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+        match &s.me {
+            Me::Guest(g) => {
+                match (&g.status, g.conn.clone()) {
+                    (GuestStatus::Joined, Some(conn)) => {
+                        match g.view.as_ref() {
+                            Some(v) => {
+                                match v.playback.media.as_ref() {
+                                    Some(media) => {
+                                        let ticket = v.sharing.ticket.clone().filter(|_| v.sharing.on);
+                                        let item = v.sharing.item.clone().filter(|_| v.sharing.on);
+                                        match (ticket, item) {
+                                            (Some(ticket), Some(item)) if media.identity() == item => Ok((conn, MediaAsk { ticket, item, generation: v.sharing.generation, range })),
+                                            (Some(_), Some(_)) => Err(("That title has changed.".to_string(), 409)),
+                                            _ => Err(("The host isn't sending their stream.".to_string(), 404)),
+                                        }
+                                    }
+                                    None => Err(("Nothing is playing.".to_string(), 404)),
+                                }
+                            }
+                            None => Err(("No room view.".to_string(), 503)),
+                        }
+                    }
+                    _ => Err(("Not connected to the room yet.".to_string(), 503)),
+                }
+            }
+            Me::Host(_) => Err(("Only a guest streams the host's room media.".to_string(), 403)),
+        }
+    };
+    let _ = prefix;
+    let (conn, ask) = match prepared {
+        Ok(v) => v,
+        Err((why, status)) => { let _ = request.respond(tiny_http::Response::from_string(why).with_status_code(status)); return; }
+    };
+    crate::library::on_its_own(request, move |request| {
+        let ask_owned = ask.clone();
+        let opened = node.net.run(async move { open_guest_media(conn, &ask_owned).await });
+        let (head, mut recv) = match opened {
+            Ok(v) => v,
+            Err(e) => { let _ = request.respond(tiny_http::Response::from_string(e).with_status_code(502)); return; }
+        };
+        if head.status != 200 && head.status != 206 {
+            let code = head.status.clamp(400, 599);
+            let _ = request.respond(tiny_http::Response::from_string(head.error.unwrap_or_else(|| "can't open that".into())).with_status_code(code));
+            return;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
+        node.net.handle.spawn(async move {
+            let mut buf = vec![0u8; 64 << 10];
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => { if tx.send(Ok(buf[..n].to_vec())).await.is_err() { break; } }
+                    Err(e) => { let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string()))).await; break; }
+                }
+            }
+        });
+        let mut headers = vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], head.content_type.as_bytes()).unwrap()];
+        let body_len = match head.status {
+            206 => {
+                let range = content_range(&head).into_bytes();
+                headers.push(tiny_http::Header::from_bytes(&b"Content-Range"[..], range).unwrap());
+                Some(head.to.saturating_sub(head.from).saturating_add(1))
+            }
+            _ => match head.length {
+                Some(len) if head.from == 0 && head.to == len.saturating_sub(1) => Some(len),
+                Some(_) => Some(head.to.saturating_sub(head.from).saturating_add(1)),
+                None => None,
+            },
+        };
+        if head.length.is_some() {
+            headers.push(tiny_http::Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
+        }
+        let response = tiny_http::Response::new(
+            tiny_http::StatusCode(head.status),
+            headers,
+            ChannelRead::new(rx),
+            body_len.and_then(|n| usize::try_from(n).ok()),
+            None,
+        );
+        let _ = request.respond(response);
+    });
 }
 
 /// Queues the last End on each drained connection and finishes its writer, so nothing can follow it. True if any.
@@ -3352,17 +3850,372 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn seed_pace(h: &Arc<Node>) {
+        let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Me::Host(hs) = &mut s.me {
+            hs.share.sent(8_000_000, Duration::from_secs(1), Instant::now());
+        }
+    }
+
+    fn temp_media(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-room-media-{}-{}", std::process::id(), jasktv_engine::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn own_media(id: &str) -> Value {
+        json!({ "kind": "movie", "ids": [["key", format!("own:{id}")]], "title": "Film", "runtimeMs": 600_000 })
+    }
+
+    fn live_media(key: &str) -> Value {
+        json!({ "kind": "live", "ids": [["key", key]], "title": "Game", "runtimeMs": 0, "channel": "101" })
+    }
+
+    fn guest_ask(g: &Arc<Node>, range: Option<MediaRange>) -> Result<MediaAsk, String> {
+        let snap = g.snapshot();
+        let share = &snap["view"]["sharing"];
+        let ticket = share["ticket"].as_str().filter(|_| share["on"] == true).ok_or("no ticket")?.to_string();
+        let item = share["item"].as_str().ok_or("no item")?.to_string();
+        let generation = share["generation"].as_u64().ok_or("no generation")?;
+        Ok(MediaAsk { ticket, item, generation, range })
+    }
+
+    fn guest_conn(g: &Arc<Node>) -> Connection {
+        let s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+        match &s.me { Me::Guest(gs) => gs.conn.clone().expect("guest connection"), _ => panic!("expected guest") }
+    }
+
+    fn fetch_ask(g: &Arc<Node>, ask: MediaAsk, stop_after: Option<usize>) -> (MediaHead, Vec<u8>) {
+        let conn = guest_conn(g);
+        g.net.run(async move {
+            match open_guest_media(conn, &ask).await {
+                Ok((head, mut recv)) => {
+                    let mut out = Vec::new();
+                    let mut buf = vec![0u8; 64 << 10];
+                    loop {
+                        if let Some(limit) = stop_after {
+                            if out.len() >= limit { break; }
+                        }
+                        match recv.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => out.extend_from_slice(&buf[..n]),
+                            Err(_) => break,
+                        }
+                    }
+                    (head, out)
+                }
+                Err(e) => (MediaHead::refused(0, &e), Vec::new()),
+            }
+        })
+    }
+
+    fn fetch(g: &Arc<Node>, range: Option<MediaRange>) -> (MediaHead, Vec<u8>) {
+        let ask = guest_ask(g, range).expect("guest has a ready ticket");
+        fetch_ask(g, ask, None)
+    }
+
+    fn sharing_on_file(h: &Arc<Node>, g: &Arc<Node>, path: &PathBuf) {
+        h.set_sharing_source("video", crate::rooms::share::Source::File(path.clone())).unwrap();
+        seed_pace(h);
+        wait_for(g, "guest sees the ticket", |s| s["view"]["sharing"]["on"] == true && s["view"]["sharing"]["ticket"].is_string());
+    }
+
     #[test]
-    fn sending_the_hosts_stream_is_refused_until_a_media_transport_exists() {
+    fn a_file_of_8_mb_arrives_whole_and_right_at_the_guest() {
+        let data: Vec<u8> = (0..(8 << 20)).map(|i| (i * 31 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
         let h = host();
-        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
-        let err = h.set_sharing(true, 6_000_000, true).unwrap_err();
-        assert_eq!(err.status, 501, "the route says plainly that sending isn't available");
-        assert!(err.message.contains("available"), "{}", err.message);
-        let snap = h.snapshot();
-        assert_eq!(snap["view"]["sharing"]["on"], false, "the room does not advertise a stream nobody can play");
-        assert_eq!(snap["share"]["on"], false);
-        assert!(snap["share"]["ticket"].is_null(), "no ticket is minted");
+        let g = guest("g-media-1", "Ada");
+        joined(&h, &g, "ask-m1", "Ada");
+        h.play(&json!({ "media": own_media("f1"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let (head, got) = fetch(&g, None);
+        assert_eq!((head.status, head.length, head.content_type.as_str()), (200, Some(data.len() as u64), "video/x-matroska"));
+        assert_eq!(got.len(), data.len());
+        assert!(got == data, "every byte matches the host's file");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_range_returns_only_those_bytes_with_the_whole_length() {
+        let data: Vec<u8> = (0..2_000_000u32).map(|i| (i % 253) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-2", "Bea");
+        joined(&h, &g, "ask-m2", "Bea");
+        h.play(&json!({ "media": own_media("f2"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let (head, got) = fetch(&g, Some(MediaRange { from: 1_000_000, to: Some(1_000_999) }));
+        assert_eq!((head.status, head.length, head.from, head.to), (206, Some(data.len() as u64), 1_000_000, 1_000_999));
+        assert_eq!(got, &data[1_000_000..=1_000_999]);
+        let (outside, none) = fetch(&g, Some(MediaRange { from: 9_000_000, to: None }));
+        assert_eq!(outside.status, 416);
+        assert!(none.is_empty());
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_guests_both_receive_the_hosts_file() {
+        let data: Vec<u8> = (0..(1 << 20)).map(|i| (i * 7 % 239) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let a = guest("g-media-a", "Ada");
+        let b = guest("g-media-b", "Bob");
+        joined(&h, &a, "ask-ma", "Ada");
+        joined(&h, &b, "ask-mb", "Bob");
+        h.play(&json!({ "media": own_media("f3"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&a, "first guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        wait_for(&b, "second guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &a, &path);
+        wait_for(&b, "second guest sees the ticket", |s| s["view"]["sharing"]["ticket"].is_string());
+        let (ga, gb) = (a.clone(), b.clone());
+        let (ta, tb) = (std::thread::spawn(move || fetch(&ga, None)), std::thread::spawn(move || fetch(&gb, None)));
+        let ((ha, ba), (hb, bb)) = (ta.join().unwrap(), tb.join().unwrap());
+        assert_eq!((ha.status, hb.status), (200, 200));
+        assert!(ba == data && bb == data, "both guests receive the whole file");
+        a.shutdown_for_test();
+        b.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_paused_guest_is_not_a_stalled_stream() {
+        let data: Vec<u8> = (0..(4 << 20)).map(|i| (i * 13 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-3", "Cy");
+        joined(&h, &g, "ask-m3", "Cy");
+        h.play(&json!({ "media": own_media("f4"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let (head, first) = fetch(&g, Some(MediaRange { from: 0, to: Some(65535) }));
+        assert_eq!((head.status, first.len()), (206, 65536));
+        // Stop reading a whole stream longer than away's test stall while the host waits on flow control.
+        let conn = guest_conn(&g);
+        let ask = guest_ask(&g, None).unwrap();
+        let (head_tx, head_rx) = std::sync::mpsc::channel();
+        let g2 = g.clone();
+        let paused = std::thread::spawn(move || {
+            // Open the stream and tell the test the head arrived, then stop reading while the host fills the window.
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate2 = gate.clone();
+            let j = std::thread::spawn(move || g2.net.run(async move {
+                let Ok((head, mut recv)) = open_guest_media(conn, &ask).await else { return (MediaHead::default(), Vec::new()); };
+                let _ = head_tx.send(head.clone());
+                {
+                    let (lock, cv) = &*gate2;
+                    let mut on = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
+                }
+                let mut out = Vec::new();
+                recv.read_to_end(&mut out).await.ok();
+                (head, out)
+            }));
+            (gate, j)
+        });
+        let (gate, j) = paused.join().unwrap();
+        let head = head_rx.recv_timeout(Duration::from_secs(4)).expect("paused stream head");
+        assert_eq!(head.status, 200);
+        wait_for(&h, "the host sees the paused guest still being sent to", |s| s["share"]["watching"].as_u64() == Some(1));
+        std::thread::sleep(Duration::from_millis(700));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let (_, got) = j.join().unwrap();
+        assert!(got == data, "a paused player waiting past the stall limit still gets the whole file");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn turning_sharing_off_ends_a_running_stream_at_once() {
+        let data: Vec<u8> = (0..(8 << 20)).map(|i| (i * 17 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-4", "Dee");
+        joined(&h, &g, "ask-m4", "Dee");
+        h.play(&json!({ "media": own_media("f5"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let conn = guest_conn(&g);
+        let ask = guest_ask(&g, None).unwrap();
+        let started = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let release = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let (s2, r2) = (started.clone(), release.clone());
+        let g2 = g.clone();
+        let reader = std::thread::spawn(move || {
+            g2.net.run(async move {
+                let Ok((head, mut recv)) = open_guest_media(conn, &ask).await else { return (0, Vec::new()); };
+                {
+                    let (lock, cv) = &*s2;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
+                }
+                {
+                    let (lock, cv) = &*r2;
+                    let mut on = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
+                }
+                let mut out = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(&mut out)).await;
+                (head.status, out)
+            })
+        });
+        {
+            let (lock, cv) = &*started;
+            let mut on = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
+        }
+        h.set_sharing(false, 0, true).unwrap();
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let (status, got) = reader.join().unwrap();
+        assert_eq!(status, 200);
+        assert!(got.len() < data.len(), "the stream ended early: got {} bytes", got.len());
+        wait_for(&h, "host has no guest counted", |s| s["share"]["watching"].as_u64() == Some(0));
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_ticket_of_another_room_an_old_generation_and_a_removed_member_get_nothing() {
+        let data = vec![42u8; 512 << 10];
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-5", "Eve");
+        joined(&h, &g, "ask-m5", "Eve");
+        h.play(&json!({ "media": own_media("f6"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let ask = guest_ask(&g, None).unwrap();
+        let mut wrong_room = ask.clone();
+        wrong_room.ticket = jasktv_engine::random_hex(24);
+        let (head, got) = fetch_ask(&g, wrong_room, None);
+        assert_eq!((head.status, got.len()), (403, 0), "a ticket from nowhere else opens nothing");
+        let mut old = ask.clone();
+        old.generation += 1;
+        let (head, got) = fetch_ask(&g, old, None);
+        assert_eq!((head.status, got.len()), (403, 0), "an old generation opens nothing");
+        let id = seat(&h, "Eve").unwrap()["id"].as_str().unwrap().to_string();
+        {
+            let now = h.now();
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(hs) = &mut s.me else { panic!("expected host") };
+            hs.room.lost(&id, now);
+            hs.room.tick(now.saturating_add(60_001));
+            hs.share.left(&id);
+        }
+        let (head, got) = fetch_ask(&g, ask.clone(), None);
+        assert_eq!((head.status, got.len()), (403, 0), "a removed member opens nothing");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    struct LiveFeed {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        eof: bool,
+    }
+    struct LiveReader {
+        shared: Arc<(Mutex<LiveFeed>, Condvar)>,
+    }
+    impl Read for LiveReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(mut chunk) = st.chunks.pop_front() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() { st.chunks.push_front(chunk[n..].to_vec()); }
+                    return Ok(n);
+                }
+                if st.eof { return Ok(0); }
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_items_bytes_come_from_one_pull_only() {
+        let feed = Arc::new((Mutex::new(LiveFeed { chunks: Default::default(), eof: false }), Condvar::new()));
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = host();
+        {
+            let feed = feed.clone();
+            let pulls = pulls.clone();
+            *h.live_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                pulls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::rooms::share::Upstream::new(LiveReader { shared: feed.clone() }, crate::rooms::share::Cancel::new(|| {})))
+            }));
+        }
+        let a = guest("g-live-a", "Ada");
+        let b = guest("g-live-b", "Bob");
+        joined(&h, &a, "ask-la", "Ada");
+        joined(&h, &b, "ask-lb", "Bob");
+        h.play(&json!({ "media": live_media("live|u|101"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&a, "first guest sees live", |s| s["view"]["playback"]["media"]["kind"] == "live");
+        wait_for(&b, "second guest sees live", |s| s["view"]["playback"]["media"]["kind"] == "live");
+        h.set_sharing_source("live", crate::rooms::share::Source::Live("live|u|101".into())).unwrap();
+        seed_pace(&h);
+        wait_for(&a, "first guest has live ticket", |s| s["view"]["sharing"]["ticket"].is_string());
+        wait_for(&b, "second guest has live ticket", |s| s["view"]["sharing"]["ticket"].is_string());
+        let (ca, cb) = (guest_conn(&a), guest_conn(&b));
+        let (aa, ab) = (guest_ask(&a, None).unwrap(), guest_ask(&b, None).unwrap());
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let hand = |conn: Connection, net: Arc<Net>, ask: MediaAsk, tx: std::sync::mpsc::Sender<(MediaHead, Vec<u8>)>| {
+            std::thread::spawn(move || {
+                let got = net.run(async move {
+                    match open_guest_media(conn, &ask).await {
+                        Ok((head, mut recv)) => {
+                            let mut out = Vec::new();
+                            let _ = recv.read_to_end(&mut out).await;
+                            (head, out)
+                        }
+                        Err(e) => (MediaHead::refused(0, &e), Vec::new()),
+                    }
+                });
+                let _ = tx.send(got);
+            })
+        };
+        let ta = hand(ca, a.net.clone(), aa, tx_a);
+        let tb = hand(cb, b.net.clone(), ab, tx_b);
+        // Let both subscriptions land on the pull, then push one chunk and close.
+        std::thread::sleep(Duration::from_millis(80));
+        {
+            let (lock, cv) = &*feed;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.chunks.push_back(b"live-bytes".to_vec());
+            st.eof = true;
+            cv.notify_all();
+        }
+        let (head_a, bytes_a) = rx_a.recv_timeout(Duration::from_secs(5)).expect("first live stream answered");
+        let (head_b, bytes_b) = rx_b.recv_timeout(Duration::from_secs(5)).expect("second live stream answered");
+        assert_eq!((head_a.status, head_b.status), (200, 200));
+        assert_eq!(bytes_a, b"live-bytes");
+        assert_eq!(bytes_b, b"live-bytes");
+        assert_eq!(pulls.load(Ordering::SeqCst), 1, "two guests, one provider pull");
+        let _ = ta.join();
+        let _ = tb.join();
+        a.shutdown_for_test();
+        b.shutdown_for_test();
         h.shutdown_for_test();
     }
 

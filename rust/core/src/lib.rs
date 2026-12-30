@@ -1888,6 +1888,10 @@ impl Core {
                         let _ = request.respond(cors(Response::from_string("no such API").with_status_code(404)));
                         return;
                     }
+                    if rest[1..] == ["media"] && body.is_empty() {
+                        crate::rooms::net::serve_guest_media(self, request, &prefix);
+                        return;
+                    }
                     let (code, v) = crate::rooms::net::handle(self, &rest[1..], &query, (!body.is_empty()).then_some(&body[..]));
                     let _ = request.respond(cors(json_response(v).with_status_code(code)));
                     return;

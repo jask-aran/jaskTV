@@ -176,6 +176,8 @@ pub struct Home { pub featured: Vec<Card>, pub shelves: Vec<Shelf>, pub all_titl
 #[serde(default, rename_all = "camelCase")]
 pub struct Playing {
     pub url: String,
+    /// The host's room stream address while this is playing the host's stream; never saved as a file position.
+    pub room_media: Option<String>,
     pub title: String,
     pub subtitle: Option<String>,
     pub media_key: String,

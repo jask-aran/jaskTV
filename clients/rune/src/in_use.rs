@@ -270,7 +270,7 @@ pub fn address(key: &str, take: bool, beside: bool) -> String {
 }
 
 impl Play {
-    pub fn address(&self) -> String { address(&self.item.media_key, self.in_use.take, false) }
+    pub fn address(&self) -> String { self.item.room_media.clone().unwrap_or_else(|| address(&self.item.media_key, self.in_use.take, false)) }
     /// A failure isn't one yet: it may be that another device has the stream.
     pub fn asking(&self) -> bool { self.in_use.asking }
     /// For how long the provider has refused it because its stream is taken.

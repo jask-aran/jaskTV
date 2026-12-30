@@ -5714,7 +5714,7 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
 }
 
 fn playing(card: &Card, e: &Episode) -> Playing {
-    Playing { url: e.url.clone(), media_key: e.media_key.clone(),
+    Playing { url: e.url.clone(), room_media: None, media_key: e.media_key.clone(),
         title: if card.show { episode_title(e) } else { card.title.clone() }, subtitle: card.show.then(|| card.title.clone()),
         intro: e.intro, credits: e.credits, start: e.position.as_ref().filter(|p| !p.finished()).map(|p| p.p), next: vec![],
         tmdb: card.tmdb, show: card.show, season: Some(e.season), episode: Some(e.episode) }

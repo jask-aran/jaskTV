@@ -7,7 +7,8 @@
 //! opens a second connection to the provider.
 
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,13 +17,15 @@ use std::time::{Duration, Instant};
 /// What one guest's copy of a film is assumed to need: enough for 1080p.
 pub(crate) const WANT_BPS: u64 = 4_000_000;
 /// A stretch shorter than this says nothing of the line.
-const LEAST: Duration = Duration::from_millis(250);
+pub(crate) const LEAST: Duration = Duration::from_millis(250);
 /// A transfer smaller than this is no measurement of a line either.
-const FEW: u64 = 256 << 10;
+pub(crate) const FEW: u64 = 256 << 10;
 /// How long a measured figure is believed.
 const FRESH: Duration = Duration::from_secs(300);
 /// The most a single room may carry.
 const MOST_GUESTS: u8 = 7;
+/// How many streams one guest may hold side by side (a player asks for ranges beside its playing one).
+const PER_GUEST: u8 = 4;
 /// How much of a live channel waits for a guest that reads slowly before it is dropped for that guest.
 const QUEUE: usize = 64;
 /// How many read chunks a guest joining a live pull is given from before it joined, so it starts on the same stream.
@@ -32,32 +35,24 @@ const READ_LIMIT: Duration = if cfg!(test) { Duration::from_millis(350) } else {
 /// How long a new guest waits for a closing upstream to let go of its channel before giving up.
 const WAIT_CLOSE: Duration = if cfg!(test) { Duration::from_secs(5) } else { Duration::from_secs(10) };
 
-/// The host's upload pace: the best sustained rate of the recent transfers that were big enough to measure.
+/// The host's upload pace: away.rs's sustained Figure, fed only by transfers big enough to measure.
 #[derive(Default)]
 pub(crate) struct Pace {
-    samples: Vec<(Instant, u64)>,
+    figure: crate::away::Figure,
 }
 
 impl Pace {
-    /// Records `bytes` sent in `took`. A short or small send is ignored; a faster one replaces a slower.
+    /// Records `bytes` sent in `took`. A short or small send is ignored; the Figure keeps the best sustained rate.
     pub fn observe(&mut self, bytes: u64, took: Duration, now: Instant) {
-        self.samples.retain(|(at, _)| now.saturating_duration_since(*at) < FRESH);
         if bytes < FEW || took < LEAST {
             return;
         }
-        let nanos = took.as_nanos().max(1);
-        let bps = (u128::from(bytes) * 8 * 1_000_000_000 / nanos).min(u128::from(u64::MAX)) as u64;
-        self.samples.push((now, bps));
-        self.samples.sort_by(|a, b| a.1.cmp(&b.1));
+        self.figure.add(now, bytes, took);
     }
 
     /// The measured line now, or 0 when nothing has been measured yet.
     pub fn bps(&self, now: Instant) -> u64 {
-        self.samples
-            .iter()
-            .rev()
-            .find(|(at, _)| now.saturating_duration_since(*at) < FRESH)
-            .map_or(0, |(_, bps)| *bps)
+        self.figure.fresh_bps(now).unwrap_or(0)
     }
 
     /// How many guests at [WANT_BPS] the measured line carries now. Unmeasured carries nobody.
@@ -97,6 +92,7 @@ pub(crate) enum Refused {
     OtherPath,
     UnknownTicket,
     Full,
+    Busy,
 }
 
 impl Refused {
@@ -109,7 +105,69 @@ impl Refused {
             Refused::OtherPath => "That stream isn't part of this ticket.",
             Refused::UnknownTicket => "That stream isn't open.",
             Refused::Full => "The host's upload is already carrying as many guests as it can.",
+            Refused::Busy => "This guest already has as many streams open as it may.",
         }
+    }
+}
+
+/// What the host may read for a guest. A file is read by the host here; a live channel is pulled once and shared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    File(PathBuf),
+    Live(String),
+}
+
+/// A running guest stream's stop flag, raised when sharing ends, the item changes, the guest leaves or the room ends.
+#[derive(Clone)]
+pub(crate) struct Stop(Arc<StopInner>);
+
+struct StopInner {
+    on: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl Stop {
+    pub fn new() -> Self { Stop(Arc::new(StopInner { on: AtomicBool::new(false), wake: tokio::sync::Notify::new() })) }
+    pub fn cancel(&self) { self.0.on.store(true, Ordering::Release); self.0.wake.notify_one(); }
+    pub fn stopped(&self) -> bool { self.0.on.load(Ordering::Acquire) }
+    /// Resolves once cancelled, without losing a cancellation that lands before the wait begins.
+    pub async fn stopped_async(&self) {
+        loop {
+            let notified = self.0.wake.notified();
+            if self.stopped() { return; }
+            notified.await;
+        }
+    }
+}
+
+/// What a file range asks and what a player gets: whole, a part, or beyond the end.
+pub(crate) enum FileRange {
+    Whole { len: u64, reader: Box<dyn Read + Send> },
+    Part { len: u64, from: u64, to: u64, reader: Box<dyn Read + Send> },
+    Outside { len: u64 },
+}
+
+/// Opens `path` at `range` (`from` and optional inclusive `to`), the only file reader guest streams use.
+pub(crate) fn open_file(path: &Path, range: Option<(u64, Option<u64>)>) -> io::Result<FileRange> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let Some((from, to)) = range else {
+        return Ok(FileRange::Whole { len, reader: Box::new(file) });
+    };
+    if from >= len { return Ok(FileRange::Outside { len }); }
+    let to = to.map_or(len - 1, |t| t.min(len - 1)).max(from);
+    file.seek(SeekFrom::Start(from))?;
+    Ok(FileRange::Part { len, from, to, reader: Box::new(file.take(to - from + 1)) })
+}
+
+/// Content type by file extension, as core serves own files.
+pub(crate) fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "mkv" => "video/x-matroska",
+        "ts" => "video/mp2t",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        _ => "video/mp4",
     }
 }
 
@@ -133,11 +191,14 @@ pub(crate) struct Share {
     /// Guests with a stream open now, and how many streams each holds.
     active: HashMap<String, u8>,
     pace: Pace,
+    source: Option<Source>,
+    streams: HashMap<u64, (String, Stop)>,
+    next_stream: u64,
 }
 
 impl Share {
     pub fn new(room: &str) -> Self {
-        Share { room: room.into(), on: false, item: None, generation: 0, tickets: Vec::new(), active: HashMap::new(), pace: Pace::default() }
+        Share { room: room.into(), on: false, item: None, generation: 0, tickets: Vec::new(), active: HashMap::new(), pace: Pace::default(), source: None, streams: HashMap::new(), next_stream: 1 }
     }
 
     pub fn on(&self) -> bool {
@@ -160,22 +221,37 @@ impl Share {
     /// Turns sharing on for `item` at `generation`, minting a fresh ticket for the one path a film is read by. Turning
     /// it on again for the same item keeps nothing of the old switch: the old ticket dies and a new one is made.
     pub fn enable(&mut self, item: &str, path: &str, generation: u64) -> String {
+        self.enable_for(item, path, generation, Source::File(PathBuf::new()))
+    }
+
+    /// Turns sharing on for `item` at `generation`, with what the host may read for guests.
+    pub fn enable_for(&mut self, item: &str, path: &str, generation: u64, source: Source) -> String {
+        self.cancel_streams();
         self.tickets.clear();
         self.active.clear();
         self.on = true;
         self.item = Some(item.to_string());
         self.generation = generation;
+        self.source = Some(source);
         let token = jasktv_engine::random_hex(24);
         self.tickets.push(Ticket { token: token.clone(), room: self.room.clone(), item: item.to_string(), path: path.to_string(), generation });
         token
+    }
+
+    pub fn source(&self) -> Option<&Source> { self.source.as_ref() }
+
+    fn cancel_streams(&mut self) {
+        for (_, (_, stop)) in self.streams.drain() { stop.cancel(); }
     }
 
     /// Turns sharing off; every ticket and every active guest ceases with the switch.
     pub fn disable(&mut self) {
         self.on = false;
         self.item = None;
+        self.source = None;
         self.tickets.clear();
         self.active.clear();
+        self.cancel_streams();
     }
 
     /// The item playing changed: sharing is off again and nothing that was granted survives, even when a new copy of
@@ -200,6 +276,11 @@ impl Share {
     /// Whether `token` may be used for this room, this item, this playback generation and this path right now. Does not
     /// count a guest yet.
     pub fn check(&self, token: &str, item: &str, path: &str) -> Result<(), Refused> {
+        self.check_generation(token, item, path, self.generation)
+    }
+
+    /// As [`Self::check`], and the playback generation in the ask must be the ticket's own.
+    pub fn check_generation(&self, token: &str, item: &str, path: &str, generation: u64) -> Result<(), Refused> {
         if !self.on {
             return Err(Refused::Off);
         }
@@ -207,7 +288,7 @@ impl Share {
         if t.room != self.room {
             return Err(Refused::Ended);
         }
-        if t.item != item || self.item.as_deref() != Some(item) || t.generation != self.generation {
+        if t.item != item || self.item.as_deref() != Some(item) || t.generation != self.generation || generation != t.generation {
             return Err(Refused::OtherItem);
         }
         if t.path != path {
@@ -220,13 +301,39 @@ impl Share {
     /// one more. A guest already watching may open another range without taking a second share.
     pub fn open(&mut self, guest: &str, token: &str, item: &str, path: &str, now: Instant) -> Result<(), Refused> {
         self.check(token, item, path)?;
+        self.take_place(guest, now)
+    }
+
+    /// Starts a stream for `guest` under `token`, checking the item, path and playback generation and counting a stop handle.
+    pub fn begin(&mut self, guest: &str, token: &str, item: &str, path: &str, generation: u64, now: Instant) -> Result<(u64, Stop), Refused> {
+        self.check_generation(token, item, path, generation)?;
+        self.take_place(guest, now)?;
+        let id = self.next_stream;
+        self.next_stream = self.next_stream.wrapping_add(1).max(1);
+        let stop = Stop::new();
+        self.streams.insert(id, (guest.to_string(), stop.clone()));
+        Ok((id, stop))
+    }
+
+    fn take_place(&mut self, guest: &str, now: Instant) -> Result<(), Refused> {
         let held = self.active.get(guest).copied().unwrap_or(0);
         let count = self.active.len() as u8;
+        if held >= PER_GUEST {
+            return Err(Refused::Busy);
+        }
         if held == 0 && !self.pace.admits(count, now) {
             return Err(Refused::Full);
         }
-        self.active.insert(guest.to_string(), held.saturating_add(1).min(8));
+        self.active.insert(guest.to_string(), held.saturating_add(1));
         Ok(())
+    }
+
+    /// Finishes one tracked stream, counting the guest's place and stopping it if still running.
+    pub fn finish(&mut self, guest: &str, id: u64) {
+        if let Some((who, stop)) = self.streams.remove(&id) {
+            if who == guest { self.close(guest); }
+            stop.cancel();
+        }
     }
 
     /// One stream of `guest` closed. Once their last goes they no longer count against the upload.
@@ -242,6 +349,10 @@ impl Share {
     /// A guest left or dropped: no stream of theirs is kept.
     pub fn left(&mut self, guest: &str) {
         self.active.remove(guest);
+        let gone: Vec<u64> = self.streams.iter().filter(|(_, (g, _))| g == guest).map(|(id, _)| *id).collect();
+        for id in gone {
+            if let Some((_, stop)) = self.streams.remove(&id) { stop.cancel(); }
+        }
     }
 
     /// Guests holding a stream now.
@@ -290,7 +401,7 @@ impl Upstream {
 }
 
 type Chunk = Arc<[u8]>;
-type Outcome = io::Result<Chunk>;
+pub(crate) type Outcome = io::Result<Chunk>;
 
 /// The shared registry of live pulls, one per channel.
 struct TapsInner {
@@ -363,6 +474,7 @@ impl Pass {
 
 /// Live pulls keyed by channel. Each channel has at most one upstream reader, and its reservation is kept until that
 /// reader has actually closed, so a replacement never opens a second provider connection beside the old one.
+#[derive(Clone)]
 pub(crate) struct Taps {
     inner: Arc<TapsInner>,
 }

@@ -33,7 +33,7 @@ const KNOWN: Duration = Duration::from_secs(900);
 /// Without a word from the other end for so long, it's gone.
 const GONE: Duration = Duration::from_secs(9);
 /// A transfer with no byte either way for this long is stalled and closed.
-const STALL: Duration = Duration::from_secs(60);
+const STALL: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(60) };
 /// So many requests of one device are served at once.
 const AT_ONCE: usize = 24;
 /// A sustained figure is of the last five minutes.
@@ -56,13 +56,13 @@ const READ: usize = 16 << 10;
 
 /// One sustained figure: bits a second over a stretch of transferring.
 #[derive(Clone, Copy)]
-struct Sample { at: Instant, bps: u64 }
+pub(crate) struct Sample { at: Instant, bps: u64 }
 
 #[derive(Default)]
-struct Figure { samples: VecDeque<Sample> }
+pub(crate) struct Figure { samples: VecDeque<Sample> }
 
 impl Figure {
-    fn add(&mut self, at: Instant, bytes: u64, waited: Duration) {
+    pub(crate) fn add(&mut self, at: Instant, bytes: u64, waited: Duration) {
         if bytes == 0 || waited < LEAST { return; }
         let nanos = waited.as_nanos().max(1);
         let bps = (u128::from(bytes) * 8 * 1_000_000_000 / nanos).min(u128::from(u64::MAX)) as u64;
@@ -70,7 +70,12 @@ impl Figure {
         while self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) >= FIGURE) { self.samples.pop_front(); }
     }
 
-    fn bps(&mut self, at: Instant) -> Option<u64> {
+    /// The best sustained figure still fresh, without pruning (for a shared read).
+    pub(crate) fn fresh_bps(&self, at: Instant) -> Option<u64> {
+        self.samples.iter().filter(|s| at.saturating_duration_since(s.at) < FIGURE).map(|s| s.bps).max()
+    }
+
+    pub(crate) fn bps(&mut self, at: Instant) -> Option<u64> {
         while self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) >= FIGURE) { self.samples.pop_front(); }
         self.samples.iter().map(|s| s.bps).max()
     }

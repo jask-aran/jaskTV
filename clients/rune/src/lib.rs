@@ -7995,7 +7995,8 @@ haptics::answered(&r);
         let video = previewed.unwrap_or_else(|| {
             #[cfg(test)]
             if let Some(b) = TEST_BACKENDS.with(|q| q.borrow_mut().pop_front()) { return b; }
-            backend::open(play_address(&item.media_key, take, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO)
+            let address = item.room_media.clone().unwrap_or_else(|| play_address(&item.media_key, take, false));
+            backend::open(address, start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO)
         });
         #[cfg(engine)]
         {
@@ -8317,6 +8318,11 @@ haptics::answered(&r);
     pub fn stop(&mut self, tx: &mut Tx) {
         // Leaving the player leaves the room too, so its connection and seat end with the screen.
         rooms::close_for_exit(self, tx);
+        self.stop_playing(tx);
+    }
+
+    /// Stops only this device's player, keeping an open room and its seat.
+    pub(crate) fn stop_playing(&mut self, tx: &mut Tx) {
         // The sleep timer is for the evening, not the episode: the next one starting keeps it, leaving the player ends it.
         self.sleep = None;
         self.flush_volume();
@@ -9491,6 +9497,7 @@ fn stream_address(key: &str, at: f64, beside: bool) -> String {
 
 /// The same for a `Play` that is already open, keeping the take/normal address for other keys.
 fn play_play_address(p: &Play) -> String {
+    if let Some(url) = &p.item.room_media { return url.clone(); }
     match p.item.media_key.strip_prefix("rec|") {
         Some(job) => recording_route(job),
         None => p.address(),
@@ -9501,7 +9508,7 @@ fn play_play_address(p: &Play) -> String {
 /// keeps locally and shares nearby at once, and sends to the account at most once a minute (every save here is 5 s
 /// apart while playing, and each account write reaches every signed-in device).
 fn position_body(p: &mut Play, force: bool, final_: bool) -> Option<String> {
-    if p.is_live() || p.is_past() || p.item.media_key.starts_with("rec|") || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
+    if p.is_live() || p.is_past() || p.item.media_key.starts_with("rec|") || p.item.media_key.is_empty() || p.item.room_media.is_some() || (!p.opened && p.last_saved.is_none()) { return None; }
     update_checkpoint(p);
     let at = if p.duration > 0.0 { p.checkpoint.min(p.duration) } else { p.checkpoint };
     let (t, d) = ((at * 1000.0) as i64, (p.duration * 1000.0) as i64);

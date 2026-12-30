@@ -170,11 +170,18 @@ pub struct Sharing {
     pub on: bool,
     pub up_bps: u64,
     pub fits: bool,
+    /// What a guest presents to the host for the item alive now; gone when sharing ends or the item changes.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub item: Option<String>,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl Default for Sharing {
     fn default() -> Self {
-        Sharing { on: false, up_bps: 0, fits: true }
+        Sharing { on: false, up_bps: 0, fits: true, ticket: None, item: None, generation: 0 }
     }
 }
 
@@ -507,10 +514,15 @@ impl Room {
     }
 
     pub fn set_sharing(&mut self, on: bool, up_bps: u64, fits: bool) -> Vec<(To, Down)> {
+        self.set_sharing_with(on, up_bps, fits, None, None, self.media_gen)
+    }
+
+    /// Sets sharing as the host asked, with the ticket and item identity guests need to open the transport.
+    pub fn set_sharing_with(&mut self, on: bool, up_bps: u64, fits: bool, ticket: Option<&str>, item: Option<&str>, generation: u64) -> Vec<(To, Down)> {
         if self.ended {
             return Vec::new();
         }
-        let sharing = Sharing { on, up_bps, fits };
+        let sharing = Sharing { on, up_bps, fits, ticket: if on { ticket.map(str::to_string) } else { None }, item: if on { item.map(str::to_string) } else { None }, generation: if on { generation } else { 0 } };
         if self.sharing == sharing {
             return Vec::new();
         }

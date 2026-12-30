@@ -263,9 +263,17 @@ fn in_room_body(s: &State, u: &rooms::Ui, copied: bool, tv: bool) -> Vec<El> {
             out.push(pill("room-live-share", "Send this live to the room", &icons::LIVE, false, |s, tx| rooms::share_live(s, tx)));
         }
         out.push(el().w_full().h(1.0).fill(white(0.10)));
-        out.push(host_section(s, v, tv));
+        out.push(host_section(s, snap, v, tv));
     } else if v.sharing.on {
-        out.push(label("The host asked to send their stream, but this version can't play it.", if tv { tv_metrics::BODY } else { 13.0 }, 500.0, white(0.78)).wrap().key("room-sharing"));
+        let has_own = matches!(rooms::situation_in(u, s), rooms::Own::Own | rooms::Own::OtherVersion(_));
+        if has_own && snap.media.as_ref().is_some_and(|m| !m.url.is_empty()) {
+            out.push(pill("room-watch-host", "Watch the host's stream", &icons::LIVE, false, |s, _| rooms::watch_host_stream(s)));
+        }
+        if let Some(share) = &snap.share {
+            if !share.words.is_empty() {
+                out.push(label(share.words.clone(), if tv { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.62)).wrap().key("room-sharing"));
+            }
+        }
     }
     out.extend(chat_section(s, snap, tv));
     let reaction = u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| s.clock - at < 4.0));
@@ -295,13 +303,25 @@ fn members_section(v: &View, snap: &Snapshot, tv: bool) -> El {
     list
 }
 
-fn host_section(s: &State, v: &View, tv: bool) -> El {
+fn host_section(s: &State, snap: &Snapshot, v: &View, tv: bool) -> El {
     let mut col0 = col().w_full().key("room-host").gap(8.0);
     let host_only = v.host_only;
     col0 = col0.child(setting_row("room-host-only", "Only I can control playback", if host_only { "On" } else { "Off" }, host_only,
         move |s| rooms::set_host_only(s, !host_only)));
-    // Core has no authenticated media transport for the host's stream yet, so the control stays visibly unavailable.
-    col0 = col0.child(unavailable_row("room-share", "Send my stream", "Not available yet", tv));
+    let sharing = v.sharing.on;
+    col0 = col0.child(setting_row("room-share", "Send my stream", if sharing { "On" } else { "Off" }, sharing,
+        move |s| rooms::set_sharing(s, !sharing)));
+    if let Some(share) = &snap.share {
+        if sharing || share.on {
+            let mut words = share.words.clone();
+            if share.watching > 0 {
+                words = format!("Sending to {} guest{} · {words}", share.watching, if share.watching == 1 { "" } else { "s" });
+            }
+            if !words.is_empty() {
+                col0 = col0.child(label(words, if tv { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.68)).wrap().key("room-share-words"));
+            }
+        }
+    }
     col0
 }
 
@@ -640,7 +660,7 @@ mod tests {
             id: "r1".into(), title: "Dune: Part Two".into(), code: "ABCD2345".into(),
             members: vec![member("h", "Sam", true, true, "own"), member("g", "Ada", false, true, "other_version"), member("b", "Bea", false, false, "none")],
             playback: Playback { media: Some(media), playing: false, at_ms: 724_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() },
-            host_only, sharing: Sharing { on: sharing, up_bps: rooms::SHARE_UP_BPS, fits: true }, seq: 8,
+            host_only, sharing: Sharing { on: sharing, up_bps: rooms::SHARE_UP_BPS, fits: true, ticket: None, item: None, generation: 0 }, seq: 8,
         }
     }
 
@@ -654,7 +674,7 @@ mod tests {
             reaction: None,
             sync: (role == "guest" && state == "joined").then(|| crate::rooms::Sync { playing: false, at_ms: 724_000 }),
             refusal: (state == "refused").then(|| "The host didn't let you in.".into()),
-            error: (state == "failed").then(|| "Couldn't reach the host.".into()), rev: 7,
+            error: (state == "failed").then(|| "Couldn't reach the host.".into()), rev: 7, media: None, share: None,
         }
     }
 
@@ -686,7 +706,7 @@ mod tests {
         rt.update(|s, _| shown(s, room_snapshot("guest", "joined", true, true, false)));
         settle(&mut rt);
         assert!(says(&rt, "Only Sam can control") && !has(&rt, "room-host-only"), "guest cannot toggle host controls");
-        assert!(says(&rt, "can't play it"), "the guest is not promised a stream this version cannot play");
+        assert!(!says(&rt, "can't play it"), "the guest is no longer told the host's stream cannot play");
         rt.update(|s, _| shown(s, room_snapshot("host", "joined", false, false, true)));
         settle(&mut rt);
         assert!(has(&rt, "room-live") && says(&rt, "Shared live"));
@@ -707,20 +727,21 @@ mod tests {
         assert!(has(&rt, "room-code-input") && has(&rt, "room-join"));
     }
 
-    /// A version that differs and a missing copy both draw the nudge, and sending the host's stream stays visibly off
-    /// and sends nothing because there is no media transport yet.
+    /// A version that differs and a missing copy both draw the nudge, and sending the host's stream is a real
+    /// switch that asks core for the transport.
     #[test]
-    fn a_version_nudge_and_the_unavailable_sharing_row_are_shown() {
+    fn a_version_nudge_and_the_sharing_row_are_shown() {
         let mut rt = runtime(|s| {
             rooms::reset(); rooms::open(s); rooms::adopt(s, room_snapshot("host", "joined", false, false, false));
         });
-        assert!(has(&rt, "room-share") && says(&rt, "Not available yet"));
+        assert!(has(&rt, "room-share") && says(&rt, "Off"));
         assert!(!has(&rt, "room-share-confirm") && !has(&rt, "room-share-yes"));
         rooms::clear_sent();
         rt.update(|s, _| rooms::set_sharing(s, true));
         settle(&mut rt);
-        assert!(rooms::sent_log().is_empty(), "the unavailable control sends no sharing request");
-        assert!(says(&rt, "isn't available yet"));
+        let log = rooms::sent_log();
+        assert_eq!(log.first().map(|x| x.0.as_str()), Some("/api/room/share"));
+        assert!(log.first().is_some_and(|x| x.1.contains("\"on\":true")), "turning sending on asks core: {log:?}");
         let snap = room_snapshot("guest", "joined", false, false, false);
         rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, snap); });
         settle(&mut rt);
@@ -765,8 +786,10 @@ mod tests {
         rooms::clear_sent();
         press_key(&mut rt, "room-host-only");
         assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/host-only"));
-        assert!(has(&rt, "room-share") && !has(&rt, "room-share-confirm"), "sharing is unavailable, not a confirmation");
-        assert!(rooms::sent_log().iter().all(|x| x.0 != "/api/room/share"));
+        assert!(has(&rt, "room-share") && !has(&rt, "room-share-confirm"), "sharing is a switch, not a confirmation");
+        rooms::clear_sent();
+        press_key(&mut rt, "room-share");
+        assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/share"));
         rooms::clear_sent();
         press_key(&mut rt, "room-react-heart");
         assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/react"));

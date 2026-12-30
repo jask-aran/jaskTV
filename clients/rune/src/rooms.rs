@@ -82,6 +82,32 @@ pub(crate) struct Snapshot {
     pub refusal: Option<String>,
     pub error: Option<String>,
     pub rev: u64,
+    /// The guest's one local address for the host's stream while sharing is on.
+    pub media: Option<RoomMedia>,
+    /// The host's upload figure and who is being sent to, from core.
+    pub share: Option<ShareState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RoomMedia {
+    pub url: String,
+    pub item: String,
+    pub generation: u64,
+    pub live: bool,
+    pub ranges: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ShareState {
+    pub on: bool,
+    pub upload_bps: u64,
+    pub carries: u8,
+    pub watching: u8,
+    pub words: String,
+    pub ticket: Option<String>,
+    pub item: Option<String>,
 }
 
 impl Clone for Snapshot {
@@ -103,6 +129,8 @@ impl Clone for Snapshot {
             refusal: self.refusal.clone(),
             error: self.error.clone(),
             rev: self.rev,
+            media: self.media.clone(),
+            share: self.share.clone(),
         }
     }
 }
@@ -162,6 +190,9 @@ pub(crate) struct Sharing {
     pub on: bool,
     pub up_bps: u64,
     pub fits: bool,
+    pub ticket: Option<String>,
+    pub item: Option<String>,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -806,7 +837,10 @@ pub(crate) fn media_of(item: &Playing, duration: f64) -> Media {
     MEDIA_BUILDS.with(|c| c.set(c.get() + 1));
     let live = item_live(item);
     let mut ids = Vec::new();
-    if let Some(tmdb) = item.tmdb {
+    if item.media_key.starts_with("own:") {
+        // A file of one's own is identified by its key so the host core can find and send it.
+        ids.push(("key".into(), item.media_key.clone()));
+    } else if let Some(tmdb) = item.tmdb {
         ids.push(("tmdb".into(), tmdb.to_string()));
     } else if !item.media_key.is_empty() {
         ids.push(("key".into(), item.media_key.clone()));
@@ -856,10 +890,14 @@ fn same_cut_playing(item: &Playing, room: &Media) -> bool {
 
 /// Whether `media_of(item, duration)` would equal `m`, read without building the copy.
 fn media_matches(item: &Playing, duration: f64, m: &Media) -> bool {
-    let ids_ok = match item.tmdb {
-        Some(tmdb) => m.ids.len() == 1 && m.ids[0].0 == "tmdb" && !m.ids[0].1.is_empty() && int_is(tmdb, &m.ids[0].1),
-        None if !item.media_key.is_empty() => m.ids.len() == 1 && m.ids[0].0 == "key" && m.ids[0].1 == item.media_key,
-        None => m.ids.is_empty(),
+    let ids_ok = if item.media_key.starts_with("own:") {
+        m.ids.len() == 1 && m.ids[0].0 == "key" && m.ids[0].1 == item.media_key
+    } else {
+        match item.tmdb {
+            Some(tmdb) => m.ids.len() == 1 && m.ids[0].0 == "tmdb" && !m.ids[0].1.is_empty() && int_is(tmdb, &m.ids[0].1),
+            None if !item.media_key.is_empty() => m.ids.len() == 1 && m.ids[0].0 == "key" && m.ids[0].1 == item.media_key,
+            None => m.ids.is_empty(),
+        }
     };
     ids_ok
         && m.kind == item_kind(item)
@@ -900,6 +938,9 @@ pub(crate) fn situation_in(u: &Ui, s: &State) -> Own {
         if u.made_up { return sample.clone(); }
     }
     if v.members.iter().any(|m| m.id == snap.you && m.has == "host_stream") {
+        return Own::HostStream;
+    }
+    if s.play.as_ref().is_some_and(|p| p.item.room_media.is_some() && same_playing(&p.item, p.duration, room)) {
         return Own::HostStream;
     }
     let sig = media_sig(room);
@@ -1119,16 +1160,11 @@ pub(crate) fn cancel_share(s: &State) { ui(|u| u.confirm_share = false); }
 pub(crate) fn set_sharing(s: &mut State, on: bool) {
     if snapshot(s).role != "host" { return; }
     ui(|u| u.confirm_share = false);
-    if on {
-        // Core has no media transport for the host's stream yet, so the control is off and nothing is promised.
-        fault(s, "Sending your stream isn't available yet.");
-        return;
-    }
     if ui(|u| u.made_up) {
-        ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { v.sharing = Sharing::default(); } });
+        ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { if on { v.sharing.on = true; } else { v.sharing = Sharing::default(); } } });
         return;
     }
-    let body = json!({ "on": false, "upBps": SHARE_UP_BPS, "fits": share_fits(SHARE_UP_BPS, SHARE_WANT_BPS) });
+    let body = json!({ "on": on, "upBps": SHARE_UP_BPS, "fits": share_fits(SHARE_UP_BPS, SHARE_WANT_BPS) });
     post(s, "/api/room/share", body, apply_reply);
 }
 
@@ -1480,6 +1516,7 @@ fn finish_source(s: &mut State, sig: String, turn: u64, item: Option<Playing>) {
     ui(|u| u.lookup_for = None);
     let Some(mut item) = item else {
         ui(|u| u.missing_for = Some(sig));
+        maybe_host_stream(s);
         return;
     };
     ui(|u| u.missing_for = None);
@@ -1570,6 +1607,102 @@ fn ask_source(s: &mut State, sig: String, turn: u64, media: Media) {
     }
 }
 
+/// The item a guest plays from the host's stream: ordinary address, marked as the room's, never saved as a file.
+fn host_stream_item(media: &Media, url: &str, place_ms: i64) -> Playing {
+    let episode = media.kind == "episode";
+    let live = media.kind == "live";
+    Playing {
+        media_key: format!("room|{}", media.title),
+        room_media: Some(url.to_string()),
+        url: url.to_string(),
+        title: media.title.clone(),
+        tmdb: tmdb_of(media),
+        show: episode,
+        season: if episode { media.season.map(i64::from) } else { None },
+        episode: if episode { media.episode.map(i64::from) } else { None },
+        start: if live { None } else { Some(place_ms.max(0)) },
+        ..Default::default()
+    }
+}
+
+/// Starts playing the host's stream when sending is on and this guest has no copy of the room's item.
+fn maybe_host_stream(s: &mut State) {
+    let start = ui(|u| {
+        let snap = &u.snapshot;
+        if u.made_up || !snap.open || snap.role != "guest" || snap.state != "joined" { return None; }
+        let v = snap.view.as_ref()?;
+        if !v.sharing.on { return None; }
+        let room = v.playback.media.as_ref()?;
+        let stream = snap.media.as_ref()?;
+        if stream.url.is_empty() || stream.item != v.sharing.item.clone().unwrap_or_default() { return None; }
+        if s.play.as_ref().is_some_and(|p| p.item.room_media.as_deref() == Some(stream.url.as_str())) { return None; }
+        let sig = media_sig(room);
+        // Keep a copy of one's own; play the host's once looking for one found none or failed.
+        let own = s.play.as_ref().is_some_and(|p| p.item.room_media.is_none() && same_playing(&p.item, p.duration, room));
+        if own { return None; }
+        if u.lookup_for.as_deref() == Some(sig.as_str()) && u.missing_for.as_deref() != Some(sig.as_str()) { return None; }
+        if s.play.is_some() && u.missing_for.as_deref() != Some(sig.as_str()) { return None; }
+        let live = stream.live;
+        let place = if live { 0 } else { room_place(snap, ((s.clock - u.snap_at).max(0.0) * 1000.0) as i64) };
+        Some((host_stream_item(room, &stream.url, place), live))
+    });
+    if let Some((item, live)) = start {
+        let place = item.start.unwrap_or(0);
+        s.play(item, Vec::new());
+        if !live && place > 0 && place <= 5_000 {
+            let _following = Following::new();
+            s.seek_to(place as f64 / 1000.0);
+        }
+    }
+}
+
+/// A guest choosing the host's stream even though it has a copy of its own.
+pub(crate) fn watch_host_stream(s: &mut State) {
+    if ui(|u| u.made_up) { return; }
+    let item = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "guest" { return None; }
+        let v = snap.view.as_ref()?;
+        let room = v.playback.media.as_ref()?;
+        let stream = snap.media.as_ref()?;
+        if stream.url.is_empty() { return None; }
+        let live = stream.live;
+        let place = if live { 0 } else { room_place(snap, ((s.clock - u.snap_at).max(0.0) * 1000.0) as i64) };
+        Some((host_stream_item(room, &stream.url, place), live))
+    });
+    if let Some((item, live)) = item {
+        let place = item.start.unwrap_or(0);
+        s.play(item, Vec::new());
+        if !live && place > 0 && place <= 5_000 {
+            let _following = Following::new();
+            s.seek_to(place as f64 / 1000.0);
+        }
+    }
+}
+
+/// Whether this guest's player is on the host's stream and it still belongs to the room as it is now.
+fn room_stream_ended(s: &State) -> bool {
+    let Some(p) = s.play.as_ref().filter(|p| p.item.room_media.is_some()) else { return false; };
+    let played = p.item.room_media.clone().unwrap_or_default();
+    ui(|u| {
+        let snap = &u.snapshot;
+        if u.made_up || !snap.open || snap.role != "guest" || snap.state != "joined" { return true; }
+        let Some(v) = snap.view.as_ref() else { return true; };
+        let Some(room) = v.playback.media.as_ref() else { return true; };
+        if !v.sharing.on { return true; }
+        snap.media.as_ref().is_none_or(|m| m.url != played || m.item != v.sharing.item.clone().unwrap_or_default() || v.sharing.item.as_deref() != Some(media_ident(room).as_str()))
+    })
+}
+
+/// The identity core uses for a room item, without a URL or path.
+fn media_ident(m: &Media) -> String {
+    let mut ids: Vec<(&str, &str)> = m.ids.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    ids.sort_unstable();
+    let ids = ids.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+    let kind = match m.kind.as_str() { "movie" => "Movie", "episode" => "Episode", "live" => "Live", _ => "" };
+    format!("{kind}|{ids}|{}|{}|{}", m.season.map(|n| n.to_string()).unwrap_or_default(), m.episode.map(|n| n.to_string()).unwrap_or_default(), m.channel.as_deref().unwrap_or(""))
+}
+
 /// A guest with nothing playing, or something else: opens the best copy of the room's title from their own sources
 /// at the room's place, once per title. A title not found is remembered for the message, not retried in a loop.
 fn open_room_title(s: &mut State, now: f64) {
@@ -1643,9 +1776,14 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     });
     if made_up_now { return changed; }
     if open {
+        if room_stream_ended(s) {
+            s.stop_playing(tx);
+            changed = true;
+        }
         changed |= follow_host(s, now);
         changed |= follow_guest(s);
         open_room_title(s, now);
+        maybe_host_stream(s);
         tell_has(s);
         report_host(s, now);
         report_waiting(s);
@@ -1762,7 +1900,7 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
         members: vec![host.clone(), guest.clone(), friend.clone()],
         playback: Playback { media: Some(media), playing: false, at_ms: 723_000, host_ms: 0, seq: 3, by: "g-ada".into(), what: "paused".into() },
         host_only: false,
-        sharing: Sharing { on: false, up_bps: SHARE_UP_BPS, fits: true },
+        sharing: Sharing { on: false, up_bps: SHARE_UP_BPS, fits: true, ticket: None, item: None, generation: 0 },
         seq: 7,
     };
     let chat = vec![
@@ -1787,7 +1925,7 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
                 u.snapshot = Snapshot {
                     open: true, ended: false, role: "guest".into(), you: "g-ada".into(), code: "ABCD23".into(), state: "joined".into(),
                     view: Some(shared), knocks: vec![], chat, reaction: Some(Reaction { from: "h-sam".into(), name: "Sam".into(), what: "heart".into(), at: 3 }),
-                    sync: Some(Sync { playing: false, at_ms: 723_000 }), refusal: None, error: None, rev: 9,
+                    sync: Some(Sync { playing: false, at_ms: 723_000 }), refusal: None, error: None, rev: 9, media: None, share: None,
                 };
                 u.reaction = u.snapshot.reaction.clone();
                 u.reaction_at = Some(s.clock);
@@ -1804,7 +1942,7 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
                 u.snapshot = Snapshot {
                     open: true, ended: false, role: "host".into(), you: "h-sam".into(), code: "ABCD23".into(), state: "joined".into(),
                     view: Some(shared), knocks: vec![Knock { ask: "ask-1".into(), from: Person { user: "u-bea".into(), name: "Bea".into() }, device: "tv".into() }],
-                    chat, reaction: None, sync: None, refusal: None, error: None, rev: 4,
+                    chat, reaction: None, sync: None, refusal: None, error: None, rev: 4, media: None, share: None,
                 };
             });
             if s.open.is_empty() {
