@@ -1684,8 +1684,19 @@ pub(crate) fn snapshot(core: &Core) -> Value {
 
 /// This core's cached rows alone, without asking the home server or refreshing any provider's count.
 pub(crate) fn snapshot_local(core: &Core) -> Value {
+    #[cfg(test)]
+    SNAPSHOT_LOCAL_CALLS.with(|n| n.set(n.get() + 1));
     table_view(core, false, false)
 }
+
+#[cfg(test)]
+thread_local! { static SNAPSHOT_LOCAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn snapshot_local_calls() -> usize { SNAPSHOT_LOCAL_CALLS.with(|n| n.get()) }
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_local_calls() { SNAPSHOT_LOCAL_CALLS.with(|n| n.set(0)); }
 
 /// The one door to the table for multiview: `remote` asks the home server first, `refresh` lets the provider be asked again.
 pub(crate) fn table_view(core: &Core, remote: bool, refresh: bool) -> Value {

@@ -75,7 +75,14 @@ pub struct ListState {
 #[cfg(test)]
 thread_local! {
     static LIST_STATE_SERIALISED: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static LOGIN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(crate) fn login_reads() -> usize { LOGIN_READS.with(|n| n.get()) }
+
+#[cfg(test)]
+pub(crate) fn reset_login_reads() { LOGIN_READS.with(|n| n.set(0)); }
 
 #[cfg(test)]
 impl serde::Serialize for ListState {
@@ -1067,6 +1074,8 @@ impl Provider {
 
     /// The account's playlists by login: (source key, name, the ids of the playlists on it).
     pub fn logins(&self) -> Vec<(String, String, Vec<String>)> {
+        #[cfg(test)]
+        LOGIN_READS.with(|n| n.set(n.get() + 1));
         let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
         self.link.synced(|s| {
             for (uid, p) in &s.playlists {

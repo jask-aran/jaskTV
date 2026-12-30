@@ -370,40 +370,54 @@ fn active_for_job(core: &Core, job: &str) -> Option<(ActiveEntry, PathBuf)> {
     })
 }
 
-fn clash_json(core: &Core, job: &Job, now: i64) -> Value {
-    if !uses_provider(job) {
-        return Value::Null;
-    }
-    let Some((key, ..)) = core.provider.logins().into_iter().find(|(_, _, ps)| ps.iter().any(|p| p == &job.source)) else {
-        return Value::Null;
-    };
-    let allowed = core.provider.streams_allowed(&key).max(1);
-    let view = crate::logins::snapshot_local(core);
-    let Some(rows) = view["logins"].as_array() else { return Value::Null };
-    let Some(row) = rows.iter().find(|r| r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some(job.source.as_str())))) else {
-        return Value::Null;
-    };
-    let row_allowed = row["allowed"].as_u64().map(|n| n as usize).unwrap_or(0).max(allowed);
-    let watchers: Vec<Who> = row["ours"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["blocks"].as_bool() == Some(true) || matches!(r["kind"].as_str(), Some("play" | "preview")))
-        .map(|r| Who {
-            device: r["device"].as_str().unwrap_or("").to_string(),
-            name: r["name"].as_str().unwrap_or("").to_string(),
-            profile: r["who"]["id"].as_str().unwrap_or("").to_string(),
-        })
-        .collect();
-    if watchers.len() < row_allowed {
-        return Value::Null;
-    }
-    let soon = job.from.saturating_sub(SOON);
-    let at = if now < soon { soon } else if now < job.from.saturating_sub(NOW) { job.from.saturating_sub(NOW) } else { job.from };
-    json!({ "at": at, "watchers": watchers.iter().map(who_json).collect::<Vec<_>>() })
+/// The provider side of a snapshot's clashes: the logins and this core's table are read at most once however many
+/// jobs are running now.
+struct Clashes<'a> {
+    core: &'a Core,
+    logins: Option<Vec<(String, String, Vec<String>)>>,
+    table: Option<Value>,
 }
 
-fn run_json(core: &Core, job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule>, leases: &BTreeMap<String, Lease>, active: &[ActiveEntry], rec: &BTreeMap<String, Value>, now: i64) -> Value {
+impl<'a> Clashes<'a> {
+    fn new(core: &'a Core) -> Self { Clashes { core, logins: None, table: None } }
+
+    fn json(&mut self, job: &Job, now: i64) -> Value {
+        if !uses_provider(job) {
+            return Value::Null;
+        }
+        let core = self.core;
+        let logins = self.logins.get_or_insert_with(|| core.provider.logins());
+        let Some((key, ..)) = logins.iter().find(|(_, _, ps)| ps.iter().any(|p| p == &job.source)) else {
+            return Value::Null;
+        };
+        let allowed = core.provider.streams_allowed(key).max(1);
+        let view = self.table.get_or_insert_with(|| crate::logins::snapshot_local(core));
+        let Some(rows) = view["logins"].as_array() else { return Value::Null };
+        let Some(row) = rows.iter().find(|r| r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some(job.source.as_str())))) else {
+            return Value::Null;
+        };
+        let row_allowed = row["allowed"].as_u64().map(|n| n as usize).unwrap_or(0).max(allowed);
+        let watchers: Vec<Who> = row["ours"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["blocks"].as_bool() == Some(true) || matches!(r["kind"].as_str(), Some("play" | "preview")))
+            .map(|r| Who {
+                device: r["device"].as_str().unwrap_or("").to_string(),
+                name: r["name"].as_str().unwrap_or("").to_string(),
+                profile: r["who"]["id"].as_str().unwrap_or("").to_string(),
+            })
+            .collect();
+        if watchers.len() < row_allowed {
+            return Value::Null;
+        }
+        let soon = job.from.saturating_sub(SOON);
+        let at = if now < soon { soon } else if now < job.from.saturating_sub(NOW) { job.from.saturating_sub(NOW) } else { job.from };
+        json!({ "at": at, "watchers": watchers.iter().map(who_json).collect::<Vec<_>>() })
+    }
+}
+
+fn run_json(core: &Core, job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule>, leases: &BTreeMap<String, Lease>, active: &[ActiveEntry], rec: &BTreeMap<String, Value>, now: i64, clashes: &mut Clashes<'_>) -> Value {
     let lease = leases.get(&job.id);
     let local = active.iter().any(|e| e.job == job.id);
     let device = lease.map(|l| l.holder.clone()).filter(|s| !s.is_empty()).or_else(|| job.to.clone()).unwrap_or_else(|| me_of(core));
@@ -445,7 +459,7 @@ fn run_json(core: &Core, job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule
         "parts": parts.iter().map(part_json).collect::<Vec<_>>(),
         "bytes": bytes,
         "percent": percent,
-        "clash": clash_json(core, job, now),
+        "clash": clashes.json(job, now),
         "why": Value::Null,
     })
 }
@@ -463,6 +477,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
         .map(|j| job_json(j, &fleet, &rules, &leases, &done, now))
         .collect();
     upcoming.sort_by(|a, b| (a["at"].as_i64(), a["id"].as_str()).cmp(&(b["at"].as_i64(), b["id"].as_str())));
+    let mut clashes = Clashes::new(core);
     let now_rows: Vec<Value> = jobs
         .values()
         .filter(|j| !done.contains(&j.id))
@@ -471,7 +486,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
                 || leases.get(&j.id).is_some_and(|l| !l.holder.is_empty())
                 || (now >= j.from && now < j.until)
         })
-        .map(|j| run_json(core, j, &fleet, &rules, &leases, &active, &rec, now))
+        .map(|j| run_json(core, j, &fleet, &rules, &leases, &active, &rec, now, &mut clashes))
         .collect();
     let done_rows: Vec<Value> = rec
         .iter()
@@ -760,7 +775,8 @@ fn action_reply(core: &Core, job: &Job, action: &str, by: &Who, rec: &BTreeMap<S
     let leases = leases_of(rec);
     let done = done_set(rec);
     let active = active_entries(core);
-    let run = run_json(core, job, &fleet, &rules, &leases, &active, rec, now);
+    let mut clashes = Clashes::new(core);
+    let run = run_json(core, job, &fleet, &rules, &leases, &active, rec, now, &mut clashes);
     (200, json!({
         "job": job.id,
         "action": action,
@@ -1582,6 +1598,29 @@ mod tests {
         for bad in ["provider.example", "user:pass", "bob", "secret-pw", "stream-secret"] {
             assert!(!text.contains(bad), "{bad} leaked in {text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot with several provider recordings running reads the clash logins once for the request, not per job.
+    #[test]
+    fn a_snapshot_reads_the_clash_logins_once_for_every_running_job() {
+        let dir = temp("clash-once");
+        let now = crate::link::now_ms();
+        let playlists = json!({
+            "p1": { "kind": "XTREAM", "url": "http://127.0.0.1:9", "username": "u", "password": "p", "name": "Home TV", "enabled": true }
+        });
+        let shared = vec![
+            json!(["rec", "job|j1", job("j1", "Show One", now - 60_000, now + 3_600_000, "p1", "s1")]),
+            json!(["rec", "job|j2", job("j2", "Show Two", now - 60_000, now + 3_600_000, "p1", "s2")]),
+        ];
+        let core = core_at(&dir, true, shared, Some(playlists));
+        crate::logins::reset_snapshot_local_calls();
+        crate::provider::reset_login_reads();
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        assert_eq!(v["now"].as_array().map(Vec::len), Some(2), "both running jobs are in the snapshot");
+        assert_eq!(crate::logins::snapshot_local_calls(), 1, "the logins table was built once for both running jobs");
+        assert_eq!(crate::provider::login_reads(), 2, "one clash lookup and one table read, not two per running job");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
