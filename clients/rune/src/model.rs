@@ -411,9 +411,14 @@ pub struct Source {
     pub stream: bool,
     /// Can be saved to the server's library.
     pub server: bool,
+    /// Can be saved on this device.
+    pub device: bool,
+    /// A file of your own: the device it is on, and whether that is this one.
+    pub on: Option<String>,
+    pub here: bool,
 }
 
-/// One of core's saved copies (/api/saves): a download in flight, failed, or kept in its library.
+/// One of core's saved copies (/api/downloads): a download in flight, failed, or kept in its library.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct DownloadItem {
@@ -427,13 +432,61 @@ pub struct DownloadItem {
     /// Millisecond timestamp of the last progress update.
     pub updated_at: i64,
     /// Why a queued copy isn't fetched yet: "playing" (its playlist's stream is in use) or "refused" (the provider said
-    /// no; core tries again).
+    /// no; core tries again), "network", "mobile", "full" or "folder".
     pub waiting: Option<String>,
+    /// Its file, where that is.
+    pub path: Option<String>,
+    /// "gone" when that isn't there any more, "away" when its whole folder can't be reached.
+    pub missing: Option<String>,
+    /// How it plays, when it's finished.
+    pub play: Option<String>,
+    /// The device that sends it here.
+    pub from: Option<String>,
+    /// One that comes in many pieces: how many are here, of how many.
+    pub pieces: Option<(f64, f64)>,
+    /// The place it is at, for one that isn't this device's. The app fills it in.
+    #[serde(skip)]
+    pub at: Option<String>,
+    /// On its way to the media server, or there too.
+    pub copying: Option<Copying>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Downloads { pub items: Vec<DownloadItem>, pub free: f64 }
+pub struct Copying { pub state: String, pub waiting: Option<String>, pub to: String, pub moves: bool, pub got: f64, pub speed: u64, pub error: Option<String> }
+
+/// /api/downloads: every place something is downloaded to. This device is the first.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct AllDownloads {
+    pub places: Vec<DownloadPlace>,
+    /// Where the Download button sends one: "here" or "server".
+    pub to: String,
+    pub mobile: bool,
+    pub server: Option<String>,
+    pub torrents_here: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct DownloadPlace {
+    /// "here", "server", or another device's id.
+    pub id: String, pub name: String, pub kind: String,
+    /// Another device's: only to look at.
+    pub other: bool,
+    /// It didn't answer, or hasn't yet.
+    pub away: bool, pub asking: bool,
+    pub folder: String, pub own_folder: bool, pub used: f64, pub free: f64,
+    pub items: Vec<DownloadItem>,
+    /// How many finished ones aren't in `items`.
+    pub more: usize,
+    pub storages: Vec<Storage>,
+}
+
+/// Where a phone can keep downloads: its own storage, or its card.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Storage { pub name: String, pub path: String }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]

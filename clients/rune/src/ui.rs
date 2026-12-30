@@ -12,6 +12,7 @@ pub(crate) mod anime;
 pub(crate) mod setup;
 mod sign_in;
 mod syncing;
+pub(crate) mod downloads;
 mod free;
 pub(crate) mod tv_metrics;
 mod tv;
@@ -23,7 +24,7 @@ use rune::{
 use std::borrow::Cow;
 
 use crate::components::{
-    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, downloads_popover, frost, frost_mark, held_strip, glass,
+    carousel, carousel_at, carousel_at_keys, carousel_keys, carousel_keys_virtual, frost, frost_mark, held_strip, glass,
     glass_circle, glass_circle_in_page, glass_flat, glass_live, glass_live_art, glass_live_available,
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     carousel_round, shelf_goes_round, shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
@@ -36,6 +37,7 @@ use crate::model::*;
 use crate::net;
 use crate::PlayerMenu;
 use crate::{Dest, PersonalCollection, Play, State};
+pub(crate) use downloads::{download_frac, download_status_text};
 
 /// Compose-style TV focus ring geometry at native scale (960x540pt, density 2): controls get a
 /// `TV_FOCUS_RING_W` white ring `TV_FOCUS_RING_GAP` outside their box (extent 3.5pt, inside the
@@ -1831,16 +1833,11 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         let small_layout = cfg!(target_os = "android") || forced_phone() || on_tv();
         // On mobile/TV the trigger only exists while the top/bottom bars are mounted (not over a title page).
         if !small_layout || s.open.is_empty() {
-            let (anchor, side, align) = if small_layout {
-                ("nav-downloads", Side::Bottom, Align::End)
-            } else {
-                ("nav-downloads", Side::Bottom, Align::End)
-            };
-            let width = if on_tv() { tv_metrics::DOWNLOADS_W } else if small_layout { (w - 32.0).clamp(260.0, 380.0) } else { 360.0 };
+            let width = if on_tv() { tv_metrics::DOWNLOADS_W } else if small_layout { (w - 24.0).clamp(260.0, 460.0) } else { 460.0 };
             root = root
                 .child(el().key("downloads-catch").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .on_press(|s: &mut State| s.downloads_open = false))
-                .child(downloads_popover(s, anchor, side, align, width));
+                    .on_press(State::close_downloads))
+                .child(downloads::panel(s, width, h));
         }
     }
     // Its anchor on a phone or TV is in a header a title's page doesn't have.
@@ -2642,7 +2639,7 @@ fn header_streaming(s: &State) -> Option<El> {
 fn header_downloads(s: &State) -> El {
     let of = |state: &str| s.downloads.iter().filter(|d| d.state == state).collect::<Vec<_>>();
     let (running, failed) = (of("running"), of("failed").len());
-    let pending = s.downloads.iter().any(|d| d.state != "done");
+    let pending = s.downloads.iter().any(|d| !matches!(d.state.as_str(), "done" | "paused"));
     if !pending {
         return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint("Downloads", shortcuts::Do::Downloads), SEARCH_H, true).label("Downloads").key("nav-downloads")
             .focusable(true).press_on_return().on_press(|s: &mut State| s.toggle_downloads());
@@ -2733,7 +2730,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     // the help text, cleared on a phone (where it ghosted after a tap; the label keeps the name).
     // On a phone a pending copy also gets the small green sync dot at the circle's foot (the
     // server row's status-dot pattern), so activity reads at a glance over bright art.
-    let downloads_pending = s.downloads.iter().any(|d| d.state != "done");
+    let downloads_pending = s.downloads.iter().any(|d| !matches!(d.state.as_str(), "done" | "paused"));
     let mut downloads_button = glass_circle(&icons::DOWNLOAD, "Downloads", size).help(if small { "" } else { "Downloads" }).label("Downloads").key("nav-downloads").tv()
         .on_press(|s: &mut State| s.toggle_downloads());
     if downloads_pending && small {
@@ -5171,77 +5168,17 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
 /// poster shelf grouped by show, as before (one card per show with how many episodes are kept).
 fn library_downloads(s: &State, w: f32) -> El {
     if s.downloads.is_empty() { return el().key("library-downloads").w_full(); }
-    let phone = compact();
-    let priority = |state: &str| match state { "running" => 0, "queued" => 1, "failed" => 2, _ => 3 };
-    let mut pending: Vec<&DownloadItem> = s.downloads.iter().filter(|d| d.state != "done").collect();
-    pending.sort_by(|a, b| priority(&a.state).cmp(&priority(&b.state)).then(b.added.cmp(&a.added)));
-    let mut done: Vec<&DownloadItem> = s.downloads.iter().filter(|d| d.state == "done").collect();
+    let mut done: Vec<&DownloadItem> = s.downloads.iter().filter(|d| d.state == "done" && d.missing.is_none()).collect();
     done.sort_by(|a, b| b.added.cmp(&a.added));
     let count = |state: &str| s.downloads.iter().filter(|d| d.state == state).count();
     let mut summary: Vec<String> = Vec::new();
     if count("running") > 0 { summary.push(format!("{} downloading", count("running"))); }
     if count("queued") > 0 { summary.push(format!("{} queued", count("queued"))); }
+    if count("paused") > 0 { summary.push(format!("{} paused", count("paused"))); }
     if count("failed") > 0 { summary.push(format!("{} failed", count("failed"))); }
     if count("done") > 0 { summary.push(format!("{} downloaded", count("done"))); }
     if s.downloads_free > 0.0 { summary.push(format!("{} free", bytes_text(s.downloads_free))); }
-    let (pw, ph) = if phone { (44.0, 66.0) } else { (48.0, 72.0) };
-    let bar_w = if phone { 160.0 } else { 240.0 };
-    let rows: Vec<El> = pending.iter().map(|d| {
-        let card = Card {
-            key: format!("dl-{}", d.id), title: d.title.clone(), poster: d.poster.clone(), tmdb: d.tmdb,
-            show: d.kind == "episode", year: d.year.map(|y| y as i64), ..Default::default()
-        };
-        let poster = art(s, d.poster.as_deref(), "w185", el().w(pw).h(ph).radius(8.0).clip_rounded(8.0).fill(c(0x1B2635)));
-        let mut text = col().grow(1.0).shrink().min_w(0.0).gap(3.0)
-            .child(label(d.title.clone(), if phone { 13.0 } else { 14.0 }, 600.0, c(INK)).truncate());
-        if d.kind == "episode" {
-            let mut episode = match (d.season, d.episode) {
-                (Some(se), Some(ep)) => format!("S{se} E{ep}"), (Some(se), None) => format!("S{se}"),
-                (None, Some(ep)) => format!("E{ep}"), _ => "Episode".into(),
-            };
-            if let Some(et) = d.episode_title.as_deref().filter(|t| !t.trim().is_empty()) { episode.push_str(&format!(" · {et}")); }
-            text = text.child(label(episode, 12.0, 500.0, c(DIM)).truncate());
-        }
-        if !d.label.trim().is_empty() {
-            text = text.child(label(d.label.clone(), 12.0, 400.0, c(DIM)).truncate());
-        }
-        let failed = d.state == "failed";
-        let status_color = if failed { c(0xFF9A8A) } else { c(0xDADADA) };
-        text = text.child(label(download_status_text(d), 12.5, 500.0, status_color).wrap().max_lines(3));
-        if (d.state == "running" || failed) && d.size > 0.0 {
-            text = text.child(download_bar(download_frac(d), bar_w, if failed { c(0xFF9A8A) } else { Color::WHITE }));
-        }
-        let mut open = row().gap(12.0).items_center()
-            .child(poster).child(text);
-        if d.tmdb.is_some() {
-            let target = card.clone();
-            open = open.cursor(Cursor::Pointer).help(d.title.clone()).tv()
-                .on_press(move |s: &mut State, tx: &mut Tx| s.open_card(target.clone(), tx));
-        }
-        let retry_id = d.id.clone();
-        let remove_id = d.id.clone();
-        let mut actions = row().gap(8.0).items_center();
-        if failed {
-            actions = actions.child(row().key(format!("dl-retry-{}", d.id)).h(if phone { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if phone { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
-                .fill(white(0.08)).hover_fill(white(0.18)).help("Download this again").focusable(true).press_on_return().tv()
-                .on_press(move |s: &mut State| s.retry_download(retry_id.clone()))
-                .child(icon(&icons::RETRY, 16.0).color(Color::WHITE)).child(label("Retry", 12.0, 600.0, Color::WHITE)));
-        }
-        actions = actions.child(row().key(format!("dl-remove-{}", d.id)).h(if phone { TOUCH } else { 36.0 }).px(12.0).gap(6.0).radius(if phone { TOUCH / 2.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
-            .fill(white(0.08)).hover_fill(white(0.18)).help("Cancel or remove this download").focusable(true).press_on_return().tv()
-            .on_press(move |s: &mut State| s.remove_download(remove_id.clone()))
-            .child(icon(&icons::TRASH, 16.0).color(Color::WHITE)).child(label("Remove", 12.0, 600.0, Color::WHITE)));
-        let key = format!("dl-row-{}", d.id);
-        if phone {
-            // The actions take their own line under the poster and text, where they stay reachable
-            // without squeezing the title or the failure reason.
-            col().key(key).w_full().radius(14.0).px(12.0).py(10.0).fill(white(0.05)).border(1.0, white(0.1)).gap(10.0)
-                .child(open.w_full()).child(actions.flex_wrap())
-        } else {
-            row().key(key).w_full().radius(14.0).px(12.0).py(10.0).fill(white(0.05)).border(1.0, white(0.1)).gap(12.0).items_center()
-                .child(open.grow(1.0).shrink()).child(actions.shrink())
-        }
-    }).collect();
+    let rows = downloads::unfinished(s, (w - page_start() - content_inset() - right_pad()).clamp(200.0, 960.0));
     // Finished copies: grouped by title/show, one poster card per show with its downloaded episode count.
     let mut groups: Vec<(bool, Option<i64>, String, Vec<&DownloadItem>)> = Vec::new();
     for d in &done {
@@ -6331,11 +6268,6 @@ fn sharing(seeders: i64, leechers: Option<i64>) -> String {
     match leechers { Some(l) => format!("{}, {}", some(seeders, "seeder"), some(l, "leecher")), None => some(seeders, "seeder") }
 }
 
-/// A download copied's share of its file, 0 if its size isn't known yet.
-pub(crate) fn download_frac(d: &DownloadItem) -> f32 {
-    if d.size > 0.0 { ((d.got / d.size) as f32).clamp(0.0, 1.0) } else { 0.0 }
-}
-
 /// A thin download progress bar of a fixed `width` (the row's text column has no known width to
 /// take a share of), filled to `frac` of it in `fill`.
 pub(crate) fn download_bar(frac: f32, width: f32, fill: Color) -> El {
@@ -6351,38 +6283,6 @@ pub(crate) fn speed_text(speed: u64) -> String {
     else { format!("{speed} B/s") }
 }
 
-/// One copy's download state in words, with the reason where it failed: core's `error` is the
-/// actual why, so it is kept whole (callers wrap it) rather than trimmed away.
-pub(crate) fn download_status_text(d: &DownloadItem) -> String {
-    match d.state.as_str() {
-        "running" => {
-            let mut parts = vec![if d.size > 0.0 { format!("Downloading {:.0}%", download_frac(d) * 100.0) } else { "Downloading".into() }];
-            if d.speed > 0 { parts.push(speed_text(d.speed)); }
-            if d.size > 0.0 { parts.push(format!("{} of {}", bytes_text(d.got), bytes_text(d.size))); }
-            else if d.got > 0.0 { parts.push(bytes_text(d.got)); }
-            parts.join(" · ")
-        }
-        "queued" => {
-            let why = match d.waiting.as_deref() {
-                Some("playing") => "Waiting while your playlist’s stream is in use",
-                Some("refused") => "Your provider refused it. Trying again soon",
-                _ => "Waiting to download",
-            };
-            if d.got > 0.0 && d.size > 0.0 { format!("{why} · {} of {}", bytes_text(d.got), bytes_text(d.size)) }
-            else if d.size > 0.0 { format!("{why} · {}", bytes_text(d.size)) } else { why.into() }
-        }
-        "failed" => {
-            let mut text = "Download failed".to_string();
-            if let Some(e) = d.error.as_deref().filter(|e| !e.trim().is_empty()) { text.push_str(&format!(" · {e}")); }
-            if d.size > 0.0 { text.push_str(&format!(" · {:.0}% · {} of {}", download_frac(d) * 100.0, bytes_text(d.got), bytes_text(d.size))); }
-            else if d.got > 0.0 { text.push_str(&format!(" · {}", bytes_text(d.got))); }
-            text
-        }
-        "done" => if d.size > 0.0 { format!("Downloaded · {}", bytes_text(d.size)) } else { "Downloaded".into() },
-        state => state.to_string(),
-    }
-}
-
 /// Whether a download is a copy of this source: by the source key core stamped on it, else (an
 /// older core without one) by its version label for this title/episode.
 fn download_matches(d: &DownloadItem, src: &Source, card: &Card, episode: Option<(i64, i64)>) -> bool {
@@ -6394,13 +6294,24 @@ fn download_matches(d: &DownloadItem, src: &Source, card: &Card, episode: Option
     }
 }
 
+/// Whether this copy can be downloaded to where the Download buttons send one.
+fn fetched(s: &State, src: &Source) -> bool {
+    if s.saves_to_server(&src.key) { return src.server; }
+    if src.origin == "torrent" { return s.dl.all.torrents_here; }
+    src.device || !matches!(src.origin.as_str(), "addon" | "server")
+}
+
 /// This source's download, if core holds one: the sheet's in-flight list first (freshest), then
 /// /api/saves (which also knows the finished copies); an in-flight or failed copy beats a done one.
 fn source_download(s: &State, saving: &[DownloadItem], src: &Source, card: &Card, episode: Option<(i64, i64)>) -> Option<DownloadItem> {
     let mut seen: Vec<String> = Vec::new();
     let mut candidates: Vec<&DownloadItem> = Vec::new();
-    for d in saving.iter().chain(s.downloads.iter()) {
-        if download_matches(d, src, card, episode) && !seen.iter().any(|id| id == &d.id) {
+    // One the media server has or gets counts too, but a finished one there isn't one here.
+    let there = s.saves_to_server(&src.key);
+    let at_server = s.saves_at(true).iter().filter(|d| there || matches!(d.state.as_str(), "running" | "queued"));
+    for d in saving.iter().chain(s.downloads.iter()).chain(at_server) {
+        // One whose file is gone can be downloaded again.
+        if d.missing.is_none() && download_matches(d, src, card, episode) && !seen.iter().any(|id| id == &d.id) {
             seen.push(d.id.clone());
             candidates.push(d);
         }
@@ -6556,7 +6467,7 @@ fn source_details(
     if let Some(c) = container { facts.push(("Container", c)); }
 
     let mut origin = match src.origin.as_str() {
-        "server" => "Your server".to_string(), "jellyfin" => "Jellyfin".to_string(),
+        "server" => src.on.as_ref().map_or_else(|| "Your server".to_string(), |on| format!("Your file, on {}", if src.here { "this device" } else { on.as_str() })), "jellyfin" => "Jellyfin".to_string(),
         "playlist" => "From your playlists".to_string(), "addon" => "Stremio add-on".to_string(), "torrent" => "Torrent".to_string(),
         other => other.to_string(),
     };
@@ -7163,6 +7074,7 @@ fn sources_sheet(
             .on_press(|s: &mut State| s.another_copy("user"))
             .child(icon(&icons::RETRY, 15.0).color(Color::WHITE)).child(label("Try another copy", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE))));
     }
+    if let Some(to) = downloads::goes_to(s, "sources") { head = head.child(row().w_full().px(if short { 16.0 } else { 20.0 }).pb(8.0).child(to)); }
     if let Some(note) = &s.source_note {
         head = head.child(
             label(note.clone(), 12.0, 500.0, c(0xCFCFCF))
@@ -7683,6 +7595,8 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
     if let Some(chips) = download_chips {
         panel = panel.child(chips);
     }
+    // Its episodes have a download button each; the season picker has this beside its sources.
+    if let Some(to) = downloads::goes_to(s, "show").filter(|_| !download_mode) { panel = panel.child(row().w_full().px(if short { 16.0 } else { 20.0 }).pb(8.0).child(to)); }
     panel = panel.child(
         col()
             .key("show-source-list")
@@ -7766,13 +7680,15 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
         Some(data) => {
             let mut summary = row().w_full().gap(8.0).items_center().flex_wrap().px(2.0).pt(10.0).pb(6.0)
                 .child(label(season_name(data.season), 13.0, 600.0, Color::WHITE));
-            if s.downloads_free > 0.0 {
-                summary = summary.child(label(format!("{} free on server", bytes_text(s.downloads_free)), 12.5, 500.0, c(0xA8A8A8)));
+            let there = s.saves_to_server("");
+            let free = if there { s.dl.all.places.iter().find(|p| p.id == "server").map_or(0.0, |p| p.free) } else { s.downloads_free };
+            if free > 0.0 {
+                summary = summary.child(label(format!("{} free on {}", bytes_text(free), s.save_body(serde_json::json!({}), "").1), 12.5, 500.0, c(0xA8A8A8)));
             }
             if s.show_season_sizes_loading {
                 summary = summary.child(label("Checking sizes…", 12.5, 500.0, c(0xA8A8A8)));
             }
-            body = body.child(summary);
+            body = body.child(summary).children(downloads::goes_to(s, "season"));
 
             // Source picker: one selectable compact card per copy that has files this season, in a
             // single sideways shelf (like the show-wide shelf) so the episode checklist and footer
@@ -7852,8 +7768,9 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
                             let downloadable = file.is_some_and(|f| f.downloadable);
                             let checked = s.show_season_episodes.contains(&ep.episode);
                             let downloaded = file.is_some_and(|f| {
-                                (!f.key.is_empty() && s.downloads.iter().any(|d| d.state == "done" && d.source_key.as_deref() == Some(f.key.as_str())))
-                                    || (card.tmdb.is_some() && s.downloads.iter().any(|d| d.state == "done" && d.tmdb == card.tmdb && d.season == Some(ep.season as i32) && d.episode == Some(ep.episode as i32)))
+                                let kept = s.saves_at(there);
+                                (!f.key.is_empty() && kept.iter().any(|d| d.state == "done" && d.source_key.as_deref() == Some(f.key.as_str())))
+                                    || (card.tmdb.is_some() && kept.iter().any(|d| d.state == "done" && d.tmdb == card.tmdb && d.season == Some(ep.season as i32) && d.episode == Some(ep.episode as i32)))
                             });
                             let title = match ep.name.as_deref().filter(|n| !n.trim().is_empty()) {
                                 Some(name) => format!("{}. {}", ep.episode, name),
@@ -8109,6 +8026,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         }
     }
     if let Some(cn) = src.container.as_deref().filter(|x| !x.is_empty()) { bits.push(cn.to_string()); }
+    if let Some(on) = &src.on { bits.push(format!("on {}", if src.here { "this device" } else { on.as_str() })); }
     if src.waiting { bits.push("not ready yet".into()); }
     match src.did.as_deref() {
         Some("played") => bits.push("has played".into()),
@@ -8134,7 +8052,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
                 }
             }
             "done" => {}
-            state => { words = words.child(label(state.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xDADADA)).truncate()); }
+            _ => { words = words.child(label(download_status_text(d), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xDADADA)).truncate()); }
         }
     }
     let previous = s.open.last().and_then(|o| o.page.as_ref()).and_then(|p| p.continuation.as_ref())
@@ -8156,7 +8074,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     let download_action: Option<El> = match download {
         Some(d) if d.state == "done" => Some(
             row().key(format!("dl-done-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().fill(white(0.14))
-                .help("Downloaded on this device")
+                .help(format!("Downloaded on {}", d.at.as_deref().unwrap_or("this device")))
                 .child(icon(&icons::CHECK, 16.0).color(Color::WHITE)).child(label("Downloaded", 12.0, 600.0, Color::WHITE))),
         Some(d) if d.state == "queued" => Some(
             row().key(format!("dl-queued-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().fill(white(0.08))
@@ -8179,14 +8097,10 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
         Some(_) => None,
         // Any copy core can save now downloads this way, including the server's own and Jellyfin
         // copies (/api/save takes their keys too): the button copies it into the library.
-        None if !src.key.is_empty() && (src.server || src.origin != "addon") => {
+        None if !src.key.is_empty() && fetched(s, src) => {
             let save = src.clone();
             Some(row().key(format!("dl-new-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
-                .fill(white(0.08)).hover_fill(white(0.18)).help(match src.origin.as_str() {
-                    "server" => "Copy from your server into your library: it plays from there on every device",
-                    "jellyfin" => "Copy from Jellyfin into your library: it plays from there on every device",
-                    _ => "Download a copy to your library: it plays from there on every device",
-                })
+                .fill(white(0.08)).hover_fill(white(0.18)).help(format!("Download to {}", s.save_body(serde_json::json!({}), &src.key).1))
                 .focusable(true).press_on_return().tv().on_press(move |s: &mut State| s.save_source(&save, episode))
                 .child(icon(&icons::DOWNLOAD, 16.0).color(Color::WHITE)).child(label("Download", 12.0, 600.0, Color::WHITE)))
         }

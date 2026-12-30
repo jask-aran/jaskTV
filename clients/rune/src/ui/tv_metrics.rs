@@ -330,12 +330,12 @@ pub(crate) const HOLD_LABEL: f32 = 11.0;
 pub(crate) const HOLD_PILL_H: f32 = 37.0;
 pub(crate) const HOLD_RING: f32 = 22.0;
 /// Downloads popover on TV (was 420pt wide, 48pt actions, zoomed).
-pub(crate) const DOWNLOADS_W: f32 = 357.0;
+pub(crate) const DOWNLOADS_W: f32 = 460.0;
 pub(crate) const DL_ACT_H: f32 = 41.0;
 pub(crate) const DL_CLOSE: f32 = 41.0;
 pub(crate) const DL_POSTER_W: f32 = 31.0;
 pub(crate) const DL_POSTER_H: f32 = 46.0;
-pub(crate) const DL_LIST_MAX_H: f32 = 255.0;
+pub(crate) const DL_LIST_MAX_H: f32 = 340.0;
 /// Devices sheet panel width cap (was 560pt zoomed).
 pub(crate) const DEVICES_PANEL_MAX_W: f32 = 476.0;
 /// Live guide row/tile (was 72/210pt zoomed) and timeline scale (was 5pt/min zoomed).

@@ -66,8 +66,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
 impl State {
     /// Keeps the page up to date while it's open: often while something moves on it.
     pub(crate) fn follow_library(&mut self, now: f64, tx: &mut Tx) {
-        let moving = self.manage.state().is_some_and(|v| v["scanning"] == true
-            || v["downloads"]["items"].as_array().is_some_and(|l| l.iter().any(|i| i["state"] == "running")));
+        let moving = self.manage.state().is_some_and(|v| v["scanning"] == true);
         let every = if moving { 1.0 } else { 20.0 };
         if now >= self.manage.due {
             self.manage.due = now + every;
@@ -225,7 +224,7 @@ impl State {
     }
 
     /// The files are chosen in Windows' own window.
-    fn show_in_folder(&mut self, path: &str, open: bool) {
+    pub(super) fn show_in_folder(&mut self, path: &str, open: bool) {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -278,7 +277,6 @@ pub(super) fn page(s: &State) -> Vec<El> {
     if let Some(e) = v["error"].as_str() { out.push(card(vec![setting(e, None, button("library-again", "Try again", |s, _| s.manage.due = 0.0))])); return out; }
     out.push(folders(s, v));
     if v["tmdb"] == false && (v["files"] == 0 || v["matched"].as_i64() < v["files"].as_i64()) { out.push(card(vec![needs_key()])); }
-    if let Some(d) = downloads(s, v) { out.push(d); }
     if let Some(d) = services(v) { out.push(d); }
     out
 }
@@ -579,34 +577,6 @@ fn fixing(s: &State, fix: &Fix, w: f32) -> El {
             }
         },
     })
-}
-
-/// What the server saved for your devices. This device's own are on the Library tab.
-fn downloads(s: &State, v: &Value) -> Option<El> {
-    let list = v["downloads"]["items"].as_array().filter(|l| !l.is_empty())?;
-    let mut rows: Vec<El> = list.iter().map(|i| {
-        let id = str_of(i, "id").to_string();
-        let title = match (i["season"].as_i64(), i["episode"].as_i64()) { (Some(a), Some(b)) => format!("{} · S{a} E{b}", str_of(i, "title")), _ => str_of(i, "title").to_string() };
-        let (got, size) = (i["got"].as_f64().unwrap_or(0.0), i["size"].as_f64().unwrap_or(0.0));
-        let state = match str_of(i, "state") {
-            "done" => bytes_text(size),
-            "running" if size > 0.0 => format!("{} of {}", bytes_text(got), bytes_text(size)),
-            "running" => format!("{} so far", bytes_text(got)),
-            "failed" => i["error"].as_str().unwrap_or("It didn’t finish").to_string(),
-            _ => "Waiting its turn".into(),
-        };
-        let asked = format!("download:{id}");
-        if s.settings_remove.as_deref() == Some(asked.as_str()) {
-            return setting(&format!("Delete {title}?"), Some("Its file is deleted from the server"), row().gap(8.0)
-                .child(button(format!("download-keep-{id}"), "Cancel", |s, _| s.settings_remove = None))
-                .child(main_button(format!("download-gone-{id}"), "Delete", move |s, _| { s.settings_remove = None; s.manage("download/remove", json!({ "id": id })); })));
-        }
-        let mut end = row().gap(8.0);
-        if i["state"] == "failed" { let id = id.clone(); end = end.child(button(format!("download-retry-{id}"), "Try again", move |s, _| s.manage("download/retry", json!({ "id": id })))); }
-        setting(&title, Some(&state), end.child(button(format!("download-keep-{id}"), "Delete", move |s, _| s.settings_remove = Some(asked.clone()))))
-    }).collect();
-    if let Some(free) = v["downloads"]["free"].as_f64().filter(|f| *f > 0.0) { rows.push(inset(small(format!("{} free in {}", bytes_text(free), str_of(&v["downloads"], "dir"))))); }
-    Some(section("Saved on the server", rows))
 }
 
 /// The programs a server runs to find and play torrents.
