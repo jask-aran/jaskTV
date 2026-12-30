@@ -440,6 +440,7 @@ fn addons(s: &State) -> Vec<El> {
                 let address = s.addon_edit.text.trim().to_string();
                 s.addon_action("add", serde_json::json!({ "address": address }));
             })))));
+        if let Some(qr) = phone_qr(s, "addon") { rows.push(qr.key("addon-qr")); }
     }
     rows.extend(super::addons::catalog_rows(s));
     if let Some(note) = &s.addon_note { rows.push(inset(small(note.clone()))); }
@@ -1185,6 +1186,22 @@ mod tests {
         rt.update(|s, _| s.phone_form_tag = Some(("emby", s.phone_form_gen)));
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "the current Emby reply does");
+    }
+
+    /// On a TV the Settings add-on form shows the phone page's code too, as setup's add-on form does.
+    #[test]
+    fn a_tv_settings_addon_form_shows_the_phone_code() {
+        if !crate::ui::on_tv() { return; }
+        let rt = settings_rt(Page::Sources, |s| {
+            s.settings_form = Some("addon");
+            s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+            s.phone_form_tag = Some(("addon", s.phone_form_gen));
+            s.phone_form_asked = Some("addon");
+            s.phone_form_at = 1e9;
+        });
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "addon-address") && all.iter().any(|k| k == "addon-add"), "the add-on form is drawn");
+        assert!(all.iter().any(|k| k.starts_with("qr-")), "the phone page's code is drawn beside the add-on form");
     }
 
     /// The IntroDB switch is saved for this device.

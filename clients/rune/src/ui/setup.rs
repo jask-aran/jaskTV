@@ -247,6 +247,7 @@ impl State {
             Some(Step::Server(kind)) => kind.origin(),
             None if self.dest == Dest::Settings => match self.settings_form {
                 Some("mdblist") => "mdblist",
+                Some("addon") => "addon",
                 Some(form) => crate::model::ServerKind::parse(form).map_or("close", |kind| kind.origin()),
                 None => "close",
             },
@@ -313,7 +314,8 @@ impl State {
         let tag = (self.phone_form_name(), self.phone_form_gen);
         let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
-        let from_settings = self.dest == Dest::Settings && self.settings_form.as_deref().is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some());
+        let from_settings = self.dest == Dest::Settings
+            && self.settings_form.as_deref().is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some());
         if !in_setup && !from_settings && added != Some("mdblist") { return; }
         let what = match added {
             Some("playlist") => Added::Playlist,
@@ -329,8 +331,13 @@ impl State {
         if self.tv_keys { self.close_tv_keyboard(); }
         self.server_pending = None;
         // The page may have switched tabs, so a form it was opened for is done whichever kind came back.
-        if self.settings_form.is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
+        if self.settings_form.is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
         match what {
+            Added::Addon => {
+                self.addon_edit = rune::TextEdit::new("");
+                self.addon_note = None;
+                self.server_note = None;
+            }
             Added::Server(kind) => self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label())),
             Added::Mdblist => {
                 self.account_note = Some(crate::t!("MDBList key saved.").into());
@@ -723,6 +730,23 @@ mod tests {
         assert!(rt.state.prefs.welcomed && rt.state.account_note.as_deref() == Some("MDBList key saved."));
         rt.update(|s, tx| s.follow_phone_form(2e9, tx));
         assert!(rt.state.phone_form.is_none(), "the phone page closes once the TV has moved on");
+    }
+
+    /// A phone adding an add-on from Settings closes the TV's form and clears what was typed there, as adding it there does.
+    #[test]
+    fn a_phone_adds_an_addon_from_settings() {
+        let mut rt = runtime(false, |s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Sources);
+            s.settings_form = Some("addon");
+            s.addon_edit = rune::TextEdit::new("https://addon.test/manifest.json");
+            s.addon_note = Some("stale".into());
+        });
+        assert_eq!(rt.state.phone_form_name(), "addon");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({
+            "open": true, "qr": [], "added": { "what": "addon", "form": "addon" } }), tx));
+        assert_eq!(rt.state.settings_form, None, "the add-on form closes when the phone filled it in");
+        assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none(), "what was typed and its stale note are gone");
     }
 
     /// A TV's phone page is only shown for the form it was asked for, and a late reply for an old form is dropped.
