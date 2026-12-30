@@ -272,7 +272,7 @@ pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
         out = out.child(el().w_full().child(label(note.clone(), 12.5, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.7) }).wrap()));
     }
     let body = match s.rec.tab {
-        Tab::Upcoming => s.rec.upcoming.iter().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
+        Tab::Upcoming => s.rec.scheduled().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
         Tab::Now => s.rec.now.iter().enumerate().take(60).map(|(i, r)| now_row(s, r, i, width)).collect::<Vec<_>>(),
         Tab::Done => s.rec.done.iter().enumerate().take(60).map(|(i, d)| done_row(s, d, i, width)).collect::<Vec<_>>(),
     };
@@ -513,6 +513,18 @@ mod tests {
         frames(&mut rt, 6);
         assert_eq!(rt.state.rec.tab, Tab::Done);
         assert!(text(&rt, "Nothing recorded"));
+    }
+
+    #[test]
+    fn a_job_recording_now_is_listed_and_counted_under_now_alone() {
+        let mut rt = runtime("", |s| rec::sample(s, ""));
+        assert_eq!(rt.state.rec.tab_count(Tab::Upcoming), 2, "the sample's active job is not counted under Upcoming");
+        assert!(rt.presented("rec-upcoming-0").is_some() && rt.presented("rec-upcoming-1").is_some());
+        assert!(rt.presented("rec-upcoming-2").is_none(), "the active job has no Upcoming row");
+        assert!(!text(&rt, "The Repair Shop"), "the recording in progress is not also listed under Upcoming");
+        press(&mut rt, "rec-tab-now");
+        frames(&mut rt, 6);
+        assert!(text(&rt, "The Repair Shop"), "it is still named in Now");
     }
 
     #[test]

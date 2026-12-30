@@ -18,7 +18,7 @@ pub(crate) fn is_open(s: &State) -> bool { s.settings_form.is_some_and(|f| f == 
 /// Opens the wizard on an empty form, with nothing asked of core.
 pub(crate) fn open(s: &mut State, tx: &mut Tx) {
     bump_read_gen();
-    s.ext.import.reset();
+    s.ext.reset_import();
     s.settings_form = Some("import");
     s.tv_keyboard_shift = false;
     if tx.text_focused() { tx.blur(); }
@@ -47,7 +47,7 @@ pub(crate) fn close(s: &mut State) {
     if !s.ext.import.busy {
         if let Some(plan) = plan { s.import_cancel(&plan); }
     }
-    s.ext.import.reset();
+    s.ext.reset_import();
     s.settings_form = None;
     s.tv_keyboard_shift = false;
 }
@@ -475,13 +475,13 @@ pub(crate) fn panel(s: &State, w: f32, h: f32) -> El {
             .child(header(s, true))
             .child(col().key("import-body").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).px(24.0).pb(16.0).child(body_el));
         if let Some(field) = active_field(s) { stack = stack.child(keyboard(s, field)); }
-        return stack.role("dialog").label("Bring things over").modal(true, |s: &mut State| close(s)).directional_focus();
+        return stack.instant_changes().transition(rune::Transition::none()).role("dialog").label("Bring things over").modal(true, |s: &mut State| close(s)).directional_focus();
     }
     if phone {
         let panel = col().key("import-panel").w(w).h(h).gap(0.0)
             .child(header(s, false))
             .child(col().key("import-body").w_full().grow(1.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).px(16.0).pb(16.0).child(body_el));
-        return col().key("import-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(c(CANVAS)).child(
+        return col().key("import-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(c(CANVAS)).instant_changes().transition(rune::Transition::none()).child(
             glass_sheet(panel, 24.0, 0.6).role("dialog").label("Bring things over").modal(true, |s: &mut State| close(s)).directional_focus());
     }
     let max_h = (h - 48.0).max(260.0);
@@ -489,7 +489,7 @@ pub(crate) fn panel(s: &State, w: f32, h: f32) -> El {
     let panel = col().key("import-panel").w(width).max_h(max_h).min_h(0.0).gap(0.0)
         .child(header(s, false))
         .child(col().key("import-body").w_full().min_h(0.0).max_h(max_h - 64.0).scroll(ScrollSpec::default()).px(20.0).pb(18.0).child(body_el));
-    col().key("import-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.35)).instant_entrances().center().child(
+    col().key("import-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.35)).instant_entrances().instant_changes().transition(rune::Transition::none()).center().child(
         sheet_glass(s, panel, 32.0, 0.6).role("dialog").label("Bring things over").modal(true, |s: &mut State| close(s)).directional_focus())
 }
 

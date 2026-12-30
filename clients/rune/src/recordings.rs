@@ -340,8 +340,13 @@ impl Recordings {
         self.devices.iter().find(|d| d.id == id).map_or_else(|| if id.is_empty() { "a device".into() } else { id.to_string() }, |d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() })
     }
 
+    /// Jobs listed under Upcoming: one running now belongs in Now alone.
+    pub(crate) fn scheduled(&self) -> impl Iterator<Item = &JobRow> + '_ {
+        self.upcoming.iter().filter(|j| !self.now.iter().any(|r| r.job == j.id))
+    }
+
     pub(crate) fn tab_count(&self, tab: Tab) -> usize {
-        match tab { Tab::Upcoming => self.upcoming.len(), Tab::Now => self.now.len(), Tab::Done => self.done.len() }
+        match tab { Tab::Upcoming => self.scheduled().count(), Tab::Now => self.now.len(), Tab::Done => self.done.len() }
     }
 
     pub(crate) fn clear_note(&mut self) { self.note = None; }
@@ -656,9 +661,10 @@ mod tests {
         let again = serde_json::from_value(snap_json()).unwrap();
         rec.came(again, 2.0);
         assert_eq!((rec.tab, rec.open.as_deref(), rec.asked_at), (Tab::Done, Some("j1"), Some(2.0)), "an unchanged answer still counts as a fresh ask");
-        assert_eq!(rec.tab_count(Tab::Upcoming), 1);
+        assert_eq!(rec.tab_count(Tab::Upcoming), 0, "a job recording now is listed under Now alone");
         assert_eq!(rec.tab_count(Tab::Now), 1);
         assert_eq!(rec.tab_count(Tab::Done), 1);
+        assert!(rec.scheduled().next().is_none());
         assert_eq!([Tab::Upcoming.empty(), Tab::Now.empty(), Tab::Done.empty()], ["Nothing scheduled", "Nothing recording", "Nothing recorded"]);
     }
 
