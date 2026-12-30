@@ -143,15 +143,30 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
 
 /// What a timing is kept by: the copy, and which of OpenSubtitles' when one is on. Each has its own time.
 fn timed(p: &Play) -> String {
+    #[cfg(test)]
+    TIMED_KEYS.with(|c| c.set(c.get() + 1));
     match &p.found.on { Some(t) => format!("{}#{}", p.item.media_key, t.meta.file), None => p.item.media_key.clone() }
 }
+
+#[cfg(test)]
+thread_local! { static TIMED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl State {
     /// The profile's, or while core hasn't said, what this device had last.
     pub(crate) fn subtitle_style(&self) -> Style { self.prefs.subtitle_style.sane() }
 
-    /// How much later than the file says they are, in ms, of the copy that plays.
-    pub(crate) fn subtitle_timing(&self, p: &Play) -> i32 { subs::timing(&self.prefs.subtitle_timing, &timed(p)) }
+    /// How much later than the file says they are, in ms, of the copy that plays. Reads the timing's key without
+    /// making one, since poll asks it every tick while a film plays.
+    pub(crate) fn subtitle_timing(&self, p: &Play) -> i32 {
+        if let Some(t) = &p.found.on {
+            let all = &self.prefs.subtitle_timing;
+            all.iter().rev().find(|x| x.key.strip_prefix(p.item.media_key.as_str())
+                .and_then(|rest| rest.strip_prefix('#'))
+                .is_some_and(|file| file.parse::<i64>().ok() == Some(t.meta.file))).map_or(0, |x| x.ms)
+        } else {
+            subs::timing(&self.prefs.subtitle_timing, &p.item.media_key)
+        }
+    }
 
     pub(crate) fn subtitle_how(&self, p: &Play) -> How {
         How { later_ms: self.subtitle_timing(p), scale: subs::scale(self.prefs.subtitle_size), lift: if self.prefs.subtitle_height >= 2 { LIFT } else { 0.0 }, clear: p.subtitle_clear.get() }

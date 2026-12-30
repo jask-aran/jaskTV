@@ -52,6 +52,18 @@ fn a_second_language_goes_under_the_first() {
 }
 
 #[test]
+fn reading_the_subtitle_timing_at_each_poll_copies_no_key() {
+    let mut rt = runtime();
+    film(&mut rt);
+    rt.state.prefs.subtitle_timing = vec![crate::subs::Timing { key: "movie|x|1".into(), ms: 250 }];
+    super::TIMED_KEYS.with(|c| c.set(0));
+    for _ in 0..60 {
+        assert_eq!(rt.state.subtitle_timing(rt.state.play.as_ref().unwrap()), 250);
+    }
+    assert_eq!(super::TIMED_KEYS.with(|c| c.get()), 0, "poll copied the subtitle timing's key every tick");
+}
+
+#[test]
 fn the_panel_sets_the_time_and_the_size() {
     let engine = engine();
     engine.subtitle.set(4);
