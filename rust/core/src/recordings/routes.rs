@@ -1643,18 +1643,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const CLIENT_PATIENCE: Duration = Duration::from_secs(10);
+    const CLIENT_POLL: Duration = Duration::from_millis(200);
+
+    /// Sends one raw request and reads until the server closes the connection. One deadline covers the whole
+    /// exchange, so a stalled server fails the client instead of spinning on read timeouts; `seen` runs on each piece.
+    fn ask_http(port: u16, request: &str, budget: Duration, mut seen: impl FnMut(&[u8])) -> std::io::Result<Vec<u8>> {
+        let until = Instant::now() + budget;
+        let expired = || std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the response did not finish within {budget:?}"));
+        let left = || until.saturating_duration_since(Instant::now());
+        let first = left();
+        if first.is_zero() {
+            return Err(expired());
+        }
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let mut c = std::net::TcpStream::connect_timeout(&addr, first)?;
+        let left_write = left();
+        if left_write.is_zero() {
+            return Err(expired());
+        }
+        c.set_write_timeout(Some(left_write))?;
+        c.write_all(request.as_bytes())?;
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let wait = left();
+            if wait.is_zero() {
+                return Err(expired());
+            }
+            c.set_read_timeout(Some(wait.min(CLIENT_POLL).max(Duration::from_millis(1))))?;
+            match c.read(&mut buf) {
+                Ok(0) => return Ok(all),
+                Ok(n) => {
+                    all.extend_from_slice(&buf[..n]);
+                    seen(&all);
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn ask_file(core: &Arc<Core>, id: &str, range: Option<&str>) -> (String, Vec<u8>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let id2 = id.to_string();
         let range = range.map(str::to_string);
         let client = std::thread::spawn(move || {
-            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
-            write!(c, "GET /api/recordings/file/{id2} HTTP/1.1\r\nHost: x\r\n{range}Connection: close\r\n\r\n").unwrap();
-            let mut all = Vec::new();
-            c.read_to_end(&mut all).unwrap();
-            all
+            let req = format!("GET /api/recordings/file/{id2} HTTP/1.1\r\nHost: x\r\n{range}Connection: close\r\n\r\n");
+            ask_http(port, &req, CLIENT_PATIENCE, |_| {}).unwrap()
         });
         let request = server.recv().unwrap();
         file(core, request, id, &Query::new());
@@ -1709,45 +1747,20 @@ mod tests {
         let path2 = path.clone();
         let job2 = job_id.clone();
         let client = std::thread::spawn(move || {
-            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n").unwrap();
-            let mut all = Vec::new();
-            let mut buf = [0u8; 4096];
+            let extra: Vec<u8> = std::iter::once(0x47u8).chain(std::iter::repeat(0xABu8).take(187)).collect();
             let mut told_head = false;
             let mut told_more = false;
-            loop {
-                match c.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        all.extend_from_slice(&buf[..n]);
-                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
-                            told_head = true;
-                            let _ = tx.send(1);
-                        }
-                        if told_head && !told_more {
-                            let mut extra = vec![0x47u8; 188];
-                            for b in extra.iter_mut().skip(1) { *b = 0xAB; }
-                            if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
-                                told_more = true;
-                                let _ = tx.send(2);
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        if all.is_empty() { continue; }
-                        if told_head && !told_more {
-                            let mut extra = vec![0x47u8; 188];
-                            for b in extra.iter_mut().skip(1) { *b = 0xAB; }
-                            if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
-                                told_more = true;
-                                let _ = tx.send(2);
-                            }
-                        }
-                    }
+            let req = format!("GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n");
+            ask_http(port, &req, CLIENT_PATIENCE, |all| {
+                if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                    told_head = true;
+                    let _ = tx.send(1);
                 }
-            }
-            all
+                if told_head && !told_more && all.windows(extra.len()).any(|w| w == extra.as_slice()) {
+                    told_more = true;
+                    let _ = tx.send(2);
+                }
+            }).unwrap()
         });
         let request = server.recv().unwrap();
         file(&core, request, &job_id, &Query::new());
@@ -1801,26 +1814,14 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<u8>();
         let job2 = job_id.clone();
         let client = std::thread::spawn(move || {
-            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-999\r\nConnection: close\r\n\r\n").unwrap();
-            let mut all = Vec::new();
-            let mut buf = [0u8; 4096];
             let mut told_head = false;
-            loop {
-                match c.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        all.extend_from_slice(&buf[..n]);
-                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
-                            told_head = true;
-                            let _ = tx.send(1);
-                        }
-                    }
-                    Err(_) => {}
+            let req = format!("GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-999\r\nConnection: close\r\n\r\n");
+            ask_http(port, &req, CLIENT_PATIENCE, |all| {
+                if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                    told_head = true;
+                    let _ = tx.send(1);
                 }
-            }
-            all
+            }).unwrap()
         });
         let request = server.recv().unwrap();
         file(&core, request, &job_id, &Query::new());
@@ -1912,32 +1913,20 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<u8>();
         let job2 = job_id.clone();
         let client = std::thread::spawn(move || {
-            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n").unwrap();
-            let mut all = Vec::new();
-            let mut buf = [0u8; 4096];
+            let extra: Vec<u8> = std::iter::once(0x47u8).chain(std::iter::repeat(0xABu8).take(187)).collect();
             let mut told_head = false;
             let mut told_more = false;
-            let extra: Vec<u8> = std::iter::once(0x47u8).chain(std::iter::repeat(0xABu8).take(187)).collect();
-            loop {
-                match c.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        all.extend_from_slice(&buf[..n]);
-                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
-                            told_head = true;
-                            let _ = tx.send(1);
-                        }
-                        if told_head && !told_more && all.windows(extra.len()).any(|w| w == extra.as_slice()) {
-                            told_more = true;
-                            let _ = tx.send(2);
-                        }
-                    }
-                    Err(_) => {}
+            let req = format!("GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n");
+            ask_http(port, &req, CLIENT_PATIENCE, |all| {
+                if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                    told_head = true;
+                    let _ = tx.send(1);
                 }
-            }
-            all
+                if told_head && !told_more && all.windows(extra.len()).any(|w| w == extra.as_slice()) {
+                    told_more = true;
+                    let _ = tx.send(2);
+                }
+            }).unwrap()
         });
         let request = server.recv().unwrap();
         file(&core, request, &job_id, &Query::new());
@@ -2120,6 +2109,53 @@ mod tests {
         assert!(!old.exists(), "the old marker was left to be read again");
         assert!(dir.join("active.json").exists(), "the old marker was not taken over by this core");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stalled_response_client_gives_up_at_its_overall_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || listener.accept().unwrap().0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = ask_http(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", Duration::from_millis(150), |_| {});
+            let _ = tx.send((started.elapsed(), outcome.map_err(|e| (e.kind(), e.to_string()))));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(3)).expect("the client did not give up at its deadline");
+        let _held = server.join().unwrap();
+        client.join().unwrap();
+        let (took, outcome) = got;
+        let (kind, message) = outcome.unwrap_err();
+        assert_eq!(kind, std::io::ErrorKind::TimedOut, "{message}");
+        assert!(message.contains("150ms"), "{message}");
+        assert!(took >= Duration::from_millis(150), "gave up before its deadline: {took:?}");
+        assert!(took < Duration::from_secs(3), "did not give up promptly: {took:?}");
+    }
+
+    #[test]
+    fn a_reset_response_client_fails_at_once_instead_of_retrying_read_errors() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut one = [0u8; 1];
+            let _ = s.read(&mut one);
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = ask_http(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", Duration::from_secs(5), |_| {});
+            let _ = tx.send((started.elapsed(), outcome.map_err(|e| (e.kind(), e.to_string()))));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2)).expect("the client retried a reset connection");
+        server.join().unwrap();
+        client.join().unwrap();
+        let (took, outcome) = got;
+        let (kind, message) = outcome.unwrap_err();
+        assert_ne!(kind, std::io::ErrorKind::TimedOut, "{message}");
+        assert!(took < Duration::from_secs(2), "the client waited instead of failing: {took:?}");
     }
 
     #[test]
