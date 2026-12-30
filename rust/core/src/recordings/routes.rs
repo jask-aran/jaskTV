@@ -755,7 +755,7 @@ enum Growth {
 }
 
 /// What a Range header asks of a recording still being written. Its end is unknown, so len is u64::MAX as in
-/// `serve_from`; a suffix range starts at the current end's last bytes and follows the rest.
+/// `serve_from`; a suffix range is the last bytes already written and does not follow later growth.
 fn growth(asked: Option<&str>, current: u64) -> Growth {
     let len = u64::MAX;
     let Some(range) = asked else { return Growth::Whole };
@@ -770,12 +770,13 @@ fn growth(asked: Option<&str>, current: u64) -> Growth {
     };
     let (start, end) = match (first, number(first), last, number(last)) {
         ("", _, _, Some(0)) => return Growth::Outside,
-        ("", _, _, Some(n)) => (current.saturating_sub(n), u64::MAX),
+        ("", _, _, Some(n)) if current == 0 => return Growth::Outside,
+        ("", _, _, Some(n)) => (current.saturating_sub(n), current - 1),
         (_, Some(a), "", _) => (a, u64::MAX),
         (_, Some(a), _, Some(b)) if b >= a => (a, b),
         _ => return Growth::Whole,
     };
-    if start >= len {
+    if start >= len || (start > end && end != u64::MAX) {
         return Growth::Outside;
     }
     Growth::Bytes { start, count: end.min(len - 1) - start + 1 }
@@ -1497,6 +1498,16 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert!(all.windows(extra.len()).any(|w| w == extra.as_slice()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_suffix_range_is_only_the_bytes_already_written() {
+        assert_eq!(super::growth(Some("bytes=-500"), 10_000), Growth::Bytes { start: 9_500, count: 500 });
+        assert_eq!(super::growth(Some("bytes=-500"), 100), Growth::Bytes { start: 0, count: 100 });
+        assert!(matches!(super::growth(Some("bytes=-500"), 0), Growth::Outside));
+        assert!(matches!(super::growth(Some("bytes=-0"), 100), Growth::Outside));
+        assert!(matches!(super::growth(Some("bytes=0-"), 100), Growth::Bytes { start: 0, count: u64::MAX }));
+        assert_eq!(super::growth(Some("bytes=0-999"), 100), Growth::Bytes { start: 0, count: 1_000 });
     }
 
     #[test]
