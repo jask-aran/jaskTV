@@ -231,28 +231,6 @@ impl Matcher {
         self.link.in_app() && cfg!(target_os = "android")
     }
 
-    /// A stamp of the provider VOD lists (source, bytes, items, fetched_at), so
-    /// the wait loop notices a finished provider copy at once instead of up to
-    /// thirty minutes later. (`fetched_at` included: a refetch is exactly when
-    /// new titles may need matching; the pass itself skips what's matched.)
-    fn provider_stamp(&self) -> String {
-        let status = self.provider.status();
-        let mut parts: Vec<String> = status
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| k.ends_with("/get_vod_streams") || k.ends_with("/get_series"))
-            .map(|(k, s)| {
-                format!(
-                    "{k}:{}:{}:{}",
-                    s["bytes"], s["items"], s["fetched_at"]
-                )
-            })
-            .collect();
-        parts.sort();
-        parts.join(",")
-    }
-
     /// Runs for the life of core: after each provider refresh (and every half hour), matches what's new.
     pub fn run(self: Arc<Self>) {
         // On embedded Android the first pass (parsing both provider lists and asking
@@ -279,7 +257,7 @@ impl Matcher {
         ) {
             std::thread::sleep(Duration::from_secs(2));
             // A first playlist, added with nobody signed in, is as new as an account's: nothing of it is known yet.
-            let stamp = self.provider_stamp();
+            let stamp = self.provider.vod_stamp();
             if self.link.in_app() && looked != stamp && self.tmdb_key().is_some() {
                 looked = stamp;
                 if self.a_new_playlist() { break; }
@@ -308,7 +286,7 @@ impl Matcher {
             let epoch = self.link.sign_in_epoch();
             let sources_at_pass = self.provider.vod_sources();
             let key_at_pass = self.tmdb_key();
-            let stamp_at_pass = self.provider_stamp();
+            let stamp_at_pass = self.provider.vod_stamp();
             // Only the account's builder asks TMDB (one place at a time does the work; everyone else copies its table).
             let building = self.may_match.load(std::sync::atomic::Ordering::SeqCst);
             if let (true, Some(key)) = (building, self.tmdb_key()) {
@@ -371,7 +349,7 @@ impl Matcher {
                 }
                 if self.link.sign_in_epoch() != epoch
                     || self.provider.vod_sources() != sources_at_pass
-                    || self.provider_stamp() != stamp_at_pass
+                    || self.provider.vod_stamp() != stamp_at_pass
                     || (key_at_pass.is_none() && self.tmdb_key().is_some())
                 {
                     break;

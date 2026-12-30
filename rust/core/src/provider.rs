@@ -119,6 +119,8 @@ pub struct Provider {
     vod_cv: std::sync::Condvar,
     #[cfg(test)]
     vod_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    status_calls: std::sync::atomic::AtomicUsize,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -197,12 +199,29 @@ impl Provider {
             vod_cv: std::sync::Condvar::new(),
             #[cfg(test)]
             vod_checks: Default::default(),
+            #[cfg(test)]
+            status_calls: Default::default(),
             slots_from: Default::default(),
         })
     }
 
     pub fn status(&self) -> Value {
+        #[cfg(test)]
+        self.status_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         serde_json::to_value(&*self.state.lock().unwrap()).unwrap_or_default()
+    }
+
+    /// A stamp of the provider's VOD lists (source, bytes, items and fetch time), for a waiter to notice a copy
+    /// finished without serialising the whole status on every look.
+    pub fn vod_stamp(&self) -> String {
+        let state = self.state.lock().unwrap();
+        let mut parts: Vec<String> = state
+            .iter()
+            .filter(|(k, _)| k.ends_with("/get_vod_streams") || k.ends_with("/get_series"))
+            .map(|(k, s)| format!("{k}:{}:{}:{}", s.bytes, s.items, s.fetched_at))
+            .collect();
+        parts.sort();
+        parts.join(",")
     }
 
     /// How many channels, films and shows a playlist has, once each list is here, and why its first missing one wouldn't come.
@@ -1989,6 +2008,29 @@ mod tests {
                 "stamp {junk:?} must not parse"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_vod_stamp_matches_the_status_it_replaces_without_serialising_it() {
+        let dir = temp_dir("vod-stamp");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let p = Provider::new(dir.join("provider"), link, true);
+        {
+            let mut state = p.state.lock().unwrap();
+            state.insert("src1/get_vod_streams".into(), ListState { fetched_at: 11, bytes: 100, items: 2, last_error: Some("busy".into()) });
+            state.insert("src1/get_series".into(), ListState { fetched_at: 12, bytes: 200, items: 3, last_error: None });
+            state.insert("src1/get_live_streams".into(), ListState { fetched_at: 13, bytes: 300, items: 4, last_error: None });
+        }
+        let status = p.status();
+        let mut parts: Vec<String> = status.as_object().into_iter().flatten()
+            .filter(|(k, _)| k.ends_with("/get_vod_streams") || k.ends_with("/get_series"))
+            .map(|(k, s)| format!("{k}:{}:{}:{}", s["bytes"], s["items"], s["fetched_at"]))
+            .collect();
+        parts.sort();
+        p.status_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(p.vod_stamp(), parts.join(","));
+        assert_eq!(p.status_calls.load(std::sync::atomic::Ordering::Relaxed), 0, "the stamp serialised the provider's status");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
