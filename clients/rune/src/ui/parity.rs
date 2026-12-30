@@ -473,6 +473,8 @@ fn ui_facts(s: &State) -> Vec<(String, String)> { anime::facts(anime::of(s, &s.o
 /// kept for them.
 #[test]
 fn nothing_moves_as_a_titles_page_fills() {
+    #[cfg(linked)]
+    crate::devices::pretend();
     for show in [false, true] {
         for tagline in [None, Some("They came by night.".to_string())] {
             let mut open = library_title(show);
