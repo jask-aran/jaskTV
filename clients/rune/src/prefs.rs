@@ -67,6 +67,10 @@ pub struct Prefs {
     /// is for mobile data.
     pub memory: u32,
     pub memory_mobile: u32,
+    /// Multiview's exact per-pane limits in MB for (non-mobile, mobile data), session-only and not saved. Lets a share
+    /// be below the Settings minimum and keeps the two networks' budgets separate.
+    #[serde(skip)]
+    pub memory_split: Option<(u32, u32)>,
     /// Desktop: also copy what is streamed to disk, up to 4 GB a film.
     pub disk_cache: bool,
     /// Player volume as a gain (1.0 = 100%; the slider/boost range is 0..2).
@@ -351,8 +355,10 @@ impl Prefs {
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
     }
 
-    /// The memory a film may take here, in MB: the choice made, or what suits the device.
+    /// The memory a film may take here, in MB: the choice made, or what suits the device. Multiview's split override
+    /// wins while that session is open.
     pub fn film_memory(&self, mobile: bool) -> u32 {
+        if let Some((wifi, phone)) = self.memory_split { return if mobile { phone } else { wifi }; }
         let (options, usual) = memory_options(mobile);
         let chosen = if mobile { self.memory_mobile } else { self.memory };
         if options.contains(&chosen) { chosen } else { usual }
@@ -583,7 +589,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
 }
 
 #[cfg(test)]
