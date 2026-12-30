@@ -46,7 +46,7 @@ pub(super) fn home_row(s: &State, w: f32) -> Option<El> {
 /// The free channels, each with what is on it now, or with what it is when it doesn't say.
 pub(super) fn on_now(s: &State, f: &Free) -> El {
     let keys: Vec<String> = f.channels.iter().map(|x| format!("free-{}", x.key)).collect();
-    shelf(s, "free-channels", crate::t!("On now"), keys, |keys| {
+    shelf(s, "free-channels", crate::t!("manage.onNow"), keys, |keys| {
         let cards = f.channels.iter().zip(&keys).map(|(x, k)| channel(s, x, k.clone())).collect();
         carousel_keys(s, "free-channels".into(), keys, cards)
     })

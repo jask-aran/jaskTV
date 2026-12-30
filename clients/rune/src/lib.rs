@@ -1706,9 +1706,9 @@ pub struct State {
     pub show_season_source: Option<String>,
     pub show_season_episodes: Vec<i64>,
     pub show_season_sizes_loading: bool,
-    pub show_season_note: Option<String>,
+    pub show_season_note: Option<ui::downloads::Note>,
     /// What the last one-tap episode download ("quick download") said, for a moment.
-    pub show_quick_note: Option<String>,
+    pub show_quick_note: Option<ui::downloads::Note>,
     /// Guards for the season ask and the sizes ask (bumped on retarget/close/navigation; every
     /// season-related ask bumps both, so any superseded answer is dropped).
     show_season_gen: u64,
@@ -7367,7 +7367,7 @@ impl State {
         self.source_note = Some(crate::t!("Starting download…").into());
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
                 haptics::answered(&r);
-            s.source_note = Some(s.saved(&r, &place, None));
+            s.source_note = Some(s.saved(&r, &place, None).text);
             s.load_downloads();
             if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
         });
@@ -7402,7 +7402,7 @@ impl State {
             let said = s.saved(&r, &place, None);
             s.load_downloads();
             let until = s.clock + 4.0;
-            if let Some(p) = &mut s.play { p.note = Some((said, until)); }
+            if let Some(p) = &mut s.play { p.note = Some((said.text, until)); }
         });
     }
 

@@ -7457,15 +7457,8 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
     let download_mode = s.show_season_download_open;
     let season_data = if download_mode { s.show_season_sources.as_ref() } else { None };
     // Quick-download feedback, in a reserved slim line under the subtitle (no layout jump).
-    let quick_note = s.show_quick_note.clone().unwrap_or_default();
-    let quick_note_lower = quick_note.to_lowercase();
-    let quick_note_color = if quick_note_lower.contains("ouldn't") || quick_note_lower.contains("failed") || quick_note_lower.contains("nothing") {
-        c(0xFF9A8A)
-    } else if quick_note_lower.contains("queued") {
-        c(0x7BD88F)
-    } else {
-        c(0xA8A8A8)
-    };
+    let quick_note = s.show_quick_note.as_ref().map_or_else(String::new, |n| n.text.clone());
+    let quick_note_color = s.show_quick_note.as_ref().map_or(c(0xA8A8A8), |n| downloads::tone_color(n.tone));
     let plural = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
     let sub = if download_mode {
         match season_data {
@@ -8203,14 +8196,7 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
     footer = footer.child(download_btn);
 
     let note_el = s.show_season_note.as_ref().map(|note| {
-        let note_color = if note.starts_with("Queued") {
-            c(0x7BD88F)
-        } else if note.to_lowercase().contains("ouldn't") {
-            c(0xFF9A8A)
-        } else {
-            c(0xA8A8A8)
-        };
-        label(note.clone(), 12.5, 500.0, note_color).w_full()
+        label(note.text.clone(), 12.5, 500.0, downloads::tone_color(note.tone)).w_full()
             .px(if short { 16.0 } else { 20.0 }).pb(if short { 12.0 } else { 14.0 }).wrap().max_lines(2)
     });
     (body, footer, note_el)

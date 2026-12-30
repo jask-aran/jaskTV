@@ -42,6 +42,26 @@ pub(crate) struct AwayLine {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Do { Play, Pause, Resume, First, Retry, Title, Folder, Copy, Move, StopSending, Remove }
 
+/// How a note about a save should read at a glance: a success, a failure, or neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Tone { #[default] Plain, Good, Bad }
+
+/// A note about a save, with its tone kept beside the words so no language's spelling has to be recognised.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Note { pub(crate) text: String, pub(crate) tone: Tone }
+
+impl Note {
+    pub(crate) fn plain(text: impl Into<String>) -> Self { Self { text: text.into(), tone: Tone::Plain } }
+}
+
+impl From<&str> for Note { fn from(text: &str) -> Self { Self::plain(text) } }
+impl From<String> for Note { fn from(text: String) -> Self { Self::plain(text) } }
+
+/// The colour a note's tone takes in the Sources dialog.
+pub(crate) fn tone_color(tone: Tone) -> Color {
+    match tone { Tone::Good => c(0x7BD88F), Tone::Bad => c(0xFF9A8A), Tone::Plain => c(0xA8A8A8) }
+}
+
 /// Rows drawn of one place, at most. The whole list is redrawn each second something comes in, which a TV feels.
 fn most() -> usize { if on_tv() { 40 } else { 120 } }
 
@@ -114,15 +134,20 @@ impl State {
         (body.to_string(), if there { self.dl.all.server.clone().unwrap_or_default() } else { self.here_name() })
     }
 
-    /// What became of a save, in words. `many`: of several at once.
-    pub(crate) fn saved(&mut self, r: &Result<Value, String>, place: &str, many: Option<usize>) -> String {
+    /// What became of a save, in words and how it went. `many`: of several at once.
+    pub(crate) fn saved(&mut self, r: &Result<Value, String>, place: &str, many: Option<usize>) -> Note {
         self.dl.again = self.clock + 1.5;
         let queued = r.as_ref().ok().and_then(|v| v["queued"].as_u64()).unwrap_or(0) as usize;
         if let Some(e) = refused(r, crate::t!("That download couldn't start.")) {
-            return if queued > 0 { crate::tf!("manage.queuedSome", "queued" => queued, "place" => place, "error" => e) } else { e };
+            let text = if queued > 0 { crate::tf!("manage.queuedSome", "queued" => queued, "place" => place, "error" => e) } else { e };
+            return Note { text, tone: Tone::Bad };
         }
-        if r.as_ref().is_ok_and(|v| v["sent"] == true) { return crate::tf!("manage.queuedCopyTo", "place" => place); }
-        match many { Some(n) => { let n = if queued > 0 { queued } else { n }; crate::tp!("manage.queuedEpisodes", n as u64, "place" => place) } None => crate::tf!("manage.queuedOn", "place" => place) }
+        if r.as_ref().is_ok_and(|v| v["sent"] == true) { return Note { text: crate::tf!("manage.queuedCopyTo", "place" => place), tone: Tone::Good }; }
+        let text = match many {
+            Some(n) => { let n = if queued > 0 { queued } else { n }; crate::tp!("manage.queuedEpisodes", n as u64, "place" => place) }
+            None => crate::tf!("manage.queuedOn", "place" => place),
+        };
+        Note { text, tone: Tone::Good }
     }
 
     /// What is downloaded where the Download buttons send one.
@@ -829,6 +854,7 @@ mod tests {
 
     #[test]
     fn a_row_says_how_it_stands() {
+        let _locale = crate::i18n::lock_locale();
         assert_eq!(download_status_text(&item("running", |d| (d.size, d.got, d.speed) = (4.0e9, 1.0e9, 10_000_000))), "Downloading 25% · 10.0 MB/s · 5 min left · 1.0 GB of 4.0 GB");
         assert_eq!(download_status_text(&item("running", |d| (d.size, d.pieces) = (0.0, Some((3.0, 4.0))))), "Downloading 75%");
         assert_eq!(download_status_text(&item("queued", |d| (d.size, d.waiting) = (0.0, Some("mobile".into())))), "Waiting for Wi-Fi");
@@ -848,6 +874,7 @@ mod tests {
     /// Where a download goes: as chosen, but a torrent only where one can be fetched, and only here without a server.
     #[test]
     fn a_download_goes_where_it_was_chosen_to() {
+        let _locale = crate::i18n::lock_locale();
         let mut rt = runtime(sample);
         let s = &mut rt.state;
         assert!(!s.saves_to_server("movie|p|1") && s.saves_to_server("tor|abc"));
@@ -857,8 +884,10 @@ mod tests {
         assert!(body.contains(r#""to":"server""#) && place == "DESKTOP");
         s.dl.all.server = None;
         assert!(!s.saves_to_server("movie|p|1") && !s.saves_to_server("tor|abc"));
-        assert_eq!(s.saved(&Ok(json!({ "error": "No room." })), "DESKTOP", None), "No room.");
-        assert_eq!(s.saved(&Ok(json!({ "ok": true, "queued": 3 })), "DESKTOP", Some(4)), "Queued 3 episodes on DESKTOP");
+        let failed = s.saved(&Ok(json!({ "error": "No room." })), "DESKTOP", None);
+        assert_eq!((failed.text.as_str(), failed.tone), ("No room.", Tone::Bad));
+        let queued = s.saved(&Ok(json!({ "ok": true, "queued": 3 })), "DESKTOP", Some(4));
+        assert_eq!((queued.text.as_str(), queued.tone), ("Queued 3 episodes on DESKTOP", Tone::Good));
     }
 
     #[test]
@@ -902,6 +931,7 @@ mod tests {
     /// The line is drawn on the home server's Devices row and in the Downloads panel's subtitle, on every layout.
     #[test]
     fn the_line_to_home_is_shown_the_same_way() {
+        let _locale = crate::i18n::lock_locale();
         let mut rt = runtime(|s| { away_state(s, false); s.devices.open = true; });
         assert!(rt.presented("away-line-home").is_some(), "the home server's row carries the line");
         assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Through a relay")).count(), 1, "said once on the row");
@@ -918,6 +948,7 @@ mod tests {
     /// With no home server away, /api/away is not asked for, and a line from before is no longer shown.
     #[test]
     fn no_home_server_away_asks_nothing_of_the_line() {
+        let _locale = crate::i18n::lock_locale();
         let mut rt = runtime(sample);
         assert!(!away_possible(&rt.state));
         assert!(!watch_away(&rt.state));
@@ -941,6 +972,7 @@ mod tests {
     /// A failed or non-list answer drops the line, and an older generation's answer cannot bring it back.
     #[test]
     fn a_failed_away_answer_hides_the_line_and_a_stale_one_cannot_return() {
+        let _locale = crate::i18n::lock_locale();
         let cases: [Result<Value, String>; 2] = [Err("no answer".to_string()), Ok(json!({ "error": "no" }))];
         for bad in cases {
             let mut rt = runtime(sample);
@@ -1008,6 +1040,57 @@ mod i18n_tests {
         let width = if on_tv() { tv_metrics::DOWNLOADS_W } else if forced_phone() { (w - 24.0).clamp(260.0, 460.0) } else { 460.0 };
         el().w_full().h_full().fill(c(CANVAS)).child(el().key("nav-downloads").absolute(20.0, 20.0).size(44.0, 44.0))
             .child(panel(s, width, h))
+    }
+
+    fn show_sources_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let open = s.open.last().expect("an open show");
+        let (w, h) = testkit::sized();
+        el().w_full().h_full().fill(c(CANVAS)).child(crate::ui::show_sources_dialog(s, open, w, h, 0.0))
+    }
+
+    fn open_show(s: &mut State, season_note: Option<Note>, quick_note: Option<Note>) {
+        let card = crate::model::Card { key: "show:1".into(), title: "Show".into(), show: true, tmdb: Some(1), ..Default::default() };
+        s.open = vec![crate::Open { card, page: None, season: 1, downloaded_only: false, guide: Vec::new(), late: false, sources: None, person: None }];
+        s.show_sources_open = true;
+        s.show_season_download_open = season_note.is_some();
+        s.show_season_note = season_note;
+        s.show_quick_note = quick_note;
+    }
+
+    fn note_color(rt: &rune::Runtime<State>, words: &str) -> Option<Color> {
+        rt.elements().into_iter().find(|e| e.text.as_deref() == Some(words)).and_then(|e| e.text_color)
+    }
+
+    /// A save's success or failure colours its note in every language, without recognising any English words.
+    #[test]
+    fn a_save_note_carries_its_tone_into_every_language() {
+        let queued = ["Queued 3 episodes on DESKTOP", "3 episodios en cola en DESKTOP", "3 épisodes en file sur DESKTOP", "3 Folgen in Warteschlange auf DESKTOP", "3 episódios na fila em DESKTOP"];
+        let failed = ["That download couldn't start.", "No se pudo iniciar esa descarga.", "Ce téléchargement n’a pas pu démarrer.",
+            "Dieser Download konnte nicht gestartet werden.", "Não foi possível iniciar esse download."];
+        let one = ["Queued on DESKTOP", "En cola en DESKTOP", "En file sur DESKTOP", "In Warteschlange auf DESKTOP", "Na fila em DESKTOP"];
+        testkit::each_locale(|pref| {
+            let good = testkit::view(|s| {
+                let note = s.saved(&Ok(json!({ "ok": true, "queued": 3 })), "DESKTOP", Some(4));
+                assert_eq!(note.tone, Tone::Good);
+                open_show(s, Some(note), None);
+            }, show_sources_view);
+            let words = testkit::in_language(pref, &queued);
+            assert_eq!(note_color(&good, words), Some(c(0x7BD88F)), "{pref:?}: queued season note {words:?} should be green");
+            let bad = testkit::view(|s| {
+                let note = s.saved(&Err("boom".to_string()), "DESKTOP", Some(4));
+                assert_eq!(note.tone, Tone::Bad);
+                open_show(s, Some(note), None);
+            }, show_sources_view);
+            let words = testkit::in_language(pref, &failed);
+            assert_eq!(note_color(&bad, words), Some(c(0xFF9A8A)), "{pref:?}: failed season note {words:?} should be red");
+            let quick = testkit::view(|s| {
+                let note = s.saved(&Ok(json!({ "ok": true, "queued": 1 })), "DESKTOP", None);
+                assert_eq!(note.tone, Tone::Good);
+                open_show(s, None, Some(note));
+            }, show_sources_view);
+            let words = testkit::in_language(pref, &one);
+            assert_eq!(note_color(&quick, words), Some(c(0x7BD88F)), "{pref:?}: queued quick note {words:?} should be green");
+        });
     }
 
     /// Every language's Downloads panel lays out without overflow or a nameless control, and shows translated words.

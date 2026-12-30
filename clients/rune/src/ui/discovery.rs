@@ -320,7 +320,7 @@ mod i18n_tests {
     /// The free discovery shelves, with nothing added, show translated chrome in every language without overflow.
     #[test]
     fn the_free_discovery_shelves_follow_each_language_and_fit() {
-        let now = ["On now", "En emisión", "À l’antenne", "Jetzt live", "Passando agora"];
+        let now = ["On now", "En directo", "En ce moment", "Jetzt im Programm", "Passando agora"];
         testkit::each_locale(|pref| {
             let rt = testkit::view(|s| s.free = Some(free()), discovery_view);
             assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
