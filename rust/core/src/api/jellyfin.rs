@@ -5,6 +5,7 @@
 
 use super::media_servers::{Catalog, Compat, Connection, Dialect, Kind, Servers};
 use crate::media::MediaFile;
+use crate::messages;
 use crate::Core;
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 pub(super) fn discover() -> (u16, Value) {
     let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
         Ok(socket) => socket,
-        Err(_) => return (500, json!({"error": "Couldn't start Jellyfin discovery."})),
+        Err(_) => return (500, messages::value(messages::JELLYFIN_START_FAILED, "Couldn't start Jellyfin discovery.")),
     };
     if socket.set_broadcast(true).is_err()
         || socket
@@ -28,7 +29,7 @@ pub(super) fn discover() -> (u16, Value) {
     {
         return (
             500,
-            json!({"error": "Couldn't search for Jellyfin servers."}),
+            messages::value(messages::JELLYFIN_SEARCH_FAILED, "Couldn't search for Jellyfin servers."),
         );
     }
     let deadline = Instant::now() + Duration::from_millis(1200);

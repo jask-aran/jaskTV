@@ -36,6 +36,7 @@ pub use handoff::CastItem;
 mod lanpeer;
 mod nearby;
 mod pass;
+pub mod messages;
 pub mod notices;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};

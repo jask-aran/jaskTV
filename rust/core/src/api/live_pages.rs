@@ -15,6 +15,7 @@
 //!
 //! What's on for sport is [`super::whats_on`], the guide's grid [`super::live`].
 use super::*;
+use crate::messages;
 use jasktv_engine::live::{
     channels::{sharpness, Channels, LiveChannel},
     classify::{region_label, Genre},
@@ -1355,7 +1356,7 @@ pub(super) fn set_mytv(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         return (400, json!({ "error": "expected {cards}" }));
     };
     let Some(all) = core.api.whats_on.channels() else {
-        return (503, json!({ "error": "the channels are still being read" }));
+        return (503, messages::value(messages::LIVE_CHANNELS_READING, "the channels are still being read"));
     };
     let of: HashMap<&str, &str> =
         all.channels.iter().flat_map(|c| c.copies.iter().map(|k| (k.as_str(), c.key.as_str()))).collect();

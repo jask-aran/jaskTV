@@ -247,3 +247,11 @@ fn letters_come_out_right() {
     assert_eq!(read::decode(&[b'1', 0, b'\n', 0], "en").as_deref(), Some("1\n"));
     assert_eq!(read::decode("Zażółć".as_bytes(), "pl").as_deref(), Some("Zażółć"));
 }
+
+#[test]
+fn a_subtitle_failure_carries_its_code_beside_its_english_words() {
+    let answer = Fail::Offline.answer();
+    assert_eq!((answer["error"].as_str(), answer["code"].as_str(), answer["why"].as_str()), (Some("Couldn’t reach OpenSubtitles. Check your connection and try again."), Some(crate::messages::SUBTITLES_OFFLINE), Some("offline")));
+    let limited = Fail::Limit(String::new(), false).answer();
+    assert_eq!((limited["code"].as_str(), limited["why"].as_str()), (Some(crate::messages::SUBTITLES_LIMIT_SIGN_IN), Some("limit-sign-in")));
+}

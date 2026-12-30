@@ -7,6 +7,7 @@
 //!  - POST /api/downloads/<id>/<pause|resume|first|remove|retry|send|stop-sending>, `at=server` for one of the server's
 //!  - POST /api/save and /api/save-batch with `to: "server"`: the server fetches it (`save_there`)
 use crate::library::{Item, Library, ServerPlace};
+use crate::messages;
 use crate::Core;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,10 +35,10 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &Query, body: Option<&[
     match (parts, v) {
         ([], None) if query.contains_key("own") => (200, here(core)),
         ([], None) => (200, everywhere(core)),
-        (_, None) => (400, json!({ "error": "expected a body" })),
+        (_, None) => (400, messages::value(messages::API_EXPECTED_BODY, "expected a body")),
         (_, Some(v)) if there => {
             let known = matches!(parts, ["set"] | [_, "pause" | "resume" | "first" | "remove" | "retry"]);
-            if !known || parts.iter().any(|p| !p.bytes().all(|b| b.is_ascii_alphanumeric())) { return (404, json!({ "error": "not found" })); }
+            if !known || parts.iter().any(|p| !p.bytes().all(|b| b.is_ascii_alphanumeric())) { return (404, messages::value(messages::API_NOT_FOUND, "not found")); }
             let done = ask(core, &format!("/api/downloads/{}", parts.join("/")), Some(&v), Duration::from_secs(20));
             // Its list is an old one now.
             forget("server");
@@ -45,10 +46,10 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &Query, body: Option<&[
         }
         (["set"], Some(v)) => told(set(core, &v)),
         ([id, what], Some(v)) => {
-            let Some(l) = &core.library else { return (404, json!({ "error": "This device has no downloads." })) };
+            let Some(l) = &core.library else { return (404, messages::value(messages::DOWNLOADS_NONE, "This device has no downloads.")) };
             told(act(core, l, id, what, &v))
         }
-        _ => (404, json!({ "error": "not found" })),
+        _ => (404, messages::value(messages::API_NOT_FOUND, "not found")),
     }
 }
 
@@ -251,16 +252,16 @@ pub(super) fn save_there(core: &Core, what: &str, body: Option<&[u8]>) -> Answer
     let mut v: Value = body.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
     if let Some(o) = v.as_object_mut() { o.remove("to"); }
     // A server itself, or a page in a browser: its own library is the server's.
-    if !core.link.in_app() { return (200, json!({ "error": "This is the media server." })); }
+    if !core.link.in_app() { return (200, messages::value(messages::DOWNLOADS_SERVER_ONLY, "This is the media server.")); }
     if let Some(id) = v["key"].as_str().and_then(|k| k.strip_prefix("own:")) {
         if let Some(path) = core.media.as_ref().and_then(|m| m.file(id)) {
             let l = core.library.as_ref();
             return match l.and_then(|l| Some((l, l.at(&path)?))) {
                 Some((l, item)) => match l.send(&item, false) { Ok(()) => (200, json!({ "ok": true, "id": item, "sent": true })), Err(e) => (200, json!({ "error": e })) },
-                None => (200, json!({ "error": "Only what zedTV downloaded can be sent to the server." })),
+                None => (200, messages::value(messages::DOWNLOADS_SEND_DOWNLOADED_ONLY, "Only what zedTV downloaded can be sent to the server.")),
             };
         }
-        if !id.starts_with("jf-") { return (200, json!({ "error": "It’s on the server already." })); }
+        if !id.starts_with("jf-") { return (200, messages::value(messages::DOWNLOADS_ON_SERVER, "It’s on the server already.")); }
     }
     let done = ask(core, &format!("/api/{what}"), Some(&v), Duration::from_secs(if what == "save" { 40 } else { 120 }));
     forget("server");

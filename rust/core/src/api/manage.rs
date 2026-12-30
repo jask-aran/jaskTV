@@ -1,6 +1,7 @@
 //! /api/manage: the library's folders, its wrong and missing matches, and what a server keeps and runs. The server's own
 //! page does the same (`Core::admin_action`); this is for an app, which manages its own core or, with `server=1`, the
 //! account's home server. A device paired with a code can't come here (lib.rs).
+use crate::messages;
 use crate::Core;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -45,14 +46,18 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String
         (["trackers"], Some(_)) => {
             let services = core.services.clone();
             std::thread::spawn(move || eprintln!("services: starter sites: {}", services.add_starter_trackers().unwrap_or_else(|e| e)));
-            json!({ "note": "Trying the starter sites. The ones that work appear in a minute or two." })
+            messages::note(messages::MANAGE_STARTER_SITES, "Trying the starter sites. The ones that work appear in a minute or two.")
         }
         (["torrents", on @ ("on" | "off")], Some(_)) => match core.services.turn(crate::services::Kind::Prowlarr, *on == "on") {
             Ok(note) => json!({ "note": note }),
             Err(e) => json!({ "error": e }),
         },
         (["devices", "revoke", id], Some(_)) => {
-            if core.link.revoke_paired(id) { json!({ "note": "It’s off this PC. Others let in with a code need a new one." }) } else { json!({ "error": "That device is gone already." }) }
+            if core.link.revoke_paired(id) {
+                messages::note(messages::MANAGE_DEVICE_REVOKED, "It’s off this PC. Others let in with a code need a new one.")
+            } else {
+                messages::value(messages::MANAGE_DEVICE_GONE, "That device is gone already.")
+            }
         }
         (_, Some(form)) if ACTIONS.contains(&parts) => {
             let form: HashMap<String, String> = form.as_object().into_iter().flatten()
@@ -61,7 +66,7 @@ pub(super) fn answer(core: &Core, parts: &[&str], query: &HashMap<String, String
             if done.is_ok() && parts == ["unmatch"] { core.spawn_scan(); }
             match done { Ok(note) => json!({ "note": note }), Err(e) => json!({ "error": e }) }
         }
-        _ => json!({ "error": "This version can't do that." }),
+        _ => messages::value(messages::MANAGE_UNSUPPORTED, "This version can't do that."),
     }
 }
 
@@ -148,17 +153,21 @@ fn at_the_server(core: &Core, parts: &[&str], query: &HashMap<String, String>, b
     // A match fetches every season of its show. The app itself waits half a minute.
     let within = Duration::from_secs(if body.is_some() { 27 } else { 12 });
     crate::logins::manage(core, &path, body, within)
-        .unwrap_or_else(|| json!({ "error": "The home server didn't answer. It may be off, or need updating.", "away": true }))
+        .unwrap_or_else(|| {
+            let mut answer = messages::value(messages::MANAGE_HOME_UNREACHABLE, "The home server didn't answer. It may be off, or need updating.");
+            answer["away"] = json!(true);
+            answer
+        })
 }
 
 /// TMDB's films or shows by name, to identify a file by hand.
 fn find(core: &Core, query: &HashMap<String, String>) -> Value {
     let show = query.get("show").is_some_and(|s| s == "1");
     let key = core.tmdb_key();
-    if key.is_empty() { return json!({ "error": "Add a TMDB key under Playlists & services first." }); }
+    if key.is_empty() { return messages::value(messages::MANAGE_TMDB_KEY_MISSING, "Add a TMDB key under Playlists & services first."); }
     let q = format!("query={}", crate::search::enc(query.get("q").map_or("", String::as_str)));
     let found: Option<Value> = core.meta.tmdb(if show { "search/tv" } else { "search/movie" }, &q, &key).and_then(|b| serde_json::from_slice(&b).ok());
-    let Some(found) = found else { return json!({ "error": "TMDB didn't answer. Try again in a moment." }) };
+    let Some(found) = found else { return messages::value(messages::MANAGE_TMDB_UNREACHABLE, "TMDB didn't answer. Try again in a moment.") };
     let list: Vec<Value> = found["results"].as_array().into_iter().flatten().take(12).map(|v| json!({
         "tmdb": format!("{}/{}", if show { "tv" } else { "movie" }, v["id"]), "title": v["title"].as_str().or(v["name"].as_str()),
         "year": v["release_date"].as_str().or(v["first_air_date"].as_str()).and_then(|d| d.get(..4)),
@@ -174,7 +183,7 @@ fn folders(path: &str) -> Value {
         return json!({ "path": "", "up": null, "folders": places().iter().map(|p| row(p)).collect::<Vec<_>>() });
     }
     let at = Path::new(path);
-    if !at.is_absolute() { return json!({ "error": "Type the whole address, from the drive or the first / on." }); }
+    if !at.is_absolute() { return messages::value(messages::MANAGE_FOLDER_RELATIVE, "Type the whole address, from the drive or the first / on."); }
     let read = match std::fs::read_dir(at) {
         Ok(r) => r,
         Err(e) => return json!({ "error": match e.kind() {

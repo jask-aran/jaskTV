@@ -3,6 +3,7 @@
 //!
 //! The page has a server of its own, open only while the form is, at an address nobody can guess. All it can do is add one
 //! source, and it shows nothing of what is here.
+use crate::messages;
 use crate::Core;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -36,7 +37,7 @@ impl PhoneForm {
             "close" => *at = None,
             _ => {
                 if at.as_ref().is_none_or(|o| o.shut.load(Ordering::Acquire) && o.added.lock().unwrap().is_none()) { *at = open(core.clone(), crate::lan_ip()); }
-                if at.is_none() { return (500, json!({ "error": "This TV couldn’t open its page." })); }
+                if at.is_none() { return (500, messages::value(messages::PHONE_FORM_COULDNT_OPEN, "This TV couldn’t open its page.")); }
             }
         }
         let Some(o) = at.as_ref() else { return (200, json!({ "open": false })) };
@@ -84,9 +85,14 @@ fn answer(core: &Weak<Core>, mut request: Request, path: &str) -> Option<Value> 
             let mut sent = Vec::new();
             let read = request.as_reader().take(8192).read_to_end(&mut sent);
             let sent = read.ok().and_then(|_| serde_json::from_slice::<Value>(&sent).ok());
-            let (code, v) = match (sent, core.upgrade()) { (Some(v), Some(core)) => add(&core, v), _ => (400, json!({ "error": "That didn’t arrive. Try again." })) };
+            let (code, v) = match (sent, core.upgrade()) { (Some(v), Some(core)) => add(&core, v), _ => (400, messages::value(messages::PHONE_FORM_NOT_RECEIVED, "That didn’t arrive. Try again.")) };
             let ok = code == 200 && v["error"].is_null();
-            let said = if ok { json!({ "ok": true }) } else { json!({ "error": v["error"].as_str().unwrap_or("That didn’t work. Try again.") }) };
+            let said = if ok {
+                json!({ "ok": true })
+            } else {
+                let code = v["code"].as_str().unwrap_or(messages::PHONE_FORM_FAILED);
+                messages::value(code, v["error"].as_str().unwrap_or("That didn’t work. Try again."))
+            };
             say(request, if ok { 200 } else { 400 }, "application/json", said.to_string());
             ok.then_some(v)
         }
@@ -114,13 +120,13 @@ fn add(core: &Core, mut v: Value) -> (u16, Value) {
             // The person's own MDBList key, saved like the settings page does.
             if kind == "mdblist" {
                 let key = v["key"].as_str().map(str::trim).unwrap_or("");
-                if key.is_empty() { return (400, json!({ "error": "Paste your MDBList key." })); }
+                if key.is_empty() { return (400, messages::value(messages::PHONE_FORM_MDBLIST_KEY, "Paste your MDBList key.")); }
                 return match core.link.put_record("st", "mdblistKey", json!(key)) {
                     Ok(()) => (200, json!({ "what": "mdblist" })),
                     Err(e) => (400, json!({ "error": e })),
                 };
             }
-            return (400, json!({ "error": "That didn’t arrive. Try again." }));
+            return (400, messages::value(messages::PHONE_FORM_NOT_RECEIVED, "That didn’t arrive. Try again."));
         }
     };
     let what = match kind.as_str() { "addon" | "jellyfin" | "emby" | "silo" | "plex" => kind.as_str(), _ => "playlist" };

@@ -6,6 +6,7 @@ mod silo;
 use super::{owned_files_changed, same_media_files};
 use crate::link::Link;
 use crate::media::MediaFile;
+use crate::messages;
 use crate::Core;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -592,7 +593,7 @@ impl Servers {
             };
         }
         let Some(adapter) = self.adapter(kind) else {
-            return (404, json!({ "error": "Unknown media server." }));
+            return (404, messages::value(messages::MEDIA_SERVER_UNKNOWN, "Unknown media server."));
         };
         let _action = self.actions.lock().unwrap();
         let (code, mut value) = adapter.action(core, action, body);

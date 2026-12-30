@@ -4,6 +4,7 @@
 //! When: at the minute it airs where AniList has it; else the evening of its air date; at once when the catalogue on disk
 //! has it already. The playlist's provider is never asked.
 use super::*;
+use crate::messages;
 use crate::notices::{self, Entry, Plan};
 
 /// Shows looked up for one person, and how long after the last episode someone still counts as watching.
@@ -85,27 +86,35 @@ impl Api {
 /// `next`: AniList's, {at (unix seconds), episode, season, number}.
 fn coming(tmdb: i64, name: &str, details: &Value, next: &Value, here: impl Fn(i64, i64) -> bool, now: i64) -> Option<Entry> {
     let name = if name.is_empty() { details["name"].as_str()? } else { name };
-    let entry = |what: String, at: i64, day: Option<String>, text: String| {
+    let entry = |what: String, at: i64, day: Option<String>, text: String, key: &str, args: [(&str, String); 2]| {
         let last = day.as_deref().and_then(noon).unwrap_or(at).max(at);
         (last < now + AHEAD).then(|| Entry {
-            id: format!("episode|{tmdb}|{what}"), kind: "episode".into(), at, day, until: last + 2 * DAY_MS, title: name.into(), text, open: format!("show/{tmdb}/{}", crate::search::enc(name)),
+            id: format!("episode|{tmdb}|{what}"), kind: "episode".into(), at, day, until: last + 2 * DAY_MS, title: name.into(), text,
+            key: messages::key(key), args: args.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            open: format!("show/{tmdb}/{}", crate::search::enc(name)),
         })
     };
     if let Some(at) = next["at"].as_i64().map(|s| s * 1000).filter(|at| *at > now - DAY_MS) {
         return match (next["season"].as_i64(), next["number"].as_i64()) {
-            (Some(s), Some(n)) => entry(format!("{s}|{n}"), at, None, format!("S{s} E{n} is out")),
-            _ => { let n = next["episode"].as_i64()?; entry(format!("a|{n}"), at, None, format!("Episode {n} is out")) }
+            (Some(s), Some(n)) => entry(format!("{s}|{n}"), at, None, format!("S{s} E{n} is out"), messages::NOTICE_EPISODE_OUT, [("s", s.to_string()), ("n", n.to_string())]),
+            _ => {
+                let n = next["episode"].as_i64()?;
+                entry(format!("a|{n}"), at, None, format!("Episode {n} is out"), messages::NOTICE_EPISODE_GENERIC_OUT, [("s", String::new()), ("n", n.to_string())])
+            }
         };
     }
     // Aired since TMDB's answer was kept, or the day it airs: the last one counts for a day too.
     let of = |e: &Value| Some((e["season_number"].as_i64().filter(|s| *s > 0)?, e["episode_number"].as_i64()?, e["air_date"].as_str().filter(|d| noon(d).is_some())?.to_string()));
     let found = [&details["last_episode_to_air"], &details["next_episode_to_air"]].into_iter().filter_map(of).find(|(_, _, day)| noon(day).unwrap_or(0) > now - DAY_MS);
     let (s, n, day) = found?;
-    if here(s, n) { return entry(format!("{s}|{n}"), noon(&day)?.min(now), None, format!("S{s} E{n} is ready to watch")); }
+    if here(s, n) {
+        return entry(format!("{s}|{n}"), noon(&day)?.min(now), None, format!("S{s} E{n} is ready to watch"), messages::NOTICE_EPISODE_READY,
+            [("s", s.to_string()), ("n", n.to_string())]);
+    }
     // An evening in America is the next morning in Europe: not said before it can have been shown.
     let american = details["origin_country"].as_array().into_iter().flatten().any(|c| matches!(c.as_str(), Some("US" | "CA" | "MX" | "BR" | "AR" | "CO" | "CL")));
     let at = noon(&day)? + if american { 14 * 3_600_000 } else { 0 };
-    entry(format!("{s}|{n}"), at, Some(day), format!("New episode, S{s} E{n}"))
+    entry(format!("{s}|{n}"), at, Some(day), format!("New episode, S{s} E{n}"), messages::NOTICE_NEW_EPISODE, [("s", s.to_string()), ("n", n.to_string())])
 }
 
 /// Noon of a day ("2026-12-31") in UTC, in milliseconds.
@@ -146,5 +155,19 @@ mod tests {
         assert_eq!(coming(9, "", &at("2027-06-01"), &Value::Null, |_, _| false, NOW), None);
         assert_eq!(coming(9, "", &json!({ "name": "A Show", "last_episode_to_air": at("")["last_episode_to_air"], "next_episode_to_air": null }), &Value::Null, |_, _| true, NOW), None);
         assert!(coming(9, "", &at("2027-01-02"), &Value::Null, |_, _| false, NOW).is_some());
+    }
+
+    #[test]
+    fn an_episode_notice_carries_its_key_and_numbers_for_translation() {
+        let show = json!({ "name": "A Show", "origin_country": ["GB"], "next_episode_to_air": { "season_number": 2, "episode_number": 5, "air_date": "2026-12-31" } });
+        let e = coming(9, "", &show, &Value::Null, |_, _| false, NOW).unwrap();
+        let words = (e.key.as_str(), e.args.get("s").map(String::as_str), e.args.get("n").map(String::as_str), e.text.as_str());
+        assert_eq!(words, ("core.notice.new_episode", Some("2"), Some("5"), "New episode, S2 E5"));
+        let ready = coming(9, "", &show, &Value::Null, |s, n| (s, n) == (2, 5), NOW).unwrap();
+        assert_eq!((ready.key.as_str(), ready.args.get("s").map(String::as_str), ready.text.as_str()), ("core.notice.episode_ready", Some("2"), "S2 E5 is ready to watch"));
+        let out = coming(9, "", &show, &json!({ "at": (NOW + 5000) / 1000, "season": 2, "number": 5 }), |_, _| false, NOW).unwrap();
+        assert_eq!((out.key.as_str(), out.args.get("n").map(String::as_str), out.text.as_str()), ("core.notice.episode_out", Some("5"), "S2 E5 is out"));
+        let exact = coming(9, "", &show, &json!({ "at": (NOW + 5000) / 1000, "episode": 17 }), |_, _| false, NOW).unwrap();
+        assert_eq!((exact.key.as_str(), exact.args.get("n").map(String::as_str), exact.text.as_str()), ("core.notice.episode_generic_out", Some("17"), "Episode 17 is out"));
     }
 }

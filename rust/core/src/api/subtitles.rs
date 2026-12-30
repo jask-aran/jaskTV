@@ -20,6 +20,7 @@
 //! The setting "openSubtitles" ({on, languages, prefer, username, password}) is the account's, like a playlist's login.
 
 use super::*;
+use crate::messages;
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -93,8 +94,25 @@ impl Fail {
             Fail::Broken => "There’s nothing to show in those. Pick others.".into(),
         }
     }
+    fn code(&self) -> &'static str {
+        match self {
+            Fail::Off => messages::SUBTITLES_OFF,
+            Fail::NoKey => messages::SUBTITLES_NO_KEY,
+            Fail::Offline => messages::SUBTITLES_OFFLINE,
+            Fail::Busy => messages::SUBTITLES_BUSY,
+            Fail::Limit(_, true) => messages::SUBTITLES_LIMIT,
+            Fail::Limit(_, false) => messages::SUBTITLES_LIMIT_SIGN_IN,
+            Fail::SignIn => messages::SUBTITLES_SIGN_IN,
+            Fail::Key => messages::SUBTITLES_KEY,
+            Fail::Gone => messages::SUBTITLES_GONE,
+            Fail::Letters => messages::SUBTITLES_LETTERS,
+            Fail::Broken => messages::SUBTITLES_BROKEN,
+        }
+    }
     fn answer(&self) -> Value {
-        json!({ "error": self.words(), "why": self.why() })
+        let mut answer = messages::value(self.code(), self.words());
+        answer["why"] = json!(self.why());
+        answer
     }
 }
 
@@ -556,7 +574,11 @@ impl Subtitles {
             "sign-in" => {
                 let text = |k: &str| v[k].as_str().unwrap_or("");
                 let to = Account { on: true, username: text("username").trim().into(), password: text("password").into(), ..account };
-                if !to.signed() { return Some(json!({ "error": "Type your OpenSubtitles username and password.", "why": "sign-in" })); }
+                if !to.signed() {
+                    let mut answer = messages::value(messages::SUBTITLES_SIGN_IN_REQUIRED, "Type your OpenSubtitles username and password.");
+                    answer["why"] = json!("sign-in");
+                    return Some(answer);
+                }
                 // Asked for by hand: it may have been put right there.
                 *self.refused.lock().unwrap() = None;
                 match if self.key.is_empty() { Err(Fail::NoKey) } else { self.token(&to) } {
@@ -631,7 +653,7 @@ impl Api {
         static ASKING: crate::library::Room = crate::library::Room::new(8);
         crate::library::in_room(&ASKING, request, move |request| {
             let found = core.and_then(|core| core.api.subtitles.answer(&core, &what, &query, (!body.is_empty()).then_some(&body[..])));
-            let (code, body) = found.map_or_else(|| (404, json!({ "error": "no such API" })), |v| (200, v));
+            let (code, body) = found.map_or_else(|| (404, messages::value(messages::API_NO_SUCH_API, "no such API")), |v| (200, v));
             let mut reply = tiny_http::Response::from_string(body.to_string()).with_status_code(code);
             for (name, value) in [("Content-Type", "application/json; charset=utf-8"), ("Access-Control-Allow-Origin", "*")] {
                 reply = reply.with_header(tiny_http::Header::from_bytes(name, value).unwrap());

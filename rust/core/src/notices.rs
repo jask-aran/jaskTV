@@ -6,6 +6,7 @@
 //! A game can be moved. A few times a day the phone has [`refresh`] read the schedules again, which needs no core either: it
 //! asks the sports sources for the teams and games in the file, and never the playlist's provider.
 use crate::api::whats_on::{download_all, kept, modified, save};
+use crate::messages;
 use crate::reminders::Reminder;
 use crate::search::enc;
 use jasktv_engine::live::events::{sport_by_key, SportEvent, DAY, HOUR, MINUTE};
@@ -38,6 +39,10 @@ pub struct Entry {
     pub until: i64,
     pub title: String,
     pub text: String,
+    /// The catalogue key (with `core.`) for `text` and its named arguments, so a phone can say it in its own language;
+    /// `title` and `text` stay as English for readers that predate this.
+    pub key: String,
+    pub args: BTreeMap<String, String>,
     /// The page it opens.
     pub open: String,
 }
@@ -200,14 +205,16 @@ fn entries(plan: &Plan, events: &[SportEvent], now: i64) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     let game = |id: &str, title: &str, at: i64| Entry {
         id: format!("game|{id}"), kind: "game".into(), at, day: None, until: at + 2 * HOUR,
-        title: title.into(), text: "Starting now".into(), open: format!("game/{}", enc(id)),
+        title: title.into(), text: "Starting now".into(), key: messages::key(messages::NOTICE_STARTING), args: BTreeMap::new(),
+        open: format!("game/{}", enc(id)),
     };
     for r in &plan.reminders {
         if is_programme(&r.id) {
             if !plan.wants.programmes { continue; }
             out.push(Entry {
                 id: format!("programme|{}", r.id), kind: "programme".into(), at: r.at, day: None, until: r.at + 30 * MINUTE,
-                title: r.title.clone(), text: "Starting now".into(), open: format!("channel/{}/{}", r.keys.first().map(|k| enc(k)).unwrap_or_default(), enc(&r.title)),
+                title: r.title.clone(), text: "Starting now".into(), key: messages::key(messages::NOTICE_STARTING), args: BTreeMap::new(),
+                open: format!("channel/{}/{}", r.keys.first().map(|k| enc(k)).unwrap_or_default(), enc(&r.title)),
             });
         } else if plan.wants.games {
             // As its schedule has it now. A start that only gives the day says nothing of the hour.
