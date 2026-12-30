@@ -322,6 +322,21 @@ enum Me {
     Guest(GuestState),
 }
 
+impl GuestState {
+    /// Drops everything kept from a room that is no longer joined, so no stale view, chat or clock sync stays visible.
+    fn clear_room(&mut self) {
+        self.view = None;
+        self.chat.clear();
+        self.reaction = None;
+        self.follower = Follower::new();
+        self.pending_secret = None;
+        self.pending_ask = None;
+        self.early = None;
+        self.conn = None;
+        self.tx = None;
+    }
+}
+
 struct Shared {
     me: Me,
     rev: u64,
@@ -336,6 +351,10 @@ struct Node {
     offset: AtomicI64,
     #[cfg(test)]
     join_hook: Mutex<Option<Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>>>,
+    #[cfg(test)]
+    fail_auth: AtomicBool,
+    #[cfg(test)]
+    fail_hello: AtomicBool,
 }
 
 struct AnswerPlan {
@@ -371,6 +390,10 @@ impl Node {
             offset: AtomicI64::new(0),
             #[cfg(test)]
             join_hook: Mutex::new(None),
+            #[cfg(test)]
+            fail_auth: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_hello: AtomicBool::new(false),
         });
         node.start_accept();
         node
@@ -406,6 +429,10 @@ impl Node {
             offset: AtomicI64::new(0),
             #[cfg(test)]
             join_hook: Mutex::new(None),
+            #[cfg(test)]
+            fail_auth: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_hello: AtomicBool::new(false),
         })
     }
 
@@ -438,14 +465,7 @@ impl Node {
             match &mut s.me {
                 Me::Guest(g) => {
                     g.status = GuestStatus::Ended;
-                    g.view = None;
-                    g.chat.clear();
-                    g.reaction = None;
-                    g.pending_secret = None;
-                    g.pending_ask = None;
-                    g.early = None;
-                    g.conn = None;
-                    g.tx = None;
+                    g.clear_room();
                     g.rejoining = false;
                     true
                 }
@@ -474,7 +494,7 @@ impl Node {
         match &s.me {
             Me::Host(h) => {
                 let view = (!h.ended).then(|| h.room.view());
-                let mut knocks: Vec<&Knock> = h.pending.values().collect();
+                let mut knocks: Vec<&Knock> = h.pending.values().filter(|k| k.at.elapsed() < KEEP_PENDING).collect();
                 knocks.sort_by(|a, b| a.ask.cmp(&b.ask));
                 let knocks: Vec<Value> = knocks.iter().map(|k| json!({
                     "ask": k.ask.clone(), "from": { "user": k.user.clone(), "name": k.name.clone() }, "device": k.device.clone(),
@@ -486,11 +506,12 @@ impl Node {
                 })
             }
             Me::Guest(g) => {
-                let wanted = g.follower.wanted(clock(), 0).map(|(playing, at)| json!({ "playing": playing, "atMs": at }));
+                let in_room = matches!(g.status, GuestStatus::Joined | GuestStatus::Reconnecting);
+                let wanted = in_room.then(|| g.follower.wanted(clock(), 0).map(|(playing, at)| json!({ "playing": playing, "atMs": at }))).flatten();
                 let open = matches!(g.status, GuestStatus::Waiting | GuestStatus::Connecting | GuestStatus::Joined | GuestStatus::Reconnecting);
                 json!({
                     "open": open, "ended": g.status == GuestStatus::Ended, "role": "guest", "you": g.id.clone(), "code": g.code.clone(),
-                    "state": g.status.name(), "view": if g.status == GuestStatus::Ended { None } else { g.view.clone() },
+                    "state": g.status.name(), "view": if in_room { g.view.clone() } else { None },
                     "sync": wanted, "chat": g.chat.clone(), "reaction": g.reaction.clone(), "refusal": g.refusal.clone(),
                     "error": g.error.clone(), "rev": s.rev,
                 })
@@ -595,6 +616,7 @@ impl Node {
                 None => {
                     g.status = GuestStatus::Refused;
                     g.error = Some("The host didn't let you in.".into());
+                    g.clear_room();
                     Go::Refused
                 }
                 Some(text) => match serde_json::from_str::<Reply>(text) {
@@ -606,6 +628,7 @@ impl Node {
                     _ => {
                         g.status = GuestStatus::Failed;
                         g.error = Some("The host's answer was unreadable.".into());
+                        g.clear_room();
                         Go::Failed
                     }
                 },
@@ -677,14 +700,7 @@ impl Node {
             if g.status == GuestStatus::Reconnecting {
                 g.status = GuestStatus::Failed;
                 g.error = Some(why.into());
-                g.view = None;
-                g.chat.clear();
-                g.reaction = None;
-                g.pending_secret = None;
-                g.pending_ask = None;
-                g.early = None;
-                g.conn = None;
-                g.tx = None;
+                g.clear_room();
                 g.rejoining = false;
                 self.bump_locked(&mut s);
                 self.net.signal_close();
@@ -763,6 +779,8 @@ impl Node {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Me::Guest(g) = &mut s.me {
                 if matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) { false } else {
+                    g.conn = None;
+                    g.tx = None;
                     g.status = GuestStatus::Reconnecting;
                     g.error = Some(why.into());
                     self.bump_locked(&mut s);
@@ -774,10 +792,14 @@ impl Node {
     }
 
     fn plan_answer(&self, ask: &str, allow: bool) -> Result<AnswerPlan, Fail> {
-        let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let Me::Host(h) = &s.me else { return Err(Fail::forbidden("Only the host answers a knock.")); };
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host answers a knock.")); };
         if h.ended { return Err(Fail::conflict("The room has ended.")); }
         let Some(k) = h.pending.get(ask) else { return Err(Fail::not_found("That request has gone.")); };
+        if k.at.elapsed() >= KEEP_PENDING {
+            h.pending.remove(ask);
+            return Err(Fail::not_found("That request has gone."));
+        }
         if !allow { return Ok(AnswerPlan { ask: ask.into(), reply: None, admission: None }); }
         let secret = jasktv_engine::random_hex(24);
         let reply = Reply { addr: self.net.addr.clone(), secret: secret.clone() };
@@ -1028,7 +1050,7 @@ impl Node {
 
     fn guest_down(&self, down: Down, pings: &Arc<Mutex<HashMap<u64, i64>>>) -> bool {
         let mut ended = false;
-        let quiet = matches!(&down, Down::Pong { .. });
+        let mut visible = !matches!(&down, Down::Pong { .. });
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Me::Guest(g) = &mut s.me {
             match down {
@@ -1054,36 +1076,32 @@ impl Node {
                 }
                 Down::Pong { n, host_ms } => {
                     let sent = pings.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
-                    if let Some(sent) = sent { g.follower.pong(n, sent, clock(), host_ms); }
+                    if let Some(sent) = sent {
+                        let now = clock();
+                        let before = g.follower.wanted(now, 0);
+                        g.follower.pong(n, sent, now, host_ms);
+                        // A new clock estimate changes where the room wants the player, so wake long polls.
+                        if g.follower.wanted(now, 0) != before { visible = true; }
+                    }
                 }
                 Down::No { why } => {
                     g.follower.refused();
                     g.refusal = Some(match why { No::Full => "full", No::HostOnly => "host_only", No::Ended => "ended", No::Bad => "bad" }.into());
                     if matches!(why, No::Full | No::Ended) {
                         g.status = if matches!(why, No::Full) { GuestStatus::Refused } else { GuestStatus::Ended };
-                        if matches!(why, No::Ended) {
-                            g.view = None;
-                            g.chat.clear();
-                            g.reaction = None;
-                            g.follower = Follower::new();
-                        }
+                        g.clear_room();
                     }
                 }
                 Down::End => {
                     g.status = GuestStatus::Ended;
-                    g.view = None;
-                    g.chat.clear();
-                    g.reaction = None;
-                    g.follower = Follower::new();
                     g.refusal = None;
                     g.error = None;
-                    g.conn = None;
-                    g.tx = None;
+                    g.clear_room();
                     ended = true;
                 }
             }
         }
-        if !quiet { self.bump_locked(&mut s); }
+        if visible { self.bump_locked(&mut s); }
         ended
     }
 
@@ -1115,8 +1133,17 @@ async fn guest_dial(node: Arc<Node>, addr: EndpointAddr, guest_secret: String, r
     };
     let auth = Auth { guest: guest_secret, reply: reply_secret, id };
     let auth_bytes = frame_bytes(&auth);
-    if !matches!(tokio::time::timeout(WITHIN, write_frame(&mut send, &auth_bytes)).await, Ok(Ok(()))) {
+    let wrote = matches!(tokio::time::timeout(WITHIN, write_frame(&mut send, &auth_bytes)).await, Ok(Ok(())));
+    let auth_ok = {
+        #[cfg(test)]
+        let forced = node.fail_auth.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let forced = false;
+        wrote && !forced
+    };
+    if !auth_ok {
         let _ = conn.close(1u8.into(), b"handshake");
+        node.fail_guest("Couldn't send the room handshake.");
         return;
     }
     let ack = match tokio::time::timeout(WITHIN, read_frame(&mut recv, HELLO_MOST)).await {
@@ -1152,8 +1179,17 @@ async fn guest_dial(node: Arc<Node>, addr: EndpointAddr, guest_secret: String, r
         node.bump_locked(&mut s);
         token
     };
-    if tx.send(frame_bytes(&Up::Hello { name, device })).is_err() {
+    let queued = tx.send(frame_bytes(&Up::Hello { name, device })).is_ok();
+    let hello_sent = {
+        #[cfg(test)]
+        let forced = node.fail_hello.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let forced = false;
+        queued && !forced
+    };
+    if !hello_sent {
         let _ = conn.close(1u8.into(), b"gone");
+        node.fail_guest("Couldn't say hello to the host.");
         return;
     }
     let pings = Arc::new(Mutex::new(HashMap::new()));
@@ -1162,10 +1198,10 @@ async fn guest_dial(node: Arc<Node>, addr: EndpointAddr, guest_secret: String, r
     let ping_task = node.net.handle.spawn(async move {
         let mut n = 0u64;
         loop {
-            tokio::time::sleep(PING_EVERY).await;
             n += 1;
             ping_pings.lock().unwrap_or_else(|e| e.into_inner()).insert(n, clock());
             if ping_tx.send(frame_bytes(&Up::Ping { n })).is_err() { break; }
+            tokio::time::sleep(PING_EVERY).await;
         }
     });
     let mut ended = false;
@@ -1611,6 +1647,7 @@ where
     let reply = plan.reply.clone();
     if let Err(e) = push(&plan.ask, reply.as_deref()) {
         node.unreserve_answer(&plan);
+        if e.status == 404 { node.finish_answer(plan); }
         return Err(e);
     }
     node.finish_answer(plan);
@@ -1734,6 +1771,31 @@ mod tests {
         members.iter().find(|m| m["name"] == name).cloned()
     }
 
+    fn playing_media() -> Value {
+        json!({ "kind": "movie", "ids": [["tmdb", "123"]], "title": "Film", "runtimeMs": 600_000 })
+    }
+
+    fn view_with_playback() -> View {
+        let media = Media {
+            kind: super::super::state::Kind::Movie, ids: vec![("tmdb".into(), "123".into())], title: "Film".into(),
+            year: None, season: None, episode: None, runtime_ms: 600_000, channel: None,
+        };
+        View {
+            id: "room".into(), title: "Film".into(), code: CODE.into(),
+            members: vec![Member { id: "host".into(), name: "Host".into(), host: true, here: true, has: Has::None, device: "pc".into() }],
+            playback: super::super::state::Playback {
+                media: Some(media), playing: true, at_ms: 0, host_ms: 0, seq: 1, by: "host".into(),
+                what: super::super::state::What::Started,
+            },
+            host_only: false, sharing: super::super::state::Sharing::default(), seq: 1,
+        }
+    }
+
+    fn follower_is_kept(node: &Arc<Node>) -> bool {
+        let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+        match &s.me { Me::Guest(g) => g.follower.wanted(clock(), 0).is_some(), _ => false }
+    }
+
     fn probe(node: &Arc<Node>, addr: EndpointAddr, auth: Value) -> Option<bool> {
         let end = node.net.end.clone();
         node.net.run(async move {
@@ -1835,7 +1897,21 @@ mod tests {
         assert_ne!(before, local, "the host assigns the seat, not the guest's hello");
         let h2 = h.clone();
         let weak_g = Arc::downgrade(&g);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_hook = gate.clone();
         g.set_join_hook(hook(move |code: &str, hello: &str| {
+            // Hold the rejoin answer until the test has seen the guest drop, so the old state can't pass for a rejoin.
+            {
+                let (lock, cv) = &*gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !*open {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return Err(Fail::server("the test gate timed out")); }
+                    let (guard, _) = cv.wait_timeout(open, left).unwrap_or_else(|e| e.into_inner());
+                    open = guard;
+                }
+            }
             let g2 = weak_g.upgrade().ok_or_else(|| Fail::server("gone"))?;
             let hello_v: Value = serde_json::from_str(hello).map_err(|_| Fail::bad("bad hello"))?;
             let user = hello_v["id"].as_str().unwrap_or("").to_string();
@@ -1851,6 +1927,15 @@ mod tests {
             Ok(ask)
         }));
         g.disconnect();
+        wait_for(&g, "the guest notices the drop", |s| s["state"] == "reconnecting");
+        wait_for(&h, "the host marks the seat away", |s| {
+            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m.iter().any(|x| x["name"] == "Cy" && x["here"] == false))
+        });
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
         wait_for(&g, "the guest comes back by itself", |s| s["state"] == "joined");
         wait_for(&h, "host sees the same seat here again", |s| {
             s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m.iter().all(|x| x["here"] == true))
@@ -1868,9 +1953,18 @@ mod tests {
         let h = host();
         let g = guest("g0000007", "Cy");
         joined(&h, &g, "ask-7", "Cy");
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "the guest is playing and synced", |s| !s["sync"].is_null() && !s["view"].is_null());
+        g.chat("old words").unwrap();
+        wait_for(&g, "the guest has chat", |s| s["chat"].as_array().is_some_and(|c| c.len() == 1));
         g.set_join_hook(hook(|_: &str, _: &str| Err(Fail::not_found("That room has ended."))));
         g.disconnect();
         wait_for(&g, "the guest gives up and says why", |s| s["state"] == "failed" && s["open"] == false && s["error"] == "That room has ended.");
+        let gone = g.snapshot();
+        assert!(gone["view"].is_null(), "a failed rejoin keeps no room view");
+        assert!(gone["sync"].is_null(), "a failed rejoin keeps no clock sync");
+        assert_eq!(gone["chat"].as_array().map_or(1, |c| c.len()), 0, "a failed rejoin keeps no chat");
+        assert!(!follower_is_kept(&g), "the follower itself is cleared, not only hidden");
         wait_stopped(&g);
         g.set_join_hook(None);
         g.shutdown_for_test();
@@ -1992,5 +2086,218 @@ mod tests {
         nine.shutdown_for_test();
         for g in all { g.shutdown_for_test(); }
         h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_failed_auth_write_sends_the_guest_back_to_rejoin_not_forever_connecting() {
+        let h = host();
+        let g = guest("g0000011", "Ada");
+        g.fail_auth.store(true, Ordering::SeqCst);
+        g.set_join_hook(hook(|_: &str, _: &str| Err(Fail::not_found("That room has ended."))));
+        knock(&h, &g, "ask-11", "Ada");
+        let reply = reply_frame(&h, "ask-11");
+        answer(&g, "ask-11", &reply, false);
+        wait_for(&g, "the guest fails and closes after the bad handshake", |s| {
+            s["state"] == "failed" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
+        });
+        wait_stopped(&g);
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_hello_that_cannot_be_sent_clears_the_connection_and_rejoins() {
+        let h = host();
+        let g = guest("g0000012", "Ada");
+        g.fail_hello.store(true, Ordering::SeqCst);
+        g.set_join_hook(hook(|_: &str, _: &str| Err(Fail::not_found("That room has ended."))));
+        knock(&h, &g, "ask-12", "Ada");
+        let reply = reply_frame(&h, "ask-12");
+        answer(&g, "ask-12", &reply, false);
+        wait_for(&g, "the guest fails and closes after the unsent hello", |s| {
+            s["state"] == "failed" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
+        });
+        let stored = {
+            let s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match &s.me { Me::Guest(gs) => gs.conn.is_some() || gs.tx.is_some(), _ => true }
+        };
+        assert!(!stored, "a failed hello leaves no connection or sender behind");
+        wait_stopped(&g);
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_learns_the_hosts_clock_soon_after_joining() {
+        let h = host();
+        let g = guest("g0000013", "Ada");
+        joined(&h, &g, "ask-13", "Ada");
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        loop {
+            let snap = g.snapshot();
+            if !snap["sync"].is_null() { break; }
+            assert!(Instant::now() < deadline, "the guest waited for its first clock sync; state {snap}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_pong_that_sets_the_clock_wakes_the_long_poll() {
+        let g = guest("g0000014", "Ada");
+        let pings = Arc::new(Mutex::new(HashMap::new()));
+        g.guest_down(Down::View(view_with_playback()), &pings);
+        let since = g.snapshot()["rev"].as_u64().unwrap();
+        assert!(g.snapshot()["sync"].is_null(), "no sync before a pong");
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock() - 4);
+        g.guest_down(Down::Pong { n: 1, host_ms: 5_000 }, &pings);
+        let snap = g.snapshot_for_wait(since, Instant::now() + Duration::from_millis(50)).unwrap();
+        assert_ne!(snap["rev"].as_u64(), Some(since), "a pong that sets the clock bumps rev");
+        assert!(!snap["sync"].is_null(), "the long poll returns the new sync");
+        let before = snap["rev"].as_u64().unwrap();
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(2, clock() - 4);
+        g.guest_down(Down::Pong { n: 2, host_ms: 9_000 }, &pings);
+        let snap = g.snapshot_for_wait(before, Instant::now() + Duration::from_millis(50)).unwrap();
+        assert_ne!(snap["rev"].as_u64(), Some(before), "a pong that moves the clock bumps rev");
+        g.shutdown_for_test();
+    }
+
+    #[test]
+    fn an_expired_knock_disappears_and_cannot_be_answered() {
+        let h = host();
+        let g = guest("g0000015", "Ada");
+        knock(&h, &g, "ask-old", "Ada");
+        {
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &mut s.me else { panic!("expected host") };
+            let k = host.pending.get_mut("ask-old").unwrap();
+            k.at = Instant::now().checked_sub(KEEP_PENDING + Duration::from_secs(1)).unwrap();
+        }
+        assert_eq!(h.snapshot()["knocks"].as_array().unwrap().len(), 0, "an expired knock is not listed");
+        let err = h.plan_answer("ask-old", true).unwrap_err();
+        assert_eq!(err.status, 404, "an expired knock cannot be answered");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn an_answer_the_server_no_longer_knows_is_forgotten() {
+        let h = host();
+        let g = guest("g0000016", "Ada");
+        knock(&h, &g, "ask-16", "Ada");
+        let err = answer_knock_with(&h, "ask-16", true, |_, _| Err(Fail::not_found("That request has gone."))).unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(h.snapshot()["knocks"].as_array().unwrap().len(), 0, "a gone knock is removed");
+        let left = {
+            let s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match &s.me { Me::Host(host) => !host.admissions.is_empty(), _ => true }
+        };
+        assert!(!left, "the answer's admission is unreserved too");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_refused_on_rejoin_keeps_nothing_of_the_old_room() {
+        let h = host();
+        let g = guest("g0000017", "Dee");
+        joined(&h, &g, "ask-17", "Dee");
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "the guest is playing and synced", |s| !s["sync"].is_null() && !s["view"].is_null());
+        g.chat("old words").unwrap();
+        wait_for(&g, "the guest has chat", |s| s["chat"].as_array().is_some_and(|c| c.len() == 1));
+        let weak_g = Arc::downgrade(&g);
+        g.set_join_hook(hook(move |_: &str, _: &str| {
+            let g2 = weak_g.upgrade().ok_or_else(|| Fail::server("gone"))?;
+            let ans = json!({ "t": "room", "what": "answer", "ask": "resume-17", "reply": Value::Null }).to_string();
+            g2.heard(&ans);
+            Ok("resume-17".to_string())
+        }));
+        g.disconnect();
+        wait_for(&g, "the refused guest keeps nothing", |s| {
+            s["state"] == "refused" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
+                && s["chat"].as_array().is_some_and(|c| c.is_empty()) && s["reaction"].is_null()
+        });
+        assert!(!follower_is_kept(&g), "the old follower is cleared");
+        wait_stopped(&g);
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_given_an_unreadable_answer_on_rejoin_keeps_nothing() {
+        let h = host();
+        let g = guest("g0000018", "Dee");
+        joined(&h, &g, "ask-18", "Dee");
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "the guest is playing and synced", |s| !s["sync"].is_null() && !s["view"].is_null());
+        g.chat("old words").unwrap();
+        wait_for(&g, "the guest has chat", |s| s["chat"].as_array().is_some_and(|c| c.len() == 1));
+        let weak_g = Arc::downgrade(&g);
+        g.set_join_hook(hook(move |_: &str, _: &str| {
+            let g2 = weak_g.upgrade().ok_or_else(|| Fail::server("gone"))?;
+            let ans = json!({ "t": "room", "what": "answer", "ask": "resume-18", "reply": "not json" }).to_string();
+            g2.heard(&ans);
+            Ok("resume-18".to_string())
+        }));
+        g.disconnect();
+        wait_for(&g, "the failed guest keeps nothing", |s| {
+            s["state"] == "failed" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
+                && s["chat"].as_array().is_some_and(|c| c.is_empty()) && s["reaction"].is_null()
+        });
+        assert!(!follower_is_kept(&g), "the old follower is cleared");
+        wait_stopped(&g);
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_told_full_keeps_no_view_chat_or_sync() {
+        let g = guest("g0000019", "Fay");
+        {
+            let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
+            gs.status = GuestStatus::Joined;
+            gs.view = Some(view_with_playback());
+            gs.chat.push(json!({ "from": "g", "name": "Fay", "text": "hi", "at": 1 }));
+            gs.reaction = Some(json!({ "from": "g", "name": "Fay", "what": "heart", "at": 1 }));
+            gs.follower.pong(1, 100, 110, 5_000);
+        }
+        assert!(!g.snapshot()["sync"].is_null());
+        let pings = Arc::new(Mutex::new(HashMap::new()));
+        assert!(!g.guest_down(Down::No { why: No::Full }, &pings));
+        let snap = g.snapshot();
+        assert_eq!(snap["state"], "refused");
+        assert_eq!(snap["refusal"], "full");
+        assert!(snap["view"].is_null());
+        assert!(snap["sync"].is_null());
+        assert_eq!(snap["chat"].as_array().map_or(1, |c| c.len()), 0);
+        assert!(snap["reaction"].is_null());
+        assert!(!follower_is_kept(&g));
+        g.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_snapshot_outside_the_room_shows_no_view_or_sync() {
+        let g = guest("g0000020", "Fay");
+        for status in [GuestStatus::Waiting, GuestStatus::Connecting, GuestStatus::Refused, GuestStatus::Failed, GuestStatus::Ended] {
+            {
+                let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
+                gs.status = status;
+                gs.view = Some(view_with_playback());
+                gs.follower.pong(1, 100, 110, 5_000);
+            }
+            let snap = g.snapshot();
+            assert!(snap["view"].is_null(), "{} must not show a view", status.name());
+            assert!(snap["sync"].is_null(), "{} must not show sync", status.name());
+        }
+        g.shutdown_for_test();
     }
 }
