@@ -59,13 +59,30 @@ impl Kind {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct Connection {
     pub(super) key: String,
     pub(super) base: String,
     pub(super) token: String,
     pub(super) user: String,
     pub(super) name: String,
+}
+
+#[cfg(test)]
+thread_local! { static CONNECTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl Clone for Connection {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        CONNECTION_CLONES.with(|c| c.set(c.get() + 1));
+        Connection {
+            key: self.key.clone(),
+            base: self.base.clone(),
+            token: self.token.clone(),
+            user: self.user.clone(),
+            name: self.name.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -171,20 +188,32 @@ fn agent() -> ureq::Agent {
         })
         .clone()
 }
-pub(super) fn address(input: &str, label: &str) -> Result<String, String> {
+fn checked_address<'a>(input: &'a str, label: &str) -> Result<&'a str, String> {
     let input = input.trim().trim_end_matches('/');
     if !(input.starts_with("http://") || input.starts_with("https://"))
         || input.contains(['?', '#', '@', '\r', '\n', ' '])
     {
         return Err(format!("Enter a full {label} address beginning with http:// or https://."));
     }
-    Ok(input.to_string())
+    Ok(input)
+}
+pub(super) fn address(input: &str, label: &str) -> Result<String, String> {
+    checked_address(input, label).map(str::to_string)
 }
 fn valid_item(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 fn valid_user(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && s.bytes().all(|c| c.is_ascii_graphic() && !matches!(c, b'/' | b'?' | b'%' | b'&' | b'='))
+}
+fn connection_fields<'a>(kind: Kind, key: &'a str, v: &'a Value) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str)> {
+    let base = checked_address(v["base"].as_str()?, kind.label()).ok()?;
+    let token = v["token"].as_str()?;
+    let user = v["user"].as_str()?;
+    if token.is_empty() || !valid_user(user) {
+        return None;
+    }
+    Some((key, base, token, user, v["name"].as_str().unwrap_or(kind.label())))
 }
 pub(super) fn connections(link: &Link, kind: Kind) -> Vec<Connection> {
     let setting = kind.setting();
@@ -196,14 +225,14 @@ pub(super) fn connections(link: &Link, kind: Kind) -> Vec<Connection> {
                 if key != setting && !key.starts_with(&with_colon) {
                     return None;
                 }
-                let c = Connection {
-                    key: key.clone(),
-                    base: address(v["base"].as_str()?, kind.label()).ok()?,
-                    token: v["token"].as_str()?.to_string(),
-                    user: v["user"].as_str()?.to_string(),
-                    name: v["name"].as_str().unwrap_or(kind.label()).to_string(),
-                };
-                (!c.token.is_empty() && valid_user(&c.user)).then_some(c)
+                let (key, base, token, user, name) = connection_fields(kind, key, v)?;
+                Some(Connection {
+                    key: key.to_string(),
+                    base: base.to_string(),
+                    token: token.to_string(),
+                    user: user.to_string(),
+                    name: name.to_string(),
+                })
             })
             .collect()
     })
@@ -257,18 +286,22 @@ struct CachedCatalogRef<'a> {
     positions: &'a serde_json::Map<String, Value>,
     refreshed: Option<i64>,
 }
+fn hash_connection(h: &mut impl std::hash::Hasher, key: &str, base: &str, token: &str, user: &str, name: &str) {
+    use std::hash::Hash;
+    key.hash(h);
+    base.hash(h);
+    token.hash(h);
+    user.hash(h);
+    name.hash(h);
+}
 pub(super) fn connection_revision(conns: &[Connection]) -> u64 {
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
     let mut rows = conns.iter().collect::<Vec<_>>();
     rows.sort_by(|a, b| a.key.cmp(&b.key));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // Every field files() filters on: a settings/auth edit must invalidate even before a refresh.
     for c in rows {
-        c.key.hash(&mut h);
-        c.base.hash(&mut h);
-        c.token.hash(&mut h);
-        c.user.hash(&mut h);
-        c.name.hash(&mut h);
+        hash_connection(&mut h, &c.key, &c.base, &c.token, &c.user, &c.name);
     }
     h.finish()
 }
@@ -569,8 +602,25 @@ impl Servers {
     /// hash of the current connections (files() filters by them, so a settings change alters the
     /// file list even before the next refresh).
     pub(super) fn revision(&self, core: &Core) -> u64 {
-        let conns = self.all_connections(&core.link);
-        self.revision.load(Ordering::Relaxed).wrapping_add(connection_revision(&conns))
+        self.revision_for(&core.link)
+    }
+    fn revision_for(&self, link: &Link) -> u64 {
+        let hash = link.synced(|s| {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (key, v) in &s.settings {
+                let Some(kind) = self.adapters.iter().map(|a| a.kind()).find(|kind| {
+                    key == kind.setting() || key.strip_prefix(kind.setting()).is_some_and(|rest| rest.starts_with(':'))
+                }) else {
+                    continue;
+                };
+                if let Some((key, base, token, user, name)) = connection_fields(kind, key, v) {
+                    hash_connection(&mut h, key, base, token, user, name);
+                }
+            }
+            h.finish()
+        });
+        self.revision.load(Ordering::Relaxed).wrapping_add(hash)
     }
     fn publish_refresh(&self, link: &Link, kind: Kind, c: &Connection, data: Catalog) {
         let mut data = Some(data);
@@ -1302,6 +1352,21 @@ mod tests {
             let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
             assert_eq!((kind, got.key.as_str(), item.as_str()), (*a, c.key.as_str(), "same123"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_hashes_every_connection_without_copying_any() {
+        let (servers, link, dir) = all_servers("revision");
+        CONNECTION_CLONES.with(|c| c.set(0));
+        let before = servers.revision_for(&link);
+        assert_eq!(CONNECTION_CLONES.with(|c| c.get()), 0, "revision copied a connection just to hash it");
+        assert_eq!(servers.revision_for(&link), before);
+        link.put_record("st", Kind::Jellyfin.setting(), json!({"base": "http://changed.test", "token": "t", "user": "u", "name": "Jellyfin"}))
+            .unwrap();
+        CONNECTION_CLONES.with(|c| c.set(0));
+        assert_ne!(servers.revision_for(&link), before, "a connection edit still invalidates the revision");
+        assert_eq!(CONNECTION_CLONES.with(|c| c.get()), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
