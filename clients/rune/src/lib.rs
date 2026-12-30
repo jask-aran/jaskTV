@@ -112,7 +112,7 @@ pub enum Dest { Home, Movies, Shows, Live, Library, Settings }
 
 impl Dest {
     pub const ALL: [Dest; 5] = [Dest::Home, Dest::Movies, Dest::Shows, Dest::Live, Dest::Library];
-    pub fn label(self) -> &'static str { match self { Dest::Home => "Home", Dest::Movies => "Movies", Dest::Shows => "Shows", Dest::Live => "Live TV", Dest::Library => "Library", Dest::Settings => "Settings" } }
+    pub fn label(self) -> &'static str { match self { Dest::Home => crate::t!("Home"), Dest::Movies => crate::t!("Movies"), Dest::Shows => crate::t!("Shows"), Dest::Live => crate::t!("Live TV"), Dest::Library => crate::t!("Library"), Dest::Settings => crate::t!("Settings") } }
     /// The destination that shows the Live TV pages (sports content lives inside Live TV).
     pub fn is_live_page(self) -> bool { matches!(self, Dest::Live) }
     fn home(self) -> Option<usize> { self.home_index() }
@@ -171,7 +171,7 @@ pub(crate) fn stage_art_off() -> bool { matches!(stage(), 'a' | 'b' | 'c' | 'e' 
 pub enum PersonalCollection { Watching, Watchlist }
 
 impl PersonalCollection {
-    pub fn label(self) -> &'static str { match self { Self::Watching => "Continue watching", Self::Watchlist => "Your watchlist" } }
+    pub fn label(self) -> &'static str { match self { Self::Watching => crate::t!("Continue watching"), Self::Watchlist => crate::t!("Your watchlist") } }
 }
 
 /// A title page, with what the server says about it once it arrives.
@@ -988,11 +988,11 @@ fn sign_up_page(pairing: Option<&str>) -> String {
     }
 }
 
-/// Why core didn't do what was asked, if it didn't.
-fn refusal(r: Result<serde_json::Value, String>, what: &str) -> Option<String> {
+/// Why core didn't do what was asked, if it didn't, through the caller's translated template.
+fn refusal(r: Result<serde_json::Value, String>, say: impl Fn(&str) -> String) -> Option<String> {
     match r {
-        Ok(v) => v["error"].as_str().map(|e| format!("{what} ({e})")),
-        Err(e) => Some(format!("{what} ({e})")),
+        Ok(v) => v["error"].as_str().map(&say),
+        Err(e) => Some(say(&e)),
     }
 }
 
@@ -1339,13 +1339,18 @@ pub struct Mark { pub card: std::rc::Rc<Card>, pub season: Option<i64>, pub epis
 
 impl Mark {
     pub fn words(&self) -> String {
-        let what = match (self.season, self.episode) {
-            (Some(s), Some(e)) => format!("S{s} E{e} "),
-            (Some(_), None) => "season ".into(),
-            _ if self.card.show => "show ".into(),
-            _ => String::new(),
-        };
-        format!("Mark {what}as {}", if self.on { "watched" } else { "unwatched" })
+        match (self.season, self.episode) {
+            (Some(s), Some(e)) => {
+                if self.on {
+                    crate::tf!("app.markEpisodeWatched", "season" => s, "episode" => e)
+                } else {
+                    crate::tf!("app.markEpisodeUnwatched", "season" => s, "episode" => e)
+                }
+            }
+            (Some(_), None) => if self.on { crate::t!("app.markSeasonWatched") } else { crate::t!("app.markSeasonUnwatched") }.to_owned(),
+            _ if self.card.show => if self.on { crate::t!("app.markShowWatched") } else { crate::t!("app.markShowUnwatched") }.to_owned(),
+            _ => if self.on { crate::t!("app.markWatched") } else { crate::t!("app.markUnwatched") }.to_owned(),
+        }
     }
 }
 
@@ -3777,7 +3782,7 @@ fn compute_watching(items: &[Watching], kind: u8, sort: u8) -> Vec<u32> {
 
 /// A watch-history service's name as people write it.
 pub(crate) fn service_name(service: &str) -> &'static str {
-    match service { "trakt" => "Trakt", "simkl" => "Simkl", _ => "Watch history" }
+    match service { "trakt" => "Trakt", "simkl" => "Simkl", _ => crate::t!("Watch history") }
 }
 
 impl State {
@@ -3860,7 +3865,7 @@ impl State {
         match invitation(&url).filter(|_| !self.in_account()) {
             Some(code) => {
                 self.approve_code_edit = TextEdit::new(&code);
-                self.account_note = Some("This link puts this device, with its playlists, on the account of whoever sent it. Press Continue only if you know whose it is.".into());
+                self.account_note = Some(crate::t!("This link puts this device, with its playlists, on the account of whoever sent it. Press Continue only if you know whose it is.").into());
             }
             None => self.route_qr_text(url),
         }
@@ -3937,8 +3942,8 @@ impl State {
         net::post_then(&self.handle, "/account/device-remove", serde_json::json!({ "id": id }).to_string(), |s: &mut State, r, _| {
             s.account_note = match r {
                 Ok(v) if v["ok"] == true => None,
-                Ok(v) => Some(v["error"].as_str().unwrap_or("Couldn’t sign that device out").to_string()),
-                Err(e) => Some(format!("Couldn’t sign that device out ({e})")),
+                Ok(v) => Some(v["error"].as_str().unwrap_or(crate::t!("Couldn’t sign that device out")).to_string()),
+                Err(e) => Some(crate::tf!("app.couldntSignOutDevice", "error" => e)),
             };
             s.load_account_devices();
         });
@@ -3964,7 +3969,7 @@ impl State {
         let Some(link) = self.account.as_ref().and_then(|a| a.pairing.as_ref()).map(|p| p.link.clone()) else { return };
         let page = sign_up_page(Some(&link));
         self.sign_up_open = tx.open_url(&page).is_ok();
-        self.sign_in_note = (!self.sign_up_open).then(|| format!("Couldn’t open your browser. Go to {}", net::SIGN_UP_AT));
+        self.sign_in_note = (!self.sign_up_open).then(|| crate::tf!("app.couldntOpenBrowser", "address" => net::SIGN_UP_AT));
     }
 
     /// Back, out of signing in.
@@ -3993,8 +3998,8 @@ impl State {
             s.account_note = None;
             match r {
                 Ok(v) if v["ok"] == true => if !keep { s.forget_account() },
-                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("Couldn't sign out").to_string()),
-                Err(e) => s.account_note = Some(format!("Couldn't sign out ({e})")),
+                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or(crate::t!("Couldn't sign out")).to_string()),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntSignOut", "error" => e)),
             }
             s.someone_left();
             s.fence_enrolled_sync(false);
@@ -4098,6 +4103,11 @@ impl State {
         let moved = !self.profiles.is_empty() && on(&self.profiles) != on(&new);
         self.profiles = new;
         self.take_subtitle_style(moved);
+        // An old core's answer has no language field: with no cached choice there is nothing to apply or clear.
+        let carries_language = v["profiles"].as_array().is_some_and(|all| all.iter().any(|p| p.get("language").is_some()));
+        if carries_language || !self.prefs.profile_languages.is_empty() {
+            self.apply_profile_language(&v, tx);
+        }
         if !moved { return; }
         self.ext.reset_import();
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
@@ -4124,7 +4134,7 @@ impl State {
         net::post_then(&self.handle, "/api/profiles", body.to_string(), move |s: &mut State, r, tx| {
             match r {
                 Ok(v) if v["error"].is_null() => { s.take_profiles(v, tx); s.profile_edit = None; if closes { s.account_open = false; } }
-                r => if let Some(e) = &mut s.profile_edit { (e.busy, e.note) = (false, r.ok().and_then(|v| v["error"].as_str().map(str::to_owned)).or(Some("That didn’t work. Try again.".into()))); }
+                r => if let Some(e) = &mut s.profile_edit { (e.busy, e.note) = (false, r.ok().and_then(|v| v["error"].as_str().map(str::to_owned)).or(Some(crate::t!("That didn’t work. Try again.").into()))); }
             }
             tx.instant();
         });
@@ -4146,9 +4156,9 @@ impl State {
         self.addon_note = None;
         net::post_then(&self.handle, &format!("/api/addons/{action}"), body.to_string(), move |s: &mut State, r, tx| {
             s.addon_busy = false;
-            let done = r.map_err(|_| "Couldn’t reach the server. Try again.".to_string()).and_then(|v| match v["error"].as_str() {
+            let done = r.map_err(|_| crate::t!("Couldn’t reach the server. Try again.").to_string()).and_then(|v| match v["error"].as_str() {
                 Some(e) => Err(e.to_string()),
-                None => serde_json::from_value::<model::Addons>(v).map_err(|_| "Couldn’t do that. Try again.".to_string()),
+                None => serde_json::from_value::<model::Addons>(v).map_err(|_| crate::t!("Couldn’t do that. Try again.").to_string()),
             });
             match done {
                 Ok(a) => {
@@ -4171,15 +4181,15 @@ impl State {
         if self.server_busy { return; }
         self.server_busy = true;
         self.server_kind = model::ServerKind::Jellyfin;
-        self.server_note = Some("Looking for Jellyfin servers…".into());
+        self.server_note = Some(crate::t!("Looking for Jellyfin servers…").into());
         net::get(&self.handle, "/api/jellyfin/discover", |s: &mut State, r: Result<serde_json::Value, String>, _| {
             s.server_busy = false;
             match r {
                 Ok(v) => {
                     s.server_found = v["servers"].as_array().cloned().unwrap_or_default();
-                    s.server_note = Some(if s.server_found.is_empty() { "No servers found. Enter an address below." } else { "Choose a server below." }.into());
+                    s.server_note = Some(if s.server_found.is_empty() { crate::t!("No servers found. Enter an address below.") } else { crate::t!("Choose a server below.") }.into());
                 }
-                Err(_) => s.server_note = Some("Couldn't search the network. Enter an address below.".into()),
+                Err(_) => s.server_note = Some(crate::t!("Couldn't search the network. Enter an address below.").into()),
             }
         });
     }
@@ -4221,25 +4231,25 @@ impl State {
                             _ => v,
                         };
                         s.server_note = Some(held["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
-                            .unwrap_or_else(|| format!("Approve the code in {label}.")));
+                            .unwrap_or_else(|| crate::tf!("app.approveCodeIn", "server" => label)));
                         s.server_pending = Some((kind, held));
                     } else if action == "disconnect" {
-                        s.server_note = Some(format!("{label} disconnected."));
+                        s.server_note = Some(crate::tf!("app.disconnected", "name" => label));
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     } else if connected {
                         s.server_password = TextEdit::new("").secure();
                         s.server_token = TextEdit::new("").secure();
                         s.server_pending = None;
                         if matches!(action, "password" | "quick-check" | "connect") { s.settings_form = None; }
-                        s.server_note = Some(catalog_error.unwrap_or_else(|| format!("{label} connected.")));
+                        s.server_note = Some(catalog_error.unwrap_or_else(|| crate::tf!("app.connected", "name" => label)));
                         if matches!(action, "password" | "quick-check" | "connect") { s.set_up_added(ui::setup::Added::Server(kind), tx); }
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     }
                     s.load_servers();
                     if action == "refresh" { s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock()); }
                 }
-                Ok(v) => s.server_note = Some(v["error"].as_str().unwrap_or("Couldn't connect.").to_string()),
-                Err(_) => s.server_note = Some(format!("Couldn't connect to {}. Check the address and try again.", kind.label())),
+                Ok(v) => s.server_note = Some(v["error"].as_str().unwrap_or(crate::t!("Couldn't connect.")).to_string()),
+                Err(_) => s.server_note = Some(crate::tf!("app.couldntConnectTo", "server" => kind.label())),
             }
         });
     }
@@ -4268,7 +4278,7 @@ impl State {
                     }
                     "poll" if v["state"] == "connected" => {
                         s.integration_pending = None;
-                        s.integration_note = Some(format!("{} connected.", service_name(service)));
+                        s.integration_note = Some(crate::tf!("app.connected", "name" => service_name(service)));
                         s.load_integrations();
                     }
                     "poll" => {
@@ -4279,14 +4289,14 @@ impl State {
                     "cancel" => { s.integration_pending = None; s.integration_note = None; }
                     "disconnect" => {
                         if s.integration_pending.as_ref().and_then(|p| p["service"].as_str()) == Some(service) { s.integration_pending = None; }
-                        s.integration_note = Some(format!("{} disconnected.", service_name(service)));
+                        s.integration_note = Some(crate::tf!("app.disconnected", "name" => service_name(service)));
                         s.load_integrations();
                     }
-                    "sync" => { s.integration_note = Some("Syncing watch history…".into()); s.load_integrations(); }
+                    "sync" => { s.integration_note = Some(crate::t!("Syncing watch history…").into()); s.load_integrations(); }
                     _ => {}
                 },
-                Ok(v) => s.integration_note = Some(v["error"].as_str().unwrap_or("That didn’t work. Try again.").to_string()),
-                Err(_) => s.integration_note = Some("Couldn’t reach watch history. Try again.".into()),
+                Ok(v) => s.integration_note = Some(v["error"].as_str().unwrap_or(crate::t!("That didn’t work. Try again.")).to_string()),
+                Err(_) => s.integration_note = Some(crate::t!("Couldn’t reach watch history. Try again.").into()),
             }
         });
     }
@@ -4316,8 +4326,8 @@ impl State {
                 self.load_home(0, self.clock);
                 self.load_home(1, self.clock);
             }
-            Ok(v) => self.mdblist_note = Some(v["error"].as_str().unwrap_or("MDBList didn’t accept that.").to_string()),
-            Err(_) => self.mdblist_note = Some("MDBList didn’t accept that. Try again.".into()),
+            Ok(v) => self.mdblist_note = Some(v["error"].as_str().unwrap_or(crate::t!("MDBList didn’t accept that.")).to_string()),
+            Err(_) => self.mdblist_note = Some(crate::t!("MDBList didn’t accept that. Try again.").into()),
         }
     }
 
@@ -4329,12 +4339,12 @@ impl State {
                 Ok(_) => {
                     s.mdblist_key_edit = TextEdit::new("").secure();
                     s.settings_form = None;
-                    s.account_note = Some(if key.is_empty() { "MDBList key removed." } else { "MDBList key saved." }.into());
+                    s.account_note = Some(if key.is_empty() { crate::t!("MDBList key removed.") } else { crate::t!("MDBList key saved.") }.into());
                     s.load_settings_keys();
                     s.load_mdblist();
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
-                Err(e) => s.account_note = Some(format!("Couldn’t save the key ({e})")),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntSaveKeyCurly", "error" => e)),
             }
         });
     }
@@ -4403,8 +4413,8 @@ impl State {
         let note_name = name.clone();
         net::post_then(&self.handle, &format!("{url}/pair-begin"), "{}".into(), move |s, r, _| {
             match r {
-                Ok(_) => s.account_note = Some(format!("{note_name} is showing a pairing code. Enter it below within 5 minutes.")),
-                Err(e) => s.account_note = Some(format!("Couldn't reach {note_name} to start pairing ({e})")),
+                Ok(_) => s.account_note = Some(crate::tf!("app.showingPairingCode", "name" => note_name)),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntReachPairing", "name" => note_name, "error" => e)),
             }
         });
     }
@@ -4429,7 +4439,7 @@ impl State {
 
     fn save_prefs_checked(&mut self) {
         let saved = self.prefs.try_save();
-        self.prefs_note = saved.err().map(|e| format!("Settings couldn't be saved: {e}"));
+        self.prefs_note = saved.err().map(|e| crate::tf!("app.settingsCantSave", "error" => e));
     }
 
     /// Sends the enrolled settings that differ from what core's last actual reply holds (one st
@@ -4507,14 +4517,14 @@ impl State {
                     s.pl_name = TextEdit::new(""); s.pl_url = TextEdit::new(""); s.pl_user = TextEdit::new("");
                     s.pl_pass = TextEdit::new("").secure(); s.pl_mac = TextEdit::new("");
                     s.adding_playlist = false;
-                    s.playlist_note = Some("Playlist added. Its lists are loading.".into());
+                    s.playlist_note = Some(crate::t!("Playlist added. Its lists are loading.").into());
                     s.set_up_added(ui::setup::Added::Playlist, tx);
                     s.load_playlists();
                     s.load_free();
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
-                Ok(v) => s.playlist_note = Some(v["error"].as_str().unwrap_or("Couldn't add that playlist").to_string()),
-                Err(e) => { eprintln!("jasktv: add playlist: {e}"); s.playlist_note = Some("Couldn’t add that playlist. Try again.".into()); }
+                Ok(v) => s.playlist_note = Some(v["error"].as_str().unwrap_or(crate::t!("Couldn't add that playlist")).to_string()),
+                Err(e) => { eprintln!("jasktv: add playlist: {e}"); s.playlist_note = Some(crate::t!("Couldn’t add that playlist. Try again.").into()); }
             }
         });
     }
@@ -4522,14 +4532,14 @@ impl State {
     pub fn set_playlist_enabled(&mut self, uid: String, enabled: bool) {
         let body = serde_json::json!({ "enabled": enabled }).to_string();
         net::post_then(&self.handle, &format!("/api/playlists/{}/enabled", enc(&uid)), body, |s: &mut State, r, _| {
-            s.playlist_note = refusal(r, "Couldn’t change that playlist");
+            s.playlist_note = refusal(r, |e| crate::tf!("app.couldntChangePlaylist", "error" => e));
             s.load_playlists();
         });
     }
 
     pub fn remove_playlist(&mut self, uid: String) {
         net::post_then(&self.handle, &format!("/api/playlists/{}/remove", enc(&uid)), "{}".to_string(), |s: &mut State, r, tx| {
-            s.playlist_note = refusal(r, "Couldn’t remove that playlist");
+            s.playlist_note = refusal(r, |e| crate::tf!("app.couldntRemovePlaylist", "error" => e));
             s.load_playlists();
             s.load_home(0, tx.clock()); s.load_home(1, tx.clock()); s.load_library();
         });
@@ -4543,7 +4553,7 @@ impl State {
         let base = self.server_addr_edit.text.trim().trim_end_matches('/').to_string();
         let code = self.pair_code_edit.text.trim().to_string();
         if base.is_empty() || code.is_empty() {
-            self.account_note = Some("Enter the server address and the pairing code it is showing.".into());
+            self.account_note = Some(crate::t!("Enter the server address and the pairing code it is showing.").into());
             return;
         }
         let body = serde_json::json!({ "code": code, "name": "Rune", "kind": "desktop" }).to_string();
@@ -4554,7 +4564,7 @@ impl State {
                     let token = v["token"].as_str().unwrap_or("").to_string();
                     let mesh = v["meshKey"].as_str().unwrap_or("").to_string();
                     if token.is_empty() || mesh.is_empty() {
-                        s.account_note = Some("The server answered but gave no token or mesh key.".into());
+                        s.account_note = Some(crate::t!("The server answered but gave no token or mesh key.").into());
                         return;
                     }
                     let mbody = serde_json::json!({ "key": mesh }).to_string();
@@ -4562,10 +4572,11 @@ impl State {
                         s.set_manual_server_at(base.clone(), token, tx.clock());
                         s.pair_code_edit = TextEdit::new("");
                         s.settings_form = None;
-                        s.account_note = Some(format!("Paired with {}.", v["name"].as_str().unwrap_or("your server")));
+                        let name = v["name"].as_str().unwrap_or(crate::t!("your server"));
+                        s.account_note = Some(crate::tf!("app.pairedWith", "name" => name));
                     });
                 }
-                Err(e) => s.account_note = Some(format!("Couldn't pair ({e})")),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntPair", "error" => e)),
             }
         });
     }
@@ -4583,8 +4594,8 @@ impl State {
                     s.approve_pending = None;
                     s.account_note = None;
                 }
-                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("couldn't start an invitation").to_string()),
-                Err(e) => s.account_note = Some(format!("Couldn't show a sign-in QR ({e})")),
+                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or(crate::t!("couldn't start an invitation")).to_string()),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntShowSignInQr", "error" => e)),
             }
         });
     }
@@ -4606,10 +4617,10 @@ impl State {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
                     let fp = s.account.as_ref().and_then(|a| a.pairing.as_ref().map(|p| p.fingerprint.clone())).unwrap_or_default();
-                    s.qr_note(format!("Now choose “Let it in” on the other device, if it shows {fp}."));
+                    s.qr_note(crate::tf!("app.chooseLetItIn", "fingerprint" => fp));
                 }
-                Ok(v) => s.qr_note(v["error"].as_str().unwrap_or("that invitation has expired or is already in use").to_string()),
-                Err(e) => s.qr_note(format!("Couldn't claim that invitation ({e})")),
+                Ok(v) => s.qr_note(v["error"].as_str().unwrap_or(crate::t!("that invitation has expired or is already in use")).to_string()),
+                Err(e) => s.qr_note(crate::tf!("app.couldntClaimInvitation", "error" => e)),
             }
         });
     }
@@ -4617,25 +4628,25 @@ impl State {
     /// Checks an entered sign-in code: what device it would sign in, and its fingerprint to compare with the TV's.
     pub fn approve_pair_check(&mut self) {
         if !self.in_account() {
-            self.account_note = Some("Sign in first — then you can approve a TV or server with its code.".into());
+            self.account_note = Some(crate::t!("Sign in first — then you can approve a TV or server with its code.").into());
             return;
         }
         let code: String = self.approve_code_edit.text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_uppercase();
         if code.len() != 8 {
-            self.account_note = Some("That code isn’t 8 characters. Check the other device and try again.".into());
+            self.account_note = Some(crate::t!("That code isn’t 8 characters. Check the other device and try again.").into());
             return;
         }
         let body = serde_json::json!({ "code": code, "key": self.scanned_key(&code) }).to_string();
         net::post_then(&self.handle, "/account/pair-info", body, move |s, r, _| {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
-                    let name = v["name"].as_str().unwrap_or("a device").to_string();
+                    let name = v["name"].as_str().unwrap_or(crate::t!("a device")).to_string();
                     let fingerprint = v["fingerprint"].as_str().unwrap_or("").to_string();
                     s.approve_pending = Some((code.clone(), name, fingerprint));
                     s.account_note = None;
                 }
-                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()); }
-                Err(e) => s.account_note = Some(format!("Couldn't check that code ({e})")),
+                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or(crate::t!("that code has expired or doesn't exist")).to_string()); }
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntCheckCode", "error" => e)),
             }
         });
     }
@@ -4657,10 +4668,10 @@ impl State {
         let body = serde_json::json!({ "code": ask.code, "number": number.clone().unwrap_or_default() }).to_string();
         net::post_then(&self.handle, "/account/asks", body, move |s: &mut State, r, _| {
             s.ask_note = match r {
-                Ok(v) if v["in"] == true => { haptics::say(Feel::Done); s.load_account_devices(); Some(format!("{} is signed in", ask.name)) }
-                Ok(v) if v["in"] == false => number.map(|_| { haptics::say(Feel::Refused); "That wasn’t its number, so it wasn’t let in".to_string() }),
+                Ok(v) if v["in"] == true => { haptics::say(Feel::Done); s.load_account_devices(); Some(crate::tf!("app.signedInName", "name" => ask.name)) }
+                Ok(v) if v["in"] == false => number.map(|_| { haptics::say(Feel::Refused); crate::t!("That wasn’t its number, so it wasn’t let in").to_string() }),
                 Ok(v) => v["error"].as_str().map(str::to_string),
-                Err(_) => Some("Couldn’t reach your account. Try again on the other device.".into()),
+                Err(_) => Some(crate::t!("Couldn’t reach your account. Try again on the other device.").into()),
             };
         });
     }
@@ -4677,7 +4688,7 @@ impl State {
         // expired code. The pending approval is kept, so it can be confirmed
         // again right after signing back in.
         if !self.in_account() {
-            self.account_note = Some("Sign in first — then you can approve a TV or server with its code.".into());
+            self.account_note = Some(crate::t!("Sign in first — then you can approve a TV or server with its code.").into());
             return;
         }
         let Some((code, _, fingerprint)) = self.approve_pending.clone() else { return };
@@ -4685,16 +4696,16 @@ impl State {
         net::post_then(&self.handle, "/account/pair-approve", body, move |s, r, _| {
             match r {
                 Ok(v) if v["error"].as_str().is_none() => {
-                    let name = v["name"].as_str().unwrap_or("that device");
+                    let name = v["name"].as_str().unwrap_or(crate::t!("that device"));
                     s.approve_pending = None;
                     s.join_showing = None;
                     s.approve_code_edit = TextEdit::new("");
-                    s.account_note = Some(format!("{name} is signed in."));
+                    s.account_note = Some(crate::tf!("app.signedInNameDone", "name" => name));
                     haptics::say(Feel::Done);
                     s.load_account_devices();
                 }
-                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()); }
-                Err(e) => s.account_note = Some(format!("Couldn't approve it ({e})")),
+                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or(crate::t!("that code has expired or doesn't exist")).to_string()); }
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntApprove", "error" => e)),
             }
         });
     }
@@ -4718,12 +4729,12 @@ impl State {
             self.qr_camera_since = 0.0;
             self.qr_camera_try = 0.0;
             self.qr_preview = None;
-            self.qr_note("Point the camera at the other device’s code…".into());
+            self.qr_note(crate::t!("Point the camera at the other device’s code…").into());
         }
         #[cfg(not(target_os = "android"))]
         {
             let _ = for_server;
-            self.qr_note("QR scanning needs the Android app.".into());
+            self.qr_note(crate::t!("QR scanning needs the Android app.").into());
         }
     }
 
@@ -4742,7 +4753,7 @@ impl State {
     pub fn route_qr_text(&mut self, text: String) {
         let t = text.trim().to_string();
         if t.is_empty() {
-            self.qr_note("Scan cancelled.".into());
+            self.qr_note(crate::t!("Scan cancelled.").into());
             return;
         }
         if let Some(code) = invitation(&t) {
@@ -4770,22 +4781,22 @@ impl State {
                 if let (Some(server), Some(code)) = (param("server"), param("code")) {
                     self.server_addr_edit = TextEdit::new(&server);
                     self.pair_code_edit = TextEdit::new(&code);
-                    self.qr_note(format!("Scanned {server} — tap Pair to finish pairing."));
+                    self.qr_note(crate::tf!("app.scannedServer", "server" => server));
                     return;
                 }
             }
             self.pair_code_edit = TextEdit::new(&t);
-            self.qr_note("Code scanned — tap Pair (check the server address above).".into());
+            self.qr_note(crate::t!("Code scanned — tap Pair (check the server address above).").into());
         } else {
             let raw = param("c").or_else(|| param("code")).unwrap_or_else(|| t.clone());
             let code: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
             self.approve_code_edit = TextEdit::new(&code);
             self.approve_scanned = t.split_once("&k=").map(|(_, k)| (code.clone(), k.split('&').next().unwrap_or("").to_string()));
             if self.in_account() {
-                self.qr_note("Code scanned — checking…".into());
+                self.qr_note(crate::t!("Code scanned — checking…").into());
                 self.approve_pair_check();
             } else {
-                self.qr_note("Sign in first — this code will be checked as soon as you're signed in.".into());
+                self.qr_note(crate::t!("Sign in first — this code will be checked as soon as you're signed in.").into());
             }
         }
     }
@@ -4800,11 +4811,11 @@ impl State {
                     s.save_prefs_checked();
                     s.tmdb_key_edit = TextEdit::new("").secure();
                     s.settings_form = None;
-                    s.account_note = Some(if key.is_empty() { "TMDB key removed." } else { "TMDB key saved." }.into());
+                    s.account_note = Some(if key.is_empty() { crate::t!("TMDB key removed.") } else { crate::t!("TMDB key saved.") }.into());
                     s.load_settings_keys();
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
-                Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntSaveKey", "error" => e)),
             }
         });
     }
@@ -4820,10 +4831,10 @@ impl State {
                     s.save_prefs_checked();
                     s.omdb_key_edit = TextEdit::new("").secure();
                     s.settings_form = None;
-                    s.account_note = Some(if key.is_empty() { "OMDb key removed." } else { "OMDb key saved." }.into());
+                    s.account_note = Some(if key.is_empty() { crate::t!("OMDb key removed.") } else { crate::t!("OMDb key saved.") }.into());
                     s.load_settings_keys();
                 }
-                Err(e) => s.account_note = Some(format!("Couldn't save the key ({e})")),
+                Err(e) => s.account_note = Some(crate::tf!("app.couldntSaveKey", "error" => e)),
             }
         });
     }
@@ -4834,7 +4845,7 @@ impl State {
     /// `Tx::clock()` instead.
     pub fn set_manual_server(&mut self, address: String, secret: String) {
         // Nothing typed isn't "go back to running on its own", which has no secret either and only its own button asks for.
-        if address.trim().is_empty() && !secret.trim().is_empty() { self.account_note = Some("Enter the server’s address.".into()); return; }
+        if address.trim().is_empty() && !secret.trim().is_empty() { self.account_note = Some(crate::t!("Enter the server’s address.").into()); return; }
         self.set_manual_server_at(address, secret, self.clock);
     }
 
@@ -5644,7 +5655,7 @@ impl State {
                         s.refresh_title_lookups();
                         s.bump_listing_rev();
                     }
-                    Err(e) => { eprintln!("watchlist: {e}"); s.watchlist_note = Some("Couldn't update Watchlist. Try again.".into()); haptics::say(Feel::Refused); }
+                    Err(e) => { eprintln!("watchlist: {e}"); s.watchlist_note = Some(crate::t!("Couldn't update Watchlist. Try again.").into()); haptics::say(Feel::Refused); }
                 }
             });
     }
@@ -5668,7 +5679,7 @@ impl State {
                 }
                 Err(e) => {
                     eprintln!("continue watching: {e}");
-                    s.watching_note = Some("Couldn't remove title. Try again.".into());
+                    s.watching_note = Some(crate::t!("Couldn't remove title. Try again.").into());
                 }
             }
         });
@@ -5686,7 +5697,7 @@ impl State {
             s.marking = false;
             if let Err(e) = result {
                 eprintln!("mark watched: {e}");
-                s.watchlist_note = Some("Couldn’t change what’s watched. Try again.".into());
+                s.watchlist_note = Some(crate::t!("Couldn’t change what’s watched. Try again.").into());
                 haptics::say(Feel::Refused);
                 return;
             }
@@ -5913,7 +5924,8 @@ impl State {
             TvContextAction::TitleEpisodeSources { season: ep.season, episode: ep.episode },
             TvContextAction::Watched(std::rc::Rc::new(Mark { card: card_rc, season: Some(ep.season), episode: Some(ep.episode), on })),
         ];
-        let subtitle = format!("S{} E{} · {}", ep.season, ep.episode, ep.name.clone().unwrap_or_default());
+        let name = ep.name.clone().unwrap_or_default();
+        let subtitle = crate::tf!("app.episodeNamed", "season" => ep.season, "episode" => ep.episode, "name" => name);
         self.tv_focus_ctx = Some(TvFocusContext { key: key.to_string(), title: card.title.clone(), subtitle, actions });
     }
 
@@ -5930,7 +5942,8 @@ impl State {
             actions.push(TvContextAction::QuickDownloadEpisode { season: ep.season, episode: ep.episode });
         }
         actions.push(TvContextAction::TitleEpisodeSources { season: ep.season, episode: ep.episode });
-        let subtitle = format!("S{} E{} · {}", ep.season, ep.episode, ep.name.clone().unwrap_or_default());
+        let name = ep.name.clone().unwrap_or_default();
+        let subtitle = crate::tf!("app.episodeNamed", "season" => ep.season, "episode" => ep.episode, "name" => name);
         self.tv_focus_ctx = Some(TvFocusContext { key: key.to_string(), title: card.title.clone(), subtitle, actions });
     }
 
@@ -6618,11 +6631,11 @@ impl State {
     /// Queues core's default episode source for a title-page episode without opening the overview.
     pub fn quick_download_title_episode(&mut self, card: &Card, season: i64, episode: i64) {
         let Some(tmdb) = card.tmdb else {
-            self.show_quick_note = Some("No downloadable source for this episode.".into());
+            self.show_quick_note = Some(crate::t!("No downloadable source for this episode.").into());
             return;
         };
         if !card.show { return; }
-        self.show_quick_note = Some("Starting download…".into());
+        self.show_quick_note = Some(crate::t!("Starting download…").into());
         let asked_tmdb = tmdb;
         net::get(&self.handle, &format!("/api/show-sources/{tmdb}"), move |s: &mut State, r: Result<ShowSources, String>, _| {
             let default = r.ok().and_then(|list| {
@@ -6631,7 +6644,7 @@ impl State {
                     .and_then(|e| e.default)
             }).filter(|d| !d.key.is_empty());
             let Some(def) = default else {
-                s.show_quick_note = Some("No downloadable source for this episode.".into());
+                s.show_quick_note = Some(crate::t!("No downloadable source for this episode.").into());
                 return;
             };
             let mut body = serde_json::json!({ "key": &def.key, "tmdb": asked_tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
@@ -7314,7 +7327,7 @@ impl State {
         let body = serde_json::json!({ "key": src.key, "tmdb": tmdb, "show": show,
             "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "version": src.version });
         let (body, place) = self.save_body(body, &src.key);
-        self.source_note = Some("Starting download…".into());
+        self.source_note = Some(crate::t!("Starting download…").into());
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
                 haptics::answered(&r);
             s.source_note = Some(s.saved(&r, &place, None));
@@ -7341,11 +7354,11 @@ impl State {
         let body = serde_json::json!({ "key": src.key, "tmdb": p.item.tmdb, "show": p.item.show,
             "season": p.item.season, "episode": p.item.episode, "version": src.version });
         let (body, place) = self.save_body(body, &src.key);
-        self.source_note = Some("Starting download…".into());
+        self.source_note = Some(crate::t!("Starting download…").into());
         let until = self.clock + 4.0;
         if let Some(p) = &mut self.play {
             p.slow_line = None;
-            p.note = Some(("Saving for later…".into(), until));
+            p.note = Some((crate::t!("Saving for later…").to_owned(), until));
         }
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
             haptics::answered(&r);
@@ -7435,7 +7448,7 @@ impl State {
     /// in the loaded show overview): posts /api/save like `save_source` (which the per-episode sheet
     /// still uses). No client-side done/active skip: the server dedups, and a failed copy re-queues.
     pub fn quick_download_episode(&mut self, season: i64, episode: i64) {
-        let missing = |s: &mut State| s.show_quick_note = Some("No downloadable source for this episode.".into());
+        let missing = |s: &mut State| s.show_quick_note = Some(crate::t!("No downloadable source for this episode.").into());
         let Some(o) = self.open.last() else { return missing(self) };
         if !o.card.show { return missing(self); }
         let Some(tmdb) = o.card.tmdb else { return missing(self) };
@@ -7446,7 +7459,7 @@ impl State {
         let mut body = serde_json::json!({ "key": &def.key, "tmdb": tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
         if let Some(title) = title { body["episodeTitle"] = title.into(); }
         let (body, place) = self.save_body(body, &def.key);
-        self.show_quick_note = Some("Starting download…".into());
+        self.show_quick_note = Some(crate::t!("Starting download…").into());
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
                 haptics::answered(&r);
             s.show_quick_note = Some(s.saved(&r, &place, None));
@@ -7576,7 +7589,7 @@ impl State {
     /// media key is already a finished copy in core are skipped (core also dedups); the note
     /// summarises the outcome. The downloads list refreshes either way.
     pub fn download_show_season(&mut self) {
-        let nothing = |s: &mut State| s.show_season_note = Some("Nothing selected".into());
+        let nothing = |s: &mut State| s.show_season_note = Some(crate::t!("Nothing selected").into());
         let Some(o) = self.open.last() else { return nothing(self) };
         if !o.card.show { return nothing(self); }
         let Some(tmdb) = o.card.tmdb else { return nothing(self) };
@@ -7597,7 +7610,7 @@ impl State {
             items.push(item);
         }
         if items.is_empty() {
-            self.show_season_note = Some(if skipped_done > 0 { "Already downloaded".into() } else { "Nothing selected".into() });
+            self.show_season_note = Some(if skipped_done > 0 { crate::t!("Already downloaded") } else { crate::t!("Nothing selected") }.into());
             return;
         }
         let sent = items.len();
@@ -8020,7 +8033,7 @@ haptics::answered(&r);
         p.close_panels();
         if p.copy_tries > MOST_COPIES {
             p.copy_tries = 0;
-            p.error = Some("None of the copies tried would play.".into());
+            p.error = Some(crate::t!("None of the copies tried would play.").into());
             return;
         }
         p.finding = true;
@@ -8034,7 +8047,7 @@ haptics::answered(&r);
                 s.retry_playback();
             } else {
                 let words = r.ok().and_then(|v| v["error"].as_str().map(str::to_string));
-                p.error = Some(words.unwrap_or_else(|| "Couldn’t look for another copy.".into()));
+                p.error = Some(words.unwrap_or_else(|| crate::t!("Couldn’t look for another copy.").into()));
                 // Another kind of source may have it.
                 p.fallback_requested = p.item.tmdb.is_some();
                 tx.focus_when_shown("retry-playback", true);
@@ -8089,7 +8102,7 @@ haptics::answered(&r);
         let Some(p) = &mut self.play else { return };
         // The website's app has the one film.
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        if !demo::has(&p.item.media_key) { p.error = Some("Only Charge plays in this preview.".into()); return; }
+        if !demo::has(&p.item.media_key) { p.error = Some(crate::t!("Only Charge plays in this preview.").into()); return; }
         #[cfg(engine)]
         { flush_tap(p); reset_tap(p); p.video = None; }
         p.close_panels();
@@ -8102,7 +8115,7 @@ haptics::answered(&r);
                     p.duration = probe.duration;
                     s.seek_to(at);
                 }
-                Err(_) => p.error = Some("The server couldn't open this.".into()),
+                Err(_) => p.error = Some(crate::t!("The server couldn't open this.").into()),
             }
         });
     }
@@ -8443,9 +8456,6 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64, duration: f64) {
     st.recent_drops = st.drops.back().unwrap_or(&0) - st.drops.front().unwrap_or(&0);
 }
 
-/// What the player says of a stream that is a [`stand_in_clip`].
-const NOTHING_ON: &str = "Nothing is on this stream right now";
-
 /// Whether a live stream this long (seconds; 0: no length, as a broadcast has none) is a clip the provider plays while a
 /// channel has nothing on: on 2026-12-26 a cricket match's was 15 s of black.
 fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
@@ -8468,9 +8478,27 @@ fn core_found(why: &str) -> Option<&'static str> {
 #[cfg(any(engine, test))]
 fn too_busy(why: &str) -> bool { why.contains("5XX") || why.contains("429") }
 
-/// Why a live stream is given up that had a picture and never played.
+/// Why a live stream is given up that had a picture and never played, or had played and stopped.
 #[cfg(any(engine, test))]
 const NEVER_PLAYED: &str = "it never began";
+#[cfg(any(engine, test))]
+const STOPPED_COMING: &str = "it stopped coming";
+
+/// A failure reason as people read it: our own markers are translated, engine text stays as it came.
+#[cfg(any(engine, test))]
+fn why_words(why: &str) -> String {
+    if why == NEVER_PLAYED {
+        crate::t!("it never began").to_owned()
+    } else if why == STOPPED_COMING {
+        crate::t!("it stopped coming").to_owned()
+    } else {
+        why.to_owned()
+    }
+}
+
+/// The player's "couldn't play this" line with its reason in the active language.
+#[cfg(any(engine, test))]
+fn cannot_play(why: &str) -> String { crate::tf!("app.couldntPlay", "why" => why_words(why)) }
 
 /// Whether a live stream failed by its own doing, to be tried after others next time. Not when the provider was busy, slow
 /// or couldn't be reached: any other stream would have failed the same way.
@@ -8683,7 +8711,7 @@ impl State {
         } else {
             self.mv_holder_stopping = false;
             let why = result.ok().and_then(|v| v["error"].as_str().map(str::to_string))
-                .unwrap_or_else(|| format!("{} couldn’t be stopped from here.", h.name));
+                .unwrap_or_else(|| crate::tf!("app.couldntBeStopped", "name" => h.name));
             if let Some(m) = &mut self.multiview { m.note = Some(why); }
             tx.wake_after(std::time::Duration::from_millis(16));
         }
@@ -8747,20 +8775,20 @@ impl State {
                         "limit" => {
                             if let Some(m) = &mut self.multiview {
                                 if m.note.is_none() {
-                                    m.note = Some("This playlist allows one stream at a time. Close one, or add a free channel or your own file.".into());
+                                    m.note = Some(crate::t!("This playlist allows one stream at a time. Close one, or add a free channel or your own file.").into());
                                 }
                             }
                         }
                         _ => {
                             if let Some(m) = &mut self.multiview {
-                                if m.note.is_none() { m.note = Some("That stream can’t be added right now.".into()); }
+                                if m.note.is_none() { m.note = Some(crate::t!("That stream can’t be added right now.").into()); }
                             }
                         }
                     }
                 }
             }
             Err(_) => {
-                if let Some(m) = &mut self.multiview { m.note = Some("Couldn’t add that stream. Try again.".into()); }
+                if let Some(m) = &mut self.multiview { m.note = Some(crate::t!("Couldn’t add that stream. Try again.").into()); }
             }
         }
         self.mv_take = None;
@@ -8938,7 +8966,7 @@ impl State {
         let max = self.mv_max_panes();
         let cap = if m.has_room() { max } else { m.panes.len() };
         if !m.has_room() || m.panes.len() + self.mv_pending.len() >= max {
-            if let Some(m) = &mut self.multiview { m.note = Some(format!("This device can play at most {} streams at once.", cap.max(1))); }
+            if let Some(m) = &mut self.multiview { m.note = Some(crate::tp!("app.atMostStreams", cap.max(1) as u64)); }
             tx.instant();
             return;
         }
@@ -9137,7 +9165,7 @@ impl State {
             }
             let after = self.multiview.as_ref().map_or(0, |m| m.panes.len());
             if let Some(m) = &mut self.multiview {
-                m.note = Some(format!("This device can't decode {before} streams at once; playing {after}"));
+                m.note = Some(crate::tf!("app.cantDecodeStreams", "before" => before, "after" => after));
             }
             self.bind_chosen();
             self.request_claim(true, tx);
@@ -9186,7 +9214,7 @@ impl State {
                         let at = *book.stuck_at.get_or_insert(now);
                         let limit = if book.has_played { STUCK } else { NEVER_BEGAN };
                         if now - at > limit {
-                            let why = if book.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string();
+                            let why = if book.has_played { STOPPED_COMING } else { NEVER_PLAYED }.to_string();
                             book.stuck_at = None;
                             book.has_played = false;
                             Some(why)
@@ -9224,7 +9252,7 @@ impl State {
                         } else {
                             book.busy_tries = 0;
                             book.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 };
-                            let msg = "The provider is busy: another stream is using your connection. Retrying automatically…".to_string();
+                            let msg = crate::t!("The provider is busy: another stream is using your connection. Retrying automatically…").to_string();
                             self.mark_pane_failed(&id, &why, msg, &mut changed);
                         }
                     } else {
@@ -9237,7 +9265,7 @@ impl State {
                             if self.reopen_pane(&id, at, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; obs[i] = None; }
                         } else {
                             book.gave_up = true;
-                            let msg = format!("Couldn't play this ({why})");
+                            let msg = cannot_play(&why);
                             self.mark_pane_failed(&id, &why, msg, &mut changed);
                         }
                     }
@@ -9252,7 +9280,7 @@ impl State {
                         if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; obs[i] = None; }
                     } else {
                         book.gave_up = true;
-                        let msg = if live { BROADCAST_ENDED } else { "This stream ended." };
+                        let msg = if live { BROADCAST_ENDED } else { crate::t!("This stream ended.") };
                         self.mark_pane_failed(&id, msg, msg.to_string(), &mut changed);
                     }
                     self.mv_book.insert(id, book);
@@ -10111,7 +10139,7 @@ fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(p) = &mut s.play else { return changed };
     match p.player.as_ref().map(|pl| pl.state()) {
         Some(rune::PlayerState::Playing | rune::PlayerState::Ready) => { p.opened = true; p.previous = None; }
-        Some(rune::PlayerState::Failed(_)) if p.error.is_none() => p.error = Some("This didn't play.".into()),
+        Some(rune::PlayerState::Failed(_)) if p.error.is_none() => p.error = Some(crate::t!("This didn't play.").into()),
         _ => {}
     }
     let playing = p.playing();
@@ -10706,7 +10734,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if now > deadline {
             s.join_showing = None;
             s.approve_pending = None;
-            s.account_note = Some("That code ran out. Show a new one.".into());
+            s.account_note = Some(crate::t!("That code ran out. Show a new one.").into());
             changed = true;
         } else if now - s.join_poll_at >= 3.0 {
             s.join_poll_at = now;
@@ -10715,7 +10743,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if let Ok(v) = r {
                     if s.approve_pending.is_none() {
                         if let (Some(pair), Some(dev)) = (v["code"].as_str(), v["device"].as_object()) {
-                            let name = dev["name"].as_str().unwrap_or("a device").to_string();
+                            let name = dev["name"].as_str().unwrap_or(crate::t!("a device")).to_string();
                             let fp = dev["fingerprint"].as_str().unwrap_or("").to_string();
                             s.approve_pending = Some((pair.to_string(), name, fp));
                         }
@@ -10741,7 +10769,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if s.qr_camera_since <= 0.0 { s.qr_camera_since = now; }
                 if now - s.qr_camera_since > 10.0 {
                     s.stop_qr_scan();
-                    s.qr_note("The camera couldn’t start. Type the code instead.".into());
+                    s.qr_note(crate::t!("The camera couldn’t start. Type the code instead.").into());
                     changed = true;
                 } else if s.qr_camera_try <= 0.0 || now - s.qr_camera_try >= 2.0 {
                     s.qr_camera_try = now;
@@ -10752,7 +10780,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // grace is far longer than the old 3 s abort (which raced the
                 // dialog); Cancel/Escape still stop the scan at any point.
                 s.stop_qr_scan();
-                s.qr_note("Camera permission denied — allow Camera in Android Settings, or type the TV's code instead.".into());
+                s.qr_note(crate::t!("Camera permission denied — allow Camera in Android Settings, or type the TV's code instead.").into());
                 changed = true;
             }
         } else if let Some((rw, rh, rgba, ver)) = rune::android::latest_preview() {
@@ -10764,7 +10792,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if s.scanning_qr && now - s.qr_started_at > QR_SCAN_TIMEOUT_SECS {
             s.stop_qr_scan();
-            s.qr_note("QR scan timed out — try again.".into());
+            s.qr_note(crate::t!("QR scan timed out — try again.").into());
             changed = true;
         }
         if s.scanning_qr {
@@ -10936,7 +10964,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 else if v.loading() { "" } else if stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
             if !nothing.is_empty() {
                 eprintln!("jasktv: nothing on this live stream: {nothing}, {:.0} s long", v.duration());
-                p.error = Some(if nothing == "black" { "This stream is only a black picture. Try another one.".into() } else { format!("{NOTHING_ON}. Try another one.") });
+                p.error = Some(if nothing == "black" { crate::t!("This stream is only a black picture. Try another one.").into() } else { crate::t!("Nothing is on this stream right now. Try another one.").into() });
                 p.nothing = nothing;
                 // It had a picture's record already if it was black for longer than that takes. A 404 is kept as one that wouldn't open.
                 p.stream_noted = false;
@@ -10980,14 +11008,14 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let why = v.failed().or_else(|| (v.open_timed_out() && now - p.refused_at > 20.0).then(|| "5XX: open timed out".to_string()));
             // Open, with a picture even, and still nothing plays: another one, or this one anew when it did before.
             let stuck = p.stuck_at.is_some_and(|at| now - at > if p.has_played { STUCK } else { NEVER_BEGAN });
-            let why = why.or_else(|| stuck.then(|| if p.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string()));
+            let why = why.or_else(|| stuck.then(|| if p.has_played { STOPPED_COMING } else { NEVER_PLAYED }.to_string()));
             // With seconds of it loaded, waiting for more isn't why.
             if stuck { p.unplayable |= !p.has_played && v.held().is_some_and(|(_, to)| to - v.time() >= 3.0); (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
             if !mv && why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
                 if mv {
                     if p.error.is_none() {
-                        p.error = Some(format!("Couldn't play this ({why})"));
+                        p.error = Some(cannot_play(&why));
                         changed = true;
                     }
                     tx.wake_after(std::time::Duration::from_millis(250));
@@ -10999,9 +11027,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // ExoPlayer cannot play this stream at all (unsupported container/manifest/
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.
                 if v.engine_unsupported() {
-                    if !cfg!(test) { jasktv_core::faults::note(&format!("the player can't play this ({why})")); }
+                    if !cfg!(test) { jasktv_core::faults::note(&crate::tf!("app.playerCantPlayWhy", "why" => why)); }
                     p.unplayable = true;
-                    p.error = Some(format!("Couldn't play this ({why})"));
+                    p.error = Some(cannot_play(&why));
                     if p.is_live() { p.opened = false; }
                     p.offset = p.checkpoint;
                     flush_tap(p);
@@ -11053,9 +11081,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
-                if !cfg!(test) { jasktv_core::faults::note(&format!("couldn't play this ({why})")); }
-                p.error = Some(if busy { "The provider is busy: another stream is using your connection. Retrying automatically…".into() }
-                    else { format!("Couldn't play this ({why})") });
+                if !cfg!(test) { jasktv_core::faults::note(&crate::tf!("app.couldntPlayWhy", "why" => why)); }
+                p.error = Some(if busy { crate::t!("The provider is busy: another stream is using your connection. Retrying automatically…").to_owned() }
+                    else { cannot_play(&why) });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
                 // for as long as the player stays open, and as often: a channel is let go of after about a minute, and starts
                 // as soon as it is. One that only says nothing is asked less.
@@ -11077,7 +11105,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // With autoplay off a film stays at its end, once.
             if v.ended() && (p.is_live() || s.prefs.autoplay || v.playing()) {
                 if mv {
-                    if p.error.is_none() { p.error = Some("This stream ended.".into()); changed = true; }
+                    if p.error.is_none() { p.error = Some(crate::t!("This stream ended.").into()); changed = true; }
                     tx.wake_after(std::time::Duration::from_millis(250));
                 } else {
                 // Many providers close a channel's connection now and then. Only one that stays closed has ended.
@@ -11107,7 +11135,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         if matches!(state, Some(rune::PlayerState::Failed(_))) && p.error.is_none() {
             p.previous = None;
-            p.error = Some("This didn't play.".into());
+            p.error = Some(crate::t!("This didn't play.").into());
         }
         {
             let lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -12135,14 +12163,10 @@ pub(crate) fn launch() {
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
         demo::enter(scene);
         let (prefs, prefs_note) = prefs::Prefs::load_checked();
-        // The last active profile's cached language, or this device's choice, before the first view builds any string.
-        crate::i18n::install(prefs.startup_language());
         startup::mark("app.prefs");
-        let anime_default = prefs.anime_default;
-        let nsfw_default = prefs.nsfw_default;
         // Seed the atomic glass setting before the first view builds any materials.
         ui::set_glass(prefs.glass);
-        first_state(handle, prefs, prefs_note, anime_default, nsfw_default)
+        startup_state(handle, prefs, prefs_note)
     })
     .on_ready(move |_| {
         // The desktop app's scale: the screen's width over 1500 points, between 1 and 1.4.
@@ -12305,6 +12329,14 @@ fn fill(s: &mut State) {
     // while `/api/library` itself is failing.
     if s.library.is_none() { s.load_library(); } else { s.load_downloads(); }
     startup::mark("app.setup.done");
+}
+
+/// The state the window opens with: the last active profile's cached language, or this device's choice, is applied
+/// before the first view builds any string.
+fn startup_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>) -> State {
+    crate::i18n::install(prefs.startup_language());
+    let (anime_default, nsfw_default) = (prefs.anime_default, prefs.nsfw_default);
+    first_state(handle, prefs, prefs_note, anime_default, nsfw_default)
 }
 
 /// The app as it opens: nothing loaded, on Home.
@@ -15653,5 +15685,127 @@ mod tests {
             // A quiet poll reads each pane's backend once; reading again to save or wake took about 21, and twice about 29.
             assert!(reads <= polls * 18, "ten quiet polls of two panes read their backends {reads} times");
         }
+    }
+
+    struct StartupEnglish;
+
+    impl StartupEnglish {
+        fn new() -> Self { crate::i18n::install(i18n::LanguagePref::En); StartupEnglish }
+    }
+
+    impl Drop for StartupEnglish {
+        fn drop(&mut self) { crate::i18n::install(i18n::LanguagePref::En); }
+    }
+
+    fn startup_runtime(prefs: prefs::Prefs) -> rune::Runtime<State> {
+        let app = App::new(AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let s = startup_state(app.handle(), prefs, None);
+        rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(true, 1.0))
+    }
+
+    /// Points net's posts at a refused port so the language POST cannot reach a core; holds net's test lock.
+    struct StartupOffline { _lock: std::sync::MutexGuard<'static, ()> }
+
+    impl StartupOffline {
+        fn new() -> Self {
+            let lock = crate::net::test_lock();
+            crate::net::set_manual("http://127.0.0.1:1".into(), String::new());
+            StartupOffline { _lock: lock }
+        }
+    }
+
+    impl Drop for StartupOffline {
+        fn drop(&mut self) { crate::net::clear_manual(); }
+    }
+
+    #[test]
+    fn startup_auto_follows_the_system_language_before_the_first_view() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = StartupEnglish::new();
+        crate::i18n::install(i18n::LanguagePref::Auto);
+        let auto = crate::i18n::tag();
+        let other = if auto == "fr" { i18n::LanguagePref::En } else { i18n::LanguagePref::Fr };
+        crate::i18n::install(other);
+        assert_eq!(crate::i18n::tag(), other.code(), "the test starts on a different language");
+        let rt = startup_runtime(prefs::Prefs { welcomed: true, language: "auto".into(), ..Default::default() });
+        assert_eq!(crate::i18n::tag(), auto, "startup resolves Auto from the device's languages, not the previous locale");
+        assert_eq!(Dest::Settings.label(), crate::t!("Settings"));
+        let _ = rt;
+    }
+
+    #[test]
+    fn startup_explicit_english_stays_english_on_a_french_device() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = StartupEnglish::new();
+        crate::i18n::install(i18n::LanguagePref::Fr);
+        assert_eq!(crate::i18n::tag(), "fr");
+        let rt = startup_runtime(prefs::Prefs { welcomed: true, language: "en".into(), ..Default::default() });
+        assert_eq!(crate::i18n::tag(), "en", "explicit English wins over the device's French");
+        assert_eq!((Dest::Settings.label(), PersonalCollection::Watching.label()), ("Settings", "Continue watching"));
+        let _ = rt;
+    }
+
+    #[test]
+    fn switching_profiles_changes_the_visible_strings() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = StartupEnglish::new();
+        let mut rt = startup_runtime(prefs::Prefs { welcomed: true, language: "en".into(), ..Default::default() });
+        assert_eq!((Dest::Settings.label(), PersonalCollection::Watching.label()), ("Settings", "Continue watching"));
+        rt.update(|s, tx| {
+            s.take_profiles(serde_json::json!({ "profiles": [
+                { "id": "main", "name": "", "colour": 0, "active": true, "subtitles": null, "language": "fr" }
+            ] }), tx);
+            assert_eq!((s.prefs.language.as_str(), crate::i18n::tag()), ("en", "fr"), "the profile wins locally without rewriting the device choice");
+        });
+        assert_eq!((Dest::Settings.label(), PersonalCollection::Watching.label()), ("Paramètres", "Reprendre la lecture"));
+        let mark = Mark { card: std::rc::Rc::new(Card::default()), season: None, episode: None, on: true };
+        assert_eq!(mark.words(), "Marquer comme vu");
+        rt.update(|s, tx| {
+            s.take_profiles(serde_json::json!({ "profiles": [
+                { "id": "main", "name": "", "colour": 0, "active": false, "subtitles": null, "language": "fr" },
+                { "id": "sam", "name": "Sam", "colour": 1, "active": true, "subtitles": null, "language": "es" }
+            ] }), tx);
+        });
+        assert_eq!((crate::i18n::tag(), Dest::Settings.label(), mark.words().as_str()), ("es", "Ajustes", "Marcar como visto"));
+    }
+
+    #[test]
+    fn an_older_core_without_profile_language_keeps_the_local_choice() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _offline = StartupOffline::new();
+        let _restore = StartupEnglish::new();
+        let mut rt = startup_runtime(prefs::Prefs { welcomed: true, language: "en".into(), ..Default::default() });
+        rt.update(|s, tx| {
+            s.set_language(i18n::LanguagePref::Es, tx);
+            assert_eq!((s.prefs.language.as_str(), crate::i18n::tag()), ("es", "es"));
+            // An older core's /api/profiles carries no language field: the local choice stays.
+            s.take_profiles(serde_json::json!({ "profiles": [
+                { "id": "main", "name": "", "colour": 0, "active": true, "subtitles": null }
+            ] }), tx);
+            assert_eq!((s.prefs.language.as_str(), crate::i18n::tag()), ("es", "es"));
+            assert!(s.prefs.profile_languages.is_empty(), "the old core's answer clears the profile cache, not the local choice");
+        });
+        assert_eq!(Dest::Settings.label(), "Ajustes");
+    }
+
+    #[test]
+    fn a_corrupt_saved_language_falls_back_to_auto_at_startup() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = StartupEnglish::new();
+        let mut prefs: prefs::Prefs = serde_json::from_str(r#"{"welcomed":true,"language":"klingon"}"#).unwrap();
+        prefs.normalize();
+        assert_eq!((prefs.language.as_str(), prefs.startup_language()), ("auto", i18n::LanguagePref::Auto));
+        crate::i18n::install(i18n::LanguagePref::Auto);
+        let auto = crate::i18n::tag();
+        let other = if auto == "fr" { i18n::LanguagePref::En } else { i18n::LanguagePref::Fr };
+        crate::i18n::install(other);
+        let rt = startup_runtime(prefs);
+        assert_eq!(crate::i18n::tag(), auto, "a corrupt saved language starts on Auto, following the device");
+        let _ = rt;
     }
 }
