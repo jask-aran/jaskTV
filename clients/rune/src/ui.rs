@@ -5948,10 +5948,19 @@ fn title_play_widths(card: &Card, width: f32) -> (f32, f32) {
     (source, play)
 }
 
+/// Whether the title's action row will carry Manage files: exact once the page lists its own files, else what the card
+/// already says. A streamed-only TMDB card has neither mark, so no line is kept for a button that won't come.
+fn title_files_may_appear(page: Option<&TitlePage>, card: &Card) -> bool {
+    match page.filter(|p| !p.own.is_empty()) {
+        Some(p) => of_this_library(p),
+        None => card.mine || card.owned,
+    }
+}
+
 /// The height the title's action row keeps before and after its files are known: every control that row can hold, and
 /// its room for a longer label wrapping onto another line. The Watch together pill shares this row only on a computer;
 /// on a phone and a TV it keeps its own line below.
-fn title_actions_reserve_h(s: &State, card: &Card, width: f32) -> f32 {
+fn title_actions_reserve_h(s: &State, page: Option<&TitlePage>, card: &Card, width: f32) -> f32 {
     let phone = compact();
     let tv = on_tv();
     let (source_width, play_width) = title_play_widths(card, width);
@@ -5975,12 +5984,13 @@ fn title_actions_reserve_h(s: &State, card: &Card, width: f32) -> f32 {
         let words = "Play on";
         widths.push(title_action_slot_w(s, title_action_pill_w(words), 58.0 + words.chars().count() as f32 * 9.0));
     }
+    let files = title_files_may_appear(page, card);
     if desktop_layout() {
-        widths.push(title_action_slot_w(s, side, side));
+        if files { widths.push(title_action_slot_w(s, side, side)); }
         let (words, _) = rooms::title_words(s);
         let est = (70.0 + words.chars().count() as f32 * 9.0).min(260.0);
         widths.push(title_action_slot_w(s, title_action_pill_w(&words), est));
-    } else {
+    } else if files {
         let est = 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0;
         widths.push(title_action_slot_w(s, title_action_pill_w(MANAGE_FILES), est));
     }
@@ -6007,7 +6017,7 @@ const TITLE_RECORD_GAP: f32 = 10.0;
 /// A title's Play row (or its room while the files are still coming), the Watch together pill on its own line on a phone
 /// and a TV, and, for a show, Record under it.
 fn title_actions(s: &State, page: Option<&TitlePage>, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
-    let high = title_actions_reserve_h(s, card, width);
+    let high = title_actions_reserve_h(s, page, card, width);
     let actions = match page.filter(|p| !p.waits_for("files")) {
         Some(p) => col().w(width).min_h(high).child(play_buttons(s, p, card, eps, width)),
         None => actions_room(s, page, width, high),
@@ -6016,7 +6026,9 @@ fn title_actions(s: &State, page: Option<&TitlePage>, card: &Card, eps: &[(Episo
     if !desktop_layout() {
         // It took its own wrapped line before; keeping that line outside the Play row means its room is the same
         // whether the files are known yet, and a translated label can use the line's height without moving anything.
-        out = out.child(row().w(width).h(title_action_line_h(s)).items_center().child(rooms::title_button(s)));
+        let mut together = row().w(width).h(title_action_line_h(s)).items_center();
+        if compact() { together = together.justify_center(); }
+        out = out.child(together.child(rooms::title_button(s)));
     }
     let Some(record) = recordings::title_control(s, card) else { return out };
     out.child(row().w(width).h(TITLE_RECORD_H).items_center().justify_center().child(record))

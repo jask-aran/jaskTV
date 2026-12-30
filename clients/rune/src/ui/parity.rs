@@ -504,6 +504,49 @@ fn nothing_moves_as_a_titles_page_fills() {
     }
 }
 
+/// On a phone the Watch together pill sits centred on its own line, like the other rows of the title page.
+#[test]
+fn a_watch_together_pill_is_centred_on_a_phone() {
+    if !compact() { return; }
+    let rt = runtime(|s| s.open.push(library_title(false)));
+    let facts = at(&rt, "title-facts");
+    let watch = at(&rt, "watch-together");
+    let centre = facts[0] + facts[2] / 2.0;
+    assert!((watch[0] + watch[2] / 2.0 - centre).abs() < 1.0, "{watch:?} is not centred on {facts:?}");
+}
+
+/// A streamed-only title keeps no room for Manage files: on a 360pt phone its Watch together line follows the two
+/// lines its actions take, with no blank band between.
+#[test]
+fn a_streamed_title_keeps_no_room_for_manage_files() {
+    if !compact() { return; }
+    let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), ..Default::default() };
+    let page = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
+    let open = crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None };
+    let rt = runtime_of((360.0, 900.0), |s| s.open.push(open));
+    assert!(rt.presented("title-files").is_none(), "nothing to manage in this library");
+    let line = title_action_line_h(&rt.state);
+    let gap = at(&rt, "watch-together")[1] - at(&rt, "play")[1];
+    assert!((gap - (2.0 * line + TITLE_ACTION_GAP + TITLE_RECORD_GAP)).abs() < 1.0, "{gap} gap for {line}-high lines");
+}
+
+/// The same on a computer with another device: no empty line is kept above the overview for Manage files either.
+#[cfg(linked)]
+#[test]
+fn a_streamed_title_on_a_linked_computer_keeps_no_room_for_manage_files() {
+    if !desktop_layout() { return; }
+    crate::devices::pretend();
+    let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), overview: Some("Its story.".into()), ..Default::default() };
+    let page = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
+    let open = crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None };
+    let rt = runtime_of((1400.0, 900.0), |s| s.open.push(open));
+    assert!(rt.presented("title-files").is_none(), "nothing to manage in this library");
+    assert!(rt.presented("play-on").is_some(), "the linked device's pill is in the row");
+    let line = title_action_line_h(&rt.state);
+    let apart = at(&rt, "title-overview")[1] - at(&rt, "play")[1];
+    assert!(apart < 2.0 * line, "an empty line was reserved above the overview: {apart} apart with {line}-high lines");
+}
+
 /// A long season builds only the rows near the screen. It looks as a short one does, and every episode can be reached, from
 /// both ends.
 #[test]
