@@ -11207,7 +11207,7 @@ struct StatsView {
 }
 
 #[cfg(engine)]
-fn stats_view(facts: Vec<(&'static str, String)>, st: &StreamStats, duration: f64, ahead: f64, loading: bool, torrent_key: bool, rate: f64, overlay: bool) -> StatsView {
+fn stats_view(facts: Vec<(&'static str, String)>, st: &crate::StreamStats, duration: f64, ahead: f64, loading: bool, torrent_key: bool, rate: f64, overlay: bool) -> StatsView {
     let torrent = st.torrent.as_ref().filter(|t| t.found);
     let torrent_playing = torrent_key || torrent.is_some();
     let bitrate = torrent_bitrate(st.bitrate, torrent, duration);

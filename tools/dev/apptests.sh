@@ -5,7 +5,7 @@
 # One build at a time, and never someone else's: worktrees sharing this target folder look up to date to each other, so the
 # crates' first files are marked as changed.
 exec 9> $ROOT/.local/build.lock; flock 9
-cd $ROOT/.local/rune-src && rsync -a --delete --exclude target --exclude Cargo.toml --exclude Cargo.lock $ROOT/clients/rune/ examples/jasktv/ && touch examples/jasktv/build.rs examples/jasktv/src/lib.rs $ROOT/rust/{core,engine,torrent}/src/lib.rs && export CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0; L=$LOGS
+cd $ROOT/.local/rune-src && rsync -a --delete --exclude target --exclude Cargo.toml --exclude Cargo.lock $ROOT/clients/rune/ examples/jasktv/ && sed "s|path = \"../../rust/core\"|path = \"$ROOT/rust/core\"|" $ROOT/clients/rune/Cargo.toml > examples/jasktv/Cargo.toml && touch examples/jasktv/build.rs examples/jasktv/src/lib.rs $ROOT/rust/{core,engine,torrent}/src/lib.rs && export CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0; L=$LOGS
 # What the tests rely on: a day that begins at midnight UTC, and a film for the player.
 export TZ=UTC; film=$ROOT/.local/macplayer.mkv
 [ -f "$film" ] || ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=24:d=40 -f lavfi -i sine=d=40 -c:v libx264 -preset ultrafast -c:a aac "$film"
