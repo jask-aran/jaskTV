@@ -18,7 +18,7 @@ Use the real code and design names. When the user describes a component, state i
 |---|---|
 | `clients/rune/` | **The app** (Rust, on the Rune UI library): Windows, Android phone, Fire TV, browser preview |
 | `clients/rune/android/` | Its Android side (Kotlin, ExoPlayer/Media3 1.5.0) |
-| `clients/rune/native/` | The Windows player (`jp.c`, on FFmpeg) and our 53 patches to Rune |
+| `clients/rune/native/` | The Windows player (`jp.c`, on FFmpeg) and our 54 patches to Rune |
 | `rust/core`, `rust/engine`, `rust/torrent` | What every app runs inside: its API, playlists, live TV, sync, home server; shared logic; torrent engine |
 | `rust/server`, `rust/tray` | The same core as a server without a screen |
 | `site/` | The website, with the app running in it |
