@@ -38,6 +38,15 @@ pub fn clear_manual() {
     *REFUSED.lock().unwrap() = None;
 }
 
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialises tests that change the hand-entered server (`MANUAL`/`REFUSED`).
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The server entered by hand answers, but turns the secret entered with it down.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refused {
@@ -1761,6 +1770,7 @@ mod tests {
 
     #[test]
     fn a_server_that_turns_its_secret_down_is_known() {
+        let _lock = test_lock();
         set_manual("http://10.0.0.1:7000/".into(), "old".into());
         let at = "http://10.0.0.1:7000/s/old";
         assert_eq!(refused(), None);

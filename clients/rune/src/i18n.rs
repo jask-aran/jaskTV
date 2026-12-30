@@ -294,6 +294,15 @@ fn language_name(tag: &str) -> Option<&'static str> {
 }
 
 #[cfg(test)]
+static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serialises tests across modules that change the process-wide locale or Rune labels.
+#[cfg(test)]
+pub(crate) fn lock_locale() -> std::sync::MutexGuard<'static, ()> {
+    LOCALE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rune_i18n::{Catalog, LocaleInfo, Messages};
@@ -301,18 +310,11 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::Path;
-    use std::sync::Mutex;
-
-    static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     const fn span(start: u32, len: u32) -> [u8; 8] {
         let start = start.to_le_bytes();
         let len = len.to_le_bytes();
         [start[0], start[1], start[2], start[3], len[0], len[1], len[2], len[3]]
-    }
-
-    fn lock_locale() -> std::sync::MutexGuard<'static, ()> {
-        LOCALE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     struct RestoreEnglish;

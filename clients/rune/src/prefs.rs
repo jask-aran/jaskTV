@@ -55,7 +55,8 @@ pub struct Prefs {
     pub subtitle_style: crate::subs::Style,
     /// How much later or earlier they are, of the copies it was set for.
     pub subtitle_timing: Vec<crate::subs::Timing>,
-    /// Language chosen on this device: "auto" or en/es/fr/de/pt-BR, for first paint and when no profile overrides it.
+    /// Language chosen on this device: "auto" or en/es/fr/de/pt-BR, written only by set_language, for first paint and
+    /// when the active profile is on Auto (a profile's own language never overwrites it).
     pub language: String,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
