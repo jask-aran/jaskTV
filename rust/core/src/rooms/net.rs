@@ -2153,16 +2153,20 @@ mod tests {
         g.guest_down(Down::View(view_with_playback()), &pings);
         let since = g.snapshot()["rev"].as_u64().unwrap();
         assert!(g.snapshot()["sync"].is_null(), "no sync before a pong");
-        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock() - 4);
+        // The slower first trip is not the one the follower keeps, so the second pong really moves the clock.
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock());
+        std::thread::sleep(Duration::from_millis(100));
         g.guest_down(Down::Pong { n: 1, host_ms: 5_000 }, &pings);
         let snap = g.snapshot_for_wait(since, Instant::now() + Duration::from_millis(50)).unwrap();
         assert_ne!(snap["rev"].as_u64(), Some(since), "a pong that sets the clock bumps rev");
         assert!(!snap["sync"].is_null(), "the long poll returns the new sync");
         let before = snap["rev"].as_u64().unwrap();
-        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(2, clock() - 4);
+        let first_at = snap["sync"]["atMs"].as_i64().unwrap();
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(2, clock());
         g.guest_down(Down::Pong { n: 2, host_ms: 9_000 }, &pings);
         let snap = g.snapshot_for_wait(before, Instant::now() + Duration::from_millis(50)).unwrap();
         assert_ne!(snap["rev"].as_u64(), Some(before), "a pong that moves the clock bumps rev");
+        assert!(snap["sync"]["atMs"].as_i64().is_some_and(|at| at > first_at), "the long poll returns the moved sync");
         g.shutdown_for_test();
     }
 
@@ -2260,18 +2264,13 @@ mod tests {
     #[test]
     fn a_guest_told_full_keeps_no_view_chat_or_sync() {
         let g = guest("g0000019", "Fay");
-        {
-            let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
-            gs.status = GuestStatus::Joined;
-            gs.view = Some(view_with_playback());
-            gs.chat.push(json!({ "from": "g", "name": "Fay", "text": "hi", "at": 1 }));
-            gs.reaction = Some(json!({ "from": "g", "name": "Fay", "what": "heart", "at": 1 }));
-            gs.follower.pong(1, 100, 110, 5_000);
-        }
-        assert!(!g.snapshot()["sync"].is_null());
         let pings = Arc::new(Mutex::new(HashMap::new()));
-        assert!(!g.guest_down(Down::No { why: No::Full }, &pings));
+        assert!(!g.guest_down(Down::View(view_with_playback()), &pings));
+        assert!(!g.guest_down(Down::Chat { from: "g".into(), name: "Fay".into(), text: "hi".into(), at: 1 }, &pings));
+        assert!(!g.guest_down(Down::React { from: "g".into(), name: "Fay".into(), what: "heart".into() }, &pings));
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock().saturating_sub(4));
+        assert!(!g.guest_down(Down::Pong { n: 1, host_ms: 5_000 }, &pings));
+        assert!(!g.snapshot()["sync"].is_null());
         let snap = g.snapshot();
         assert_eq!(snap["state"], "refused");
         assert_eq!(snap["refusal"], "full");
@@ -2290,10 +2289,13 @@ mod tests {
             {
                 let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
                 let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
+                let v = view_with_playback();
                 gs.status = status;
-                gs.view = Some(view_with_playback());
+                gs.follower.playback(v.playback.clone());
+                gs.view = Some(v);
                 gs.follower.pong(1, 100, 110, 5_000);
             }
+            assert!(follower_is_kept(&g), "the follower would show sync in a joined room");
             let snap = g.snapshot();
             assert!(snap["view"].is_null(), "{} must not show a view", status.name());
             assert!(snap["sync"].is_null(), "{} must not show sync", status.name());
