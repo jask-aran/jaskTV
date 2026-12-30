@@ -53,6 +53,7 @@ mod series;
 mod servers;
 mod source_policy;
 mod sources;
+mod subtitles;
 mod phone_form;
 pub(crate) mod profiles;
 mod torrent_health;
@@ -70,6 +71,7 @@ pub struct Api {
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
     addons: addons::Addons,
+    subtitles: subtitles::Subtitles,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     watched: Mutex<Option<Watched>>,
@@ -891,6 +893,7 @@ impl Api {
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
             addons: addons::Addons::at(&dir),
+            subtitles: subtitles::Subtitles::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             watched: Mutex::new(None),

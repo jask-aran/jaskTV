@@ -3,6 +3,10 @@
 # Build output stays outside the repo (CARGO_TARGET_DIR) so the project folder stays small; `./build.sh clean` empties it.
 set -euo pipefail
 cd "$(dirname "$0")"
+# The app's key for OpenSubtitles, which stays out of the source. Without it a build has no "Find more subtitles".
+if [ -z "${JASKTV_OPENSUBTITLES_KEY:-}" ] && [ -f ../.local/opensubtitles-key ]; then JASKTV_OPENSUBTITLES_KEY=$(tr -d '[:space:]' < ../.local/opensubtitles-key); export JASKTV_OPENSUBTITLES_KEY; fi
+# Windows' cargo sees it too.
+case ":${WSLENV:-}:" in *:JASKTV_OPENSUBTITLES_KEY:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}JASKTV_OPENSUBTITLES_KEY" ;; esac
 target="${CARGO_TARGET_DIR:-$HOME/.cache/jasktv-core-target}"
 win_target='C:\Users\jaska\jaskTV-build\jasktv-core-target'
 win_src=/mnt/c/Users/jaska/jaskTV-build/jasktv-rust-src

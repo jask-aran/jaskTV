@@ -42,6 +42,7 @@ mod jump;
 mod telling;
 mod small;
 mod smtc;
+mod found_subs;
 mod subs;
 #[cfg(windows)]
 mod tray;
@@ -204,7 +205,7 @@ pub struct StreamStats {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PlayerMenu { Tracks, Subtitles, Speed, Volume }
+pub enum PlayerMenu { Tracks, Subtitles, FindSubtitles, Speed, Volume }
 
 /// Chunked immutable mono s16 samples. Snapshots share the full chunks (only a partial tail
 /// chunk is copied), so incrementally growing tap/PCM buffers never clone their prefix on the
@@ -302,6 +303,8 @@ pub struct Play {
     drawn_subtitle: subs::Subtitles,
     /// How much of the foot of the screen was kept from subtitles when it was last drawn, as a part of its height.
     pub subtitle_clear: std::cell::Cell<f32>,
+    /// Subtitles from outside the film.
+    pub(crate) found: found_subs::Found,
     /// Keep the last paused server picture until the replacement stream is ready.
     pub previous: Option<Player>,
     pub opened: bool,
@@ -1253,6 +1256,8 @@ pub struct State {
     enrolled_dirty: BTreeSet<String>,
     /// The profile's look of subtitles that is on its way to core.
     pub(crate) subtitle_style_sent: Option<subs::Style>,
+    /// OpenSubtitles, as Settings has it.
+    pub(crate) found_service: found_subs::Service,
     /// Latest `/api/settings` ask; replies from older asks are ignored.
     enrolled_request: u64,
     /// Separates account/server scopes and serializes writes within one scope.
@@ -5256,7 +5261,7 @@ impl State {
                 self.settings_page = None; self.settings_form = None; self.settings_remove = None;
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
-                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_addons(); }
+                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_addons(); self.load_found_service(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -5949,6 +5954,8 @@ impl State {
             "jellyfin-address" => &mut self.jellyfin_address,
             "jellyfin-user" => &mut self.jellyfin_user,
             "jellyfin-password" => &mut self.jellyfin_password,
+            "opensubtitles-user" => &mut self.found_service.user,
+            "opensubtitles-password" => &mut self.found_service.password,
             "addon-address" => &mut self.addon_edit,
             "fix-name" => &mut self.manage.name,
             "profile-name" => &mut self.profile_edit.as_mut()?.name,
@@ -5973,6 +5980,8 @@ impl State {
             "jellyfin-address" => &self.jellyfin_address.text,
             "jellyfin-user" => &self.jellyfin_user.text,
             "jellyfin-password" => &self.jellyfin_password.text,
+            "opensubtitles-user" => &self.found_service.user.text,
+            "opensubtitles-password" => &self.found_service.password.text,
             "addon-address" => &self.addon_edit.text,
             "fix-name" => &self.manage.name.text,
             "profile-name" => self.profile_edit.as_ref().map_or("", |e| &e.name.text),
@@ -7269,6 +7278,7 @@ haptics::answered(&r);
             #[cfg(engine)]
             drawn_subtitle: Default::default(),
             subtitle_clear: Default::default(),
+            found: Default::default(),
             #[cfg(engine)]
             video: Some(video),
             #[cfg(engine)]
@@ -9260,11 +9270,16 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else if quiet_overlay { 1000 } else { 250 }));
         // A line comes and goes when it is to, not at the next of those.
         #[cfg(engine)]
+        let later = s.play.as_ref().map_or(0, |p| s.subtitle_timing(p));
+        #[cfg(engine)]
         if let Some(p) = s.play.as_ref().filter(|p| !opening && p.playing()) {
             if let Some(v) = &p.video {
+                // Of those from outside no engine says when, and with the controls hidden a poll may be a second away.
+                if let Some(due) = p.found.change(p.time(), later).map(|d| d / v.speed().max(0.1)).filter(|d| *d < 1.0) { tx.wake_after(std::time::Duration::from_secs_f64(due + 0.004)); }
                 if let Some(due) = v.subtitles_change(p.time()).map(|d| d / v.speed().max(0.1)).filter(|d| *d < 0.25) { tx.wake_after(std::time::Duration::from_secs_f64(due + 0.004)); }
             }
         }
+        s.tend_found_subtitles();
         s.tell_subtitles();
         // The native surface presents each picture independently. While controls are hidden,
         // UI updates need only follow subtitle changes and the coarse skip-button clock.
@@ -9285,7 +9300,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // A live stream's controls and lists have no running clock: what they show changes by the minute, or with an
             // answer or a press, which draw them themselves.
             #[cfg(engine)]
-            let (badge, words) = p.video.as_ref().map_or((false, false), |v| (v.badge().is_some(), v.subtitle_track() >= 0));
+            let (badge, words) = p.video.as_ref().map_or((false, false), |v| (v.badge().is_some(), v.subtitle_track() >= 0 || p.found.on.is_some()));
             #[cfg(not(engine))]
             let (badge, words) = (false, false);
             let still = p.is_live() && playing && !words && !p.stats_open_active() && p.in_use.holder.is_none();
@@ -9295,7 +9310,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // whose player wakes this when one does.
             #[cfg(engine)]
             {
-                let subtitles = p.video.as_ref().filter(|_| words).map(|v| v.subtitles(p.time())).unwrap_or_default();
+                let subtitles = p.video.as_ref().filter(|_| words).map(|v| p.found.up(p.time(), later).unwrap_or_else(|| v.subtitles(p.time()))).unwrap_or_default();
                 if subtitles != p.drawn_subtitle { changed = true; }
                 p.drawn_subtitle = subtitles;
             }
@@ -10394,7 +10409,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
-        account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
+        account_note: None, found_service: found_subs::Service::new(), manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None, search_waits: 0,
         search_generation: 0, search_whole: false, search_weights: held::Weights::new(),

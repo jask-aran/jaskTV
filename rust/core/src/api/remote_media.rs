@@ -300,11 +300,10 @@ impl RemoteMedia {
             .is_some_and(|l| l.files.iter().any(|f| f.id == id))
     }
 
-    /// Forward one media request with its Range and length. It streams from its own thread, without
-    /// buffering the file or exposing the account server's access secret.
-    pub(super) fn serve(&self, core: &Core, request: tiny_http::Request, id: &str) {
+    /// Where a file is on its server, and the secret to ask with.
+    fn route(&self, core: &Core, id: &str) -> Option<(String, String)> {
         self.restore(core);
-        let route = self.library.read().unwrap().as_ref().and_then(|l| {
+        self.library.read().unwrap().as_ref().and_then(|l| {
             l.files.iter().find(|f| f.id == id).map(|f| {
                 let name = crate::search::enc(&f.path).replace('+', "%20");
                 (
@@ -312,7 +311,35 @@ impl RemoteMedia {
                     l.secret.clone(),
                 )
             })
-        });
+        })
+    }
+
+    /// A file's size, and its first and last `n` bytes.
+    pub(super) fn ends(&self, core: &Core, id: &str, n: u64) -> Option<super::subtitles::Ends> {
+        let (url, secret) = self.route(core, id)?;
+        let part = |from: u64, to: u64| {
+            let reply = ureq::get(&url)
+                .timeout(Duration::from_secs(4))
+                .set("Authorization", &format!("Bearer {secret}"))
+                .set("Accept-Encoding", "identity")
+                .set("Range", &format!("bytes={from}-{to}"))
+                .call()
+                .ok()
+                .filter(|r| r.status() == 206)?;
+            let size = reply.header("Content-Range")?.rsplit('/').next()?.parse::<u64>().ok()?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(reply.into_reader(), n), &mut bytes).ok()?;
+            Some((size, bytes))
+        };
+        let (size, head) = part(0, n - 1)?;
+        let (_, tail) = part(size.checked_sub(n)?, size - 1)?;
+        Some((size, head, tail))
+    }
+
+    /// Forward one media request with its Range and length. It streams from its own thread, without
+    /// buffering the file or exposing the account server's access secret.
+    pub(super) fn serve(&self, core: &Core, request: tiny_http::Request, id: &str) {
+        let route = self.route(core, id);
         let Some((url, secret)) = route else {
             let _ = request.respond(tiny_http::Response::empty(404));
             return;

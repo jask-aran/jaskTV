@@ -10,6 +10,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD; target=x86_64-pc-windows-gnu; t=x86_64-w64-mingw32; rune=$repo/.local/rune-win-6e57ad7
+# The app's key for OpenSubtitles, which stays out of the source. Without it a build has no "Find more subtitles".
+if [ -z "${JASKTV_OPENSUBTITLES_KEY:-}" ] && [ -f .local/opensubtitles-key ]; then JASKTV_OPENSUBTITLES_KEY=$(tr -d '[:space:]' < .local/opensubtitles-key); export JASKTV_OPENSUBTITLES_KEY; fi
 export FFMPEG_DIR=${FFMPEG_DIR:-$repo/.local/ffmpeg-win}
 [ -f "$FFMPEG_DIR/lib/libavcodec.dll.a" ] || { echo "no FFmpeg for Windows in $FFMPEG_DIR" >&2; exit 1; }
 

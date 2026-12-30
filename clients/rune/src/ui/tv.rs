@@ -223,6 +223,8 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "jellyfin-address" => "http://server:8096",
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",
+        "opensubtitles-user" => "OpenSubtitles username",
+        "opensubtitles-password" => "OpenSubtitles password",
         "addon-address" => "https://…/manifest.json",
         "fix-name" => "Its name",
         "profile-name" => "Name",
@@ -247,7 +249,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
 
 /// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
 pub(super) fn secure_field(key: &str) -> bool {
-    matches!(key, "jellyfin-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
+    matches!(key, "jellyfin-password" | "opensubtitles-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
 }
 
 /// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`
@@ -296,6 +298,8 @@ fn system_field(s: &State, hint: &str) -> El {
         "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
         "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
         "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),
+        "opensubtitles-user" => (&s.found_service.user, |s: &mut State| &mut s.found_service.user),
+        "opensubtitles-password" => (&s.found_service.password, |s: &mut State| &mut s.found_service.password),
         "addon-address" => (&s.addon_edit, |s: &mut State| &mut s.addon_edit),
         "fix-name" => (&s.manage.name, |s: &mut State| &mut s.manage.name),
         "tmdb-key" => (&s.tmdb_key_edit, |s: &mut State| &mut s.tmdb_key_edit),

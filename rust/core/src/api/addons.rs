@@ -478,7 +478,7 @@ enum Look {
 }
 
 /// Where a redirect from `from` leads. None: nowhere a film could be.
-fn redirect(from: &str, to: &str) -> Option<String> {
+pub(super) fn redirect(from: &str, to: &str) -> Option<String> {
     if to.starts_with("http://") || to.starts_with("https://") {
         return Some(to.to_string());
     }

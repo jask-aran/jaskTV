@@ -287,6 +287,9 @@ foreach ($p in (Get-ChildItem -LiteralPath (Join-Path $Repo 'clients\rune\native
 }
 # jasktv core (rust/) as a Windows-local copy beside the checkout, like tools/rune.sh's jasktv-rust.
 Sync-Tree (Join-Path $Repo 'rust') $RustCoreDir 'rust (jasktv core)'
+# The app's key for OpenSubtitles, which stays out of the source.
+$subtitlesKey = Join-Path $Repo '.local\opensubtitles-key'
+if (-not $env:JASKTV_OPENSUBTITLES_KEY -and (Test-Path $subtitlesKey)) { $env:JASKTV_OPENSUBTITLES_KEY = [IO.File]::ReadAllText($subtitlesKey).Trim() }
 $jaskCargoPath = Join-Path $RuneDir 'examples\jasktv\Cargo.toml'
 $jaskToml = [IO.File]::ReadAllText($jaskCargoPath)
 $coreWinPath = $RustCoreDir.Replace('\', '/')

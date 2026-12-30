@@ -217,7 +217,7 @@ fn showing(s: &State, what: Do) -> bool {
         Do::Account => s.account_open,
         Do::Episodes => s.player_episodes,
         Do::Copies => s.player_sources,
-        Do::Tracks => play.is_some_and(|p| matches!(p.player_menu, Some(PlayerMenu::Tracks | PlayerMenu::Subtitles))),
+        Do::Tracks => play.is_some_and(|p| matches!(p.player_menu, Some(PlayerMenu::Tracks | PlayerMenu::Subtitles | PlayerMenu::FindSubtitles))),
         // They go on being set with their panel open.
         Do::Timing | Do::Letters => play.is_some_and(|p| p.player_menu == Some(PlayerMenu::Subtitles)),
         Do::Info => play.is_some_and(Play::stats_open_active),
@@ -360,7 +360,7 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
         }
         Do::Timing | Do::Letters => {
             let up = nth == 1;
-            let on = s.play.as_ref().and_then(video).is_some_and(|v| v.subtitle_track() >= 0);
+            let on = s.play.as_ref().and_then(video).is_some_and(|v| v.subtitle_track() >= 0) || s.play.as_ref().is_some_and(|p| p.found.on.is_some());
             let said = if !on { "Subtitles are off".to_string() } else if what == Do::Timing {
                 s.time_subtitles(Some(if up { 100 } else { -100 }), tx);
                 format!("Subtitles: {}", crate::subs::timing_words(s.subtitle_timing(s.play.as_ref()?)).to_lowercase())
@@ -569,6 +569,10 @@ fn subtitle_to_show(tracks: &[Track], last: Option<i32>) -> Option<&Track> {
 
 fn subtitles(s: &mut State) {
     let clock = s.clock;
+    if let Some(note) = s.flip_found_subtitles() {
+        if let Some(p) = &mut s.play { p.note = Some((note, clock + 1.5)); }
+        return;
+    }
     let Some(p) = &mut s.play else { return };
     let Some(v) = video(p) else { return };
     let (now, of) = (v.subtitle_track(), p.item.media_key.clone());
