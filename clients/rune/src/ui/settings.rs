@@ -1136,7 +1136,8 @@ mod tests {
             ("silo", "server-address", "silo-password-signin", "silo-quick"),
             ("plex", "server-address", "plex-password-signin", ""),
         ] {
-            rt.update(|s, _| s.settings_form = Some(kind));
+            // Land the removed form on the same frame: its exit spring would otherwise still list its keys.
+            rt.update(|s, tx| { s.settings_form = Some(kind); tx.instant(); });
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             let all = keys(&rt);
             assert!(all.iter().any(|k| k == field), "{kind}: {field}");

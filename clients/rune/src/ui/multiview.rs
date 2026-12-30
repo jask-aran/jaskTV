@@ -587,7 +587,9 @@ mod tests {
         *probe.at.lock().unwrap() = 150.0;
         *probe.held.lock().unwrap() = Some((100.0, 400.0));
         let inside = probe.clone();
-        let mut rt = runtime(size(), move |s| panes_into(s, &["live|u|a"], &[inside]));
+        let other = Probe::new(false);
+        // Two panes keep the session open: one pane settles back to the ordinary single player on the poll.
+        let mut rt = runtime(size(), move |s| panes_into(s, &["live|u|a", "live|u|b"], &[inside, other]));
         rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
         rt.update(|s, _| {
             let p = s.play.as_mut().expect("the chosen pane drives the play");

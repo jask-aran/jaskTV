@@ -1051,6 +1051,8 @@ fn the_more_sheet_names_the_same_keys_as_the_row() {
     #[cfg(linked)]
     {
         crate::devices::pretend();
+        // Linked devices are read at build time: redraw the sheet now the test has them.
+        rt.update(|_, tx| tx.instant());
         frames(&mut rt, 5);
         assert_eq!(help(&rt, "more-devices"), wants("Play on another device", shortcuts::Do::Devices));
     }

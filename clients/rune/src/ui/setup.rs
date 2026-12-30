@@ -712,6 +712,8 @@ mod tests {
             s.setup = Some(Step::Server(ServerKind::Jellyfin));
             s.server_kind = ServerKind::Jellyfin;
         });
+        // The standalone test runtime has no poll: take the first frame's phone-form ask as the app's poll does.
+        rt.update(|s, tx| { let now = tx.clock(); s.follow_phone_form(now, tx); });
         let mut jelly = crate::net::take_test_phone_posts();
         assert_eq!(jelly.len(), 1, "the Jellyfin page is asked for once");
         assert_eq!(jelly[0].0, "/api/phone-form/jellyfin");
