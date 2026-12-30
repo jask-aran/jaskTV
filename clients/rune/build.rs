@@ -6,11 +6,15 @@
 // - jasktv-jp-deckard.dll: the same jp.c against Deckard's FFmpeg, which the app loads with JASKTV_FFMPEG=deckard;
 // - jasktv-jp-stock.dll: jp.c against the stock FFmpeg again, so jpbench can load either engine the same way;
 // - jpbench.exe (native/jpbench.c): times opening and decoding one file with each engine.
+use rune_i18n::codegen::{Options, generate_with};
 use std::path::{Path, PathBuf};
 
 const FFMPEG_LIBS: [&str; 5] = ["avformat", "avcodec", "avutil", "swresample", "avfilter"];
 
 fn main() {
+    // Every target, browser included, carries all five languages: no runtime fetch or fallback HTTP request.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    generate_with(Path::new("i18n"), &out, Options::new().with_icu(true).with_later(false)).expect("generate the i18n catalogue");
     println!("cargo:rerun-if-changed=native/jp.c");
     println!("cargo:rerun-if-changed=native/jpbench.c");
     println!("cargo:rerun-if-changed=native/sound.c");

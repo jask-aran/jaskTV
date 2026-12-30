@@ -35,6 +35,8 @@ sha2 = "0.10"
 flate2 = "1"
 # The ambient background's accent colour, from a small poster (as the desktop app picks it).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+# The app's own words in its five languages, generated from i18n/ (build.rs) and looked up by src/i18n.rs.
+rune-i18n = { workspace = true, features = ["runtime"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rune = { workspace = true, default-features = true }
@@ -69,6 +71,8 @@ windows = { version = "0.62", features = ["Foundation", "Media_Control", "Storag
 [build-dependencies]
 cc = "1"
 winresource = "=0.1.34"
+# Only the catalogue generator in the build script, without the runtime's OS bindings.
+rune-i18n = { workspace = true, default-features = false, features = ["codegen"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Rune's defaults that a browser has a use for. Without `jspi`, which only new Chrome runs: Safari and Firefox refuse the

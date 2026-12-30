@@ -1,0 +1,10 @@
+{
+  "layers": ["meta", "app", "settings", "player", "core", "chrome", "manage", "live", "devices", "os", "android", "web"],
+  "locales": [
+    { "id": "en", "tag": "en", "label": "English" },
+    { "id": "es", "tag": "es", "label": "Español" },
+    { "id": "fr", "tag": "fr", "label": "Français" },
+    { "id": "de", "tag": "de", "label": "Deutsch" },
+    { "id": "pt-BR", "tag": "pt-BR", "label": "Português (Brasil)" }
+  ]
+}
