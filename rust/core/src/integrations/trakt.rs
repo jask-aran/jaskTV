@@ -1,8 +1,9 @@
 //! Trakt: device sign-in, single-use token refresh, watched history pull/push and playback scrobbles for one profile.
 //!
 //! The client id comes from the build (`JASKTV_TRAKT_CLIENT_ID`, like the OpenSubtitles key) and is never a person's
-//! secret. Tokens live only in the account "st" record `traktConnection:<profile>`; refresh exchanges serialise and
-//! replace both tokens in one write because Trakt's refresh token is single-use. No token, URL or device code is put in
+//! secret. Tokens live only in the account "st" record `traktConnection:<profile>`; refresh exchanges serialise, only
+//! run while this device may hold the sync lease and catch up the account first, replacing both tokens in one write
+//! because Trakt's refresh token is single-use. No token, URL or device code is put in
 //! an error, a log line or a request sent anywhere else. Pull uses `/sync/last_activities` to skip an unchanged watched
 //! read, pushes only after the sync worker's pull, and treats a duplicate scrobble's 409 as already recorded.
 
@@ -362,11 +363,23 @@ impl Trakt {
         }
     }
 
-    /// Exchange the single-use refresh token under a lock, replacing both tokens in the stored connection. If another
-    /// caller already rotated the token we saw, use that newer connection instead of spending the old refresh token.
+    /// Only the device holding the profile's sync lease may replace the access token: a refresh invalidates the token
+    /// every other device is holding. Without an account or a live lease held elsewhere, this device may.
+    fn may_refresh(&self, profile: &str) -> bool {
+        let Some((me, _)) = self.link.identity() else { return true };
+        let Some(lease) = self.link.shared("lease", &Service::Trakt.lease_key(profile)) else { return true };
+        let holder = lease["holder"].as_str().unwrap_or("");
+        let until = lease["until"].as_i64().unwrap_or(0);
+        holder.is_empty() || holder == me.as_str() || until <= self.link.server_now()
+    }
+
+    /// Exchange the single-use refresh token under a lock, replacing both tokens in the stored connection. Catch up
+    /// the account first and on 400/401: another device may have spent the token we hold, and its newer connection is
+    /// the one to use instead of spending an already-used refresh token.
     fn exchange_refresh(&self, profile: &str, seen_token: Option<&str>) -> Result<Connection, String> {
         static REFRESH: Mutex<()> = Mutex::new(());
         let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        self.link.catch_up_now();
         let conn = read_connection(&self.link, profile)?;
         if conn.token.trim().is_empty() {
             return Err("Trakt isn't connected.".into());
@@ -375,6 +388,9 @@ impl Trakt {
             if conn.token != seen {
                 return Ok(conn);
             }
+        }
+        if !self.may_refresh(profile) {
+            return Err("Another device is syncing Trakt.".into());
         }
         if conn.refresh.trim().is_empty() {
             return Err("Trakt needs signing in again.".into());
@@ -387,6 +403,12 @@ impl Trakt {
         });
         let answer = self.auth_call(profile, "POST", "/oauth/token", Some(&body))?;
         if answer.status == 400 || answer.status == 401 {
+            // Another device may have rotated the grant while our request was on its way.
+            self.link.catch_up_now();
+            let current = read_connection(&self.link, profile)?;
+            if !current.token.trim().is_empty() && current.token != conn.token {
+                return Ok(current);
+            }
             return Err("Trakt needs signing in again.".into());
         }
         if !(200..300).contains(&answer.status) {
@@ -403,7 +425,7 @@ impl Trakt {
             return Err("Trakt isn't connected.".into());
         }
         let due = conn.expires_at > 0 && now_ms().saturating_add(REFRESH_MARGIN_MS) >= conn.expires_at;
-        if due && !conn.refresh.trim().is_empty() {
+        if due && !conn.refresh.trim().is_empty() && self.may_refresh(profile) {
             return self.exchange_refresh(profile, Some(&conn.token));
         }
         Ok(conn)
@@ -474,19 +496,26 @@ impl Trakt {
     /// Poll once for the pending device code, never before its interval and never at or after its expiry. A 200 saves
     /// the connection and returns state "connected"; an unapproved code returns state "pending" and waits one interval.
     pub(crate) fn device_poll(&self, profile: &str) -> Result<Value, String> {
-        let pending = devices().lock().unwrap_or_else(|e| e.into_inner()).get(profile).cloned()
-            .ok_or_else(|| "No Trakt sign-in is waiting.".to_string())?;
         let now = now_ms();
-        if now >= pending.expires_at {
+        let pending = {
             let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(profile).is_some_and(|p| p.device_code == pending.device_code) {
-                map.remove(profile);
+            let Some(p) = map.get(profile).cloned() else { return Err("No Trakt sign-in is waiting.".to_string()) };
+            if now >= p.expires_at {
+                if map.get(profile).is_some_and(|q| q.device_code == p.device_code) {
+                    map.remove(profile);
+                }
+                return Err("That Trakt code has expired; start again.".into());
             }
-            return Err("That Trakt code has expired; start again.".into());
-        }
-        if now < pending.next_poll {
-            return Ok(json!({ "state": "pending", "code": pending.user_code }));
-        }
+            if now < p.next_poll {
+                return Ok(json!({ "state": "pending", "code": p.user_code }));
+            }
+            // Advance before the request: a second poll arriving while the token exchange is in flight must not reach
+            // /oauth/device/token again and see the code as already used.
+            if let Some(q) = map.get_mut(profile).filter(|q| q.device_code == p.device_code) {
+                q.next_poll = now.saturating_add(q.interval_ms);
+            }
+            p
+        };
         let client = Trakt {
             link: self.link.clone(),
             api: pending.api.clone(),
@@ -520,7 +549,7 @@ impl Trakt {
             400 => {
                 let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = map.get_mut(profile).filter(|p| p.device_code == pending.device_code) {
-                    p.next_poll = now.saturating_add(p.interval_ms);
+                    p.next_poll = now_ms().saturating_add(p.interval_ms);
                 }
                 Ok(json!({ "state": "pending", "code": pending.user_code }))
             }
@@ -705,7 +734,10 @@ pub(crate) fn cancel(profile: &str) {
 mod tests {
     use super::*;
     use crate::Config;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use jasktv_engine::records;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const ACCOUNT_KEY: jasktv_engine::crypto::AccountKey = [7u8; 32];
 
     struct Clock;
     impl Drop for Clock {
@@ -732,6 +764,7 @@ mod tests {
         stop: Arc<AtomicBool>,
         server: Arc<tiny_http::Server>,
         thread: Option<std::thread::JoinHandle<()>>,
+        workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     }
 
     impl Fake {
@@ -740,32 +773,39 @@ mod tests {
             let base = format!("http://{}", server.server_addr());
             let seen = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
-            let (srv, log, running) = (server.clone(), seen.clone(), stop.clone());
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            let handler = Arc::new(handler);
+            let (srv, log, running, slots) = (server.clone(), seen.clone(), stop.clone(), workers.clone());
             let thread = std::thread::spawn(move || {
                 while !running.load(Ordering::SeqCst) {
                     let Ok(Some(mut request)) = srv.recv_timeout(Duration::from_millis(20)) else { continue };
-                    let method = request.method().as_str().to_string();
-                    let path = request.url().split('?').next().unwrap_or("").to_string();
-                    let headers: HashMap<String, String> = request
-                        .headers()
-                        .iter()
-                        .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
-                        .collect();
-                    let mut text = String::new();
-                    let _ = request.as_reader().read_to_string(&mut text);
-                    let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-                    log.lock().unwrap().push(Seen { method: method.clone(), path: path.clone(), headers: headers.clone(), body: body.clone() });
-                    let (status, value, extra) = handler(&method, &path, &body, &headers);
-                    let mut reply = tiny_http::Response::from_string(value.to_string())
-                        .with_status_code(status)
-                        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
-                    for (name, value) in extra {
-                        reply = reply.with_header(tiny_http::Header::from_bytes(name.into_bytes(), value.into_bytes()).unwrap());
-                    }
-                    let _ = request.respond(reply);
+                    let (handler, log) = (handler.clone(), log.clone());
+                    // One thread per request so a poll waiting on /users/settings doesn't hold up a concurrent call.
+                    let worker = std::thread::spawn(move || {
+                        let method = request.method().as_str().to_string();
+                        let path = request.url().split('?').next().unwrap_or("").to_string();
+                        let headers: HashMap<String, String> = request
+                            .headers()
+                            .iter()
+                            .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+                            .collect();
+                        let mut text = String::new();
+                        let _ = request.as_reader().read_to_string(&mut text);
+                        let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                        log.lock().unwrap().push(Seen { method: method.clone(), path: path.clone(), headers: headers.clone(), body: body.clone() });
+                        let (status, value, extra) = handler(&method, &path, &body, &headers);
+                        let mut reply = tiny_http::Response::from_string(value.to_string())
+                            .with_status_code(status)
+                            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+                        for (name, value) in extra {
+                            reply = reply.with_header(tiny_http::Header::from_bytes(name.into_bytes(), value.into_bytes()).unwrap());
+                        }
+                        let _ = request.respond(reply);
+                    });
+                    slots.lock().unwrap().push(worker);
                 }
             });
-            Fake { base, seen, stop, server, thread: Some(thread) }
+            Fake { base, seen, stop, server, thread: Some(thread), workers }
         }
 
         fn seen(&self) -> Vec<Seen> {
@@ -779,6 +819,9 @@ mod tests {
             self.server.unblock();
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
+            }
+            for worker in self.workers.lock().unwrap().drain(..) {
+                let _ = worker.join();
             }
         }
     }
@@ -1179,5 +1222,291 @@ mod tests {
 
     fn stored_opt(link: &Link, profile: &str) -> Option<Connection> {
         link.synced(|s| s.settings.get(&Service::Trakt.connection_key(profile)).cloned()).and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    fn wall_now() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(0)
+    }
+
+    /// A stamp later than anything this device writes now, standing for a record another device wrote.
+    fn future_stamp() -> String {
+        format!("{:013}-0000-elsewher", wall_now() + 60_000)
+    }
+
+    #[derive(Default)]
+    struct AccountData {
+        records: HashMap<String, (String, String, i64)>,
+        seq: i64,
+    }
+
+    #[derive(Clone)]
+    struct AccountFake {
+        url: String,
+        at: Arc<Mutex<AccountData>>,
+    }
+
+    impl AccountFake {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let at = Arc::new(Mutex::new(AccountData::default()));
+            let shared = at.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Read, Write};
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let (mut lines, mut length) = (Vec::new(), 0);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() { break; }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") { length = v.trim().parse().unwrap_or(0); }
+                        lines.push(line.trim().to_string());
+                    }
+                    let mut body = vec![0; length];
+                    let _ = reader.read_exact(&mut body);
+                    let mut a = shared.lock().unwrap();
+                    let (status, reply) = if lines.first().is_some_and(|l| l.starts_with("GET /v2/records")) {
+                        let since = lines[0].split("since=").nth(1)
+                            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                            .and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                        let mut list: Vec<_> = a.records.iter().filter(|(_, r)| r.2 > since)
+                            .map(|(id, r)| json!({ "id": id, "stamp": r.0, "data": r.1, "seq": r.2 })).collect();
+                        list.sort_by_key(|r| r["seq"].as_i64());
+                        (200, json!({ "seq": a.seq, "records": list, "more": false, "now": now_ms() }))
+                    } else if lines.first().is_some_and(|l| l.starts_with("POST /v2/records")) {
+                        let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let (mut accepted, mut stale) = (Vec::new(), Vec::new());
+                        for r in sent["records"].as_array().into_iter().flatten() {
+                            let id = r["id"].as_str().unwrap_or("").to_string();
+                            let stamp = r["stamp"].as_str().unwrap_or("").to_string();
+                            let data = r["data"].as_str().unwrap_or("").to_string();
+                            if let Some(cur) = a.records.get(&id).filter(|c| c.0 >= stamp) {
+                                if cur.0 == stamp {
+                                    accepted.push(json!({ "id": id, "seq": cur.2 }));
+                                } else {
+                                    stale.push(json!({ "id": id, "stamp": cur.0, "data": cur.1, "seq": cur.2 }));
+                                }
+                                continue;
+                            }
+                            a.seq += 1;
+                            let seq = a.seq;
+                            accepted.push(json!({ "id": id, "seq": seq }));
+                            a.records.insert(id, (stamp, data, seq));
+                        }
+                        (200, json!({ "seq": a.seq, "accepted": accepted, "stale": stale, "rejected": [], "now": now_ms() }))
+                    } else {
+                        (404, json!({}))
+                    };
+                    let reply = reply.to_string();
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                }
+            });
+            AccountFake { url, at }
+        }
+
+        /// Put a record as another device would have written it.
+        fn has(&self, coll: &str, key: &str, value: Value, stamp: &str) {
+            let r = records::seal(&ACCOUNT_KEY, coll, key, stamp, Some(value));
+            let mut a = self.at.lock().unwrap();
+            a.seq += 1;
+            let seq = a.seq;
+            a.records.insert(r.id, (r.stamp, r.data, seq));
+        }
+    }
+
+    /// A Link already signed in to [base] as [device], with the account key whose records AccountFake seals.
+    fn signed_folder(name: &str, base: &str, device: &str) -> (Arc<Link>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jasktv-trakt-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = json!({
+            "access_secret": "test-access-secret",
+            "server": base,
+            "token": "jt1.test.token",
+            "device_id": device,
+            "email": "tv@example.invalid",
+            "account_key": jasktv_engine::crypto::key_to_text(&ACCOUNT_KEY),
+            "record_rev": 0,
+            "tag": "tagtag12",
+            "paired_clients": [],
+            "paired_mesh_key": null,
+            "pair_epoch": 0,
+            "left": [],
+            "ended_at": null,
+        });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+        (Link::load(dir.join("state.json"), base, 7000, "full", vec![]), dir)
+    }
+
+    #[test]
+    fn a_refresh_catches_up_first_and_uses_a_newer_device_s_token() {
+        let account = AccountFake::start();
+        let fake = Fake::start(|method, path, _, headers| match (method, path) {
+            ("GET", "/sync/last_activities") if headers.get("authorization").map(String::as_str) == Some("Bearer a2") => (
+                200,
+                json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }),
+                vec![],
+            ),
+            ("GET", "/sync/last_activities") => (401, json!({ "error": "invalid_token" }), vec![]),
+            ("GET", "/sync/watched/movies") | ("GET", "/sync/watched/shows") => (200, json!([]), vec![]),
+            ("POST", "/oauth/token") => (400, json!({ "error": "invalid_grant" }), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = signed_folder("refresh-catch-up", &account.url, "device-a");
+        connect(&link, "main", "a1", "r1", 1_800_000_000_000 + 30_000);
+        // Another device refreshed the grant and saved the newer pair in the account.
+        let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000 + 604_800_000, "user": "sam" });
+        account.has("st", &Service::Trakt.connection_key("main"), newer, &future_stamp());
+        let trakt = client(&fake.base, link.clone());
+        let got = trakt.pull("main", None).unwrap();
+        assert!(got.plays.is_empty());
+        let conn = stored(&link, "main");
+        assert_eq!((conn.token.as_str(), conn.refresh.as_str()), ("a2", "r2"));
+        let seen = fake.seen();
+        assert!(seen.iter().all(|r| r.path != "/oauth/token"), "the stale cached refresh token must not be spent");
+        let activities = seen.iter().find(|r| r.path == "/sync/last_activities").unwrap();
+        assert_eq!(activities.headers.get("authorization").map(String::as_str), Some("Bearer a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_400_from_the_token_endpoint_catches_up_to_the_device_that_spent_the_refresh_token() {
+        let account = AccountFake::start();
+        let account_for_fake = account.clone();
+        let fake = Fake::start(move |method, path, body, headers| match (method, path) {
+            ("POST", "/oauth/token") => {
+                if body["refresh_token"] == json!("r1") {
+                    let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000 + 604_800_000, "user": "sam" });
+                    account_for_fake.has("st", &Service::Trakt.connection_key("main"), newer, &future_stamp());
+                }
+                (400, json!({ "error": "invalid_grant" }), vec![])
+            }
+            ("GET", "/sync/last_activities") if headers.get("authorization").map(String::as_str) == Some("Bearer a2") => (
+                200,
+                json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }),
+                vec![],
+            ),
+            ("GET", "/sync/last_activities") => (401, json!({ "error": "invalid_token" }), vec![]),
+            ("GET", "/sync/watched/movies") | ("GET", "/sync/watched/shows") => (200, json!([]), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = signed_folder("refresh-400", &account.url, "device-a");
+        connect(&link, "main", "a1", "r1", 1_800_000_000_000 + 30_000);
+        let trakt = client(&fake.base, link.clone());
+        let got = trakt.pull("main", None).unwrap();
+        assert!(got.plays.is_empty());
+        let conn = stored(&link, "main");
+        assert_eq!((conn.token.as_str(), conn.refresh.as_str()), ("a2", "r2"));
+        let seen = fake.seen();
+        let token_calls: Vec<_> = seen.iter().filter(|r| r.path == "/oauth/token").collect();
+        assert_eq!(token_calls.len(), 1, "the spent refresh token is tried once, then the account's newer connection is used");
+        assert_eq!(token_calls[0].body["refresh_token"], json!("r1"));
+        let activities = seen.iter().find(|r| r.path == "/sync/last_activities").unwrap();
+        assert_eq!(activities.headers.get("authorization").map(String::as_str), Some("Bearer a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_due_token_is_not_refreshed_while_another_device_holds_the_lease() {
+        let account = AccountFake::start();
+        let expired = Arc::new(AtomicBool::new(false));
+        let expired_for_fake = expired.clone();
+        let fake = Fake::start(move |method, path, _, headers| match (method, path) {
+            ("GET", "/sync/last_activities")
+                if headers.get("authorization").map(String::as_str) == Some("Bearer a1") && !expired_for_fake.load(Ordering::SeqCst) =>
+            (
+                200,
+                json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }),
+                vec![],
+            ),
+            ("GET", "/sync/last_activities") => (401, json!({ "error": "invalid_token" }), vec![]),
+            ("GET", "/sync/watched/movies") | ("GET", "/sync/watched/shows") => (200, json!([]), vec![]),
+            ("POST", "/oauth/token") => {
+                (200, json!({ "access_token": "a2", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r2", "scope": "public", "created_at": 1 }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let t = 1_800_000_000_000;
+        let _clock = clock(t);
+        let (link, dir) = signed_folder("refresh-lease", &account.url, "device-a");
+        connect(&link, "main", "a1", "r1", t + 30_000);
+        let until = link.server_now() + 3_600_000;
+        account.has("lease", &Service::Trakt.lease_key("main"), json!({ "holder": "device-b", "rank": 3, "until": until }), &future_stamp());
+        assert!(link.catch_up_now());
+        let trakt = client(&fake.base, link.clone());
+        let got = trakt.pull("main", None).unwrap();
+        assert!(got.plays.is_empty());
+        assert_eq!(stored(&link, "main").token, "a1", "the still-valid token is used without refreshing");
+        // Once it expires, this device still must not spend the shared refresh token while another holds the lease.
+        expired.store(true, Ordering::SeqCst);
+        TEST_NOW.with(|c| c.set(Some(t + 86_400_000)));
+        assert_eq!(trakt.pull("main", None).unwrap_err(), "Another device is syncing Trakt.");
+        let seen = fake.seen();
+        assert!(seen.iter().all(|r| r.path != "/oauth/token"), "a device without the sync lease must not refresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_poll_during_a_token_exchange_waits_instead_of_using_the_code_twice() {
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let gate_for_fake = gate.clone();
+        let tokens = Arc::new(AtomicUsize::new(0));
+        let tokens_for_fake = tokens.clone();
+        let fake = Fake::start(move |method, path, body, _| match (method, path) {
+            ("POST", "/oauth/device/code") => (
+                200,
+                json!({ "device_code": "d1", "user_code": "RACE1234", "verification_url": "https://auth.trakt.tv/activate", "expires_in": 600, "interval": 2 }),
+                vec![],
+            ),
+            ("POST", "/oauth/device/token") => {
+                let n = tokens_for_fake.fetch_add(1, Ordering::SeqCst);
+                if n == 0 && body["code"] == json!("d1") {
+                    (200, json!({ "access_token": "a1", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r1", "scope": "public", "created_at": 1 }), vec![])
+                } else {
+                    (409, json!({ "error": "already_used" }), vec![])
+                }
+            }
+            ("GET", "/users/settings") => {
+                let (lock, cv) = &*gate_for_fake;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+                (200, json!({ "user": { "username": "sam", "private": false } }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let t = 1_800_000_000_000;
+        let (link, dir) = folder("poll-race");
+        let trakt = client(&fake.base, link.clone());
+        let _main_clock = clock(t);
+        trakt.device_start("race").unwrap();
+        let first_client = trakt.clone();
+        let first = std::thread::spawn(move || {
+            let _clock = clock(t + 2_000);
+            first_client.device_poll("race")
+        });
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+        TEST_NOW.with(|c| c.set(Some(t + 2_500)));
+        let second = trakt.device_poll("race");
+        g.1 = true;
+        cv.notify_all();
+        drop(g);
+        let first_result = first.join().unwrap();
+        assert_eq!(second.unwrap()["state"], json!("pending"), "a poll during the token exchange waits for the next interval");
+        assert_eq!(first_result.unwrap(), json!({ "state": "connected", "user": "sam" }));
+        assert_eq!(tokens.load(Ordering::SeqCst), 1, "the code is exchanged once");
+        let conn = stored(&link, "race");
+        assert_eq!((conn.token.as_str(), conn.refresh.as_str(), conn.user.as_str()), ("a1", "r1", "sam"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
