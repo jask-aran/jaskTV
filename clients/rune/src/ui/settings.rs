@@ -306,7 +306,10 @@ fn playlists(s: &State) -> Vec<El> {
     if s.adding_playlist { rows.extend(add_playlist(s)); } else {
         let none = s.playlists.as_ref().is_some_and(|l| l.is_empty());
         if let Some(f) = s.free.as_ref().filter(|f| f.on || f.chosen || !none) {
-            rows.push(setting("Free to watch", Some("Free channels and movies, beside your own"), toggle("free", f.on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.on); s.set_free(on); })));
+            rows.push(setting("Free to watch", Some(if f.full || none { "Free movies and channels" } else { "A row of free movies on Home" }), toggle("free", f.on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.on); s.set_free("on", on); })));
+            if f.on && !f.full && !none {
+                rows.push(setting("Free channels", Some("In Live TV, beside your own"), toggle("free-channels", f.channels_on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.channels_on); s.set_free("channels", on); })));
+            }
         }
         rows.push(setting(if none { "No playlists yet" } else { "Another playlist" }, Some("Xtream, M3U or Stalker"), button("add-playlist-open", "Add", |s, _| s.adding_playlist = true)));
     }

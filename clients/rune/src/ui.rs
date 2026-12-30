@@ -15,6 +15,7 @@ mod syncing;
 mod free;
 pub(crate) mod tv_metrics;
 mod tv;
+mod discovery;
 
 use rune::{
     col, el, icon, row, text, text_input, Align, Color, Cursor, Cx, El,
@@ -603,7 +604,9 @@ fn discovery_end_target_with(page: usize, home: &Home, rotation_on: bool, active
 /// `carousel_active`). Shared by `home_page`'s end cards and `tv_topbar_down_target`.
 fn discovery_end_target(s: &State, page: usize) -> Option<String> {
     let home = s.homes.get(page).and_then(|h| h.as_ref())?;
-    discovery_end_target_with(page, home, rotation_carousels_on(s), |carousel| s.carousel_active.get(carousel).copied())
+    // With nothing added, Movies' Discovery is the free titles'.
+    let free = || (page == 0 && s.hero_page() == Some(crate::FREE_HERO)).then(|| format!("hero-{}", crate::FREE_HERO));
+    discovery_end_target_with(page, home, rotation_carousels_on(s), |carousel| s.carousel_active.get(carousel).copied()).or_else(free)
 }
 
 /// The personal shelves' entry target, mirroring `personal_sections`' key construction
@@ -4507,8 +4510,10 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     };
     // Nothing to browse here yet: how to get something, and what is free.
     let bare = home.shelves.is_empty() && home.all.is_empty() && home.featured.is_empty();
-    if bare && s.playlists.as_ref().is_some_and(|p| p.is_empty()) {
-        return page.child(your_content.child(free::add_source(i)).children((i == 0).then(|| free::rows(s, w, Some(false))).flatten()));
+    if bare && (discovery::full(s) || s.playlists.as_ref().is_some_and(|p| p.is_empty())) {
+        your_content = your_content.child(free::add_source(s, i));
+        let found = (i == 0).then(|| discovery::section(s, w, h, false)).flatten();
+        return page.child(your_content).children(found.map(|d| col().w_full().gap(12.0).pt(if on_tv() { tv_metrics::GAP_SECTION } else { 28.0 }).pb(48.0).child(browse_section_title("Discovery", None)).child(d)));
     }
     // Vertical virtualization of the Discovery shelves: TV only, rotation off (the
     // rotating rail keeps its exact eager shelves), and only with at least three
@@ -4805,9 +4810,12 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     } else {
         glass_live_art(details, 24.0)
     };
+    // A free film can be played at once, and so can what is live; the art opens the film's page.
+    let play = i == crate::FREE_HERO;
     let details = details.hover_fill(white(0.30))
-        .tv().tv_context(&shared, None, "hero-details").tv_pointer_context(&shared, None, "hero-details").on_press(move |s: &mut State, tx: &mut Tx| s.open_card(open.clone(), tx))
-        .child(icon(&icons::INFO, if on_tv() { tv_metrics::HERO_PILL_ICON } else { 22.0 }).color(Color::WHITE)).child(label("Details", if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE));
+        .tv().tv_context(&shared, None, "hero-details").tv_pointer_context(&shared, None, "hero-details")
+        .on_press(move |s: &mut State, tx: &mut Tx| if play { s.play_featured(open.clone(), tx) } else { s.open_card(open.clone(), tx) })
+        .child(icon(if play { &icons::PLAY } else { &icons::INFO }, if on_tv() { tv_metrics::HERO_PILL_ICON } else { 22.0 }).color(Color::WHITE)).child(label(if play { "Play" } else { "Details" }, if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE));
     let dots = row().gap(6.0).items_center().children((0..home.featured.len()).map(|d| {
         let sz = if on_tv() && !compact() { if d == n { 6.0 } else { 4.5 } } else if d == n { 7.0 } else { 5.0 };
         // Tiny dots are pointer/touch controls, not TV focus stops (too small for a remote and
@@ -4855,8 +4863,8 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // focused container's own descendants and jumps to a shelf below): the root's on_key also
     // receives keys from focused descendants, walks these stops clamped at the ends, and consumes
     // Left/Right so it cannot fall through to another row. Up/Down/Enter fall through untouched.
-    // Compact (phone) mounts no Details button, so it is not a stop there.
-    let hero_stops: Vec<String> = match (home.featured.len() > 1, compact()) {
+    // Compact (phone) mounts no Details button, so it is not a stop there. Play it has.
+    let hero_stops: Vec<String> = match (home.featured.len() > 1, compact() && !play) {
         (true, false) => vec!["hero-prev".to_string(), hero_key.clone(), "hero-details".to_string(), "hero-next".to_string()],
         (true, true) => vec!["hero-prev".to_string(), hero_key.clone(), "hero-next".to_string()],
         (false, false) => vec![hero_key.clone(), "hero-details".to_string()],
@@ -4870,9 +4878,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         // Return/Enter on the focused art opens the featured title (pointer clicks on the art
         // hit the inner overlay's own on_press first; Details/arrows keep their nearer handlers).
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if let Some(card) = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned()) {
-                s.open_card(card, tx);
-            }
+            if let Some(card) = s.hero_card(i).cloned() { s.open_featured(card, tx); }
         })
         .on_key(move |_s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
             if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift || ev.mods.logo { return false; }
@@ -4897,7 +4903,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         .touch_drag_axis(true)
         .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
             if d.phase != Phase::Up || !d.touch { return; }
-            let count = s.homes[i].as_ref().map_or(0, |h| h.featured.len());
+            let count = s.hero_home(i).map_or(0, |h| h.featured.len());
             if count <= 1 { return; }
             let cur = s.hero[i] % count;
             if d.dx < -60.0 { s.hero[i] = (cur + 1) % count; }
@@ -4907,8 +4913,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
             tx.animated();
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            let card = s.homes[i].as_ref().and_then(|h| h.featured.get(s.hero[i] % h.featured.len().max(1)).cloned());
-            if let Some(c) = card { s.open_card(c, tx); }
+            if let Some(card) = s.hero_card(i).cloned() { s.open_featured(card, tx); }
         })
         .child({
             // The hero overlay row: title/facts + Details (non-compact).
@@ -4918,7 +4923,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
                 row().pin(Some(page_start() + hero_inset), None, Some(page_right(hero_inset)), Some(if on_tv() { 51.0 } else { 24.0 + 36.0 })).items_end().gap(if on_tv() { 27.0 } else { 32.0 })
             };
             if compact() {
-                overlay.child(text_block.grow(1.0).shrink())
+                overlay.child(text_block.children(play.then(|| row().pt(14.0).child(details))).grow(1.0).shrink())
             } else {
                 overlay.child(text_block.grow(1.0).shrink()).child(details)
             }
@@ -5112,12 +5117,20 @@ fn newest_owned(s: &State) -> Vec<&Card> {
 }
 
 /// Home joins the personal shelves across media types and links directly to the server catalogue.
-fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
+fn home_dest_page(s: &State, w: f32, h: f32) -> El {
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(12.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::HOME, "Home"))); }
     page = page.children(syncing::settling(s).map(|b| row().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(b)));
     page = personal_sections(s, None, page, w, None);
     let recent: Vec<Card> = newest_owned(s).into_iter().cloned().collect();
+    // Nothing added: Discovery is what is free, and Add a source stays above it whatever was watched.
+    let full = discovery::full(s);
+    let add = |page: El| {
+        discovery::stops(s, "home-add-source", &["home-add-source"]);
+        page.child(row().pl(page_start() + content_inset()).child(pill("Add a source", &icons::PLUS, true).key("home-add-source").tv()
+            .on_press(|s: &mut State, tx: &mut Tx| s.set_up(setup::Step::Choose, tx))))
+    };
+    let mut offered = false;
     if !recent.is_empty() {
         let line = "home-recent";
         let width = watchlist_width(w);
@@ -5150,20 +5163,19 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         page = page.child(col().key(line).w_full().gap(8.0).child(heading).child(carousel_el));
     } else if !s.syncing.settling && s.watching.is_empty() && s.library.as_ref().is_none_or(|lib| lib.watchlist.is_empty()) {
         // With no source there is nothing to browse either.
-        let bare = s.playlists.as_ref().is_some_and(|p| p.is_empty()) && s.homes.iter().all(|h| h.as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty()));
+        let bare = full || s.playlists.as_ref().is_some_and(|p| p.is_empty()) && s.homes.iter().all(|h| h.as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty()));
         let note = if s.library.is_none() { "Loading your viewing activity…" } else if bare { "Nothing to watch yet." } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
-        page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset()));
+        if !full { page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset())); }
         // Someone who left the welcome page without logging in finds the way back here.
         if s.library.is_some() && s.account.is_some() && !s.in_account() {
+            discovery::stops(s, "home-sign-in", &["home-sign-in"]);
             page = page.child(row().pl(page_start() + content_inset()).child(pill("Log in or sign up", &PERSON, true).key("home-sign-in").tv()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } })));
         }
-        if bare && s.library.is_some() {
-            page = page.child(row().pl(page_start() + content_inset()).child(pill("Add a source", &icons::PLUS, true).key("home-add-source").tv()
-                .on_press(|s: &mut State, tx: &mut Tx| s.set_up(setup::Step::Choose, tx))));
-        }
+        if bare && s.library.is_some() { (page, offered) = (add(page), true); }
     }
-    page.children(free::rows(s, w, None))
+    if full && !offered { page = add(page); }
+    page.children(discovery::section(s, w, h, true).or_else(|| free::home_row(s, w)))
 }
 
 /// The Library page's downloads area. Files still in flight or failed stay as detailed rows so

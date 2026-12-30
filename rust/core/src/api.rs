@@ -1442,11 +1442,15 @@ impl Api {
             // while signed out — see Link::flush_pending). Answered before the catalogue index exists.
             ["phone-form", action] => return Some(self.phone_form.action(self.core.get().unwrap_or(&std::sync::Weak::new()), action)),
             ["free"] => {
-                if let Some(on) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["on"].as_bool()) {
-                    if let Err(e) = core.link.put_record("st", crate::free::SETTING, json!(on)) { return Some((400, json!({ "error": e }))); }
+                let asked = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or_default();
+                for (setting, on) in core.link.synced(|s| crate::free::changes(s, &asked)) {
+                    if let Err(e) = core.link.put_record("st", setting, json!(on)) { return Some((400, json!({ "error": e }))); }
                 }
-                return Some((200, core.link.synced(crate::free::answer)));
+                // Before the account has been read, nobody knows that there's nothing in it.
+                let others = other_sources(core) || (core.link.has_account() && !core.link.read_since_sign_in());
+                return Some((200, core.link.synced(|s| crate::free::answer(s, others))));
             }
+            ["free", "now"] => return Some((200, crate::free::now())),
             ["playlists"] => return Some((200, playlist_rows(core))),
             ["playlists", "add"] => return Some(add_playlist(core, body)),
             ["playlists", uid, "enabled"] => return Some(set_playlist_enabled(core, uid, body)),
@@ -3596,24 +3600,25 @@ impl Api {
             out
         };
         let mut featured = pick("trending", 6, true);
-        let mut shelves = vec![
-            json!({ "id": "trending", "title": "Trending this week", "style": "posters", "items": pick("trending", 14, false) }),
-            json!({ "id": "new", "title": if shows { "Airing now" } else { "New releases" }, "style": "wide", "items": pick("new", 8, true) }),
-            json!({ "id": "popular", "title": "Popular", "style": "posters", "items": pick("popular", 14, false) }),
-        ];
-        shelves.retain(|s| s["items"].as_array().is_some_and(|a| !a.is_empty()));
+        let mut shelves = crate::discovery::Shelves::default();
+        shelves.add("trending", "Trending this week", "posters", 1, pick("trending", 14, false));
+        shelves.add("new", if shows { "Airing now" } else { "New releases" }, "wide", 1, pick("new", 8, true));
+        shelves.add("popular", "Popular", "posters", 1, pick("popular", 14, false));
         if shelves.is_empty() {
             // Nobody says what's popular: what the playlists themselves have to show.
             let year = i64::from(jasktv_engine::live::events::date(crate::link::now_ms() / 86_400_000).0);
             for (id, title, ids) in own_shelves(ix, shows, year) {
                 let items: Vec<Value> = ids.iter().filter_map(|id| card(*id)).collect();
                 featured.extend(items.iter().filter(|c| c["backdrop"].is_string() && c["overview"].is_string()).take(3).cloned());
-                if items.len() >= 4 {
-                    shelves.push(json!({ "id": id, "title": title, "style": "posters", "items": items }));
-                }
+                shelves.add(id, &title, "posters", 4, items);
             }
             featured.truncate(6);
         }
+        // A playlist that says nothing of its films still has a banner over them.
+        if featured.is_empty() && !shelves.is_empty() && !shows && core.link.synced(crate::free::on) {
+            featured = crate::discovery::featured();
+        }
+        let mut shelves = shelves.done();
         if !owned.is_empty() {
             let recent: Vec<Value> = owned.iter().take(20).map(|o| o.card.clone()).collect();
             shelves.insert(shelves.len().min(1), json!({ "id": "server-recent", "title": "Recently added to your server", "style": "posters", "items": recent }));
@@ -5541,8 +5546,12 @@ fn bare(core: &Core) -> Option<bool> {
     if !core.link.in_app() || !core.link.read_once() {
         return None;
     }
-    let settings = core.link.synced(|s| s.playlists.is_empty() && !s.settings.keys().any(|k| k.starts_with("jellyfinConnection")));
-    Some(settings && !core.api.addons.has(core) && core.link.server_records().is_empty())
+    Some(core.link.synced(|s| s.playlists.is_empty()) && !other_sources(core))
+}
+
+/// Whether there is anything to watch from but playlists: a Jellyfin, an add-on or a server of its own.
+fn other_sources(core: &Core) -> bool {
+    core.link.synced(|s| s.settings.keys().any(|k| k.starts_with("jellyfinConnection"))) || core.api.addons.has(core) || !core.link.server_records().is_empty()
 }
 
 fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {

@@ -638,6 +638,8 @@ pub struct Pairing {
 }
 
 pub(crate) const HERO_INTERVAL: f64 = 32.0;
+/// The banner that isn't of a home's: the free titles', on Home and Movies with nothing added (ui/discovery.rs).
+pub(crate) const FREE_HERO: usize = 2;
 
 /// Minimum spacing between accepted fresh TV browsing arrow taps (~12.5 moves/s max), so
 /// focus/growth animation can land between steps. Held repeats are exempt: `tv_arrow_gate`
@@ -1150,6 +1152,9 @@ pub struct State {
     pub(crate) setup: Option<ui::setup::Step>,
     /// What there is to watch without any source (core's free.rs).
     pub free: Option<model::Free>,
+    /// What is on its channels now, and when to ask again.
+    pub free_now: model::FreeNow,
+    pub free_now_due: f64,
     /// Add-playlist form: 0 Xtream, 1 M3U, 2 Stalker.
     pub pl_kind: u8,
     pub pl_name: TextEdit,
@@ -1358,9 +1363,10 @@ pub struct State {
     pub(crate) keys: ui::shortcuts::Keys,
     // A missing page here means the request is in flight. Positions expire with the entry.
     titles: std::collections::VecDeque<(f64, Open)>,
-    pub hero: [usize; 2],
+    /// The banner's title on Movies, on Shows and among the free titles ([`FREE_HERO`]).
+    pub hero: [usize; 3],
     pub hero_at: f64,
-    pub hero_visible: [bool; 2],
+    pub hero_visible: [bool; 3],
     /// The carousel under the pointer, whose arrows show.
     pub hover_row: Option<String>,
     /// Files the server has probed (by media key), for the Sources panel; None while asked.
@@ -3595,13 +3601,15 @@ impl State {
     }
 
     /// What is free to watch, which isn't shown beside a playlist unless it's asked for.
+    /// That is the channels: a row of the films stays on Home until it's turned off.
     pub fn load_free(&mut self) {
-        net::get(&self.handle, "/api/free", |s: &mut State, r: Result<model::Free, String>, _| if let Ok(f) = r { s.free = Some(f); });
+        net::get(&self.handle, "/api/free", |s: &mut State, r: Result<model::Free, String>, _| if let Ok(f) = r { s.take_free(f); });
     }
 
-    pub fn set_free(&mut self, on: bool) {
-        net::post_then(&self.handle, "/api/free", serde_json::json!({ "on": on }).to_string(), |s: &mut State, r, _| {
-            if let Some(f) = r.ok().and_then(|v| serde_json::from_value(v).ok()) { s.free = Some(f); }
+    /// `what`: "on", all of it, or "channels", those in Live TV.
+    pub fn set_free(&mut self, what: &'static str, on: bool) {
+        net::post_then(&self.handle, "/api/free", serde_json::json!({ what: on }).to_string(), |s: &mut State, r, _| {
+            if let Some(f) = r.ok().and_then(|v| serde_json::from_value(v).ok()) { s.take_free(f); }
         });
     }
 
@@ -5168,7 +5176,7 @@ impl State {
         self.dest = d;
         if was != d {
             self.hero_at = self.clock;
-            self.hero_visible = [false; 2];
+            self.hero_visible = [false; 3];
             // Rotating-carousel active indices are per-destination memory: a destination
             // change resets them, but open_card/back/person/collection visits preserve them.
             self.carousel_active.clear();
@@ -5244,6 +5252,8 @@ impl State {
     /// Records what a long-press/Menu on the focused control should offer. UI focus callbacks call
     /// this when a card or episode gains focus; the key is checked again before opening the menu.
     pub fn set_card_context(&mut self, key: &str, card: &Card, watching: Option<&Watching>) {
+        // What is live in the banner has no page and no copies: no menu, and not the one of the film before it.
+        if card.key.starts_with("live|") { self.tv_focus_ctx = None; return; }
         // One shared clone each (see TvContextAction): this runs per focus gain, so the
         // actions must not deep-clone the card/watching per action on the arrow path.
         let card_rc = std::rc::Rc::new(card.clone());
@@ -5398,6 +5408,8 @@ impl State {
             Some(_) => "play".to_string(),
             // Live TV has no title page: back on what was pressed to play.
             None if self.dest.is_live_page() && self.live.played_from.is_some() => self.live.played_from.clone().unwrap_or_default(),
+            // So does what is played from the free titles' Discovery.
+            None if self.hero_page() == Some(FREE_HERO) && self.live.played_from.as_ref().is_some_and(|k| k.starts_with("hero-") || k.starts_with("free-live|")) => self.live.played_from.clone().unwrap_or_default(),
             None => Self::dest_nav_key(self.dest),
         }
     }
@@ -8688,11 +8700,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    let discovery = s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
-        && !s.show_sign_in && !s.welcome_shown()
-        && s.search_closed()
-        && s.dest.home_index().is_some_and(|i| s.scope[i] == 0 && s.homes[i].as_ref().is_some_and(|h| !h.featured.is_empty()));
-    if !discovery { s.hero_visible = [false; 2]; }
+    let hero_page = s.hero_page().filter(|_| s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
+        && !s.show_sign_in && !s.welcome_shown() && s.search_closed());
+    if hero_page.is_none() { s.hero_visible = [false; 3]; }
+    // The free titles' has no waves behind it.
+    let discovery = hero_page.is_some_and(|i| i != FREE_HERO);
     // 0.25 s, not 0.1: the TV tick is 100 ms and a Fire TV frame can take ~0.33 s, so a
     // 0.1 clamp would run the waves at a third of their intended speed there. Elsewhere
     // this only matters after a hitch, where catching up is the honest behaviour anyway.
@@ -8891,10 +8903,12 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     // Rotate only while the discovery hero is on screen. Browsing shelves keeps its palette stable.
-    let visible_hero = if discovery { s.dest.home_index().filter(|&i| s.hero_visible[i]) } else { None };
+    let visible_hero = hero_page.filter(|&i| s.hero_visible[i]);
     if let Some(i) = visible_hero.filter(|_| now - s.hero_at >= HERO_INTERVAL) {
         s.hero_at = now;
-        let n = s.homes[i].as_ref().map(|h| h.featured.len()).unwrap_or(0);
+        // Awake for this anyway.
+        if i == FREE_HERO && now >= s.free_now_due { s.load_free_now(); }
+        let n = s.hero_home(i).map_or(0, |h| h.featured.len());
         if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
     }
     if s.play.as_ref().is_some_and(|p| p.fallback_requested) {
@@ -10315,7 +10329,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false,
         sign_in_note: None, sign_up_open: false, show_sign_in: false, pending_open_url: None,
-        playlists: None, playlist_note: None, adding_playlist: false, phone_form: None, phone_form_at: -10.0, playlists_at: 0.0, playlist_busy: false, playlist_added: None, setup: None, free: None, pl_kind: 0,
+        playlists: None, playlist_note: None, adding_playlist: false, phone_form: None, phone_form_at: -10.0, playlists_at: 0.0, playlist_busy: false, playlist_added: None, setup: None, free: None, free_now: Default::default(), free_now_due: 0.0, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, title_pressed: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
@@ -10359,9 +10373,9 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         hover: None,
         keys: Default::default(),
         titles: Default::default(),
-        hero: [0, 0],
+        hero: [0; 3],
         hero_at: 0.0,
-        hero_visible: [false; 2],
+        hero_visible: [false; 3],
         hover_row: None,
         probes: HashMap::new(),
         sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, episodes_gen: 0, source_filter: 0, source_expanded: None, source_copies: None, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,

@@ -1997,6 +1997,9 @@ impl Link {
         self.synced.lock().unwrap().seq > 0
     }
 
+    /// The same for an account with nothing in it, which has no first record to go by.
+    pub fn read_since_sign_in(&self) -> bool { self.synced(|s| s.read) }
+
     pub fn has_account(&self) -> bool {
         let s = self.saved.lock().unwrap();
         account_complete(&s)
