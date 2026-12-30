@@ -17,6 +17,13 @@ const LAST: &str = "Last watched";
 #[derive(Clone)]
 pub(super) enum Go { Game(String), Channel(String), Back(Offer) }
 
+/// The live key when a channel's details are due: a new channel, or past its deadline.
+/// The copy is made only then: poll runs on every wake and frame.
+fn watching_key<'a>(live: Option<&'a str>, watching_for: &str, watching_at: f64, clock: f64, copy: impl FnOnce(&'a str) -> String) -> Option<String> {
+    let key = live?;
+    (watching_for != key || clock >= watching_at).then(|| copy(key))
+}
+
 /// What's on at `now`, and what's after it.
 fn around(on: &[Prog], now: i64) -> (Option<&Prog>, Option<&Prog>) {
     let at = on.iter().find(|x| x.0 <= now && x.1 > now);
@@ -42,7 +49,7 @@ impl State {
     /// Keeps what the player says of a live stream up to date: a game's score while the controls show it, a channel's
     /// programmes otherwise.
     pub(crate) fn poll_watching(&mut self) {
-        let Some(key) = self.live_key().map(str::to_string) else { return };
+        if self.live_key().is_none() { return; }
         let clock = self.clock;
         if self.play.as_ref().is_some_and(|p| p.was_shown) {
             // The pages keep the time only while they show.
@@ -57,7 +64,7 @@ impl State {
                 if self.live.been.len() > BEEN { self.live.been.remove(0); }
             }
         }
-        if self.live.watching_for == key && clock < self.live.watching_at { return; }
+        let Some(key) = watching_key(self.live_key(), &self.live.watching_for, self.live.watching_at, clock, |k| k.to_owned()) else { return; };
         if self.live.watching_for != key { self.live.watching = None; }
         // Here before it's wanted, so On now opens with everything in it.
         self.load_now();
@@ -540,6 +547,19 @@ mod tests {
         let out = settle(vec![game("a", "1"), game("b", "1"), back], vec![game("c", "2"), game("b", "2"), channel("sbs", LAST), channel("abc", "")]);
         assert_eq!(out.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["1", "2", "sbs", "2", "abc"]);
         assert!(matches!(&out[2].go, Some(Go::Channel(_))));
+    }
+
+    #[test]
+    fn an_unchanged_live_channel_copies_its_key_only_when_due() {
+        let mut copies = 0;
+        for _ in 0..60 {
+            assert!(watching_key(Some("live|one"), "live|one", 100.0, 10.0, |k| { copies += 1; k.to_owned() }).is_none());
+        }
+        assert_eq!(copies, 0, "an unchanged channel was copied every poll");
+        assert_eq!(watching_key(Some("live|two"), "live|one", 100.0, 10.0, |k| { copies += 1; k.to_owned() }).as_deref(), Some("live|two"));
+        assert_eq!(watching_key(Some("live|one"), "live|one", 10.0, 10.0, |k| { copies += 1; k.to_owned() }).as_deref(), Some("live|one"));
+        assert!(watching_key(None, "live|one", 10.0, 10.0, |k| { copies += 1; k.to_owned() }).is_none());
+        assert_eq!(copies, 2, "a new channel or a stale one is copied once");
     }
 
     /// What's next is the programme after the one that's on, or the first to come in a gap.
