@@ -246,15 +246,34 @@ struct Choice {
     selected: bool,
 }
 
+#[cfg(test)]
+thread_local! { static LIBRARY_CARDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Test count of library cards read while ordering the chooser's pages, since the last call.
+#[cfg(test)]
+pub(crate) fn take_library_cards_read() -> usize { LIBRARY_CARDS_READ.with(|c| c.replace(0)) }
+
+/// The library's own and watchlist keys and TMDB ids, read once so ordering the chooser's pages doesn't rescan the library.
+fn library_cards(lib: &crate::model::Library) -> (std::collections::HashSet<&str>, std::collections::HashSet<(i64, bool)>) {
+    let mut keys = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for c in lib.owned.iter().chain(&lib.watchlist) {
+        #[cfg(test)]
+        LIBRARY_CARDS_READ.with(|n| n.set(n.get() + 1));
+        keys.insert(c.key.as_str());
+        if let Some(t) = c.tmdb { ids.insert((t, c.show)); }
+    }
+    (keys, ids)
+}
+
 /// What the chooser can toggle: this session's panes, then on-now games, cached TV channels, watch history, free
 /// channels and every cached title page's copies and own files. Nothing starts or asks anyone here; each row only
 /// calls the claim that `alongside_add` or `alongside_close` sends.
 fn choices(s: &State) -> Vec<Choice> {
     let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push = |key: String, pick: Pick, title: String, detail: String, selected: bool| {
-        if key.is_empty() || seen.contains(&key) { return; }
-        seen.push(key);
+        if key.is_empty() || !seen.insert(key) { return; }
         out.push(Choice { pick, title, detail, selected });
     };
     if let Some(m) = &s.multiview {
@@ -290,8 +309,9 @@ fn choices(s: &State) -> Vec<Choice> {
     // `s.titles` the recent cache, so a library or watchlist title's own file stays reachable after its page closes.
     let mut pages: Vec<&crate::Open> = s.open.iter().chain(s.titles.iter().map(|(_, o)| o)).collect();
     if let Some(lib) = &s.library {
-        let mine = |o: &crate::Open| lib.owned.iter().chain(&lib.watchlist).any(|c| c.key == o.card.key || (c.tmdb.is_some() && c.tmdb == o.card.tmdb && c.show == o.card.show));
-        pages.sort_by_key(|o| !mine(*o));
+        let (keys, ids) = library_cards(lib);
+        let mine = |o: &crate::Open| keys.contains(o.card.key.as_str()) || o.card.tmdb.is_some_and(|t| ids.contains(&(t, o.card.show)));
+        pages.sort_by_cached_key(|o| !mine(*o));
     }
     for o in pages {
         let Some(page) = &o.page else { continue };
@@ -850,6 +870,38 @@ mod tests {
         assert_eq!(rows.len(), 75, "every watching and free entry is listed");
         assert!(rows.iter().any(|c| matches!(&c.pick, Pick::Item(p) if p.media_key == "movie|u|29")), "the 30th watching row is there");
         assert!(rows.iter().any(|c| matches!(&c.pick, Pick::Item(p) if p.media_key == "live|free|44")), "the 45th free channel is there");
+    }
+
+    /// Building the chooser's rows reads the library once, not once per page comparison, and builds no channel
+    /// index while there are no all-channels rows to look up.
+    #[test]
+    fn the_chooser_reads_the_library_once_per_frame_and_skips_the_channel_index_without_browse_rows() {
+        let mut rt = runtime(size(), move |s| {
+            s.library = Some(Library {
+                owned: (0..40).map(|i| ModelCard { key: format!("own-{i}"), title: format!("Own {i}"), owned: true, ..Default::default() }).collect(),
+                watchlist: (0..40).map(|i| ModelCard { key: format!("saved-{i}"), title: format!("Saved {i}"), show: true, tmdb: Some(i), ..Default::default() }).collect(),
+                ..Default::default()
+            });
+            for i in 0..20 {
+                let mine = i % 2 == 0;
+                let key = if mine { format!("own-{i}") } else { format!("outside-{i}") };
+                let card = ModelCard { key: key.clone(), title: format!("Title {i}"), owned: mine, ..Default::default() };
+                let page = TitlePage { card: card.clone(), own: vec![Episode { label: "File".into(), media_key: format!("own:file-{i}"), ..Default::default() }], ..Default::default() };
+                s.titles.push_back((0.0, crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }));
+            }
+            s.live.test_multiview_channels(&[("Channel One", "GB:one", "u|chan", "Evening News"), ("Channel Two", "GB:two", "u|two", "Now")]);
+        });
+        let _ = take_library_cards_read();
+        let _ = crate::ui::live::take_channel_work();
+        let rows = choices(&rt.state);
+        assert!(rows.iter().any(|c| c.title == "Channel One") && rows.iter().any(|c| c.title == "Title 0 · File"), "channels and cached pages are still offered");
+        assert_eq!(take_library_cards_read(), 80, "each library card is read once, not once per page comparison");
+        assert_eq!(crate::ui::live::take_channel_work(), (0, 0), "no browse rows: no channel index built and no stream keys copied");
+        let last_mine = rows.iter().rposition(|c| c.title.starts_with("Title ") && matches!(c.title.split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()), Some(n) if n % 2 == 0)).expect("a library page row");
+        let first_other = rows.iter().position(|c| c.title.starts_with("Title ") && matches!(c.title.split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()), Some(n) if n % 2 == 1)).expect("a page not in the library");
+        assert!(last_mine < first_other, "the library's own pages stay ahead of the others");
+        let _ = choices(&rt.state);
+        assert_eq!(take_library_cards_read(), 80, "one pass over the library per frame");
     }
 
     #[test]

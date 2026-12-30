@@ -1471,13 +1471,6 @@ impl Guide {
     /// key needs core to list its streams first, so it waits for its page rather than being offered unplayable.
     pub(crate) fn multiview_channels(&self) -> Vec<CachedRow> {
         let now = self.now;
-        let mut keys: HashMap<String, (String, Vec<String>)> = HashMap::new();
-        for cd in &self.tv.cards { keys.entry(cd.key.clone()).or_insert_with(|| (cd.name.clone(), cd.keys.clone())); }
-        if let Some(d) = &self.detail {
-            let mut cards_keys = d.card.keys.clone();
-            if cards_keys.is_empty() { cards_keys.extend(d.streams.iter().map(|s| s.key.clone())); }
-            keys.entry(d.card.key.clone()).or_insert_with(|| (d.card.name.clone(), cards_keys));
-        }
         let row = |name: &str, keys: &[String], on: Option<&(i64, i64, String)>| -> Option<CachedRow> {
             let key = keys.iter().find(|k| !k.is_empty())?;
             let playing = on.filter(|p| p.0 <= now && p.1 > now).map(|p| p.2.clone());
@@ -1492,13 +1485,49 @@ impl Guide {
             let on = cd.on.iter().find(|p| p.0 <= now && p.1 > now);
             if let Some(r) = row(&cd.name, &cd.keys, on) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
         }
+        // Only the all-channels rows need a lookup by card key; borrow the TV cards' key lists instead of copying them.
+        if self.browse.cards.is_empty() { return out; }
+        let mut detail_keys = Vec::new();
+        if let Some(d) = &self.detail {
+            if d.card.keys.is_empty() {
+                for s in &d.streams {
+                    #[cfg(test)]
+                    COPIED_KEYS.with(|c| c.set(c.get() + 1));
+                    detail_keys.push(s.key.clone());
+                }
+            }
+        }
+        let mut keys: HashMap<&str, (&str, &[String])> = HashMap::new();
+        for cd in &self.tv.cards {
+            #[cfg(test)]
+            INDEXED_CARDS.with(|c| c.set(c.get() + 1));
+            keys.entry(cd.key.as_str()).or_insert((cd.name.as_str(), cd.keys.as_slice()));
+        }
+        if let Some(d) = &self.detail {
+            #[cfg(test)]
+            INDEXED_CARDS.with(|c| c.set(c.get() + 1));
+            let ks = if d.card.keys.is_empty() { detail_keys.as_slice() } else { d.card.keys.as_slice() };
+            keys.entry(d.card.key.as_str()).or_insert((d.card.name.as_str(), ks));
+        }
         for c in &self.browse.cards {
-            if let Some((name, keys)) = keys.get(&c.mark.key) {
-                if let Some(r) = row(name.as_str(), keys.as_slice(), c.now.as_ref()) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
+            if let Some((name, keys)) = keys.get(c.mark.key.as_str()) {
+                if let Some(r) = row(*name, *keys, c.now.as_ref()) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
             }
         }
         out
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INDEXED_CARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPIED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test counts of cards indexed for the browse lookup and stream keys copied from the open card, since the last call.
+#[cfg(test)]
+pub(crate) fn take_channel_work() -> (usize, usize) {
+    (INDEXED_CARDS.with(|c| c.replace(0)), COPIED_KEYS.with(|c| c.replace(0)))
 }
 
 #[cfg(test)]
@@ -1524,6 +1553,22 @@ impl Guide {
         self.tv.loaded = true;
         self.tv_pending = false;
         self.tv_at = f64::MAX;
+    }
+
+    /// Test fixture: the all-channels list as `(channel key, name)` rows.
+    pub(crate) fn test_multiview_browse(&mut self, cards: &[(&str, &str)]) {
+        self.browse.cards = cards.iter().map(|(key, name)| Listed {
+            mark: Mark { key: (*key).into(), name: (*name).into(), ..Default::default() }, ..Default::default()
+        }).collect();
+    }
+
+    /// Test fixture: the open channel's page, its card without keys and these stream keys.
+    pub(crate) fn test_multiview_detail(&mut self, name: &str, key: &str, streams: &[&str]) {
+        self.detail = Some(Detail {
+            card: Card { key: key.into(), name: name.into(), ..Default::default() },
+            streams: streams.iter().map(|k| Stream { key: (*k).into(), ..Default::default() }).collect(),
+            ..Default::default()
+        });
     }
 }
 
@@ -2911,6 +2956,26 @@ mod tests {
         rt.update(|s, tx| { assert!(s.live_back(tx)); });
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert_eq!(rt.core().focused_key().as_deref(), Some(key), "Back returns to the round's marker");
+    }
+
+    /// The chooser's channel rows only build a card-key index when there are all-channels rows to look up, and borrow
+    /// the cards' keys; only the open card's streams are copied when its own card has no keys.
+    #[test]
+    fn channel_rows_skip_the_index_without_browse_rows_and_copy_only_the_open_cards_streams() {
+        let mut g = Guide::default();
+        g.test_multiview_channels(&[("Channel One", "GB:one", "u|chan", "Evening News"), ("Channel Two", "GB:two", "u|two", "Now")]);
+        let _ = take_channel_work();
+        let rows = g.multiview_channels();
+        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Channel One", "Channel Two"]);
+        assert_eq!(take_channel_work(), (0, 0), "no browse rows: no index built and no stream key copied");
+        g.test_multiview_browse(&[("GB:one", "One"), ("GB:three", "Three")]);
+        g.test_multiview_detail("Channel Three", "GB:three", &["u|three-a", "u|three-b"]);
+        let _ = take_channel_work();
+        let rows = g.multiview_channels();
+        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Channel One", "Channel Two", "Channel Three"],
+            "browse repeats nothing and adds the open card's cached stream");
+        assert_eq!(rows.iter().map(|r| r.item.media_key.as_str()).collect::<Vec<_>>(), ["live|u|chan", "live|u|two", "live|u|three-a"]);
+        assert_eq!(take_channel_work(), (3, 2), "two TV cards and the open card indexed, only its two stream keys copied");
     }
 }
 
