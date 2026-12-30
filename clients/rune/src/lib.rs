@@ -5,6 +5,7 @@
 mod app_icon;
 mod icons;
 mod model;
+#[cfg(engine)]
 mod multiview;
 mod nav_grid;
 mod notices;
