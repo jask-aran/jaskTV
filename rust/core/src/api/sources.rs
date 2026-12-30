@@ -1605,7 +1605,22 @@ mod tests {
         reset_origin_checks();
         let season = core.api.show_season_sources(&core, &ix, 77, 1, None, false);
         assert_eq!(season["episodes"].as_array().map(Vec::len), Some(1), "{season}");
-        assert!(origin_checks() <= 4, "season sources checked each own file's origin once per kind: {}", origin_checks());
+        assert_eq!(origin_checks(), 4, "season sources checked each own file's origin once per kind: {}", origin_checks());
+        let summaries = season["sources"].as_array().unwrap_or_else(|| panic!("season sources missing: {season}"));
+        for kind in media_servers::Kind::ALL {
+            let got = summaries
+                .iter()
+                .find(|s| s["origin"] == kind.origin())
+                .unwrap_or_else(|| panic!("{} missing from /api/show-season-sources: {season}", kind.origin()));
+            assert_eq!(got["from"], kind.label());
+            let files = got["files"].as_array().unwrap_or_else(|| panic!("{} season source has no files: {season}", kind.origin()));
+            let file = files
+                .iter()
+                .find(|f| f["key"] == format!("own:{}ep", kind.prefix()))
+                .unwrap_or_else(|| panic!("{} file missing from season sources: {season}", kind.origin()));
+            assert_eq!(file["file"], format!("{} s01e01.mkv", kind.origin()));
+            assert_eq!(file["episode"].as_i64(), Some(1));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
