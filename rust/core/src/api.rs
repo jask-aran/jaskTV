@@ -1025,10 +1025,14 @@ impl Api {
                 core.matcher.with_db(catalogue::shrink);
                 crate::give_back_memory();
             }
-            // Films that have just come are what someone waits for: a first playlist's most of all.
-            for _ in 0..20 {
-                if core.provider.vod_version() != seen { break; }
-                std::thread::sleep(Duration::from_millis(500));
+            // Films that have just come are what someone waits for: a first playlist's most of all. Sleep until
+            // the lists move (or ten seconds pass) rather than looking twice a second.
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut now = seen;
+            while now == seen {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() { break; }
+                now = core.provider.wait_vod(now, left);
             }
         }
     }

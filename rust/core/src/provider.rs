@@ -114,6 +114,11 @@ pub struct Provider {
     slots_version: std::sync::atomic::AtomicU64,
     /// Goes up when a playlist's films or shows have come and aren't what they were.
     vod_version: std::sync::atomic::AtomicU64,
+    /// Held while the VOD version moves and waited on by the catalogue loop, so it sleeps until the lists change.
+    vod_wait: Mutex<()>,
+    vod_cv: std::sync::Condvar,
+    #[cfg(test)]
+    vod_checks: std::sync::atomic::AtomicUsize,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -188,6 +193,10 @@ impl Provider {
             slots_read: Default::default(),
             slots_version: Default::default(),
             vod_version: Default::default(),
+            vod_wait: Mutex::new(()),
+            vod_cv: std::sync::Condvar::new(),
+            #[cfg(test)]
+            vod_checks: Default::default(),
             slots_from: Default::default(),
         })
     }
@@ -1367,9 +1376,27 @@ impl Provider {
             // Said once for both, so the catalogue takes them in together.
             if films_new && !due[n + 1..].iter().any(|a| films(a)) {
                 films_new = false;
-                self.vod_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.vod_moved();
             }
         }
+    }
+
+    /// Bumps [Self::vod_version] and wakes whoever waits for the VOD lists.
+    fn vod_moved(&self) {
+        let _wait = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
+        self.vod_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.vod_cv.notify_all();
+    }
+
+    /// Waits up to `timeout` for the VOD lists to move past `seen`, returning the version now. One wait, not a check every half second.
+    pub fn wait_vod(&self, seen: u64, timeout: Duration) -> u64 {
+        let guard = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if self.vod_version() == seen {
+            #[cfg(test)]
+            self.vod_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.vod_cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+        }
+        self.vod_version()
     }
 
     /// Downloads one list to a temporary file and keeps it only if it's a JSON array that hasn't collapsed.
@@ -1962,6 +1989,29 @@ mod tests {
                 "stamp {junk:?} must not parse"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_for_the_vod_lists_rests_until_they_move_or_the_timeout_ends() {
+        let dir = temp_dir("vod-wait");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let p = Provider::new(dir.join("provider"), link, true);
+        let seen = p.vod_version();
+        let at = Instant::now();
+        assert_eq!(p.wait_vod(seen, Duration::from_millis(300)), seen);
+        assert!(at.elapsed() >= Duration::from_millis(250), "the wait ended early");
+        assert_eq!(p.vod_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet wait checked more than once");
+        let other = p.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            other.vod_moved();
+        });
+        let at = Instant::now();
+        let now = p.wait_vod(seen, Duration::from_secs(5));
+        assert_eq!(now, seen + 1, "the wait woke on the change");
+        assert!(at.elapsed() < Duration::from_secs(1), "the move took too long to wake the wait");
+        stopper.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
