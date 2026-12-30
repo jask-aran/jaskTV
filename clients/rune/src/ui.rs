@@ -8092,10 +8092,22 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
 
 fn plural_versions(n: usize) -> String { format!("{n} version{}", if n == 1 { "" } else { "s" }) }
 
+#[cfg(test)]
+thread_local! { static PILL_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// "Instant · TorBox" for a cached torrent, else None; the service is shown in its own spelling.
-fn instant_pill(src: &Source) -> Option<String> {
+fn instant_pill(src: &Source) -> Option<Cow<'static, str>> {
     let s = src.instant.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
-    Some(format!("Instant · {}", match s { "torbox" => "TorBox", "premiumize" => "Premiumize", "realdebrid" => "Real-Debrid", other => other }))
+    Some(match s {
+        "torbox" => Cow::Borrowed("Instant · TorBox"),
+        "premiumize" => Cow::Borrowed("Instant · Premiumize"),
+        "realdebrid" => Cow::Borrowed("Instant · Real-Debrid"),
+        other => {
+            #[cfg(test)]
+            PILL_FORMATS.with(|c| c.set(c.get() + 1));
+            Cow::Owned(format!("Instant · {other}"))
+        }
+    })
 }
 
 /// What an add-on's copies are listed under together: the add-on, how good they are, and whether they are ready. Empty for
@@ -8152,7 +8164,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     } else if is_default {
         name = name.child(marker("Default", true));
     }
-    if let Some(pill) = instant_pill(src) { name = name.child(marker(&pill, false)); }
+    if let Some(pill) = instant_pill(src) { name = name.child(marker(&*pill, false)); }
     else if src.origin == "torrent" { name = name.child(marker("Torrent", false)); }
     if src.pack { name = name.child(marker("Season pack", false)); }
     // The one technical line: codec, HDR, sound, size, duration, container and where it came from.
@@ -12231,5 +12243,18 @@ mod sources_instant_tests {
             && e.text.as_deref().is_some_and(|t| t == "Torrent" || t.contains("Instant"))), "a playlist copy carries neither torrent pill");
         let y = |key: &str| { let full = row(key); els.iter().find(|e| e.key.as_deref() == Some(full.as_str())).map(|e| e.rect[1]).unwrap_or_else(|| panic!("no row {key}")) };
         assert!(y("tor|movie:1|normal") < y("tor|movie:1|cached"), "the sheet keeps the order core sent instead of sorting again");
+    }
+
+    /// Known services draw from fixed words; only an unknown one is formatted, into its own spelling.
+    #[test]
+    fn instant_pills_use_static_words_for_known_services() {
+        let src = |instant: &str| Source { instant: Some(instant.into()), ..Default::default() };
+        super::PILL_FORMATS.with(|c| c.set(0));
+        for (service, want) in [("torbox", "Instant · TorBox"), ("premiumize", "Instant · Premiumize"), ("realdebrid", "Instant · Real-Debrid")] {
+            assert_eq!(instant_pill(&src(service)).as_deref(), Some(want));
+        }
+        assert_eq!(super::PILL_FORMATS.with(|c| c.get()), 0, "known services were formatted on every frame");
+        assert_eq!(instant_pill(&src("otherbox")).as_deref(), Some("Instant · otherbox"));
+        assert_eq!(super::PILL_FORMATS.with(|c| c.get()), 1, "an unknown service is still formatted once");
     }
 }
