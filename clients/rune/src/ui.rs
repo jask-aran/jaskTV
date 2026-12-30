@@ -1868,7 +1868,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     if !s.open.is_empty() && (cfg!(target_os = "android") || forced_phone() || on_tv()) {
         root = root.child(
-            glass_circle(&icons::BACK, "Back (Esc)", if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 })
+            glass_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Close), if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 })
                 .key(if on_tv() { "title-back" } else { "back" })
                 .absolute(page_start() + if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 20.0 }, if on_tv() { 24.0 } else { status_bar() + 20.0 })
                 .tv()
@@ -2411,7 +2411,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut title = if tabs { title.w(LIVE_TITLE) } else { title.grow(1.0) };
     let searching = searching(s);
     if !s.open.is_empty() || searching || s.personal_collection.is_some() {
-        title = title.child(glass_circle(&icons::BACK, "Back (Esc)", 36.0).key("header-back")
+        title = title.child(glass_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Close), 36.0).key("header-back")
             .focusable(true).press_on_return().on_press(move |s: &mut State, tx: &mut Tx| {
                 shortcuts::step_back(s, tx);
             }));
@@ -6825,7 +6825,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
                 .radius(if on_tv() { 19.0 } else { 22.0 })
                 .center()
                 .label("Close Episodes")
-                .help("Close (Esc)")
+                .help(shortcuts::hint("Close", shortcuts::Do::Close))
                 .cursor(Cursor::Pointer)
                 .tv().focus_fill(white(0.16))
                 .focusable(true)
@@ -7157,7 +7157,7 @@ fn sources_sheet(
                             .fill(white(0.07))
                             .hover_fill(white(0.16))
                             .label("Back to show sources")
-                            .help("Back to show sources (Esc)")
+                            .help(shortcuts::hint("Back to show sources", shortcuts::Do::Close))
                             .cursor(Cursor::Pointer)
                             .tv().focus_fill(white(0.16))
                             .focusable(true)
@@ -7172,7 +7172,7 @@ fn sources_sheet(
                             .fill(white(0.07))
                             .hover_fill(white(0.16))
                             .label("Close Sources")
-                            .help("Close (Esc)")
+                            .help(shortcuts::hint("Close", shortcuts::Do::Close))
                             .cursor(Cursor::Pointer)
                             .tv().focus_fill(white(0.16))
                             .focusable(true)
@@ -7641,7 +7641,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
             .fill(white(0.07))
             .hover_fill(white(0.16))
             .label("Back to show sources")
-            .help("Back to show sources (Esc)")
+            .help(shortcuts::hint("Back to show sources", shortcuts::Do::Close))
             .cursor(Cursor::Pointer)
             .tv().focus_fill(white(0.16))
             .focusable(true)
@@ -7659,7 +7659,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
             .fill(white(0.07))
             .hover_fill(white(0.16))
             .label("Close Show Sources")
-            .help("Close (Esc)")
+            .help(shortcuts::hint("Close", shortcuts::Do::Close))
             .cursor(Cursor::Pointer)
             .tv().focus_fill(white(0.16))
             .focusable(true)
@@ -9293,7 +9293,7 @@ fn volume_menu(p: &crate::Play, h: f32) -> El {
         .child(if max > 1.5 { el().pin(Some(16.0), Some(long / 2.0 - 1.0), None, None).size(12.0, 2.0).fill(white(0.4)) } else { el() })
         .child(el().pin(Some(15.0), Some(knob - 7.0), None, None).size(14.0, 14.0).radius(7.0).fill(Color::WHITE));
     let mute = el().key("volume-menu-mute").size(44.0, 40.0).center().radius(20.0).hover_fill(white(0.12)).cursor(Cursor::Pointer)
-        .help(if p.muted { "Unmute (M)" } else { "Mute (M)" })
+        .help(shortcuts::hint(if p.muted { "Unmute" } else { "Mute" }, shortcuts::Do::Mute))
         .on_press(|s: &mut State| if let Some(p) = &mut s.play { p.adjust_volume(None); p.shown_until = s.clock + 3.0; })
         .child(icon(if p.muted || p.volume == 0.0 { &icons::MUTE } else { &icons::SOUND }, 20.0).color(c(0xF2F2F2)));
     player_panel(col().key("volume-menu").anchored("player-mute", Side::Top, Align::Center, 8.0).w(56.0).py(8.0).gap(2.0).items_center().radius(28.0))
@@ -9738,7 +9738,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         .gap(if phone { 10.0 } else { 16.0 })
         .gradient(black(0.72), black(0.0))
         .child(
-            player_circle(&icons::BACK, "Back (Esc)", btn)
+            player_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Leave), btn)
                 .key("player-back")
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)),
@@ -9974,7 +9974,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .hover_fill(white(0.32))
             .border(1.0, white(0.18))
             .cursor(Cursor::Pointer)
-            .help("Play or pause (Space)")
+            .help(shortcuts::hint("Play or pause", shortcuts::Do::Pause))
             .tv()
             .on_act(|s: &mut State| {
                 if let Some(p) = &mut s.play {
@@ -10287,13 +10287,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     buttons = buttons.child(
         player_circle(
             &icons::FULLSCREEN,
-            if s.fullscreen {
-                "Exit fullscreen (F)"
-            } else {
-                "Fullscreen (F)"
-            },
+            &shortcuts::hint(if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, shortcuts::Do::FullScreen),
             btn,
         )
+        .key("player-fullscreen")
         .tv()
         .on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
@@ -10760,7 +10757,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 &icons::FULLSCREEN,
                 if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" },
                 None,
-                if s.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" },
+                &shortcuts::hint(if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, shortcuts::Do::FullScreen),
             )
             .on_press(|s: &mut State, tx: &mut Tx| {
                 tx.instant();

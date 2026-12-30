@@ -795,6 +795,33 @@ fn on_now_names_its_key_only_where_there_is_one() {
     assert_eq!(help, if desktop_layout() { "On now (C)" } else { "On now" });
 }
 
+/// A button names a keyboard key only on a computer: the player's Back, pause, full screen and mute, a title's Back and a
+/// sheet's Close say just their words on a phone and a TV.
+#[test]
+fn keys_are_named_only_where_there_is_one() {
+    let help = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some(key) { e.help } else { None });
+    let wants = |words: &str, key: &str| Some(if desktop_layout() { format!("{words} ({key})") } else { words.to_string() });
+    let mut rt = film();
+    assert_eq!(help(&rt, "player-back"), wants("Back", "Esc"));
+    if !phone_layout() { assert_eq!(help(&rt, "pause"), wants("Play or pause", "Space")); }
+    rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
+    frames(&mut rt, 5);
+    assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", "F"));
+    rt.update(|s, _| if let Some(p) = &mut s.play { (p.player_more, p.player_menu, p.volume, p.muted) = (false, Some(crate::PlayerMenu::Volume), 0.0, true); });
+    frames(&mut rt, 5);
+    if phone_layout() { assert_eq!(help(&rt, "volume-menu-mute"), wants("Unmute", "M")); }
+    rt.update(|s, _| { s.play = None; s.open.push(library_title(true)); });
+    frames(&mut rt, 20);
+    let back = if on_tv() { "title-back" } else if desktop_layout() { "header-back" } else { "back" };
+    assert_eq!(help(&rt, back), wants("Back", "Esc"));
+    rt.update(|s, _| {
+        s.show_sources_open = true;
+        s.show_sources = Some(serde_json::from_value(serde_json::json!({ "sources": [], "seasons": [{ "season": 1, "episodes": [{ "season": 1, "episode": 2, "name": "Two", "sources": 3 }] }] })).unwrap());
+    });
+    frames(&mut rt, 20);
+    assert_eq!(help(&rt, "close-show-sources"), wants("Close", "Esc"));
+}
+
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old
 /// settings card there was from before the TV bar had one.
 #[cfg(linked)]
