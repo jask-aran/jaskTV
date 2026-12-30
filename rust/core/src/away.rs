@@ -13,9 +13,10 @@ use crate::Core;
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const WEB: &[u8] = b"zedtv/web/1";
@@ -29,6 +30,68 @@ const KNOWN: Duration = Duration::from_secs(900);
 const GONE: Duration = Duration::from_secs(9);
 /// So many requests of one device are served at once.
 const AT_ONCE: usize = 24;
+/// A sustained figure is of the last five minutes.
+const FIGURE: Duration = Duration::from_secs(300);
+/// So much waiting on the line makes a rate worth keeping.
+const LEAST: Duration = Duration::from_millis(250);
+/// A chunk either way.
+const CHUNK: usize = 64 << 10;
+const READ: usize = 16 << 10;
+
+/// One sustained figure: bits a second over a stretch in which the reader waited.
+#[derive(Clone, Copy)]
+struct Sample { at: Instant, bps: u64 }
+
+#[derive(Default)]
+struct Figure { samples: VecDeque<Sample> }
+
+impl Figure {
+    fn add(&mut self, at: Instant, bytes: u64, waited: Duration) {
+        if bytes == 0 || waited < LEAST { return; }
+        let nanos = waited.as_nanos().max(1);
+        let bps = (u128::from(bytes) * 8 * 1_000_000_000 / nanos).min(u128::from(u64::MAX)) as u64;
+        self.samples.push_back(Sample { at, bps });
+        while self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) >= FIGURE) { self.samples.pop_front(); }
+    }
+
+    fn bps(&mut self, at: Instant) -> Option<u64> {
+        while self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) >= FIGURE) { self.samples.pop_front(); }
+        self.samples.iter().map(|s| s.bps).max()
+    }
+}
+
+/// Counts the bytes that reached the reader while it waited for them. A full player blocks the write, not the read,
+/// so its slow consumption is left out.
+struct Meter { bytes: u64, waited: Duration, figure: Arc<Mutex<Figure>> }
+
+impl Meter {
+    fn new(figure: Arc<Mutex<Figure>>) -> Self { Self { bytes: 0, waited: Duration::ZERO, figure } }
+
+    fn add(&mut self, bytes: u64, wait: Duration) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.waited = self.waited.saturating_add(wait);
+        if self.waited >= LEAST {
+            self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
+            (self.bytes, self.waited) = (0, Duration::ZERO);
+        }
+    }
+}
+
+/// Copies one way, timing only the wait for more from `from`, not the wait for the reader to take it.
+async fn pump<R, W>(mut from: R, mut to: W, cap: usize, mut meter: Option<Meter>) -> std::io::Result<u64>
+where R: AsyncRead + Unpin, W: AsyncWrite + Unpin {
+    let mut buf = vec![0u8; cap];
+    let mut total = 0u64;
+    loop {
+        let at = Instant::now();
+        let n = from.read(&mut buf).await?;
+        let wait = at.elapsed();
+        if n == 0 { let _ = to.shutdown().await; return Ok(total); }
+        to.write_all(&buf[..n]).await?;
+        total += n as u64;
+        if let Some(m) = meter.as_mut() { m.add(n as u64, wait); }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -36,6 +99,8 @@ struct State {
     /// Doors to other devices, by device: their ports.
     doors: HashMap<String, u16>,
     lines: HashMap<String, (Connection, Instant)>,
+    /// The last five minutes' sustained figures, by device.
+    rates: HashMap<String, Arc<Mutex<Figure>>>,
     /// The keys that were introduced, and when each was last of use.
     known: HashMap<EndpointId, Instant>,
 }
@@ -99,9 +164,10 @@ pub(crate) fn offer(device: &str) {
 async fn through(core: &Arc<Core>, device: &str, mut tcp: TcpStream) -> Result<(), String> {
     let _ = tcp.set_nodelay(true);
     let line = tokio::time::timeout(WITHIN, line(core, device)).await.map_err(|_| "home doesn't answer")??;
-    let (send, recv) = line.open_bi().await.map_err(|e| e.to_string())?;
-    let mut far = tokio::io::join(recv, send);
-    let _ = tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut far, 16 << 10, 64 << 10).await;
+    let (mut send, mut recv) = line.open_bi().await.map_err(|e| e.to_string())?;
+    let figure = with(|s| s.rates.entry(device.to_string()).or_default().clone());
+    let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
+    let (_up, down) = tokio::join!(pump(&mut tcp_r, &mut send, READ, None), pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure))));
     with(|s| if let Some(l) = s.lines.get_mut(device) { l.1 = Instant::now(); });
     Ok(())
 }
@@ -177,15 +243,17 @@ fn introduced(c: &Connection) -> bool {
 /// Each stream of `c` is a request to the server on this device's `port`. `used`: called with every one.
 async fn carry(c: Connection, port: u16, used: impl Fn()) {
     let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
-    while let Ok((send, recv)) = c.accept_bi().await {
+    let key = format!("from:{}", c.remote_id());
+    while let Ok((mut send, mut recv)) = c.accept_bi().await {
         used();
-        let room = room.clone();
+        let (room, key) = (room.clone(), key.clone());
         tokio::spawn(async move {
             let Ok(_seat) = room.acquire_owned().await else { return };
             let Ok(mut web) = TcpStream::connect(("127.0.0.1", port)).await else { return };
             let _ = web.set_nodelay(true);
-            let mut far = tokio::io::join(recv, send);
-            let _ = tokio::io::copy_bidirectional_with_sizes(&mut far, &mut web, 16 << 10, 64 << 10).await;
+            let figure = with(|s| s.rates.entry(key).or_default().clone());
+            let (mut web_r, mut web_w) = tokio::io::split(web);
+            let _ = tokio::join!(pump(&mut web_r, &mut send, CHUNK, Some(Meter::new(figure))), pump(&mut recv, &mut web_w, READ, None));
         });
     }
 }
@@ -200,13 +268,45 @@ pub(crate) fn asked(body: Option<&Value>) -> Option<Value> {
     Some(json!({ "addr": end.addr() }))
 }
 
+/// How many bits a second a file of `bytes` over `seconds` needs.
+pub(crate) fn need(bytes: u64, seconds: f64) -> Option<u64> {
+    if bytes == 0 || !(seconds > 0.0) || !seconds.is_finite() { return None; }
+    Some((bytes as f64 * 8.0 / seconds).ceil() as u64)
+}
+
+/// Whether a line at `bps` can carry a copy. A length or size nobody knows doesn't count as too slow.
+pub(crate) fn fits(bps: u64, bytes: u64, seconds: f64) -> bool {
+    need(bytes, seconds).is_none_or(|n| n <= bps)
+}
+
+/// The first copy in order that fits a known slow line, when that isn't the first. None: leave the order alone.
+pub(crate) fn choice(rows: &[Value], bps: Option<u64>, seconds: Option<f64>) -> Option<usize> {
+    let bps = bps?;
+    let seconds = seconds?;
+    let size = |r: &Value| r["size"].as_u64().filter(|n| *n > 0);
+    let first = size(rows.first()?)?;
+    if fits(bps, first, seconds) { return None; }
+    rows.iter().position(|r| size(r).is_some_and(|n| fits(bps, n, seconds)))
+}
+
+/// The best sustained figure kept for `device`, while it is fresh.
+pub(crate) fn bps(device: &str) -> Option<u64> {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_mut()?.rates.get_mut(device)?.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now())
+}
+
 /// Devices reached this way now: whether straight or by a relay, and how fast it has been.
 pub(crate) fn state() -> Value {
-    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let rows: Vec<Value> = s.iter().flat_map(|s| &s.lines).filter(|(_, (c, _))| c.close_reason().is_none()).map(|(d, (c, _))| {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else { return json!([]) };
+    let now = Instant::now();
+    let lines: Vec<(String, Connection)> = s.lines.iter().map(|(d, (c, _))| (d.clone(), c.clone())).collect();
+    let rows: Vec<Value> = lines.into_iter().filter(|(_, c)| c.close_reason().is_none()).map(|(d, c)| {
         let p = c.paths();
         let on = p.iter().find(|p| p.is_selected());
-        json!({ "device": d, "straight": on.as_ref().is_some_and(|p| !p.is_relay()), "ms": on.map(|p| p.rtt().as_millis() as u64) })
+        let mut row = json!({ "device": d, "straight": on.as_ref().is_some_and(|p| !p.is_relay()), "ms": on.map(|p| p.rtt().as_millis() as u64) });
+        if let Some(bps) = s.rates.get_mut(&d).and_then(|f| f.lock().unwrap_or_else(|e| e.into_inner()).bps(now)) { row["bps"] = json!(bps); }
+        row
     }).collect();
     json!(rows)
 }
@@ -270,4 +370,56 @@ mod tests {
         assert!(is_door("http://127.0.0.1:23456/s/x") && !crate::api::at_home("http://127.0.0.1:23456") && crate::api::at_home("http://127.0.0.1:7000"));
         with(|s| s.doors.remove("home"));
     }
+    /// A slow line makes the reader wait; a full player blocks the write, which is no slow line.
+    #[test]
+    fn a_full_player_is_not_taken_for_a_slow_line() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let slow = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(64 << 10);
+            let (to, mut keep) = tokio::io::duplex(64 << 10);
+            let feed = tokio::spawn(async move {
+                for _ in 0..12 { src.write_all(&[b'x'; 4096]).await.unwrap(); tokio::time::sleep(Duration::from_millis(30)).await; }
+                src.shutdown().await.unwrap();
+            });
+            let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(slow.clone()))).await.unwrap();
+            feed.await.unwrap(); drain.await.unwrap();
+            let got = slow.lock().unwrap().bps(Instant::now()).expect("a sustained rate on a slow line");
+            assert!((500_000..5_000_000).contains(&got), "{got}");
+
+            let full = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(1 << 20);
+            let (to, mut drained) = tokio::io::duplex(1024);
+            let writer = tokio::spawn(async move { src.write_all(&vec![b'x'; 1 << 20]).await.unwrap(); src.shutdown().await.unwrap(); });
+            let reader = tokio::spawn(async move { let mut b = [0u8; 512]; while drained.read(&mut b).await.unwrap() > 0 { tokio::time::sleep(Duration::from_millis(20)).await; } });
+            let _ = tokio::time::timeout(Duration::from_millis(450), pump(from, to, CHUNK, Some(Meter::new(full.clone())))).await;
+            writer.abort(); reader.abort();
+            assert_eq!(full.lock().unwrap().bps(Instant::now()), None, "a player that reads slowly is not a slow line");
+        });
+    }
+
+    /// The best sustained stretch of the last five minutes is kept, old ones go.
+    #[test]
+    fn the_best_recent_figure_is_kept() {
+        let now = Instant::now();
+        let mut f = Figure::default();
+        f.add(now, 1_000_000, Duration::from_secs(1));
+        f.add(now, 200_000, Duration::from_secs(1));
+        assert_eq!(f.bps(now), Some(8_000_000));
+        let later = now + FIGURE;
+        assert_eq!(f.bps(later), None, "five minutes on, the old stretch says nothing");
+    }
+
+    /// A slow line picks the smaller copy at home; a fast one and an unknown one change nothing.
+    #[test]
+    fn a_slow_line_picks_a_copy_that_fits() {
+        let rows = vec![json!({ "key": "big", "size": 8_000_000_000u64 }), json!({ "key": "small", "size": 1_000_000_000u64 })];
+        let hour = Some(3600.0);
+        assert_eq!(choice(&rows, Some(2_000_000), hour), Some(1), "8 GB over an hour needs 17.8 Mbit/s");
+        assert_eq!(choice(&rows, Some(50_000_000), hour), None, "a fast line keeps the first");
+        assert_eq!(choice(&rows, None, hour), None, "an unknown line changes nothing");
+        assert!(fits(20_000_000, 8_000_000_000, 3600.0) && !fits(10_000_000, 8_000_000_000, 3600.0));
+    }
+
 }

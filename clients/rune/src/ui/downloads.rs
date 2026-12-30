@@ -19,6 +19,21 @@ pub(crate) struct Panel {
     again: f64,
     /// They are the ones of [`sample`], which core's answer mustn't replace.
     pub(crate) made_up: bool,
+    /// The lines home is reached over, as GET /api/away says.
+    pub(crate) away: Vec<AwayLine>,
+    away_asking: std::sync::atomic::AtomicBool,
+    away_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// One line to home, from GET /api/away.
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(crate) struct AwayLine {
+    pub device: String,
+    pub straight: bool,
+    pub ms: Option<f64>,
+    /// Bits a second, when a sustained figure is known.
+    pub bps: Option<f64>,
 }
 
 /// What can be done with one, in the order its buttons are in.
@@ -322,6 +337,68 @@ pub(crate) fn download_status_text(d: &DownloadItem) -> String {
     }
 }
 
+// ---- the line to a home server -------------------------------------------------------------------------------------
+
+use std::sync::atomic::Ordering;
+
+/// No server away: nothing to ask of /api/away.
+pub(crate) fn away_possible(s: &State) -> bool {
+    s.signed_in() && !s.keeps_library() && match &s.server {
+        crate::model::ServerState::Connected(st) => st.public == Some(true),
+        crate::model::ServerState::Refused(_) => true,
+        _ => false,
+    }
+}
+
+/// Asks core how home is reached while a server is away and something shows the line. False: nothing was asked.
+pub(crate) fn watch_away(s: &State) -> bool {
+    if !away_possible(s) { return false; }
+    let now = std::time::Instant::now();
+    {
+        let mut at = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(5)) { return false; }
+        if s.dl.away_asking.swap(true, Ordering::SeqCst) { return false; }
+        *at = Some(now);
+    }
+    net::get(&s.handle, "/api/away", move |s: &mut State, r: Result<Value, String>, tx| {
+        s.dl.away_asking.store(false, Ordering::SeqCst);
+        // Only a list is an answer. Anything else is tried again rather than kept as "no line".
+        if let Ok(v) = r {
+            if let Some(lines) = v["lines"].as_array() {
+                s.dl.away = lines.iter().filter_map(|l| serde_json::from_value::<AwayLine>(l.clone()).ok()).collect();
+            } else {
+                if let Ok(mut at) = s.dl.away_at.lock() { *at = None; }
+            }
+        }
+        tx.wake_after(std::time::Duration::from_secs(5));
+    });
+    true
+}
+
+pub(crate) fn away_words(line: &AwayLine) -> &'static str {
+    if line.straight { "Straight to your home" } else { "Through a relay" }
+}
+
+pub(crate) fn away_icon(line: &AwayLine) -> &'static rune::Icon {
+    if line.straight { &icons::HOME } else { &icons::SERVER }
+}
+
+/// The line to the home server, or to `device` where it is named.
+pub(crate) fn away_for(s: &State, device: Option<&str>) -> Option<&AwayLine> {
+    match device {
+        Some(d) => s.dl.away.iter().find(|l| l.device == d),
+        None => s.dl.away.first(),
+    }
+}
+
+/// The one quiet line that says how home is reached, in the same words and with the same icon everywhere.
+pub(crate) fn away_el(s: &State, device: Option<&str>, size: f32) -> Option<El> {
+    let line = away_for(s, device)?;
+    Some(row().key(format!("away-line-{}", device.unwrap_or("home"))).gap(6.0).items_center()
+        .child(icon(away_icon(line), size + 2.0).color(c(0x7BD88F)))
+        .child(label(away_words(line), size, 500.0, white(0.7)).truncate()))
+}
+
 // ---- where a download goes -----------------------------------------------------------------------------------------
 
 /// This device or the media server, for the Download buttons beside it. Nothing where there is no server.
@@ -509,7 +586,8 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
 
 fn head(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
     let room = [(p.used > 0.0).then(|| format!("{} used", bytes_text(p.used))), (p.free > 0.0).then(|| format!("{} free", bytes_text(p.free)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let sub = if p.away { "Can’t be reached".to_string() } else if p.asking { "Asking…".into() } else { room };
+    let mut sub = if p.away { "Can’t be reached".to_string() } else if p.asking { "Asking…".into() } else { room };
+    if p.id == "server" { if let Some(l) = away_for(s, None) { if !sub.is_empty() { sub.push_str(" · "); } sub.push_str(away_words(l)); } }
     let mut out = row().w_full().items_center().gap(9.0).pt(4.0)
         .child(icon(place_icon(Some(p)), if on_tv() { 16.0 } else { 17.0 }).color(c(INK)))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name.clone(), z.title, 650.0, c(INK)).truncate()).children((!sub.is_empty()).then(|| label(sub, z.text, 400.0, c(DIM)).truncate())));
@@ -675,4 +753,27 @@ mod tests {
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("downloads-popover").is_none() && rt.state.dl.open.is_none());
     }
+    /// The home server's line is on screen whenever the panel is, on every layout.
+    #[test]
+    fn the_line_to_home_is_shown_the_same_way() {
+        let mut rt = runtime(|s| {
+            sample(s);
+            s.dl.away = vec![AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: Some(2_000_000.0) }];
+        });
+        assert!(rt.presented("away-line-home").is_some());
+        assert_eq!(away_words(&rt.state.dl.away[0]), "Through a relay");
+        rt.update(|s, _| s.dl.away[0].straight = true);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("away-line-home").is_some());
+        assert_eq!(away_words(&rt.state.dl.away[0]), "Straight to your home");
+    }
+
+    /// With no home server away, /api/away is not asked for.
+    #[test]
+    fn no_home_server_away_asks_nothing_of_the_line() {
+        let rt = runtime(sample);
+        assert!(!away_possible(&rt.state));
+        assert!(!watch_away(&rt.state));
+    }
+
 }
