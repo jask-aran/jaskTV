@@ -159,7 +159,7 @@ impl State {
     /// C: off, and on again. What to say of it; None when it's the film's own that are meant.
     pub(crate) fn flip_found_subtitles(&mut self) -> Option<String> {
         let p = self.play.as_ref()?;
-        if p.found.on.is_some() { self.drop_found_subtitles(true); return Some("Subtitles off".into()); }
+        if p.found.on.is_some() { self.drop_found_subtitles(true); return Some(crate::t!("Subtitles off").into()); }
         if video(p).is_some_and(|v| v.subtitle_track() >= 0) { return None; }
         let last = p.found.last.clone()?;
         let (body, said) = (serde_json::json!({ "k": p.found.of, "file": last.meta.file }), crate::tf!("chrome.subtitlesNamed", "name" => last.label()));
@@ -224,7 +224,7 @@ impl State {
                 a.trouble = match (trouble, track.is_some()) {
                     (Some((_, words)), _) => Some(words),
                     (None, true) => None,
-                    (None, false) => Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or("That subtitle couldn’t be fetched. Try again.").to_string()),
+                    (None, false) => Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or(crate::t!("That subtitle couldn’t be fetched. Try again.")).to_string()),
                 };
                 true
             });
@@ -341,7 +341,7 @@ pub(super) fn rows(s: &State, p: &Play) -> Vec<El> {
             })
     }).collect();
     if available(s).is_some() {
-        out.push(line("find-subtitles".into(), false, "Find more subtitles", &[]).on_press(|s: &mut State, tx: &mut Tx| open_panel(s, tx))
+        out.push(line("find-subtitles".into(), false, crate::t!("Find more subtitles"), &[]).on_press(|s: &mut State, tx: &mut Tx| open_panel(s, tx))
             .child(label("›", if on_tv() { 14.0 } else { 16.0 }, 600.0, white(0.7))));
     }
     // Add-on subtitles: asked when this menu is opened, never before; nothing shown when none offered one.
@@ -388,7 +388,7 @@ fn addon_rows(s: &State, p: &Play) -> Option<Vec<El>> {
     ADDON_OFFERS.with(|a| {
         let a = a.borrow();
         if a.offers.is_empty() && a.fetching.is_none() && a.trouble.is_none() { return None; }
-        let mut out = vec![label("Add-on subtitles", lines_size(), 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).pt(8.0).pb(2.0)];
+        let mut out = vec![label(crate::t!("Add-on subtitles"), lines_size(), 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).pt(8.0).pb(2.0)];
         for o in &a.offers {
             let (of, id) = (p.found.of.clone(), o.id.clone());
             let on = p.found.on.as_ref().is_some_and(|t| t.meta.file == 0 && t.meta.name == o.name && t.meta.language == o.language);
@@ -397,7 +397,7 @@ fn addon_rows(s: &State, p: &Play) -> Option<Vec<El>> {
             out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press(move |s: &mut State| s.get_addon_offer(&of, &id)));
         }
         if a.fetching.is_some() {
-            out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label("Fetching…", lines_size(), 500.0, white(0.8))));
+            out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label(crate::t!("Fetching…"), lines_size(), 500.0, white(0.8))));
         }
         if let Some(words) = &a.trouble {
             out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label(words.clone(), lines_size(), 500.0, c(0xFF9A8A)).wrap()));

@@ -1091,7 +1091,7 @@ pub(crate) fn tv_text_entry_presence(s: &State) -> Option<(String, String, bool,
     let key = s.tv_field_key;
     let hint = tv::field_hint(s, key).to_string();
     let secure = tv::secure_field(key);
-    let title = if key == "search" { "Search".to_string() } else { "Edit field".to_string() };
+    let title = if key == "search" { crate::t!("Search").to_string() } else { crate::t!("Edit field").to_string() };
     let text = if secure { String::new() } else { s.tv_field_text(key).to_string() };
     Some((title, hint, secure, text))
 }
@@ -1888,7 +1888,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     }
     if !s.open.is_empty() && (cfg!(target_os = "android") || forced_phone() || on_tv()) {
         root = root.child(
-            glass_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Close), if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 })
+            glass_circle(&icons::BACK, &shortcuts::hint(crate::t!("Back"), shortcuts::Do::Close), if on_tv() { tv_metrics::BACK_CIRCLE } else { 46.0 })
                 .key(if on_tv() { "title-back" } else { "back" })
                 .absolute(page_start() + if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 20.0 }, if on_tv() { 24.0 } else { status_bar() + 20.0 })
                 .tv()
@@ -2436,13 +2436,13 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut title = if tabs { title.w(LIVE_TITLE) } else { title.grow(1.0) };
     let searching = searching(s);
     if !s.open.is_empty() || searching || s.personal_collection.is_some() {
-        title = title.child(glass_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Close), 36.0).key("header-back")
+        title = title.child(glass_circle(&icons::BACK, &shortcuts::hint(crate::t!("Back"), shortcuts::Do::Close), 36.0).key("header-back")
             .focusable(true).press_on_return().on_press(move |s: &mut State, tx: &mut Tx| {
                 shortcuts::step_back(s, tx);
             }));
     }
     let heading = if let Some(open) = s.open.last() { open.card.title.as_str() }
-        else if searching { "Search" }
+        else if searching { crate::t!("Search") }
         else if let Some(collection) = s.personal_collection { collection.label() }
         else { s.dest.label() };
     // Destination pages carry their nav icon beside the title; title/search/collection pages don't.
@@ -2463,7 +2463,7 @@ fn desktop_header(s: &State, w: f32) -> El {
     let mut tools = row().gap(10.0).items_center().child(el().w(search_width).shrink().child(search_field(s, search_width))).children(going_on);
     #[cfg(linked)]
     if crate::devices::linked() && crate::stage() == 'h' {
-        tools = tools.child(crate::components::glass_circle_around(icon(&icons::DEVICES, SEARCH_H * 0.48).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint("Devices", shortcuts::Do::Devices), SEARCH_H, true).label("Devices").key("nav-devices")
+        tools = tools.child(crate::components::glass_circle_around(icon(&icons::DEVICES, SEARCH_H * 0.48).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint(crate::t!("Devices"), shortcuts::Do::Devices), SEARCH_H, true).label(crate::t!("Devices")).key("nav-devices")
             .focusable(true).press_on_return().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(devices_badge(s)));
     }
@@ -2733,14 +2733,14 @@ fn header_downloads(s: &State) -> El {
     let (running, failed) = (of("running"), of("failed").len());
     let pending = s.downloads.iter().any(|d| !matches!(d.state.as_str(), "done" | "paused"));
     if !pending {
-        return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint("Downloads", shortcuts::Do::Downloads), SEARCH_H, true).label("Downloads").key("nav-downloads")
+        return crate::components::glass_circle_around(icon(&icons::DOWNLOAD, SEARCH_H * 0.44).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity), &shortcuts::hint(crate::t!("Downloads"), shortcuts::Do::Downloads), SEARCH_H, true).label(crate::t!("Downloads")).key("nav-downloads")
             .focusable(true).press_on_return().on_press(|s: &mut State| s.toggle_downloads());
     }
     let (got, size) = running.iter().filter(|d| d.size > 0.0).fold((0.0, 0.0), |(g, z), d| (g + d.got, z + d.size));
     let word = if size > 0.0 { format!("{:.0}%", (got / size * 100.0).clamp(0.0, 100.0)) }
-        else if !running.is_empty() { "Starting".into() } else if failed > 0 { format!("{failed} failed") } else if pending { "Waiting".into() } else { "Done".into() };
+        else if !running.is_empty() { crate::t!("Starting").into() } else if failed > 0 { crate::tf!("chrome.failedCount", "count" => failed) } else if pending { crate::t!("Waiting").into() } else { crate::t!("Done").into() };
     glass_live(row().key("nav-downloads").h(SEARCH_H).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
-        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(shortcuts::hint("Downloads", shortcuts::Do::Downloads)).label("Downloads").focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(shortcuts::hint(crate::t!("Downloads"), shortcuts::Do::Downloads)).label(crate::t!("Downloads")).focusable(true).press_on_return().tv().on_press(|s: &mut State| s.toggle_downloads())
         .child(icon(&icons::DOWNLOAD, 16.0).color(c(0xF4F1ED)).live_opacity(&s.desktop_header_opacity))
         .child(label(word, 13.0, 600.0, if running.is_empty() && failed > 0 { c(0xFF9A8A) } else { c(0xF4F1ED) }).live_opacity(&s.desktop_header_opacity))
 }
@@ -2814,7 +2814,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     let mut buttons = row().gap(if small { 8.0 } else { 10.0 }).items_center().children(syncing::button(s, size).filter(|_| !(small && live::header_tabs(s))));
     #[cfg(linked)]
     if crate::devices::linked() {
-        buttons = buttons.child(glass_circle(&icons::DEVICES, "Devices", size).help(if small { "" } else { "Devices" }).label("Devices").key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
+        buttons = buttons.child(glass_circle(&icons::DEVICES, crate::t!("Devices"), size).help(if small { "" } else { crate::t!("Devices") }).label(crate::t!("Devices")).key("nav-devices").tv().on_press(|s: &mut State| crate::devices::show(s, None))
             .children(devices_badge(s)));
     }
     // Downloads toggles the reusable popover (anchored to `nav-downloads` in `browse`), not the Library page;
@@ -2823,7 +2823,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     // On a phone a pending copy also gets the small green sync dot at the circle's foot (the
     // server row's status-dot pattern), so activity reads at a glance over bright art.
     let downloads_pending = s.downloads.iter().any(|d| !matches!(d.state.as_str(), "done" | "paused"));
-    let mut downloads_button = glass_circle(&icons::DOWNLOAD, "Downloads", size).help(if small { "" } else { "Downloads" }).label("Downloads").key("nav-downloads").tv()
+    let mut downloads_button = glass_circle(&icons::DOWNLOAD, crate::t!("Downloads"), size).help(if small { "" } else { crate::t!("Downloads") }).label(crate::t!("Downloads")).key("nav-downloads").tv()
         .on_press(|s: &mut State| s.toggle_downloads());
     if downloads_pending && small {
         downloads_button = downloads_button.child(
@@ -2844,14 +2844,14 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // Phone: wordmark + buttons up top (no search field); search is a circle beside the bottom
         // pill, opening to a field pill + close circle (as the Compose app's bottom bar). Both
         // circles clear glass_circle's help (it ghosted after a tap); the label keeps the name.
-        let search_circle = glass_circle(&icons::SEARCH, "Search", 56.0).help("").label("Search").key("nav-search")
+        let search_circle = glass_circle(&icons::SEARCH, crate::t!("Search"), 56.0).help("").label(crate::t!("Search")).key("nav-search")
             .tv().on_press(|s: &mut State, tx: &mut Tx| {
                 s.begin_search();
                 // Land keyboard focus in the field that just mounted (the circle's own focus
                 // stop unmounts with it), so typing works immediately on keyboard/D-pad too.
                 tx.focus_when_shown("search", true);
             });
-        let close_circle = glass_circle(&icons::CLOSE, "Close search", 56.0).help("").label("Close search").key("nav-search-close")
+        let close_circle = glass_circle(&icons::CLOSE, crate::t!("Close search"), 56.0).help("").label(crate::t!("Close search")).key("nav-search-close")
             .tv().on_press(|s: &mut State, tx: &mut Tx| s.close_search(tx));
         let bottom = if s.search_open {
             let placeholder = search_words();
@@ -12453,6 +12453,84 @@ mod chrome_i18n_tests {
 
     fn named_button(_s: &State, _cx: &mut rune::Cx<State>) -> El {
         el().child(el().key("named").role("button").label(crate::t!("Close")).focusable(true).on_press(|_: &mut State, _: &mut Tx| {}))
+    }
+
+    fn named(rt: &Runtime<State>, key: &str, words: &str) -> bool {
+        rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key)
+            && (e.label.as_deref() == Some(words) || e.accessible_name.as_deref() == Some(words)))
+    }
+
+    fn shows_under(rt: &Runtime<State>, key: &str, words: &str) -> bool {
+        rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key) && e.text.as_deref() == Some(words))
+    }
+
+    fn shows_words(rt: &Runtime<State>, words: &str) -> bool {
+        rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref()].into_iter().flatten().any(|w| w == words))
+    }
+
+    fn help_of(rt: &Runtime<State>, key: &str) -> Option<String> {
+        rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.help.clone())
+    }
+
+    /// The shell's search, devices and downloads controls, the search heading and the download status words all
+    /// follow the catalogue in each layout.
+    #[test]
+    fn shell_controls_and_download_words_follow_the_chosen_language() {
+        let _lock = lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _english = English::new();
+        install(LanguagePref::Fr);
+        assert_ne!(crate::t!("Downloads"), "Downloads", "the catalogue is French");
+        let item = |state: &str| crate::DownloadItem { id: "d".into(), state: state.into(), ..Default::default() };
+        let rt = crate::ui::downloads::testkit::view(move |s| {
+            crate::devices::pretend();
+            s.downloads = vec![item("queued")];
+        }, crate::ui::view);
+        assert!(named(&rt, "nav-downloads", crate::t!("Downloads")), "the downloads control is named in French");
+        assert!(!named(&rt, "nav-downloads", "Downloads"), "the downloads control kept its English name");
+        if crate::devices::linked() {
+            assert!(named(&rt, "nav-devices", crate::t!("Devices")), "the devices control is named in French");
+            assert!(!named(&rt, "nav-devices", "Devices"), "the devices control kept its English name");
+            if desktop_layout() || on_tv() {
+                let (devices, downloads) = (help_of(&rt, "nav-devices").unwrap_or_default(), help_of(&rt, "nav-downloads").unwrap_or_default());
+                assert!(devices.contains(crate::t!("Devices")) && !devices.contains("Devices"), "the devices hint is French: {devices:?}");
+                assert!(downloads.contains(crate::t!("Downloads")) && !downloads.contains("Downloads"), "the downloads hint is French: {downloads:?}");
+            }
+        }
+        if on_tv() || phone_layout() {
+            assert!(named(&rt, "nav-search", crate::t!("Search")), "the search control is named in French");
+            assert!(!named(&rt, "nav-search", "Search"), "the search control kept its English name");
+        }
+        let rt = crate::ui::downloads::testkit::view(move |s| {
+            crate::devices::pretend();
+            s.downloads = vec![item("queued")];
+            s.search_open = true;
+        }, crate::ui::view);
+        if desktop_layout() || phone_layout() {
+            assert!(shows_words(&rt, crate::t!("Movies, shows, channels, games")), "the search field says its French words");
+        }
+        if desktop_layout() {
+            assert!(shows_words(&rt, crate::t!("Search")), "the desktop search heading is in French");
+            assert!(shows_under(&rt, "nav-downloads", crate::t!("Waiting")), "a queued download says Waiting in French");
+        }
+        if phone_layout() {
+            assert!(named(&rt, "nav-search-close", crate::t!("Close search")), "the phone close-search circle is named in French");
+            assert!(!named(&rt, "nav-search-close", "Close search"), "the phone close-search circle kept its English name");
+        }
+        if desktop_layout() {
+            let rt = crate::ui::downloads::testkit::view(move |s| {
+                crate::devices::pretend();
+                s.downloads = vec![item("failed"), item("failed")];
+            }, crate::ui::view);
+            assert!(shows_under(&rt, "nav-downloads", &crate::tf!("chrome.failedCount", "count" => 2)), "counted failures are in French");
+            assert!(!shows_under(&rt, "nav-downloads", "2 failed"), "counted failures kept their English words");
+            let rt = crate::ui::downloads::testkit::view(move |s| {
+                crate::devices::pretend();
+                s.downloads = vec![item("running")];
+            }, crate::ui::view);
+            assert!(shows_under(&rt, "nav-downloads", crate::t!("Starting")), "a starting download says so in French");
+            assert!(!shows_under(&rt, "nav-downloads", "Starting"), "a starting download kept its English word");
+        }
     }
 
     /// An icon-only pressable with no label is caught; one carrying the catalogue's label is not.

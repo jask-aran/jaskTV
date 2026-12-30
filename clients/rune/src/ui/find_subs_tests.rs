@@ -94,7 +94,7 @@ fn a_remote_reaches_all_of_the_panel() {
     rt.update(move |s, _| s.play.as_mut().unwrap().found.rows = Some(found));
     open(rt);
     assert_eq!(focused(rt), TOP);
-    for words in [CREDIT, "Made for this file", "For the hard of hearing", "Machine translated"] { assert!(says(rt, words), "{words}"); }
+    for words in [credit_words(), "Made for this file", "For the hard of hearing", "Machine translated"] { assert!(says(rt, words), "{words}"); }
     for file in 1..=3 { press(rt, "down"); assert_eq!(focused(rt), format!("found-{file}")); }
     press(rt, "enter");
     // Nobody answers here, and how soon that shows is chance.
@@ -136,7 +136,7 @@ fn it_says_what_is_told_before_it_is_on_and_is_nowhere_without_a_key() {
     let rt = &mut rt;
     playing(rt, false);
     open(rt);
-    assert!(says(rt, TOLD) && says(rt, "Turn on") && !says(rt, "Looking…"));
+    assert!(says(rt, told_words()) && says(rt, "Turn on") && !says(rt, "Looking…"));
     assert!(!rt.state.play.as_ref().unwrap().found.looking, "nothing is asked while it's off");
     let listed = |rt: &Rt| rows(&rt.state, rt.state.play.as_ref().unwrap()).len();
     assert_eq!(listed(rt), 1);
@@ -144,6 +144,31 @@ fn it_says_what_is_told_before_it_is_on_and_is_nowhere_without_a_key() {
     frames(rt, 60);
     assert!(!has(rt, "find-subtitles-panel"));
     assert_eq!(listed(rt), 1, "what is here already still is");
+}
+
+/// The Subtitles menu's own row and the note when found subtitles are turned off both follow the catalogue.
+#[test]
+fn the_subtitles_menu_and_its_off_note_speak_the_chosen_language() {
+    let _lock = crate::i18n::lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _restore = crate::i18n::install(crate::i18n::LanguagePref::En);
+    crate::i18n::install(crate::i18n::LanguagePref::Fr);
+    super::wire::take();
+    reset_offers();
+    let mut s = addon_state();
+    s.found_service.status = status(true);
+    let mut rt = rune::Runtime::new(s, addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let row = crate::t!("Find more subtitles");
+    assert_ne!(row, "Find more subtitles", "the catalogue is French");
+    assert!(says(&rt, row), "the menu row is in French");
+    assert!(!says(&rt, "Find more subtitles"), "the menu row kept its English words");
+    let mut s = addon_state();
+    s.play.as_mut().unwrap().found.on = Some(Arc::new(track(7, "From outside")));
+    let off = crate::t!("Subtitles off");
+    assert_ne!(off, "Subtitles off", "the note has a French translation");
+    assert_eq!(s.flip_found_subtitles().as_deref(), Some(off));
+    crate::i18n::install(crate::i18n::LanguagePref::En);
 }
 
 #[test]
@@ -155,7 +180,7 @@ fn settings_have_the_switch_and_the_login() {
     assert!(!has(rt, "toggle-found-subtitles"), "not in a build without the key");
     rt.update(|s, _| s.found_service.status = status(false));
     frames(rt, 10);
-    assert!(has(rt, "toggle-found-subtitles") && says(rt, TOLD) && says(rt, CREDIT) && !has(rt, "open-subtitles-account"));
+    assert!(has(rt, "toggle-found-subtitles") && says(rt, told_words()) && says(rt, credit_words()) && !has(rt, "open-subtitles-account"));
     rt.update(|s, _| { s.found_service.status = status(true); s.settings_form = Some("subtitles-account"); });
     frames(rt, 10);
     assert!(has(rt, "opensubtitles-user") && has(rt, "opensubtitles-password") && has(rt, "subtitles-sign-in"));

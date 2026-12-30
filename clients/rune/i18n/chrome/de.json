@@ -161,5 +161,8 @@
   "zedTV server": "zedTV-Server",
   "chrome.moreCount.one": "{{count}} weitere",
   "chrome.moreCount.other": "{{count}} weitere",
+  "Add-on subtitles": "Untertitel von Add-ons",
+  "Fetching…": "Wird geladen…",
+  "That subtitle couldn’t be fetched. Try again.": "Dieser Untertitel konnte nicht geladen werden. Versuchen Sie es erneut.",
   "Premium": "Premium"
 }
