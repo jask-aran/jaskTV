@@ -972,15 +972,22 @@ pub(crate) fn media_growing(core: &Core, request: tiny_http::Request, path: &Pat
 }
 
 fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
-    let leases = leases_of(rec);
-    let still_holding = leases.get(id).is_some_and(|l| match job {
-        Some(j) => now < j.until,
-        None => l.until.is_some_and(|until| now < until),
-    });
-    if active_for_job(id).is_some() || still_holding {
+    if active_for_job(id).is_some() {
         return (400, json!({ "error": "the recording is still running" }));
     }
-    let Some(v) = rec.get(&format!("done|{}", id)) else { return (404, json!({ "error": "nothing recorded for that job" })) };
+    let Some(v) = rec.get(&format!("done|{}", id)) else {
+        // A planned job with a live lease is still recording, not missing. A done record means capture finished, so
+        // its leftover lease is stale even when until is still ahead (stopped early, or within the padded tail).
+        let leases = leases_of(rec);
+        let still_holding = leases.get(id).is_some_and(|l| match job {
+            Some(j) => now < j.until,
+            None => l.until.is_some_and(|until| now < until),
+        });
+        if still_holding {
+            return (400, json!({ "error": "the recording is still running" }));
+        }
+        return (404, json!({ "error": "nothing recorded for that job" }));
+    };
     let folder = folder_of(core);
     let me = me_of(core);
     let mut deleted = 0u32;
@@ -1029,6 +1036,7 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));
     };
+    core.link.keep("rec", &format!("lease|{}", id), None);
     core.keep_downloads();
     (200, json!({
         "job": id,
@@ -1867,11 +1875,16 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("Show.ts");
         std::fs::write(&file, vec![0x47u8; 50]).unwrap();
-        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 50, now - 7_200_000)])], None);
+        let shared = vec![
+            json!(["rec", "done|d1", done_record("d1", "Show.ts", 50, now - 7_200_000)]),
+            json!(["rec", "lease|d1", { "job": "d1", "holder": "device-1", "epoch": 1, "until": now + 3_600_000 }]),
+        ];
+        let core = core_at(&dir, true, shared, None);
         let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["removed"].as_u64(), Some(1));
         assert!(v["done"].is_null());
+        assert!(core.link.shared("rec", "lease|d1").is_none(), "the stale lease stayed after removing");
         assert!(!file.exists(), "the file was kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
