@@ -299,7 +299,7 @@ fn left_words(left: i64) -> String {
 /// Settings, Playback. None in a build that can't use it.
 pub(super) fn settings(s: &State) -> Option<El> {
     let st = available(s)?;
-    let mut rows = vec![setting("Find more subtitles", Some(TOLD), toggle("found-subtitles", st.on, |s, _| {
+    let mut rows = vec![setting("Find more subtitles", Some(TOLD), toggle("found-subtitles", "Find more subtitles", st.on, |s, _| {
         let on = s.found_service.status.as_ref().is_some_and(|x| x.on);
         s.found_service_action("set", serde_json::json!({ "on": !on }), |_| ());
     }))];

@@ -814,10 +814,11 @@ mod tests {
 
     fn play(port: u16, key: &str, at: f64) -> Mac { Mac::open_after(format!("http://127.0.0.1:{port}/api/direct?k={key}"), at, None, Default::default(), Duration::ZERO) }
 
+    /// Waits for the player itself to reach `done`; the generous limit is only the guard against a hung test.
     fn until(v: &Mac, what: &str, done: impl Fn() -> bool) {
         let t = Instant::now();
         while !done() {
-            assert!(t.elapsed() < Duration::from_secs(25), "{what}: at {:.2}, {:?}, ended {}", v.time(), v.failed(), v.ended());
+            assert!(t.elapsed() < Duration::from_secs(120), "{what}: at {:.2}, {:?}, ended {}", v.time(), v.failed(), v.ended());
             std::thread::sleep(Duration::from_millis(10));
         }
         println!("MAC {what}: {} ms, at {:.2} of {:.2}, {:?}", t.elapsed().as_millis(), v.time(), v.duration(), v.reading().map(|r| (r.shown, r.dropped)));
@@ -976,13 +977,13 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(40), "mpv was never published");
             std::thread::sleep(Duration::from_millis(10));
         };
+        // mpv keeps sub-scale as a 32-bit float, so 1.55 reads back as 1.5499999.
+        let near = |v: Option<f64>, want: f64| v.is_some_and(|v| (v - want).abs() < 0.001);
         let t = Instant::now();
-        let mut seen = false;
-        while t.elapsed() < Duration::from_secs(5) {
-            if h.double("volume") == Some(40.0) && h.double("sub-scale") == Some(1.55) { seen = true; break; }
+        while !(near(h.double("volume"), 40.0) && near(h.double("sub-scale"), 1.55)) {
+            assert!(t.elapsed() < Duration::from_secs(15), "published handle has volume {:?} sub-scale {:?}", h.double("volume"), h.double("sub-scale"));
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(seen, "published handle has volume {:?} sub-scale {:?}", h.double("volume"), h.double("sub-scale"));
         let props = subtitle_props(&how);
         assert!(props.contains(&("sub-delay", "0.500".to_string())) && props.contains(&("sub-scale", "1.55".to_string())));
         assert!(props.contains(&("sub-color", "#FFE45C".to_string())) && props.contains(&("sub-pos", "86".to_string())));

@@ -289,7 +289,7 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
     if !picture {
         let style = s.subtitle_style();
         body = body.child(part("Style", None, segmented("subtitle-preset", &subs::PRESET_NAMES, preset_on(&style), preset)))
-            .child(row().w_full().gap(12.0).items_center().child(value("Keep the file’s own look".into()).wrap().grow(1.0).shrink()).child(toggle("subtitle-own", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
+            .child(row().w_full().gap(12.0).items_center().child(value("Keep the file’s own look".into()).wrap().grow(1.0).shrink()).child(toggle("subtitle-own", "Keep the file’s own look", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
     }
     let wide = (w - pad_l - pad_r).min(if tv { 330.0 } else { 372.0 });
     let top = pad_t + if tv { 20.0 } else { 14.0 };
@@ -331,7 +331,7 @@ fn settings_with(s: &State, mpv: bool) -> El {
     if show_strength {
         rows.push(setting_choice("Background strength", None, segmented("subtitle-strength", &subs::STRENGTHS, style.strength as usize, |s, i, tx| s.style_subtitles(|st| st.strength = i as u8, tx))));
     }
-    rows.push(setting("Keep the file’s own look", Some("Colours, letters and places that some subtitles bring, as anime does"), toggle("subtitle-own", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
+    rows.push(setting("Keep the file’s own look", Some("Colours, letters and places that some subtitles bring, as anime does"), toggle("subtitle-own", "Keep the file’s own look", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
     section("Subtitle style", rows)
 }
 

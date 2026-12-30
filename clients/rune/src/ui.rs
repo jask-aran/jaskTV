@@ -2141,7 +2141,7 @@ fn parental_rows(s: &State) -> Vec<El> {
         setting(
             "Show hidden channels",
             Some("Hidden categories come back in Live TV until you turn this off"),
-            toggle("hidden-unlocked", p.hidden_unlocked, |s, tx| {
+            toggle("hidden-unlocked", "Show hidden channels", p.hidden_unlocked, |s, tx| {
                 s.set_prefs(|p| p.hidden_unlocked = !p.hidden_unlocked, tx)
             }),
         ),
@@ -2159,6 +2159,7 @@ fn parental_rows(s: &State) -> Vec<El> {
         let flip = name.clone();
         let t = el()
             .key(format!("toggle-hide-{i}"))
+            .label(format!("Hide {name}"))
             .w(44.0)
             .h(26.0)
             .radius(13.0)
@@ -11752,18 +11753,18 @@ fn segmented(
         }))
 }
 
-fn toggle(key: &'static str, on: bool, flip: fn(&mut State, &mut Tx)) -> El {
+fn toggle(key: &'static str, name: &'static str, on: bool, flip: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     if on_tv() {
         // The ring goes on the track (a visual child of the focused outer hit box), not on
         // the 48x41 outer box: the outer box has 5.5pt of air around the track horizontally
         // and 9.5pt vertically, so the 3.5pt ring extent stays inside the hit box.
-        return el().key(format!("toggle-{key}")).size(tv_metrics::TOGGLE_OUTER_W, tv_metrics::TOGGLE_OUTER_H).radius(10.0).center().cursor(Cursor::Pointer)
+        return el().key(format!("toggle-{key}")).label(name).size(tv_metrics::TOGGLE_OUTER_W, tv_metrics::TOGGLE_OUTER_H).radius(10.0).center().cursor(Cursor::Pointer)
             .hover_fill(white(0.06))
             .tv().no_focus_ring().on_press(move |s: &mut State, tx: &mut Tx| flip(s, tx))
             .child(el().w(tv_metrics::TOGGLE_TRACK_W).h(tv_metrics::TOGGLE_TRACK_H).radius(tv_metrics::TOGGLE_TRACK_H / 2.0).fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12)).focus_ring(TV_FOCUS_RING_W, TV_FOCUS_RING_GAP, Color::WHITE)
                 .child(el().size(tv_metrics::TOGGLE_KNOB, tv_metrics::TOGGLE_KNOB).radius(tv_metrics::TOGGLE_KNOB / 2.0).absolute(if on { tv_metrics::TOGGLE_TRACK_W - tv_metrics::TOGGLE_KNOB - 2.0 } else { 2.5 }, 2.5).fill(if on { c(0x111111) } else { white(0.85) })));
     }
-    el().key(format!("toggle-{key}")).w(44.0).h(26.0).radius(13.0).cursor(Cursor::Pointer)
+    el().key(format!("toggle-{key}")).label(name).w(44.0).h(26.0).radius(13.0).cursor(Cursor::Pointer)
         .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
         .tv().focus_fill(if on { black(0.18) } else { white(0.16) }).on_switch(on, move |s: &mut State, tx: &mut Tx| flip(s, tx))
         .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(0.85) }))

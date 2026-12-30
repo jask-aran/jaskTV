@@ -585,7 +585,7 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
     if here && matches!(p.kind.as_str(), "phone" | "tablet") {
         let on = s.dl.all.mobile;
         out = out.child(row().w_full().items_center().gap(10.0).child(label("Use mobile data", z.small, 500.0, c(INK)).grow(1.0).shrink())
-            .child(toggle("dl-mobile", on, |s, _| { let on = !s.dl.all.mobile; s.choose_download(json!({ "mobile": on })); })));
+            .child(toggle("dl-mobile", "Use mobile data", on, |s, _| { let on = !s.dl.all.mobile; s.choose_download(json!({ "mobile": on })); })));
     }
     out
 }

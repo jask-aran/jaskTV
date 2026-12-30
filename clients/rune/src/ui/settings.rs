@@ -315,9 +315,9 @@ fn playlists(s: &State) -> Vec<El> {
     if s.adding_playlist { rows.extend(add_playlist(s)); } else {
         let none = s.playlists.as_ref().is_some_and(|l| l.is_empty());
         if let Some(f) = s.free.as_ref().filter(|f| f.on || f.chosen || !none) {
-            rows.push(setting("Free to watch", Some(if f.full || none { "Free movies and channels" } else { "A row of free movies on Home" }), toggle("free", f.on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.on); s.set_free("on", on); })));
+            rows.push(setting("Free to watch", Some(if f.full || none { "Free movies and channels" } else { "A row of free movies on Home" }), toggle("free", "Free to watch", f.on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.on); s.set_free("on", on); })));
             if f.on && !f.full && !none {
-                rows.push(setting("Free channels", Some("In Live TV, beside your own"), toggle("free-channels", f.channels_on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.channels_on); s.set_free("channels", on); })));
+                rows.push(setting("Free channels", Some("In Live TV, beside your own"), toggle("free-channels", "Free channels", f.channels_on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.channels_on); s.set_free("channels", on); })));
             }
         }
         rows.push(setting(if none { "No playlists yet" } else { "Another playlist" }, Some("Xtream, M3U or Stalker"), button("add-playlist-open", "Add", |s, _| s.adding_playlist = true)));
@@ -466,11 +466,11 @@ fn playback(s: &State) -> Vec<El> {
         setting_choice("Picture quality", Some("Display picks the best version your screen can show"), segmented("source-height", &["Display", "Highest", "720p", "1080p", "1440p", "4K"],
             [0, 1, 720, 1080, 1440, 2160].iter().position(|h| *h == p.source_height).unwrap_or(0), |s, i, tx| s.set_source_height([0, 1, 720, 1080, 1440, 2160][i], tx))),
         #[cfg(engine)]
-        setting("Play the next episode by itself", None, toggle("autoplay", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
+        setting("Play the next episode by itself", None, toggle("autoplay", "Play the next episode by itself", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
     ];
     #[cfg(target_os = "android")]
     if on_tv() {
-        watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
+        watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", "Match frame rate", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
     }
     if leaving_shown(website()) {
         use crate::outside::{Leaving, picture_allowed};
@@ -496,7 +496,7 @@ fn playback(s: &State) -> Vec<El> {
         let mut kept = vec![setting_choice(if phone { "Memory for movies on Wi-Fi" } else { "Memory for movies" }, Some("More makes skipping instant further ahead and back. From the next movie"), memory_choice(p, false))];
         if phone { kept.push(setting_choice("Memory for movies on mobile data", Some("Less uses less data when you stop early"), memory_choice(p, true))); }
         #[cfg(windows)]
-        kept.push(setting("Disk cache", Some("Keeps what you stream on disk too, up to 4 GB a movie"), toggle("disk-cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))));
+        kept.push(setting("Disk cache", Some("Keeps what you stream on disk too, up to 4 GB a movie"), toggle("disk-cache", "Disk cache", p.disk_cache, |s, tx| s.set_prefs(|p| p.disk_cache = !p.disk_cache, tx))));
         out.push(section("Loading ahead", kept));
     }
     out
@@ -524,13 +524,13 @@ fn notifications(s: &State) -> Vec<El> {
         out.push(card(vec![setting(&format!("{} isn’t letting zedTV notify you", system()), None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
     }
     let mut kinds = vec![
-        setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
-        setting("Programmes", Some("When one you set a reminder for starts"), toggle("notify-programmes", n.programmes, |s, tx| s.set_notify(|n| n.programmes = !n.programmes, tx))),
-        setting("New episodes", Some("Of shows you’re watching or have on your watchlist. Never at night"), toggle("notify-episodes", n.episodes, |s, tx| s.set_notify(|n| n.episodes = !n.episodes, tx))),
+        setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", "Games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
+        setting("Programmes", Some("When one you set a reminder for starts"), toggle("notify-programmes", "Programmes", n.programmes, |s, tx| s.set_notify(|n| n.programmes = !n.programmes, tx))),
+        setting("New episodes", Some("Of shows you’re watching or have on your watchlist. Never at night"), toggle("notify-episodes", "New episodes", n.episodes, |s, tx| s.set_notify(|n| n.episodes = !n.episodes, tx))),
     ];
     // A PC isn't told that a TV waits for text.
     if phone {
-        kinds.push(setting("Typing for a TV", Some("When you’re picked on a TV’s keyboard. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))));
+        kinds.push(setting("Typing for a TV", Some("When you’re picked on a TV’s keyboard. No sound"), toggle("notify-typing", "Typing for a TV", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))));
     }
     out.push(section(&for_whom(s), kinds));
     let downloads = match (n.downloads, phone) {
@@ -540,7 +540,7 @@ fn notifications(s: &State) -> Vec<El> {
     };
     let from = if phone { "From this phone".to_string() } else { format!("From {}", this_computer(false)) };
     out.push(section(&from, vec![
-        setting("Downloads", Some(downloads), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
+        setting("Downloads", Some(downloads), toggle("notify-downloads", "Downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
     ]));
     out
 }
@@ -576,7 +576,7 @@ fn look(s: &State) -> Vec<El> {
         setting_choice("Glass", None, segmented("glass", &["Clear", "Frosted", "Solid"], p.glass.min(2) as usize, |s, i, tx| s.set_prefs(|p| p.glass = i as u8, tx))),
         setting_choice("Background", Some("Takes its colour from the art on screen"), segmented("background", &["Moving", "Still", "Off"], p.effective_background(on_tv()).min(2) as usize,
             |s, i, tx| s.set_prefs(|p| { p.background = i as u8; p.background_chosen = true; }, tx))),
-        setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
+        setting("Reduce motion", None, toggle("reduce-motion", "Reduce motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
     ];
     // The new one is said as it's chosen, so it can be felt.
     if phone_settings_shown(website()) {
@@ -585,23 +585,23 @@ fn look(s: &State) -> Vec<El> {
         })));
     }
     if nav_sounds_shown(website()) {
-        screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx))));
+        screen.push(setting("Navigation sounds", None, toggle("nav-sounds", "Navigation sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx))));
     }
     let mut posters = vec![
-        setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
+        setting("Titles under posters", None, toggle("show-card-titles", "Titles under posters", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
         setting_choice("Selected posters grow", None, segmented("card-grow", &["8%", "10%", "12%", "15%"], grow, |s, i, tx| s.set_prefs(|p| p.card_grow = Some([8, 10, 12, 15][i]), tx))),
         setting_choice("Continue watching", None, segmented("continue-style", &["Combined", "Poster + episode"], usize::from(p.continue_pair), |s, i, tx| s.set_prefs(|p| p.continue_pair = i == 1, tx))),
     ];
-    if on_tv() { posters.push(setting("Rows move, not the selection", None, toggle("rotate-carousels", p.rotate_carousels, |s, tx| s.set_prefs(|p| p.rotate_carousels = !p.rotate_carousels, tx)))); }
+    if on_tv() { posters.push(setting("Rows move, not the selection", None, toggle("rotate-carousels", "Rows move, not the selection", p.rotate_carousels, |s, tx| s.set_prefs(|p| p.rotate_carousels = !p.rotate_carousels, tx)))); }
     let mut out = vec![card(screen), section("Posters", posters), section("Library filters", vec![
         setting_choice("Several genres", None, segmented("genre-match", &["Any of them", "All of them"], usize::from(p.genre_match_all), |s, i, tx| s.set_prefs(|p| p.genre_match_all = i == 1, tx))),
-        setting("Start with anime shown", None, toggle("anime-default", p.anime_default, |s, tx| { s.set_prefs(|p| p.anime_default = !p.anime_default, tx); s.anime.fill(s.prefs.anime_default); })),
-        setting("Start with NSFW shown", None, toggle("nsfw-default", p.nsfw_default, |s, tx| { s.set_prefs(|p| p.nsfw_default = !p.nsfw_default, tx); s.nsfw.fill(s.prefs.nsfw_default); })),
+        setting("Start with anime shown", None, toggle("anime-default", "Start with anime shown", p.anime_default, |s, tx| { s.set_prefs(|p| p.anime_default = !p.anime_default, tx); s.anime.fill(s.prefs.anime_default); })),
+        setting("Start with NSFW shown", None, toggle("nsfw-default", "Start with NSFW shown", p.nsfw_default, |s, tx| { s.set_prefs(|p| p.nsfw_default = !p.nsfw_default, tx); s.nsfw.fill(s.prefs.nsfw_default); })),
     ])];
     if cfg!(any(windows, test)) && desktop_layout() {
         let hint = format!("Your last titles when you right-click it. Anyone at {} can see them", this_computer(false));
         out.push(section("Taskbar", vec![
-            setting("Continue watching on the taskbar icon", Some(&hint), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
+            setting("Continue watching on the taskbar icon", Some(&hint), toggle("taskbar-titles", "Continue watching on the taskbar icon", p.taskbar_titles, |s, tx| {
                 s.set_prefs(|p| p.taskbar_titles = !p.taskbar_titles, tx);
                 s.show_jump_list();
             })),
@@ -628,7 +628,9 @@ pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) ->
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
 fn share_row(s: &State, forced: Option<bool>) -> El {
     let (on, sub, locked) = share_state(s.prefs.share, forced, this_computer(false));
-    setting("Share with your TV and phone", Some(&sub), toggle("share", on, |s, _| s.set_sharing(!s.prefs.share)).disabled(locked))
+    // The press keeps the override the row was drawn with, so the choice and core agree.
+    let flip = move |s: &mut State, _: &mut Tx| s.set_sharing_with(!s.prefs.share, forced);
+    setting("Share with your TV and phone", Some(&sub), toggle("share", "Share with your TV and phone", on, flip).disabled(locked))
 }
 
 fn server(s: &State) -> Vec<El> {
@@ -691,9 +693,9 @@ fn server(s: &State) -> Vec<El> {
 #[cfg(windows)]
 fn when_closed(s: &State) -> El {
     section("When zedTV is closed", vec![
-        setting("Keep running by the clock", Some(&format!("Your TV and phone can go on using {}", this_computer(false))), toggle("stay", s.prefs.stay, |s, _| {
+        setting("Keep running by the clock", Some(&format!("Your TV and phone can go on using {}", this_computer(false))), toggle("stay", "Keep running by the clock", s.prefs.stay, |s, _| {
             s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
-        setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| s.set_with_windows(!s.prefs.with_windows))),
+        setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", "Start with Windows", s.prefs.with_windows, |s, _| s.set_with_windows(!s.prefs.with_windows))),
     ])
 }
 
@@ -806,6 +808,7 @@ mod tests {
             let els = rt.elements();
             assert!(els.iter().any(|e| e.text.as_deref() == Some(sub.as_str())), "{sub}");
             let row = els.iter().find(|e| e.key.as_deref() == Some("toggle-share")).expect("rendered toggle-share");
+            assert_eq!(row.label.as_deref(), Some("Share with your TV and phone"), "the switch is named for a screen reader");
             assert_eq!(row.disabled, locked, "disabled matches a forced Off: {chosen} {forced:?}");
             assert!(under_row(&els, &row.path, white(if want_on { 0.9 } else { 0.14 })), "the switch shows {want_on}: {chosen} {forced:?}");
             assert!(!under_row(&els, &row.path, white(if want_on { 0.14 } else { 0.9 })), "and not the opposite: {chosen} {forced:?}");

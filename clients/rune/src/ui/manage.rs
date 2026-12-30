@@ -391,7 +391,7 @@ fn torrents(s: &State, v: &Value) -> El {
     let (on, note, sites) = (t["on"] == true, str_of(t, "note"), t["sites"].as_u64().unwrap_or(0));
     let says = if !note.is_empty() { note.to_string() } else if !on { "Searches public torrent sites for the title you open, using Prowlarr".into() }
         else { format!("Searches {sites} site{}. Prowlarr only runs while you look for something.", if sites == 1 { "" } else { "s" }) };
-    let mut rows = vec![setting("Find torrents", Some(&says), toggle("torrents", on, |s, _| {
+    let mut rows = vec![setting("Find torrents", Some(&says), toggle("torrents", "Find torrents", on, |s, _| {
         let on = s.manage.about.as_ref().is_some_and(|a| a["torrents"]["on"] == true);
         s.manage(if on { "torrents/off" } else { "torrents/on" }, json!({}));
     }))];
