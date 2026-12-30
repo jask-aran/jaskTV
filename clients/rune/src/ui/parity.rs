@@ -867,8 +867,7 @@ fn keys_are_named_only_where_there_is_one() {
     frames(&mut rt, 5);
     assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", "F"));
     let mute = if desktop_layout() { "Mute (M) · 100%" } else { "Mute · 100%" };
-    assert_eq!(help(&rt, "more-volume-mute"), Some(mute.to_string()));
-    if phone_layout() {
+    assert_eq!(help(&rt, "more-volume-mute"), Some(mute.to_string()));    if phone_layout() {
         // Upright, the sound button is behind More and opens its sheet instead; on its side the volume menu still hangs over it.
         let mut rt = runtime_of((800.0, 450.0), |s| {
             s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), start: Some(600_000), ..Default::default() }, vec![]);
@@ -952,18 +951,20 @@ impl ReadyForTest {
 }
 impl Drop for ReadyForTest { fn drop(&mut self) { crate::startup::set_ready_for_test(None); } }
 
-/// A computer asks core how its server stands each few seconds, as Windows' tray does, and drops a stale answer.
+/// On a Mac or Linux computer the poll asks core's `glance` every few seconds; Windows' tray does that itself.
 #[test]
 fn a_computer_hears_its_glance() {
-    if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
+    if cfg!(any(windows, target_arch = "wasm32", target_os = "android")) { return; }
     let _ready = ReadyForTest::new(true);
-    let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
-    rt.update(|s, tx| { assert!(s.follow_pc(100.0, tx), "the first look is due"); });
-    assert!(rt.state.pc.is_none(), "no core in a test: the stale story is dropped");
-    rt.update(|s, tx| { s.pc = Some(serde_json::json!({ "shared": true })); s.follow_pc(101.0, tx); });
-    assert!(rt.state.pc.is_some(), "not asked again within the interval");
-    rt.update(|s, tx| { assert!(s.follow_pc(106.0, tx)); });
-    assert!(rt.state.pc.is_none(), "asked again after it, and core is still not here");
+    let mut rt = runtime(|s| {
+        (s.dest, s.settings_page, s.account_at, s.asked.at) = (Dest::Settings, Some(settings::Page::About), 1e9, 1e9);
+    });
+    rt.update(|s, tx| { crate::poll(s, 100.0, tx); });
+    assert_eq!(rt.state.pc_at, 100.0, "the poll asked for core's glance");
+    rt.update(|s, tx| { crate::poll(s, 101.0, tx); });
+    assert_eq!(rt.state.pc_at, 100.0, "not asked again within the interval");
+    rt.update(|s, tx| { crate::poll(s, 106.0, tx); });
+    assert_eq!(rt.state.pc_at, 106.0, "asked again after it");
 }
 
 /// Before the first picture the glance is not asked: it reads core's media library, and the first picture must not wait for it.
@@ -980,8 +981,9 @@ fn a_computer_waits_for_the_first_picture_before_its_glance() {
     }
     let _ready = ReadyForTest::new(true);
     let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
-    rt.update(|s, tx| assert!(s.follow_pc(100.0, tx), "the first look after the picture is due"));
-    assert!(rt.state.pc.is_none(), "core is asked once the picture is there");
+    rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "the look starts on its thread"));
+    assert_eq!(rt.state.pc_at, 100.0, "the first look after the picture is due");
+    assert!(rt.state.pc.is_some(), "the answer comes through pc_came, not inline");
 }
 
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old

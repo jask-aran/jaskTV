@@ -4984,8 +4984,9 @@ impl State {
         true
     }
 
-    /// Core's `glance` each few seconds on a computer, as Windows' tray hears it: streaming, sharing and the server line.
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    /// Core's `glance` each few seconds on a Mac or Linux computer: streaming, sharing and the server line. Windows'
+    /// tray already reads it every few seconds on its own thread, so the poll does not there.
+    #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
     fn follow_pc(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EVERY: f64 = 5.0;
         // Core's glance parses the media library under its lock; a first picture must not wait for that.
@@ -4998,13 +4999,10 @@ impl State {
             return false;
         }
         self.pc_at = now;
-        let g = jasktv_core::glance();
         tx.wake_after(std::time::Duration::from_secs_f64(EVERY));
-        self.pc_came(g)
+        pc_glance(self.handle.clone());
+        false
     }
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-    fn follow_pc(&mut self, _now: f64, _tx: &mut Tx) -> bool { false }
-
     /// What's going on in the background. Asked often only while something is.
     fn load_syncing(&mut self, now: f64) {
         self.syncing_at = now;
@@ -9109,6 +9107,19 @@ pub(crate) mod copy_watch {
     pub(crate) fn reset() { FOCUS.with(|n| n.set(0)); ART.with(|n| n.set(0)); LIVE_KEY.with(|n| n.set(0)); QUERY.with(|n| n.set(0)); }
 }
 
+/// Reads core's `glance` on a thread of its own, as Windows' tray does, and hands it to the app on its own thread.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+fn pc_glance(handle: AppHandle<State>) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    let spawned = std::thread::Builder::new().name("pc-glance".into()).spawn(move || {
+        let g = jasktv_core::glance();
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        handle.update(move |s: &mut State, _| { s.pc_came(g); });
+    });
+    if spawned.is_err() { RUNNING.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -9654,7 +9665,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     }
     s.follow_phone_form(now, tx);
-    changed |= s.follow_pc(now, tx);
+    #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+    { changed |= s.follow_pc(now, tx); }
     // How much of a playlist just added is here.
     if s.setup == Some(ui::setup::Step::Added(ui::setup::Added::Playlist)) {
         if now - s.playlists_at >= 1.0 { s.playlists_at = now; s.load_playlists(); }
