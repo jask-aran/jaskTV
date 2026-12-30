@@ -624,10 +624,10 @@ impl Coordinator {
     }
 
     fn release_blockers(&mut self, job: &Job, by: &Who, acts: &mut Vec<Act>) {
-        let Some(run) = self.runs.get_mut(&job.id) else { return };
-        let released = run.released.clone();
-        let blockers = self.blockers_with(job, &released);
+        let already = self.runs.get(&job.id).map(|r| r.released.clone()).unwrap_or_default();
+        let blockers = self.blockers_with(job, &already);
         let key = stream_key(job);
+        let Some(run) = self.runs.get_mut(&job.id) else { return };
         for v in blockers {
             if v.who.device.is_empty() || run.released.contains(&v.who.device) {
                 continue;
@@ -1509,8 +1509,11 @@ impl Machine {
                     jobs.push(j);
                 }
             } else if key.starts_with("done|") {
-                if let Ok(d) = serde_json::from_value::<Finished>(value) {
+                if let Ok(d) = serde_json::from_value::<Done>(value.clone()) {
                     done.push(d);
+                }
+                if let Ok(f) = serde_json::from_value::<Finished>(value) {
+                    inputs.push(Input::Done(f));
                 }
             } else if key.starts_with("lease|") {
                 if let Ok(l) = serde_json::from_value::<Lease>(value) {
@@ -1875,7 +1878,7 @@ mod tests {
         // main goes silent: phone takes over 90 s later with a higher epoch.
         let mut phone = ready("phone", vec![j.clone()], T0 - HOUR);
         phone.step(T0, &[Input::Heartbeat { lease: lease.clone(), at: T0, parts: vec![], bytes: 0 }]);
-        assert!(phone.step(T0 + 30_000, &[]).iter().all(|a| has_start(a, "j1").is_none()));
+        assert!(phone.step(T0 + 30_000, &[]).iter().all(|a| has_start(std::slice::from_ref(a), "j1").is_none()));
         let take = phone.step(T0 + 90_000, &[]);
         let e2 = has_start(&take, "j1").expect("phone takes over");
         assert!(e2 > e1, "higher epoch");
@@ -1920,15 +1923,15 @@ mod tests {
         let part_main = p1.iter().find_map(|x| match x { Act::Part(p) => Some(p.clone()), Act::Done(f) => f.parts.first().cloned(), _ => None }).unwrap();
         let p2 = phone.step(T0 + 2000, &[Input::Ended { job: "j1".into(), device: "phone".into(), epoch: e_phone, ending: Ending::Asked, files: vec![("b.ts".into(), 376)], bytes: 376, why: None }]);
         let part_phone = p2.iter().find_map(|x| match x { Act::Part(p) => Some(p.clone()), _ => None }).unwrap();
-        let merged = main.step(T0 + 3000, &[Input::Part(part_phone)]);
+        let merged = main.step(T0 + 3000, &[Input::Part(part_phone.clone())]);
         let _ = merged;
         let done = main.finished().get("j1").cloned().or_else(|| p1.iter().find_map(|x| match x { Act::Done(f) => Some(f.clone()), _ => None }));
         // main finished as whole before seeing phone's part; merging an external Done keeps both files in order.
-        let mut f = done.unwrap();
+        let f = done.unwrap();
         assert_eq!(f.parts.len(), 1);
         let second = Finished { job: "j1".into(), title: j.title.clone(), at: T0, end: j.end, device: "phone".into(), state: JobState::Part, parts: vec![part_phone], bytes: 376, ..Default::default() };
         main.step(T0 + 4000, &[Input::Done(second)]);
-        f = main.finished().get("j1").cloned().unwrap();
+        let f = main.finished().get("j1").cloned().unwrap();
         assert_eq!(f.parts.len(), 2);
         assert_eq!(f.parts[0].file, "a.ts");
         assert_eq!(f.parts[1].file, "b.ts");
@@ -2049,7 +2052,7 @@ mod tests {
         assert!(back.iter().any(|a| matches!(a, Act::Save { value, .. } if value["by"]["name"] == "Bob")));
         let e2 = has_start(&back, "j1").expect("overruled job records again as a new part");
         assert!(e2 > e);
-        assert!(c.step(T0 + 13_000, &[]).iter().all(|a| has_start(a, "j1").is_none()));
+        assert!(c.step(T0 + 13_000, &[]).iter().all(|a| has_start(std::slice::from_ref(a), "j1").is_none()));
         assert_eq!(c.history().last().unwrap().by.name, "Bob");
     }
 
