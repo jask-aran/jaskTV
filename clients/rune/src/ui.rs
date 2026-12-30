@@ -4,6 +4,7 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 mod small;
+mod subs;
 pub(crate) mod manage;
 pub(crate) mod shortcuts;
 #[cfg(test)]
@@ -9284,7 +9285,6 @@ fn volume_menu(p: &crate::Play, h: f32) -> El {
 }
 
 /// The size a picture of shape `aspect` takes in `w` by `h`: all of it showing, or with `fill`, covering it.
-#[cfg(any(engine, test))]
 fn aspect_box(w: f32, h: f32, aspect: f32, fill: bool) -> (f32, f32) {
     if (w / h > aspect) != fill { (h * aspect, h) } else { (w, w / aspect) }
 }
@@ -9425,7 +9425,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_video = p.video.is_some() && !live;
     #[cfg(not(engine))]
     let direct_video = false;
-    let direct_tracks = direct_video;
+    // A live stream has no other sound to go to, but it may have subtitles.
+    #[cfg(engine)]
+    let live_subtitles = live && p.video.as_ref().is_some_and(|v| v.tracks().iter().any(|t| t.kind == 2 && t.readable));
+    #[cfg(not(engine))]
+    let live_subtitles = false;
+    let direct_tracks = direct_video || live_subtitles;
     let direct_speed = direct_video;
     let direct_pip = cfg!(target_os = "android") && !tv && playing && crate::outside::picture_allowed() || !tv && !phone && crate::small::possible();
     #[cfg(linked)]
@@ -9434,14 +9439,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_cast = false;
     // Its remote has the volume: a TV has a button only while the app's own sound is down, to put it back.
     let quiet = p.muted || p.volume < 0.99;
-    let dense_plan = {
+    let mut dense_plan = {
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
-            !p.queue.is_empty(), direct_video, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
+            !p.queue.is_empty(), direct_tracks, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
             direct_cast, cfg!(not(target_os = "android")) && safe == [0.0; 4], s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
         )
     };
+    if live { dense_plan.speed = false; }
     let seek_w = bar_w_early;
     // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
     let seek_bottom = pad_b + bar_bottom_pad + row_h + bar_gap + seek_h;
@@ -9644,35 +9650,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         || p.player_menu.is_some()
         || p.streams_open
         || p.player_more;
-    #[cfg(engine)]
-    if let Some(cue) = p
-        .video
-        .as_ref()
-        .and_then(|v| v.subtitle_at(t))
-        .filter(|_| !panels_any)
-    {
-        let bottom = (if shown {
-            seek_bottom + if phone { 8.0 } else { 22.0 }
-        } else if phone {
-            pad_b + 24.0
-        } else {
-            40.0
-        }) + if skip.is_some() && !panels_any { 56.0 } else { 0.0 };
-        root = root.child(
-            col()
-                .key("subtitle")
-                .pin(Some(w * 0.08), None, Some(w * 0.08), Some(bottom))
-                .items_center()
-                .child(
-                    label(cue, (w * 0.035).clamp(18.0, 28.0), 600.0, Color::WHITE)
-                        .w((w * 0.84).max(1.0))
-                        .align(Align::Center)
-                        .wrap()
-                        .max_lines(4)
-                        .text_stroke(1.2, black(0.85))
-                        .text_shadow(0.0, 2.0, 5.0, black(0.95)),
-                ),
-        );
+    let setting_subtitles = p.player_menu == Some(PlayerMenu::Subtitles);
+    if !panels_any || setting_subtitles {
+        // Clear of the controls, of the skip button at the right over them, and of the title at the top.
+        let controls = if shown { seek_bottom + if phone { 8.0 } else { 14.0 } } else { pad_b };
+        let foot = if skip.is_some() && !panels_any { controls.max(if phone { pad_b + 24.0 } else { 40.0 }) + 56.0 } else { controls };
+        root = root.children(subs::overlay(s, p, t, w, h, if shown { pad_t + 84.0 } else { pad_t }, foot, setting_subtitles));
     }
     if let Some((label_, to)) = skip.filter(|_| !panels_any) {
         root = root.child(
@@ -10141,12 +10124,13 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
     }
     #[cfg(engine)]
-    // Audio track switching seeks to the current position, which a live stream cannot do.
-    if p.video.is_some() && !p.is_live() {
+    // Audio track switching seeks to the current position, which a live stream cannot do: it has its subtitles there.
+    if p.video.is_some() && direct_tracks {
+        let words = if live { "Subtitles" } else { "Audio & subtitles" };
         if dense_plan.tracks {
         // Icon-only when compact or via the overflow plan; labelled pill when there is room.
         let tracks = if !dense_plan.tracks_label {
-            player_circle(&icons::CAPTIONS, &shortcuts::hint("Audio & subtitles", shortcuts::Do::Tracks), btn).label("Audio & subtitles").key("player-tracks")
+            player_circle(&icons::CAPTIONS, &shortcuts::hint(words, shortcuts::Do::Tracks), btn).label(words).key("player-tracks")
         } else {
             row()
                 .key("player-tracks")
@@ -10160,7 +10144,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .border(1.0, white(0.18))
                 .cursor(Cursor::Pointer)
                 .child(icon(&icons::CAPTIONS, 18.0).color(Color::WHITE))
-                .child(label("Audio & subtitles", 15.0, 600.0, Color::WHITE))
+                .child(label(words, 15.0, 600.0, Color::WHITE))
         };
         buttons = buttons.child(tracks.tv().on_press(|s: &mut State| {
             if let Some(p) = &mut s.play {
@@ -10481,9 +10465,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     #[cfg(engine)]
     if p.player_menu == Some(PlayerMenu::Tracks) {
         if let Some(v) = &p.video {
-            root = root.child(tracks_panel(v.as_ref(), h, w, phone, pad_l, pad_r, seek_bottom));
+            root = root.child(tracks_panel(v.as_ref(), live, h, w, phone, pad_l, pad_r, seek_bottom));
         }
     }
+    if setting_subtitles { root = root.children(subs::panel(s, p, w, h, pad_t, pad_l, pad_r)); }
     if p.player_more {
         root = root.child(player_more_sheet(s, p, w, h, pad_t, pad_b, pad_l, pad_r));
     }
@@ -10542,7 +10527,8 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     #[cfg(engine)]
     if let Some(v) = &p.video {
-        if !live {
+        let live_subtitles = live && v.tracks().iter().any(|t| t.kind == 2 && t.readable);
+        if !live || live_subtitles {
             // Same selection the Tracks panel focuses (selected/first audio track, else Subtitles Off),
             // and the speed menu's current-speed row. Request explicitly on TV so replacing the
             // More modal cannot leave focus on the vanished trigger or the old More row.
@@ -10553,8 +10539,9 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 } else {
                     tracks.iter().find(|t| t.kind == 1).map(|t| t.index)
                 };
-                audio_target.map(|i| format!("track-{i}")).unwrap_or_else(|| "subtitle-off".to_string())
+                audio_target.filter(|_| !live).map(|i| format!("track-{i}")).unwrap_or_else(|| "subtitle-off".to_string())
             };
+            let words = if live { "Subtitles" } else { "Audio & subtitles" };
             let speed_focus = format!(
                 "speed-{}",
                 [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -10563,7 +10550,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     .unwrap_or(1.0)
             );
             body = body.child(
-                row_btn("more-tracks", &icons::CAPTIONS, "Audio & subtitles", None, "Audio & subtitles")
+                row_btn("more-tracks", &icons::CAPTIONS, words, None, words)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(p) = &mut s.play {
                             p.player_more = false;
@@ -10573,8 +10560,8 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                         }
                         if tv { tx.focus_when_shown(tracks_focus.clone(), true); }
                     }),
-            )
-            .child(
+            );
+            if !live { body = body.child(
                 row_btn(
                     "more-speed",
                     &icons::SPEED,
@@ -10591,7 +10578,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     }
                     if tv { tx.focus_when_shown(speed_focus.clone(), true); }
                 }),
-            );
+            ); }
         }
     }
     if p.item.tmdb.is_some() && !live {
@@ -11404,6 +11391,7 @@ fn stats_panel(
 #[cfg(engine)]
 fn tracks_panel(
     v: &dyn crate::backend::Backend,
+    live: bool,
     h: f32,
     w: f32,
     phone: bool,
@@ -11416,7 +11404,7 @@ fn tracks_panel(
     let natural_col = if phone { 240.0 } else if on_tv() { tv_metrics::TRACKS_COL_W } else { 260.0 };
     // Stack the two lists whenever a side-by-side pair cannot fit the safe width, on every
     // tier (phone, TV and narrow compact desktop alike), and clamp the single column too.
-    let stacked = avail_w < natural_col * 2.0;
+    let stacked = !live && avail_w < natural_col * 2.0;
     let col_w = natural_col.min(avail_w);
     let pin_bottom = if phone || on_tv() { seek_bottom + if on_tv() { 12.0 } else { 14.0 } } else { 120.0 };
     // Fit the panel's scrollable lists inside the remaining safe height between the top
@@ -11440,18 +11428,20 @@ fn tracks_panel(
     };
     let mut panel = if stacked { col() } else { row() }.key("tracks")
         .radius(if on_tv() { 15.0 } else { 18.0 }).fill(c(0x404040).alpha(0.80)).border(1.0, white(0.18))
-        .role("dialog").label("Audio & subtitles")
+        .role("dialog").label(if live { "Subtitles" } else { "Audio & subtitles" })
         .modal(true, |s: &mut State| {
             if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
         })
         .directional_focus();
     // Entry focus: the selected audio track (else the first), falling back to Subtitles Off.
-    let audio_target = if tracks.iter().any(|t| t.kind == 1 && t.index == v.audio_track()) {
+    let audio_target = if live {
+        None
+    } else if tracks.iter().any(|t| t.kind == 1 && t.index == v.audio_track()) {
         Some(v.audio_track())
     } else {
         tracks.iter().find(|t| t.kind == 1).map(|t| t.index)
     };
-    for (kind, heading) in [(1, "Audio"), (2, "Subtitles")] {
+    for (kind, heading) in [(1, "Audio"), (2, "Subtitles")].into_iter().filter(|(kind, _)| !live || *kind == 2) {
         let selected = if kind == 1 { v.audio_track() } else { v.subtitle_track() };
         let choose = move |index| move |s: &mut State| {
             if let Some(p) = &mut s.play {
@@ -11476,25 +11466,31 @@ fn tracks_panel(
         }
         for track in tracks.iter().filter(|t| t.kind == kind) {
             let index = track.index;
-            let enabled = kind == 1 || track.text_subtitle;
+            let enabled = kind == 1 || track.readable;
             let mut words = col().w(words_w)
                 .child(label(track.label.clone(), if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 500.0, white(if enabled { 1.0 } else { 0.45 })).wrap().max_lines(2));
             if !enabled {
-                words = words.child(label("(image subtitles aren't supported)", if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.55)).wrap());
+                words = words.child(label("This device can’t show these", if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.55)).wrap());
             }
             let mut option = row().key(format!("track-{index}")).w_full().items_center().px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 })
                 .child(label(if index == selected { "✓" } else { "" }, if on_tv() { 14.0 } else { 16.0 }, 600.0, Color::WHITE).w(if on_tv() { 22.0 } else { 26.0 }))
                 .child(words);
             if enabled {
                 option = option.cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(choose(index));
-                if kind == 1 && Some(index) == audio_target { option = option.autofocus(); }
+                if kind == 1 && Some(index) == audio_target || live && index == selected { option = option.autofocus(); }
             }
             list = list.child(option);
+        }
+        if kind == 2 && selected >= 0 {
+            list = list.child(row().key("subtitle-settings").w_full().items_center().gap(8.0).px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 })
+                .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(|s: &mut State, tx: &mut Tx| subs::open_panel(s, tx))
+                .child(label("Timing, size and style", if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 600.0, Color::WHITE).grow(1.0))
+                .child(label("›", if on_tv() { 14.0 } else { 16.0 }, 600.0, white(0.7))));
         }
         panel = panel.child(col().w(col_w).py(if on_tv() { 9.0 } else { 10.0 })
             .child(label(heading, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 5.0 } else { 6.0 })).child(list));
     }
-    let panel_w = (if stacked { col_w } else { col_w * 2.0 }).min(avail_w);
+    let panel_w = (if stacked || live { col_w } else { col_w * 2.0 }).min(avail_w);
     if phone {
         let left = pad_l + ((avail_w - panel_w) * 0.5).max(0.0);
         panel.w(panel_w).pin(Some(left), None, None, Some(pin_bottom))

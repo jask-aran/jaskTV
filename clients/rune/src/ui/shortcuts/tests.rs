@@ -6,10 +6,10 @@ use rune::{KeyPlatform, Mods};
 use std::cell::Cell;
 use std::sync::Arc;
 
-type Rt = rune::Runtime<State>;
+pub(in crate::ui) type Rt = rune::Runtime<State>;
 
-fn frames(rt: &mut Rt, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
-fn focused(rt: &Rt) -> String { rt.core().focused_key().unwrap_or_default().to_string() }
+pub(in crate::ui) fn frames(rt: &mut Rt, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
+pub(in crate::ui) fn focused(rt: &Rt) -> String { rt.core().focused_key().unwrap_or_default().to_string() }
 
 fn card(i: usize) -> Card { Card { key: format!("movie:{i}"), title: format!("Film {i}"), tmdb: Some(i as i64), year: Some(2000), ..Default::default() } }
 
@@ -19,7 +19,7 @@ fn going(i: usize, updated_at: i64) -> Watching {
 }
 
 /// Movies, with three rows of films. What was watched last is second in Continue watching.
-fn runtime() -> Rt {
+pub(in crate::ui) fn runtime() -> Rt {
     let size = (1440.0, 900.0);
     let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
     let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
@@ -58,9 +58,9 @@ fn hit(rt: &mut Rt, chord: &Chord) {
     rt.key_up(ev);
     frames(rt, 12);
 }
-fn press(rt: &mut Rt, keys: &str) { hit(rt, &Chord::parse(keys).unwrap()); }
+pub(in crate::ui) fn press(rt: &mut Rt, keys: &str) { hit(rt, &Chord::parse(keys).unwrap()); }
 
-fn film(rt: &mut Rt) {
+pub(in crate::ui) fn film(rt: &mut Rt) {
     let item = Playing { media_key: "movie|x|1".into(), title: "Pilot".into(), subtitle: Some("A show".into()), tmdb: Some(5), show: true, season: Some(1), episode: Some(1), ..Default::default() };
     let next = Playing { media_key: "movie|x|2".into(), episode: Some(2), ..item.clone() };
     rt.update(move |s, _| {
@@ -71,7 +71,7 @@ fn film(rt: &mut Rt) {
     frames(rt, 5);
 }
 
-fn live(rt: &mut Rt) {
+pub(in crate::ui) fn live(rt: &mut Rt) {
     crate::HELD.set(Some((100.0, 400.0)));
     rt.update(|s, _| {
         live::watch_these(s, live::Offer { title: "A game".into(), ways: vec![("One".into(), vec!["p|1".into(), "p|2".into()])], ..Default::default() });
@@ -82,19 +82,29 @@ fn live(rt: &mut Rt) {
 }
 
 /// A film's engine, which only says what it was told.
-struct Stand { speed: Cell<f64>, subtitle: Cell<i32> }
+pub(in crate::ui) struct Stand {
+    pub speed: Cell<f64>,
+    pub subtitle: Cell<i32>,
+    /// What is up at every moment, what it was told of subtitles, and the shape of its picture.
+    pub up: std::cell::RefCell<crate::subs::Subtitles>,
+    pub how: Cell<crate::subs::How>,
+    pub aspect: Cell<Option<f32>>,
+}
 impl Backend for Stand {
     fn speed(&self) -> f64 { self.speed.get() }
     fn set_speed(&self, speed: f64) { self.speed.set(speed) }
     fn tracks(&self) -> Arc<[Track]> {
-        let t = |index, kind, label: &str, english, forced| Track { index, kind, label: label.into(), english, forced };
-        vec![t(1, 1, "English", true, false), t(2, 2, "French", false, false), t(3, 2, "Forced", true, true), t(4, 2, "English", true, false)].into()
+        let t = |index, kind, label: &str, english, forced| Track { index, kind, label: label.into(), english, forced, picture: index == 5, readable: index != 6 };
+        vec![t(1, 1, "English", true, false), t(6, 2, "English", true, false), t(2, 2, "French", false, false), t(3, 2, "Forced", true, true), t(4, 2, "English", true, false), t(5, 2, "German", false, false)].into()
     }
     fn subtitle_track(&self) -> i32 { self.subtitle.get() }
     fn select_subtitle(&self, index: i32) { self.subtitle.set(index) }
+    fn subtitles(&self, _: f64) -> crate::subs::Subtitles { self.up.borrow().clone() }
+    fn set_subtitles(&self, how: crate::subs::How) { self.how.set(how) }
+    fn frame_aspect(&self) -> Option<f32> { self.aspect.get() }
 }
-fn engine() -> &'static Stand {
-    let stand: &'static Stand = Box::leak(Box::new(Stand { speed: Cell::new(1.0), subtitle: Cell::new(-1) }));
+pub(in crate::ui) fn engine() -> &'static Stand {
+    let stand: &'static Stand = Box::leak(Box::new(Stand { speed: Cell::new(1.0), subtitle: Cell::new(-1), up: Default::default(), how: Default::default(), aspect: Cell::new(None) }));
     stand_in::VIDEO.set(Some(stand));
     stand
 }
@@ -209,6 +219,20 @@ fn check(what: Do, at: Place, chord: &Chord, nth: usize) {
             assert_eq!(engine.subtitle.get(), 2, "{why}: the ones that were on");
         }
         Do::Tracks => toggles(rt, &|s| s.play.as_ref().unwrap().player_menu == Some(PlayerMenu::Tracks)),
+        Do::Timing => {
+            hit(rt, chord);
+            assert_eq!(rt.state.prefs.subtitle_timing.len(), 0, "{why}: with none on there's nothing to move");
+            engine.subtitle.set(4);
+            hit(rt, chord);
+            hit(rt, chord);
+            let to = if nth == 1 { 200 } else { -200 };
+            assert_eq!((rt.state.subtitle_timing(rt.state.play.as_ref().unwrap()), engine.how.get().later_ms), (to, to), "{why}");
+        }
+        Do::Letters => {
+            engine.subtitle.set(4);
+            hit(rt, chord);
+            assert_eq!(rt.state.prefs.subtitle_size, if nth == 1 { 2 } else { 0 }, "{why}");
+        }
         Do::Speed(by) => {
             hit(rt, chord);
             assert_eq!(engine.speed.get(), 1.0 + by as f64 * 0.25, "{why}");

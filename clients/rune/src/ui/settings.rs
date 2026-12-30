@@ -458,10 +458,10 @@ fn playback(s: &State) -> Vec<El> {
         watching.push(setting_choice("When you leave the app", Some(hint), segmented("leaving", &Leaving::NAMES, p.leaving as usize, |s, i, tx| s.set_prefs(|p| p.leaving = i as u8, tx))));
     }
     #[allow(unused_mut)]
-    let mut out = vec![card(watching)];
+    let mut out = vec![card(watching), super::subs::settings(s)];
     #[cfg(engine)]
     {
-        out.push(section("Languages", vec![
+        out.insert(1, section("Languages", vec![
             setting_choice("Audio", None, segmented("audio-language", &["File's default", "English", "Original"], p.audio_language as usize, |s, i, tx| s.set_prefs(|p| p.audio_language = i as u8, tx))),
             setting_choice("Subtitles", None, segmented("subtitles", &["Off", "English", "When the audio isn't English"], p.subtitles as usize, |s, i, tx| s.set_prefs(|p| p.subtitles = i as u8, tx))),
         ]));

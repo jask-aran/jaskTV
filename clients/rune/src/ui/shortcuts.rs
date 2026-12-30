@@ -8,7 +8,7 @@ mod list;
 mod trail;
 // They play without an engine, on the machine they're built on.
 #[cfg(all(test, not(engine)))]
-mod tests;
+pub(super) mod tests;
 
 use std::sync::LazyLock;
 
@@ -26,7 +26,7 @@ pub(crate) use trail::leaving;
 pub(crate) enum Do {
     Page(Dest), Search, Back, Forward, Resume, Guide, Devices, Downloads, Account, List,
     Arrows, Open, Play, Watchlist, Sources, Options, Results, Close,
-    Pause, Seek(i64), Tenth, Volume(i8), Mute, FullScreen, Small, Subtitles, Tracks, Speed(i8), Next, Skip, Episodes, Copies, Fill, Info,
+    Pause, Seek(i64), Tenth, Volume(i8), Mute, FullScreen, Small, Subtitles, Tracks, Timing, Letters, Speed(i8), Next, Skip, Episodes, Copies, Fill, Info,
     OnNow, Streams, GoLive, Leave, Out,
 }
 
@@ -121,7 +121,9 @@ pub(crate) static GROUPS: [(&str, &[Shortcut]); 3] = [
         on(PLAYER, Do::Small, "Small player, or back to full", "p"),
         on(PLAYER, Do::Fill, "Fill or Fit", "z"),
         on(FILM, Do::Subtitles, "Subtitles on or off", "c"),
-        on(FILM, Do::Tracks, "Audio & subtitles", "a"),
+        on(PLAYER, Do::Tracks, "Audio & subtitles", "a"),
+        on(PLAYER, Do::Timing, "Subtitles earlier or later", "g, h").held(),
+        on(PLAYER, Do::Letters, "Subtitles smaller or larger", "shift+g, shift+h"),
         on(FILM, Do::Speed(1), "Faster", "], >"),
         on(FILM, Do::Speed(-1), "Slower", "[, <"),
         on(FILM, Do::Skip, "Skip intro or credits", "enter"),
@@ -215,7 +217,9 @@ fn showing(s: &State, what: Do) -> bool {
         Do::Account => s.account_open,
         Do::Episodes => s.player_episodes,
         Do::Copies => s.player_sources,
-        Do::Tracks => play.is_some_and(|p| p.player_menu == Some(PlayerMenu::Tracks)),
+        Do::Tracks => play.is_some_and(|p| matches!(p.player_menu, Some(PlayerMenu::Tracks | PlayerMenu::Subtitles))),
+        // They go on being set with their panel open.
+        Do::Timing | Do::Letters => play.is_some_and(|p| p.player_menu == Some(PlayerMenu::Subtitles)),
         Do::Info => play.is_some_and(Play::stats_open_active),
         Do::OnNow => play.is_some_and(|p| p.streams_open) && live::on_now_open(s),
         Do::Streams => play.is_some_and(|p| p.streams_open) && !live::on_now_open(s),
@@ -242,7 +246,7 @@ pub(crate) fn press(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let Some((k, nth)) = found else { return s.keys.list.then_some(false) };
     // Held down, it's done once; the rest of the presses are no one else's either.
     if tx.key_repeat() && !k.repeats { return desktop.then_some(true); }
-    let done = if place == Place::Panel { close(s, k.does, tx); Some(true) } else { act(s, k.does, nth, ev, tx) };
+    let done = if place == Place::Panel && !matches!(k.does, Do::Timing | Do::Letters) { close(s, k.does, tx); Some(true) } else { act(s, k.does, nth, ev, tx) };
     if done == Some(true) && desktop {
         let clock = s.clock;
         if let Some(p) = &mut s.play { p.shown_until = clock + 3.0; } else { s.title_entry_touched = true; s.stir(tx); }
@@ -348,7 +352,25 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
         Do::Volume(by) => s.play.as_mut()?.adjust_volume(Some(by as f32 * 0.05)),
         Do::Mute => s.play.as_mut()?.adjust_volume(None),
         Do::Fill => { let p = s.play.as_mut()?; let fill = !p.fill; p.set_filled(fill, &mut s.prefs); }
-        Do::Tracks => { let p = s.play.as_mut()?; if video(p).is_some() { p.player_menu = Some(PlayerMenu::Tracks); } }
+        Do::Tracks => {
+            let p = s.play.as_mut()?;
+            let v = video(p)?;
+            // A live stream's list is of subtitles alone.
+            if p.is_live() && !v.tracks().iter().any(|t| t.kind == 2 && t.readable) { p.note = Some(("It has no subtitles".into(), clock + 1.5)); } else { p.player_menu = Some(PlayerMenu::Tracks); }
+        }
+        Do::Timing | Do::Letters => {
+            let up = nth == 1;
+            let on = s.play.as_ref().and_then(video).is_some_and(|v| v.subtitle_track() >= 0);
+            let said = if !on { "Subtitles are off".to_string() } else if what == Do::Timing {
+                s.time_subtitles(Some(if up { 100 } else { -100 }), tx);
+                format!("Subtitles: {}", crate::subs::timing_words(s.subtitle_timing(s.play.as_ref()?)).to_lowercase())
+            } else {
+                s.size_subtitles(if up { 1 } else { -1 }, tx);
+                format!("Subtitles: {}", crate::subs::SIZES[s.prefs.subtitle_size as usize].to_lowercase())
+            };
+            s.play.as_mut()?.note = Some((said, clock + 1.5));
+            tx.wake_after(std::time::Duration::from_millis(1600));
+        }
         Do::Info => { let p = s.play.as_mut()?; if video(p).is_some() { p.stats_open = true; } }
         Do::Speed(by) => {
             let p = s.play.as_mut()?;
@@ -507,26 +529,29 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 use crate::backend::{Backend, Track};
 
 #[cfg(engine)]
-fn video(p: &Play) -> Option<&dyn Backend> { p.video.as_deref() }
+pub(super) fn video(p: &Play) -> Option<&dyn Backend> { p.video.as_deref() }
 
 /// The parts of `backend::Backend` used here, for a computer without an engine: nothing plays there but the tests' own.
 #[cfg(not(engine))]
 #[allow(dead_code)]
 mod stand_in {
-    pub struct Track { pub index: i32, pub kind: i32, pub label: String, pub english: bool, pub forced: bool }
+    pub struct Track { pub index: i32, pub kind: i32, pub label: String, pub english: bool, pub forced: bool, pub picture: bool, pub readable: bool }
     pub trait Backend {
         fn speed(&self) -> f64;
         fn set_speed(&self, speed: f64);
         fn tracks(&self) -> std::sync::Arc<[Track]>;
         fn subtitle_track(&self) -> i32;
         fn select_subtitle(&self, index: i32);
+        fn subtitles(&self, at: f64) -> crate::subs::Subtitles;
+        fn set_subtitles(&self, how: crate::subs::How);
+        fn frame_aspect(&self) -> Option<f32>;
     }
     thread_local! { pub static VIDEO: std::cell::Cell<Option<&'static dyn Backend>> = const { std::cell::Cell::new(None) }; }
 }
 #[cfg(not(engine))]
 use stand_in::{Backend, Track};
 #[cfg(not(engine))]
-fn video(_: &Play) -> Option<&dyn Backend> { stand_in::VIDEO.get().map(|v| v as &dyn Backend) }
+pub(super) fn video(_: &Play) -> Option<&dyn Backend> { stand_in::VIDEO.get().map(|v| v as &dyn Backend) }
 
 /// The speeds its menu has.
 pub(crate) const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -538,7 +563,7 @@ fn next_speed(now: f64, by: i8) -> f64 {
 
 /// Which subtitles to turn on: the ones turned off last, else English, else the first. Forced ones only say what is foreign.
 fn subtitle_to_show(tracks: &[Track], last: Option<i32>) -> Option<&Track> {
-    let all = || tracks.iter().filter(|t| t.kind == 2);
+    let all = || tracks.iter().filter(|t| t.kind == 2 && t.readable);
     all().find(|t| Some(t.index) == last).or_else(|| all().find(|t| t.english && !t.forced)).or_else(|| all().find(|t| !t.forced)).or_else(|| all().next())
 }
 

@@ -34,11 +34,7 @@ pub(super) fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     } else if p.loading() || p.stalled() || p.finding {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().inert().child(turning_ring(s, 52.0)));
     }
-    #[cfg(engine)]
-    if let Some(cue) = p.video.as_ref().and_then(|v| v.subtitle_at(p.time())).filter(|_| !nothing && !shown) {
-        root = root.child(col().key("subtitle").pin(Some(12.0), None, Some(12.0), Some(12.0)).items_center().inert()
-            .child(label(cue, (w * 0.038).clamp(11.0, 20.0), 600.0, Color::WHITE).align(Align::Center).wrap().max_lines(3).text_stroke(1.0, black(0.85)).text_shadow(0.0, 1.0, 3.0, black(0.95))));
-    }
+    if !nothing && !shown { root = root.children(subs::overlay(s, p, p.time(), w, h, 0.0, 0.0, false)); }
     if !shown { return root; }
     let going = p.playing();
     if !nothing {

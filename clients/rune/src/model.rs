@@ -634,7 +634,9 @@ pub struct TitlePage {
 /// Someone who watches here (/api/profiles). The first one has no name until it's given.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Profile { pub id: String, pub name: String, pub colour: usize, pub active: bool }
+pub struct Profile { pub id: String, pub name: String, pub colour: usize, pub active: bool,
+    /// How they want subtitles to look, once they've said.
+    pub subtitles: Option<crate::subs::Style> }
 
 /// One of the user's Stremio add-ons (/api/addons). Its address stays in core: it often holds keys.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]

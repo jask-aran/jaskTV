@@ -46,6 +46,13 @@ pub struct Prefs {
     pub source_height: u32,
     /// Off, English, English for non-English audio.
     pub subtitles: u8,
+    /// Subtitles on this screen: how large (`subs::SIZES`) and how high (`subs::HEIGHTS`) they are.
+    pub subtitle_size: u8,
+    pub subtitle_height: u8,
+    /// How they look: the profile's, which core keeps (`Profile::subtitles`), as this device had it last.
+    pub subtitle_style: crate::subs::Style,
+    /// How much later or earlier they are, of the copies it was set for.
+    pub subtitle_timing: Vec<crate::subs::Timing>,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
     /// What a playing film does when a phone leaves the app or is locked (`outside::Leaving`): picture in picture, sound only, pause.
@@ -301,6 +308,9 @@ impl Prefs {
         self.audio_language = self.audio_language.min(2);
         self.subtitles = self.subtitles.min(2);
         if self.leaving > 2 { self.leaving = 0; }
+        self.subtitle_size = self.subtitle_size.min(crate::subs::SIZES.len() as u8 - 1);
+        self.subtitle_height = self.subtitle_height.min(crate::subs::HEIGHTS.len() as u8 - 1);
+        self.subtitle_style = self.subtitle_style.sane();
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
     }
 
@@ -393,6 +403,8 @@ impl Prefs {
     /// over the settings file. Returns a printable error instead of swallowing it. An existing
     /// unreadable file is moved to `rune.json.invalid` (or `.invalid.N`) before replacement.
     pub fn try_save(&self) -> Result<(), String> {
+        // A test presses the app's buttons: it mustn't write this computer's own settings.
+        if cfg!(test) { return Ok(()); }
         #[cfg(target_arch = "wasm32")]
         { return Ok(()); }
         #[cfg(not(target_arch = "wasm32"))]
@@ -436,8 +448,6 @@ impl Prefs {
     /// Saves and logs any error (the original API for callers outside the Settings page).
     /// Settings changes use `try_save` so the error is shown on the Settings page too.
     pub fn save(&self) {
-        // A test presses the app's buttons: it mustn't write this computer's own settings.
-        if cfg!(test) { return; }
         if let Err(e) = self.try_save() { eprintln!("jasktv: couldn't save settings: {e}"); }
     }
 }
@@ -536,7 +546,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
 }
 
 #[cfg(test)]

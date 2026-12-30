@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use rune::{NativeSurface, Waker};
 
+use crate::subs::{How, Subtitles};
+
 /// The local time `seconds` from now ("9:41 PM"), for the player's clock and "Ends at".
 #[cfg(windows)]
 pub use crate::video::wall_time;
@@ -127,11 +129,19 @@ pub struct Track {
     pub index: i32,
     pub kind: i32,
     pub label: String,
-    /// Subtitles the engine turns into text for `subtitle_at` (picture subtitles are drawn by the engine, or not).
-    pub text_subtitle: bool,
+    /// This device can show it.
+    pub readable: bool,
+    /// Subtitles that are pictures: they can be moved and scaled, and have no text to style.
+    pub picture: bool,
     pub english: bool,
     pub original: bool,
     pub forced: bool,
+}
+
+/// The subtitles to begin with, by the Settings choice (`Prefs::subtitles`): -1 for none.
+pub fn first_subtitles(tracks: &[Track], mode: u8, english_spoken: bool) -> i32 {
+    let all: Vec<_> = tracks.iter().filter(|t| t.kind == 2 && t.readable).map(|t| (t.index, t.english, t.forced, t.label.as_str())).collect();
+    crate::subs::to_begin_with(&all, mode, english_spoken)
 }
 
 pub trait Backend {
@@ -213,8 +223,14 @@ pub trait Backend {
     fn subtitle_track(&self) -> i32;
     /// -1 turns subtitles off.
     fn select_subtitle(&self, index: i32);
-    /// The text subtitle showing at `at` seconds.
-    fn subtitle_at(&self, at: f64) -> Option<String>;
+    /// The subtitles up at `at` seconds, but for pictures an engine draws itself.
+    fn subtitles(&self, at: f64) -> Subtitles;
+    /// In how many seconds of the film they next change, for an engine that is asked. One that isn't wakes the app.
+    fn subtitles_change(&self, _at: f64) -> Option<f64> { None }
+    /// How much later they are, and what becomes of pictures. Said at every poll, so it costs nothing when it's as before.
+    fn set_subtitles(&self, how: How);
+    /// Width over height of the picture on screen, which subtitles stand on.
+    fn frame_aspect(&self) -> Option<f32> { self.shown_aspect().or_else(|| self.picture_aspect()) }
 
     /// "4K HDR" and the like, for the player's badge.
     fn badge(&self) -> Option<String>;

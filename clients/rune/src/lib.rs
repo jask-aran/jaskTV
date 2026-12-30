@@ -37,6 +37,7 @@ mod ui;
 mod outside;
 mod small;
 mod smtc;
+mod subs;
 #[cfg(windows)]
 mod tray;
 #[cfg(all(windows, feature = "heapprof"))]
@@ -197,7 +198,7 @@ pub struct StreamStats {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PlayerMenu { Tracks, Speed, Volume }
+pub enum PlayerMenu { Tracks, Subtitles, Speed, Volume }
 
 /// Chunked immutable mono s16 samples. Snapshots share the full chunks (only a partial tail
 /// chunk is copied), so incrementally growing tap/PCM buffers never clone their prefix on the
@@ -292,7 +293,9 @@ pub struct Play {
     /// overlay-hidden redraw suppression can still redraw on its transitions (see poll).
     pub skip_shown: bool,
     #[cfg(engine)]
-    drawn_subtitle: Option<String>,
+    drawn_subtitle: subs::Subtitles,
+    /// How much of the foot of the screen was kept from subtitles when it was last drawn, as a part of its height.
+    pub subtitle_clear: std::cell::Cell<f32>,
     /// Keep the last paused server picture until the replacement stream is ready.
     pub previous: Option<Player>,
     pub opened: bool,
@@ -1239,6 +1242,8 @@ pub struct State {
     /// Enrolled keys changed locally since the last core reply. A late `/api/settings` answer
     /// must not overwrite them; cleared when core echoes the local value.
     enrolled_dirty: BTreeSet<String>,
+    /// The profile's look of subtitles that is on its way to core.
+    pub(crate) subtitle_style_sent: Option<subs::Style>,
     /// Latest `/api/settings` ask; replies from older asks are ignored.
     enrolled_request: u64,
     /// Separates account/server scopes and serializes writes within one scope.
@@ -3660,6 +3665,7 @@ impl State {
         let on = |l: &[model::Profile]| l.iter().find(|p| p.active).map(|p| p.id.clone());
         let moved = !self.profiles.is_empty() && on(&self.profiles) != on(&new);
         self.profiles = new;
+        self.take_subtitle_style(moved);
         if !moved { return; }
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
@@ -7253,7 +7259,8 @@ impl State {
             shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
             volume: self.prefs.volume, muted: false, fill: self.prefs.fill, fill_auto: !self.prefs.fill && !self.prefs.fill_chosen, drawn_filled: Default::default(), told_filled: None, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, lead: f64::NEG_INFINITY, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
             #[cfg(engine)]
-            drawn_subtitle: None,
+            drawn_subtitle: Default::default(),
+            subtitle_clear: Default::default(),
             #[cfg(engine)]
             video: Some(video),
             #[cfg(engine)]
@@ -9244,6 +9251,14 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         #[cfg(not(engine))]
         let quiet_overlay = false;
         tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else if quiet_overlay { 1000 } else { 250 }));
+        // A line comes and goes when it is to, not at the next of those.
+        #[cfg(engine)]
+        if let Some(p) = s.play.as_ref().filter(|p| !opening && p.playing()) {
+            if let Some(v) = &p.video {
+                if let Some(due) = v.subtitles_change(p.time()).map(|d| d / v.speed().max(0.1)).filter(|d| *d < 0.25) { tx.wake_after(std::time::Duration::from_secs_f64(due + 0.004)); }
+            }
+        }
+        s.tell_subtitles();
         // The native surface presents each picture independently. While controls are hidden,
         // UI updates need only follow subtitle changes and the coarse skip-button clock.
         if let Some(p) = &mut s.play {
@@ -9269,15 +9284,14 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let still = p.is_live() && playing && !words && !p.stats_open_active() && p.in_use.holder.is_none();
             let now_drawn = if opening || p.error.is_some() { None } else if still { Some((ui::live::minute(), badge as i64)) }
                 else { (!playing || hidden_native).then(|| ((p.time() * 4.0) as i64, read_to)) };
-            // Overlay backends render subtitles themselves (ExoPlayer's SubtitleView) and
-            // their `subtitle_at` is None by design, so asking per poll would only re-read
-            // the time for a guaranteed None; non-overlay hidden playback still tracks cues.
+            // With the controls hidden, a line that comes or goes is what there is to draw: once each, on Android too,
+            // whose player wakes this when one does.
             #[cfg(engine)]
-            if hidden_native && !overlay_hidden {
-                let subtitle = p.video.as_ref().and_then(|v| v.subtitle_at(p.time()));
-                if subtitle != p.drawn_subtitle { changed = true; }
-                p.drawn_subtitle = subtitle;
-            } else { p.drawn_subtitle = None; }
+            {
+                let subtitles = p.video.as_ref().filter(|_| words).map(|v| v.subtitles(p.time())).unwrap_or_default();
+                if subtitles != p.drawn_subtitle { changed = true; }
+                p.drawn_subtitle = subtitles;
+            }
             // Exo overlay video presents on its own hardware plane; while controls are hidden
             // there is nothing in the Rune layer to redraw — except the skip pill appearing or
             // leaving, which the quarter-second clock in the else branch would otherwise catch
@@ -10365,7 +10379,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
-        account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
+        account_note: None, manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None, search_waits: 0,
         search_generation: 0, search_whole: false, search_weights: held::Weights::new(),

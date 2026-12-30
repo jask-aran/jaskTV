@@ -1146,7 +1146,7 @@ fn with_activity_env<R>(f: impl FnOnce(&Jni, ActivityMethods) -> Result<R, Strin
 #[derive(Clone, Copy)]
 struct ExoMethods { class: usize, exo_open: usize, exo_close: usize, exo_set_playing: usize,
     exo_seek: usize, exo_set_speed: usize, exo_set_volume: usize, exo_set_fill: usize,
-    exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize }
+    exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize, exo_set_subtitles: usize }
 
 static EXO_METHODS: Mutex<Option<ExoMethods>> = Mutex::new(None);
 
@@ -1157,7 +1157,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
     // SAFETY: callers pass a `Jni` wrapping this thread's attached `Env` (from `thread_env`).
     unsafe {
         let class = load_activity_class(j)?;
-        let ids: Result<[usize; 10], String> = (|| {
+        let ids: Result<[usize; 11], String> = (|| {
             Ok([
                 j.static_method(class, c"exoOpen", c"(ILjava/lang/String;Ljava/lang/String;JZLjava/lang/String;ILjava/lang/String;Z)V")? as usize,
                 j.static_method(class, c"exoClose", c"(I)V")? as usize,
@@ -1169,6 +1169,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
                 j.static_method(class, c"exoSelectTrack", c"(IIII)V")? as usize,
                 j.static_method(class, c"exoSnapshot", c"()Ljava/lang/String;")? as usize,
                 j.static_method(class, c"exoTracks", c"()Ljava/lang/String;")? as usize,
+                j.static_method(class, c"exoSetSubtitles", c"(IIFFF)V")? as usize,
             ])
         })();
         let ids = match ids {
@@ -1183,7 +1184,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
         if global.is_null() { return Err("NewGlobalRef gave nothing".into()); }
         let m = ExoMethods { class: global as usize, exo_open: ids[0], exo_close: ids[1], exo_set_playing: ids[2],
             exo_seek: ids[3], exo_set_speed: ids[4], exo_set_volume: ids[5], exo_set_fill: ids[6],
-            exo_select_track: ids[7], exo_snapshot: ids[8], exo_tracks: ids[9] };
+            exo_select_track: ids[7], exo_snapshot: ids[8], exo_tracks: ids[9], exo_set_subtitles: ids[10] };
         let mut guard = EXO_METHODS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = *guard {
             drop(guard);
@@ -1287,6 +1288,43 @@ pub(crate) fn exo_select_track(generation: i32, kind: i32, group: i32, index: i3
     if let Err(e) = r { eprintln!("jasktv: exo track select not delivered ({e})"); }
 }
 
+/// How much later subtitles are, and what becomes of pictures (`subs::How`; `SubtitleSettings` in Subtitles.kt).
+pub(crate) fn exo_set_subtitles(generation: i32, how: crate::subs::How) {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_subtitles as *mut c_void, c"exoSetSubtitles",
+            &[JValue { i: generation }, JValue { i: how.later_ms }, JValue { f: how.scale }, JValue { f: how.lift }, JValue { f: how.clear }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo subtitles not delivered ({e})"); }
+}
+
+/// A string Java passed in, copied.
+fn passed(env: Env, text: Obj) -> String {
+    if text.is_null() { return String::new(); }
+    // SAFETY: Java calls the exports below with its own environment and live strings.
+    unsafe {
+        let j = Jni(env);
+        let chars: unsafe extern "C" fn(Env, Obj, *mut u8) -> *const c_char = j.slot(GET_STRING_UTF_CHARS);
+        let release: unsafe extern "C" fn(Env, Obj, *const c_char) = j.slot(RELEASE_STRING_UTF_CHARS);
+        let p = chars(env, text, std::ptr::null_mut());
+        if p.is_null() { return String::new(); }
+        let s = crate::subs::from_java(CStr::from_ptr(p).to_bytes());
+        release(env, text, p);
+        s
+    }
+}
+
+/// The styles of an ASS track, by the number its lines come with.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_SubtitlesKt_subtitleScript(env: Env, _class: *mut c_void, id: c_int, head: Obj) {
+    crate::exo::subtitle_script(id, &passed(env, head));
+}
+
+/// The text subtitles that are up now: "script<tab>event" a line, the script 0 for text that has none; empty for none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_jasktv_rune_SubtitlesKt_subtitlesShown(env: Env, _class: *mut c_void, generation: c_int, at_ms: c_int, lines: Obj) {
+    crate::exo::subtitles_shown(generation, f64::from(at_ms) / 1000.0, &passed(env, lines));
+}
+
 /// The host's cached snapshot line ("" when unavailable). Format (pipe-separated, see
 /// src/exo.rs `Snapshot::parse`): generation|posMs|durMs|bufMs|state|isPlaying|playWhenReady|firstFrame|
 /// videoW|videoH|hdr|rendered|dropped|fpsMilli|declaredFpsMilli|speedMilli|bytesLoaded|vBitrate|aBitrate|
@@ -1299,8 +1337,9 @@ pub(crate) fn exo_snapshot() -> String {
 }
 
 /// The host's cached track list ("" for none): one line per track,
-/// `kind|group|index|selected|supported|lang|label|selectionFlags` (label has `|`/`\n`
-/// sanitised by Kotlin; selectionFlags is Media3 `Format.selectionFlags`, field 8).
+/// `kind|group|index|selected|supported|lang|label|selectionFlags|picture` (label has `|`/`\n`
+/// sanitised by Kotlin, and is the file's own title of a subtitle track; selectionFlags is Media3
+/// `Format.selectionFlags`, field 8; picture is 1 for subtitles that are pictures).
 pub(crate) fn exo_tracks() -> String {
     with_exo_env(|j, m| unsafe {
         let o = j.call_static_object_id(m.class as Obj, m.exo_tracks as *mut c_void, c"exoTracks", &[])?;
