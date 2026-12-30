@@ -21,7 +21,7 @@ pub(crate) fn title_button(s: &State) -> El {
     let (words, open) = title_words(s);
     let est = 70.0 + words.chars().count() as f32 * 9.0;
     let base = super::title_action(s, "watch-together", &words, &icons::DEVICES, open)
-        .on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx));
+        .on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx, "watch-together"));
     super::title_growth_slot(s, "watch-together", est.min(if on_tv() { 230.0 } else { 260.0 }), base)
 }
 
@@ -33,8 +33,9 @@ const COPY_GLYPH: &'static rune::Icon = &icons::COPY;
 /// Copy code has a tick only once it was copied.
 fn copy_glyph(copied: bool) -> &'static rune::Icon { if copied { &icons::CHECK } else { COPY_GLYPH } }
 
-pub(crate) fn open_room(s: &mut State, tx: &mut Tx) {
+pub(crate) fn open_room(s: &mut State, tx: &mut Tx, from: &'static str) {
     rooms::open(s);
+    rooms::opened_from(from);
     if on_tv() || tx.focus_visible() { tx.focus_when_shown("room-close", true); }
 }
 
@@ -56,7 +57,7 @@ pub(crate) fn room_layer(s: &State, w: f32, h: f32) -> Option<El> {
         .child(label("Watch together", if tv { tv_metrics::SETTINGS_TITLE } else { 16.0 }, 700.0, Color::WHITE).truncate().grow(1.0).shrink())
         .child(el().key("room-close").size(close, close).radius(close / 2.0).center().fill(white(0.07)).hover_fill(white(0.16))
             .label("Close Watch together").help("Close").cursor(Cursor::Pointer).focusable(true).press_on_return().tv().focus_fill(white(0.18))
-            .autofocus().on_press(|s: &mut State| rooms::close(s)).child(icon(&icons::CLOSE, 15.0).color(Color::WHITE))));
+            .autofocus().on_press(|s: &mut State, tx: &mut Tx| rooms::close_sheet(s, tx)).child(icon(&icons::CLOSE, 15.0).color(Color::WHITE))));
     body = body.children(room_body(s, tv));
     let panel = col().key("room-panel").w(if phone { w } else if tv { (w * 0.44).clamp(380.0, 470.0) } else { 424.0 })
         .fill(c(0x141312)).radius(if phone { 24.0 } else { 0.0 }).border(1.0, white(0.14));
@@ -1132,6 +1133,29 @@ mod tests {
         assert!(bright.fill.a > dark.fill.a, "lit while a room is open: {:?} vs {:?}", bright.fill, dark.fill);
         press_key(&mut lit, &key);
         assert!(has(&lit, "room-panel"), "the lit button opens the room sheet");
+    }
+
+    /// Opening Watch together from More and closing the sheet with Back or its Close button brings the controls back
+    /// and returns the remote to More, the control it came from.
+    #[test]
+    fn closing_the_room_sheet_returns_the_remote_to_more() {
+        let mut rt = full_runtime_at((412.0, 900.0), |s| {
+            let item = crate::Playing { title: "Dune".into(), media_key: "ep|p|1".into(), tmdb: Some(1), show: true, ..Default::default() };
+            let next = crate::Playing { title: "Next".into(), media_key: "ep|p|2".into(), ..Default::default() };
+            s.play(item, vec![next]);
+        }, false);
+        assert!(!has(&rt, "player-room") && has(&rt, "player-more"), "a full row carries Watch together behind More");
+        for (how, key) in [("Back", None), ("Close", Some("room-close"))] {
+            press_key(&mut rt, "player-more");
+            press_key(&mut rt, "more-room");
+            assert!(has(&rt, "room-panel"), "{how}: the More row opened the room sheet");
+            rt.update(|s, _| if let Some(p) = &mut s.play { p.tv_controls_hidden = true; p.shown_until = 0.0; p.controls_pinned = false; });
+            settle(&mut rt);
+            assert!(!has(&rt, "player-more"), "{how}: the controls hid under the sheet");
+            if let Some(key) = key { press_key(&mut rt, key); } else { press_back(&mut rt); }
+            assert!(!has(&rt, "room-panel"), "{how}: the sheet closed");
+            assert_eq!(rt.core().focused_key().as_deref(), Some("player-more"), "{how}: focus returns to More and the controls are back");
+        }
     }
 
     /// The room sheet's actions have their own glyphs, and Copy code only shows a tick while the copied word does.

@@ -280,6 +280,8 @@ pub(crate) struct Ui {
     pub saved_chat: Option<TextEdit>,
     /// Made-up sample only: what the guest's copy is, since no player is open in the still.
     pub sample_own: Option<Own>,
+    /// The control that opened the sheet: where Back or Close returns the remote's focus.
+    pub back_to: Option<&'static str>,
 }
 
 thread_local! {
@@ -405,6 +407,7 @@ pub(crate) fn open(s: &mut State) {
     ui(|u| {
         if u.open { return; }
         u.open = true;
+        u.back_to = None;
         u.notice = None;
         u.confirm_share = false;
         u.join_form = false;
@@ -429,6 +432,29 @@ fn close_panel(s: &mut State) {
 /// Closing the sheet alone. The room, if any, stays open and keeps following core.
 pub(crate) fn close(s: &mut State) { close_panel(s); }
 
+/// Remembers the control that opened the sheet, so closing it returns the remote's focus there.
+pub(crate) fn opened_from(key: &'static str) { ui(|u| u.back_to = Some(key)); }
+
+/// Returns the remote's focus to the control that opened the sheet, bringing the player's controls back if they hid
+/// while it was open (the button may be behind More).
+fn focus_back(s: &mut State, tx: &mut Tx) {
+    let key = ui(|u| u.back_to.take());
+    if !(crate::ui::on_tv() || tx.focus_visible()) { return; }
+    let key = key.unwrap_or(if s.play.is_some() { "player-room" } else { "watch-together" });
+    let clock = s.clock;
+    if let Some(p) = &mut s.play {
+        p.tv_controls_hidden = false;
+        p.shown_until = clock + 3.0;
+    }
+    tx.focus_when_shown(key, true);
+}
+
+/// Closes the sheet and hands the remote back to the button that opened it.
+pub(crate) fn close_sheet(s: &mut State, tx: &mut Tx) {
+    close_panel(s);
+    focus_back(s, tx);
+}
+
 /// Back closes the room sheet only; the page or player keeps its usual Back. Leaving or ending the room is the
 /// room's own button, so backing out of a film or page never destroys a host's room for everyone.
 pub(crate) fn back(s: &mut State, tx: &mut Tx) -> bool {
@@ -438,8 +464,7 @@ pub(crate) fn back(s: &mut State, tx: &mut Tx) -> bool {
         ui(|u| { u.join_form = false; u.notice = None; });
         if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-join-open", true); }
     } else {
-        close_panel(s);
-        if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown(if s.play.is_some() { "player-room" } else { "watch-together" }, true); }
+        close_sheet(s, tx);
     }
     true
 }
@@ -886,16 +911,13 @@ pub(crate) fn leave_room(s: &mut State, tx: &mut Tx) {
     if ended {
         invalidate_poll();
         ui(|u| u.snapshot = Snapshot::default());
-        close_panel(s);
+        close_sheet(s, tx);
         return;
     }
     invalidate_poll();
     post(s, "/api/room/leave", json!({}), apply_reply);
-    close_panel(s);
     if let Some(p) = &mut s.play { p.tv_controls_hidden = false; }
-    if crate::ui::on_tv() || tx.focus_visible() {
-        tx.focus_when_shown(if s.play.is_some() { "player-room" } else { "watch-together" }, true);
-    }
+    close_sheet(s, tx);
 }
 
 fn control(s: &mut State, path: &'static str, body: Value) {

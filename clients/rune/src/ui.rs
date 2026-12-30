@@ -10486,7 +10486,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         rooms::note_room_button();
         let room = player_circle(&icons::DEVICES, crate::t!("Watch together"), btn).label(crate::t!("Watch together"))
             .key("player-room").tv()
-            .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx));
+            .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx, "player-room"));
         let room = if crate::rooms::chrome(s).in_room { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
         buttons = buttons.child(room);
     }
@@ -11092,7 +11092,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         let mut room = row_btn("more-room", &icons::DEVICES, crate::t!("Watch together"), None, crate::t!("Watch together"))
             .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
-                rooms::open_room(s, tx);
+                rooms::open_room(s, tx, "player-more");
             });
         if lit { room = room.fill(white(0.14)); }
         body = body.child(room);
