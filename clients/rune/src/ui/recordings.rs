@@ -313,11 +313,7 @@ pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
     let body = match s.rec.tab {
         Tab::Upcoming => s.rec.scheduled().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
         Tab::Now => s.rec.now.iter().enumerate().take(60).map(|(i, r)| now_row(s, r, i, width)).collect::<Vec<_>>(),
-        Tab::Done => {
-            let mut done: Vec<&DoneRow> = s.rec.done.iter().collect();
-            done.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
-            done.into_iter().take(60).enumerate().map(|(i, d)| done_row(s, d, i, width)).collect()
-        }
+        Tab::Done => s.rec.done.iter().take(60).enumerate().map(|(i, d)| done_row(s, d, i, width)).collect(),
     };
     let list = if body.is_empty() {
         glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }).child(el().w_full().px(16.0).py(18.0)

@@ -107,6 +107,7 @@ thread_local! {
     static FLEET_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DONE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -114,6 +115,12 @@ pub(crate) fn clear_clash_calls() { CLASH_CALLS.with(|c| c.set(0)); }
 
 #[cfg(test)]
 pub(crate) fn clash_calls() -> usize { CLASH_CALLS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_done_sorts() { DONE_SORTS.with(|c| c.set(0)); }
+
+#[cfg(test)]
+pub(crate) fn done_sorts() -> usize { DONE_SORTS.with(|c| c.get()) }
 
 impl Clone for Fleet {
     fn clone(&self) -> Self {
@@ -349,6 +356,7 @@ impl Recordings {
         self.upcoming = snap.upcoming;
         self.now = snap.now;
         self.done = snap.done;
+        self.done.sort_by(newest_first);
         self.devices = snap.devices;
         self.server = snap.server;
         // A series rule already on the account marks its show as recorded after a restart too.
@@ -430,6 +438,13 @@ impl Recordings {
     }
 
     pub(crate) fn clear_note(&mut self) { self.note = None; }
+}
+
+/// Newest finished recording first, with ties in id order, so the Done tab need not sort on every frame.
+fn newest_first(a: &DoneRow, b: &DoneRow) -> std::cmp::Ordering {
+    #[cfg(test)]
+    DONE_SORTS.with(|c| c.set(c.get() + 1));
+    b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id))
 }
 
 /// The countdown to `at` from `now`, in ms, never negative; and its short words ("4:59", "45 s", "Now").
@@ -992,6 +1007,23 @@ mod tests {
         let mut tx = Tx::default();
         s.poll_recordings(1.0, &mut tx);
         assert_eq!(clash_calls(), 1, "one poll read the clash list more than once");
+    }
+
+    #[test]
+    fn done_rows_sort_once_when_the_snapshot_arrives() {
+        let mut rec = Recordings::default();
+        let mut snap: Snapshot = serde_json::from_value(snap_json()).unwrap();
+        snap.done = (0..70).map(|i| DoneRow { id: format!("d{i:02}"), job: format!("d{i:02}"), title: format!("Show {i}"), at: i * 1000, ..Default::default() }).collect();
+        snap.done[69].at = 10_000_000;
+        snap.done[68].at = 9_000_000;
+        clear_done_sorts();
+        rec.came(snap, 1.0);
+        assert!(done_sorts() > 0, "sorting the snapshot's done rows is the work");
+        let order: Vec<&str> = rec.done.iter().take(3).map(|d| d.id.as_str()).collect();
+        assert_eq!(order, ["d69", "d68", "d00"], "newest first, ties by id");
+        clear_done_sorts();
+        let _: Vec<&str> = rec.done.iter().take(60).map(|d| d.id.as_str()).collect();
+        assert_eq!(done_sorts(), 0, "reading the done rows does not sort them again");
     }
 
     #[test]
