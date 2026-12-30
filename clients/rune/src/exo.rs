@@ -370,6 +370,11 @@ pub struct Exo {
 }
 
 impl Exo {
+    /// Android plays one at a time so far: every lane is the first.
+    pub fn open_after_lane(_lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
+        Exo::open_after(url, start, waker, prefs, delay)
+    }
+
     pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
         let generation = NEXT_GEN.fetch_add(1, Ordering::AcqRel);
         CURRENT_GEN.store(generation, Ordering::Release);
