@@ -206,30 +206,35 @@ struct Clock {
     tags: (i32, i32, i32, f32),
 }
 
-// One direct player per process. Dropping Video requests cancellation, but workers
-// may still own Shared. Only the opening thread waits, before even resolving the
-// redirect (which can itself contact the provider).
-static STREAM_ACTIVE: Mutex<bool> = Mutex::new(false);
+// One direct player per lane (a Multiview pane; lane 0 is the ordinary single player). Dropping Video requests
+// cancellation, but workers may still own Shared. Only the opening thread waits, before even resolving the redirect
+// (which can itself contact the provider). Different lanes open at once; the same lane waits for its old player.
+static STREAM_ACTIVE: Mutex<[bool; backend::LANES as usize]> = Mutex::new([false; backend::LANES as usize]);
 static STREAM_CLOSED: Condvar = Condvar::new();
-struct StreamLease;
+struct StreamLease { lane: Option<usize> }
 
 impl StreamLease {
-    fn acquire(quit: &AtomicBool) -> Option<Self> {
+    fn acquire(lane: u8, quit: &AtomicBool) -> Option<Self> {
+        let lane = usize::from(lane.min(backend::LANES - 1));
         let mut active = STREAM_ACTIVE.lock().unwrap();
-        while *active && !quit.load(Ordering::Acquire) {
+        while active[lane] && !quit.load(Ordering::Acquire) {
             active = STREAM_CLOSED.wait_timeout(active, Duration::from_millis(100)).unwrap().0;
         }
         if quit.load(Ordering::Acquire) { return None; }
-        *active = true;
-        Some(Self)
+        active[lane] = true;
+        Some(Self { lane: Some(lane) })
+    }
+
+    /// Lets go once, so a second release or Drop cannot clear a newer stream that has taken the same lane.
+    fn release(&mut self) {
+        let Some(lane) = self.lane.take() else { return };
+        STREAM_ACTIVE.lock().unwrap()[lane] = false;
+        STREAM_CLOSED.notify_all();
     }
 }
 
 impl Drop for StreamLease {
-    fn drop(&mut self) {
-        *STREAM_ACTIVE.lock().unwrap() = false;
-        STREAM_CLOSED.notify_all();
-    }
+    fn drop(&mut self) { self.release(); }
 }
 
 struct Shared {
@@ -360,6 +365,13 @@ impl Video {
     /// (a provider that was busy may need a few seconds to let go of the last connection), off the UI thread.
     /// `waker` redraws the app when a picture or a state change lands.
     pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Video {
+        Video::open_after_lane(0, url, start, waker, prefs, delay)
+    }
+
+    /// As `open_after`, in pane `lane` (0..`backend::LANES`): each lane is its own direct player, so lanes open at once
+    /// while a new stream in the same lane waits for the old one to close. Lanes past the last are clamped to it.
+    pub fn open_after_lane(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Video {
+        let lane = lane.min(backend::LANES - 1);
         let surface = NativeSurface::new();
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
@@ -370,7 +382,7 @@ impl Video {
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             if quit.load(Ordering::Relaxed) { return; }
-            let opened = start_playing(&url, start, surface, waker.clone(), quit, gain, prefs);
+            let opened = start_playing(lane, &url, start, surface, waker.clone(), quit, gain, prefs);
             match opened {
                 Ok(shared) => match slot.upgrade() {
                     Some(slot) => {
@@ -533,6 +545,10 @@ impl Video {
         if let Some(a) = self.get().and_then(|s| s.audio.clone()) { a.set_volume(v); }
     }
 
+    /// Only the chosen pane is heard: a silent pane keeps decoding and its audio clock running, with gain and endpoint
+    /// at zero. `volume` is the user's volume, not a boost.
+    pub fn set_audible(&self, on: bool, volume: f32) { self.set_volume(if on { volume } else { 0.0 }); }
+
     pub fn tracks(&self) -> Arc<[Track]> { self.get().map(|s| s.tracks.clone()).unwrap_or_default() }
 
     pub fn select_subtitle(&self, index: i32) {
@@ -690,9 +706,9 @@ fn slow_copy(elapsed: Duration) -> bool {
     elapsed >= COPY_LOG_MIN
 }
 
-fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
+fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
-    let stream = StreamLease::acquire(&quit).ok_or("closed")?;
+    let stream = StreamLease::acquire(lane, &quit).ok_or("closed")?;
     // The previous backend has closed. That the provider may count it for minutes yet is no reason to wait: it often lets the
     // next one in all the same, and one it refuses is asked for again.
     log(t0, "acquired provider connection");
@@ -1285,6 +1301,7 @@ impl Backend for Video {
     fn seek(&self, to: f64) { Video::seek(self, to) }
     fn set_speed(&self, speed: f64) { Video::set_speed(self, speed) }
     fn set_volume(&self, volume: f32) { Video::set_volume(self, volume) }
+    fn set_audible(&self, on: bool, volume: f32) { Video::set_audible(self, on, volume) }
     fn tracks(&self) -> Arc<[Track]> { Video::tracks(self) }
     fn audio_track(&self) -> i32 { Video::audio_track(self) }
     fn select_audio(&self, index: i32) { Video::select_audio(self, index) }
@@ -1497,6 +1514,92 @@ mod tests {
         assert_eq!(stat.calls.load(Ordering::Relaxed), 3);
         assert_eq!(stat.total_us.load(Ordering::Relaxed), 8_000);
         assert_eq!(stat.max_us.load(Ordering::Relaxed), 5_000);
+    }
+
+    /// Serialises the lease tests: they share the process-wide lanes.
+    fn lane_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lane_held(lane: usize) -> bool { STREAM_ACTIVE.lock().unwrap()[lane] }
+
+    #[test]
+    fn streams_on_different_lanes_hold_their_leases_together() {
+        let _guard = lane_test();
+        let quit = AtomicBool::new(false);
+        let a = StreamLease::acquire(0, &quit).expect("lane 0");
+        let b = StreamLease::acquire(1, &quit).expect("lane 1");
+        assert!(lane_held(0) && lane_held(1));
+        drop((a, b));
+        assert!(!lane_held(0) && !lane_held(1));
+    }
+
+    #[test]
+    fn a_second_stream_on_the_same_lane_waits_until_the_first_is_dropped() {
+        let _guard = lane_test();
+        let quit = AtomicBool::new(false);
+        let first = StreamLease::acquire(2, &quit).expect("lane 2");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lease = StreamLease::acquire(2, &AtomicBool::new(false)).expect("lane 2 again");
+            tx.send(()).unwrap();
+            lease
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "the second stream took a held lane");
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(2)).expect("the second stream woke when the first dropped");
+        drop(waiter.join().unwrap());
+        assert!(!lane_held(2));
+    }
+
+    #[test]
+    fn quitting_wakes_a_waiter_and_gives_it_no_lease() {
+        let _guard = lane_test();
+        let held = StreamLease::acquire(3, &AtomicBool::new(false)).expect("lane 3");
+        let quit = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = quit.clone();
+        let waiter = std::thread::spawn(move || {
+            let lease = StreamLease::acquire(3, &q);
+            tx.send(lease.is_none()).unwrap();
+            lease.is_none()
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "the waiter took a held lane");
+        quit.store(true, Ordering::Release);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).expect("quit woke the waiter"));
+        assert!(waiter.join().unwrap());
+        drop(held);
+        assert!(!lane_held(3));
+    }
+
+    #[test]
+    fn releasing_a_lease_twice_never_frees_another_stream_on_its_lane() {
+        let _guard = lane_test();
+        let quit = AtomicBool::new(false);
+        let mut old = StreamLease::acquire(0, &quit).expect("lane 0");
+        let other = StreamLease::acquire(1, &quit).expect("lane 1");
+        old.release();
+        assert!(!lane_held(0));
+        assert!(lane_held(1), "releasing lane 0 freed lane 1");
+        let newer = StreamLease::acquire(0, &quit).expect("lane 0 again");
+        old.release();
+        assert!(lane_held(0), "the old lease cleared the newer one");
+        drop(old);
+        assert!(lane_held(0), "Drop cleared the newer one");
+        drop((newer, other));
+        assert!(!lane_held(0) && !lane_held(1));
+    }
+
+    #[test]
+    fn a_cancelled_open_never_publishes_a_handle() {
+        let _guard = lane_test();
+        let v = Video::open_after_lane(3, "http://127.0.0.1:9/cancelled".into(), 0.0, None, Default::default(), Duration::from_millis(60));
+        let shared = v.shared.clone();
+        drop(v);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(shared.lock().unwrap().is_none(), "a cancelled open published a handle");
+        assert!(!lane_held(3));
     }
 }
 
