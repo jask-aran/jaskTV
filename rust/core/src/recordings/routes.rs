@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type Reply = (u16, Value);
@@ -282,6 +282,68 @@ struct ActiveEntry {
     name: String,
     #[serde(default)]
     started: i64,
+    /// Exact file names this capture created, proved by the recorder's own record.
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+static ROOTS_LOCK: Mutex<()> = Mutex::new(());
+
+fn roots_path(core: &Core) -> PathBuf {
+    core.link.data_dir().join("recordings-roots.json")
+}
+
+/// A stable opaque id for a storage folder, so a part knows its owning root after the library folder changes.
+pub(crate) fn root_id(folder: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let path = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    format!("root{}", digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Remember where a root id lives in this core's own data folder, never in a shared record.
+pub(crate) fn remember_root(core: &Core, folder: &Path) -> String {
+    let id = root_id(folder);
+    let path = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    let text = path.to_string_lossy().to_string();
+    let _guard = ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::link::read_kept::<BTreeMap<String, String>>(&roots_path(core)).unwrap_or_default();
+    if map.get(&id) != Some(&text) {
+        map.insert(id.clone(), text);
+        if let Some(parent) = roots_path(core).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = crate::link::write_kept(&roots_path(core), &json);
+        }
+    }
+    id
+}
+
+fn root_folder(core: &Core, id: &str) -> Option<PathBuf> {
+    if id.is_empty() {
+        return None;
+    }
+    let map = crate::link::read_kept::<BTreeMap<String, String>>(&roots_path(core))?;
+    map.get(id).map(PathBuf::from)
+}
+
+/// A validated path under a root, whether or not the file still exists.
+pub(crate) fn safe_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let full = root.join(p);
+    match full.canonicalize() {
+        Ok(can) => can.starts_with(&root).then_some(can),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(full),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -341,22 +403,35 @@ fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
     if e.folder.is_empty() || e.name.is_empty() {
         return None;
     }
+    let root = Path::new(&e.folder);
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for ent in std::fs::read_dir(&e.folder).ok()?.flatten() {
-        let path = ent.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !name.starts_with(&e.name) {
-            continue;
-        }
+    let mut consider = |path: PathBuf| {
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext != "ts" && ext != "mp4" {
-            continue;
+            return;
         }
-        let modified = ent.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
             best = Some((modified, path));
         }
-    }
+    };
+    if !e.files.is_empty() {
+        for file in &e.files {
+            if let Some(path) = safe_path(root, file).filter(|p| p.is_file()) {
+                consider(path);
+            }
+        }
+    } else if let Ok(dir) = std::fs::read_dir(root) {
+        // Records written before exact file names were kept can still be served, but never repaired or adopted.
+        for ent in dir.flatten() {
+            let path = ent.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with(&e.name) {
+                consider(path);
+            }
+        }
+    };
+    drop(consider);
     best.map(|(_, p)| p)
 }
 
@@ -791,30 +866,33 @@ fn action_reply(core: &Core, job: &Job, action: &str, by: &Who, rec: &BTreeMap<S
 // ---- files and the media library -----------------------------------------------------------------------------------
 
 fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() {
+    safe_path(root, rel).filter(|p| p.is_file())
+}
+
+fn part_file(core: &Core, me: &str, folder: &Path, part: &Part) -> Option<PathBuf> {
+    if !(part.device.is_empty() || part.device == me) || part.file.is_empty() {
         return None;
     }
-    let p = Path::new(rel);
-    if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return None;
-    }
-    let root = root.canonicalize().ok()?;
-    let full = root.join(p).canonicalize().ok()?;
-    full.starts_with(&root).then_some(full)
+    let root = if part.root.is_empty() { folder.to_path_buf() } else { root_folder(core, &part.root)? };
+    safe_path(&root, &part.file).filter(|p| p.is_file())
 }
 
 fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
     let rec = rec_map(core);
     let v = rec.get(&format!("done|{}", id))?;
     let folder = folder_of(core);
+    let me = me_of(core);
     if let Some(f) = finished_of(v) {
         if let Some(n) = query.get("part").and_then(|p| p.parse::<u32>().ok()) {
-            return f.parts.iter().find(|p| p.index == n).and_then(|p| safe_join(&folder, &p.file)).filter(|p| p.is_file());
+            return f.parts.iter().find(|p| p.index == n).and_then(|p| part_file(core, &me, &folder, p));
         }
-        return f.parts.iter().filter(|p| !p.file.is_empty()).find_map(|p| safe_join(&folder, &p.file).filter(|x| x.is_file()));
+        return f.parts.iter().find_map(|p| part_file(core, &me, &folder, p));
     }
     if let Some(d) = old_done_of(v) {
-        return safe_join(&folder, &d.file).filter(|p| p.is_file());
+        if !d.device.is_empty() && d.device != me {
+            return None;
+        }
+        return safe_join(&folder, &d.file);
     }
     None
 }
@@ -832,15 +910,56 @@ pub(crate) fn is_growing(core: &Core, path: &Path) -> bool {
     growing_job(core, path).is_some()
 }
 
+static READERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+struct Reading(PathBuf);
+
+impl Reading {
+    fn enter(path: &Path) -> Reading {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        *READERS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_insert(0) += 1;
+        Reading(key)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut map = READERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn being_played(path: &Path) -> bool {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    READERS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|n| *n > 0)
+}
+
+struct Served {
+    file: std::fs::File,
+    _reading: Reading,
+}
+
+impl Read for Served {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
 fn serve_closed(request: tiny_http::Request, path: &Path) {
     let Ok(mut file) = std::fs::File::open(path) else {
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let reading = Reading::enter(path);
     crate::library::serve_from(request, path, len, move |start| {
         let mut file = file;
-        file.seek(SeekFrom::Start(start)).ok().map(|_| file)
+        file.seek(SeekFrom::Start(start)).ok().map(|_| Served { file, _reading: reading })
     });
 }
 
@@ -1063,49 +1182,66 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     };
     let folder = folder_of(core);
     let me = me_of(core);
-    let mut deleted = 0u32;
-    let done = if let Some(mut f) = finished_of(v) {
-        let mut remaining = Vec::new();
-        for p in f.parts.drain(..) {
-            let local = p.device.is_empty() || p.device == me;
-            if local {
-                if !p.file.is_empty() {
-                    if let Some(path) = safe_join(&folder, &p.file) {
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => deleted += 1,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
-                        }
-                    }
-                }
+    let finish_paths = |f: &Finished| -> Result<(Vec<PathBuf>, Finished), (u16, Value)> {
+        let mut paths = Vec::new();
+        for p in &f.parts {
+            if !p.device.is_empty() && p.device != me {
+                return Err((501, json!({ "error": "removing a recording on another device isn't available here" })));
+            }
+            if p.file.is_empty() {
+                continue;
+            }
+            let root = if p.root.is_empty() {
+                folder.clone()
             } else {
-                remaining.push(p);
+                match root_folder(core, &p.root) {
+                    Some(r) => r,
+                    None => return Err((409, json!({ "error": "couldn't confirm where the recording is" }))),
+                }
+            };
+            let Some(path) = safe_path(&root, &p.file) else {
+                return Err((409, json!({ "error": "couldn't confirm the recording file" })));
+            };
+            if path.exists() && being_played(&path) {
+                return Err((409, json!({ "error": "the recording is being played; stop playback and try again" })));
+            }
+            paths.push(path);
+        }
+        Ok((paths, f.clone()))
+    };
+    let mut deleted = 0u32;
+    let done = if let Some(f) = finished_of(v) {
+        let (paths, f) = match finish_paths(&f) {
+            Ok(x) => x,
+            Err(reply) => return reply,
+        };
+        for path in paths {
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
             }
         }
-        if remaining.is_empty() {
-            core.link.keep("rec", &format!("done|{}", id), None);
-            Value::Null
-        } else {
-            f.parts = remaining;
-            f.bytes = f.parts.iter().map(|p| p.bytes).sum();
-            let value = serde_json::to_value(&f).unwrap_or(Value::Null);
-            core.link.keep("rec", &format!("done|{}", id), Some(value.clone()));
-            done_row(&value)
-        }
+        f.parts.clear();
+        core.link.keep("rec", &format!("done|{}", id), None);
+        Value::Null
     } else if let Some(d) = old_done_of(v) {
         if !d.device.is_empty() && d.device != me {
-            done_row(v)
-        } else {
-            if let Some(path) = safe_join(&folder, &d.file) {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => deleted += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
-                }
-            }
-            core.link.keep("rec", &format!("done|{}", id), None);
-            Value::Null
+            return (501, json!({ "error": "removing a recording on another device isn't available here" }));
         }
+        let Some(path) = safe_path(&folder, &d.file) else {
+            return (409, json!({ "error": "couldn't confirm the recording file" }));
+        };
+        if path.exists() && being_played(&path) {
+            return (409, json!({ "error": "the recording is being played; stop playback and try again" }));
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => deleted += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
+        }
+        core.link.keep("rec", &format!("done|{}", id), None);
+        Value::Null
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));
     };
@@ -1121,17 +1257,20 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     }))
 }
 
-fn action_post(core: &Core, owned: Option<&Arc<Core>>, id: &str, action: &str, body: Option<&[u8]>, now: i64) -> Reply {
+fn action_post(core: &Core, owned: Option<&Arc<Core>>, id: &str, action: &str, body: Option<&[u8]>, post: bool, now: i64) -> Reply {
+    if !post {
+        return (405, json!({ "error": "POST is needed for this action" }));
+    }
     if !matches!(action, "stop" | "keep" | "record" | "cancel" | "send" | "remove") {
         return (404, json!({ "error": "not found" }));
     }
     let v: Value = match body {
-        None => Value::Null,
-        Some(b) if b.is_empty() => Value::Null,
-        Some(b) => match serde_json::from_slice(b) {
-            Ok(v) => v,
+        Some(b) if !b.is_empty() => match serde_json::from_slice(b) {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(_) => return (400, json!({ "error": "expected a JSON object" })),
             Err(_) => return (400, json!({ "error": "expected JSON" })),
         },
+        _ => return (400, json!({ "error": "an action needs a JSON body" })),
     };
     if v.get("by").is_some() || v.get("actor").is_some() {
         return (400, json!({ "error": "the actor comes from the connection" }));
@@ -1192,6 +1331,43 @@ fn action_post(core: &Core, owned: Option<&Arc<Core>>, id: &str, action: &str, b
 // ---- routes --------------------------------------------------------------------------------------------------------
 
 pub(crate) fn answer(core: &Arc<Core>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+    routes(core.as_ref(), Some(core), parts, query, body, body.is_some())
+}
+
+/// The HTTP method comes from the request, so a read can never reach an action that changes state.
+pub(crate) fn answer_method(core: &Arc<Core>, parts: &[&str], query: &Query, body: Option<&[u8]>, method: &tiny_http::Method) -> Reply {
+    routes(core.as_ref(), Some(core), parts, query, body, *method == tiny_http::Method::Post)
+}
+
+/// The same routes for callers that hold only `&Core`: reads need no `Arc`, and an action can still find the core
+/// through the API when it was recorded at start.
+pub(crate) fn answer_core(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+    let owned = core.api.core();
+    routes(core, owned.as_ref(), parts, query, body, body.is_some())
+}
+
+pub(crate) fn answer_core_method(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>, method: &tiny_http::Method) -> Reply {
+    let owned = core.api.core();
+    routes(core, owned.as_ref(), parts, query, body, *method == tiny_http::Method::Post)
+}
+
+fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query, body: Option<&[u8]>, post: bool) -> Reply {
+    let now = crate::link::now_ms();
+    match (parts, body) {
+        ([], None) => (200, snapshot(core, now)),
+        (["logins"], None) => (200, logins_view(core, now)),
+        (["plan"], None) => (200, plan_view(core, query, now)),
+        (["rule"], Some(b)) if post => rule_post(core, b, now),
+        (["lease"], Some(b)) if post => lease_post(core, b, now),
+        (["rule"], Some(_)) | (["lease"], Some(_)) => (405, json!({ "error": "POST is needed" })),
+        ([id, action], action_body) if !id.is_empty() && !action.is_empty() => action_post(core, owned, id, action, action_body, post, now),
+        _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+// ---- routes --------------------------------------------------------------------------------------------------------
+
+pub(crate) fn answer(core: &Arc<Core>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
     routes(core.as_ref(), Some(core), parts, query, body)
 }
 
@@ -1234,6 +1410,7 @@ pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
     }
     let (jobs, _) = planned_jobs(&rec, crate::link::now_ms());
     let folder = folder_of(core);
+    let me = me_of(core);
     let mut out: Vec<crate::library::Kept> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut add = |path: PathBuf, root: PathBuf, title: String, episode: Option<String>, added: i64, size: u64, id: String| {
@@ -1266,11 +1443,13 @@ pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
     for v in rec.iter().filter(|(k, _)| k.starts_with("done|")).map(|(_, v)| v) {
         if let Some(f) = finished_of(v) {
             for p in f.parts {
-                let Some(path) = safe_join(&folder, &p.file).filter(|x| x.is_file()) else { continue };
+                let Some(path) = part_file(core, &me, &folder, &p) else { continue };
+                let root = if p.root.is_empty() { folder.clone() } else { root_folder(core, &p.root).unwrap_or_else(|| folder.clone()) };
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(p.bytes);
-                add(path, folder.clone(), f.title.clone(), f.episode.clone(), p.started.max(f.at), size, format!("rec:{}:{}", f.job, p.index));
+                add(path, root, f.title.clone(), f.episode.clone(), p.started.max(f.at), size, format!("rec:{}:{}", f.job, p.index));
             }
         } else if let Some(d) = old_done_of(v) {
+            if !d.device.is_empty() && d.device != me { continue; }
             let Some(path) = safe_join(&folder, &d.file).filter(|x| x.is_file()) else { continue };
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(d.bytes);
             add(path, folder.clone(), d.title.clone(), d.episode.clone(), d.at, size, format!("rec:{}", d.job));
@@ -1370,7 +1549,7 @@ mod tests {
         let done = serde_json::to_value(Finished {
             job: "d1".into(), title: "Earlier".into(), at: now - 2 * 3_600_000, end: now - 3_600_000, device: "device-1".into(),
             state: crate::recordings::State::Whole, by: who("Sam"), bytes: 188,
-            parts: vec![Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, file: "Show.ts".into(), bytes: 188, started: now - 2 * 3_600_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
+            parts: vec![Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, root: String::new(), file: "Show.ts".into(), bytes: 188, started: now - 2 * 3_600_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
             ..Default::default()
         }).unwrap();
         let shared = vec![
@@ -1694,8 +1873,8 @@ mod tests {
         core.link.set_profile("p2");
         let spoof = json!({ "by": { "device": "evil", "name": "Mallory", "profile": "x" } });
         let (spoof_code, spoof_v) = call(&core, &["j1", "stop"], &Query::new(), Some(&spoof.to_string()));
-        let (code, v) = call(&core, &["j1", "stop"], &Query::new(), None);
-        let (missing_code, missing_v) = call(&core, &["missing", "stop"], &Query::new(), None);
+        let (code, v) = call(&core, &["j1", "stop"], &Query::new(), Some("{}"));
+        let (missing_code, missing_v) = call(&core, &["missing", "stop"], &Query::new(), Some("{}"));
         let end = Instant::now() + Duration::from_secs(5);
         let mut acted = false;
         while Instant::now() < end {
@@ -1813,7 +1992,7 @@ mod tests {
         serde_json::to_value(Finished {
             job: id.into(), title: "Show".into(), at, end: at + 3_600_000, device: "device-1".into(),
             state: crate::recordings::State::Whole, by: who("Sam"), bytes,
-            parts: vec![Part { job: id.into(), index: 1, device: "device-1".into(), epoch: 1, file: file.into(), bytes, started: at, ended: at + 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
+            parts: vec![Part { job: id.into(), index: 1, device: "device-1".into(), epoch: 1, root: String::new(), file: file.into(), bytes, started: at, ended: at + 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
             ..Default::default()
         }).unwrap()
     }
@@ -1967,9 +2146,8 @@ mod tests {
         ];
         let core = core_at(&dir, true, shared, None);
         let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(v["removed"].as_u64(), Some(0));
-        assert_eq!(v["done"]["device"].as_str(), Some("phone"), "the foreign recording is returned, not removed");
+        assert_eq!(code, 501, "{v}");
+        assert!(v["error"].as_str().is_some(), "{v}");
         assert!(core.link.shared("rec", "done|d1").is_some(), "the shared finished record stays for its device");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2337,4 +2515,97 @@ mod tests {
         assert_eq!(std::fs::read(&ap).ok().as_deref(), Some(&b"{broken"[..]), "a route renamed or changed the damaged marker");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_read_cannot_remove_a_recording_and_bad_action_bodies_change_nothing() {
+        let dir = temp("read-remove");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 188]).unwrap();
+        let shared = vec![
+            json!(["rec", "job|d1", job("d1", "Show", now - 7_200_000, now - 3_600_000, "p1", "s1")]),
+            json!(["rec", "done|d1", done_record("d1", "Show.ts", 188, now - 7_200_000)]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), None);
+        assert_eq!(code, 405, "a GET reached the remove action");
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some(""));
+        assert_eq!(code, 400, "an empty body reached the remove action");
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some("{bad"));
+        assert_eq!(code, 400);
+        assert!(file.exists() && core.link.shared("rec", "done|d1").is_some(), "a rejected action changed state");
+        let (code, v) = core.api.handle_method(&core, &tiny_http::Method::Get, &["integrations", "trakt", "disconnect"], &Query::new(), None).unwrap();
+        assert_eq!(code, 405, "{v}");
+        let (code, _) = core.api.handle_method(&core, &tiny_http::Method::Post, &["integrations", "trakt", "disconnect"], &Query::new(), Some(&b"not-json"[..])).unwrap();
+        assert_eq!(code, 400);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_folder_deletes_the_recorded_root_not_a_same_named_file_there() {
+        let dir = temp("moved-root");
+        let now = crate::link::now_ms();
+        let old = dir.join("old-library");
+        let new = dir.join("library");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let old_file = old.join("Show.ts");
+        let new_file = new.join("Show.ts");
+        std::fs::write(&old_file, vec![0x47u8; 188]).unwrap();
+        std::fs::write(&new_file, vec![0x47u8; 376]).unwrap();
+        let root = root_id(&old);
+        let part = Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, root: root.clone(), file: "Show.ts".into(), bytes: 188, started: now - 7_200_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None };
+        let done = serde_json::to_value(Finished { job: "d1".into(), title: "Show".into(), at: now - 7_200_000, end: now - 3_600_000, device: "device-1".into(), state: crate::recordings::State::Whole, parts: vec![part], bytes: 188, ..Default::default() }).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        remember_root(&core, &old);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert!(!old_file.exists(), "the recording's own old file stayed");
+        assert!(new_file.exists(), "a same-named file in the new folder was deleted");
+        assert!(core.link.shared("rec", "done|d1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unconfirmed_root_keeps_the_record_and_its_file() {
+        let dir = temp("unknown-root");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 188]).unwrap();
+        let part = Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, root: "rootmissing".into(), file: "Show.ts".into(), bytes: 188, started: now - 7_200_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None };
+        let done = serde_json::to_value(Finished { job: "d1".into(), title: "Show".into(), at: now - 7_200_000, end: now - 3_600_000, device: "device-1".into(), state: crate::recordings::State::Whole, parts: vec![part], bytes: 188, ..Default::default() }).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409);
+        assert!(file.exists() && core.link.shared("rec", "done|d1").is_some(), "an unconfirmed removal discarded the record or file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_recording_while_it_is_read_keeps_it_for_the_player() {
+        let dir = temp("being-played");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 188]).unwrap();
+        let shared = vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 188, now - 7_200_000)])];
+        let core = core_at(&dir, true, shared, None);
+        let reading = Reading::enter(&file);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "{v}");
+        assert!(file.exists() && core.link.shared("rec", "done|d1").is_some(), "an in-use recording was removed");
+        drop(reading);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert!(!file.exists() && core.link.shared("rec", "done|d1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

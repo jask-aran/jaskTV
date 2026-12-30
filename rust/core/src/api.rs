@@ -1404,10 +1404,26 @@ impl Api {
         text
     }
 
-    /// Answers /api/…; None for a path it doesn't know.
+    /// Answers /api/… for an in-process caller: a body means POST, no body means GET.
     pub fn handle(
         &self,
         core: &Core,
+        parts: &[&str],
+        query: &HashMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Option<(u16, Value)> {
+        if body.is_some() {
+            self.handle_method(core, &tiny_http::Method::Post, parts, query, body)
+        } else {
+            self.handle_method(core, &tiny_http::Method::Get, parts, query, body)
+        }
+    }
+
+    /// Answers /api/…; None for a path it doesn't know. The method is carried through so reads never mutate.
+    pub fn handle_method(
+        &self,
+        core: &Core,
+        method: &tiny_http::Method,
         parts: &[&str],
         query: &HashMap<String, String>,
         body: Option<&[u8]>,
@@ -1459,9 +1475,9 @@ impl Api {
             ["downloads", rest @ ..] => return Some(downloads::answer(core, rest, query, body)),
             ["recordings", rest @ ..] => {
                 if let Some(owned) = self.core() {
-                    return Some(crate::recordings_routes::answer(&owned, rest, query, body));
+                    return Some(crate::recordings_routes::answer_method(&owned, rest, query, body, method));
                 }
-                return Some(crate::recordings_routes::answer_core(core, rest, query, body));
+                return Some(crate::recordings_routes::answer_core_method(core, rest, query, body, method));
             }
             // For the media server to fetch, which has the lists for it too.
             [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
@@ -1511,7 +1527,14 @@ impl Api {
             ["integrations"] => return Some((200, integrations_status(core))),
             ["integrations", name, action] => {
                 let Some(service) = crate::integrations::Service::parse(*name) else { return Some((404, json!({ "error": "Unknown service." }))); };
-                return Some(self.integration_action(core, service, action, body));
+                if *method != tiny_http::Method::Post {
+                    return Some((405, json!({ "error": "POST is needed" })));
+                }
+                let Some(b) = body else { return Some((400, json!({ "error": "an action needs a JSON body" }))); };
+                if serde_json::from_slice::<Value>(b).ok().is_none_or(|v| !v.is_object()) {
+                    return Some((400, json!({ "error": "expected a JSON object" })));
+                }
+                return Some(self.integration_action(core, service, action, Some(b)));
             }
             ["card-art", kind @ ("movie" | "show"), id] => {
                 return Some(match id.parse::<i64>() {

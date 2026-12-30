@@ -56,6 +56,9 @@ pub struct Part {
     pub index: u32,
     pub device: String,
     pub epoch: u64,
+    /// Opaque id of the folder that holds this part, so a later folder change does not move its file.
+    #[serde(default)]
+    pub root: String,
     /// Relative name in the destination, never a whole path.
     pub file: String,
     pub bytes: u64,
@@ -221,7 +224,7 @@ pub enum Input {
     Part(Part),
     Done(Finished),
     Progress { job: String, epoch: u64, bytes: u64 },
-    Ended { job: String, device: String, epoch: u64, ending: Ending, files: Vec<(String, u64)>, bytes: u64, why: Option<String> },
+    Ended { job: String, device: String, epoch: u64, root: String, ending: Ending, files: Vec<(String, u64)>, bytes: u64, why: Option<String> },
     Disk { free: Option<u64> },
     Recovered { job: String, device: String, lease: Option<Lease>, parts: Vec<Part> },
     /// A stale record (an old ask or follow for a finished job) to remove from the account.
@@ -496,8 +499,8 @@ impl Coordinator {
                         }
                     }
                 }
-                Input::Ended { job, device, epoch, ending, files, bytes, why } => {
-                    self.on_ended(now, job, device, *epoch, *ending, files, *bytes, why.as_deref(), &mut acts);
+                Input::Ended { job, device, epoch, root, ending, files, bytes, why } => {
+                    self.on_ended(now, job, device, *epoch, root, *ending, files, *bytes, why.as_deref(), &mut acts);
                 }
                 Input::Disk { free } => {
                     self.disk_free = *free;
@@ -639,6 +642,9 @@ impl Coordinator {
                             run.at = job.at;
                             run.end = job.end;
                         }
+                    }
+                    if run.capture_epoch.is_some() && !run.replay && run.stop_at != job.until {
+                        run.stop_at = job.until;
                     }
                 }
             }
@@ -1175,6 +1181,7 @@ impl Coordinator {
         job_id: &str,
         device: &str,
         epoch: u64,
+        root: &str,
         ending: Ending,
         files: &[(String, u64)],
         bytes: u64,
@@ -1216,6 +1223,7 @@ impl Coordinator {
                     index: 0,
                     device: device.to_string(),
                     epoch,
+                    root: root.to_string(),
                     file: file.clone(),
                     bytes: *size,
                     started,
@@ -1279,15 +1287,15 @@ impl Coordinator {
         }
         run.parts.retain(|p| p.state != PartState::Going || !p.file.is_empty());
         tidy_parts(&mut run.parts);
+        let complete = coverage_complete(&job, &run.parts);
         let state = if run.parts.is_empty() {
             JobState::Missed
-        } else if run.replay && ending == Ending::Done {
-            JobState::Replay
-        } else if ending == Ending::Done {
-            JobState::Whole
+        } else if ending == Ending::Done && complete {
+            if run.replay { JobState::Replay } else { JobState::Whole }
         } else {
             JobState::Part
         };
+        let reason = if ending == Ending::Done && !complete { reason.or_else(|| Some("incomplete".into())) } else { reason };
         run.status = Status::Done;
         run.stopped = false;
         run.replay = false;
@@ -1454,7 +1462,7 @@ impl Coordinator {
                         run.beat = now;
                         run.seen = now;
                         run.stop_at = now.saturating_add(job.end.saturating_sub(job.at).max(MIN));
-                        run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
+                        run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, root: String::new(), file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
                         let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                         self.remove_asks(&id, extra, acts);
                         acts.push(Act::Claim { lease: lease.clone(), until: job.until });
@@ -1573,7 +1581,7 @@ impl Coordinator {
                     run.beat = now;
                     run.seen = now;
                     run.choice = None;
-                    run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
+                    run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, root: String::new(), file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
                     let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                     self.remove_asks(&id, extra, acts);
                     if beat_due {
@@ -1657,6 +1665,42 @@ fn capture_key(job: &Job, replay: bool) -> String {
     } else {
         format!("live|{}|{}", job.source, job.stream)
     }
+}
+
+fn natural_ending(end: capture::End) -> (Ending, Option<String>) {
+    match end {
+        capture::End::Asked => (Ending::Asked, None),
+        capture::End::Done => (Ending::Done, None),
+        capture::End::Incomplete(_) => (Ending::Incomplete, None),
+        capture::End::Lost(_) => (Ending::Lost, None),
+        capture::End::Full => (Ending::Full, None),
+        capture::End::Refused(_) => (Ending::Refused, None),
+    }
+}
+
+/// Whether the recorded parts cover the whole programme window, allowing a small edge and splice grace.
+fn coverage_complete(job: &Job, parts: &[Part]) -> bool {
+    const GRACE: i64 = 30_000;
+    let mut spans: Vec<(i64, i64)> = parts
+        .iter()
+        .filter(|p| p.bytes > 0 && !p.file.is_empty())
+        .map(|p| (p.started, p.ended.max(p.started)))
+        .collect();
+    if spans.is_empty() {
+        return false;
+    }
+    spans.sort();
+    let mut reach = spans[0].1;
+    if spans[0].0 > job.at.saturating_add(GRACE) {
+        return false;
+    }
+    for (start, end) in spans.into_iter().skip(1) {
+        if start > reach.saturating_add(GRACE) {
+            return false;
+        }
+        reach = reach.max(end);
+    }
+    reach >= job.end.saturating_sub(GRACE)
 }
 
 /// Maps a capture result and the reason it was stopped to what the state machine records: a clean window end is
@@ -1895,7 +1939,12 @@ pub(crate) fn start(core: &Arc<crate::Core>) -> bool {
 struct Running {
     capture: Option<Capture>,
     stop: Arc<AtomicBool>,
+    /// Set by the watcher as soon as the worker has a terminal result, without waiting for a stop request.
+    finished: Arc<AtomicBool>,
+    why: Arc<Mutex<Option<StopWhy>>>,
+    files: Arc<Mutex<Vec<String>>>,
     folder: PathBuf,
+    root: String,
     name: String,
     job: Job,
     epoch: u64,
@@ -1923,20 +1972,16 @@ fn folder_of(core: &crate::Core) -> PathBuf {
     core.library.as_ref().map(|l| l.folder()).unwrap_or_else(|| crate::base_dir().join("recordings"))
 }
 
-/// Newest TS or fMP4 part of one active recording, the same file the media library shows while it grows.
-fn newest_part(folder: &Path, name: &str) -> Option<PathBuf> {
+/// Newest of the exact files this capture created, the same file the media library shows while it grows.
+fn newest_recorded(folder: &Path, files: &[String]) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for ent in std::fs::read_dir(folder).ok()?.flatten() {
-        let path = ent.path();
-        let Some(file) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !file.starts_with(name) {
-            continue;
-        }
+    for file in files {
+        let Some(path) = crate::recordings_routes::safe_path(folder, file).filter(|p| p.is_file()) else { continue };
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext != "ts" && ext != "mp4" {
             continue;
         }
-        let modified = ent.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
             best = Some((modified, path));
         }
@@ -2128,19 +2173,7 @@ fn run_loop(core: Arc<crate::Core>) {
     if let Some(entries) = crate::recordings_routes::read_active::<Vec<ActiveEntry>>(&core) {
         let now = crate::link::now_ms();
         for e in entries {
-            let mut parts = Vec::new();
-            if let Ok(dir) = std::fs::read_dir(&e.folder) {
-                for ent in dir.flatten() {
-                    let path = ent.path();
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                    if !name.starts_with(&e.name) {
-                        continue;
-                    }
-                    let _ = capture::mend(&path);
-                    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    parts.push(Part { job: e.job.clone(), index: 0, device: me.clone(), epoch: e.lease.epoch, file: name.to_string(), bytes: len, started: e.started, ended: now, state: PartState::Part, why: Some("restart".into()) });
-                }
-            }
+            let parts = recover_files(&core, &me, &e, now);
             recovered.push(Input::Recovered { job: e.job, device: me.clone(), lease: Some(e.lease), parts });
         }
     }
@@ -2150,6 +2183,12 @@ fn run_loop(core: Arc<crate::Core>) {
     loop {
         #[cfg(test)]
         ROUNDS.fetch_add(1, Ordering::Relaxed);
+        let done: Vec<(String, u64)> = machine.captures.iter().filter(|(_, r)| r.finished.load(Ordering::Acquire)).map(|(k, _)| k.clone()).collect();
+        for key in done {
+            if let Some(r) = machine.captures.remove(&key) {
+                if let Some(flag) = machine.followers.remove(&r.job.id) { flag.store(false, Ordering::SeqCst); }
+            }
+        }
         let now = crate::link::now_ms();
         // Records first: a control queued before the first round must find the jobs it names.
         let mut inputs = Vec::new();
@@ -2189,6 +2228,57 @@ struct ActiveEntry {
     folder: String,
     name: String,
     started: i64,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+static ACTIVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_active_entries(path: &Path, all: &[ActiveEntry]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if all.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Ok(text) = serde_json::to_string(all) {
+        let _ = crate::link::write_kept(path, &text);
+    }
+}
+
+/// Records one exact file the capture thread just created, under the same lock as other marker writes.
+fn record_active_file(path: &Path, job: &str, epoch: u64, file: &str) {
+    let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(path).unwrap_or_default();
+    let Some(entry) = all.iter_mut().find(|e| e.job == job && e.lease.epoch == epoch) else { return };
+    if entry.files.iter().any(|f| f == file) {
+        return;
+    }
+    entry.files.push(file.to_string());
+    write_active_entries(path, &all);
+}
+
+/// Only exact files named by the active record are adopted after a restart; anything sharing the name prefix is not.
+fn recover_files(core: &crate::Core, me: &str, e: &ActiveEntry, now: i64) -> Vec<Part> {
+    let folder = PathBuf::from(&e.folder);
+    let root = crate::recordings_routes::remember_root(core, &folder);
+    let mut parts = Vec::new();
+    for file in &e.files {
+        let Some(path) = crate::recordings_routes::safe_path(&folder, file).filter(|p| p.is_file()) else { continue };
+        let ended = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(now)
+            .clamp(e.started, now);
+        let _ = capture::mend(&path);
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        parts.push(Part {
+            job: e.job.clone(), index: 0, device: me.to_string(), epoch: e.lease.epoch, root: root.clone(),
+            file: file.clone(), bytes: len, started: e.started, ended, state: PartState::Part, why: Some("restart".into()),
+        });
+    }
+    parts
 }
 
 impl Machine {
@@ -2213,7 +2303,8 @@ impl Machine {
             let (found, prev) = match self.captures.get_mut(&key) {
                 Some(r) => {
                     r.checked = Instant::now();
-                    (newest_part(&r.folder, &r.name), r.shown.clone())
+                    let files = r.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    (newest_recorded(&r.folder, &files), r.shown.clone())
                 }
                 None => (None, None),
             };
@@ -2360,51 +2451,58 @@ impl Machine {
     fn start_capture(&mut self, job: Job, epoch: u64, replay: bool) {
         let key = capture_key(&job, replay);
         let Some((url, agent)) = self.core.api.upstream(self.core.as_ref(), &key, false) else {
-            feed(Input::Ended { job: job.id.clone(), device: self.me.clone(), epoch, ending: Ending::Refused, files: Vec::new(), bytes: 0, why: Some("stream".into()) });
+            feed(Input::Ended { job: job.id.clone(), device: self.me.clone(), epoch, root: String::new(), ending: Ending::Refused, files: Vec::new(), bytes: 0, why: Some("stream".into()) });
             return;
         };
         let headers: Vec<(String, String)> = if agent.is_empty() { Vec::new() } else { vec![("User-Agent".to_string(), agent)] };
         let folder = folder_of(&self.core);
         let _ = std::fs::create_dir_all(&folder);
+        let root = crate::recordings_routes::remember_root(&self.core, &folder);
         let at_local = job_time(job.at);
         let name = capture::name(&job.title, job.episode.as_deref(), &job.channel, &at_local);
         let stop = Arc::new(AtomicBool::new(false));
         let until = stop.clone();
-        let (j, e) = (job.id.clone(), epoch);
-        let capture = capture::start(&url, &headers, &folder, &name, move || until.load(Ordering::Acquire), move |p| {
-            feed(Input::Progress { job: j.clone(), epoch: e, bytes: p.bytes });
-        });
+        let why: Arc<Mutex<Option<StopWhy>>> = Arc::new(Mutex::new(None));
+        let finished = Arc::new(AtomicBool::new(false));
+        let files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (job_id, epoch_no) = (job.id.clone(), epoch);
         let lease = Lease { job: job.id.clone(), holder: self.me.clone(), epoch, until: Some(job.until) };
-        self.write_active(Some(ActiveEntry { job: job.id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms() }));
-        self.captures.insert((job.id.clone(), epoch), Running { capture: Some(capture), stop, folder, name, job, epoch, shown: None, checked: Instant::now() });
+        // The exact file list is persisted before the worker may create its first file, and extended by its callback.
+        self.write_active(Some(ActiveEntry { job: job_id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms(), files: Vec::new() }));
+        let active_path = self.active_path.clone();
+        let cb_folder = folder.clone();
+        let cb_job = job_id.clone();
+        let cb_files = files.clone();
+        let capture = capture::start_tracked(&url, &headers, &folder, &name, move || until.load(Ordering::Acquire), move |p| {
+            feed(Input::Progress { job: job_id.clone(), epoch: epoch_no, bytes: p.bytes });
+        }, move |path: &Path| {
+            let rel = path.strip_prefix(&cb_folder).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            if rel.is_empty() {
+                return;
+            }
+            let mut list = cb_files.lock().unwrap_or_else(|e| e.into_inner());
+            if list.iter().any(|f| f == &rel) {
+                return;
+            }
+            list.push(rel.clone());
+            drop(list);
+            record_active_file(&active_path, &cb_job, epoch_no, &rel);
+            feed(Input::Wake);
+        });
+        watch_capture(capture.clone(), why.clone(), finished.clone(), job.id.clone(), self.me.clone(), epoch, root.clone(), folder.clone());
+        self.captures.insert((job.id.clone(), epoch), Running { capture: Some(capture), stop, finished, why, files, folder, root, name, job, epoch, shown: None, checked: Instant::now() });
     }
 
     fn stop_capture(&mut self, job: &str, epoch: u64, why: StopWhy) {
-        let Some(mut running) = self.captures.remove(&(job.to_string(), epoch)) else { return };
+        let Some(running) = self.captures.remove(&(job.to_string(), epoch)) else { return };
+        *running.why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
         running.stop.store(true, Ordering::SeqCst);
-        let Some(capture) = running.capture.take() else { return };
-        capture.stop();
-        let me = self.me.clone();
-        let job_id = running.job.id.clone();
-        let folder = running.folder.clone();
-        let epoch = running.epoch;
-        // A clean window end is a whole recording, not a stopped partial. Disk and user stops keep their reason.
-        if let Some(flag) = self.followers.remove(&job_id) {
+        if let Some(capture) = running.capture.as_ref() {
+            capture.stop();
+        }
+        if let Some(flag) = self.followers.remove(&running.job.id) {
             flag.store(false, Ordering::SeqCst);
         }
-        std::thread::spawn(move || {
-            let (end, paths, bytes) = capture.wait();
-            let (ending, reason) = stop_ending(end, why);
-            let files: Vec<(String, u64)> = paths
-                .iter()
-                .map(|p| {
-                    let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                    let rel = p.strip_prefix(&folder).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                    (rel, len)
-                })
-                .collect();
-            feed(Input::Ended { job: job_id, device: me, epoch, ending, files, bytes, why: reason });
-        });
     }
 
     /// Follows the growing local part with `capture::follow`; called when a viewer of the recorded channel is
@@ -2425,14 +2523,7 @@ impl Machine {
         self.followers.insert(job.to_string(), going);
         std::thread::spawn(move || {
             let folder = PathBuf::from(&entry.folder);
-            let latest = std::fs::read_dir(&folder).ok().and_then(|dir| {
-                dir.flatten()
-                    .filter(|e| e.file_name().to_string_lossy().starts_with(&entry.name))
-                    .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m.modified().ok())))
-                    .max_by_key(|(_, t)| *t)
-                    .map(|(p, _)| p)
-            });
-            let Some(path) = latest else { return };
+            let Some(path) = newest_recorded(&folder, &entry.files) else { return };
             if let Ok(mut f) = capture::follow(&path, None, flag.clone()) {
                 let mut buf = [0u8; 64 * 1024];
                 loop {
@@ -2449,32 +2540,50 @@ impl Machine {
     }
 
     fn write_active(&mut self, entry: Option<ActiveEntry>) {
-        let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active_path).unwrap_or_default();
-        if let Some(e) = entry {
-            all.retain(|x| x.job != e.job);
-            all.push(e);
-        }
-        if let Some(parent) = self.active_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if all.is_empty() {
-            let _ = std::fs::remove_file(&self.active_path);
-        } else if let Ok(text) = serde_json::to_string(&all) {
-            let _ = crate::link::write_kept(&self.active_path, &text);
+        {
+            let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active_path).unwrap_or_default();
+            if let Some(e) = entry {
+                all.retain(|x| x.job != e.job);
+                all.push(e);
+            }
+            write_active_entries(&self.active_path, &all);
         }
         self.core.keep_downloads();
     }
 
     fn unmark(&mut self, job: &str) {
-        let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active_path).unwrap_or_default();
-        all.retain(|x| x.job != job);
-        if all.is_empty() {
-            let _ = std::fs::remove_file(&self.active_path);
-        } else if let Ok(text) = serde_json::to_string(&all) {
-            let _ = crate::link::write_kept(&self.active_path, &text);
+        {
+            let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active_path).unwrap_or_default();
+            all.retain(|x| x.job != job);
+            write_active_entries(&self.active_path, &all);
         }
         self.core.keep_downloads();
     }
+}
+
+/// Delivers a capture's terminal result to the coordinator as soon as the worker exits, with or without a stop request.
+fn watch_capture(capture: Capture, why: Arc<Mutex<Option<StopWhy>>>, finished: Arc<AtomicBool>, job: String, me: String, epoch: u64, root: String, folder: PathBuf) {
+    let _ = std::thread::Builder::new().name("jasktv-capture-watch".into()).spawn(move || {
+        let (end, paths, bytes) = capture.wait();
+        let reason_why = *why.lock().unwrap_or_else(|e| e.into_inner());
+        let (ending, reason) = match reason_why {
+            Some(w) => stop_ending(end, w),
+            None => natural_ending(end),
+        };
+        let files: Vec<(String, u64)> = paths
+            .iter()
+            .map(|p| {
+                let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let rel = p.strip_prefix(&folder).map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|_| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                (rel, len)
+            })
+            .filter(|(rel, _)| !rel.is_empty())
+            .collect();
+        finished.store(true, Ordering::Release);
+        feed(Input::Ended { job, device: me, epoch, root, ending, files, bytes, why: reason });
+    });
 }
 
 fn job_time(at: i64) -> String {
@@ -2599,11 +2708,11 @@ mod tests {
         assert!(main.runs().get("j1").unwrap().stopped);
         let stopped = seen.iter().any(|a| matches!(a, Act::Stop { job, epoch, why: StopWhy::Overruled } if job == "j1" && *epoch == e1));
         assert!(stopped);
-        let end1 = main.step(T0 + 101_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e1, ending: Ending::Asked, files: vec![("show.ts".into(), 1880)], bytes: 1880, why: None }]);
+        let end1 = main.step(T0 + 101_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e1, root: String::new(), ending: Ending::Asked, files: vec![("show.ts".into(), 1880)], bytes: 1880, why: None }]);
         let part1 = end1.iter().find_map(|a| match a { Act::Part(p) => Some(p.clone()), _ => None }).expect("main part listed");
         // phone receives the first part and finishes later; both files are listed in order.
         phone.step(T0 + 102_000, &[Input::Part(part1.clone())]);
-        let end2 = phone.step(j.until, &[Input::Ended { job: "j1".into(), device: "phone".into(), epoch: e2, ending: Ending::Done, files: vec![("show.phone.ts".into(), 3760)], bytes: 3760, why: None }]);
+        let end2 = phone.step(j.until, &[Input::Ended { job: "j1".into(), device: "phone".into(), epoch: e2, root: String::new(), ending: Ending::Done, files: vec![("show.phone.ts".into(), 3760)], bytes: 3760, why: None }]);
         let done = end2.iter().find_map(|a| match a { Act::Done(f) => Some(f.clone()), _ => None }).expect("phone done");
         assert_eq!(done.parts.len(), 2);
         assert_eq!(done.parts[0].device, "main");
@@ -2630,9 +2739,9 @@ mod tests {
         let phone_acts = phone.step(T0 + 1000, &[Input::Heartbeat { lease: lm.clone(), at: 0, parts: vec![], bytes: 0 }]);
         assert!(phone_acts.iter().any(|x| matches!(x, Act::Stop { job, why: StopWhy::Overruled, .. } if job == "j1")));
         assert!(!main.runs().get("j1").unwrap().stopped);
-        let p1 = main.step(T0 + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e_main, ending: Ending::Done, files: vec![("a.ts".into(), 188)], bytes: 188, why: None }]);
+        let p1 = main.step(T0 + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e_main, root: String::new(), ending: Ending::Done, files: vec![("a.ts".into(), 188)], bytes: 188, why: None }]);
         let part_main = p1.iter().find_map(|x| match x { Act::Part(p) => Some(p.clone()), Act::Done(f) => f.parts.first().cloned(), _ => None }).unwrap();
-        let p2 = phone.step(T0 + 2000, &[Input::Ended { job: "j1".into(), device: "phone".into(), epoch: e_phone, ending: Ending::Asked, files: vec![("b.ts".into(), 376)], bytes: 376, why: None }]);
+        let p2 = phone.step(T0 + 2000, &[Input::Ended { job: "j1".into(), device: "phone".into(), epoch: e_phone, root: String::new(), ending: Ending::Asked, files: vec![("b.ts".into(), 376)], bytes: 376, why: None }]);
         let part_phone = p2.iter().find_map(|x| match x { Act::Part(p) => Some(p.clone()), _ => None }).unwrap();
         let done = main.finished().get("j1").cloned().or_else(|| p1.iter().find_map(|x| match x { Act::Done(f) => Some(f.clone()), _ => None }));
         // main finished as whole before seeing phone's part; the late Part record merges both files and republishes Done.
@@ -2754,7 +2863,7 @@ mod tests {
         assert!(stop.iter().any(|a| matches!(a, Act::Stop { job, .. } if job == "j1")));
         assert!(stop.iter().any(|a| matches!(a, Act::Save { key, value } if key.starts_with("act|") && value["by"]["name"] == "Ann")));
         assert_eq!(c.history().last().unwrap().by.name, "Ann");
-        c.step(T0 + 11_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, ending: Ending::Asked, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
+        c.step(T0 + 11_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, root: String::new(), ending: Ending::Asked, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
         assert_eq!(c.finished().get("j1").unwrap().by.name, "Ann");
         // Another person overrules the stop while the airing is still on: latest action wins and is recorded.
         let back = c.step(T0 + 12_000, &[Input::Control { job: "j1".into(), action: Control::Overrule, by: who("tv", "Bob") }]);
@@ -2799,7 +2908,7 @@ mod tests {
         let full = c.step(T0 + 3000, &[Input::Disk { free: Some(0) }]);
         assert!(full.iter().any(|a| matches!(a, Act::Stop { why: StopWhy::Disk, .. })));
         assert!(full.iter().all(|a| !matches!(a, Act::Save { key, .. } if key.starts_with("delete"))));
-        let ended = c.step(T0 + 4000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, ending: Ending::Full, files: vec![("one.ts".into(), 376)], bytes: 376, why: None }]);
+        let ended = c.step(T0 + 4000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, root: String::new(), ending: Ending::Full, files: vec![("one.ts".into(), 376)], bytes: 376, why: None }]);
         let done = ended.iter().find_map(|a| match a { Act::Done(f) => Some(f.clone()), _ => None }).unwrap();
         assert_eq!(done.state, JobState::Part);
         assert_eq!(done.why.as_deref(), Some("disk"));
@@ -2821,7 +2930,7 @@ mod tests {
         let after = c.step(midnight + 30 * MIN, &[]);
         assert!(has_start(&after, "j1").is_none());
         assert_eq!(c.leases.get("j1").unwrap().epoch, e);
-        let end = c.step(j.until, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, ending: Ending::Done, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
+        let end = c.step(j.until, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, root: String::new(), ending: Ending::Done, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
         assert!(end.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Whole)));
     }
 
@@ -2840,7 +2949,7 @@ mod tests {
         let e = has_start(&first, "j1").unwrap();
         let wake = main.step(T0 + HOUR + 30 * MIN, &[Input::Heartbeat { lease: Lease { job: "j1".into(), holder: "phone".into(), epoch: e + 1, until: None }, at: 0, parts: vec![], bytes: 0 }]);
         assert!(wake.iter().any(|a| matches!(a, Act::Stop { why: StopWhy::Overruled, .. })) || main.runs().get("j1").unwrap().stopped);
-        let ended = main.step(T0 + HOUR + 30 * MIN + 1, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, ending: Ending::Asked, files: vec![("late.ts".into(), 188)], bytes: 188, why: None }]);
+        let ended = main.step(T0 + HOUR + 30 * MIN + 1, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, root: String::new(), ending: Ending::Asked, files: vec![("late.ts".into(), 188)], bytes: 188, why: None }]);
         assert!(ended.iter().any(|a| matches!(a, Act::Part(p) if p.file == "late.ts")));
     }
 
@@ -2851,13 +2960,13 @@ mod tests {
         let start = first.step(T0, &[]);
         let e1 = has_start(&start, "j1").unwrap();
         let lease = first.leases.get("j1").cloned().unwrap();
-        let old_part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: e1, file: "before.ts".into(), bytes: 1000, started: T0, ended: T0 + 5 * MIN, state: PartState::Part, why: Some("restart".into()) };
+        let old_part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: e1, root: String::new(), file: "before.ts".into(), bytes: 1000, started: T0, ended: T0 + 5 * MIN, state: PartState::Part, why: Some("restart".into()) };
         // A new coordinator after a restart at T0 + 10 min recovers the active marker and its part.
         let mut again = ready("main", vec![j.clone()], T0 - HOUR);
         let rec = again.step(T0 + 10 * MIN, &[Input::Recovered { job: "j1".into(), device: "main".into(), lease: Some(lease), parts: vec![old_part.clone()] }]);
         let e2 = has_start(&rec, "j1").expect("new capture after restart");
         assert!(e2 > e1, "restart claims a higher epoch");
-        let end = again.step(T0 + 20 * MIN, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e2, ending: Ending::Asked, files: vec![("after.ts".into(), 2000)], bytes: 2000, why: None }]);
+        let end = again.step(T0 + 20 * MIN, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e2, root: String::new(), ending: Ending::Asked, files: vec![("after.ts".into(), 2000)], bytes: 2000, why: None }]);
         let done = end.iter().find_map(|a| match a { Act::Done(f) => Some(f.clone()), _ => None }).expect("done with both parts");
         assert_eq!(done.parts.len(), 2);
         assert_eq!(done.parts[0].file, "before.ts");
@@ -2980,7 +3089,7 @@ mod tests {
         let e = has_start(&start, "j1").unwrap();
         let stopped = c.step(T0 + 3000, &[Input::Disk { free: Some(0) }]);
         assert!(stopped.iter().any(|a| matches!(a, Act::Stop { why: StopWhy::Disk, .. })));
-        let ended = c.step(T0 + 4000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, ending: Ending::Full, files: vec![("one.ts".into(), 188)], bytes: 188, why: Some("disk".into()) }]);
+        let ended = c.step(T0 + 4000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e, root: String::new(), ending: Ending::Full, files: vec![("one.ts".into(), 188)], bytes: 188, why: Some("disk".into()) }]);
         let done = ended.iter().find_map(|a| match a { Act::Done(f) => Some(f.clone()), _ => None }).unwrap();
         assert_eq!((done.state, done.why.as_deref()), (JobState::Part, Some("disk")));
     }
@@ -3055,7 +3164,7 @@ mod tests {
     #[test]
     fn records_are_applied_rules_and_jobs_before_parts_done_and_controls() {
         let j = job("j1", T0, "src", "one");
-        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, file: "b.ts".into(), bytes: 376, started: T0, ended: T0 + 1000, state: PartState::Whole, why: None };
+        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, root: String::new(), file: "b.ts".into(), bytes: 376, started: T0, ended: T0 + 1000, state: PartState::Whole, why: None };
         let rec = vec![
             ("job|j1".to_string(), serde_json::to_value(&j).unwrap()),
             ("part|j1|phone|1".to_string(), serde_json::to_value(&part).unwrap()),
@@ -3091,7 +3200,7 @@ mod tests {
     fn a_done_record_ends_the_run_and_is_not_overwritten_by_missed_later() {
         let j = job("j1", T0, "src", "one");
         let mut c = ready("main", vec![j.clone()], T0 - HOUR);
-        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, file: "p.ts".into(), bytes: 500, started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None };
+        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, root: String::new(), file: "p.ts".into(), bytes: 500, started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None };
         let f = Finished { job: "j1".into(), title: j.title.clone(), episode: None, at: j.at, end: j.end, device: "phone".into(), state: JobState::Whole, why: None, by: who("phone", "Ann"), parts: vec![part], bytes: 500 };
         c.step(T0 + 10 * MIN, &[Input::Done(f)]);
         assert_eq!(c.runs().get("j1").unwrap().status, Status::Done);
@@ -3110,7 +3219,7 @@ mod tests {
         let over = c.step(T0 + 11_000, &[Input::Control { job: "j1".into(), action: Control::Overrule, by: who("tv", "Bob") }]);
         assert!(over.iter().all(|a| !matches!(a, Act::Done(_))));
         assert!(c.runs().get("j1").unwrap().pending_restart);
-        let ended = c.step(T0 + 12_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e1, ending: Ending::Asked, files: vec![("a.ts".into(), 188)], bytes: 188, why: Some("stopped".into()) }]);
+        let ended = c.step(T0 + 12_000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e1, root: String::new(), ending: Ending::Asked, files: vec![("a.ts".into(), 188)], bytes: 188, why: Some("stopped".into()) }]);
         assert!(ended.iter().all(|a| !matches!(a, Act::Done(_))), "overrule is not finalised as stopped");
         assert!(ended.iter().any(|a| matches!(a, Act::Claim { lease, .. } if lease.epoch > e1)));
         let restarted = has_start(&ended, "j1").or_else(|| has_start(&c.step(T0 + 13_000, &[]), "j1"));
@@ -3140,7 +3249,7 @@ mod tests {
         let j = job("j1", T0, "src", "one");
         let mut c = ready("main", vec![j.clone()], T0 - HOUR);
         let lease = Lease { job: "j1".into(), holder: "main".into(), epoch: 1, until: Some(j.until) };
-        let part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: 1, file: "old.ts".into(), bytes: 188, started: T0, ended: T0 + 10 * MIN, state: PartState::Part, why: Some("restart".into()) };
+        let part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: 1, root: String::new(), file: "old.ts".into(), bytes: 188, started: T0, ended: T0 + 10 * MIN, state: PartState::Part, why: Some("restart".into()) };
         let acts = c.step(j.until + HOUR, &[Input::Recovered { job: "j1".into(), device: "main".into(), lease: Some(lease), parts: vec![part] }]);
         assert!(acts.iter().any(|a| matches!(a, Act::Unmark { job } if job == "j1")));
         assert!(acts.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Part)));
@@ -3364,7 +3473,7 @@ mod tests {
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         let entry = ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me_of(&core), epoch: 1, until: None },
-            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: crate::link::now_ms(),
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: crate::link::now_ms(), files: Vec::new(),
         };
         crate::link::write_kept(&old, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let entries: Vec<ActiveEntry> = crate::recordings_routes::read_active(&core).expect("the old marker is read once");
@@ -3398,7 +3507,7 @@ mod tests {
         std::fs::write(folder.join("Show.ts"), vec![0x47u8; 188]).unwrap();
         machine.write_active(Some(ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: Some(T0 + HOUR) },
-            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: now,
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: now, files: vec!["Show.ts".into()],
         }));
         let started = in_list("Show.ts");
         let second = folder.join("Show.2.ts");
@@ -3406,7 +3515,7 @@ mod tests {
         std::fs::File::options().write(true).open(&second).unwrap()
             .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
         machine.carry(Act::Part(Part {
-            job: "j1".into(), index: 1, device: me.clone(), epoch: 1, file: "Show.2.ts".into(), bytes: 188,
+            job: "j1".into(), index: 1, device: me.clone(), epoch: 1, root: String::new(), file: "Show.2.ts".into(), bytes: 188,
             started: now, ended: now + 1, state: PartState::Whole, why: None,
         }));
         let split = in_list("Show.2.ts");
@@ -3415,7 +3524,7 @@ mod tests {
             job: "d1".into(), title: "Done".into(), at: T0, end: T0 + HOUR, device: me.clone(),
             state: JobState::Whole, why: None, by: who("device-1", "Sam"), bytes: 188,
             parts: vec![Part {
-                job: "d1".into(), index: 1, device: me, epoch: 1, file: "Done.ts".into(), bytes: 188,
+                job: "d1".into(), index: 1, device: me, epoch: 1, root: String::new(), file: "Done.ts".into(), bytes: 188,
                 started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None,
             }],
             ..Default::default()
@@ -3483,7 +3592,7 @@ mod tests {
         let mut c = ready("main", vec![j.clone()], T0 - HOUR);
         let missed = c.step(j.until + 1000, &[]);
         assert!(missed.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Missed)));
-        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, file: "p.ts".into(), bytes: 500, started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None };
+        let part = Part { job: "j1".into(), index: 1, device: "phone".into(), epoch: 1, root: String::new(), file: "p.ts".into(), bytes: 500, started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None };
         let whole = Finished { job: "j1".into(), title: j.title.clone(), episode: None, at: j.at, end: j.end, device: "phone".into(), state: JobState::Whole, why: None, by: who("phone", "Ann"), parts: vec![part], bytes: 500 };
         c.step(j.until + 2000, &[Input::Done(whole)]);
         let f = c.finished().get("j1").unwrap();
@@ -3560,8 +3669,8 @@ mod tests {
         assert!(c.jobs.contains_key(&jid), "the overruled job stays planned through the refresh");
         assert_eq!(c.runs().get(&jid).unwrap().capture_epoch, Some(epoch));
         assert!(refresh.iter().all(|a| !matches!(a, Act::Done(f) if f.state == JobState::Missed)));
-        let ended = c.step(T0 + 10 * MIN, &[Input::Ended { job: jid.clone(), device: "main".into(), epoch, ending: Ending::Done, files: vec![("a.ts".into(), 188)], bytes: 188, why: None }]);
-        assert!(ended.iter().any(|a| matches!(a, Act::Done(f) if f.job == jid && f.state == JobState::Whole)));
+        let ended = c.step(T0 + 10 * MIN, &[Input::Ended { job: jid.clone(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files: vec![("a.ts".into(), 188)], bytes: 188, why: None }]);
+        assert!(ended.iter().any(|a| matches!(a, Act::Done(f) if f.job == jid && f.state == JobState::Part)), "ending before the programme is over is partial");
     }
 
     #[test]
@@ -3583,7 +3692,7 @@ mod tests {
         assert!(removed.iter().any(|a| matches!(a, Act::Stop { job, epoch: e, why: StopWhy::Removed } if job == &jid && *e == epoch)));
         assert!(!c.jobs.contains_key(&jid));
         assert_eq!(c.runs().get(&jid).unwrap().capture_epoch, Some(epoch), "kept until Ended finalizes it");
-        let ended = c.step(job.from + 2000, &[Input::Ended { job: jid.clone(), device: "main".into(), epoch, ending: Ending::Asked, files: vec![("p.ts".into(), 188)], bytes: 188, why: Some("removed".into()) }]);
+        let ended = c.step(job.from + 2000, &[Input::Ended { job: jid.clone(), device: "main".into(), epoch, root: String::new(), ending: Ending::Asked, files: vec![("p.ts".into(), 188)], bytes: 188, why: Some("removed".into()) }]);
         assert!(ended.iter().any(|a| matches!(a, Act::Unmark { job } if job == &jid)));
         assert!(ended.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Part && f.why.as_deref() == Some("removed"))));
     }
@@ -3599,10 +3708,10 @@ mod tests {
         assert_eq!(done.why.as_deref(), Some("restart"));
         assert!(acts.iter().any(|a| matches!(a, Act::Unmark { job } if job == "j1")));
         let mut c2 = ready("main", vec![j.clone()], T0 - HOUR);
-        let old_part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: 1, file: "a.ts".into(), bytes: 188, started: T0, ended: T0 + 1000, state: PartState::Whole, why: None };
+        let old_part = Part { job: "j1".into(), index: 1, device: "main".into(), epoch: 1, root: String::new(), file: "a.ts".into(), bytes: 188, started: T0, ended: T0 + 1000, state: PartState::Whole, why: None };
         let old = Finished { job: "j1".into(), title: j.title.clone(), episode: None, at: j.at, end: j.end, device: "main".into(), state: JobState::Whole, why: None, by: who("main", "Sam"), parts: vec![old_part], bytes: 188 };
         c2.step(j.until + 100, &[Input::Done(old)]);
-        let new_part = Part { job: "j1".into(), index: 0, device: "main".into(), epoch: 1, file: "b.ts".into(), bytes: 376, started: T0, ended: T0 + 2000, state: PartState::Part, why: Some("restart".into()) };
+        let new_part = Part { job: "j1".into(), index: 0, device: "main".into(), epoch: 1, root: String::new(), file: "b.ts".into(), bytes: 376, started: T0, ended: T0 + 2000, state: PartState::Part, why: Some("restart".into()) };
         c2.step(j.until + HOUR, &[Input::Recovered { job: "j1".into(), device: "main".into(), lease: Some(lease), parts: vec![new_part] }]);
         let f = c2.finished().get("j1").unwrap();
         assert_eq!(f.state, JobState::Whole, "a stale active marker cannot downgrade a whole recording");
@@ -3649,4 +3758,94 @@ mod tests {
         assert!(purge.iter().filter(|a| matches!(a, Act::Remove { .. })).count() >= 2);
         assert!(c.asks().is_empty() && c.following().is_empty());
     }
+    #[test]
+    fn recovery_repairs_and_adopts_only_the_exact_files_the_capture_recorded() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-recover-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        let good = folder.join("Show.ts");
+        let other = folder.join("Show-other.ts");
+        std::fs::write(&good, vec![0x47u8; 376]).unwrap();
+        std::fs::write(&other, vec![0x47u8; 5]).unwrap();
+        let me = me_of(&core);
+        let e = ActiveEntry {
+            job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: None },
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: vec!["Show.ts".into()],
+        };
+        let parts = recover_files(&core, &me, &e, T0 + 1000);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].file, "Show.ts");
+        assert_eq!(std::fs::metadata(&other).unwrap().len(), 5, "an unrelated file sharing the name prefix was repaired");
+        let legacy = ActiveEntry { files: Vec::new(), ..e };
+        assert!(recover_files(&core, &me, &legacy, T0 + 1000).is_empty(), "a marker without an exact file list adopted a file");
+        assert_eq!(std::fs::metadata(&other).unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_capture_is_part_even_when_its_file_closed_cleanly() {
+        let j = job("j1", T0, "src", "one");
+        let mut c = ready("main", vec![j.clone()], T0 - HOUR);
+        let start = c.step(T0 + 30 * MIN, &[]);
+        let epoch = has_start(&start, "j1").expect("capture starts late");
+        let ended = c.step(j.until, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files: vec![("late.ts".into(), 188)], bytes: 188, why: None }]);
+        let f = c.finished().get("j1").expect("finished");
+        assert_eq!(f.state, JobState::Part, "a late capture was labelled whole");
+        assert_eq!(f.why.as_deref(), Some("incomplete"));
+        assert!(ended.iter().any(|a| matches!(a, Act::Done(d) if d.job == "j1")));
+    }
+
+    #[test]
+    fn a_changed_programme_end_moves_an_active_captures_stop_deadline() {
+        let j = job("j1", T0, "src", "one");
+        let mut c = ready("main", vec![j.clone()], T0 - HOUR);
+        let start = c.step(T0, &[]);
+        assert!(has_start(&start, "j1").is_some());
+        assert_eq!(c.runs().get("j1").unwrap().stop_at, j.until);
+        let mut longer = j.clone();
+        longer.end += 30 * MIN;
+        longer.until += 30 * MIN;
+        c.step(T0 + 1000, &[Input::Jobs(vec![longer.clone()])]);
+        assert_eq!(c.runs().get("j1").unwrap().stop_at, longer.until, "the active capture kept its old stop deadline");
+    }
+
+    #[test]
+    fn a_capture_that_ends_early_reports_ended_without_a_stop_request() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-early-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let serving = std::thread::spawn(move || {
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::empty(403));
+            }
+        });
+        let cap = capture::start(&format!("http://127.0.0.1:{port}/live.ts"), &[], &dir, "show", || false, |_| {});
+        let finished = Arc::new(AtomicBool::new(false));
+        watch_capture(cap, Arc::new(Mutex::new(None)), finished.clone(), "j1".into(), "main".into(), 1, String::new(), dir.clone());
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut got = None;
+        while Instant::now() < until {
+            for input in drain_events() {
+                if let Input::Ended { job, ending, .. } = input {
+                    got = Some((job, ending));
+                }
+            }
+            if got.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(got, Some(("j1".into(), Ending::Refused)), "an early worker exit did not reach the coordinator without stop");
+        let _ = serving.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -669,13 +669,13 @@ impl State {
         }
     }
 
-    /// Sends one recording action (`stop`, `keep`, `record`, `cancel`, `send`, `remove`, `replay`) for a job. The
+    /// Sends one recording action (`stop`, `keep`, `record`, `cancel`, `send`, `remove`) for a job. The
     /// actor is core's connection's, never a body field; a warning is the screen's gate, not an authorization.
     pub(crate) fn record_act(&mut self, job: &str, action: &str, to: Option<&str>) {
         let (id, act) = (job.to_string(), action.to_string());
         if self.rec.made_up {
             self.rec.ask = None;
-            let verb = match action { "keep" => "Stopped", "cancel" => "Cancelled", "stop" => "Stopped", "remove" => "Removed", "send" => "Sent", "replay" => "Replay queued", _ => "Kept recording" };
+            let verb = match action { "keep" => "Stopped", "cancel" => "Cancelled", "stop" => "Stopped", "remove" => "Removed", "send" => "Sent", _ => "Kept recording" };
             if matches!(action, "stop" | "keep" | "cancel" | "remove") {
                 self.rec.last.insert(id.clone(), stopped_line(verb, &Who { device: "me".into(), name: "Living room TV".into(), profile: "main".into() }, Some("Alice"), crate::net::wall_ms()));
             }
@@ -700,7 +700,7 @@ impl State {
                 if matches!(act, "keep" | "record" | "stop" | "cancel") { self.rec.answer_clash(id, act); changed = true; }
                 if let Some(w) = v.get("by").and_then(|b| serde_json::from_value::<Who>(b.clone()).ok()) {
                     let profile = self.profiles.iter().find(|p| p.id == w.profile).map(|p| p.name.clone());
-                    let verb = match act { "keep" | "stop" | "cancel" => "Stopped", "remove" => "Removed", "send" => "Sent", "replay" => "Replay queued", _ => "Kept recording" };
+                    let verb = match act { "keep" | "stop" | "cancel" => "Stopped", "remove" => "Removed", "send" => "Sent", _ => "Kept recording" };
                     if !matches!(act, "record" | "send") {
                         let line = stopped_line(verb, &w, profile.as_deref(), now);
                         if self.rec.last.get(id) != Some(&line) { self.rec.last.insert(id.to_string(), line); changed = true; }
@@ -728,7 +728,7 @@ impl State {
         }
     }
 
-    /// Opens a warning for an action, unless this action goes straight away (`record`, `send`, `replay`).
+    /// Opens a warning for an action, unless this action goes straight away (`record`, `send`).
     pub(crate) fn record_ask(&mut self, job: &str, action: &str, title: &str, warning: String, confirm: &'static str, to: Option<String>) {
         self.rec.ask = Some(Ask { job: job.to_string(), action: action.to_string(), title: title.to_string(), warning, confirm, to });
     }

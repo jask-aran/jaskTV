@@ -1901,7 +1901,7 @@ impl Core {
                 } else {
                     match self
                         .api
-                        .handle(self, &rest, &query, (!body.is_empty()).then_some(&body[..]))
+                        .handle_method(self, request.method(), &rest, &query, (!body.is_empty()).then_some(&body[..]))
                     {
                         Some((code, v)) => cors(json_response(v).with_status_code(code)),
                         None => cors(Response::from_string("no such API").with_status_code(404)),

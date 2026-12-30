@@ -181,10 +181,6 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
         acts = acts.child(button("rec-stop", "Stop", move |s, _| s.record_ask(&j, stop_action, &t, warn.clone(), "Stop recording", None)));
     } else if let Some(d) = done {
         let last = s.rec.last.get(job);
-        if d.state != "whole" || d.why.is_some() {
-            let j = job.to_string();
-            acts = acts.child(button("rec-replay", "Try replay", move |s, _| s.record_act(&j, "replay", None)));
-        }
         let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
         let warn = format!("Remove {} from {}? The recorded file is deleted and cannot be brought back.", t, s.rec.device_name(&dev));
         acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));
@@ -612,12 +608,9 @@ mod tests {
         assert!(text(&rt, "Part recorded") && text(&rt, "Ran out of space") && text(&rt, "Stopped by Alice"));
         press(&mut rt, "rec-done-1");
         frames(&mut rt, 6);
-        for k in ["rec-replay", "rec-remove"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        assert!(rt.presented("rec-remove").is_some(), "rec-remove");
+        assert!(rt.presented("rec-replay").is_none(), "Try replay is hidden until core supports the action");
         assert!(rt.presented("rec-send").is_none(), "sending is not offered while core refuses it");
-        // Try replay is a plain action for a partial recording; core answers whether it can be fetched again.
-        press(&mut rt, "rec-replay");
-        frames(&mut rt, 6);
-        assert!(rt.state.rec.note.as_deref().is_some_and(|n| n.contains("Replay")), "the replay ask is acknowledged: {:?}", rt.state.rec.note);
         // Remove asks its warning first, then confirming marks the line and clears the ask.
         press(&mut rt, "rec-remove");
         frames(&mut rt, 6);

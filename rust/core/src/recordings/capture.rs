@@ -161,6 +161,7 @@ impl Shared {
 }
 
 /// A recording in progress.
+#[derive(Clone)]
 pub struct Capture {
     shared: Arc<Shared>,
 }
@@ -274,6 +275,7 @@ type Make = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Store>> + Send>;
 /// The files of one recording: made with a name nobody has, written in whole units, cut back to a mark when a part fails.
 struct Out {
     make: Make,
+    on_file: Box<dyn FnMut(&Path) + Send>,
     shared: Arc<Shared>,
     dir: PathBuf,
     name: String,
@@ -288,8 +290,8 @@ struct Out {
 }
 
 impl Out {
-    fn new(dir: &Path, name: &str, make: Make, shared: Arc<Shared>) -> Out {
-        Out { make, shared, dir: dir.to_path_buf(), name: name.to_string(), k: 0, index: 0, file_bytes: 0, bytes: 0, media: 0, mark_media: 0 }
+    fn new(dir: &Path, name: &str, make: Make, on_file: Box<dyn FnMut(&Path) + Send>, shared: Arc<Shared>) -> Out {
+        Out { make, on_file, shared, dir: dir.to_path_buf(), name: name.to_string(), k: 0, index: 0, file_bytes: 0, bytes: 0, media: 0, mark_media: 0 }
     }
 
     /// A new file that did not exist: "name.ext", else "name (2).ext" and so on; later files "name.2.ext".
@@ -300,6 +302,7 @@ impl Out {
             let path = self.dir.join(file);
             match (self.make)(&path) {
                 Ok(store) => {
+                    (self.on_file)(&path);
                     self.k = k;
                     return Ok((path, store));
                 }
@@ -607,6 +610,19 @@ pub fn start(
     start_with(url, headers, to, name, until, on, |path| open_file(path))
 }
 
+/// Like [start], calling `on_file` as soon as each new file has been exclusively created.
+pub fn start_tracked(
+    url: &str,
+    headers: &[(String, String)],
+    to: &Path,
+    name: &str,
+    until: impl Fn() -> bool + Send + 'static,
+    on: impl Fn(Progress) + Send + 'static,
+    on_file: impl Fn(&Path) + Send + 'static,
+) -> Capture {
+    start_with_files(url, headers, to, name, until, on, |path| open_file(path), on_file)
+}
+
 fn start_with<F>(
     url: &str,
     headers: &[(String, String)],
@@ -618,6 +634,23 @@ fn start_with<F>(
 ) -> Capture
 where
     F: FnMut(&Path) -> io::Result<Box<dyn Store>> + Send + 'static,
+{
+    start_with_files(url, headers, to, name, until, on, make, |_| {})
+}
+
+fn start_with_files<F, G>(
+    url: &str,
+    headers: &[(String, String)],
+    to: &Path,
+    name: &str,
+    until: impl Fn() -> bool + Send + 'static,
+    on: impl Fn(Progress) + Send + 'static,
+    make: F,
+    on_file: G,
+) -> Capture
+where
+    F: FnMut(&Path) -> io::Result<Box<dyn Store>> + Send + 'static,
+    G: Fn(&Path) + Send + 'static,
 {
     let shared = Shared::new(to.join(format!("{name}.ts")));
     let url = url.to_string();
@@ -634,6 +667,7 @@ where
         // Redirects are followed by hand so that the caller's headers never go to another host.
         let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
         let make: Make = Box::new(make);
+        let on_file: Box<dyn FnMut(&Path) + Send> = Box::new(on_file);
         let mut rec = Recorder {
             home: host_of(&url),
             url: url.clone(),
@@ -642,7 +676,7 @@ where
             shared: thread_shared,
             until: Box::new(until),
             on: Box::new(on),
-            out: Out::new(&dir, &name, make, out_shared),
+            out: Out::new(&dir, &name, make, on_file, out_shared),
             kind,
             pl: Playlist { url, ..Default::default() },
             shown: None,
