@@ -19,8 +19,6 @@ fi
 node tools/site-seasons.mjs || echo "the seasons are as they were: this PC's server didn't answer" >&2
 rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --exclude server --exclude check.js site/ "$out/site/"
 cp site/_headers "$out/"
-# The site as it was before 2026-12-30, at /legacy to compare with: a copy of what was live, kept out of the repository.
-if [ -d .local/site-legacy ]; then rsync -a --exclude index.html .local/site-legacy/ "$out/site/legacy/"; cp .local/site-legacy/index.html "$out/legacy.html"; fi
 # The apps to download from here, in pieces: Cloudflare takes no file over 25 MiB. They're kept in .local/site-get.
 for name in $(grep -oE '/site/get/[A-Za-z0-9_-]+\.zip' site/index.html | sort -u | xargs -n1 basename); do
   [ -f ".local/site-get/$name" ] || { echo "the page offers $name, which isn't in .local/site-get" >&2; exit 1; }

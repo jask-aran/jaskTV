@@ -50,7 +50,7 @@ export default {
     // Short enough to type with a TV's remote.
     if (url.pathname === "/app") return Response.redirect(`${url.origin}/site/get/zedTV-tv.apk`, 302);
     if (/^\/site\/get\/[\w-]+\.(zip|apk)$/.test(url.pathname)) return whole(request, env, url);
-    if (/^\/site\/(legacy\/)?app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
+    if (/^\/site\/app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });
     if (!/^i\/(espn\/)?(teamlogos|leaguelogos)\/[\w./-]+\.png$/.test(path) || path.includes("..")) return new Response("", { status: 404 });
