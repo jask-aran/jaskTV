@@ -1312,6 +1312,28 @@ fn tidy_parts(parts: &mut Vec<Part>) {
 
 // ---- The thin runner ----------------------------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! { static RECORD_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Copies the account's recording records only when they differ from `last`; a wake where they are unchanged copies none.
+fn refresh_records(link: &crate::link::Link, last: &mut Option<Vec<(String, Value)>>) -> bool {
+    link.synced(|s| {
+        let mut now: Vec<(&str, &Value)> = s.shared.iter().filter(|((c, _), _)| c == "rec").map(|((_, k), v)| (k.as_str(), v)).collect();
+        now.sort_by(|a, b| a.0.cmp(b.0));
+        if last.as_ref().is_some_and(|last| last.len() == now.len() && now.iter().zip(last.iter()).all(|(n, old)| n.0 == old.0.as_str() && *n.1 == old.1)) {
+            return false;
+        }
+        let mut fresh = Vec::with_capacity(now.len());
+        for (key, value) in now {
+            #[cfg(test)]
+            RECORD_COPIES.with(|c| c.set(c.get() + 1));
+            fresh.push((key.to_owned(), value.clone()));
+        }
+        *last = Some(fresh);
+        true
+    })
+}
+
 static EVENTS: OnceLock<(Mutex<Vec<Input>>, Condvar)> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -1443,7 +1465,7 @@ fn run_loop(core: Arc<crate::Core>) {
         }
     }
     let mut machine = Machine { core, me, coord, captures: HashMap::new(), active_path };
-    let mut last_recs = String::new();
+    let mut last_recs: Option<Vec<(String, Value)>> = None;
     let mut last_use = i64::MIN / 2;
     loop {
         let now = crate::link::now_ms();
@@ -1483,53 +1505,42 @@ struct ActiveEntry {
 impl Machine {
     fn active_folder(&self) -> PathBuf { folder_of(&self.core) }
 
-    fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut String) {
-        let rec: Vec<(String, Value)> = self.core.link.synced(|s| {
-            let mut all: Vec<(String, Value)> = s
-                .shared
-                .iter()
-                .filter(|((c, _), _)| c == "rec")
-                .map(|((_, k), v)| (k.clone(), v.clone()))
-                .collect();
-            all.sort_by(|a, b| a.0.cmp(&b.0));
-            all
-        });
-        let stamp = serde_json::to_string(&rec).unwrap_or_default();
-        if stamp == *last {
+    fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut Option<Vec<(String, Value)>>) {
+        if !refresh_records(&self.core.link, last) {
             return;
         }
-        *last = stamp;
+        let last = last.as_ref().map(Vec::as_slice).unwrap_or_default();
         let mut fleet = Fleet::default();
         let mut rules = Vec::new();
         let mut airings = Vec::new();
         let mut done = Vec::new();
         let mut jobs = Vec::new();
-        for (key, value) in rec {
-            if key == "fleet" {
-                if let Ok(f) = serde_json::from_value::<Fleet>(value) {
+        for (key, value) in last {
+            if key.as_str() == "fleet" {
+                if let Ok(f) = serde_json::from_value::<Fleet>(value.clone()) {
                     fleet = f;
                 }
-            } else if key == "airings" {
-                if let Ok(a) = serde_json::from_value::<Vec<Airing>>(value) {
+            } else if key.as_str() == "airings" {
+                if let Ok(a) = serde_json::from_value::<Vec<Airing>>(value.clone()) {
                     airings = a;
                 }
             } else if key.starts_with("rule|") {
-                if let Ok(r) = serde_json::from_value::<Rule>(value) {
+                if let Ok(r) = serde_json::from_value::<Rule>(value.clone()) {
                     rules.push(r);
                 }
             } else if key.starts_with("job|") {
-                if let Ok(j) = serde_json::from_value::<Job>(value) {
+                if let Ok(j) = serde_json::from_value::<Job>(value.clone()) {
                     jobs.push(j);
                 }
             } else if key.starts_with("done|") {
                 if let Ok(d) = serde_json::from_value::<Done>(value.clone()) {
                     done.push(d);
                 }
-                if let Ok(f) = serde_json::from_value::<Finished>(value) {
+                if let Ok(f) = serde_json::from_value::<Finished>(value.clone()) {
                     inputs.push(Input::Done(f));
                 }
             } else if key.starts_with("lease|") {
-                if let Ok(l) = serde_json::from_value::<Lease>(value) {
+                if let Ok(l) = serde_json::from_value::<Lease>(value.clone()) {
                     inputs.push(Input::Lease(l));
                 }
             } else if key.starts_with("hb|") {
@@ -1545,7 +1556,7 @@ impl Machine {
                     #[serde(default)]
                     bytes: u64,
                 }
-                if let Ok(b) = serde_json::from_value::<Beat>(value) {
+                if let Ok(b) = serde_json::from_value::<Beat>(value.clone()) {
                     inputs.push(Input::Heartbeat {
                         lease: Lease { job: b.job, holder: b.holder, epoch: b.epoch, until: None },
                         at: b.at,
@@ -1554,7 +1565,7 @@ impl Machine {
                     });
                 }
             } else if key.starts_with("part|") {
-                if let Ok(p) = serde_json::from_value::<Part>(value) {
+                if let Ok(p) = serde_json::from_value::<Part>(value.clone()) {
                     inputs.push(Input::Part(p));
                 }
             }
@@ -2204,5 +2215,32 @@ mod tests {
         assert!(matches!(&queued[0], Input::Progress { job, epoch: 3, bytes: 100 } if job.as_str() == "burst-a"), "{queued:?}");
         assert!(matches!(&queued[1], Input::Wake), "{queued:?}");
         assert!(matches!(&queued[2], Input::Progress { job, epoch: 4, bytes: 7 } if job.as_str() == "burst-a"), "{queued:?}");
+    }
+
+    #[test]
+    fn an_unchanged_wake_copies_no_recording_records_but_a_change_copies_them_once() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-records-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        link.keep("rec", "rule|r1", Some(serde_json::json!({ "id": "r1" })));
+        let mut last = None;
+        RECORD_COPIES.with(|c| c.set(0));
+        assert!(refresh_records(&link, &mut last));
+        assert_eq!(RECORD_COPIES.with(|c| c.get()), 1, "the first read copies the records");
+        RECORD_COPIES.with(|c| c.set(0));
+        assert!(!refresh_records(&link, &mut last), "nothing changed");
+        assert_eq!(RECORD_COPIES.with(|c| c.get()), 0, "an unchanged wake copied records again");
+        assert_eq!(last.as_ref().map(Vec::len), Some(1));
+        link.keep("rec", "hb|j1", Some(serde_json::json!({ "job": "j1" })));
+        RECORD_COPIES.with(|c| c.set(0));
+        assert!(refresh_records(&link, &mut last));
+        assert_eq!(RECORD_COPIES.with(|c| c.get()), 2, "a changed set copies each record once");
+        assert_eq!(last.as_ref().unwrap().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["hb|j1", "rule|r1"]);
+        link.keep("rec", "hb|j1", Some(serde_json::json!({ "job": "j1", "bytes": 9 })));
+        RECORD_COPIES.with(|c| c.set(0));
+        assert!(refresh_records(&link, &mut last), "a changed record is noticed");
+        assert_eq!(RECORD_COPIES.with(|c| c.get()), 2);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
