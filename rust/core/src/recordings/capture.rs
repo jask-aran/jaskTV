@@ -7,7 +7,6 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How often what was written is flushed to the disk.
@@ -20,6 +19,8 @@ const PLAYLIST_MOST: usize = 4 << 20;
 pub enum End {
     /// Someone asked it to stop.
     Asked,
+    /// The playlist ended and every part was written.
+    Done,
     /// The source or the disk failed in a way retrying won't mend.
     Lost(String),
     /// The disk filled up; what was written before is kept whole.
@@ -44,22 +45,38 @@ pub struct Progress {
     pub state: State,
 }
 
+struct View {
+    paths: Vec<PathBuf>,
+    bytes: u64,
+}
+
 struct Shared {
     stop: AtomicBool,
     wait: Mutex<()>,
     wake: Condvar,
+    state: Mutex<View>,
+    done: Mutex<Option<(End, Vec<PathBuf>, u64)>>,
+    done_cv: Condvar,
+    detached: AtomicBool,
 }
 
 impl Shared {
-    fn new() -> Arc<Self> {
-        Arc::new(Shared { stop: AtomicBool::new(false), wait: Mutex::new(()), wake: Condvar::new() })
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
+            state: Mutex::new(View { paths: vec![path], bytes: 0 }),
+            done: Mutex::new(None),
+            done_cv: Condvar::new(),
+            detached: AtomicBool::new(false),
+        })
     }
 }
 
 /// A recording in progress.
 pub struct Capture {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<(End, PathBuf, u64)>>,
 }
 
 impl Capture {
@@ -67,13 +84,40 @@ impl Capture {
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
+        self.shared.done_cv.notify_all();
     }
 
-    /// Wait for the recording thread: how it ended, where the file is and how many whole bytes it holds.
-    pub fn wait(mut self) -> (End, PathBuf, u64) {
-        match self.thread.take().and_then(|h| h.join().ok()) {
-            Some(done) => done,
-            None => (End::Lost("The recording stopped unexpectedly.".into()), PathBuf::new(), 0),
+    /// Wait for the recording: how it ended, every file it made and how many whole bytes they hold. After stop() it
+    /// gives up waiting on a thread that is only sitting in a read: stopped writing is blocked under the same lock as
+    /// the snapshot, and the detached thread drops anything it reads afterwards.
+    pub fn wait(self) -> (End, Vec<PathBuf>, u64) {
+        let shared = self.shared;
+        let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = done.take() {
+                return result;
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                loop {
+                    if let Some(result) = done.take() {
+                        return result;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = shared.done_cv.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner());
+                    done = guard;
+                }
+                let view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let paths = view.paths.clone();
+                let bytes = view.bytes;
+                shared.detached.store(true, Ordering::SeqCst);
+                return (End::Asked, paths, bytes);
+            }
+            let (guard, _) = shared.done_cv.wait_timeout(done, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            done = guard;
         }
     }
 }
@@ -95,31 +139,43 @@ impl Store for File {
     }
 }
 
-type Make = Box<dyn FnOnce(&Path) -> io::Result<Box<dyn Store>> + Send>;
+type Make = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Store>> + Send>;
 
 enum WriteFail {
     Full,
     Lost,
+    Asked,
 }
 
 struct Out {
-    make: Option<Make>,
+    make: Make,
     store: Option<Box<dyn Store>>,
+    shared: Arc<Shared>,
     dir: PathBuf,
     name: String,
     path: PathBuf,
+    ext: Option<String>,
+    index: u32,
+    paths: Vec<PathBuf>,
+    file_bytes: u64,
     bytes: u64,
     synced: Instant,
 }
 
 impl Out {
-    fn new(dir: &Path, name: &str, make: Make) -> Out {
+    fn new(dir: &Path, name: &str, make: Make, shared: Arc<Shared>) -> Out {
+        let path = dir.join(format!("{name}.ts"));
         Out {
-            make: Some(make),
+            make,
             store: None,
+            shared,
             dir: dir.to_path_buf(),
             name: name.to_string(),
-            path: dir.join(format!("{name}.ts")),
+            path: path.clone(),
+            ext: None,
+            index: 0,
+            paths: vec![path],
+            file_bytes: 0,
             bytes: 0,
             synced: Instant::now(),
         }
@@ -129,15 +185,23 @@ impl Out {
         if self.store.is_some() {
             return Ok(());
         }
+        let shared = self.shared.clone();
+        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stop.load(Ordering::Acquire) {
+            return Err(WriteFail::Asked);
+        }
         let path = self.dir.join(format!("{}.{ext}", self.name));
         self.path = path.clone();
-        let Some(make) = self.make.take() else {
-            return Err(WriteFail::Lost);
-        };
-        match make(&path) {
+        self.paths = vec![path.clone()];
+        self.index = 1;
+        view.paths = self.paths.clone();
+        match (self.make)(&path) {
             Ok(store) => {
                 self.store = Some(store);
+                self.ext = Some(ext.to_string());
+                self.file_bytes = 0;
                 self.bytes = 0;
+                view.bytes = 0;
                 self.synced = Instant::now();
                 Ok(())
             }
@@ -145,33 +209,83 @@ impl Out {
         }
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), WriteFail> {
-        let mark = self.bytes;
+    fn rotate(&mut self, ext: &str) -> Result<(), WriteFail> {
+        let shared = self.shared.clone();
+        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stop.load(Ordering::Acquire) {
+            return Err(WriteFail::Asked);
+        }
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.sync();
+        }
+        self.store = None;
+        let index = self.index.max(1) + 1;
+        let path = self.dir.join(format!("{}.{}.{}", self.name, index, ext));
+        match (self.make)(&path) {
+            Ok(store) => {
+                self.index = index;
+                self.path = path.clone();
+                self.paths.push(path);
+                view.paths = self.paths.clone();
+                self.store = Some(store);
+                self.ext = Some(ext.to_string());
+                self.file_bytes = 0;
+                self.synced = Instant::now();
+                Ok(())
+            }
+            Err(e) => Err(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost }),
+        }
+    }
+
+    fn write_units(&mut self, data: &[u8], unit: usize) -> Result<(), WriteFail> {
+        let shared = self.shared.clone();
+        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stop.load(Ordering::Acquire) {
+            return Err(WriteFail::Asked);
+        }
+        let mark_file = self.file_bytes;
+        let mark_total = self.bytes;
         let Some(store) = self.store.as_mut() else {
             return Err(WriteFail::Lost);
         };
-        match store.write_all(data) {
-            Ok(()) => {
-                self.bytes += data.len() as u64;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = store.cut(mark);
-                self.bytes = mark;
-                Err(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost })
+        let mut done = 0usize;
+        let mut failed = None;
+        while done < data.len() {
+            match store.write(&data[done..]) {
+                Ok(0) => {
+                    failed = Some(WriteFail::Lost);
+                    break;
+                }
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    failed = Some(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost });
+                    break;
+                }
             }
         }
-    }
-
-    fn cut(&mut self, mark: u64) -> Result<(), WriteFail> {
-        if let Some(store) = self.store.as_mut() {
-            store.cut(mark).map_err(|e| if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost })?;
+        if let Some(fail) = failed {
+            let keep = if unit > 0 { (done / unit) * unit } else { 0 };
+            let keep_len = mark_file + keep as u64;
+            let _ = store.cut(keep_len);
+            self.file_bytes = keep_len;
+            self.bytes = mark_total + keep as u64;
+            view.bytes = self.bytes;
+            Err(fail)
+        } else {
+            self.file_bytes = mark_file + data.len() as u64;
+            self.bytes = mark_total + data.len() as u64;
+            view.bytes = self.bytes;
+            Ok(())
         }
-        self.bytes = mark;
-        Ok(())
     }
 
     fn sync(&mut self) -> Result<(), WriteFail> {
+        let shared = self.shared.clone();
+        let _view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stop.load(Ordering::Acquire) {
+            return Err(WriteFail::Asked);
+        }
         if let Some(store) = self.store.as_mut() {
             store.sync().map_err(|e| if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost })?;
         }
@@ -180,6 +294,11 @@ impl Out {
     }
 
     fn sync_now(&mut self) {
+        let shared = self.shared.clone();
+        let _view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.detached.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(store) = self.store.as_mut() {
             let _ = store.sync();
         }
@@ -240,6 +359,12 @@ enum Step {
     Wait(Duration),
 }
 
+enum PartErr {
+    Missing(u16),
+    Again,
+    Stop(End),
+}
+
 struct Recorder {
     url: String,
     headers: Vec<(String, String)>,
@@ -251,6 +376,9 @@ struct Recorder {
     kind: Kind,
     hls: Hls,
     shown: Option<State>,
+    missing: u32,
+    part_fails: u32,
+    missing_part: Option<String>,
 }
 
 fn open_file(path: &Path) -> io::Result<Box<dyn Store>> {
@@ -281,38 +409,54 @@ fn start_with<F>(
     make: F,
 ) -> Capture
 where
-    F: FnOnce(&Path) -> io::Result<Box<dyn Store>> + Send + 'static,
+    F: FnMut(&Path) -> io::Result<Box<dyn Store>> + Send + 'static,
 {
-    let shared = Shared::new();
+    let initial = to.join(format!("{name}.ts"));
+    let shared = Shared::new(initial.clone());
     let url = url.to_string();
     let headers = headers.to_vec();
     let dir = to.to_path_buf();
     let name = name.to_string();
-    let worker = shared.clone();
+    let thread_shared = shared.clone();
+    let out_shared = shared.clone();
     let mut kind = Kind::Auto;
     if url.split('?').next().is_some_and(|p| p.to_ascii_lowercase().ends_with(".m3u8")) {
         kind = Kind::Hls;
     }
-    let thread = std::thread::Builder::new().name("jasktv-capture".into()).spawn(move || {
-        let agent = ureq::AgentBuilder::new().redirects(5).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(2)).build();
+    let spawned = std::thread::Builder::new().name("jasktv-capture".into()).spawn(move || {
+        let agent = ureq::AgentBuilder::new().redirects(5).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
         let make: Make = Box::new(make);
         let mut rec = Recorder {
             url: url.clone(),
             headers,
             agent,
-            shared: worker,
+            shared: thread_shared,
             until: Box::new(until),
             on: Box::new(on),
-            out: Out::new(&dir, &name, make),
+            out: Out::new(&dir, &name, make, out_shared),
             kind,
             hls: Hls { url, ..Default::default() },
             shown: None,
+            missing: 0,
+            part_fails: 0,
+            missing_part: None,
         };
         let end = rec.run();
-        rec.out.sync_now();
-        (end, rec.out.path.clone(), rec.out.bytes)
-    }).ok();
-    Capture { shared, thread }
+        if !rec.shared.detached.load(Ordering::Acquire) {
+            rec.out.sync_now();
+        }
+        let result = (end, rec.out.paths.clone(), rec.out.bytes);
+        if let Ok(mut done) = rec.shared.done.lock() {
+            *done = Some(result);
+        }
+        rec.shared.done_cv.notify_all();
+    });
+    if spawned.is_err() {
+        if let Ok(mut done) = shared.done.lock() {
+            *done = Some((End::Lost("The recorder couldn't start.".into()), vec![initial], 0));
+        }
+    }
+    Capture { shared }
 }
 
 impl Recorder {
@@ -346,14 +490,25 @@ impl Recorder {
         match fail {
             WriteFail::Full => End::Full,
             WriteFail::Lost => End::Lost("The recording couldn't be written.".into()),
+            WriteFail::Asked => End::Asked,
         }
     }
 
-    fn fail(&self, fail: Fail) -> Step {
+    fn fail(&mut self, fail: Fail) -> Step {
         match fail {
             Fail::Status(code) if busy(code) => {
                 if self.out.bytes == 0 {
                     Step::Stop(End::Refused(code))
+                } else {
+                    Step::Again
+                }
+            }
+            Fail::Status(_) if self.out.bytes > 0 => Step::Again,
+            Fail::Status(code) if (500..=599).contains(&code) => Step::Again,
+            Fail::Status(code) if code == 404 || code == 410 => {
+                self.missing = self.missing.saturating_add(1);
+                if self.missing >= 3 {
+                    Step::Stop(End::Lost(format!("The source answered with HTTP {code}.")))
                 } else {
                     Step::Again
                 }
@@ -488,6 +643,9 @@ impl Recorder {
     }
 
     fn fetch_text(&mut self, url: &str) -> Result<(String, String), Step> {
+        if self.asked() {
+            return Err(Step::Stop(End::Asked));
+        }
         let resp = match self.get(url) {
             Ok(r) => r,
             Err(f) => return Err(self.fail(f)),
@@ -504,7 +662,10 @@ impl Recorder {
         let url = self.hls.url.clone();
         match self.fetch_text(&url) {
             Ok((at, text)) => self.accept_playlist(text, at, tries),
-            Err(step) => step,
+            Err(step) => {
+                self.hls.url = self.url.clone();
+                step
+            }
         }
     }
 
@@ -520,7 +681,10 @@ impl Recorder {
                         text = next_text;
                         continue;
                     }
-                    Err(step) => return step,
+                    Err(step) => {
+                        self.hls.url = self.url.clone();
+                        return step;
+                    }
                 }
             }
             self.hls.url = at.clone();
@@ -530,13 +694,27 @@ impl Recorder {
     }
 
     fn media_step(&mut self, text: &str, at: &str, tries: &mut u32) -> Step {
+        if self.asked() {
+            return Step::Stop(End::Asked);
+        }
         let media = parse_media(text, at);
+        if media.protected {
+            return Step::Stop(End::Lost("This channel is protected and can't be recorded.".into()));
+        }
+        let fallback_map = self.hls.map.clone();
         if let Some(map) = media.last_map.clone() {
             self.hls.map = Some(map);
         }
-        let fallback_map = self.hls.map.clone();
         let mut any = false;
         if let Some(ms) = media.seq {
+            if let Some(next) = self.hls.next_seq {
+                let last = ms.saturating_add(media.segments.len().saturating_sub(1) as u64);
+                if last.saturating_add(2) < next {
+                    self.hls.next_seq = Some(ms);
+                    self.missing_part = None;
+                    self.part_fails = 0;
+                }
+            }
             if self.hls.next_seq.is_none_or(|next| ms > next) {
                 self.hls.next_seq = Some(ms);
             }
@@ -549,8 +727,8 @@ impl Recorder {
                 if seq > next {
                     self.hls.next_seq = Some(seq);
                 }
-                let map = seg.1.clone().or_else(|| fallback_map.clone());
-                match self.write_one(&seg.0, map.as_deref(), tries) {
+                let map = seg.map.clone().or_else(|| fallback_map.clone());
+                match self.write_one(seg, map.as_deref(), tries) {
                     Ok(()) => {
                         self.hls.next_seq = Some(seq + 1);
                         any = true;
@@ -559,13 +737,13 @@ impl Recorder {
                 }
             }
         } else {
-            let uris: Vec<String> = media.segments.iter().map(|(u, _)| u.clone()).collect();
+            let uris: Vec<String> = media.segments.iter().map(|p| p.uri.clone()).collect();
             let k = overlap(&self.hls.prev, &uris);
             for seg in &media.segments[k..] {
-                let map = seg.1.clone().or_else(|| fallback_map.clone());
-                match self.write_one(&seg.0, map.as_deref(), tries) {
+                let map = seg.map.clone().or_else(|| fallback_map.clone());
+                match self.write_one(seg, map.as_deref(), tries) {
                     Ok(()) => {
-                        self.hls.prev.push(seg.0.clone());
+                        self.hls.prev.push(seg.uri.clone());
                         if self.hls.prev.len() > 1024 {
                             self.hls.prev.remove(0);
                         }
@@ -576,7 +754,7 @@ impl Recorder {
             }
         }
         if media.ended {
-            return Step::Stop(End::Lost("The playlist ended.".into()));
+            return Step::Stop(End::Done);
         }
         *tries = 0;
         if !any && self.shown != Some(State::Going) {
@@ -585,57 +763,139 @@ impl Recorder {
         Step::Wait(poll_delay(media.target))
     }
 
-    fn write_one(&mut self, uri: &str, map: Option<&str>, tries: &mut u32) -> Result<(), Step> {
-        if let Some(map) = map {
-            if self.hls.init.as_deref() != Some(map) {
-                self.append_url(map, "mp4", tries)?;
-                self.hls.init = Some(map.to_string());
-            }
-            self.append_url(uri, "mp4", tries)
+    fn part_failed(&mut self) -> bool {
+        self.part_fails = self.part_fails.saturating_add(1);
+        if self.part_fails >= 3 {
+            self.part_fails = 0;
+            self.hls.url = self.url.clone();
+            self.missing_part = None;
+            true
         } else {
-            self.append_url(uri, "ts", tries)
+            false
         }
     }
 
-    fn append_url(&mut self, url: &str, ext: &str, tries: &mut u32) -> Result<(), Step> {
+    fn part_ok(&mut self) {
+        self.part_fails = 0;
+    }
+
+    fn write_one(&mut self, seg: &Part, map: Option<&str>, tries: &mut u32) -> Result<(), Step> {
+        let ext = if map.is_some() { "mp4" } else { "ts" };
+        if ext == "mp4" {
+            let changed = map != self.hls.init.as_deref();
+            if self.out.file_bytes > 0 && (seg.cut || changed) {
+                if let Err(fail) = self.out.rotate(ext) {
+                    return Err(Step::Stop(self.write_end(fail)));
+                }
+                self.hls.init = None;
+                self.missing_part = None;
+            }
+            if let Some(map) = map {
+                if self.hls.init.as_deref() != Some(map) {
+                    match self.append_url(map, "mp4", tries) {
+                        Ok(()) => {
+                            self.hls.init = Some(map.to_string());
+                            self.missing_part = None;
+                            self.part_ok();
+                        }
+                        Err(PartErr::Missing(code)) => {
+                            if self.out.bytes == 0 {
+                                return Err(match self.fail(Fail::Status(code)) {
+                                    Step::Stop(end) => Step::Stop(end),
+                                    _ => Step::Again,
+                                });
+                            }
+                            if self.part_failed() {
+                                *tries = 0;
+                            }
+                            return Err(Step::Again);
+                        }
+                        Err(PartErr::Again) => {
+                            if self.part_failed() {
+                                *tries = 0;
+                            }
+                            return Err(Step::Again);
+                        }
+                        Err(PartErr::Stop(end)) => return Err(Step::Stop(end)),
+                    }
+                }
+            }
+        }
+        match self.append_url(&seg.uri, ext, tries) {
+            Ok(()) => {
+                self.missing_part = None;
+                self.part_ok();
+                Ok(())
+            }
+            Err(PartErr::Missing(_)) => {
+                if self.missing_part.as_deref() == Some(seg.uri.as_str()) {
+                    self.missing_part = None;
+                    self.part_ok();
+                    Ok(())
+                } else {
+                    self.missing_part = Some(seg.uri.clone());
+                    Err(Step::Again)
+                }
+            }
+            Err(PartErr::Again) => {
+                if self.part_failed() {
+                    *tries = 0;
+                }
+                Err(Step::Again)
+            }
+            Err(PartErr::Stop(end)) => Err(Step::Stop(end)),
+        }
+    }
+
+    fn append_url(&mut self, url: &str, ext: &str, tries: &mut u32) -> Result<(), PartErr> {
+        if self.asked() {
+            return Err(PartErr::Stop(End::Asked));
+        }
         let resp = match self.get(url) {
             Ok(r) => r,
-            Err(f) => return Err(self.fail(f)),
+            Err(Fail::Status(code)) if code == 404 || code == 410 => return Err(PartErr::Missing(code)),
+            Err(f) => {
+                return Err(match self.fail(f) {
+                    Step::Stop(end) => PartErr::Stop(end),
+                    _ => PartErr::Again,
+                });
+            }
         };
-        if let Err(fail) = self.out.open(ext) {
-            return Err(Step::Stop(self.write_end(fail)));
-        }
-        let mark = self.out.bytes;
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 64 * 1024];
+        let mut body = Vec::new();
         loop {
             if self.asked() {
-                let _ = self.out.cut(mark);
-                return Err(Step::Stop(End::Asked));
+                return Err(PartErr::Stop(End::Asked));
             }
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Err(fail) = self.out.write(&buf[..n]) {
-                        let _ = self.out.cut(mark);
-                        return Err(Step::Stop(self.write_end(fail)));
+                    body.extend_from_slice(&buf[..n]);
+                    if body.len() > 64 << 20 {
+                        return Err(PartErr::Stop(End::Lost("The part is too large.".into())));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    let _ = self.out.cut(mark);
-                    return Err(Step::Again);
-                }
+                Err(_) => return Err(PartErr::Again),
             }
         }
-        if self.out.bytes == mark {
-            let _ = self.out.cut(mark);
-            return Err(Step::Again);
+        if self.asked() {
+            return Err(PartErr::Stop(End::Asked));
+        }
+        if body.is_empty() {
+            return Err(PartErr::Again);
+        }
+        if let Err(fail) = self.out.open(ext) {
+            return Err(PartErr::Stop(self.write_end(fail)));
+        }
+        if let Err(fail) = self.out.write_units(&body, body.len()) {
+            return Err(PartErr::Stop(self.write_end(fail)));
         }
         *tries = 0;
         self.tell(State::Going);
         if let Some(end) = self.sync_due() {
-            return Err(Step::Stop(end));
+            return Err(PartErr::Stop(end));
         }
         Ok(())
     }
@@ -657,25 +917,30 @@ impl Recorder {
                 Err(end) => return Step::Stop(end),
             }
         }
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         loop {
             if self.asked() {
                 return Step::Stop(End::Asked);
             }
             match reader.read(&mut buf) {
                 Ok(0) => return Step::Again,
-                Ok(n) => match self.feed_ts(&mut carry, &buf[..n], &mut aligned) {
-                    Ok(wrote) => {
-                        if wrote > 0 {
-                            *tries = 0;
-                            self.tell(State::Going);
-                            if let Some(end) = self.sync_due() {
-                                return Step::Stop(end);
+                Ok(n) => {
+                    if self.asked() {
+                        return Step::Stop(End::Asked);
+                    }
+                    match self.feed_ts(&mut carry, &buf[..n], &mut aligned) {
+                        Ok(wrote) => {
+                            if wrote > 0 {
+                                *tries = 0;
+                                self.tell(State::Going);
+                                if let Some(end) = self.sync_due() {
+                                    return Step::Stop(end);
+                                }
                             }
                         }
+                        Err(end) => return Step::Stop(end),
                     }
-                    Err(end) => return Step::Stop(end),
-                },
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Step::Again,
             }
@@ -695,14 +960,21 @@ impl Recorder {
                     if carry.len() - at < 188 {
                         break;
                     }
+                    let mut end = at;
+                    while end + 188 <= carry.len() && carry[end] == 0x47 {
+                        end += 188;
+                    }
+                    if self.asked() {
+                        return Err(End::Asked);
+                    }
                     if let Err(fail) = self.out.open("ts") {
                         return Err(self.write_end(fail));
                     }
-                    if let Err(fail) = self.out.write(&carry[at..at + 188]) {
+                    if let Err(fail) = self.out.write_units(&carry[at..end], 188) {
                         return Err(self.write_end(fail));
                     }
-                    at += 188;
-                    wrote += 188;
+                    wrote += (end - at) as u64;
+                    at = end;
                     continue;
                 }
                 *aligned = false;
@@ -835,22 +1107,34 @@ fn best_variant(text: &str, at: &str) -> Option<String> {
     best.map(|(_, uri)| uri)
 }
 
+struct Part {
+    uri: String,
+    map: Option<String>,
+    cut: bool,
+}
+
 struct Media {
     seq: Option<u64>,
     target: Option<f64>,
-    segments: Vec<(String, Option<String>)>,
+    segments: Vec<Part>,
     last_map: Option<String>,
     ended: bool,
+    protected: bool,
 }
 
 fn parse_media(text: &str, at: &str) -> Media {
-    let mut media = Media { seq: None, target: None, segments: Vec::new(), last_map: None, ended: false };
+    let mut media = Media { seq: None, target: None, segments: Vec::new(), last_map: None, ended: false, protected: false };
     let mut map: Option<String> = None;
+    let mut cut = false;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+        if line.starts_with("#EXT-X-KEY") || line.starts_with("#EXT-X-SESSION-KEY") {
+            if attr(line, "METHOD") != Some("NONE") {
+                media.protected = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             if let Ok(n) = rest.trim().parse::<u64>() {
                 media.seq = Some(n);
             }
@@ -866,8 +1150,11 @@ fn parse_media(text: &str, at: &str) -> Media {
             }
         } else if line == "#EXT-X-ENDLIST" {
             media.ended = true;
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            cut = true;
         } else if !line.starts_with('#') {
-            media.segments.push((beside(at, line), map.clone()));
+            media.segments.push(Part { uri: beside(at, line), map: map.clone(), cut });
+            cut = false;
         }
     }
     media
@@ -1108,30 +1395,34 @@ mod tests {
         }
     }
 
-    fn server(handler: impl Fn(&str, usize, &mut TcpStream) + Send + 'static) -> String {
+    fn server(handler: impl Fn(&str, usize, &mut TcpStream) + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let handler = Arc::new(handler);
+        let next = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
-            let mut n = 0usize;
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut head = Vec::new();
-                let mut one = [0u8; 1];
-                loop {
-                    match stream.read(&mut one) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            head.push(one[0]);
-                            if head.ends_with(b"\r\n\r\n") {
-                                break;
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut one = [0u8; 1];
+                    loop {
+                        match stream.read(&mut one) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                head.push(one[0]);
+                                if head.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                let text = String::from_utf8_lossy(&head);
-                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-                handler(&path, n, &mut stream);
-                n += 1;
+                    let text = String::from_utf8_lossy(&head);
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    handler(&path, id, &mut stream);
+                });
             }
         });
         base
@@ -1190,6 +1481,33 @@ mod tests {
         }
     }
 
+    struct Counting {
+        data: Arc<Mutex<Vec<u8>>>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl Store for Counting {
+        fn sync(&mut self) -> io::Result<()> { Ok(()) }
+
+        fn cut(&mut self, len: u64) -> io::Result<()> {
+            self.data.lock().unwrap().truncate(len as usize);
+            Ok(())
+        }
+    }
+
     #[test]
     fn an_endless_ts_cut_in_a_packet_goes_on_in_the_same_file_without_the_half_one() {
         let pkts: Vec<Vec<u8>> = (0..100).map(|i| packet(1, i)).collect();
@@ -1220,11 +1538,11 @@ mod tests {
         let file = dir.join("chan.ts");
         until("both connections were recorded", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
         cap.stop();
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
-        assert_eq!(path, file);
+        assert_eq!(paths, vec![file]);
         assert_eq!(bytes, want.len() as u64);
-        assert_eq!(std::fs::read(&path).unwrap(), want);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1268,12 +1586,13 @@ mod tests {
         let file = dir.join("show.ts");
         until("all five segments arrived", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
         cap.stop();
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
         assert_eq!(bytes, want.len() as u64);
         assert!(lists.load(Ordering::Relaxed) >= 3);
-        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("ts"));
-        assert_eq!(std::fs::read(&path).unwrap(), want);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].extension().and_then(|e| e.to_str()), Some("ts"));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1327,13 +1646,13 @@ mod tests {
         let file = dir.join("film.mp4");
         until("init and all segments arrived", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
         cap.stop();
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
         assert_eq!(bytes, want.len() as u64);
-        assert_eq!(path, file);
+        assert_eq!(paths, vec![file]);
         assert_eq!(init_got.load(Ordering::Relaxed), 1);
         assert!(lists.load(Ordering::Relaxed) >= 2);
-        assert_eq!(std::fs::read(&path).unwrap(), want);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1349,11 +1668,11 @@ mod tests {
         });
         let dir = temp("refused");
         let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "none", || false, |_| {});
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Refused(403));
         assert_eq!(bytes, 0);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
-        assert_eq!(path, dir.join("none.ts"));
+        assert_eq!(paths, vec![dir.join("none.ts")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1382,10 +1701,10 @@ mod tests {
         let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
         until("the second try happened", || asked.load(Ordering::Relaxed) >= 2);
         cap.stop();
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
         assert_eq!(bytes, want.len() as u64);
-        assert_eq!(std::fs::read(&path).unwrap(), want);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1412,9 +1731,9 @@ mod tests {
                 move |_| -> io::Result<Box<dyn Store>> { Ok(Box::new(Limited { data: data.clone(), cap: 3 * 188 })) }
             },
         );
-        let (end, path, bytes) = cap.wait();
+        let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Full);
-        assert_eq!(path, dir.join("small.ts"));
+        assert_eq!(paths, vec![dir.join("small.ts")]);
         assert_eq!(bytes, 3 * 188);
         assert_eq!(data.lock().unwrap().as_slice(), want.as_slice());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1542,6 +1861,452 @@ mod tests {
         assert_eq!(start % 188, 0);
         assert_eq!(got, data[start..].to_vec());
         assert!(got.len() <= (4 << 20) + 188 && got.len() >= 4 << 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_status_after_some_data_is_tried_again_and_never_ends_the_recording() {
+        let body = Arc::new((0..6).flat_map(|i| packet(11, i)).collect::<Vec<u8>>());
+        let want = body.as_ref().clone();
+        let statuses = [404u16, 500, 410, 503, 502, 504];
+        let asked = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let body = body.clone();
+            let asked = asked.clone();
+            move |_, n, stream| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    stream_head(stream, "video/mp2t");
+                    let _ = stream.write_all(&body);
+                } else {
+                    reply(stream, statuses[(n - 1) % statuses.len()], "text/plain", b"no");
+                }
+            }
+        });
+        let dir = temp("status-after");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
+        until("two statuses after the data were tried", || asked.load(Ordering::Relaxed) >= 3);
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_errors_before_anything_is_recorded_are_tried_again() {
+        let pkts: Vec<Vec<u8>> = (0..5).map(|i| packet(12, i)).collect();
+        let body = Arc::new(pkts.concat());
+        let want = body.as_ref().clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let body = body.clone();
+            let asked = asked.clone();
+            move |_, n, stream| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                match n {
+                    0 => reply(stream, 500, "text/plain", b"later"),
+                    1 => reply(stream, 503, "text/plain", b"later"),
+                    _ => {
+                        stream_head(stream, "video/mp2t");
+                        let _ = stream.write_all(&body);
+                    }
+                }
+            }
+        });
+        let dir = temp("errors-before");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
+        let file = dir.join("chan.ts");
+        until("the third try recorded it", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert!(asked.load(Ordering::Relaxed) >= 3);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_source_is_tried_three_times_before_giving_up() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let asked = asked.clone();
+            move |_, _, stream| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                reply(stream, 404, "text/plain", b"gone");
+            }
+        });
+        let dir = temp("missing");
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "gone", || false, |_| {});
+        let (end, paths, bytes) = cap.wait();
+        assert!(matches!(end, End::Lost(_)), "{end:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        assert_eq!(bytes, 0);
+        assert_eq!(paths, vec![dir.join("gone.ts")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_playlist_that_expires_after_two_parts_is_replaced_from_the_first_address() {
+        let tokens = Arc::new(AtomicUsize::new(0));
+        let parts = Arc::new(AtomicUsize::new(0));
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let base = server({
+            let tokens = tokens.clone();
+            let parts = parts.clone();
+            let requested = requested.clone();
+            move |path, _, stream| {
+                let (route, query) = path.split_once('?').unwrap_or((path, ""));
+                if route == "/start.m3u8" {
+                    let token = tokens.fetch_add(1, Ordering::Relaxed) + 1;
+                    let text = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/v.m3u8?t={token}\n");
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if route == "/v.m3u8" {
+                    let token: usize = query.strip_prefix("t=").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if token == 1 && parts.load(Ordering::Relaxed) >= 2 {
+                        reply(stream, 403, "text/plain", b"expired");
+                    } else {
+                        let (seq, ids): (u64, &[u8]) = if token == 1 { (10, &[10, 11]) } else { (11, &[11, 12, 13]) };
+                        let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+                        for id in ids {
+                            text.push_str(&format!("#EXTINF:1.0,\nseg{id}.ts\n"));
+                        }
+                        reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                    }
+                } else if let Some(id) = route.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<u8>().ok()) {
+                    parts.fetch_add(1, Ordering::Relaxed);
+                    requested.lock().unwrap().push(id);
+                    reply(stream, 200, "video/mp2t", &packet(13, id as usize));
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("token-playlist");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/start.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
+        let want: Vec<u8> = [10u8, 11, 12, 13].into_iter().flat_map(|id| packet(13, id as usize)).collect();
+        let file = dir.join("live.ts");
+        until("the four parts were recorded", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        assert_eq!(*requested.lock().unwrap(), vec![10, 11, 12, 13]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_part_failures_send_the_recorder_back_to_the_first_address() {
+        let tokens = Arc::new(AtomicUsize::new(0));
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let base = server({
+            let tokens = tokens.clone();
+            let made = made.clone();
+            move |path, _, stream| {
+                let (route, query) = path.split_once('?').unwrap_or((path, ""));
+                if route == "/start.m3u8" {
+                    let token = tokens.fetch_add(1, Ordering::Relaxed) + 1;
+                    let text = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/v.m3u8?t={token}\n");
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if route == "/v.m3u8" {
+                    let token: usize = query.strip_prefix("t=").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let (seq, ids): (u64, &[u8]) = if token == 1 { (10, &[10, 11, 12]) } else { (12, &[12]) };
+                    let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+                    for id in ids {
+                        text.push_str(&format!("#EXTINF:1.0,\nseg{id}.ts?t={token}\n"));
+                    }
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if let Some(id) = route.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<u8>().ok()) {
+                    let token: usize = query.strip_prefix("t=").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if token == 1 && id >= 12 {
+                        reply(stream, 403, "text/plain", b"expired");
+                    } else {
+                        made.lock().unwrap().push(id);
+                        reply(stream, 200, "video/mp2t", &packet(14, id as usize));
+                    }
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("token-parts");
+        let cap = start(&format!("{base}/start.m3u8"), &[], &dir, "live", || false, |_| {});
+        let file = dir.join("live.ts");
+        let want: Vec<u8> = [10u8, 11, 12].into_iter().flat_map(|id| packet(14, id as usize)).collect();
+        until("the third part arrived on a fresh token", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        assert_eq!(*made.lock().unwrap(), vec![10, 11, 12]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_that_left_the_window_is_retried_once_and_then_skipped() {
+        let gone_asks = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let gone_asks = gone_asks.clone();
+            move |path, _, stream| {
+                if path == "/live.m3u8" {
+                    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:1.0,\nseg10.ts\n#EXTINF:1.0,\nseg11.ts\n#EXTINF:1.0,\nseg12.ts\n";
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if path == "/seg10.ts" {
+                    gone_asks.fetch_add(1, Ordering::Relaxed);
+                    reply(stream, 404, "text/plain", b"gone");
+                } else if let Some(id) = path.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<usize>().ok()) {
+                    reply(stream, 200, "video/mp2t", &packet(15, id));
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("missing-part");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
+        let want = [packet(15, 11), packet(15, 12)].concat();
+        let file = dir.join("live.ts");
+        until("the next two parts were taken", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        assert_eq!(gone_asks.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_media_sequence_that_starts_over_is_noticed_but_a_small_stale_gap_is_not() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let base = server({
+            let polls = polls.clone();
+            let made = made.clone();
+            move |path, _, stream| {
+                if path == "/live.m3u8" {
+                    let n = polls.fetch_add(1, Ordering::Relaxed);
+                    let (seq, ids): (u64, &[u8]) = match n {
+                        0 => (10, &[10, 11]),
+                        1 => (11, &[11, 12]),
+                        2 => (10, &[10, 11]),
+                        3 => (11, &[11, 12]),
+                        _ => (0, &[0, 1]),
+                    };
+                    let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+                    for id in ids {
+                        text.push_str(&format!("#EXTINF:1.0,\nseg{id}.ts\n"));
+                    }
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if let Some(id) = path.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<u8>().ok()) {
+                    made.lock().unwrap().push(id);
+                    reply(stream, 200, "video/mp2t", &packet(16, id as usize));
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("seq-restart");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
+        let want: Vec<u8> = [10u8, 11, 12, 0, 1].into_iter().flat_map(|id| packet(16, id as usize)).collect();
+        let file = dir.join("live.ts");
+        until("the restarted sequence was recorded too", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        assert_eq!(*made.lock().unwrap(), vec![10, 11, 12, 0, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_line_keeps_its_connection_and_stop_returns_without_waiting_for_the_read() {
+        let first: Vec<u8> = (0..10).flat_map(|i| packet(17, i)).collect();
+        let later: Vec<u8> = (10..15).flat_map(|i| packet(17, i)).collect();
+        let all = [first.clone(), later.clone()].concat();
+        let first = Arc::new(first);
+        let later = Arc::new(later);
+        let conns = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let conns = conns.clone();
+            let first = first.clone();
+            let later = later.clone();
+            move |_, n, stream| {
+                conns.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    stream_head(stream, "video/mp2t");
+                    let _ = stream.write_all(&first);
+                    std::thread::sleep(Duration::from_millis(2500));
+                    let _ = stream.write_all(&later);
+                    std::thread::sleep(Duration::from_secs(3));
+                } else {
+                    reply(stream, 403, "text/plain", b"no");
+                }
+            }
+        });
+        let dir = temp("silent");
+        let cap = start(&format!("{base}/live.ts"), &[], &dir, "gap", || false, |_| {});
+        let file = dir.join("gap.ts");
+        until("the first ten packets", || std::fs::metadata(&file).map(|m| m.len() >= first.len() as u64).unwrap_or(false));
+        until("the later packets on the same connection", || std::fs::metadata(&file).map(|m| m.len() >= all.len() as u64).unwrap_or(false));
+        assert_eq!(conns.load(Ordering::Relaxed), 1, "the 2.5 s pause must not open another stream");
+        let started = Instant::now();
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert!(started.elapsed() < Duration::from_millis(900), "wait took {:?}", started.elapsed());
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, all.len() as u64);
+        assert_eq!(paths, vec![file.clone()]);
+        assert_eq!(std::fs::read(&file).unwrap(), all);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), all.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_megabyte_ts_feed_is_written_in_runs_of_packets() {
+        let count = (1 << 20) / 188;
+        let mut body = vec![0u8; count * 188];
+        for i in 0..count {
+            body[i * 188] = 0x47;
+            body[i * 188 + 1] = i as u8;
+        }
+        let total = body.len();
+        let body = Arc::new(body);
+        let base = server(move |_, _, stream| {
+            stream_head(stream, "video/mp2t");
+            let _ = stream.write_all(&body);
+        });
+        let dir = temp("writes");
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let cap = start_with(
+            &format!("{base}/live.ts"),
+            &[],
+            &dir,
+            "big",
+            || false,
+            |_| {},
+            {
+                let data = data.clone();
+                let writes = writes.clone();
+                move |_| -> io::Result<Box<dyn Store>> { Ok(Box::new(Counting { data: data.clone(), writes: writes.clone() })) }
+            },
+        );
+        until("a megabyte arrived", || data.lock().unwrap().len() >= total);
+        cap.stop();
+        let (end, _paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, total as u64);
+        assert!(writes.load(Ordering::Relaxed) < 1000, "wrote in {} calls for {} packets", writes.load(Ordering::Relaxed), count);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_playlist_that_ends_is_a_finished_programme() {
+        let base = server(|path, _, stream| {
+            if path == "/clip.m3u8" {
+                let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+                reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+            } else if let Some(id) = path.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<usize>().ok()) {
+                reply(stream, 200, "video/mp2t", &packet(18, id));
+            } else {
+                reply(stream, 404, "text/plain", b"");
+            }
+        });
+        let dir = temp("done");
+        let cap = start(&format!("{base}/clip.m3u8"), &[], &dir, "clip", || false, |_| {});
+        let want = [packet(18, 0), packet(18, 1)].concat();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Done);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(paths, vec![dir.join("clip.ts")]);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_protected_channel_ends_without_writing_anything() {
+        let segs = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let segs = segs.clone();
+            move |path, _, stream| {
+                if path == "/protected.m3u8" {
+                    let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if path == "/seg0.ts" {
+                    segs.fetch_add(1, Ordering::Relaxed);
+                    reply(stream, 200, "video/mp2t", &packet(19, 0));
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("protected");
+        let cap = start(&format!("{base}/protected.m3u8"), &[], &dir, "locked", || false, |_| {});
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Lost("This channel is protected and can't be recorded.".into()));
+        assert_eq!(bytes, 0);
+        assert_eq!(segs.load(Ordering::Relaxed), 0);
+        assert_eq!(paths, vec![dir.join("locked.ts")]);
+        assert!(!paths[0].exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_mp4_that_breaks_or_changes_its_init_starts_a_second_and_third_file() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let polls = polls.clone();
+            move |path, _, stream| {
+                if path == "/film.m3u8" {
+                    let n = polls.fetch_add(1, Ordering::Relaxed);
+                    let text = match n {
+                        0 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"initA.mp4\"\n#EXTINF:1.0,\ns0.m4s\n",
+                        1 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"initA.mp4\"\n#EXTINF:1.0,\n#EXT-X-DISCONTINUITY\ns1.m4s\n",
+                        2 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-MAP:URI=\"initB.mp4\"\n#EXTINF:1.0,\ns2.m4s\n",
+                        _ => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-MAP:URI=\"initB.mp4\"\n#EXTINF:1.0,\ns2.m4s\n",
+                    };
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if path == "/initA.mp4" {
+                    reply(stream, 200, "video/mp4", b"INIT-A");
+                } else if path == "/initB.mp4" {
+                    reply(stream, 200, "video/mp4", b"INIT-B");
+                } else if let Some(id) = path.strip_prefix("/s").and_then(|p| p.strip_suffix(".m4s")).and_then(|p| p.parse::<usize>().ok()) {
+                    reply(stream, 200, "video/iso.segment", format!("SEG-{id}").as_bytes());
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("rotate");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/film.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
+        let third = dir.join("film.3.mp4");
+        until("the third file was written", || std::fs::metadata(&third).map(|m| m.len() >= b"INIT-BSEG-2".len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(paths, vec![dir.join("film.mp4"), dir.join("film.2.mp4"), dir.join("film.3.mp4")]);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"INIT-ASEG-0");
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"INIT-ASEG-1");
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), b"INIT-BSEG-2");
+        assert_eq!(bytes, (b"INIT-ASEG-0".len() + b"INIT-ASEG-1".len() + b"INIT-BSEG-2".len()) as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
