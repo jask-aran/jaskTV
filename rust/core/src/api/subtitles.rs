@@ -696,7 +696,7 @@ mod prefer_tests {
         // A preferred language takes one of the five places, never a sixth.
         asked.lock().unwrap().clear();
         s.found.lock().unwrap().clear();
-        let full = Account { prefer: "de".into(), languages: vec!["en".into(), "fr".into(), "it".into(), "pt".into(), "ru".into()], ..Default::default() };
+        let full = Account { on: true, prefer: "de".into(), languages: vec!["en".into(), "fr".into(), "it".into(), "pt".into(), "ru".into()], ..Default::default() };
         s.find(&full, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["de", "en", "fr", "it", "pt"]);
         let _ = std::fs::remove_dir_all(dir);

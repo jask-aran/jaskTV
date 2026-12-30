@@ -598,7 +598,8 @@ mod tests {
     #[test]
     fn a_fetched_file_becomes_cues_and_broken_links_are_refused() {
         let base = serve();
-        let s = SubtitleAddons::with(Duration::from_millis(200), Duration::from_secs(60));
+        // 4 MiB over chunked encoding is slow in a debug test build; the size check, not the clock, is what this checks.
+        let s = SubtitleAddons::with(Duration::from_secs(5), Duration::from_secs(60));
         let urls = format!("{base}/good.srt|{base}/moved|{base}/away|{base}/big|{base}/junk|ftp://a.example/x.srt");
         let rows: Vec<Value> = urls.split('|').enumerate().map(|(i, u)| one(u, "en", &format!("Offer {i}"))).collect();
         let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
