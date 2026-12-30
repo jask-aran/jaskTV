@@ -1962,7 +1962,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
     fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
