@@ -146,11 +146,12 @@ fn choose_file(s: &mut State, source: &'static str, tx: &mut Tx) {
     let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Choose");
     o.title = if source == "nuvio" { "Choose a Nuvio backup" } else { "Choose a TiviMate backup" }.into();
     if source == "nuvio" { o = o.filter("Nuvio backup", &["json"]); }
-    tx.pick_file(o, move |s: &mut State, r, _| picked_file(s, source, r));
+    let pick = bump_read_gen();
+    tx.pick_file(o, move |s: &mut State, r, _| picked_file(s, source, pick, r));
 }
 
-fn picked_file(s: &mut State, source: &'static str, r: rune::FileHandleResult) {
-    if !is_open(s) || s.ext.import.source != source { return; }
+fn picked_file(s: &mut State, source: &'static str, pick: u64, r: rune::FileHandleResult) {
+    if pick != current_read_gen() || !is_open(s) || s.ext.import.source != source { return; }
     match r {
         Ok(Some(file)) => start_read(s, source, file),
         Ok(None) => {}
@@ -604,6 +605,7 @@ mod tests {
 
     #[test]
     fn cancel_before_confirm_writes_nothing_and_discards_the_preview_plan() {
+        crate::ext::test::clear();
         let mut rt = opened();
         click(&mut rt, "import-source-iptv");
         rt.update(|s, _| s.ext.import.link = TextEdit::new("http://provider.invalid/get.php?username=u&password=p"));
@@ -612,6 +614,7 @@ mod tests {
         assert!(!rt.state.ext.import.busy && !rt.state.ext.import.applying, "backing out before submitting asks nothing");
         assert!(!is_open(&rt.state) && rt.presented("import-panel").is_none(), "the wizard closes");
         assert!(rt.state.ext.import.source.is_empty() && rt.state.ext.import.link.text.is_empty(), "the next visit starts clean");
+        assert!(crate::ext::test::take().is_empty(), "leaving with no preview asks core nothing");
 
         let mut rt = opened();
         click(&mut rt, "import-source-iptv");
@@ -624,6 +627,25 @@ mod tests {
         click(&mut rt, "import-cancel");
         assert!(!rt.state.ext.import.applying, "cancel never applies the plan");
         assert!(!is_open(&rt.state) && rt.state.ext.import.preview.is_none(), "the preview plan is discarded locally");
+        let reqs = crate::ext::test::take();
+        assert!(!reqs.iter().any(|r| r.path.as_str() == "/api/import/apply"), "cancel never applies the plan");
+        let cancel = reqs.iter().find(|r| r.path.as_str() == "/api/import/cancel").expect("the preview plan is cancelled on core");
+        assert_eq!(cancel.json(), serde_json::json!({ "plan": "p2" }));
+
+        // A preview still on its way when the wizard closes must not land in it afterwards.
+        crate::ext::test::clear();
+        let mut rt = opened();
+        click(&mut rt, "import-source-iptv");
+        rt.update(|s, _| s.ext.import.link = TextEdit::new("http://provider.invalid/get.php"));
+        frames(&mut rt, 4);
+        click(&mut rt, "import-preview");
+        let pending = crate::ext::test::take().into_iter().next().expect("the preview request");
+        rt.update(|s, tx| assert!(back(s, tx), "Back closes the wizard while a preview is on its way"));
+        frames(&mut rt, 6);
+        assert!(!is_open(&rt.state) && !rt.state.ext.import.busy, "the wizard closes at once");
+        rt.update(|s, _| pending.answer(s, Ok(serde_json::json!({ "plan": "late", "source": "iptv",
+            "summary": {}, "warnings": [], "samples": [], "apply": true }))));
+        assert!(rt.state.ext.import.preview.is_none() && !rt.state.ext.import.busy, "the late preview is discarded");
     }
 
     #[test]

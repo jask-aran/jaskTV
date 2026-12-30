@@ -182,15 +182,15 @@ mod tests {
         });
         assert!(offers_connect(&rt), "the three services offer Connect");
         assert!(!says(&rt, "Loading"), "the debrid section no longer says Loading");
-        req.answer(&mut rt.state, Err("offline".into()));
+        rt.update(|s, _| req.answer(s, Err("offline".into())));
         frames(&mut rt, 5);
         assert!(says(&rt, "Couldn’t reach the server. Try again."), "the failure says so");
         assert!(has(&rt, "debrid-retry"), "and offers a way to try again");
         click(&mut rt, "debrid-retry");
         let retry = crate::ext::test::take().into_iter().next().expect("Try again asked again");
         assert_eq!((retry.method, retry.path.as_str()), ("GET", "/api/debrid"));
-        retry.answer(&mut rt.state, Ok(serde_json::json!({ "active": null, "services": [
-            { "service": "torbox", "set": false }, { "service": "premiumize", "set": false }, { "service": "realdebrid", "set": false }] })));
+        rt.update(|s, _| retry.answer(s, Ok(serde_json::json!({ "active": null, "services": [
+            { "service": "torbox", "set": false }, { "service": "premiumize", "set": false }, { "service": "realdebrid", "set": false }] }))));
         frames(&mut rt, 5);
         assert!(!says(&rt, "Couldn’t reach") && !has(&rt, "debrid-retry"));
         assert!(offers_connect(&rt));

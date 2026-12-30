@@ -10291,7 +10291,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // on the player's pause button, mounted for the initial shown grace period.
     if s.play_focus_pending && s.play.is_some() {
         s.play_focus_pending = false;
-        if ui::tv_layout() || tx.focus_visible() {
+        // On a TV a clash card's Let it record owns the remote's focus; do not pull it back to Pause on the next poll.
+        let clash_holds_focus = ui::tv_layout() && (s.rec.clash().is_some() || s.rec.ask.is_some());
+        if (ui::tv_layout() || tx.focus_visible()) && !clash_holds_focus {
             tx.focus_when_shown("pause", true);
         }
     }

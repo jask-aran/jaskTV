@@ -1448,7 +1448,8 @@ fn a_tv_types_the_debrid_key_and_masks_it() {
     assert_eq!(rt.state.tv_field_text(key), "r", "{key} takes text sent from another device");
     rt.update(|s, _| { s.tv_set_field_text(String::new()); s.open_tv_keyboard(key); s.tv_keyboard_system = true; });
     frames(&mut rt, 20);
-    rt.ime(rune::Ime::Commit("w".into()));
+    // A secure field takes no IME composition; the system keyboard's commit arrives as typed text (Rune's commit_secure_text).
+    rt.key(rune::KeyEvent { key: rune::Key::Text("w".into()), mods: Default::default() });
     frames(&mut rt, 2);
     assert_eq!(rt.state.tv_field_text(key), "w", "{key} takes the system keyboard, not search");
     assert_eq!(rt.state.query.text, "", "search is left alone");
