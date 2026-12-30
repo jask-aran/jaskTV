@@ -1025,8 +1025,8 @@ mod tests {
     async fn exchange_over(limit: Duration, chunks: usize, gap: Duration) -> std::io::Result<(u64, u64)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let _server = listener.accept().await.unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut player = listener.accept().await.unwrap().0;
         let (send, mut sent) = tokio::io::duplex(64 << 10);
         let (mut feed, recv) = tokio::io::duplex(64 << 10);
         let feeder = tokio::spawn(async move {
@@ -1034,7 +1034,8 @@ mod tests {
             let _ = feed.shutdown().await;
         });
         let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while sent.read(&mut b).await.unwrap_or(0) > 0 {} });
-        let _ = client.shutdown().await;
+        // The player has asked and only listens now; its end stays open for the answer.
+        let _ = player.shutdown().await;
         let out = exchange(send, recv, client, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), limit).await;
         feeder.abort();
         drain.abort();
