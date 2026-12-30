@@ -1404,6 +1404,15 @@ mod tests {
     }
     impl Drop for Offline { fn drop(&mut self) { crate::net::clear_manual_here(); } }
 
+    /// The offline address belongs to this test's thread only, so the card test on another thread keeps building
+    /// its cards against its own address.
+    #[test]
+    fn the_offline_address_stays_on_the_tests_own_thread() {
+        let _offline = Offline::new();
+        assert_eq!(crate::net::base(), "http://127.0.0.1:1", "this thread's posts are refused");
+        assert_ne!(std::thread::spawn(crate::net::base).join().unwrap(), "http://127.0.0.1:1", "another test thread keeps its own address");
+    }
+
     fn settings_at(size: (f32, f32), page: Option<Page>, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
         let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
@@ -1504,5 +1513,23 @@ mod tests {
         assert_eq!(label("language-es"), "Español (Beta)");
         assert_eq!(label("language-auto"), "Device language: English");
         assert_eq!(texts(&rt).iter().filter(|t| *t == "Beta").count(), 4, "one Beta tag for each Beta language");
+    }
+
+    /// With profiles known and no cached entry for the active one, the page ticks this device's own saved choice,
+    /// which is what profile loading falls back to.
+    #[test]
+    fn a_profile_without_a_language_ticks_the_devices_own_choice() {
+        let _locale = crate::i18n::lock_locale();
+        let _labels = rune::labels::test_lock();
+        let _restore = RestoreEnglish::new();
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 1200.0) } else { (1440.0, 900.0) };
+        let rt = settings_at(size, Some(Page::Language), |s| {
+            s.prefs.language = "fr".into();
+            s.profiles = vec![crate::model::Profile { id: "main".into(), active: true, ..Default::default() }];
+        });
+        let els = rt.elements();
+        let label = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label.clone()).unwrap_or_default();
+        assert_eq!(label("language-fr"), "Français (Beta), selected", "this device's saved choice is ticked");
+        assert_eq!(label("language-auto"), "Device language: English", "Device language is not ticked instead");
     }
 }

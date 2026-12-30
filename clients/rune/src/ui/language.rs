@@ -3,17 +3,14 @@
 use super::*;
 use crate::i18n::LanguagePref;
 
-/// The choice shown ticked: the active profile's explicit language; otherwise Auto when profiles are known; before
-/// profiles arrive, this device's cached choice.
+/// The choice shown ticked: the active profile's explicit language; otherwise this device's own saved choice, which
+/// is what `apply_profile_language` installs when the profile has none or core is old or unreachable.
 fn chosen(s: &State) -> LanguagePref {
-    let id = s.profile().map_or("main", |p| p.id.as_str());
-    if let Some(pref) = s.prefs.profile_languages.get(id).and_then(|code| LanguagePref::parse(code)) {
-        return pref;
-    }
-    if !s.profiles.is_empty() {
-        return LanguagePref::Auto;
-    }
-    LanguagePref::parse(&s.prefs.language).unwrap_or_default()
+    let id = s.profile().map_or(s.prefs.active_profile.as_str(), |p| p.id.as_str());
+    s.prefs.profile_languages.get(id)
+        .and_then(|code| LanguagePref::parse(code))
+        .filter(|pref| *pref != LanguagePref::Auto)
+        .unwrap_or_else(|| LanguagePref::parse(&s.prefs.language).unwrap_or_default())
 }
 
 /// The language Auto currently resolves to, shown beside the Device language row.
