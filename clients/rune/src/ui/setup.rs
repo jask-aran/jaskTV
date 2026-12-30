@@ -111,8 +111,8 @@ fn playlist(s: &State, z: &Sizes) -> Vec<El> {
         1 => {}
         2 => all.push(text_field(&s.pl_mac, "pl-mac", crate::t!("MAC address (AA:BB:CC:DD:EE:FF)"), |s| &mut s.pl_mac)),
         _ => {
-            all.push(text_field(&s.pl_user, "pl-user", crate::t!("Username"), |s| &mut s.pl_user));
-            all.push(text_field(&s.pl_pass, "pl-pass", crate::t!("Password"), |s| &mut s.pl_pass));
+            all.push(text_field(&s.pl_user, "pl-user", crate::t!("Xtream username"), |s| &mut s.pl_user));
+            all.push(text_field(&s.pl_pass, "pl-pass", crate::t!("Xtream password"), |s| &mut s.pl_pass));
         }
     }
     let mut out = vec![heading(crate::t!("Add your IPTV provider"), z),

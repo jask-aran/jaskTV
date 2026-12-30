@@ -770,3 +770,66 @@ mod i18n_tests {
     }
 
 }
+
+#[cfg(test)]
+mod tv_keyboard_field_tests {
+    use super::*;
+    use rune::{App, AppSpec, Runtime};
+
+    fn runtime(fill: impl FnOnce(&mut State)) -> Runtime<State> {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) };
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.library = Some(Default::default());
+        fill(&mut s);
+        let mut rt = Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn texts(rt: &Runtime<State>) -> Vec<String> { rt.elements().into_iter().filter_map(|e| e.text).collect() }
+
+    fn shows(rt: &Runtime<State>, word: &str) -> bool { rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref()].into_iter().flatten().any(|t| t == word)) }
+
+    fn check_keyboard(rt: &mut Runtime<State>, field: &'static str, want: &str, old: &str) {
+        assert!(shows(rt, want), "{field}: the open panel says {want}: {:?}", texts(rt));
+        assert!(!shows(rt, old), "{field}: the open panel still says {old}: {:?}", texts(rt));
+        if !on_tv() { return; }
+        rt.update(|s, _| s.open_tv_keyboard(field));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        let shown = texts(rt);
+        assert!(shown.iter().filter(|t| *t == want).count() >= 2, "{field}: the TV keyboard names the field {want}: {shown:?}");
+        assert!(!shows(rt, old), "{field}: the TV keyboard still says {old}: {shown:?}");
+    }
+
+    /// The TV keyboard names the Library field as its open panel does, for a film, a show and the folder path.
+    #[test]
+    fn the_tv_keyboard_names_library_fields_as_their_panels_do() {
+        for show in [false, true] {
+            let want = if show { "Name of the show" } else { "Name of the movie" };
+            let mut rt = runtime(move |s| {
+                s.manage.open = Some(("own:1".into(), crate::model::Card { key: "own:1".into(), title: "Film".into(), tmdb: Some(1), show, ..Default::default() }));
+                s.manage.files = Some(json!({ "parts": [] }));
+                s.manage.fix = Some(Fix { ids: vec![], show, manual: false });
+            });
+            check_keyboard(&mut rt, "fix-name", want, "Its name");
+        }
+        let _locale = crate::i18n::lock_locale();
+        let _labels = rune::labels::test_lock();
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _restore = RestoreEnglish;
+        crate::i18n::install(crate::i18n::LanguagePref::Fr);
+        let want = crate::t!("manage.folderExample");
+        let mut rt = runtime(|s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(settings::Page::Library);
+            s.manage.here = Some(json!({
+                "server": "DESKTOP", "folders_here": true, "app": true, "tmdb": true,
+                "files": 0, "matched": 0, "scanned": 0, "scanning": false, "skips_tools": false, "folders": [],
+            }));
+            s.manage.folder = Some(json!({ "path": "", "folders": [] }));
+        });
+        check_keyboard(&mut rt, "folder-path", &want, r"D:\Movies or \\nas\movies");
+    }
+}

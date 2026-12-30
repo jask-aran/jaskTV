@@ -1145,6 +1145,33 @@ fn the_tv_keyboard_names_server_fields_as_their_form_does() {
     }
 }
 
+/// The TV keyboard names the other fields as the forms that open it do, in every layout's form.
+#[test]
+fn the_tv_keyboard_names_every_field_as_its_form_does() {
+    fn check(field: &'static str, fill: impl FnOnce(&mut State), want: &str, old: &str) {
+        let mut rt = runtime(fill);
+        let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<String>>();
+        let shows = |rt: &Runtime<State>, word: &str| rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref()].into_iter().flatten().any(|t| t == word));
+        let shown = texts(&rt);
+        assert!(shows(&rt, want), "{field}: the form says {want}: {shown:?}");
+        assert!(!shows(&rt, old), "{field}: the form still says {old}: {shown:?}");
+        if !on_tv() { return; }
+        rt.update(|s, _| s.open_tv_keyboard(field));
+        frames(&mut rt, 20);
+        let shown = texts(&rt);
+        assert!(shown.iter().filter(|t| *t == want).count() >= 2, "{field}: the TV keyboard names the field {want}: {shown:?}");
+        assert!(!shows(&rt, old), "{field}: the TV keyboard still says {old}: {shown:?}");
+    }
+    check("omdb-key", |s| { (s.dest, s.settings_page, s.settings_form) = (Dest::Settings, Some(settings::Page::Sources), Some("omdb")); }, "Paste your OMDb key", "Paste your OMDB key");
+    check("server-secret", |s| { (s.dest, s.settings_page, s.settings_form) = (Dest::Settings, Some(settings::Page::Server), Some("server")); }, "Access secret", "Access secret (manual only)");
+    check("approve-code", |s| {
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        (s.dest, s.settings_page) = (Dest::Settings, Some(settings::Page::Account));
+    }, "Type its code", "Sign-in code from the other device");
+    check("pl-user", |s| s.setup = Some(setup::Step::Playlist), "Xtream username", "Username");
+    check("pl-pass", |s| s.setup = Some(setup::Step::Playlist), "Xtream password", "Password");
+}
+
 /// A page field has the same name for a screen reader on every layout, not what was typed or the keyboard's hint.
 #[test]
 fn a_pages_fields_are_named_for_a_screen_reader() {
