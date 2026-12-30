@@ -12020,9 +12020,14 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
                 .child(el().h(24.0))))
 }
 
+#[cfg(test)]
+thread_local! { static QR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// A QR code (byte mode, ECC L, versions 1-6, up to 134 bytes) as module rows for `qr_block_sized`.
 /// Used where core has no QR to hand back, as for a watch-history sign-in's verification address.
 pub(crate) fn qr_rows(text: &str) -> Vec<String> {
+    #[cfg(test)]
+    QR_BUILDS.with(|c| c.set(c.get() + 1));
     let bits_len = 4 + 8 + text.len() * 8;
     const DATA: [usize; 7] = [0, 19, 34, 55, 80, 108, 136];
     let Some(version) = (1..=6).find(|v| bits_len <= DATA[*v] * 8) else { return Vec::new() };
@@ -12137,6 +12142,16 @@ pub(crate) fn qr_rows(text: &str) -> Vec<String> {
     for i in 8..15 { grid[size - 15 + i][8] = get(i); }
     grid[size - 8][8] = true;
     grid.into_iter().map(|row| row.into_iter().map(|d| if d { '1' } else { '0' }).collect()).collect()
+}
+
+/// The same rows for a code that stays on screen: drawn from Rune every frame, so keep the one last built.
+pub(crate) fn qr_rows_cached(text: &str) -> std::rc::Rc<Vec<String>> {
+    thread_local! { static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<String>>)>> = const { std::cell::RefCell::new(None) }; }
+    let held = LAST.with(|c| c.borrow().as_ref().filter(|(was, _)| was.as_str() == text).map(|(_, rows)| rows.clone()));
+    if let Some(rows) = held { return rows; }
+    let rows = std::rc::Rc::new(qr_rows(text));
+    LAST.with(|c| *c.borrow_mut() = Some((text.to_string(), rows.clone())));
+    rows
 }
 
 /// A QR code from module rows ('1' dark), on white with a quiet margin.

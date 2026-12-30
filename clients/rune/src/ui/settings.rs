@@ -509,8 +509,8 @@ fn watch_history(s: &State) -> Vec<El> {
             let mut line = row().w_full().gap(20.0).items_center();
             if on_tv() {
                 if let Some(url) = url {
-                    let qr = qr_rows(url);
-                    if !qr.is_empty() { line = line.child(qr_block_sized(&qr, 120.0)); }
+                    let qr = qr_rows_cached(url);
+                    if !qr.is_empty() { line = line.child(qr_block_sized(qr.as_slice(), 120.0)); }
                 }
             }
             rows.push(inset(line.child(words)
@@ -1143,5 +1143,26 @@ mod tests {
         assert!(all.iter().any(|k| k == "trakt-cancel"), "and Cancel is beside it");
         assert_eq!(all.iter().any(|k| k.starts_with("qr-")), crate::ui::on_tv(), "only a TV draws the QR code");
         assert!(texts(&rt).iter().any(|t| t.contains("https://trakt.tv/activate")), "the address is shown on every layout");
+    }
+
+    /// The watch-history QR code on a TV is built once for its address, not rebuilt from scratch every frame.
+    #[test]
+    fn a_watch_history_qr_code_is_built_once_while_its_address_is_shown() {
+        if !on_tv() { return; }
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.integrations = Some(serde_json::json!({ "profile": "main", "services": [] }));
+            s.integration_pending = Some(serde_json::json!({
+                "service": "trakt", "code": "ABCD-1234", "url": "https://trakt.tv/activate", "interval": 5
+            }));
+            s.integration_poll_at = f64::MAX;
+        });
+        assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "the QR code is drawn");
+        crate::ui::QR_BUILDS.with(|c| c.set(0));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 0, "a held QR code was rebuilt on every frame");
+        rt.update(|s, _| s.integration_pending.as_mut().unwrap()["url"] = serde_json::json!("https://trakt.tv/activate/other"));
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 1, "a changed address builds its own code once");
+        assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "the new code is drawn");
     }
 }
