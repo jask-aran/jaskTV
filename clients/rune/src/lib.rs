@@ -9968,8 +9968,41 @@ pub(crate) mod copy_watch {
 
 #[cfg(all(test, not(any(windows, target_arch = "wasm32", target_os = "android"))))]
 thread_local! {
-    /// Counts glances this test thread started, apart from other tests' polls in parallel.
-    pub(crate) static PC_GLANCE_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts glance threads this test thread actually spawned, apart from other tests' polls in parallel.
+    pub(crate) static PC_GLANCE_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The last glance thread this test thread spawned, for joining it.
+    pub(crate) static PC_GLANCE_LAST: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
+    /// Stands in for core's glance on this test thread's next glance, so a test drives the real thread.
+    static PC_GLANCE_READ: std::cell::RefCell<Option<Box<dyn FnOnce() -> Option<serde_json::Value> + Send>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Gives the next glance this test thread starts a read of its own; without one core's `glance` is read.
+#[cfg(all(test, not(any(windows, target_arch = "wasm32", target_os = "android"))))]
+pub(crate) fn pc_glance_read_for_test(read: impl FnOnce() -> Option<serde_json::Value> + Send + 'static) {
+    PC_GLANCE_READ.with(|r| *r.borrow_mut() = Some(Box::new(read)));
+}
+
+/// Takes the join handle of the last glance thread this test thread started.
+#[cfg(all(test, not(any(windows, target_arch = "wasm32", target_os = "android"))))]
+pub(crate) fn pc_glance_join_for_test() -> Option<std::thread::JoinHandle<()>> {
+    PC_GLANCE_LAST.with(|h| h.borrow_mut().take())
+}
+
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+static PC_GLANCE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears the running mark however its thread ends, a panic in the read included.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+struct PcGlanceRunning;
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+impl PcGlanceRunning {
+    fn take() -> Option<Self> {
+        (!PC_GLANCE_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(Self)
+    }
+}
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+impl Drop for PcGlanceRunning {
+    fn drop(&mut self) { PC_GLANCE_RUNNING.store(false, std::sync::atomic::Ordering::Release); }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -9999,20 +10032,25 @@ pub(crate) fn tray_show_glance(windowless: bool) -> Option<serde_json::Value> {
 /// Reads core's `glance` on a thread of its own, as Windows' tray does, and hands it to the app on its own thread.
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 fn pc_glance(handle: AppHandle<State>) {
+    let Some(running) = PcGlanceRunning::take() else { return; };
     #[cfg(test)]
-    PC_GLANCE_STARTS.with(|c| c.set(c.get() + 1));
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    let injected = PC_GLANCE_READ.with(|r| r.borrow_mut().take());
     let spawned = pc_glance_with(handle, move || {
-        let g = jasktv_core::glance();
-        RUNNING.store(false, std::sync::atomic::Ordering::Release);
-        g
+        let _running = running;
+        #[cfg(test)]
+        if let Some(read) = injected { return read(); }
+        jasktv_core::glance()
     });
-    if spawned.is_none() { RUNNING.store(false, std::sync::atomic::Ordering::Release); }
+    #[cfg(test)]
+    if let Some(join) = spawned {
+        PC_GLANCE_SPAWNS.with(|c| c.set(c.get() + 1));
+        PC_GLANCE_LAST.with(|h| *h.borrow_mut() = Some(join));
+    }
+    #[cfg(not(test))]
+    let _ = spawned;
 }
 
-/// The same over a supplied read, for a test of the thread and the answer. `update_if` keeps an unchanged glance
-/// from rebuilding the view or redrawing.
+/// The same over a supplied read. `update_if` keeps an unchanged glance from rebuilding the view or redrawing.
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 fn pc_glance_with(handle: AppHandle<State>, read: impl FnOnce() -> Option<serde_json::Value> + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new().name("pc-glance".into()).spawn(move || {

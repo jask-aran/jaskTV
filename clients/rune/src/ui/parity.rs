@@ -1028,6 +1028,8 @@ impl Drop for ReadyForTest { fn drop(&mut self) { crate::startup::set_ready_for_
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 static GLANCE_VIEWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+static GLANCE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 fn glance_view(_: &State, _: &mut rune::Cx<State>) -> El {
     GLANCE_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     rune::el().key("glance-root")
@@ -1038,48 +1040,54 @@ fn glance_view(_: &State, _: &mut rune::Cx<State>) -> El {
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 #[test]
 fn a_computer_hears_its_glance() {
+    let _serial = GLANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let _ready = ReadyForTest::new(true);
-    let mut poll = runtime(|s| {
-        (s.dest, s.settings_page, s.account_at, s.asked.at) = (Dest::Settings, Some(settings::Page::About), 1e9, 1e9);
-    });
-    let starts = || crate::PC_GLANCE_STARTS.with(|c| c.get());
-    let first = starts();
-    poll.update(|s, tx| { crate::poll(s, 100.0, tx); });
-    assert_eq!(poll.state.pc_at, 100.0, "the poll asked for core's glance");
-    assert_eq!(starts(), first + 1, "the poll started the glance on its thread");
-    poll.update(|s, tx| { crate::poll(s, 101.0, tx); });
-    assert_eq!(poll.state.pc_at, 100.0, "not asked again within the interval");
-    assert_eq!(starts(), first + 1, "no second glance within the interval");
-    poll.update(|s, tx| { crate::poll(s, 106.0, tx); });
-    assert_eq!(poll.state.pc_at, 106.0, "asked again after it");
-    assert_eq!(starts(), first + 2, "and started again");
-
     let size = (160.0, 100.0);
     let app = App::new(AppSpec::without_init("t", size, glance_view));
     let handle = app.handle();
     let mut s = crate::first_state(handle.clone(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
     let shared = serde_json::json!({ "shared": true });
     s.pc = Some(shared.clone());
+    s.library = Some(Library::default());
+    (s.dest, s.settings_page, s.account_at, s.asked.at) = (Dest::Settings, Some(settings::Page::About), 1e9, 1e9);
     let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
     for _ in 0..3 { rt.frame(FRAME as _); }
     GLANCE_VIEWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let spawned = || crate::PC_GLANCE_SPAWNS.with(|c| c.get());
+    let first = spawned();
     let main = std::thread::current().id();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let read_seen = seen.clone();
-    let same = shared;
-    let join = crate::pc_glance_with(handle.clone(), move || {
+    let same = shared.clone();
+    crate::pc_glance_read_for_test(move || {
         *read_seen.lock().unwrap() = Some(std::thread::current().id());
         Some(same)
-    }).expect("the glance thread started");
+    });
+    let _ = rt.update_if(|s, tx| { let _ = crate::poll(s, 100.0, tx); false });
+    assert_eq!(rt.state.pc_at, 100.0, "the poll asked for core's glance");
+    assert_eq!(spawned(), first + 1, "the poll spawned a glance thread");
+    let join = crate::pc_glance_join_for_test().expect("the glance thread to join");
     join.join().unwrap();
     assert_ne!(seen.lock().unwrap().unwrap(), main, "glance was read on the poll thread");
+    assert_eq!(rt.state.pc, Some(shared.clone()), "the answer is not applied inline");
     rt.frame(FRAME as _);
+    assert_eq!(rt.state.pc, Some(shared.clone()));
     assert_eq!(GLANCE_VIEWS.load(std::sync::atomic::Ordering::Relaxed), 0, "an unchanged glance rebuilt the view");
+
+    let _ = rt.update_if(|s, tx| { let _ = crate::poll(s, 101.0, tx); false });
+    assert_eq!(rt.state.pc_at, 100.0, "not asked again within the interval");
+    assert_eq!(spawned(), first + 1, "no second glance within the interval");
+    assert!(crate::pc_glance_join_for_test().is_none(), "no thread was spawned within the interval");
 
     let changed = serde_json::json!({ "shared": false });
     let next = changed.clone();
-    let join = crate::pc_glance_with(handle, move || Some(next)).expect("the second glance thread started");
+    crate::pc_glance_read_for_test(move || Some(next));
+    let _ = rt.update_if(|s, tx| { let _ = crate::poll(s, 106.0, tx); false });
+    assert_eq!(rt.state.pc_at, 106.0, "asked again after it");
+    assert_eq!(spawned(), first + 2, "and spawned a second glance thread");
+    let join = crate::pc_glance_join_for_test().expect("the second glance thread");
     join.join().unwrap();
+    assert_eq!(rt.state.pc, Some(shared), "the new answer waits for the frame");
     rt.frame(FRAME as _);
     assert_eq!(rt.state.pc, Some(changed), "the answer reached State::pc through pc_came");
     assert!(GLANCE_VIEWS.load(std::sync::atomic::Ordering::Relaxed) > 0, "a changed glance rebuilds the view");
@@ -1089,23 +1097,75 @@ fn a_computer_hears_its_glance() {
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 #[test]
 fn a_computer_waits_for_the_first_picture_before_its_glance() {
-    let starts = || crate::PC_GLANCE_STARTS.with(|c| c.get());
-    let first = starts();
+    let _serial = GLANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let size = (160.0, 100.0);
+    let app = App::new(AppSpec::without_init("t", size, glance_view));
+    let handle = app.handle();
+    let mut s = crate::first_state(handle, crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+    let old = serde_json::json!({ "shared": true });
+    s.pc = Some(old.clone());
+    let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
+    for _ in 0..3 { rt.frame(FRAME as _); }
+    let spawned = || crate::PC_GLANCE_SPAWNS.with(|c| c.get());
+    let first = spawned();
     {
         let _ready = ReadyForTest::new(false);
         assert!(crate::startup::glance_ready(true), "a tray with no window has no first picture to wait for");
         assert!(!crate::startup::glance_ready(false), "a window waits for its first picture");
-        let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
-        rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "nothing is asked before the first picture"));
-        assert!(rt.state.pc.is_some(), "the old glance stays when no new one is asked");
-        assert_eq!(starts(), first, "no glance started before the first picture");
+        let at = rt.state.pc_at;
+        let _ = rt.update_if(|s, tx| { assert!(!s.follow_pc(100.0, tx), "nothing is asked before the first picture"); false });
+        assert_eq!(rt.state.pc_at, at, "the first look is not due before the first picture");
+        assert_eq!(rt.state.pc, Some(old.clone()), "the old glance stays when no new one is asked");
+        assert_eq!(spawned(), first, "no glance thread spawned before the first picture");
+        assert!(crate::pc_glance_join_for_test().is_none());
     }
     let _ready = ReadyForTest::new(true);
-    let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
-    rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "the look starts on its thread"));
+    let changed = serde_json::json!({ "shared": false });
+    let next = changed.clone();
+    crate::pc_glance_read_for_test(move || Some(next));
+    let _ = rt.update_if(|s, tx| { assert!(!s.follow_pc(100.0, tx), "the look starts on its thread"); false });
     assert_eq!(rt.state.pc_at, 100.0, "the first look after the picture is due");
-    assert!(rt.state.pc.is_some(), "the answer comes through pc_came, not inline");
-    assert_eq!(starts(), first + 1, "one glance started once the picture is there");
+    assert_eq!(spawned(), first + 1, "one glance thread spawned once the picture is there");
+    let join = crate::pc_glance_join_for_test().expect("the glance thread to join");
+    join.join().unwrap();
+    assert_eq!(rt.state.pc, Some(old), "the answer comes through pc_came, not inline");
+    rt.frame(FRAME as _);
+    assert_eq!(rt.state.pc, Some(changed), "the spawned glance reached State::pc through update_if");
+}
+
+/// A read that panics still clears the running mark, so the next glance is not lost.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+#[test]
+fn a_panicking_glance_lets_the_next_one_start() {
+    let _serial = GLANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let _ready = ReadyForTest::new(true);
+    let size = (160.0, 100.0);
+    let app = App::new(AppSpec::without_init("t", size, glance_view));
+    let handle = app.handle();
+    let mut s = crate::first_state(handle.clone(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+    let old = serde_json::json!({ "shared": true });
+    s.pc = Some(old.clone());
+    let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
+    for _ in 0..3 { rt.frame(FRAME as _); }
+    let spawned = || crate::PC_GLANCE_SPAWNS.with(|c| c.get());
+    let first = spawned();
+    crate::pc_glance_read_for_test(|| panic!("test glance read"));
+    crate::pc_glance(handle.clone());
+    assert_eq!(spawned(), first + 1, "the panicking glance was spawned");
+    let join = crate::pc_glance_join_for_test().expect("the panicking glance thread");
+    assert!(join.join().is_err(), "the read panicked on its thread");
+    rt.frame(FRAME as _);
+    assert_eq!(rt.state.pc, Some(old), "a panicking glance changed nothing");
+
+    let changed = serde_json::json!({ "shared": false });
+    let next = changed.clone();
+    crate::pc_glance_read_for_test(move || Some(next));
+    crate::pc_glance(handle);
+    assert_eq!(spawned(), first + 2, "the running mark was cleared after the panic");
+    let join = crate::pc_glance_join_for_test().expect("the next glance thread");
+    join.join().unwrap();
+    rt.frame(FRAME as _);
+    assert_eq!(rt.state.pc, Some(changed), "the next glance reached State::pc through update_if");
 }
 
 /// Windows' tray poll and its first menu go through the same gate: no core glance before a window has its first
