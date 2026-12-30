@@ -42,6 +42,23 @@ pub(crate) fn allowed() -> bool {
     true
 }
 
+/// Whether the app is what the person is looking at. A film's little window isn't.
+#[cfg(linked)]
+pub(crate) fn in_front() -> bool {
+    #[cfg(target_os = "android")]
+    return crate::android::in_front();
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+/// Whether this phone may be asked to type for a TV with a notification, while its app isn't in front.
+#[cfg(linked)]
+pub(crate) fn typing_allowed(s: &State) -> bool { s.prefs.notify.typing && allowed() }
+
+/// The app was opened with a TV's question up: it has a popup for it.
+#[cfg(linked)]
+pub(crate) fn typing_seen() { tell("typing", String::new()); }
+
 /// What the phone's own side is to do (Notices.kt `hear`).
 fn tell(what: &'static str, text: String) {
     #[cfg(target_os = "android")]
@@ -193,9 +210,12 @@ pub(crate) fn listen(n: crate::prefs::Notify) {
     use std::sync::atomic::Ordering::Relaxed;
     jasktv_core::notices::on_plan(|| tell("plan", String::new()));
     jasktv_core::typing::on_typing(|tv| {
-        // No longer wanted is said even when it's off: one may still be up.
-        let tv = tv.filter(|_| TYPING.load(Relaxed));
-        tell("typing", tv.map_or_else(String::new, |t| json!({ "name": t.name, "label": t.label, "open": format!("type/{}", crate::enc(&t.device)) }).to_string()));
+        // With the app in front its popup asks, and answers (devices/typing.rs `asked`).
+        let Some(t) = tv.filter(|_| !in_front()) else { return tell("typing", String::new()) };
+        if !TYPING.load(Relaxed) || !allowed() { return crate::devices::answer_from(&t.device, &t.ask, "cant"); }
+        // What is in the box already may be private: the notification has only what it's for.
+        tell("typing", json!({ "name": t.name, "label": t.label, "device": t.device, "field": t.field, "secure": t.secure, "open": format!("type/{}", crate::enc(&t.device)) }).to_string());
+        crate::devices::answer_from(&t.device, &t.ask, "asked");
     });
     jasktv_core::on_saving(|now, ended| {
         if !DOWNLOADS.load(Relaxed) { return; }
