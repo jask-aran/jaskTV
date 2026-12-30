@@ -403,6 +403,13 @@ pub unsafe extern "system" fn Java_app_jasktv_rune_NoticesKt_typingReply(env: *m
     std::panic::catch_unwind(|| match jasktv_core::typing::reply(&device, &field, &text) { Some(true) => 0, None => 1, Some(false) => 2 }).unwrap_or(2)
 }
 
+/// What the installer said of an update (Updates.kt).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_jasktv_rune_UpdatesKt_updateSaid(env: *mut c_void, _class: *mut c_void, why: *mut c_void) {
+    // SAFETY: Android calls this with its thread's own environment and a string.
+    if let Ok(why) = unsafe { Jni(env as Env).string_value(why as Obj) } { *crate::updates::SAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(why); }
+}
+
 /// Reads the sports schedules again for what is to be told, with the app closed (Notices.kt's job). `dir` is core's folder.
 /// Core isn't started, and nothing but the sports sources is asked.
 #[unsafe(no_mangle)]

@@ -26,7 +26,7 @@ Use the real code and design names. When the user describes a component, state i
 
 Rune is pinned at `6e57ad774e94b3409cd24ba138678b43e7e9ff5a` (github.com/anomalyco/rune). Each build makes its own checkout, puts every patch on in name order and copies the app in as `examples/jasktv`. Never edit Rune in a checkout: change or add a patch.
 
-The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-final:app/...` reads it. GitHub's v1.2.0 is that app.
+The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-final:app/...` reads it. 
 
 ## Builds: Linux or Windows
 
@@ -40,7 +40,7 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 | All checks at once, Windows types included | the VPS | `tools/dev/vc.sh` (about 30 s) | `exit 0` three times |
 | Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
 | Windows app, cross-built here | Linux (nix, mingw) | `QUICK=1 tools/rune-win-linux.sh` | `.local/windows/jasktv-rune.exe` + `.dll` |
-| All four apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh make 2.0.0-dev.1`, then `publish` | a draft release, then a public one |
+| All four apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh 1.1.0-dev.1` (Dev channel) or `1.1.0` (everyone); ask first | a public release, which installed apps offer |
 | Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh`; to offer it on the site, copy the zip to `.local/site-get/` | `.local/mac-linux/zedTV-mac.zip` |
 | Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
 | Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |

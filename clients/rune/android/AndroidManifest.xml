@@ -4,8 +4,8 @@
      (app/), so both install side by side. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.jasktv.rune"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="1.0.0-dev.0">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -34,6 +34,9 @@
 
     <!-- What a finger feels (Haptics.kt). It asks nobody, and follows the phone's setting for touch feedback. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Its own newer versions (Updates.kt). Android asks each time. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -131,6 +134,9 @@
         <!-- What is typed in a notification for a TV. Only the notification calls it, by its name. -->
         <receiver
             android:name="app.jasktv.rune.TypingReceiver"
+            android:exported="false" />
+        <receiver
+            android:name="app.jasktv.rune.UpdateReceiver"
             android:exported="false" />
         <service
             android:name="app.jasktv.rune.NoticeJob"

@@ -1,5 +1,6 @@
-# Builds every app on Linux and puts them in one draft release, which nobody sees until `tools/release.sh publish`.
-# `tools/release.sh make` starts it with a tag. Started by hand it only builds, and keeps the files with the run.
+# Builds every app on Linux and, once all four are there, gives them out as one release, which the installed apps find
+# (clients/rune/src/updates.rs). `tools/release.sh` starts it with a tag; a "-dev." one is for the Dev channel only. Started by hand
+# it only builds, and keeps the files with the run.
 name: Apps
 on:
   push:
@@ -70,7 +71,7 @@ jobs:
       - run: mkdir -p give && cp "${{ matrix.made }}" "give/${{ matrix.as }}"
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.app }}", path: give/, compression-level: 0, retention-days: 14 }
-  draft:
+  release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-24.04
@@ -81,4 +82,5 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
         run: |
           cd give; sha256sum zedTV-* | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "zedTV ${GITHUB_REF_NAME#v}" --generate-notes ./*
+          case "$GITHUB_REF_NAME" in *-dev.*) channel=(--prerelease --latest=false) ;; *) channel=(--latest) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${channel[@]}" --verify-tag --title "zedTV ${GITHUB_REF_NAME#v}" --generate-notes ./*

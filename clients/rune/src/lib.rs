@@ -38,6 +38,7 @@ mod mac;
 pub mod android;
 mod ui;
 mod outside;
+mod updates;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod jump;
 #[cfg(any(windows, test))]
@@ -1469,6 +1470,7 @@ pub struct State {
     /// Whether a film was on when that was last looked at.
     film_on: bool,
     pub mac_buttons: MacButtons,
+    pub updates: updates::Updates,
     /// Whether a Mac's window was in full screen when that was last looked at.
     #[cfg(target_os = "macos")]
     window_full: bool,
@@ -8428,6 +8430,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Publish playback to the Windows media session (no-op elsewhere / with nothing playing).
     smtc::sync(s);
+    s.poll_updates(now);
     #[cfg(target_os = "android")]
     outside::polled(s);
     // Persist volume changes (slider, keys), coalesced to at most once a second while they move:
@@ -10517,6 +10520,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         small: false,
         film_full: false,
         film_on: false,
+        updates: Default::default(),
         mac_buttons: MacButtons { on: cfg!(target_os = "macos"), ..Default::default() },
         #[cfg(target_os = "macos")]
         window_full: false,

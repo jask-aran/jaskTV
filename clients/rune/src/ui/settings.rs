@@ -92,6 +92,7 @@ pub(super) fn list(s: &State, header: f32, under_header: bool) -> El {
         }
         if on { line = line.autofocus(); }
         if p == Page::Account && s.approve_pending.is_some() { line = line.child(el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F))); }
+        if p == Page::About && s.updates.newer().is_some() { line = line.child(update_dot()); }
         list = list.child(line);
     }
     col().h_full().w(list_x() + list_w() + between()).pl(list_x()).pt(if under_header { header } else { 0.0 } + page_header() + 16.0).child(list)
@@ -135,7 +136,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         Page::Look => return None,
         Page::Server => server_labels(s).0.to_string(),
         Page::Parental => (if s.prefs.pin.is_empty() { "No PIN" } else { "PIN set" }).to_string(),
-        Page::About => concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
+        Page::About => match s.updates.newer() { Some(n) => format!("Version {} is here", n.version), None => concat!("Version ", env!("CARGO_PKG_VERSION")).into() },
         Page::Notifications => return Some(if crate::notices::allowed() { for_whom(s) } else { format!("Not allowed by {}", system()) }),
     })
 }
@@ -644,12 +645,38 @@ fn when_closed(s: &State) -> El {
 
 // ---- About -------------------------------------------------------------------------------------------------------
 
+/// This version, and the newer one there is.
+fn version(s: &State) -> El {
+    use crate::updates::{Step, HERE};
+    let look = || button("update-look", "Check for updates", |s: &mut State, _: &mut Tx| s.look_for_update(true));
+    let now = |name: &str| main_button("update-now", name, |s: &mut State, _: &mut Tx| s.update_now());
+    let here = format!("Version {HERE}");
+    let again = if cfg!(target_os = "android") { "" } else { " zedTV starts again by itself." };
+    let (sub, control) = match &s.updates.step {
+        Step::Unknown => (here, look()),
+        Step::Asking => (format!("{here}. Checking…"), el()),
+        Step::Newest => (format!("{here}, the newest"), look()),
+        Step::NoAnswer => (format!("{here}. GitHub, where new versions are, didn’t answer."), look()),
+        Step::Found(n) => (format!("{here}. Version {} is here.{again}", n.version), now("Update")),
+        Step::Getting(n, p) => (format!("Downloading version {}, {p}%", n.version), el()),
+        Step::Placing(n) if cfg!(target_os = "android") => (format!("{} asks you about version {}", system(), n.version), now("Update")),
+        Step::Placing(n) => (format!("Changing to version {}…", n.version), el()),
+        Step::Failed(n, why) => (format!("Version {} isn’t in place. {why}", n.version), now("Try again")),
+    };
+    setting("zedTV", Some(&sub), control)
+}
+
 fn about(s: &State) -> Vec<El> {
     #[cfg(target_os = "android")]
     let player = if crate::android::player_engine_exo() { "ExoPlayer, with MediaCodec" } else { "mpv, with MediaCodec" };
     #[cfg(not(target_os = "android"))]
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else { "The browser’s" };
-    let mut rows = vec![setting("zedTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
+    let mut rows = vec![if crate::updates::Updates::offered() { version(s) } else { setting("zedTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()) }];
+    if crate::updates::Updates::offered() {
+        rows.push(setting_choice("Updates", Some(if s.prefs.dev_channel { "Dev has what’s new first, and more goes wrong in it" } else { "Release has the versions that are ready" }),
+            segmented("update-channel", &["Release", "Dev"], s.prefs.dev_channel as usize, |s, i, _| s.set_dev_channel(i == 1))));
+    }
+    rows.push(setting("Player", Some(player), el()));
     if desktop_layout() {
         let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
         rows.push(setting("Keyboard shortcuts", Some(&keys), button("show-shortcuts", "Show", |s, _| s.keys.list = true)).key("about-keys"));

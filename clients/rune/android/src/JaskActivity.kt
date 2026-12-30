@@ -668,6 +668,7 @@ class JaskActivity : RuneActivity() {
         fun notice(what: String, text: String) {
             val a = current.get()
             a?.applicationContext?.let { app = it }
+            if (what == "update") return Updates.install(a ?: app ?: return, text)
             Notices.hear(app, a, what, text)
         }
 

@@ -2541,7 +2541,8 @@ fn sidebar(s: &State, h: f32) -> El {
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
         .help(shortcuts::key_of(shortcuts::Do::Page(Dest::Settings))).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
         .child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }));
+        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).grow(1.0))
+        .children(s.updates.newer().is_some().then(update_dot));
     bar.child(el().grow(1.0)).child(settings_row.tv())
 }
 
@@ -2590,8 +2591,13 @@ fn account_button(s: &State, size: f32) -> El {
     // A phone's help ghosted after a tap.
     let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), &if compact() { String::new() } else { shortcuts::hint(help, shortcuts::Do::Account) }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
+    // On a computer Settings has a line of its own, which says it.
+    let button = button.children((!desktop_layout() && s.updates.newer().is_some()).then(|| update_dot().pin(None, Some(1.0), Some(1.0), None)));
     if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
 }
+
+/// There's a newer version (Settings, About).
+pub(super) fn update_dot() -> El { el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F)) }
 
 /// What it opens: the profiles, one of them being changed, or the account they're in.
 fn account_menu(s: &State) -> El {
