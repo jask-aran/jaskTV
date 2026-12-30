@@ -120,6 +120,8 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
     p.subtitle_clear.set(foot / h.max(1.0));
     let v = video(p)?;
     let track = v.subtitle_track();
+    // Off, with none from outside: nothing a timing lookup could bring up.
+    if track < 0 && p.found.on.is_none() { return None; }
     let found = p.found.up(t, s.subtitle_timing(p));
     if track < 0 && found.is_none() { return None; }
     let now = found.unwrap_or_else(|| v.subtitles(t));
@@ -161,6 +163,9 @@ fn timed(p: &Play) -> String {
 #[cfg(test)]
 thread_local! { static TIMED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+#[cfg(test)]
+thread_local! { static TIMING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl State {
     /// The profile's, or while core hasn't said, what this device had last.
     pub(crate) fn subtitle_style(&self) -> Style { self.prefs.subtitle_style.sane() }
@@ -168,6 +173,8 @@ impl State {
     /// How much later than the file says they are, in ms, of the copy that plays. Reads the timing's key without
     /// making one, since poll asks it every tick while a film plays.
     pub(crate) fn subtitle_timing(&self, p: &Play) -> i32 {
+        #[cfg(test)]
+        TIMING_READS.with(|c| c.set(c.get() + 1));
         if let Some(t) = &p.found.on {
             let all = &self.prefs.subtitle_timing;
             all.iter().rev().find(|x| x.key.strip_prefix(p.item.media_key.as_str())

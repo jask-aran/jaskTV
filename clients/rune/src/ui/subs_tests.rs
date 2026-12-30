@@ -66,6 +66,27 @@ fn reading_the_subtitle_timing_at_each_poll_copies_no_key() {
     assert_eq!(super::TIMED_KEYS.with(|c| c.get()), 0, "poll copied the subtitle timing's key every tick");
 }
 
+/// With subtitles off and none from outside, drawing the player every frame reads no subtitle timing.
+#[test]
+fn a_film_with_subtitles_off_reads_no_timing_while_drawing() {
+    let _lock = crate::i18n::lock_locale();
+    let engine = engine();
+    engine.subtitle.set(-1);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    film(rt);
+    rt.update(|s, _| { let clock = s.clock; if let Some(p) = s.play.as_mut() { p.shown_until = clock + 60.0; } });
+    super::TIMING_READS.with(|c| c.set(0));
+    let mut drawn = 0;
+    for _ in 0..20 {
+        rt.update(|_, tx| tx.instant());
+        rt.frame(1.0 / 60.0);
+        if has(rt, "seek") { drawn += 1; }
+    }
+    assert!(drawn > 0, "the player was drawn with its controls up");
+    assert_eq!(super::TIMING_READS.with(|c| c.get()), 0, "drawing a film with subtitles off read the timing every frame");
+}
+
 #[test]
 fn the_panel_sets_the_time_and_the_size() {
     let _lock = crate::i18n::lock_locale();
