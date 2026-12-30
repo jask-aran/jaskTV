@@ -548,10 +548,10 @@ mod tests {
             LocaleInfo::new("en", "en", "English", false),
             LocaleInfo::new("fr", "fr", "Français", false),
         ];
-        static EN_SPANS: [[u8; 8]; 2] = [span(0, 4), span(4, 7)];
+        static EN_SPANS: [[u8; 8]; 2] = [span(0, 4), span(4, 9)];
         static FR_SPANS: [[u8; 8]; 2] = [span(0, 6), span(u32::MAX, 0)];
         static MESSAGES: [Messages; 2] = [
-            Messages::new("KeepRemoved", EN_SPANS.as_flattened()),
+            Messages::new("KeepTaken out", EN_SPANS.as_flattened()),
             Messages::new("Garder", FR_SPANS.as_flattened()),
         ];
         static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
@@ -560,7 +560,7 @@ mod tests {
         let removed = Key::named(&KEYS, "Removed");
         assert!(i18n.set_locale(1));
         assert_eq!(i18n.text(keep), "Garder", "the present French key is used");
-        assert_eq!(i18n.text(removed), "Removed", "the removed French key falls back to English");
+        assert_eq!(i18n.text(removed), "Taken out", "the removed French key falls back to English, not its key name");
     }
 
     #[test]
