@@ -107,7 +107,7 @@ fn headers_can_not_carry_anything_else() {
 
 /// The links a key would try, in order.
 fn tries(k: &str, streams: &[Stream], largest: Option<u64>, did: &dyn Fn(&str) -> Option<Did>) -> Vec<String> {
-    let found = [(Addon { id: "a".into(), name: "A".into(), base: String::new(), query: String::new(), manifest: String::new() }, Arc::new(streams.to_vec()))];
+    let found = [(Addon { id: "a".into(), name: "A".into(), base: String::new(), query: String::new(), manifest: String::new(), can: None }, Arc::new(streams.to_vec()))];
     copies(&found, &key(&format!("add|{}", k)), largest, did).iter().map(|c| c.stream.url.clone().unwrap().rsplit('/').next().unwrap().to_string()).collect()
 }
 
