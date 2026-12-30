@@ -446,10 +446,14 @@ struct Link {
     conn: Connection,
 }
 
-/// A short-lived credential a joined guest may present to get its old seat back without a new knock.
+/// A short-lived credential a guest may present to get its admitted seat back without a new knock.
 #[derive(Clone)]
 struct Resume {
     seat: String,
+    name: String,
+    device: String,
+    /// True until the seat has said Hello, so a lost Hello can resume into the seat the host already let in.
+    fresh: bool,
     at: Instant,
 }
 
@@ -1473,8 +1477,10 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
         Ok(Ok(Some(bytes))) => serde_json::from_slice::<Ack>(&bytes).ok(),
         _ => None,
     };
+    let refused = ack.as_ref().is_some_and(|a| !a.ok);
     let Some(ack) = ack.filter(|a| a.ok) else {
-        if had_resume {
+        // Only the host's own no retires the credential; a missing or garbled answer may be a dropped path and can be tried again.
+        if had_resume && refused {
             let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Me::Guest(g) = &mut s.me { g.resume = None; g.host_addr = None; }
         }
@@ -1682,7 +1688,8 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         if fresh {
             if let Some(a) = h.admissions.remove(&auth.reply) {
                 h.pending.remove(&a.ask);
-                Some((a.id, a.name, a.device, false))
+                let present = h.room.view().members.iter().any(|m| m.id == a.id && !m.host);
+                Some((a.id, a.name, a.device, false, !present))
             } else { None }
         } else if let Some(token) = auth.resume.as_deref().filter(|t| !t.is_empty()) {
             let old = h.resumes.get(token).cloned();
@@ -1691,14 +1698,18 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
                     let member = h.room.view().members.into_iter().find(|m| m.id == r.seat && !m.host);
                     if let Some(m) = member {
                         h.resumes.remove(token);
-                        Some((m.id, m.name, m.device, true))
+                        Some((m.id, m.name, m.device, true, false))
+                    } else if r.fresh {
+                        // The host admitted this seat and sent its Ack, but no Hello registered it yet.
+                        h.resumes.remove(token);
+                        Some((r.seat, r.name, r.device, true, true))
                     } else { None }
                 }
                 _ => None,
             }
         } else { None }
     };
-    let Some((id, name, device, _was_resume)) = accepted else {
+    let Some((id, name, device, _was_resume, fresh)) = accepted else {
         let no = frame_bytes(&Ack { ok: false, seat: String::new(), resume: String::new() });
         let _ = write_last(&mut send, &no).await;
         let _ = conn.close(1u8.into(), b"refused");
@@ -1711,7 +1722,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let Me::Host(h) = &mut s.me else { return; };
         if h.ended { drop(s); let _ = conn.close(1u8.into(), b"ended"); return; }
         let token = jasktv_engine::random_hex(24);
-        h.resumes.insert(token.clone(), Resume { seat: id.clone(), at: Instant::now() });
+        h.resumes.insert(token.clone(), Resume { seat: id.clone(), name: name.clone(), device: device.clone(), fresh, at: Instant::now() });
         if h.resumes.len() > MOST_PENDING {
             if let Some(old) = h.resumes.iter().min_by_key(|(_, r)| r.at).map(|(k, _)| k.clone()) { h.resumes.remove(&old); }
         }
@@ -1728,9 +1739,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
     let first = match tokio::time::timeout(HELLO_WAIT, read_frame(&mut recv, MOST)).await {
         Ok(Ok(Some(bytes))) => bytes,
         _ => {
-            let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if let Me::Host(h) = &mut s.me { h.resumes.remove(&resume_token); }
-            drop(s);
+            // Keep the resume token: the guest may have received the Ack just before its Hello was lost, and can come back with it.
             let _ = conn.close(1u8.into(), b"hello");
             return;
         }
@@ -1752,8 +1761,10 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             _ => None,
         });
         if let Some(why) = refused {
+            h.resumes.remove(&resume_token);
             Err(why)
         } else {
+            if let Some(r) = h.resumes.get_mut(&resume_token) { r.fresh = false; }
             h.next_token = h.next_token.wrapping_add(1);
             let token = h.next_token;
             let old = h.conns.insert(id.clone(), Link { out: out.clone(), token, conn: conn.clone() });
@@ -3320,5 +3331,97 @@ mod tests {
         assert_eq!(snap["share"]["on"], false, "a new copy of the same item ends sharing");
         assert!(snap["share"]["ticket"].is_null());
         h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_resume_kept_after_a_lost_hello_rejoins_the_seat_the_host_admitted() {
+        let h = host();
+        let g = guest("g0000201", "Ada");
+        let hello = knock(&h, &g, "ask-lost-hello", "Ada");
+        let reply = reply_frame(&h, "ask-lost-hello");
+        let hv: Value = serde_json::from_str(&hello).unwrap();
+        let rv: Value = serde_json::from_str(&reply).unwrap();
+        let fresh = json!({ "guest": hv["secret"], "reply": rv["secret"], "id": hv["id"] });
+        let id = hv["id"].as_str().unwrap().to_string();
+        let raw = Net::start(RelayMode::Disabled, false).unwrap();
+        let addr = h.net.addr();
+        let raw_end = raw.end.clone();
+        let got = raw.run(async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(4), raw_end.connect(addr.clone(), ALPN)).await else { return None; };
+            let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(4), conn.open_bi()).await else { return None; };
+            let auth_bytes = frame_bytes(&fresh);
+            write_frame(&mut send, &auth_bytes).await.ok()?;
+            let ack_bytes = match tokio::time::timeout(Duration::from_secs(4), read_frame(&mut recv, HELLO_MOST)).await {
+                Ok(Ok(Some(b))) => b,
+                _ => return None,
+            };
+            let ack: Ack = serde_json::from_slice(&ack_bytes).ok()?;
+            if !ack.ok { return None; }
+            // Stay silent instead of saying Hello; the host must close this connection at its deadline.
+            let closed = matches!(tokio::time::timeout(Duration::from_secs(4), read_frame(&mut recv, MOST)).await, Ok(_));
+            let Ok(Ok(conn2)) = tokio::time::timeout(Duration::from_secs(4), raw_end.connect(addr, ALPN)).await else { return None; };
+            let Ok(Ok((mut send2, mut recv2))) = tokio::time::timeout(Duration::from_secs(4), conn2.open_bi()).await else { return None; };
+            let resume = json!({ "guest": "", "reply": "", "id": id, "resume": ack.resume });
+            let bytes = frame_bytes(&resume);
+            if !matches!(tokio::time::timeout(Duration::from_secs(4), write_frame(&mut send2, &bytes)).await, Ok(Ok(()))) { return None; }
+            let ack2_bytes = match tokio::time::timeout(Duration::from_secs(4), read_frame(&mut recv2, HELLO_MOST)).await {
+                Ok(Ok(Some(b))) => b,
+                _ => return None,
+            };
+            let ack2: Ack = serde_json::from_slice(&ack2_bytes).ok()?;
+            let _ = conn2.close(0u8.into(), b"test");
+            Some((closed, ack2.ok))
+        });
+        raw.stop_join();
+        let (closed, resumed) = got.expect("the raw connections answered");
+        assert!(closed, "a connection that never says Hello is still closed at its deadline");
+        assert!(resumed, "the host still honours the resume credential it gave before the Hello was lost");
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_resume_with_no_answer_keeps_the_hosts_credential_for_another_try() {
+        use std::sync::atomic::AtomicUsize;
+        let fake = Net::start(RelayMode::Disabled, false).unwrap();
+        let addr = fake.end.addr();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let count = tries.clone();
+        let fake_end = fake.end.clone();
+        fake.handle.spawn(async move {
+            for _ in 0..2 {
+                let Some(incoming) = fake_end.accept().await else { break; };
+                let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(2), async { incoming.await }).await else { break; };
+                let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await else { break; };
+                let Ok(Ok(Some(bytes))) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv, HELLO_MOST)).await else { break; };
+                let Ok(auth) = serde_json::from_slice::<Auth>(&bytes) else { break; };
+                if auth.resume.as_deref() != Some("resume-token-for-fake") { break; }
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = conn.close(1u8.into(), b"drop");
+                    continue;
+                }
+                let yes = frame_bytes(&Ack { ok: true, seat: "g-seat".into(), resume: "r-new".into() });
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), write_frame(&mut send, &yes)).await, Ok(Ok(()))) { break; }
+                let hello = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv, MOST)).await;
+                if !matches!(hello, Ok(Ok(Some(_)))) { break; }
+                let view = frame_bytes(&Down::View(view_with_playback()));
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), write_frame(&mut send, &view)).await, Ok(Ok(()))) { break; }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let g = guest("g0000202", "Cy");
+        {
+            let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
+            gs.status = GuestStatus::Reconnecting;
+            gs.resume = Some("resume-token-for-fake".into());
+            gs.host_addr = Some(addr);
+        }
+        g.begin_rejoin();
+        wait_for(&g, "the guest retries its resume and joins", |s| s["state"] == "joined");
+        assert_eq!(tries.load(Ordering::SeqCst), 2, "the first resume died before an answer; the second still presented the credential");
+        g.shutdown_for_test();
+        fake.stop_join();
     }
 }
