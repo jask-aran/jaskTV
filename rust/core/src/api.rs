@@ -25,7 +25,7 @@
 //! matches (matcher.rs) in the background; a request reads the latest join and never waits for it.
 
 use crate::Core;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ mod live_look;
 mod live_made;
 mod live_pages;
 mod marks;
+mod personal;
 pub(crate) mod manage;
 mod remote_media;
 mod scores_known;
@@ -94,6 +95,8 @@ pub struct Api {
     dir: PathBuf,
     /// First-view responses for the main pages, served before the catalogue index is ready.
     views: crate::cache::ViewCache,
+    /// Discovery's rows for the profile on this device.
+    personal: personal::Personal,
     /// Saved positions of your own files (key "own:<file id>"): {"p", "d", "t"} in ms.
     own: Mutex<serde_json::Map<String, Value>>,
     /// Fingerprint-detected intro/credits by media key ({"intro", "credits"}), from prints clients
@@ -911,6 +914,7 @@ impl Api {
             opened_torrents: Mutex::new(sources::opened_torrents(&dir)),
             dir,
             views,
+            personal: personal::Personal::default(),
             own: Mutex::new(own),
             skips: Mutex::new(skips),
             skips_busy: AtomicBool::new(false),
@@ -3654,7 +3658,7 @@ impl Api {
         if featured.is_empty() && !shelves.is_empty() && !shows && core.link.synced(crate::free::on) {
             featured = crate::discovery::featured();
         }
-        let mut shelves = shelves.done();
+        let (mut shelves, waiting) = self.with_personal(core, ix, shows, &featured, shelves.done(), &card);
         if !owned.is_empty() {
             let recent: Vec<Value> = owned.iter().take(20).map(|o| o.card.clone()).collect();
             shelves.insert(shelves.len().min(1), json!({ "id": "server-recent", "title": "Recently added to your server", "style": "posters", "items": recent }));
@@ -3689,6 +3693,10 @@ impl Api {
         };
         // Move the finished cards into the response without serializing each Value again.
         let mut home = json!({ "allTitle": if shows { "All shows" } else { "All movies" } });
+        // Whose rows are among them, for a device that borrows the page.
+        home["profile"] = json!(core.link.profile());
+        // There will be more in a moment: the app asks again.
+        if waiting { home["cached"] = json!(true); }
         home["featured"] = Value::Array(featured);
         home["shelves"] = Value::Array(shelves);
         home["catalogueReady"] = json!(ix.count(shows) > 0 || !listed.is_empty());
@@ -4793,6 +4801,7 @@ fn lent(mut v: Value, profile: &str) -> Value {
             if v[list].is_array() { v[list] = json!([]); }
         }
         if v.get("continuation").is_some() { v["continuation"] = Value::Null; }
+        if let Some(rows) = v.get_mut("shelves").and_then(Value::as_array_mut) { rows.retain(|r| !personal::is(r)); }
         for list in ["episodes", "own", "copies"] {
             for row in v.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
                 if row.get("position").is_some() { row["position"] = Value::Null; }
@@ -6042,6 +6051,9 @@ mod browse_tests {
         let title = super::lent(json!({"episodes": [{"mediaKey": "own:1"}, {"mediaKey": "ep|a|1/2"}], "own": [1], "continuation": row("x", "own:1")}), "main");
         assert_eq!(title, json!({"episodes": [{"mediaKey": "ep|a|1/2"}], "own": [], "continuation": null}));
         assert_eq!(super::lent(json!([row("own:1", "own:1")]), "main"), json!([]));
+        let home = json!({"profile": "main", "shelves": [{"id": "for-you-because-5"}, {"id": "trending"}]});
+        assert_eq!(super::lent(home.clone(), "main"), home);
+        assert_eq!(super::lent(home, "ab")["shelves"], json!([{"id": "trending"}]), "what someone else watched isn't told");
     }
 
     #[test]
