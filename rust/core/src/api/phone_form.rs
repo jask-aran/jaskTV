@@ -16,7 +16,16 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const LONGEST: Duration = Duration::from_secs(15 * 60);
 const PAGE: &str = include_str!("phone_form.html");
 
-struct Open { server: Arc<Server>, shut: Arc<AtomicBool>, address: String, added: Arc<Mutex<Option<Value>>> }
+struct Open {
+    server: Arc<Server>,
+    shut: Arc<AtomicBool>,
+    address: String,
+    added: Arc<Mutex<Option<Value>>>,
+    /// The last form's QR rows, kept while a TV polls the same form every second.
+    qr: Option<(String, Vec<String>)>,
+    #[cfg(test)]
+    qr_builds: usize,
+}
 
 impl Drop for Open {
     fn drop(&mut self) {
@@ -40,9 +49,17 @@ impl PhoneForm {
                 if at.is_none() { return (500, messages::value(messages::PHONE_FORM_COULDNT_OPEN, "This TV couldn’t open its page.")); }
             }
         }
-        let Some(o) = at.as_ref() else { return (200, json!({ "open": false })) };
-        // The part after # tells the page which form to begin with.
-        (200, json!({ "open": true, "address": o.address, "qr": qr(&format!("{}#{action}", o.address)), "added": *o.added.lock().unwrap() }))
+        let Some(o) = at.as_mut() else { return (200, json!({ "open": false })) };
+        // The part after # tells the page which form to begin with; only a changed form has a new code.
+        if o.qr.as_ref().is_none_or(|(was, _)| was.as_str() != action) {
+            #[cfg(test)]
+            {
+                o.qr_builds += 1;
+            }
+            o.qr = Some((action.to_string(), qr(&format!("{}#{action}", o.address))));
+        }
+        let rows = &o.qr.as_ref().unwrap().1;
+        (200, json!({ "open": true, "address": o.address, "qr": rows, "added": *o.added.lock().unwrap() }))
     }
 }
 
@@ -68,7 +85,15 @@ fn open(core: Weak<Core>, here: String) -> Option<Open> {
         }
         over.store(true, Ordering::Release);
     }).ok()?;
-    Some(Open { server, shut, address, added })
+    Some(Open {
+        server,
+        shut,
+        address,
+        added,
+        qr: None,
+        #[cfg(test)]
+        qr_builds: 0,
+    })
 }
 
 /// Answers one request. What was added, when that is what it did.
@@ -173,6 +198,25 @@ mod tests {
         assert_eq!(form.action(&core, "close").1["open"], false);
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(code(ureq::get(&at).timeout(Duration::from_secs(1)).call()), 0);
+    }
+
+    /// A TV polls the same form every second: its QR rows stay built until the form changes.
+    #[test]
+    fn a_polled_phone_form_reuses_its_qr_rows_until_the_form_changes() {
+        let form = PhoneForm(Mutex::new(open(Weak::new(), "127.0.0.1".into())));
+        let weak = Weak::new();
+        let builds = || form.0.lock().unwrap().as_ref().unwrap().qr_builds;
+        let first = form.action(&weak, "xtream").1;
+        assert_eq!(builds(), 1);
+        for _ in 0..5 {
+            let again = form.action(&weak, "xtream").1;
+            assert_eq!(again["qr"], first["qr"], "the same form keeps its code");
+        }
+        assert_eq!(builds(), 1, "a poll for the same form rebuilt its QR");
+        let other = form.action(&weak, "jellyfin").1;
+        assert_eq!(builds(), 2, "another form has its own address fragment and QR");
+        assert_ne!(other["qr"], first["qr"]);
+        let _ = form.action(&weak, "close");
     }
 
     /// A core over `dir` with nothing in it: no playlists, no library, no account.
