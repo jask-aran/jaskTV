@@ -4534,7 +4534,7 @@ impl State {
     }
 
     /// Lets the account's other devices use this computer as their server, or no longer.
-    #[cfg(any(windows, target_os = "macos", feature = "mpv", test))]
+    #[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
     pub fn set_sharing(&mut self, on: bool) {
         self.prefs.share = on;
         self.save_prefs_checked();
