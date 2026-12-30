@@ -1088,6 +1088,15 @@ fn card_grow_pads(s: &State, key: &str) -> bool {
     card_grow_focused(s, key) || (on_tv() && card_grow_active(s, key))
 }
 
+/// AniList's own blue.
+const ANILIST: u32 = 0x02A9FF;
+
+/// A title's score in a line of facts: an anime's is AniList's where it has one.
+fn score_words(s: &State, show: bool, tmdb: Option<i64>, tmdb_score: Option<f64>) -> Option<String> {
+    let anilist = tmdb.and_then(|id| *s.anime_scores.get(&(show, id))?);
+    anilist.map(|n| format!("AniList {n}%")).or_else(|| rating(tmdb_score))
+}
+
 fn rating(r: Option<f64>) -> Option<String> { r.filter(|r| *r > 0.0).map(|r| format!("★ {r:.1}")) }
 fn quality(q: i64) -> Option<&'static str> { match q { q if q >= 500 => Some("8K"), q if q >= 400 => Some("4K"), q if q >= 350 => Some("1440p"), q if q >= 300 => Some("FHD"), q if q >= 200 => Some("HD"), q if q >= 100 => Some("SD"), _ => None } }
 /// Unboxed resolution lettering, sized by its visible height rather than the icon's square canvas.
@@ -3211,6 +3220,29 @@ fn card_watchlist_action(s: &State, card: &std::rc::Rc<Card>, key: &str) -> El {
 
 /// The scores under a card ("TMDB 7.4  IMDb 7.9") as one text: a row of cards is built while the page scrolls, and
 /// every element in it is laid out, painted and taken down again.
+/// The scores under a card, and whether they're only there for their room: an anime's has AniList's alone, and the others
+/// only where AniList has none.
+fn card_scores(s: &State, card: &Card, one_line: bool) -> (Vec<(&'static str, String, Color)>, bool) {
+    let mut scores = Vec::new();
+    if let Some(score) = card.rating.filter(|r| *r > 0.0) { scores.push(("TMDB", format!("{score:.1}"), c(0x71C8DD))); }
+    let Some(title) = card.tmdb.map(|id| (card.show, id)) else { return (scores, false) };
+    if card.anime() {
+        match s.anime_scores.get(&title) {
+            Some(Some(score)) => return (vec![("AniList", format!("{score}%"), c(ANILIST))], false),
+            Some(None) => {}
+            None if one_line => return (Vec::new(), true),
+            None => return (scores, true),
+        }
+    }
+    match s.card_imdb_scores.get(&title) {
+        Some(Some(score)) => scores.push(("IMDb", score.clone(), c(0xF5C518))),
+        Some(None) => {}
+        // Not known yet: on the one line, against its right end, the first would move over for the second. Both come together.
+        None => if one_line { scores.clear(); }
+    }
+    (scores, false)
+}
+
 pub(crate) fn card_ratings(scores: &[(&str, String, Color)]) -> El {
     // Two scores are a little wider than a phone's poster: they run on past it whole, rather than losing the second.
     row().w_full().child(ratings_text(scores))
@@ -3514,21 +3546,13 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             details = details.child(facts.wrap().max_lines(2).pt(if tv { 4.0 } else { 5.0 }));
             el()
         };
-        let mut scores = Vec::new();
-        if let Some(score) = card.rating.filter(|r| *r > 0.0) {
-            scores.push(("TMDB", format!("{score:.1}"), c(0x71C8DD)));
-        }
+        let (scores, waits) = card_scores(s, card, one_line);
+        let anime = card.anime();
         if let Some(id) = card.tmdb {
             let title = (card.show, id);
-            match s.card_imdb_scores.get(&title) {
-                Some(Some(score)) => scores.push(("IMDb", score.clone(), c(0xF5C518))),
-                Some(None) => {}
-                // Not known yet: on the one line, against its right end, the first would move over for the second. Both come together.
-                None => if one_line { scores.clear(); }
-            }
             details = details.on_shown(move |s: &mut State, visible, _| {
                 if visible {
-                    s.load_card_imdb_score(title);
+                    if anime { s.load_anime_score(title); } else { s.load_card_imdb_score(title); }
                     if landscape { s.load_card_artwork(title); }
                 }
             });
@@ -3537,7 +3561,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         details = details.child(if one_line {
             let line = row().w_full().h(facts_size * 1.35).mt(6.0).items_center().child(facts.shrink_by(if midway { 1.0 } else { 0.0 }));
             if midway || scores.is_empty() { line } else { line.child(el().grow(1.0)).child(ratings_text(&scores).pl(4.0).key("scores").transition(rune::Transition::opacity())) }
-        } else if scores.is_empty() { el().h(above) } else { card_ratings(&scores).pt(above) });
+        } else if scores.is_empty() { el().h(above) } else { card_ratings(&scores).pt(above).opacity(if waits { 0.0 } else { 1.0 }) });
     }
     // Fast ease-out so rapid Left/Right taps land on an already-grown card; the surface's
     // hover_motion drives both the hover scale and the details' group_scale visual.
@@ -3732,7 +3756,7 @@ fn remembered_card(s: &State, card: &Card, wide: bool, key: &str, args: impl std
     if wide && (card.logo.is_some() || card.tmdb.is_some_and(|t| matches!(s.card_artwork.get(&(card.show, t)), Some(Some(_))))) { return build(); }
     let art = card_image(card, wide);
     let logo = card.network_logo.as_ref().filter(|l| !l.is_empty()).map(|l| net::image(l, "w154"));
-    let score = card.tmdb.and_then(|t| s.card_imdb_scores.get(&(card.show, t)));
+    let score = card.tmdb.map(|t| (s.card_imdb_scores.get(&(card.show, t)), s.anime_scores.get(&(card.show, t))));
     let layout = (on_tv(), phone_layout(), compact(), card_grow(s).to_bits(), titles_under(s), s.prefs.show_card_titles(false),
         GLASS.load(std::sync::atomic::Ordering::Relaxed), GLASS_REDUCED_TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed));
     let marks = (s.any_downloaded(), s.downloaded_title(card.show, card.tmdb), s.downloading_title(card.show, card.tmdb),
@@ -4740,8 +4764,12 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     let backdrop = hero_art(s, card.backdrop.as_deref().or(card.poster.as_deref()), w, compact())
         .key(format!("hero-art-{}", card.key)).transition(rune::Transition::opacity());
     let facts = [card.rank.map(|r| format!("#{r} this week")), card.year.map(|y| y.to_string()), card.network.clone(), card.status.clone(),
-        rating(card.rating), quality(card.quality).map(String::from)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        score_words(s, card.show, card.tmdb, card.rating), quality(card.quality).map(String::from)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
     let mut text_block = col().max_w(if compact() { (w - 80.0).clamp(200.0, 330.0) } else if on_tv() { tv_metrics::HERO_TEXT_MAX_W.min(w - 41.0) } else { 600.0f32.min(w - 48.0) }).child(title_art(s, card.logo.as_deref(), &card.title, if compact() { (w - 96.0).clamp(180.0, 320.0) } else if on_tv() { (w - 54.0).clamp(170.0, tv_metrics::HERO_LOGO_MAX_W) } else { (w - 64.0).clamp(200.0, 440.0) }, if compact() { 62.0 } else if on_tv() { tv_metrics::HERO_LOGO_H } else { 130.0 })).child(el().h(if on_tv() { 9.0 } else { 10.0 }));
+    if let Some(id) = card.tmdb.filter(|_| card.anime()) {
+        let title = (card.show, id);
+        text_block = text_block.on_shown(move |s: &mut State, visible, _| if visible { s.load_anime_score(title); });
+    }
     if !facts.is_empty() { text_block = text_block.child(label(facts, if compact() { 13.0 } else if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(0xD8D5D0)).truncate()); }
     if !compact() { if let Some(o) = &card.overview { text_block = text_block.child(label(o.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 400.0, c(0xDADADA)).wrap().max_lines(3).pt(if on_tv() { 10.0 } else { 12.0 })); } }
     let shared = std::rc::Rc::new(card.clone());
@@ -5356,8 +5384,8 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             .child(col().key("title-name").min_h(45.0).items_center().justify_center().child(if let Some(logo) = logo {
                 title_art(s, Some(logo), &card.title, width.min(250.0), 45.0)
             } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
-            // As high as they are once TMDB's are among them: a show's are two lines.
-            .child(title_badges(s, card, page, d).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 20.0, _ => 50.0 }));
+            // As high as they are once TMDB’s are among them: a show’s are two lines, and the ratings one more.
+            .child(title_badges(s, card, page, d).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 45.0, _ => 72.0 }));
         info = info.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, width), None => actions_room(s, page, width) });
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
@@ -5526,20 +5554,30 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
             .child(el().px(4.0).py(1.0).radius(3.0).fill(bg).child(label(badge, 10.5, 900.0, Color::BLACK)))
             .child(label(score, 13.5, 600.0, Color::WHITE))
     };
+    // On a line of their own, whatever fits beside the facts: it's kept while they may still come.
+    let facts_line = line;
+    let mut line = row().key("title-ratings").w_full().min_h(17.0).items_center().gap(10.0).flex_wrap();
+    if phone { line = line.justify_center(); }
+    let mut any = page.is_none_or(|p| p.waits_for("details"));
     if let Some(score) = d.and_then(|d| d.tmdb_score).or(card.rating).or(info.rating).filter(|r| *r > 0.0) {
+        any = true;
         let imdb = d.is_some_and(|d| d.rated_by.as_deref() == Some("IMDb"));
         line = line.child(if imdb { rating_pill("IMDb", c(0xF5C518), format!("{score:.1}")) } else { rating_pill("TMDB", c(0x01B4E4), format!("{score:.1}")) });
     }
     if let Some(imdb) = d.filter(|d| d.rated_by.is_none()).and_then(|d| d.imdb.as_ref()).and_then(|id| s.imdb_scores.get(id)).and_then(|score| score.as_ref()) {
+        any = true;
         line = line.child(rating_pill("IMDb", c(0xF5C518), imdb.clone()));
     }
-    if let Some(score) = anime::of(s, card).and_then(|a| a.score) {
-        line = line.child(rating_pill("AniList", c(0x02A9FF), format!("{score}%")).key("anilist-score"));
+    let anilist = anime::of(s, card).and_then(|a| a.score).or_else(|| *s.anime_scores.get(&(card.show, card.tmdb?))?);
+    if let Some(score) = anilist {
+        any = true;
+        line = line.child(rating_pill("AniList", c(ANILIST), format!("{score}%")).key("anilist-score"));
     } else if anime::waits(s, card, page) {
-        // Its room, so that a line it starts doesn't push the page down.
-        line = line.child(rating_pill("AniList", c(0x02A9FF), "00%".into()).key("anilist-score").opacity(0.0));
+        // Its room, so that nothing moves when it comes.
+        any = true;
+        line = line.child(rating_pill("AniList", c(ANILIST), "00%".into()).key("anilist-score").opacity(0.0));
     }
-    line
+    col().w_full().gap(8.0).child(facts_line).children(any.then_some(line))
 }
 
 fn playing(card: &Card, e: &Episode) -> Playing {
@@ -5614,6 +5652,38 @@ fn watchlist_action(s: &State, card: &Card) -> El {
     title_growth_slot(s, "watchlist-toggle", 58.0 + text.chars().count() as f32 * 9.0,
         title_action(s, "watchlist-toggle", text, if saved { &icons::STAR_FILLED } else { &icons::STAR }, saved)
         .on_press(move |s: &mut State| s.toggle_watchlist(target.clone())))
+}
+
+/// Marks the whole title as watched or takes that back. A tick, and no words on it: with them the row would need another line.
+fn watched_action(s: &State, page: &TitlePage, card: &Card, eps: &[(Episode, usize)]) -> El {
+    let seen = seen_whole(page, card, eps);
+    let mark = crate::Mark { card: std::rc::Rc::new(card.clone()), season: None, episode: None, on: !seen };
+    let words = mark.words();
+    round_action(s, "title-watched", &words, &icons::CHECK, seen, move |s| s.mark_watched(&mark))
+}
+
+/// Whether a title was seen to the end: a film in the copy watched last, a show in every episode there is, its specials aside.
+fn seen_whole(page: &TitlePage, card: &Card, eps: &[(Episode, usize)]) -> bool {
+    if !card.show {
+        return page.own.iter().filter_map(|e| e.position.as_ref()).chain(page.copies.iter().filter_map(|c| c.position.as_ref()))
+            .filter(|p| p.p > 0).max_by_key(|p| p.t).is_some_and(|p| p.finished());
+    }
+    let regular = eps.iter().any(|(e, _)| e.season > 0);
+    let mut counted = eps.iter().filter(|(e, _)| e.season > 0 || !regular).peekable();
+    counted.peek().is_some() && counted.all(|(e, _)| watched(e))
+}
+
+/// One of a title page's actions with only its picture; `words` are what it's called.
+fn round_action(s: &State, key: &str, words: &str, glyph: &'static rune::Icon, active: bool, press: impl Fn(&mut State) + 'static) -> El {
+    let (grow, side) = (card_grow_curve(), if on_tv() { tv_metrics::TITLE_PILL_H } else { 48.0 });
+    let base = el().key(key.to_string()).size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer);
+    let base = if on_tv() { base.fill(white(if active { 0.17 } else { 0.10 })).border(1.0, white(if active { 0.30 } else { 0.18 })) }
+        else { glass_live_art(base, side / 2.0) };
+    let (fill, ink) = if active && !on_tv() { (Color::WHITE, Color::BLACK) } else { (white(0.18), Color::WHITE) };
+    let base = if active && !on_tv() { base.fill(fill) } else { base.hover_fill(fill) };
+    title_growth_slot(s, key, side, base.hover_scale(card_grow(s)).hover_motion(grow, grow).tv().focus_fill(white(0.14))
+        .focusable(true).press_on_return().label(words.to_owned()).help(words.to_owned())
+        .on_press(move |s: &mut State| press(s)).child(icon(glyph, if on_tv() { 15.0 } else { 18.0 }).color(ink)))
 }
 
 /// Growth slot for the title page's big action pills, as media cards have: constant vertical
@@ -5790,7 +5860,8 @@ fn play_buttons(
         },
     };
     #[cfg(linked)]
-    let cast = Some(crate::devices::Choice::new(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map_or(0, |p| p.d)))
+    // Marked as watched without ever being opened, it has a length of 1.
+    let cast = Some(crate::devices::Choice::new(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map(|p| p.d).filter(|d| *d > 1).unwrap_or(0)))
         .filter(|c| crate::devices::linked() && !item.media_key.is_empty() && (cfg!(engine) || c.item().is_some()));
     let phone = compact();
     // On a phone Play and Sources share one row, so size them from `width` here (the row's 10pt gap
@@ -5872,6 +5943,7 @@ fn play_buttons(
         actions = actions.child(title_growth_slot(s, "sources", sources_est, sources));
         actions = actions.child(watchlist_action(s, card));
     }
+    if card.tmdb.is_some() || of_this_library(page) { actions = actions.child(watched_action(s, page, card, eps)); }
     #[cfg(linked)]
     if let Some(item) = cast {
         actions = actions.child(title_growth_slot(s, "play-on", 58.0 + "Play on".chars().count() as f32 * 9.0,
@@ -5885,11 +5957,7 @@ fn play_buttons(
             title_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false).on_press(move |s: &mut State| s.open_files(&card))));
     } else if of_this_library(page) {
         let card = card.clone();
-        let (grow, side) = (card_grow_curve(), 48.0);
-        actions = actions.child(title_growth_slot(s, "title-files", side,
-            glass_live_art(el().key("title-files").size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer), side / 2.0).hover_fill(white(0.18))
-                .hover_scale(card_grow(s)).hover_motion(grow, grow).focusable(true).press_on_return().help(MANAGE_FILES)
-                .on_press(move |s: &mut State| s.open_files(&card)).child(icon(&icons::FOLDER, 18.0).color(Color::WHITE))));
+        actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
     actions
 }
@@ -6063,6 +6131,18 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
         Some(filter_toggle("ep-downloaded-only".into(), "Downloaded only", downloaded_count, only_dl, "Show only episodes downloaded on this device")
             .tv().on_press(|s: &mut State| { if let Some(o) = s.open.last_mut() { o.downloaded_only = !o.downloaded_only; } }))
     } else { None };
+    // A hold, a right-click, or Menu on a remote marks the whole season.
+    let menu_card = std::rc::Rc::new(card.clone());
+    let season_menu = |e: El, key: String, n: i64, seen: bool| {
+        let (card, focus_card, focus_key) = (menu_card.clone(), menu_card.clone(), key.clone());
+        let e = e.chain_on_focus_change(move |s: &mut State, on, tx| {
+            if on { s.set_season_context(&focus_key, &focus_card, n, &season_name(n), seen); }
+            if on_tv() { tx.live_only(); }
+        });
+        held_menu(e, &key, move |s, me| s.set_season_context(me, &card, n, &season_name(n), seen))
+    };
+    // Of all its episodes, not only those downloaded: the switch narrows what is listed, not what was watched.
+    let all_seen = |n: i64| eps.iter().filter(|(e, _)| e.season == n).all(|(e, _)| watched(e));
     // The desktop season rail (built only there; the phone branch below uses its own cards).
     let list = if phone { el() } else { col().w(side).gap(4.0).children(seasons.iter().map(|&n| {
         let (total, seen) = summaries.get(&n).copied().unwrap_or((0, 0));
@@ -6076,14 +6156,15 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
             text = text.child(el().w(bar).h(3.0).radius(2.0).fill(white(0.2))
                 .child(el().h_full().w(bar * seen as f32 / total.max(1) as f32).fill(Color::WHITE)));
         }
-        row().key(format!("season-{n}")).w_full().px(if on_tv() { 5.0 } else { 6.0 }).py(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 8.5 } else { 10.0 }).items_center().cursor(Cursor::Pointer)
+        let line = row().key(format!("season-{n}")).w_full().px(if on_tv() { 5.0 } else { 6.0 }).py(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 8.5 } else { 10.0 }).items_center().cursor(Cursor::Pointer)
             .fill(if on { white(0.12) } else { white(0.0) }).hover_fill(white(0.08))
             .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
             // Inner ring: rail rows pack at a 4pt gap, barely the outside ring's
             // 3.5pt extent, so the ring would paint over its neighbours.
             .tv().tv_inner_ring().on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
             .child(art(s, card.poster.as_deref(), "w185", el().w(if on_tv() { 34.0 } else { 40.0 }).h(if on_tv() { 51.0 } else { 60.0 }).radius(if on_tv() { 4.5 } else { 5.0 }).clip_rounded(if on_tv() { 4.5 } else { 5.0 }).fill(c(0x1F2A3A))).opacity(if on { 1.0 } else { 0.6 }))
-            .child(text)
+            .child(text);
+        season_menu(line, format!("season-{n}"), n, all_seen(n))
     }))
     };
 
@@ -6132,11 +6213,12 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
                 image = image.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.25))
                     .child(el().w(80.0 * seen as f32 / total.max(1) as f32).h_full().fill(Color::WHITE)));
             }
-            col().key(format!("phone-season-{n}")).w(80.0).gap(4.0).cursor(Cursor::Pointer)
+            let tile = col().key(format!("phone-season-{n}")).w(80.0).gap(4.0).cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
                 .child(image.border(if selected { 2.0 } else { 0.0 }, Color::WHITE).opacity(if selected { 1.0 } else { 0.7 }))
                 .child(label(season_name(n), 13.0, if selected { 600.0 } else { 400.0 }, c(INK)).truncate())
-                .child(label(note, 11.0, 400.0, c(DIM)).truncate())
+                .child(label(note, 11.0, 400.0, c(DIM)).truncate());
+            season_menu(tile, format!("phone-season-{n}"), n, all_seen(n))
         }).collect();
         let mut season_head = row().w_full().pl(inset).pr(page_right(inset)).gap(12.0).items_center()
             .child(section_title(&format!("{count} season{}", if count == 1 { "" } else { "s" })))
@@ -8245,7 +8327,7 @@ fn person_page(s: &State, card: &Card, page: Option<&PersonPage>, w: f32) -> El 
 
 fn ref_card(s: &State, r: &TitleRef, key: String, rotating: bool) -> El {
     let rr = r.clone();
-    let meta = [r.year.map(|y| y.to_string()), rating(r.rating)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+    let meta = [r.year.map(|y| y.to_string()), score_words(s, !r.movie, Some(r.tmdb), r.rating)].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
     // Same growth slot and wash-free focus treatment as cast_card/media cards (see there).
     let grow_curve = card_grow_curve();
     let focus_key = key.clone();

@@ -1055,6 +1055,8 @@ pub enum TvContextAction {
     QuickDownloadEpisode { season: i64, episode: i64 },
     /// Fetch the show overview silently and queue the default copy for an episode.
     QuickDownloadTitleEpisode { card: std::rc::Rc<Card>, season: i64, episode: i64 },
+    /// Say that something was seen to the end, or take that back.
+    Watched(std::rc::Rc<Mark>),
     /// Live TV: list these streams. Alone, it's done at once rather than offered in a menu.
     LiveStreams(std::rc::Rc<ui::live::Offer>),
     /// Live TV: watch one of the TV page's channels (its key).
@@ -1063,6 +1065,25 @@ pub enum TvContextAction {
     LivePast { title: String, channel: String, key: String, start: i64, end: i64 },
     /// Live TV: set or take back a programme's reminder.
     LiveRemind(std::rc::Rc<prefs::Reminder>),
+}
+
+/// How core names a title whose score it is asked for: "show:123".
+fn score_key((show, id): (bool, i64)) -> String { format!("{}:{id}", if show { "show" } else { "movie" }) }
+
+/// What is marked as watched (or, not `on`, as unwatched): of `card` an episode, a season, or all of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark { pub card: std::rc::Rc<Card>, pub season: Option<i64>, pub episode: Option<i64>, pub on: bool }
+
+impl Mark {
+    pub fn words(&self) -> String {
+        let what = match (self.season, self.episode) {
+            (Some(s), Some(e)) => format!("S{s} E{e} "),
+            (Some(_), None) => "season ".into(),
+            _ if self.card.show => "show ".into(),
+            _ => String::new(),
+        };
+        format!("Mark {what}as {}", if self.on { "watched" } else { "unwatched" })
+    }
 }
 
 /// The context attached to a focused control. Long-pressing OK or pressing Menu opens it as
@@ -1295,6 +1316,13 @@ pub struct State {
     /// By (show, TMDB id); none: it has no score. One that isn't here hasn't been answered yet.
     pub card_imdb_scores: HashMap<(bool, i64), Option<String>>,
     card_scores_asked: HashSet<(bool, i64)>,
+    /// AniList's score of each anime card, of 100. None: it has none, so the card has TMDB's and IMDb's as any other.
+    pub anime_scores: HashMap<(bool, i64), Option<i64>>,
+    /// Anime cards in sight whose score isn't asked for yet, and whether core is being asked about others: one question at a
+    /// time, with everything that came into sight meanwhile in the next.
+    anime_wanted: Vec<(bool, i64)>,
+    anime_scores_asked: HashSet<(bool, i64)>,
+    anime_asking: bool,
     pub card_artwork: HashMap<(bool, i64), Option<CardArtwork>>,
     pub removing_watching: bool,
     pub server: ServerState,
@@ -1408,6 +1436,8 @@ pub struct State {
     pub nsfw: [bool; 7],
     /// The Library leaves out what was seen to the end.
     pub unwatched: bool,
+    /// Core is being told that something was watched.
+    pub marking: bool,
     /// Saved page scroll per filter slot, plus a separate Home slot at 7. Restored when returning.
     pub page_scroll: [f32; 8],
     prev_open_len: usize,
@@ -3538,6 +3568,13 @@ impl State {
             }
             s.images.redraw_soon(tx);
         });
+        net::get(&self.handle, "/api/anime/known", |s: &mut State, r: Result<HashMap<String, Option<i64>>, String>, tx| {
+            for (title, score) in r.unwrap_or_default() {
+                let Some((kind, Ok(id))) = title.split_once(':').map(|(k, id)| (k, id.parse::<i64>())) else { continue };
+                s.anime_scores.entry((kind == "show", id)).or_insert(score);
+            }
+            s.images.redraw_soon(tx);
+        });
     }
 
     fn take_profiles(&mut self, v: serde_json::Value, tx: &mut Tx) {
@@ -4957,6 +4994,25 @@ impl State {
         });
     }
 
+    /// Core says it of the copies there are; every page that shows how far you are is then asked for again.
+    pub fn mark_watched(&mut self, mark: &Mark) {
+        if self.marking { return; }
+        self.marking = true;
+        self.watchlist_note = None;
+        let body = serde_json::json!({ "show": mark.card.show, "tmdb": mark.card.tmdb, "key": mark.card.key,
+            "season": mark.season, "episode": mark.episode, "watched": mark.on }).to_string();
+        net::post_then(&self.handle, "/api/watched", body, |s, result, tx| {
+            s.marking = false;
+            if let Err(e) = result {
+                eprintln!("mark watched: {e}");
+                s.watchlist_note = Some("Couldn’t change what’s watched. Try again.".into());
+                return;
+            }
+            s.refresh_continuation();
+            for i in 0..2 { if s.homes[i].is_some() { s.load_home(i, tx.clock()); } }
+        });
+    }
+
     /// Something visible changed: the background drifts for a few seconds, then comes to rest.
     pub fn stir(&mut self, tx: &mut Tx) {
         // Already armed well ahead: poll's moving-waves loop self-wakes (~33 ms) while the
@@ -5145,6 +5201,12 @@ impl State {
                 episode: watching.and_then(|w| w.season.zip(w.episode)),
             });
         }
+        if card.tmdb.is_some() || card.mine {
+            // From Continue watching it is the episode there, so that the next one takes its place.
+            let at = watching.and_then(|w| w.season.zip(w.episode));
+            let on = at.is_some() || !card.seen();
+            actions.push(TvContextAction::Watched(std::rc::Rc::new(Mark { card: card_rc.clone(), season: at.map(|a| a.0), episode: at.map(|a| a.1), on })));
+        }
         if card.mine && watching.is_none() { actions.push(TvContextAction::Files(card_rc.clone())); }
         if let Some(w) = watching_rc.filter(|w| !w.identity.is_empty()) {
             actions.push(TvContextAction::RemoveWatching(w.clone()));
@@ -5159,12 +5221,21 @@ impl State {
 
     /// Context for a title-page episode tile: choose sources or queue the default copy.
     pub fn set_title_episode_context(&mut self, key: &str, card: &Card, ep: &Episode) {
+        let card_rc = std::rc::Rc::new(card.clone());
+        let on = !ep.position.as_ref().is_some_and(|p| p.finished());
         let actions = vec![
-            TvContextAction::QuickDownloadTitleEpisode { card: std::rc::Rc::new(card.clone()), season: ep.season, episode: ep.episode },
+            TvContextAction::QuickDownloadTitleEpisode { card: card_rc.clone(), season: ep.season, episode: ep.episode },
             TvContextAction::TitleEpisodeSources { season: ep.season, episode: ep.episode },
+            TvContextAction::Watched(std::rc::Rc::new(Mark { card: card_rc, season: Some(ep.season), episode: Some(ep.episode), on })),
         ];
         let subtitle = format!("S{} E{} · {}", ep.season, ep.episode, ep.name.clone().unwrap_or_default());
         self.tv_focus_ctx = Some(TvFocusContext { key: key.to_string(), title: card.title.clone(), subtitle, actions });
+    }
+
+    /// Context for a season of a title page. `seen`: every episode of it was watched.
+    pub fn set_season_context(&mut self, key: &str, card: &std::rc::Rc<Card>, season: i64, name: &str, seen: bool) {
+        let actions = vec![TvContextAction::Watched(std::rc::Rc::new(Mark { card: card.clone(), season: Some(season), episode: None, on: !seen }))];
+        self.tv_focus_ctx = Some(TvFocusContext { key: key.to_string(), title: card.title.clone(), subtitle: name.into(), actions });
     }
 
     /// Context for an episode row in the show-sources overview: quick download + sources.
@@ -5651,6 +5722,7 @@ impl State {
             }
             TvContextAction::TitleEpisodeSources { season, episode } => self.show_sources(Some((season, episode))),
             TvContextAction::Files(card) => self.open_files(&card),
+            TvContextAction::Watched(mark) => self.mark_watched(&mark),
             TvContextAction::LiveStreams(offer) => {
                 let from = self.tv_context_restore.take();
                 self.choose_stream_from((*offer).clone(), from, tx);
@@ -5846,6 +5918,43 @@ impl State {
         });
     }
 
+    /// An anime card came into sight.
+    pub fn load_anime_score(&mut self, title: (bool, i64)) {
+        if self.anime_scores.get(&title) == Some(&None) { self.load_card_imdb_score(title); }
+        if !self.anime_scores_asked.insert(title) { return; }
+        self.anime_wanted.push(title);
+        self.ask_anime_scores();
+    }
+
+    fn ask_anime_scores(&mut self) {
+        if self.anime_asking || self.anime_wanted.is_empty() { return; }
+        self.anime_asking = true;
+        let some: Vec<(bool, i64)> = self.anime_wanted.drain(..self.anime_wanted.len().min(100)).collect();
+        let names: Vec<String> = some.iter().map(|t| score_key(*t)).collect();
+        net::post_then(&self.handle, "/api/anime/scores", serde_json::json!({ "titles": names }).to_string(), move |s, result, tx| {
+            s.anime_asking = false;
+            let mut changed = false;
+            for title in some {
+                match result.as_ref().ok().and_then(|v| v.get(score_key(title))) {
+                    Some(score) => changed |= s.take_anime_score(title, score.as_i64()),
+                    None => {
+                        // Not now: the other scores meanwhile, and asked again when it next comes into sight.
+                        s.anime_scores_asked.remove(&title);
+                        if !s.anime_scores.contains_key(&title) { changed |= s.take_anime_score(title, None); }
+                    }
+                }
+            }
+            if changed { s.images.redraw_soon(tx); } else { tx.live_only(); }
+            s.ask_anime_scores();
+        });
+    }
+
+    /// Whether that is news.
+    fn take_anime_score(&mut self, title: (bool, i64), score: Option<i64>) -> bool {
+        if score.is_none() { self.load_card_imdb_score(title); }
+        self.anime_scores.insert(title, score) != Some(score)
+    }
+
     pub fn load_card_artwork(&mut self, title: (bool, i64)) {
         if self.card_artwork.contains_key(&title) { return; }
         self.card_artwork.insert(title, None);
@@ -6000,7 +6109,10 @@ impl State {
         net::get(&self.handle, &format!("/api/anime/{}/{id}", if show { "show" } else { "movie" }), move |s, r: Result<ui::anime::Anime, String>, tx| {
             if s.open.is_empty() { tx.live_only(); }
             match r {
-                Ok(a) if a.later.is_none() => { s.anime_pages.insert((show, id), Some(a)); }
+                Ok(a) if a.later.is_none() => {
+                    if a.score.is_some() { s.anime_scores.insert((show, id), a.score); }
+                    s.anime_pages.insert((show, id), Some(a));
+                }
                 _ => { s.anime_pages.remove(&(show, id)); }
             }
         });
@@ -10122,6 +10234,10 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         anime_pages: HashMap::new(),
         card_imdb_scores: HashMap::new(),
         card_scores_asked: HashSet::new(),
+        anime_scores: HashMap::new(),
+        anime_wanted: Vec::new(),
+        anime_scores_asked: HashSet::new(),
+        anime_asking: false,
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
@@ -10150,7 +10266,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         film_on: false,
         sleep: None,
         lib_type: 0,
-        sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], unwatched: false, page_scroll: [0.0; 8], prev_open_len: 0,
+        sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], unwatched: false, marking: false, page_scroll: [0.0; 8], prev_open_len: 0,
         scope: [0, 0],
         menu: None,
         art: None,
@@ -10456,6 +10572,7 @@ mod tests {
             ("poster replaced", { let (u, i) = (poster.clone(), second); Box::new(move |s| { s.images.slots.borrow_mut().get_mut(&u).unwrap().image = Some(i); }) }),
             ("network logo arrives", Box::new(move |s| { s.images.slots.borrow_mut().get_mut(&logo).unwrap().image = Some(mark); })),
             ("score", Box::new(move |s| { s.card_imdb_scores.insert(title, Some("8.1".into())); })),
+            ("anime score", Box::new(move |s| { s.anime_scores.insert(title, Some(87)); })),
             ("downloading", Box::new(move |s| { s.title_lookups.downloading_titles.insert(title); })),
             ("downloaded", Box::new(move |s| { s.title_lookups.downloading_titles.clear(); s.title_lookups.downloaded_titles.insert(title); s.title_lookups.any_done = true; })),
             ("watchlisted", Box::new(move |s| { s.title_lookups.watchlist.insert(title); })),

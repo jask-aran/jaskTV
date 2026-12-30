@@ -2,9 +2,10 @@
 //!
 //!  - What a file is, where TMDB's search has nothing for its name (anime/files.rs).
 //!  - More about an anime's title page: GET /api/anime/<movie|show>/<tmdb id> (anime/page.rs).
+//!  - The score on an anime's card: POST /api/anime/scores (anime/scores.rs).
 //!
 //! AniList's terms: free while an app earns under $150 a month, no mass collection, not a store of its data. So only what
-//! a file or an opened page needs is asked for, and answers are kept for days or weeks, then thrown away. Two addresses
+//! a file, an opened page or a card in sight needs is asked for, and answers are kept for days or weeks, then thrown away. Two addresses
 //! are asked: graphql.anilist.co, and the list that says which title is which of TMDB's (anime/list.rs). A card's picture
 //! comes from AniList's picture host, when the card is drawn.
 use serde_json::{json, Value};
@@ -19,6 +20,7 @@ mod files;
 mod list;
 mod names;
 mod page;
+mod scores;
 
 pub use ask::Later;
 pub use files::{Asked, At, Why};
@@ -40,6 +42,7 @@ pub struct Anime {
     list: List,
     /// One page is made at a time, and those being made again behind an answer.
     making: Mutex<()>,
+    scoring: Mutex<()>,
     again: Mutex<HashSet<PathBuf>>,
 }
 
@@ -51,7 +54,7 @@ impl Anime {
     fn with(dir: PathBuf, queue: ask::Queue, fetch: list::Fetch) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         tidy(&dir);
-        Arc::new(Anime { list: List::new(&dir, fetch), dir, queue, making: Mutex::new(()), again: Mutex::default() })
+        Arc::new(Anime { list: List::new(&dir, fetch), dir, queue, making: Mutex::new(()), scoring: Mutex::new(()), again: Mutex::default() })
     }
 
     /// One that never hears anything, for tests that aren't about it.

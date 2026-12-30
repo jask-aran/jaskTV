@@ -515,6 +515,7 @@ pub(super) fn context_action(s: &State, action: &crate::TvContextAction) -> (&'s
         crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
         crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
         crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
+        crate::TvContextAction::Watched(mark) => (if mark.on { &icons::CHECK } else { &icons::CLOSE }, mark.words()),
         crate::TvContextAction::Files(_) => (&icons::FOLDER, super::MANAGE_FILES.to_string()),
         crate::TvContextAction::TitleEpisodeSources { .. } => {
             (&icons::LAYERS, "Choose sources".to_string())

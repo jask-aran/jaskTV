@@ -246,3 +246,28 @@ fn a_page_has_its_parts_in_order_with_tmdbs_seasons() {
     assert_eq!(a.page(true, 1396, || Some(json!({ "genres": [{ "id": 18 }], "original_language": "en" }))), json!({}), "not an anime");
     assert_eq!(asked.load(Ordering::SeqCst), asks, "and AniList isn't asked about it");
 }
+
+/// A page of cards is one question, and a card's score is the one its page has.
+#[test]
+fn cards_scores_are_asked_for_together_and_kept() {
+    let rig = Rig::new("scores", &[]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (count, down) = (asked.clone(), Arc::new(AtomicBool::new(false)));
+    let closed = down.clone();
+    let anime = rig.anime(move |q| {
+        if closed.load(Ordering::SeqCst) { return ask::Reply { status: 500, ..Default::default() }; }
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut r = anilist(q);
+        // The second season's is another.
+        for m in r.body["data"]["Page"]["media"].as_array_mut().into_iter().flatten() { if m["id"] == 20958 { m["averageScore"] = json!(70); } }
+        r
+    });
+    let ask = |keys: &[&str]| anime.scores(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+    let all = json!({ "show:1429": 84, "movie:810693": 84, "show:7": null });
+    assert_eq!(ask(&["show:1429", "movie:810693", "show:7", "nonsense"]), all);
+    assert_eq!(ask(&["show:1429", "movie:810693", "show:7"]), all);
+    assert_eq!((asked.load(Ordering::SeqCst), anime.known_scores()), (1, all));
+    assert_eq!(anime.page(true, 1429, || tmdb("tv/1429", ""))["score"], 84);
+    down.store(true, Ordering::SeqCst);
+    assert_eq!(ask(&["show:95479", "show:1429"]), json!({ "show:1429": 84 }), "one that couldn't be asked about isn't said to have none");
+}

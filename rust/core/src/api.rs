@@ -17,6 +17,7 @@
 //!    its names, studio and score (anime/page.rs). Asked for once the page is up.
 //!  - GET  /api/season/<tmdb id>/<n>: TMDB's episode guide for a show nothing can play.
 //!  - GET  /api/scores/<imdb id>: IMDb, Rotten Tomatoes and Metacritic.
+//!  - POST /api/anime/scores, GET /api/anime/known: AniList's scores for anime cards (anime/scores.rs).
 //!  - POST /api/position {"key", "p", "d"} (ms): where playback is. Provider titles go to the account (the "wp"
 //!    records the phone and TV sync), and so do your own files', so every device resumes at the same place.
 //!
@@ -43,6 +44,7 @@ mod live;
 mod live_look;
 mod live_made;
 mod live_pages;
+mod marks;
 pub(crate) mod manage;
 mod remote_media;
 mod scores_known;
@@ -255,7 +257,7 @@ struct Words {
 }
 
 /// Titles whose playlist gives them no TMDB id go by one from here on up, made of their name. TMDB has none so high.
-const MADE_UP: i64 = 1 << 44;
+pub(crate) const MADE_UP: i64 = 1 << 44;
 
 /// The tag a provider puts before a name: "4K-SC" of "4K-SC - A Film". Capitals and digits, and no space.
 fn tag(raw: &str) -> Option<(&str, &str)> {
@@ -1258,6 +1260,11 @@ impl Api {
                     _ => (400, json!({ "error": "bad id" })),
                 })
             }
+            ["anime", "known"] => return Some((200, core.anime.known_scores())),
+            ["anime", "scores"] => {
+                let asked: Vec<String> = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| serde_json::from_value(v["titles"].clone()).ok()).unwrap_or_default();
+                return Some((200, core.anime.scores(&asked)));
+            }
             // What AniList adds to an anime's page (anime/page.rs); `{}` for what isn't one.
             ["anime", kind @ ("movie" | "show"), id] => {
                 let (show, id) = (*kind == "show", id.parse::<i64>().unwrap_or(0));
@@ -1697,6 +1704,13 @@ impl Api {
                     ),
                 }
             }
+            ["watched"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                Some(v) => match self.mark_watched(core, &ix, &v) {
+                    Ok(n) => (200, json!({ "marked": n })),
+                    Err(e) => (400, json!({ "error": e })),
+                },
+                None => (400, json!({ "error": "expected {show, tmdb, watched}" })),
+            },
             ["position"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save_position(core, &ix, &v) {
                     Ok(()) => (200, json!({ "ok": true })),

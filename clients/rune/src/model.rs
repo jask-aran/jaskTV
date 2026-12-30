@@ -90,6 +90,10 @@ impl Card {
             && self.original_language.as_deref().is_none_or(|l| l.eq_ignore_ascii_case("ja"))
     }
 
+    /// Whether it was seen to the end, as far as this card says. The library knows every episode of a show that's in it; of
+    /// any other, that nothing comes after the one watched last.
+    pub fn seen(&self) -> bool { self.watched || !(self.mine && self.show) && self.activity.as_ref().is_some_and(|a| a.completed) }
+
     /// The A–Z sort key: the title lower-cased once per sort (callers use
     /// `sort_by_cached_key`, so this runs once per card per cached listing build,
     /// not once per comparison or rebuild).

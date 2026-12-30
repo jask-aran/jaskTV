@@ -1678,6 +1678,70 @@ impl Link {
         Ok(())
     }
 
+    /// Many places at once (a season marked as watched): here with one write to disk, and to the account in lots, off this
+    /// thread. What the account doesn't take now stays in [Synced::pending_positions], which is sent again like any other.
+    pub fn put_positions(self: &Arc<Self>, all: Vec<(String, serde_json::Value)>, share: impl Fn(&records::WireRecord) + Send + 'static) {
+        let signed_in = self.has_account();
+        {
+            let mut synced = self.synced.lock().unwrap();
+            for (key, value) in &all {
+                let value = Some(value.clone());
+                Self::apply_local(&mut synced, "wp", key, &value);
+                if !signed_in { synced.pending.insert(("wp".into(), key.clone()), value); }
+            }
+        }
+        self.save_synced();
+        if !signed_in { return; }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for some in all.chunks(50) {
+                if let Err(e) = me.send_positions(some, &share) {
+                    eprintln!("jasktv-core: positions still waiting to sync: {e}");
+                    break;
+                }
+            }
+        });
+    }
+
+    /// As [Self::write_and_share] does one.
+    fn send_positions(&self, some: &[(String, serde_json::Value)], share: &dyn Fn(&records::WireRecord)) -> Result<(), String> {
+        let client = self.client.as_ref().ok_or("no account server")?;
+        let token = self.saved.lock().unwrap().token.clone().ok_or("not signed in")?;
+        let (_, k) = self.identity().ok_or("not signed in")?;
+        let clock_guard = self.clock.lock().unwrap();
+        let clock = clock_guard.as_ref().ok_or("not signed in")?;
+        let near = self.in_app();
+        let mut sent = Vec::new();
+        {
+            let mut synced = self.synced.lock().unwrap();
+            for (key, value) in some {
+                if synced.positions.get(key) != Some(value) { continue; } // superseded by a newer save
+                let at = ("wp".to_string(), key.clone());
+                let stamp = clock.next_after(synced.stamps.get(&at).map_or("", String::as_str));
+                let sealed = records::seal(&k, "wp", key, &stamp, Some(value.clone()));
+                if near { synced.stamps.insert(at, stamp.clone()); }
+                sent.push((key, value, stamp, sealed));
+            }
+        }
+        if sent.is_empty() { return Ok(()); }
+        if near { for (.., sealed) in &sent { share(sealed); } }
+        let list: Vec<_> = sent.iter().map(|(.., sealed)| sealed.clone()).collect();
+        let result = client.records_put(&token, &list).map_err(|e| e.message)?;
+        clock.observe_server(result.now);
+        {
+            let mut synced = self.synced.lock().unwrap();
+            Self::advance_own(&mut synced, &result);
+            for (key, value, stamp, sealed) in &sent {
+                if !result.accepted.iter().any(|a| a.id == sealed.id) { continue; }
+                if synced.pending_positions.get(*key) == Some(*value) { synced.pending_positions.remove(*key); }
+                if !near { synced.stamps.insert(("wp".into(), key.to_string()), stamp.clone()); }
+            }
+            for r in result.stale.iter().filter_map(|w| records::open(&k, w)) { Self::apply_client_record(&mut synced, r); }
+        }
+        self.save_synced();
+        result.rejected.first().map_or(Ok(()), |r| Err(r.reason.clone()))
+    }
+
     /// The desktop app's core shares a position with nearby devices before the account has it (as [write_and_share]
     /// does when it writes): sealed with a fresh stamp, so the account copy that follows (stamped later) agrees.
     fn share_position_nearby(

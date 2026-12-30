@@ -59,9 +59,11 @@ impl Anime {
         Ok(names::agreed(&names::Sought { names: &asked, film: !show, year: Some(year) }, &all).filter(|(_, _, proper)| *proper).and_then(|(m, ..)| m["id"].as_i64()))
     }
 
+    pub(super) fn family_file(&self, show: bool, tmdb: i64) -> std::path::PathBuf { self.dir.join(format!("family-{}-{tmdb}.json", if show { "show" } else { "movie" })) }
+
     /// A title's own parts and all they're joined to. An old answer is given at once and asked for again behind it.
     fn family(self: &Arc<Self>, show: bool, tmdb: i64, seeds: Vec<i64>) -> Result<Value, Later> {
-        let file = self.dir.join(format!("family-{}-{tmdb}.json", if show { "show" } else { "movie" }));
+        let file = self.family_file(show, tmdb);
         let held = || kept(&file).filter(|(v, _)| seeds.iter().all(|s| v["seeds"].as_array().is_some_and(|a| a.contains(&json!(s)))));
         if let Some((mut v, age)) = held() {
             if stale(&v["all"], age) && self.again.lock().unwrap().insert(file.clone()) {
@@ -155,6 +157,30 @@ fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Opt
     (count.is_some() && offset == 0 && s.2.is_some_and(|d| (d - first).abs() <= 3)).then_some((s.0, None, None))
 }
 
+/// When a title came out, for sorting.
+fn when(m: &Value) -> (i64, i64, i64, i64) {
+    let d = &m["startDate"];
+    (d["year"].as_i64().unwrap_or(9999), d["month"].as_i64().unwrap_or(13), d["day"].as_i64().unwrap_or(32), m["id"].as_i64().unwrap_or(0))
+}
+
+/// What there is around a title in the order it came out, without what was called off, or adults' extras of a show that isn't.
+pub(super) fn in_order<'a>(all: &'a [Value], seeds: &[i64]) -> Vec<&'a Value> {
+    let adult = all.iter().filter(|m| m["id"].as_i64().is_some_and(|id| seeds.contains(&id))).all(|m| m["isAdult"] == true);
+    let mut all: Vec<&Value> = all.iter().filter(|m| m["status"] != "CANCELLED" && (adult || m["isAdult"] != true)).collect();
+    all.sort_by_key(|m| when(m));
+    all
+}
+
+fn regular(m: &Value, seeds: &[i64], rows: &HashMap<i64, Row>) -> bool {
+    let id = m["id"].as_i64().unwrap_or(0);
+    seeds.contains(&id) && rows.get(&id).is_none_or(|r| r.season != Some(0)) && matches!(m["format"].as_str(), Some("TV" | "ONA" | "TV_SHORT" | "OVA" | "SPECIAL"))
+}
+
+/// The title's first part, whose names and score are taken for the whole of it.
+pub(super) fn lead<'a>(all: &[&'a Value], seeds: &[i64], rows: &HashMap<i64, Row>) -> Option<&'a Value> {
+    all.iter().find(|m| regular(m, seeds, rows)).or_else(|| all.iter().find(|m| m["id"].as_i64().is_some_and(|id| seeds.contains(&id)))).copied()
+}
+
 /// The answer, from all that is around a title:
 ///
 ///  - `names` {english, romaji, native}, `studio`, `score` (AniList's, of 100) and `link` (its page there) of the title's
@@ -169,14 +195,10 @@ fn season(m: &Value, row: Option<&Row>, title: &Value, before: &[&Value]) -> Opt
 fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<&Value>, now: i64) -> Value {
     let id = |m: &Value| m["id"].as_i64().unwrap_or(0);
     let here = |m: &Value| seeds.contains(&id(m));
-    // Adults' extras of a show that isn't.
-    let adult = all.iter().filter(|m| here(m)).all(|m| m["isAdult"] == true);
-    let mut all: Vec<&Value> = all.iter().filter(|m| m["status"] != "CANCELLED" && (adult || m["isAdult"] != true)).collect();
-    let when = |m: &Value| { let d = &m["startDate"]; (d["year"].as_i64().unwrap_or(9999), d["month"].as_i64().unwrap_or(13), d["day"].as_i64().unwrap_or(32), id(m)) };
-    all.sort_by_key(|m| when(m));
+    let all = in_order(all, seeds);
     let special = |m: &Value| rows.get(&id(m)).is_some_and(|r| r.season == Some(0));
-    let regular = |m: &Value| here(m) && !special(m) && matches!(m["format"].as_str(), Some("TV" | "ONA" | "TV_SHORT" | "OVA" | "SPECIAL"));
-    let Some(first) = all.iter().find(|m| regular(m)).or_else(|| all.iter().find(|m| here(m))) else { return json!({}) };
+    let regular = |m: &Value| regular(m, seeds, rows);
+    let Some(first) = lead(&all, seeds, rows) else { return json!({}) };
     // The story's line: what the title's first part is joined to by what comes before and after.
     let by_id: HashMap<i64, &Value> = all.iter().map(|m| (id(m), *m)).collect();
     let (mut line, mut look): (HashSet<i64>, Vec<i64>) = (HashSet::new(), all.iter().filter(|m| regular(m)).map(|m| id(m)).chain([id(first)]).collect());
@@ -221,5 +243,5 @@ fn answer(all: &[Value], seeds: &[i64], rows: &HashMap<i64, Row>, title: Option<
         out.into_iter().map(id).collect()
     };
     json!({ "names": names(first), "studio": first["studios"]["nodes"][0]["name"], "score": first["averageScore"], "link": first["siteUrl"], "next": next,
-        "parts": parts, "before": beside("PREQUEL", id(first)), "after": beside("SEQUEL", id(own.last().unwrap_or(first))) })
+        "parts": parts, "before": beside("PREQUEL", id(first)), "after": beside("SEQUEL", id(own.last().unwrap_or(&first))) })
 }

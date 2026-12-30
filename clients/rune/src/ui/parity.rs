@@ -147,6 +147,79 @@ fn an_episode_in_show_sources_has_its_menu() {
     assert!(rt.state.open[0].sources.is_none(), "and the press itself did nothing");
 }
 
+/// The menu of a title page's control, as each device opens it.
+fn open_menu(rt: &mut Runtime<State>, key: &'static str, time: f64) {
+    rt.update(move |_, tx| tx.focus_when_shown(key, true));
+    frames(rt, 40);
+    let (x, y) = middle(at(rt, key));
+    if on_tv() {
+        rt.key(rune::KeyEvent { key: rune::Key::ContextMenu, mods: Default::default() });
+    } else if phone_layout() {
+        rt.touch(1, rune::TouchPhase::Started, x, y, time);
+        frames(rt, 50);
+        rt.touch(1, rune::TouchPhase::Ended, x, y, time + 0.9);
+    } else {
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+    }
+    frames(rt, 20);
+}
+
+/// What was watched can be said by hand of a title, a season and an episode, and taken back.
+#[test]
+fn watched_is_marked_everywhere() {
+    let done = || Some(crate::model::Position { p: 100, d: 100, t: 5 });
+    // Tall enough that a phone's seasons and episodes are clear of the bar along its bottom.
+    let mut rt = runtime_of((size().0, size().1.max(1400.0)), |s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        page.own[0].position = done();
+        page.own.push(Episode { season: 2, episode: 1, label: "S2 E1".into(), media_key: "own:2".into(), ..Default::default() });
+        page.details = Some(Details::default());
+        s.open.push(open);
+    });
+    frames(&mut rt, 20);
+    assert!(at(&rt, "title-watched")[3] >= if phone_layout() { TOUCH } else { 30.0 });
+    let offered = |rt: &Runtime<State>| rt.state.tv_context.as_ref().expect("its menu").actions.iter().find_map(|a| if let crate::TvContextAction::Watched(m) = a { Some(m.words()) } else { None });
+    let mut time = 0.0;
+    let seasons = if phone_layout() { ["phone-season-1", "phone-season-2"] } else { ["season-1", "season-2"] };
+    for (key, words) in [(seasons[0], "Mark season as unwatched"), (seasons[1], "Mark season as watched"), ("ep-play-1-1", "Mark S1 E1 as unwatched")] {
+        time += 5.0;
+        open_menu(&mut rt, key, time);
+        assert_eq!(offered(&rt).as_deref(), Some(words), "{key}");
+        rt.update(|s, _| s.dismiss_tv_context());
+        frames(&mut rt, 20);
+    }
+    // The whole of it: only when no episode is left, its specials aside.
+    let page = rt.state.open[0].page.clone().unwrap();
+    let card = rt.state.open[0].card.clone();
+    let mut eps: Vec<(Episode, usize)> = page.own.iter().map(|e| (e.clone(), 1)).collect();
+    assert!(!seen_whole(&page, &card, &eps));
+    eps[1].0.position = done();
+    eps.push((Episode { season: 0, episode: 1, ..Default::default() }, 1));
+    assert!(seen_whole(&page, &card, &eps));
+    assert!(!seen_whole(&page, &card, &[]));
+}
+
+/// A card offers what it isn't yet; one in Continue watching, the episode there.
+#[test]
+fn a_cards_menu_marks_what_it_shows() {
+    let mut rt = runtime(|_| {});
+    let film = Card { key: "movie:7".into(), tmdb: Some(7), ..Default::default() };
+    let words = |rt: &mut Runtime<State>, card: Card, w: Option<Watching>| {
+        rt.update(move |s, _| s.set_card_context("k", &card, w.as_ref()));
+        rt.state.tv_focus_ctx.as_ref().unwrap().actions.iter().find_map(|a| if let crate::TvContextAction::Watched(m) = a { Some(m.words()) } else { None })
+    };
+    assert_eq!(words(&mut rt, film.clone(), None).as_deref(), Some("Mark as watched"));
+    assert_eq!(words(&mut rt, Card { watched: true, ..film.clone() }, None).as_deref(), Some("Mark as unwatched"));
+    let show = Card { show: true, mine: true, activity: Some(crate::model::TitleActivity { completed: true, ..Default::default() }), ..film.clone() };
+    assert_eq!(words(&mut rt, show.clone(), None).as_deref(), Some("Mark show as watched"), "the library knows of an episode that's left");
+    assert_eq!(words(&mut rt, Card { mine: false, ..show.clone() }, None).as_deref(), Some("Mark show as unwatched"));
+    assert_eq!(words(&mut rt, show, Some(Watching { season: Some(3), episode: Some(5), ..Default::default() })).as_deref(), Some("Mark S3 E5 as watched"));
+    assert_eq!(words(&mut rt, Card::default(), None), None);
+}
+
 /// A small window's sidebar has Continue watching as rows, with the menu its pictures have.
 #[test]
 fn a_small_sidebars_rows_have_their_menu() {
@@ -481,4 +554,40 @@ fn a_titles_page_comes_in_two_answers() {
     assert!(!s.take_title(5.0, true, 7, true, Ok(answer(3, &[]))), "all at hand: nothing more is asked");
     assert!(!s.take_title(5.0, true, 7, false, Err("gone".into())));
     assert!(s.page_retry.is_some() && s.titles.is_empty() && s.open[0].page.is_some(), "what is shown stays");
+}
+
+/// An anime's card has AniList's score alone, and the others only where AniList has none.
+#[test]
+fn an_animes_card_has_anilists_score() {
+    let mut rt = runtime(|_| {});
+    let anime = Card { key: "show:7".into(), title: "An anime".into(), show: true, tmdb: Some(7), year: Some(2020), rating: Some(8.4), genres: vec!["Animation".into()], original_language: Some("ja".into()), ..Default::default() };
+    let film = Card { genres: vec!["Drama".into()], ..anime.clone() };
+    rt.update(|s, _| {
+        s.card_imdb_scores.insert((true, 7), Some("8.8".into()));
+        s.anime_scores.insert((true, 7), Some(87));
+    });
+    assert_eq!(score_words(&rt.state, true, Some(7), Some(8.4)).as_deref(), Some("AniList 87%"));
+    let drawn = |s: &State, c: &Card| format!("{:?}", card_scores(s, c, false).0.iter().map(|(n, v, _)| format!("{n} {v}")).collect::<Vec<_>>());
+    assert_eq!(drawn(&rt.state, &anime), r#"["AniList 87%"]"#);
+    assert_eq!(drawn(&rt.state, &film), r#"["TMDB 8.4", "IMDb 8.8"]"#);
+    rt.update(|s, _| { s.anime_scores.insert((true, 7), None); });
+    assert_eq!(drawn(&rt.state, &anime), r#"["TMDB 8.4", "IMDb 8.8"]"#);
+    rt.update(|s, _| { s.anime_scores.clear(); });
+    assert!(card_scores(&rt.state, &anime, false).1, "its room is kept while it isn't known");
+}
+
+/// The ratings are one line under the facts, whatever room there is beside them.
+#[test]
+fn a_titles_ratings_are_on_their_own_line() {
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        open.page.as_mut().unwrap().details = Some(Details { year: Some(2020), tmdb_score: Some(8.4), imdb: Some("tt1".into()), ..Default::default() });
+        s.imdb_scores.insert("tt1".into(), Some("8.8".into()));
+        s.anime_scores.insert((true, 7), Some(87));
+        s.open.push(open);
+    });
+    frames(&mut rt, 20);
+    let (all, ratings, last) = (at(&rt, "title-facts"), at(&rt, "title-ratings"), at(&rt, "anilist-score"));
+    assert!(ratings[1] > all[1] + 10.0, "under the facts: {all:?} {ratings:?}");
+    assert!(ratings[3] < 30.0 && last[1] >= ratings[1] && last[1] + last[3] <= ratings[1] + ratings[3] + 1.0, "one line: {ratings:?} {last:?}");
 }
