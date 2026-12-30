@@ -73,6 +73,8 @@ fn count_kept_clones(reset: bool) -> usize {
 }
 #[cfg(test)]
 thread_local! { static AWAY_HOMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static SOURCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// A title's details without asking TMDB when it came from an add-on or an import: its stored metadata first.
 fn about_title(core: &Core, titles: &ExtTitles, show: bool, tmdb: i64) -> Option<Value> {
@@ -299,6 +301,8 @@ impl Api {
         titles: &ExtTitles,
         instant: impl FnOnce(&Core, &[WantedTorrent]) -> HashMap<String, Service>,
     ) -> Value {
+        #[cfg(test)]
+        SOURCE_SCANS.with(|c| c.set(c.get() + 1));
         let positions = self.positions(core);
         self.recall(ix, show, tmdb);
         let policy = policy.of(ix, show, tmdb);
@@ -1258,22 +1262,33 @@ impl Api {
             }
             core.search.play(&q, host).map_err(|(_, e)| eprintln!("torrent {key}: {e}"))
         };
-        let found = |of: &dyn Fn(&Value) -> bool| {
-            let ix = self.index()?;
-            let list = self.sources_run(core, &ix, title.show, title.tmdb, title.at, true, true, SourcePolicy::default(), &self.titles, |_, _| HashMap::new());
-            let key = list["sources"].as_array()?.iter().find(|r| of(r))?["key"].as_str()?.to_string();
+        // One scan of the sources per ask, however many rows it looks at: a scan waits on the trackers and may probe playlist sizes.
+        let mut scanned: Option<Value> = None;
+        let found = |scanned: &mut Option<Value>, of: &dyn Fn(&Value) -> bool| {
+            if scanned.is_none() {
+                let ix = self.index()?;
+                *scanned = Some(self.sources_run(core, &ix, title.show, title.tmdb, title.at, true, true, SourcePolicy::default(), &self.titles, |_, _| HashMap::new()));
+            }
+            let key = scanned.as_ref()?["sources"].as_array()?.iter().find(|r| of(r))?["key"].as_str()?.to_string();
             held(&key)
         };
         let known = held(key);
         let fails = |t: &Torrent| { self.failed_torrents.lock().unwrap().insert(t.hash.clone(), Instant::now()); };
         // A word on how it streams is a preference, not a condition: without one (or with a dead one) the best offered torrent still plays.
         let some = |r: &Value| r["origin"] == "torrent" && r["hash"].as_str().is_some_and(|h| !h.is_empty());
-        let best = || found(&|r| r["pick"] == true).or_else(|| found(&some));
-        let (t, to) = match known.or_else(by_hash).or_else(|| if hash.is_empty() { best() } else { found(&|r| r["hash"] == hash) }) {
+        // The list has its pick first, then the other torrents best first: the first torrent row is the one to try.
+        let best = |scanned: &mut Option<Value>| found(scanned, &|r| r["origin"] == "torrent" && (r["pick"] == true || some(r)));
+        let (t, to) = match known.or_else(by_hash).or_else(|| if hash.is_empty() { best(&mut scanned) } else { found(&mut scanned, &|r| r["hash"] == hash) }) {
             Some(t) => match open(&t) {
                 Ok(to) => (t, to),
                 // Not a season's: another has this episode.
-                Err(()) if after => { if hash.is_empty() { fails(&t); } let t = best()?; let to = open(&t).map_err(|()| fails(&t)).ok()?; (t, to) }
+                Err(()) if after => {
+                    // A failed torrent with no hash is marked so a new scan picks another; asking after an old hash leaves the list as it was.
+                    if hash.is_empty() { fails(&t); scanned = None; }
+                    let t = best(&mut scanned)?;
+                    let to = open(&t).map_err(|()| fails(&t)).ok()?;
+                    (t, to)
+                }
                 Err(()) => { fails(&t); return None; }
             },
             None => return None,
@@ -2147,6 +2162,23 @@ mod tests {
             assert_eq!(code, 200);
         });
         assert!(AWAY_HOMES.with(|c| c.get()) > 0, "a measured away line still scores the home copies");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_addon_fallback_with_no_pick_row_scans_the_sources_once() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = local_server(&a, &b);
+        let (core, dir) = core_at("one-scan", config(&base, &base));
+        install_addon(&core, &base);
+        cinemeta(&dir, 77, "tt77");
+        *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
+        let addon_id = addons::short(&format!("{base}/k/manifest.json"));
+        let key = format!("add|{addon_id}|movie:77|0.abc.def");
+        SOURCE_SCANS.with(|c| c.set(0));
+        let to = core.api.torrent_instead(&core, &key, "127.0.0.1").expect("the add-on falls back to a torrent");
+        assert!(to.contains("/stream/"), "{to}");
+        assert_eq!(SOURCE_SCANS.with(|c| c.get()), 1, "the fallback scanned the sources more than once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
