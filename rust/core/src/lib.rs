@@ -1881,7 +1881,11 @@ impl Core {
                     return;
                 }
                 // Watch together belongs to the native app alone; a read answers off without starting anything.
-                if in_app && rest.first() == Some(&"room") {
+                if rest.first() == Some(&"room") {
+                    if !in_app {
+                        let _ = request.respond(cors(Response::from_string("no such API").with_status_code(404)));
+                        return;
+                    }
                     let (code, v) = crate::rooms::net::handle(self, &rest[1..], &query, (!body.is_empty()).then_some(&body[..]));
                     let _ = request.respond(cors(json_response(v).with_status_code(code)));
                     return;

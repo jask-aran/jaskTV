@@ -898,7 +898,10 @@ mod tests {
         };
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
         assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:genre", "addon:a:movie:top"]);
-        assert_eq!(*asked.lock().unwrap(), ["genre", "top"], "the search-only catalog is never asked");
+        // They're asked side by side, in no order.
+        let mut seen = asked.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen, ["genre", "top"], "the search-only catalog is never asked");
 
         // Twenty-four search-only catalogs don't take the row slots from a real one after them.
         let mut many: Vec<Catalog> = (0..MOST_ROWS).map(|i| Catalog {
