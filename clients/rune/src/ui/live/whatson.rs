@@ -103,7 +103,12 @@ pub(super) fn page(s: &State, w: f32) -> El {
     let g = &s.live;
     if g.tv.cards.is_empty() {
         let words = if g.tv.failed { "Couldn’t load channels. Retrying…" } else if g.tv.loaded && !g.tv.loading { "No channels yet. Check your playlists in Settings." } else { "Loading channels…" };
-        return scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(blank(p, words));
+        // No channels at all: the way to some is here, not in Settings.
+        let bare = g.tv.loaded && !g.tv.loading && s.playlists.as_ref().is_some_and(|l| l.is_empty());
+        let words = if bare { "No channels yet." } else { words };
+        let add = bare.then(|| { let b = pick("tv-add-source".into(), "Add a source", true).stop(); if p.tv() { b.autofocus() } else { b } }
+            .on_press(|s: &mut State, tx: &mut Tx| s.set_up(crate::ui::setup::Step::Choose, tx)));
+        return scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(blank(p, words)).children(add.map(|b| row().w(p.width).justify_center().child(b)));
     }
     match p.fit { Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
 }

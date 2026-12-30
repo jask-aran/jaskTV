@@ -15,6 +15,7 @@ mod api;
 mod cache;
 mod deltas;
 mod flight;
+mod free;
 mod handoff;
 mod home;
 mod images;
@@ -1480,7 +1481,10 @@ impl Core {
             (["account", "logout"], _)
                 if authorised && *request.method() == tiny_http::Method::Post =>
             {
-                match self.link.logout() {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 1024), &mut body);
+                let keep = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["keep"] == true);
+                match self.link.logout_keeping(keep) {
                     Ok(()) => {
                         self.status_now
                             .store(true, std::sync::atomic::Ordering::SeqCst);

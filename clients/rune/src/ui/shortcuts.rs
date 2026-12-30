@@ -274,7 +274,7 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
             // The arrows begin on the page, not on its line in the sidebar.
             if desktop_layout() { tx.blur(); }
         }
-        Do::Search => if on_tv() { s.open_tv_search(tx) } else { s.phone_search |= phone_layout(); tx.focus_when_shown("search", true); },
+        Do::Search => if on_tv() { s.open_tv_search(tx) } else { s.begin_search(); tx.focus_when_shown("search", true); },
         Do::Back => go_back(s, tx),
         Do::Forward => trail::forward(s, tx),
         Do::Resume => if let Some(w) = s.watching.iter().max_by_key(|w| w.updated_at).cloned() { s.resume_watching(w, tx); },

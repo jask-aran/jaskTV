@@ -89,9 +89,14 @@ impl StampClock {
         advance(&mut s, now, held);
         format!("{:013}-{:04x}-{}", s.1.min(9_999_999_999_999), s.2.min(0xffff), self.tag)
     }
-    /// A stamp that loses to any real edit: a device that gathered records while signed out seeds the
-    /// account with these, so anything the account already has (or gets meanwhile) wins, as in the app.
-    pub fn seed(&self) -> String { format!("{:013}-{:04x}-{}", 1, 0, self.tag) }
+    /// The stamp of something written here at `ms` by this machine's clock and only sent now. It uses up no stamp, never says
+    /// later than now, and comes after `held`, the copy it was written over.
+    pub fn at(&self, ms: i64, held: &str) -> String {
+        let offset = self.state.lock().unwrap().0;
+        let mut s = (0, (ms + offset).clamp(1, (wall() + offset).max(1)), 0);
+        if format!("{:013}-0000-{}", s.1, self.tag).as_str() <= held { let ms = s.1; advance(&mut s, ms, held); }
+        format!("{:013}-{:04x}-{}", s.1.min(9_999_999_999_999), s.2, self.tag)
+    }
 }
 
 /// Takes in how far the server's clock is ahead. Small differences are the network's and are averaged out; a large one is
@@ -149,6 +154,19 @@ mod tests {
         let (a, b) = (clock.next_after(&held), clock.next());
         assert!(a > held && b > a, "{held} {a} {b}");
         assert!(StampClock::new("abcdefgh").next_after("not a stamp") > format!("{:013}", wall() - 1000));
+    }
+
+    /// What was written earlier is stamped with when that was: after what came before it, and before what came since.
+    #[test]
+    fn a_stamp_for_something_written_earlier() {
+        let clock = StampClock::new("abcdefgh");
+        let (now, by) = (wall(), |ms: i64| format!("{ms:013}-0003-zzzzzzzz"));
+        let stamp = clock.at(now - 5000, "");
+        assert!(stamp > by(now - 6000) && stamp < by(now - 4000) && clock.next() > stamp, "{stamp}");
+        assert!(clock.at(now - 5000, &by(now + 9000)) > by(now + 9000), "over a copy from a clock ahead");
+        assert!(clock.at(now + 3_600_000, "") <= by(wall() + 1), "never from the future");
+        clock.observe_server(wall() + 100_000);
+        assert!(clock.at(now - 5000, "") > by(now + 90_000), "by the server's clock");
     }
 
     #[test]

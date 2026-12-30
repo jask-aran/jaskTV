@@ -187,7 +187,7 @@ pub(super) fn fitted(url: String, size: f32) -> String {
 }
 
 /// A picture from core or a playlist, whole inside its box; empty until it arrives.
-pub(super) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
+pub(crate) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
     let b = el().size(w, h);
     let Some(src) = src.filter(|x| !x.is_empty()) else { return b };
     let url = fitted(net::image(src, "w300"), w.max(h));

@@ -303,7 +303,7 @@ impl Api {
         // What the add-ons have, asked for separately: some take seconds to answer.
         let pref = pref_value(core, show, tmdb, at);
         let found = self.addons.find(core, show, tmdb, at, addons || torrents);
-        let asked = if !self.addons.has(core) { "off" } else if found.whole { "done" } else { "not asked" };
+        let asked = if !self.addons.may_have(core, show, tmdb) { "off" } else if found.whole { "done" } else { "not asked" };
         let largest = addons::largest(core, show);
         let mut only_torrents: Vec<&str> = Vec::new();
         for (a, streams) in &found.streams {

@@ -1746,7 +1746,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
 
 // ---- choosing ---------------------------------------------------------------------------------------------------------------------
 
-pub(super) fn open_choose(s: &mut State, tx: &mut Tx) {
+pub(crate) fn open_choose(s: &mut State, tx: &mut Tx) {
     let f = &s.live.sport;
     s.live.draft = Some(Draft { sports: f.followed.clone(), teams: f.teams.clone(), regions: f.regions.clone() });
     s.live_view(View::Choose, tx);

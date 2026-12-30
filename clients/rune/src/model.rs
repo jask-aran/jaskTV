@@ -221,7 +221,18 @@ pub struct Library { pub watching: Vec<Watching>, pub owned: Vec<Card>, pub watc
 pub struct PlaylistRow {
     pub uid: String, pub name: String, pub kind: String, pub url: String,
     pub username: String, pub mac_address: String, pub enabled: bool,
+    /// How many of each, once its lists are here, and why one wouldn't come.
+    pub channels: Option<usize>, pub films: Option<usize>, pub shows: Option<usize>, pub problem: Option<String>,
 }
+
+/// What there is to watch without any source of one's own.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Free { pub on: bool, pub chosen: bool, pub channels: Vec<FreeChannel>, pub films: std::sync::Arc<[Card]> }
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct FreeChannel { pub key: String, pub name: String, pub about: String, pub logo: String, pub country: String, pub language: String, pub owner: String }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]

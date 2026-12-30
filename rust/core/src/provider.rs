@@ -10,7 +10,7 @@
 //! hard deadlines, and never retries in a loop. Provider addresses carry the login, so errors never include them.
 
 use crate::link::Link;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -51,6 +51,8 @@ fn all_actions() -> impl Iterator<Item = &'static str> {
 /// The lists each playlist kind keeps: Xtream everything; M3U and Stalker live only (as in the app,
 /// whose VOD sync is Xtream-only), M3U with its declared guide if it has one.
 fn actions_for(p: &Playlist) -> Vec<&'static str> {
+    // Core's own, which has no guide to fetch.
+    if crate::free::ours(&p.url) { return LIVE.to_vec(); }
     match p.kind.as_str() {
         "M3U" => vec!["get_live_categories", "get_live_streams", GUIDE],
         "STALKER" => vec!["get_live_categories", "get_live_streams"],
@@ -191,6 +193,15 @@ impl Provider {
         serde_json::to_value(&*self.state.lock().unwrap()).unwrap_or_default()
     }
 
+    /// How many channels, films and shows a playlist has, once each list is here, and why its first missing one wouldn't come.
+    pub fn counts(&self, source: &str) -> Value {
+        let state = self.state.lock().unwrap();
+        let of = |action: &str| state.get(&format!("{source}/{action}"));
+        let n = |action: &str| of(action).filter(|s| s.fetched_at > 0).map(|s| s.items);
+        let why = ["get_live_streams", "get_vod_streams", "get_series"].iter().find_map(|a| of(a).filter(|s| s.fetched_at == 0)?.last_error.clone());
+        json!({ "channels": n("get_live_streams"), "films": n("get_vod_streams"), "shows": n("get_series"), "problem": why })
+    }
+
     /// A cached list's file, for serving: only while it's fresh enough for its kind (see [policy]).
     pub fn file(&self, source_key: &str, action: &str) -> Option<PathBuf> {
         let p = self.cached_file(source_key, action)?;
@@ -285,7 +296,7 @@ impl Provider {
 
     fn playlists(&self) -> Vec<Playlist> {
         self.link.synced(|s| {
-            s.playlists
+            s.every_playlist()
                 .values()
                 .filter_map(|p| {
                     let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -443,7 +454,7 @@ impl Provider {
     fn forget_removed(&self) {
         let keep: std::collections::HashSet<String> = self.link.synced(|s| {
             let text = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            s.playlists.values().map(|p| source_key(&text(p, "kind"), &text(p, "url"), &text(p, "username"))).collect()
+            s.every_playlist().values().map(|p| source_key(&text(p, "kind"), &text(p, "url"), &text(p, "username"))).collect()
         });
         if keep.is_empty() {
             return;
@@ -884,7 +895,9 @@ impl Provider {
     #[allow(clippy::type_complexity)]
     fn make_lists(&self, p: &Playlist, dir: &std::path::Path) -> Result<(Made, Made), String> {
         let _ = std::fs::create_dir_all(dir);
-        let (streams, cats) = if p.kind == "M3U" {
+        let (streams, cats) = if crate::free::ours(&p.url) {
+            crate::free::lists()
+        } else if p.kind == "M3U" {
             self.fetch_m3u(p, dir)?
         } else {
             self.fetch_stalker_lists(p)?
@@ -1377,7 +1390,7 @@ impl Provider {
         // network), else the provider.
         let held = if self.link.in_app() { self.content_stamp(&p.key, action) } else { None };
         let mut server = None;
-        let from_server = if self.link.in_app() {
+        let from_server = if self.link.in_app() && !crate::free::ours(&p.url) {
             self.link.servers().into_iter().filter(|(base, _)| !out_of_reach(base)).find_map(|(base, secret)| {
                 let a = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(2))

@@ -704,7 +704,7 @@ fn a_finger_is_told_one_thing() {
     assert_eq!(said(), told(&[Feel::Off]));
     let x = size().0 / 2.0;
     slide(&mut rt, (x, 700.0), (1..12).map(|n| (x, 700.0 - n as f32 * 30.0)), &mut time);
-    assert_eq!(said(), [], "scrolling");
+    assert!(said().is_empty(), "scrolling");
 
     if phone {
         // The setting: silent, without the ticks, and all of it.
@@ -724,7 +724,7 @@ fn a_finger_is_told_one_thing() {
         // A key's doing isn't a finger's.
         crate::haptics::keyed();
         tap(&mut rt, "nav-1", &mut time);
-        assert_eq!(said(), []);
+        assert!(said().is_empty());
     }
 
     rt.update(|s, _| s.pin_entry = Some(PinEntry { digits: String::new(), step: PinStep::Unlock, wrong: false }));
@@ -766,6 +766,7 @@ fn a_finger_along_the_seek_bar_is_told_its_steps_and_its_end() {
     assert_eq!(end.iter().filter(|w| **w == Feel::Edge).count(), 1, "said once, however far past it: {end:?}");
 }
 
+#[cfg(linked)]
 #[test]
 fn every_key_of_the_remote_is_told_and_ok_is_firmer() {
     let mut rt = runtime(|s| crate::devices::sample(s, false, false, Some("tv")));

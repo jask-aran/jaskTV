@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>jaskTV</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;background:#0b0b0b;color:#f2f0ec;font:16px/1.45 system-ui,sans-serif}
+main{max-width:440px;margin:0 auto;padding:32px 20px}
+h1{font-size:24px;margin:0 0 20px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+button{font:inherit;font-weight:600;border:0;border-radius:24px;min-height:44px;padding:0 18px;background:#242424;color:inherit}
+.tabs button[aria-pressed=true],.go{background:#f2f0ec;color:#111}
+.go{width:100%;min-height:52px;margin-top:8px}.go:disabled{opacity:.6}
+label{display:block;margin-bottom:14px;color:#bbb;font-size:14px}
+input{display:block;width:100%;margin-top:6px;padding:13px 14px;font-size:16px;border-radius:12px;border:1px solid #3a3a3a;background:#171717;color:#f2f0ec}
+:focus-visible{outline:3px solid #8ab4ff;outline-offset:2px}
+#said{min-height:24px;color:#ff9a8a}
+</style></head><body><main>
+<h1 id="top">Add to your TV</h1>
+<form id="f"><div class="tabs" id="tabs"></div><div id="fields"></div><p id="said" role="status"></p><button class="go" id="go">Add</button></form>
+</main><script>
+const KINDS={
+ xtream:["Xtream",[["url","Address","url"],["username","Username","text"],["password","Password","password"]]],
+ m3u:["M3U",[["url","Playlist link","url"]]],
+ stalker:["Stalker",[["url","Portal address","url"],["macAddress","MAC address","text"]]],
+ addon:["Stremio",[["address","Add-on link","url"]]],
+ jellyfin:["Jellyfin",[["address","Server address","url"],["username","Username","text"],["password","Password","password"]]]};
+let kind=KINDS[location.hash.slice(1)]?location.hash.slice(1):"xtream";const $=i=>document.getElementById(i);
+function draw(){
+ $("tabs").replaceChildren(...Object.entries(KINDS).map(([k,[n]])=>{const b=document.createElement("button");b.type="button";b.textContent=n;b.setAttribute("aria-pressed",k===kind);b.onclick=()=>{kind=k;$("said").textContent="";draw()};return b}));
+ $("fields").replaceChildren(...KINDS[kind][1].map(([k,n,t])=>{const l=document.createElement("label"),i=document.createElement("input");l.textContent=n;i.name=k;i.type=t==="password"?t:"text";i.inputMode=t==="url"?"url":"text";i.autocapitalize="off";i.autocomplete="off";i.spellcheck=false;l.append(i);return l}));
+}
+draw();
+$("f").onsubmit=async e=>{e.preventDefault();const b=$("go");b.disabled=true;$("said").textContent="Checking…";
+ try{const r=await fetch(location.pathname,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({kind,...Object.fromEntries(new FormData($("f")))})});const v=await r.json();
+  if(v.ok){$("top").textContent="It’s on your TV";$("f").remove();return}
+  $("said").textContent=v.error||"That didn’t work. Try again.";
+ }catch{$("said").textContent="Your TV isn’t answering. Is the form still open on it?"}
+ b.disabled=false};
+</script></body></html>

@@ -9,14 +9,14 @@ const FAR: usize = 20;
 
 /// A place in the app: a page, and what's open on it.
 #[derive(Clone)]
-struct Here { dest: Dest, open: Vec<Open>, list: Option<PersonalCollection>, query: String }
+struct Here { dest: Dest, open: Vec<Open>, list: Option<PersonalCollection>, query: String, search: bool }
 
-type Sign = (Dest, Vec<String>, Option<PersonalCollection>, String);
+type Sign = (Dest, Vec<String>, Option<PersonalCollection>, String, bool);
 
 impl Here {
-    fn of(s: &State) -> Self { Self { dest: s.dest, open: s.open.clone(), list: s.personal_collection, query: s.query.text.trim().to_string() } }
-    fn sign(&self) -> Sign { (self.dest, self.open.iter().map(|o| o.card.key.clone()).collect(), self.list, self.query.clone()) }
-    fn bare(&self) -> bool { self.open.is_empty() && self.list.is_none() && self.query.is_empty() }
+    fn of(s: &State) -> Self { Self { dest: s.dest, open: s.open.clone(), list: s.personal_collection, query: s.query.text.trim().to_string(), search: s.search_open } }
+    fn sign(&self) -> Sign { (self.dest, self.open.iter().map(|o| o.card.key.clone()).collect(), self.list, self.query.clone(), self.search) }
+    fn bare(&self) -> bool { self.open.is_empty() && self.list.is_none() && self.query.is_empty() && !self.search }
 }
 
 #[derive(Default)]
@@ -99,6 +99,9 @@ fn go(s: &mut State, to: Here, tx: &mut Tx) {
                 if let Some(o) = s.open.last_mut().filter(|o| o.page.is_some()) { o.season = last.season; }
             }
         }
-    } else if !to.query.is_empty() { s.query = TextEdit::new(&to.query); }
+    } else if to.search || !to.query.is_empty() {
+        s.begin_search();
+        s.query = TextEdit::new(&to.query);
+    }
     s.keys.trail.going = false;
 }
