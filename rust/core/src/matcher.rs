@@ -288,9 +288,6 @@ impl Matcher {
                 return;
             }
             self.link.wait_data_change(seen, left);
-            if self.link.data_epoch() != seen {
-                return;
-            }
         }
     }
 
@@ -1436,6 +1433,35 @@ mod tests {
         let took = at.elapsed();
         adder.join().unwrap();
         assert!(took < Duration::from_secs(2), "a playlist took {took:?} to wake the matcher pass rest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unrelated_wake_does_not_end_the_matcher_pass_rest() {
+        let dir = std::env::temp_dir().join(format!("jasktv-matcher-pass-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.put_record("st", "tmdbKey", json!("key")).unwrap();
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        let m = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        m.may_match.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pass = m.pass_at();
+        m.pass_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+        let watched = m.clone();
+        let waker = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while watched.pass_checks.load(std::sync::atomic::Ordering::Relaxed) < 1 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            provider.refresh_now();
+        });
+        let at = Instant::now();
+        m.rest_until_next_pass(&pass, true, Duration::from_millis(900));
+        let took = at.elapsed();
+        waker.join().unwrap();
+        assert!(took >= Duration::from_millis(850), "an unrelated provider refresh ended the matcher pass rest after {took:?}");
+        assert_eq!(m.pass_checks.load(std::sync::atomic::Ordering::Relaxed), 2, "the wake rechecked once and went back to rest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
