@@ -833,11 +833,16 @@ pub(crate) fn cancel_share(s: &State) { ui(|u| u.confirm_share = false); }
 pub(crate) fn set_sharing(s: &mut State, on: bool) {
     if snapshot(s).role != "host" { return; }
     ui(|u| u.confirm_share = false);
-    if ui(|u| u.made_up) {
-        ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { v.sharing = Sharing { on, up_bps: SHARE_UP_BPS, fits: share_fits(SHARE_UP_BPS, SHARE_WANT_BPS) }; } });
+    if on {
+        // Core has no media transport for the host's stream yet, so the control is off and nothing is promised.
+        fault(s, "Sending your stream isn't available yet.");
         return;
     }
-    let body = json!({ "on": on, "upBps": SHARE_UP_BPS, "fits": share_fits(SHARE_UP_BPS, SHARE_WANT_BPS) });
+    if ui(|u| u.made_up) {
+        ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { v.sharing = Sharing::default(); } });
+        return;
+    }
+    let body = json!({ "on": false, "upBps": SHARE_UP_BPS, "fits": share_fits(SHARE_UP_BPS, SHARE_WANT_BPS) });
     post(s, "/api/room/share", body, apply_reply);
 }
 

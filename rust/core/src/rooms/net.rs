@@ -471,11 +471,29 @@ struct HostState {
     sweep: bool,
     /// Send my stream: off unless the host turns it on, and good only for the item playing then.
     share: super::share::Share,
+    /// Live pulls made for sharing, cancelled with the item or the switch.
+    taps: super::share::Taps,
 }
 
-/// The item key sharing is granted for: the media the room is showing, never a URL or path.
+/// The immutable identity of the item sharing is granted for, never a URL, title or path.
 fn share_item(media: Option<&Media>) -> Option<String> {
-    media.map(|m| format!("{:?}|{}|{}", m.kind, m.title, m.channel.as_deref().unwrap_or("")))
+    media.map(Media::identity)
+}
+
+impl HostState {
+    /// The host's player report: a changed item or playback generation also ends sharing and every live pull, in
+    /// the same locked operation as the room change, so no route can leave a ticket alive.
+    fn host_plays(&mut self, media: Media, playing: bool, at: i64, now: i64) -> Vec<(To, Down)> {
+        let before = self.room.media_generation();
+        let outs = self.room.host_plays(media, playing, at, now);
+        if self.room.media_generation() != before {
+            let item = share_item(self.room.view().playback.media.as_ref());
+            let generation = self.room.media_generation();
+            self.share.item_changed(item.as_deref(), generation);
+            self.taps.cancel_all();
+        }
+        outs
+    }
 }
 
 struct GuestState {
@@ -600,6 +618,7 @@ impl Node {
                     ended: false,
                     sweep: false,
                     share: super::share::Share::new(id),
+                    taps: super::share::Taps::new(),
                 }),
                 rev: 1,
             }),
@@ -1198,9 +1217,7 @@ impl Node {
                 let at = v["atMs"].as_i64().or_else(|| v["at_ms"].as_i64()).unwrap_or_else(|| {
                     if old.playing { old.at_ms.saturating_add(now.saturating_sub(old.host_ms)) } else { old.at_ms }
                 });
-                let outs = h.room.host_plays(media, playing, at, now);
-                let item = share_item(h.room.view().playback.media.as_ref());
-                h.share.item_changed(item.as_deref());
+                let outs = h.host_plays(media, playing, at, now);
                 self.bump_locked(&mut s);
                 outs
             };
@@ -1232,7 +1249,7 @@ impl Node {
                 if h.ended { return Err(Fail::conflict("The room has ended.")); }
                 let old = h.room.view().playback;
                 let media = media.or(old.media).ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
-                let outs = h.room.host_plays(media, old.playing, at, self.now());
+                let outs = h.host_plays(media, old.playing, at, self.now());
                 self.bump_locked(&mut s);
                 outs
             };
@@ -1289,20 +1306,18 @@ impl Node {
         Ok(())
     }
 
-    fn set_sharing(&self, on: bool, up_bps: u64, fits: bool) -> Result<(), Fail> {
+    fn set_sharing(&self, on: bool, _up_bps: u64, _fits: bool) -> Result<(), Fail> {
         let outs = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can send their stream.")); };
             if h.ended { return Err(Fail::conflict("The room has ended.")); }
             if on {
-                match share_item(h.room.view().playback.media.as_ref()) {
-                    Some(item) => { h.share.enable(&item, "video"); }
-                    None => { h.share.disable(); }
-                }
-            } else {
-                h.share.disable();
+                // No authenticated media transport exists yet: refuse rather than promise guests a stream nobody can play.
+                return Err(Fail::unavailable("Sending the host's stream isn't available yet."));
             }
-            let outs = h.room.set_sharing(on, up_bps, fits);
+            h.share.disable();
+            h.taps.cancel_all();
+            let outs = h.room.set_sharing(false, 0, true);
             self.bump_locked(&mut s);
             outs
         };
@@ -1317,6 +1332,7 @@ impl Node {
             if h.ended { return Ok(()); }
             h.ended = true;
             h.share.ended();
+            h.taps.cancel_all();
             let outs = h.room.end();
             self.bump_locked(&mut s);
             outs
@@ -1867,6 +1883,7 @@ impl Fail {
     fn forbidden(m: impl Into<String>) -> Fail { Fail { status: 403, message: m.into() } }
     fn not_found(m: impl Into<String>) -> Fail { Fail { status: 404, message: m.into() } }
     fn conflict(m: impl Into<String>) -> Fail { Fail { status: 409, message: m.into() } }
+    fn unavailable(m: impl Into<String>) -> Fail { Fail { status: 501, message: m.into() } }
     fn server(m: impl Into<String>) -> Fail { Fail { status: 502, message: m.into() } }
 }
 
@@ -3236,5 +3253,61 @@ mod tests {
         assert!(load_pending(&path).is_empty());
         assert!(!path.exists(), "nothing is left on disk once cleanup is done");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sending_the_hosts_stream_is_refused_until_a_media_transport_exists() {
+        let h = host();
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        let err = h.set_sharing(true, 6_000_000, true).unwrap_err();
+        assert_eq!(err.status, 501, "the route says plainly that sending isn't available");
+        assert!(err.message.contains("available"), "{}", err.message);
+        let snap = h.snapshot();
+        assert_eq!(snap["view"]["sharing"]["on"], false, "the room does not advertise a stream nobody can play");
+        assert_eq!(snap["share"]["on"], false);
+        assert!(snap["share"]["ticket"].is_null(), "no ticket is minted");
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn another_episode_or_another_copy_ends_sharing_through_play_and_jump() {
+        fn episode(n: i32, runtime_ms: i64) -> Value {
+            json!({ "kind": "episode", "ids": [["tmdb", "9"]], "title": "Show", "season": 1, "episode": n,
+                "runtimeMs": runtime_ms, "channel": "channel-1" })
+        }
+        fn share_now(h: &Arc<Node>) -> String {
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &mut s.me else { panic!("expected host") };
+            let item = share_item(host.room.view().playback.media.as_ref()).expect("an item is playing");
+            let generation = host.room.media_generation();
+            host.share.enable(&item, "video", generation)
+        }
+        let h = host();
+        h.play(&json!({ "media": episode(1, 600_000), "playing": true, "atMs": 0 })).unwrap();
+        let first_token = share_now(&h);
+        assert!(h.snapshot()["share"]["on"] == true);
+        h.play(&json!({ "media": episode(2, 600_000), "playing": true, "atMs": 0 })).unwrap();
+        let snap = h.snapshot();
+        assert_eq!(snap["view"]["sharing"]["on"], false, "the room reports sharing off");
+        assert_eq!(snap["share"]["on"], false, "another episode of the same show ends sharing");
+        assert_ne!(snap["share"]["ticket"].as_str(), Some(first_token.as_str()));
+        assert!(snap["share"]["ticket"].is_null(), "its ticket is gone");
+
+        // The jump route may replace the media too: it must end sharing and the old ticket just as play does.
+        let _ = share_now(&h);
+        h.jump(&json!({ "atMs": 0, "media": episode(1, 600_000) })).unwrap();
+        let snap = h.snapshot();
+        assert_eq!(snap["view"]["sharing"]["on"], false);
+        assert_eq!(snap["share"]["on"], false, "a jump to another episode ends the old ticket");
+        assert!(snap["share"]["ticket"].is_null());
+
+        // A different copy of the very same id is a new playback generation and ends the ticket too.
+        h.play(&json!({ "media": episode(1, 600_000), "playing": true, "atMs": 0 })).unwrap();
+        let _ = share_now(&h);
+        h.play(&json!({ "media": episode(1, 600_500), "playing": true, "atMs": 0 })).unwrap();
+        let snap = h.snapshot();
+        assert_eq!(snap["share"]["on"], false, "a new copy of the same item ends sharing");
+        assert!(snap["share"]["ticket"].is_null());
+        h.shutdown_for_test();
     }
 }

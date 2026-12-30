@@ -84,6 +84,18 @@ impl Clone for Media {
 }
 
 /// The furthest a position may be: the runtime, or 48 hours when that is unknown or the title is live.
+impl Media {
+    /// What makes this the same item wherever it is played: its kind, ids, season, episode and channel, never its title.
+    pub fn identity(&self) -> String {
+        let mut ids: Vec<(&str, &str)> = self.ids.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        ids.sort_unstable();
+        let ids = ids.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+        let season = self.season.map(|n| n.to_string()).unwrap_or_default();
+        let episode = self.episode.map(|n| n.to_string()).unwrap_or_default();
+        format!("{:?}|{ids}|{season}|{episode}|{}", self.kind, self.channel.as_deref().unwrap_or(""))
+    }
+}
+
 fn limit(media: Option<&Media>) -> i64 {
     media.filter(|m| m.kind != Kind::Live && m.runtime_ms > 0).map_or(UNKNOWN_END_MS, |m| m.runtime_ms.min(UNKNOWN_END_MS))
 }
@@ -244,6 +256,8 @@ pub struct Room {
     host_only: bool,
     sharing: Sharing,
     seq: u64,
+    /// Bumped whenever the media itself changes, so a grant made for the old playback cannot outlive it.
+    media_gen: u64,
     ended: bool,
     /// Seats were dropped by a join since the last tick, so the next tick tells everyone.
     dirty: bool,
@@ -262,9 +276,15 @@ impl Room {
             host_only: false,
             sharing: Sharing::default(),
             seq: 0,
+            media_gen: 0,
             ended: false,
             dirty: false,
         }
+    }
+
+    /// The playback generation of the media: changes exactly when the room starts playing a different item or copy.
+    pub fn media_generation(&self) -> u64 {
+        self.media_gen
     }
 
     fn host_id(&self) -> &str {
@@ -465,6 +485,7 @@ impl Room {
         self.seq += 1;
         let mut out = vec![(To::All, Down::Playback(self.playback.clone()))];
         if !same_media {
+            self.media_gen = self.media_gen.wrapping_add(1);
             // Sending the host's stream belongs to the item that played when it was turned on; another item turns it off.
             self.sharing = Sharing::default();
             // What anyone had of the last title says nothing of this one.
@@ -1583,5 +1604,42 @@ mod tests {
         assert_eq!(r.take("a", Up::React { what: "heart".into() }, 1_000), [(To::One("a".into()), Down::No { why: No::Bad })], "reactions share the burst");
         assert!(matches!(r.take("a", Up::Ping { n: 1 }, 1_000)[..], [(To::One(_), Down::Pong { .. })]), "pings still keep the clock");
         assert!(matches!(r.take("a", Up::Has(Has::Own), 1_000 + ACT_WINDOW_MS)[..], [(To::All, Down::View(_))]), "the window frees the burst");
+    }
+
+    #[test]
+    fn a_medias_identity_holds_its_ids_season_episode_and_channel_and_its_generation_moves_only_with_the_media() {
+        let film = media("A film");
+        let mut renamed = media("A longer title");
+        assert_eq!(film.identity(), renamed.identity(), "a title change is not another item");
+        renamed.runtime_ms += 1;
+        assert_eq!(film.identity(), renamed.identity(), "length is not identity");
+        let mut other_id = media("A film");
+        other_id.ids = vec![("tmdb".into(), "2".into())];
+        assert_ne!(film.identity(), other_id.identity(), "another id is another item");
+        let mut ep1 = media("Show");
+        ep1.ids = vec![("tmdb".into(), "9".into())];
+        ep1.season = Some(1);
+        ep1.episode = Some(1);
+        let mut ep2 = ep1.clone();
+        ep2.episode = Some(2);
+        assert_ne!(ep1.identity(), ep2.identity(), "another episode of the same show is another item");
+        let mut ep1_s2 = ep1.clone();
+        ep1_s2.season = Some(2);
+        assert_ne!(ep1.identity(), ep1_s2.identity(), "another season is another item");
+        let mut r = room();
+        r.host_plays(film.clone(), true, 0, 100);
+        let gen = r.media_generation();
+        assert!(r.host_plays(film.clone(), true, 0, 100).is_empty(), "the same timeline sends nothing");
+        let _ = r.host_plays(film.clone(), false, 0, 200);
+        let _ = r.host_plays(film.clone(), true, 0, 300);
+        let _ = r.host_plays(film, true, 5_000, 400);
+        assert_eq!(r.media_generation(), gen, "pause, play and seeks keep the playback generation");
+        let mut longer = other_id.clone();
+        longer.runtime_ms += 1;
+        r.host_plays(other_id, true, 0, 500);
+        let next = r.media_generation();
+        assert_ne!(next, gen, "another item bumps the playback generation");
+        r.host_plays(longer, true, 0, 600);
+        assert_ne!(r.media_generation(), next, "a new copy of the same id is a new generation");
     }
 }

@@ -257,8 +257,7 @@ fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
         out.push(el().w_full().h(1.0).fill(white(0.10)));
         out.push(host_section(s, v, tv));
     } else if v.sharing.on {
-        let fits = if v.sharing.fits { "fits" } else { "may stutter" };
-        out.push(label(format!("The host is sending their stream ({fits})."), if tv { tv_metrics::BODY } else { 13.0 }, 500.0, white(0.78)).wrap().key("room-sharing"));
+        out.push(label("The host asked to send their stream, but this version can't play it.", if tv { tv_metrics::BODY } else { 13.0 }, 500.0, white(0.78)).wrap().key("room-sharing"));
     }
     out.extend(chat_section(s, snap, tv));
     out.extend(reactions_section(s, snap, tv));
@@ -292,28 +291,17 @@ fn host_section(s: &State, v: &View, tv: bool) -> El {
     let host_only = v.host_only;
     col0 = col0.child(setting_row("room-host-only", "Only I can control playback", if host_only { "On" } else { "Off" }, host_only,
         move |s| rooms::set_host_only(s, !host_only)));
-    let sharing = v.sharing.on;
-    let fits = if v.sharing.fits { "fits" } else { "too slow" };
-    let words = if sharing { format!("Sharing · {fits}") } else { "Off".to_string() };
-    if sharing {
-        col0 = col0.child(setting_row("room-share", "Send my stream", &words, true, |s| rooms::set_sharing(s, false)));
-    } else if rooms::confirm_share(s) {
-        col0 = col0.child(col().key("room-share-confirm").w_full().gap(8.0).px(10.0).py(9.0).radius(12.0).fill(white(0.08))
-            .child(label("Guests without this title can watch your copy. Provider logins and terms may forbid sharing.", if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, white(0.78)).wrap())
-            .child(label(rooms::share_words(), if tv { tv_metrics::CAPTION } else { 12.5 }, 600.0, Color::WHITE).key("room-share-estimate").wrap())
-            .child(row().gap(8.0).items_center().flex_wrap()
-                .child(pill("room-share-yes", "Send my stream", &icons::CAST, true, |s, _| rooms::set_sharing(s, true)))
-                .child(pill("room-share-no", "Cancel", &icons::CLOSE, false, |s, _| rooms::cancel_share(s)))));
-    } else {
-        col0 = col0.child(setting_row("room-share", "Send my stream", "Off", false, |s| rooms::ask_share(s)));
-    }
-    if v.sharing.on {
-        let fits = v.sharing.fits;
-        let sum = if fits { format!("About {} Mbit/s: one guest at {} Mbit/s; two may stutter.", v.sharing.up_bps / 1_000_000, rooms::SHARE_WANT_BPS / 1_000_000) }
-            else { "The upload is too slow for one guest's stream.".into() };
-        col0 = col0.child(label(sum, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, if fits { white(0.68) } else { c(0xF5C518) }).wrap().key("room-share-fits"));
-    }
+    // Core has no authenticated media transport for the host's stream yet, so the control stays visibly unavailable.
+    col0 = col0.child(unavailable_row("room-share", "Send my stream", "Not available yet", tv));
     col0
+}
+
+fn unavailable_row(key: &str, name: &str, value: &str, tv: bool) -> El {
+    row().key(key.to_string()).w_full().h(if tv { tv_metrics::CTX_ROW_H } else { 44.0 }).px(12.0).gap(8.0)
+        .radius(if tv { 8.0 } else { 10.0 }).items_center().fill(white(0.04))
+        .help(format!("{name}: {value}"))
+        .child(label(name, if tv { tv_metrics::BODY } else { 13.5 }, 500.0, white(0.5)).truncate().grow(1.0).shrink())
+        .child(label(value, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, white(0.45)).shrink())
 }
 
 fn setting_row(key: &str, name: &str, value: &str, on: bool, press: impl Fn(&mut State) + 'static) -> El {
@@ -689,7 +677,7 @@ mod tests {
         rt.update(|s, _| shown(s, room_snapshot("guest", "joined", true, true, false)));
         settle(&mut rt);
         assert!(says(&rt, "Only Sam can control") && !has(&rt, "room-host-only"), "guest cannot toggle host controls");
-        assert!(says(&rt, "The host is sending their stream"));
+        assert!(says(&rt, "can't play it"), "the guest is not promised a stream this version cannot play");
         rt.update(|s, _| shown(s, room_snapshot("host", "joined", false, false, true)));
         settle(&mut rt);
         assert!(has(&rt, "room-live") && says(&rt, "Shared live"));
@@ -710,15 +698,20 @@ mod tests {
         assert!(has(&rt, "room-code-input") && has(&rt, "room-join"));
     }
 
-    /// A version that differs and a missing copy both draw the nudge, and the sharing warning says what the upload fits.
+    /// A version that differs and a missing copy both draw the nudge, and sending the host's stream stays visibly off
+    /// and sends nothing because there is no media transport yet.
     #[test]
-    fn a_version_nudge_and_the_sharing_warning_are_shown_before_sending() {
+    fn a_version_nudge_and_the_unavailable_sharing_row_are_shown() {
         let mut rt = runtime(|s| {
             rooms::reset(); rooms::open(s); rooms::adopt(s, room_snapshot("host", "joined", false, false, false));
-            rooms::ask_share(s);
         });
-        assert!(has(&rt, "room-share-confirm") && says(&rt, "two may stutter") && says(&rt, "terms may forbid"));
-        assert!(has(&rt, "room-share-yes") && has(&rt, "room-share-no"));
+        assert!(has(&rt, "room-share") && says(&rt, "Not available yet"));
+        assert!(!has(&rt, "room-share-confirm") && !has(&rt, "room-share-yes"));
+        rooms::clear_sent();
+        rt.update(|s, _| rooms::set_sharing(s, true));
+        settle(&mut rt);
+        assert!(rooms::sent_log().is_empty(), "the unavailable control sends no sharing request");
+        assert!(says(&rt, "isn't available yet"));
         let snap = room_snapshot("guest", "joined", false, false, false);
         rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, snap); });
         settle(&mut rt);
@@ -736,8 +729,9 @@ mod tests {
         assert_eq!(rooms::version_nudge(7_200_000, 7_680_000).unwrap().contains("8 min"), true);
     }
 
-    /// Every control in a room can be focused like a remote moves focus and pressed with OK; the host-only and
-    /// sharing controls are only offered to the host, and a phone types while a TV picks short messages.
+    /// Every control in a room can be focused like a remote moves focus and pressed with OK; the host-only control is
+    /// only offered to the host, sharing is shown unavailable and asks nothing, and a phone types while a TV picks
+    /// short messages.
     #[test]
     fn every_control_is_reached_and_pressed_like_a_remote() {
         let mut rt = runtime(|s| shown(s, room_snapshot("host", "joined", false, false, false)));
@@ -745,14 +739,8 @@ mod tests {
         rooms::clear_sent();
         press_key(&mut rt, "room-host-only");
         assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/host-only"));
-        rooms::clear_sent();
-        press_key(&mut rt, "room-share");
-        assert!(has(&rt, "room-share-confirm"), "share asks before sending");
-        assert!(rooms::sent_log().is_empty());
-        rooms::clear_sent();
-        press_key(&mut rt, "room-share-yes");
-        assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/share"));
-        assert!(rooms::sent_log().first().is_some_and(|x| x.1.contains("upBps")));
+        assert!(has(&rt, "room-share") && !has(&rt, "room-share-confirm"), "sharing is unavailable, not a confirmation");
+        assert!(rooms::sent_log().iter().all(|x| x.0 != "/api/room/share"));
         rooms::clear_sent();
         press_key(&mut rt, "room-react-heart");
         assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/react"));
