@@ -10365,14 +10365,14 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             p.previous = None;
             p.error = Some("This didn't play.".into());
         }
+        {
+            let lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
+            if slow_line_check(p, s.sources.as_ref(), lines.as_slice()) { changed = true; }
+        }
         let ended = matches!(state, Some(rune::PlayerState::Ended)) || (p.duration > 0.0 && p.time() >= p.duration - 0.5 && !p.playing() && p.player.is_some());
         if ended {
             if !cfg!(engine) || s.prefs.autoplay { s.next(tx); }
             else if let Some(pl) = &p.player { pl.pause(); }
-        }
-        {
-            let lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
-            if slow_line_check(p, s.sources.as_ref(), lines.as_slice()) { changed = true; }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
         let opening = s.play.as_ref().is_some_and(|p| p.loading() || p.stalled() || p.waits.is_some());

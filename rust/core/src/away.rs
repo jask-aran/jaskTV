@@ -421,7 +421,7 @@ pub(crate) fn with_line_for_test<R>(device: &str, bps: Option<u64>, f: impl FnOn
         let out = Endpoint::builder(presets::Minimal).alpns(vec![WEB.to_vec()]).relay_mode(RelayMode::Disabled).bind().await.unwrap();
         let addr = home.addr();
         let keep = tokio::spawn(async move {
-            if let Ok(incoming) = home.accept().await {
+            if let Some(incoming) = home.accept().await {
                 if let Ok(c) = incoming.await { let _ = c.closed().await; }
             }
         });
