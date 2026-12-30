@@ -52,11 +52,11 @@ pub fn set_manual(base: String, secret: String) {
     }
 }
 
-/// Sets this test thread's server address only; another test thread keeps its own.
+/// Sets this test thread's server address and clears its refusal note only; another test thread keeps its own.
 #[cfg(test)]
 pub(crate) fn set_manual_here(base: String, secret: String) {
     THREAD_MANUAL.with(|m| *m.borrow_mut() = compose_manual(&base, &secret));
-    *REFUSED.lock().unwrap() = None;
+    THREAD_REFUSED.with(|r| *r.borrow_mut() = None);
 }
 
 pub fn clear_manual() {
@@ -69,17 +69,17 @@ pub fn clear_manual() {
     }
 }
 
-/// Clears this test thread's server address only, and the shared refusal note.
+/// Clears this test thread's server address and refusal note only; another test thread keeps its own.
 #[cfg(test)]
 pub(crate) fn clear_manual_here() {
     THREAD_MANUAL.with(|m| *m.borrow_mut() = None);
-    *REFUSED.lock().unwrap() = None;
+    THREAD_REFUSED.with(|r| *r.borrow_mut() = None);
 }
 
 #[cfg(test)]
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Serialises tests that change the hand-entered server (`MANUAL`/`REFUSED`).
+/// Serialises tests that change the hand-entered server; the overrides themselves are per thread.
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -103,11 +103,29 @@ pub struct Refused {
     pub since: i64,
 }
 
+/// The app's refusal note; in tests each thread keeps its own so tests changing their server side by side don't wipe another's.
+#[cfg(not(test))]
 static REFUSED: std::sync::Mutex<Option<Refused>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! { static THREAD_REFUSED: std::cell::RefCell<Option<Refused>> = const { std::cell::RefCell::new(None) }; }
 
 /// Whether the server entered by hand no longer takes its secret (it was changed there, or typed wrong). None: it does,
 /// it can't be reached, or there is none. Known from the requests the app makes anyway; an accepted one clears it.
-pub fn refused() -> Option<Refused> { REFUSED.lock().unwrap().clone() }
+pub fn refused() -> Option<Refused> {
+    #[cfg(test)]
+    { THREAD_REFUSED.with(|r| r.borrow().clone()) }
+    #[cfg(not(test))]
+    { REFUSED.lock().unwrap().clone() }
+}
+
+/// Changes the refusal note where it lives: this test thread's, or the app's shared one.
+fn change_refused(f: impl FnOnce(&mut Option<Refused>)) {
+    #[cfg(test)]
+    { THREAD_REFUSED.with(|r| f(&mut r.borrow_mut())); }
+    #[cfg(not(test))]
+    { f(&mut REFUSED.lock().unwrap()); }
+}
 
 /// Unix time in ms. A browser has no system clock but its own.
 pub fn wall_ms() -> i64 {
@@ -128,12 +146,11 @@ fn note_answer(target: &str, status: Option<u16>) {
     if !target.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/')) { return; }
     // Anyone may ask for these: that they were answered doesn't mean the secret was taken.
     let open = target[base.len()..].split('?').next().is_some_and(|p| p == "/health");
-    let mut refused = REFUSED.lock().unwrap();
-    match status {
+    change_refused(|refused| match status {
         Some(_) if refused.is_none() => *refused = Some(Refused { server: without_token(&base).to_string(), since: wall_ms() }),
         None if !open => *refused = None,
         _ => {}
-    }
+    });
 }
 
 /// Temporary Phase-2 diagnostic workload counters (remove with the stages): proof of what
@@ -1869,6 +1886,23 @@ mod tests {
         assert_eq!(std::thread::spawn(base).join().unwrap(), untouched, "another test thread keeps its own address");
         clear_manual();
         assert_eq!(base(), untouched, "clearing restores this thread's address");
+    }
+
+    #[test]
+    fn a_refusal_note_stays_on_its_own_thread() {
+        set_manual("http://10.0.0.1:7000/".into(), "old".into());
+        note_answer("http://10.0.0.1:7000/s/old/api/home", Some(401));
+        let first = refused().expect("this thread noted the refusal");
+        std::thread::spawn(|| {
+            assert_eq!(refused(), None, "another thread does not see this refusal");
+            set_manual("http://127.0.0.1:1".into(), String::new());
+            note_answer("http://127.0.0.1:1/api/home", Some(401));
+            assert!(refused().is_some(), "its own refusal stays its own");
+            clear_manual();
+        }).join().unwrap();
+        assert_eq!(refused(), Some(first), "another thread changing and clearing its server leaves this refusal alone");
+        clear_manual();
+        assert_eq!(refused(), None, "clearing this thread's server clears its own refusal");
     }
 
     #[test]
