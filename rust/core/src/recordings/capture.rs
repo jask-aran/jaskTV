@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How often what was written is flushed to the disk, on a clock of its own.
 const SYNC_EVERY: Duration = Duration::from_secs(5);
+/// How often a rest looks at `until` again: it has no wake path of its own.
+const REST_STEP: Duration = Duration::from_millis(50);
 /// Longest playlist taken as a playlist.
 const PLAYLIST_MOST: usize = 4 << 20;
 /// Longest part, and longest init, taken before the answer is called wrong.
@@ -668,7 +670,8 @@ fn host_of(url: &str) -> String {
     auth.rsplit('@').next().unwrap_or(auth).to_ascii_lowercase()
 }
 
-/// Waits up to `d` for `asked` to say stop, woken at once by [stop_wait] instead of checking every fifty milliseconds.
+/// Waits up to `d` for `asked` to say stop, woken at once by [stop_wait] and asking again every [REST_STEP] so an
+/// `until` closure is still noticed while resting.
 fn wait_rest(shared: &Shared, asked: impl Fn() -> bool, d: Duration) -> bool {
     let end = Instant::now() + d;
     let mut guard = lock(&shared.wait);
@@ -682,7 +685,7 @@ fn wait_rest(shared: &Shared, asked: impl Fn() -> bool, d: Duration) -> bool {
         if left.is_zero() {
             return false;
         }
-        guard = shared.wake.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+        guard = shared.wake.wait_timeout(guard, left.min(REST_STEP)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -691,7 +694,7 @@ impl Recorder {
         self.shared.stop.load(Ordering::Acquire) || (self.until)()
     }
 
-    /// Wait for `d`, waking early only when stop is asked; [stop_wait] holds the lock while it says so.
+    /// Wait for `d`, waking early when stop is asked or `until` says so; [stop_wait] holds the lock while it says so.
     fn rest(&mut self, d: Duration) -> bool {
         let shared = self.shared.clone();
         let until = &self.until;
@@ -3375,7 +3378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_recorder_rests_until_its_deadline_instead_of_checking_every_fifty_milliseconds() {
+    fn a_waiting_recorder_rests_until_its_deadline_and_wakes_for_a_stop() {
         let dir = temp("rest");
         let shared = Shared::new(dir.join("unused.ts"));
         let make: Make = Box::new(|path| open_file(path));
@@ -3399,7 +3402,8 @@ mod tests {
         assert!(!rec.rest(Duration::from_millis(800)), "a wait without a stop ended early");
         assert!(started.elapsed() >= Duration::from_millis(500), "the recorder did not rest for its deadline");
         let checks = shared.rest_checks.load(Ordering::Relaxed);
-        assert!(checks >= 1 && checks <= 3, "the recorder checked {checks} times in 800 ms instead of resting until its deadline");
+        let most = (800 / REST_STEP.as_millis()) as usize + 4;
+        assert!(checks >= 1 && checks <= most, "the recorder checked {checks} times in 800 ms instead of resting between checks");
 
         let waker = shared.clone();
         let stopper = std::thread::spawn(move || {
@@ -3410,6 +3414,43 @@ mod tests {
         assert!(rec.rest(Duration::from_secs(5)), "stop did not reach the wait");
         assert!(started.elapsed() < Duration::from_secs(4), "a stop took too long to wake the wait");
         stopper.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recorders_rest_notices_when_its_own_until_becomes_true() {
+        let dir = temp("rest-until");
+        let shared = Shared::new(dir.join("unused.ts"));
+        let make: Make = Box::new(|path| open_file(path));
+        let until = Arc::new(AtomicBool::new(false));
+        let seen = until.clone();
+        let mut rec = Recorder {
+            url: "http://unused".into(),
+            home: "unused".into(),
+            headers: Vec::new(),
+            agent: ureq::AgentBuilder::new().build(),
+            shared: shared.clone(),
+            until: Box::new(move || seen.load(Ordering::SeqCst)),
+            on: Box::new(|_| {}),
+            out: Out::new(&dir, "unused", make, shared.clone()),
+            kind: Kind::Auto,
+            pl: Playlist::default(),
+            shown: None,
+            tries: 0,
+            missing: 0,
+            bad: 0,
+        };
+        let flag = until.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let ended = rec.rest(Duration::from_secs(5));
+        let took = started.elapsed();
+        setter.join().unwrap();
+        assert!(ended, "until became true but the rest ended without waking");
+        assert!(took < Duration::from_secs(1), "a 5 s rest took {took:?} to notice until");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
