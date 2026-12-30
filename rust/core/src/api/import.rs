@@ -1181,6 +1181,9 @@ fn planned_of(v: &Value) -> Option<PlannedRow> {
     let mut meta = v["meta"].clone();
     if !meta.is_object() {
         meta = json!({ "id": item, "type": if show { "series" } else { "movie" }, "name": meta_name });
+    } else if meta["name"].as_str().is_none_or(|n| n.trim().is_empty()) {
+        // A Nuvio progress row often has no title; the id stands in, as Stremio's map_items does, so check_meta accepts it.
+        meta["name"] = json!(meta_name);
     }
     Some(PlannedRow {
         show,
@@ -2248,5 +2251,17 @@ mod tests {
         assert!(!text.contains("hunter2-secret") && !text.contains("pass@tv") && !text.contains("other-test-mac"), "{text}");
         let failure = redact("bad hunter2-secret http://u:pass@tv.example", &["hunter2-secret"]);
         assert!(!failure.contains("hunter2-secret") && !failure.contains("http://"));
+    }
+
+    #[test]
+    fn a_nuvio_row_without_a_title_takes_its_id_as_the_metadata_name() {
+        let row = |meta: Value| planned_of(&json!({ "show": false, "item": "tt0111161", "at": null,
+            "p": 120_000, "d": 600_000, "t": 1_700_000_000_000i64, "saved": false, "watched": false, "meta": meta })).unwrap();
+        let nameless = row(json!({ "id": "tt0111161", "type": "movie" }));
+        assert_eq!(nameless.meta["name"].as_str(), Some("tt0111161"), "a progress row often has no title, so its id stands in");
+        assert_eq!(nameless.label.as_str(), "Item");
+        assert_eq!(row(json!({ "id": "tt0111161", "type": "movie", "name": "  " })).meta["name"].as_str(), Some("tt0111161"));
+        assert_eq!(row(json!({ "id": "tt0111161", "type": "movie", "name": "The Shawshank Redemption" })).meta["name"].as_str(), Some("The Shawshank Redemption"));
+        assert!(row(json!("not an object")).meta.is_object());
     }
 }
