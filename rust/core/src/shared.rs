@@ -121,6 +121,11 @@ impl Shared {
         self.link.in_app() && cfg!(target_os = "android")
     }
 
+    /// Rests until a sign-in moves the epoch or `wait` ends; true when it moved.
+    fn rest_for_sign_in(&self, epoch: u64, wait: Duration) -> bool {
+        self.link.wait_sign_in_change(epoch, wait)
+    }
+
     pub fn run(self: Arc<Self>) {
         // An account that hasn't been read here at all is what the person is waiting for.
         if !self.link.has_account() || self.link.read_once() {
@@ -221,7 +226,7 @@ impl Shared {
                 },
             );
             // Rest on the wake condition until the wait is up or a sign-in moves the epoch.
-            self.link.wait_sign_in_change(epoch, wait);
+            let _ = self.rest_for_sign_in(epoch, wait);
         }
     }
 
@@ -519,5 +524,47 @@ impl Shared {
             })
             .collect();
         json!({ "builder": self.builder().map(|(id, name)| json!({ "id": id, "name": name })), "building": self.matcher.may_match.load(Ordering::SeqCst), "snapshots": snaps })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn the_shared_loop_rests_until_a_sign_in_moves_the_epoch() {
+        let dir = std::env::temp_dir().join(format!(
+            "jasktv-shared-sign-in-rest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        let matcher = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = Shared::new(link.clone(), matcher, provider, dir.join("cache"));
+        let epoch = link.sign_in_epoch();
+        link.reset_rest_checks();
+        let at = Instant::now();
+        assert!(!shared.rest_for_sign_in(epoch, Duration::from_millis(1200)), "nothing changed");
+        assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
+        let checks = link.rest_checks();
+        assert!(checks <= 2, "a quiet wait checked {checks} times in 1.2 s");
+        let other = link.clone();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            other.sign_in_moved_for_test();
+        });
+        let at = Instant::now();
+        assert!(shared.rest_for_sign_in(epoch, Duration::from_secs(5)), "the sign-in moved the epoch");
+        let elapsed = at.elapsed();
+        mover.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "a sign-in took {elapsed:?} to wake the shared loop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

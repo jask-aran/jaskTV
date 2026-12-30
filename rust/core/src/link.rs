@@ -757,6 +757,22 @@ impl Link {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn rest_checks(&self) -> usize {
+        self.rest_checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_rest_checks(&self) {
+        self.rest_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sign_in_moved_for_test(&self) {
+        self.sign_in_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.wake_run();
+    }
+
     /// The current sign-in epoch (see the `sign_in_epoch` field): background
     /// deferrals snapshot it at start and end early when it moves.
     pub fn sign_in_epoch(&self) -> u64 {
@@ -4432,22 +4448,23 @@ mod tests {
     fn waiting_for_sign_in_rests_until_the_epoch_moves_or_its_time_ends() {
         let (dir, link) = load_saved("sign-in-rest", Saved::default(), "");
         let epoch = link.sign_in_epoch();
-        link.rest_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+        link.reset_rest_checks();
         let at = Instant::now();
-        assert!(!link.wait_sign_in_change(epoch, Duration::from_millis(400)), "nothing changed");
-        assert!(at.elapsed() >= Duration::from_millis(300), "the wait ended early");
-        let checks = link.rest_checks.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(checks <= 2, "a quiet wait checked {checks} times in 400 ms");
+        assert!(!link.wait_sign_in_change(epoch, Duration::from_millis(1200)), "nothing changed");
+        assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
+        let checks = link.rest_checks();
+        assert!(checks <= 2, "a quiet wait checked {checks} times in 1.2 s");
         let other = link.clone();
-        let stopper = std::thread::spawn(move || {
+        let mover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             other.sign_in_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             other.wake_run();
         });
         let at = Instant::now();
         assert!(link.wait_sign_in_change(epoch, Duration::from_secs(5)), "the sign-in moved the epoch");
-        assert!(at.elapsed() < Duration::from_secs(1), "a sign-in took too long to wake the wait");
-        stopper.join().unwrap();
+        let elapsed = at.elapsed();
+        mover.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "a sign-in took {elapsed:?} to wake the wait");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
