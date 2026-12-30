@@ -79,39 +79,44 @@ pub(crate) fn room_layer(s: &State, w: f32, h: f32) -> Option<El> {
 }
 
 fn room_body(s: &State, tv: bool) -> Vec<El> {
-    let stage = rooms::stage(s);
-    let snap = rooms::snapshot(s);
+    rooms::with_room(|u| room_body_of(s, u, tv))
+}
+
+fn room_body_of(s: &State, u: &rooms::Ui, tv: bool) -> Vec<El> {
+    let stage = rooms::stage_of(u);
+    let snap = &u.snapshot;
+    let copied = u.copied_at.is_some_and(|at| s.clock - at < 2.0);
     let mut out = Vec::new();
-    if let Some(note) = rooms::notice(s) {
-        out.push(label(note, if tv { tv_metrics::BODY } else { 13.0 }, 500.0, c(0xFFB4A8)).wrap().w_full().key("room-notice"));
+    if let Some(note) = &u.notice {
+        out.push(label(note.clone(), if tv { tv_metrics::BODY } else { 13.0 }, 500.0, c(0xFFB4A8)).wrap().w_full().key("room-notice"));
     }
     match stage {
         Stage::Off => out.extend(off_body(s, tv)),
         Stage::Join => out.extend(join_body(s, tv)),
         Stage::Starting => out.push(label("Starting a room…", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, white(0.8)).key("room-state").wrap()),
         Stage::Waiting => {
-            out.push(code_row(s, &snap, tv));
+            out.push(code_row(snap, copied, tv));
             out.push(label("Waiting for the host to let you in.", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
         }
         Stage::Connecting => {
-            out.push(code_row(s, &snap, tv));
+            out.push(code_row(snap, copied, tv));
             out.push(label("Joining the room…", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
         }
         Stage::Reconnecting => {
-            out.push(code_row(s, &snap, tv));
+            out.push(code_row(snap, copied, tv));
             let words = snap.error.clone().unwrap_or_else(|| "Reconnecting to the host…".into());
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
         }
         Stage::Refused => {
-            let words = snap.error.or_else(|| snap.refusal).unwrap_or_else(|| "The host didn't let you in.".into());
+            let words = snap.error.clone().or_else(|| snap.refusal.clone()).unwrap_or_else(|| "The host didn't let you in.".into());
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             out.push(pill("room-leave", "Close", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
         }
         Stage::Failed => {
-            let words = snap.error.unwrap_or_else(|| "Couldn't join the room.".into());
+            let words = snap.error.clone().unwrap_or_else(|| "Couldn't join the room.".into());
             let code = snap.code.clone();
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             if !code.is_empty() {
@@ -127,7 +132,7 @@ fn room_body(s: &State, tv: bool) -> Vec<El> {
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             out.push(pill("room-leave", "Back", &icons::BACK, false, |s, tx| rooms::leave_room(s, tx)));
         }
-        Stage::InRoom => out.extend(in_room_body(s, &snap, tv)),
+        Stage::InRoom => out.extend(in_room_body(s, u, copied, tv)),
     }
     out
 }
@@ -171,14 +176,14 @@ fn join_body(s: &State, tv: bool) -> Vec<El> {
     out
 }
 
-fn code_row(s: &State, snap: &Snapshot, tv: bool) -> El {
+fn code_row(snap: &Snapshot, copied: bool, tv: bool) -> El {
     let code = if snap.code.is_empty() { "—".to_string() } else { snap.code.clone() };
     let size = if tv { 18.0 } else if phone_layout() { 24.0 } else { 22.0 };
     row().key("room-code-row").w_full().items_center().gap(10.0).flex_wrap()
         .child(col().gap(2.0).child(label("Room code", if tv { tv_metrics::CAPTION } else { 11.5 }, 500.0, white(0.55)))
             .child(label(code, size, 800.0, Color::WHITE).key("room-code").tv().tv_inner_ring().label("Room code")))
         .child(el().grow(1.0))
-        .child(pill("room-copy", if rooms::copied(s) { "Copied" } else { "Copy code" }, copy_glyph(rooms::copied(s)), false,
+        .child(pill("room-copy", if copied { "Copied" } else { "Copy code" }, copy_glyph(copied), false,
             |s, tx| copy_code(s, tx, false)))
         .child(pill("room-share-code", "Share invite", SHARE_GLYPH, false,
             |s, tx| copy_code(s, tx, true)))
@@ -193,19 +198,20 @@ fn copy_code(s: &mut State, tx: &mut Tx, invite: bool) {
 }
 
 /// Whether the room says this device has no copy of its title (`none` is the reported lack of a copy).
-fn own_has_none() -> bool {
-    rooms::with_snapshot(|snap| {
-        snap.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == snap.you)).is_some_and(|m| m.has.as_str() == "none")
-    })
+fn has_none(snap: &Snapshot) -> bool {
+    snap.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == snap.you)).is_some_and(|m| m.has.as_str() == "none")
 }
 
-fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
+fn own_has_none() -> bool { rooms::with_room(|u| has_none(&u.snapshot)) }
+
+fn in_room_body(s: &State, u: &rooms::Ui, copied: bool, tv: bool) -> Vec<El> {
+    let snap = &u.snapshot;
     let Some(v) = &snap.view else {
         return vec![label("No room is open.", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state")];
     };
     let host = snap.role == "host";
     let mut out = Vec::new();
-    out.push(code_row(s, snap, tv));
+    out.push(code_row(snap, copied, tv));
     // Who paused and what the room is doing.
     let title = if v.title.is_empty() { "Nothing playing yet" } else { v.title.as_str() };
     let playback_words = if let Some(m) = &v.playback.media {
@@ -222,10 +228,10 @@ fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
             .child(label(format!("Only {} can control", rooms::host_name(v)), if tv { tv_metrics::BODY } else { 13.0 }, 500.0, c(0xF5C518)).truncate().shrink()));
     }
     // This device's copy against the room's: own, another version nudged in time, missing, or the host's stream.
-    match rooms::situation(s) {
+    match rooms::situation_in(u, s) {
         Own::OtherVersion(words) => out.push(notice_row("room-version", &words, c(0xF5C518), tv)),
         // Only a room that says this device has no copy may call it missing; another open title is not a missing source.
-        Own::Missing if own_has_none() => out.push(notice_row("room-version", "Not in your sources. Stay in the room?", c(0xF5C518), tv)),
+        Own::Missing if has_none(snap) => out.push(notice_row("room-version", "Not in your sources. Stay in the room?", c(0xF5C518), tv)),
         Own::HostStream => out.push(notice_row("room-version", "Watching the host's stream.", white(0.82), tv)),
         _ => {}
     }
@@ -262,7 +268,8 @@ fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
         out.push(label("The host asked to send their stream, but this version can't play it.", if tv { tv_metrics::BODY } else { 13.0 }, 500.0, white(0.78)).wrap().key("room-sharing"));
     }
     out.extend(chat_section(s, snap, tv));
-    out.extend(reactions_section(s, snap, tv));
+    let reaction = u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| s.clock - at < 4.0));
+    out.extend(reactions_section(reaction, tv));
     out.push(pill("room-leave", if host { "End room" } else { "Leave room" }, &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
     out
 }
@@ -354,9 +361,9 @@ fn chat_section(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
     out
 }
 
-fn reactions_section(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
+fn reactions_section(reaction: Option<&crate::rooms::Reaction>, tv: bool) -> Vec<El> {
     let mut out = Vec::new();
-    if let Some(r) = rooms::reaction(s) {
+    if let Some(r) = reaction {
         let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
         out.push(row().w_full().items_center().gap(7.0).px(10.0).py(6.0).radius(10.0).fill(white(0.07))
             .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::BODY } else { 13.0 }, 600.0, Color::WHITE).key("room-reaction").truncate()));
@@ -373,8 +380,6 @@ fn reactions_section(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
             .child(label(label_w, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE)));
     }
     out.push(row0);
-    // One recent reaction bubble; the snapshot's reaction above is the same thing in the room panel.
-    let _ = snap;
     out
 }
 
@@ -1044,6 +1049,21 @@ mod tests {
         rooms::clear_snapshot_clones();
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert_eq!(rooms::snapshot_clones(), 0, "the player copied the room snapshot on each frame");
+    }
+
+    /// The open room sheet reads the snapshot in place too: its chat and members are not copied on every frame.
+    #[test]
+    fn drawing_the_open_room_sheet_copies_no_snapshot_per_frame() {
+        let mut rt = full_runtime(|s| {
+            let mut snap = room_snapshot("guest", "joined", false, false, false);
+            snap.chat = (0..100).map(|i| Line { from: "g".into(), name: "Ada".into(), text: format!("line {i}"), at: i }).collect();
+            rooms::open(s);
+            rooms::adopt(s, snap);
+        }, false);
+        assert!(has(&rt, "room-panel") && says(&rt, "line 99"), "the open sheet draws the room's chat");
+        rooms::clear_snapshot_clones();
+        for _ in 0..20 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert_eq!(rooms::snapshot_clones(), 0, "the room sheet copied the room snapshot on each frame");
     }
 
     /// Hidden controls build no Watch together button; showing them builds it again, directly or in More.

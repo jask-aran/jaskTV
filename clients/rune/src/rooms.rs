@@ -431,9 +431,14 @@ pub(crate) fn is_open(s: &State) -> bool { ui(|u| u.open) }
 
 pub(crate) fn snapshot(s: &State) -> Snapshot { ui(|u| u.snapshot.clone()) }
 
+/// Reads the screen's room state without copying it; `f` must not call back into the room's state.
+pub(crate) fn with_room<R>(f: impl FnOnce(&Ui) -> R) -> R {
+    ROOM.with(|r| f(&r.borrow()))
+}
+
 /// Reads the last snapshot without copying it; `f` must not call back into the room's state.
 pub(crate) fn with_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> R {
-    ROOM.with(|r| f(&r.borrow().snapshot))
+    with_room(|u| f(&u.snapshot))
 }
 
 pub(crate) fn made_up(s: &State) -> bool { ui(|u| u.made_up) }
@@ -463,30 +468,30 @@ pub(crate) fn reaction(s: &State) -> Option<Reaction> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage { Off, Join, Starting, Waiting, Connecting, Reconnecting, InRoom, Refused, Ended, Failed }
 
-pub(crate) fn stage(_s: &State) -> Stage {
-    ui(|u| {
-        let snap = &u.snapshot;
-        if u.made_up {
-            if snap.state == "ended" { return Stage::Ended; }
-            if snap.open && snap.role == "guest" && snap.state == "waiting" { return Stage::Waiting; }
-            if snap.open && snap.role == "guest" && snap.state == "connecting" { return Stage::Connecting; }
-            if snap.open && snap.role == "guest" && snap.state == "reconnecting" { return Stage::Reconnecting; }
-            if snap.open && snap.view.is_some() { return Stage::InRoom; }
-            if u.join_form { return Stage::Join; }
-            return Stage::Off;
-        }
-        match snap.state.as_str() {
-            "waiting" => Stage::Waiting,
-            "connecting" => Stage::Connecting,
-            "reconnecting" => Stage::Reconnecting,
-            "refused" => Stage::Refused,
-            "failed" => Stage::Failed,
-            "ended" => Stage::Ended,
-            _ if snap.open && snap.view.is_some() => Stage::InRoom,
-            _ if snap.ended => Stage::Ended,
-            _ => if u.join_form { Stage::Join } else { Stage::Off },
-        }
-    })
+pub(crate) fn stage(_s: &State) -> Stage { with_room(stage_of) }
+
+pub(crate) fn stage_of(u: &Ui) -> Stage {
+    let snap = &u.snapshot;
+    if u.made_up {
+        if snap.state == "ended" { return Stage::Ended; }
+        if snap.open && snap.role == "guest" && snap.state == "waiting" { return Stage::Waiting; }
+        if snap.open && snap.role == "guest" && snap.state == "connecting" { return Stage::Connecting; }
+        if snap.open && snap.role == "guest" && snap.state == "reconnecting" { return Stage::Reconnecting; }
+        if snap.open && snap.view.is_some() { return Stage::InRoom; }
+        if u.join_form { return Stage::Join; }
+        return Stage::Off;
+    }
+    match snap.state.as_str() {
+        "waiting" => Stage::Waiting,
+        "connecting" => Stage::Connecting,
+        "reconnecting" => Stage::Reconnecting,
+        "refused" => Stage::Refused,
+        "failed" => Stage::Failed,
+        "ended" => Stage::Ended,
+        _ if snap.open && snap.view.is_some() => Stage::InRoom,
+        _ if snap.ended => Stage::Ended,
+        _ => if u.join_form { Stage::Join } else { Stage::Off },
+    }
 }
 
 /// Opening the panel keeps what was in the pairing fields and gives the sheet its own empty ones.
@@ -887,7 +892,7 @@ pub(crate) fn sync_target_ms(room_ms: i64, room_runtime_ms: i64, own_runtime_ms:
     scaled as i64
 }
 
-fn situation_in(u: &Ui, s: &State) -> Own {
+pub(crate) fn situation_in(u: &Ui, s: &State) -> Own {
     let snap = &u.snapshot;
     let Some(v) = &snap.view else { return Own::Looking; };
     let Some(room) = &v.playback.media else { return Own::Looking; };
@@ -933,21 +938,52 @@ pub(crate) struct Chrome {
     pub live_title: Option<String>,
 }
 
-pub(crate) fn chrome(s: &State) -> Chrome {
+/// What the player's room layer draws from, still in the room's screen state.
+pub(crate) struct ChromeRef<'a> {
+    pub in_room: bool,
+    pub code: &'a str,
+    pub toast: Option<&'a str>,
+    pub reaction: Option<&'a Reaction>,
+    pub situation: Own,
+    pub live_title: Option<&'a str>,
+}
+
+fn in_room_of(u: &Ui) -> bool {
+    let snap = &u.snapshot;
+    (snap.open || u.made_up && snap.view.is_some()) && snap.view.is_some()
+}
+
+fn chrome_ref<'a>(u: &'a Ui, s: &State, now: f64) -> ChromeRef<'a> {
+    let snap = &u.snapshot;
+    let in_room = in_room_of(u);
+    ChromeRef {
+        in_room,
+        code: if in_room { snap.code.as_str() } else { "" },
+        toast: u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.as_str()),
+        reaction: u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
+        situation: situation_in(u, s),
+        live_title: snap.view.as_ref()
+            .filter(|v| v.playback.media.as_ref().is_some_and(|m| m.kind == "live"))
+            .map(|v| v.title.as_str()),
+    }
+}
+
+/// Reads what the player's room layer draws from without copying it; `f` must not call back into the room's state.
+pub(crate) fn with_chrome<R>(s: &State, f: impl FnOnce(ChromeRef<'_>) -> R) -> R {
     let now = s.clock;
-    ui(|u| {
-        let snap = &u.snapshot;
-        let in_room = (snap.open || u.made_up && snap.view.is_some()) && snap.view.is_some();
-        Chrome {
-            in_room,
-            code: if in_room { snap.code.clone() } else { String::new() },
-            toast: u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.clone()),
-            reaction: u.reaction.clone().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
-            situation: situation_in(&*u, s),
-            live_title: snap.view.as_ref()
-                .filter(|v| v.playback.media.as_ref().is_some_and(|m| m.kind == "live"))
-                .map(|v| v.title.clone()),
-        }
+    with_room(|u| f(chrome_ref(u, s, now)))
+}
+
+pub(crate) fn in_room(s: &State) -> bool { with_room(in_room_of) }
+
+pub(crate) fn chrome(s: &State) -> Chrome {
+    with_chrome(s, |c| Chrome {
+        in_room: c.in_room,
+        code: c.code.to_string(),
+        toast: c.toast.map(str::to_string),
+        reaction: c.reaction.cloned(),
+        situation: c.situation,
+        live_title: c.live_title.map(str::to_string),
     })
 }
 
