@@ -326,6 +326,7 @@ mod tests {
         assert!(preview_visible(true, true, false, false, &View::Game("g".into()), Span::Month, None, true, false, "g"));
     }
 
+    #[cfg(not(engine))]
     #[test]
     fn a_preview_ends_when_search_or_a_title_covers_the_live_page() {
         use crate::ui::shortcuts::tests::runtime;

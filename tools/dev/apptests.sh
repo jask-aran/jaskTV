@@ -10,7 +10,8 @@ cd $ROOT/.local/rune-src && rsync -a --delete --exclude target --exclude Cargo.t
 export TZ=UTC; film=$ROOT/.local/macplayer.mkv
 [ -f "$film" ] || ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=24:d=40 -f lavfi -i sine=d=40 -c:v libx264 -preset ultrafast -c:a aac "$film"
 export JASKTV_TEST_FILM=$film
-F=(); if command -v nix > /dev/null; then export MPV_DIR=$(nix build --no-link --print-out-paths 'nixpkgs#mpv-unwrapped^out'); F=(--features mpv); export LD_LIBRARY_PATH=$MPV_DIR/lib; fi
+# `bare`: without an engine, where some tests play on a stand-in for one.
+F=(); if [ "${1:-}" != bare ] && command -v nix > /dev/null; then export MPV_DIR=$(nix build --no-link --print-out-paths 'nixpkgs#mpv-unwrapped^out'); F=(--features mpv); export LD_LIBRARY_PATH=$MPV_DIR/lib; fi
 cargo +1.99.1 --config "$DEV/test-profile.toml" test -p jasktv --lib "${F[@]}" --no-run > $L/t-build.log 2>&1 || { grep -E "^error" -A6 $L/t-build.log | head -20; echo "ALL DONE build failed"; exit 1; }
 t(){ env $2 cargo +1.99.1 --config "$DEV/test-profile.toml" test -p jasktv --lib "${F[@]}" > $L/t-$1.log 2>&1; echo "$1 exit $?"; }
 t pc A=1 & t phone JASKTV_PHONE=1 & t tv JASKTV_TV=1 & wait

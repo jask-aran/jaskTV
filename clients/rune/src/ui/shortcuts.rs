@@ -6,7 +6,8 @@
 
 mod list;
 mod trail;
-#[cfg(test)]
+// They play without an engine, on the machine they're built on.
+#[cfg(all(test, not(engine)))]
 pub(super) mod tests;
 
 use std::sync::LazyLock;
