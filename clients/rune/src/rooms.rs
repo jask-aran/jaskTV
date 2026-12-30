@@ -1159,7 +1159,7 @@ impl Drop for Following {
 
 /// A player that is loading or stopped for more of its stream. As `Follower::step` leaves a waiting player alone,
 /// nothing here asks it to play, pause or seek until it has landed.
-fn waiting(p: &Play) -> bool { p.loading() || p.stalled() }
+fn waiting(p: &crate::Play) -> bool { p.loading() || p.stalled() }
 
 /// The host's own player follows a command someone else made, so the host's player never looks out of step and
 /// reports the guest's pause or seek back over it. Only a newer sequence made by another member is applied.
@@ -1483,7 +1483,7 @@ fn ask_live_game(s: &State, sig: String, turn: u64, media: Media, id: String) {
     });
 }
 
-fn ask_source(s: &State, sig: String, turn: u64, media: Media) {
+fn ask_source(s: &mut State, sig: String, turn: u64, media: Media) {
     match media.kind.as_str() {
         "movie" => match tmdb_of(&media) {
             Some(tmdb) => {
@@ -1536,7 +1536,7 @@ fn ask_source(s: &State, sig: String, turn: u64, media: Media) {
 
 /// A guest with nothing playing, or something else: opens the best copy of the room's title from their own sources
 /// at the room's place, once per title. A title not found is remembered for the message, not retried in a loop.
-fn open_room_title(s: &State, now: f64) {
+fn open_room_title(s: &mut State, now: f64) {
     let start = ui(|u| {
         if u.made_up || !u.snapshot.open { return None; }
         let snap = &u.snapshot;
