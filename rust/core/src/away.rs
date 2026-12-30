@@ -90,32 +90,39 @@ struct Meter {
     activity: Option<Arc<Activity>>,
     seen: u64,
     underway: bool,
+    /// A write was held, so what comes out of the source's buffer is not the line yet.
+    draining: bool,
 }
 
 impl Meter {
     fn new(figure: Arc<Mutex<Figure>>, activity: Option<Arc<Activity>>) -> Self {
-        Self { bytes: 0, waited: Duration::ZERO, figure, activity, seen: 0, underway: false }
+        Self { bytes: 0, waited: Duration::ZERO, figure, activity, seen: 0, underway: false, draining: false }
     }
 
     fn reset(&mut self) { (self.bytes, self.waited) = (0, Duration::ZERO); }
 
-    /// A read returned `bytes` after waiting `wait`.
+    /// A read returned `bytes` after waiting `wait`. Quick reads are normal on a bursty line: only a held write
+    /// says the player is full.
     fn read(&mut self, bytes: u64, wait: Duration) {
         let asked = match &self.activity { Some(a) => a.changed(&mut self.seen), None => false };
         if asked || !self.underway {
             self.underway = true;
+            self.draining = false;
             self.reset();
             return;
         }
         if wait >= IDLE {
             self.underway = false;
+            self.draining = false;
             self.reset();
             return;
         }
-        if wait < BUFFERED || bytes == 0 {
+        if self.draining {
+            if wait < BUFFERED { return; }
+            self.draining = false;
             self.reset();
-            return;
         }
+        if bytes == 0 { return; }
         self.bytes = self.bytes.saturating_add(bytes);
         self.waited = self.waited.saturating_add(wait);
         if self.bytes >= FEW && self.waited >= LEAST {
@@ -124,8 +131,14 @@ impl Meter {
         }
     }
 
-    /// A blocked write means the reader is full: its buffered data says nothing about the line.
-    fn wrote(&mut self, took: Duration) { if took >= HELD { self.reset(); } }
+    /// A held write means the reader is full: drop the partial stretch and ignore what was already buffered until
+    /// a read has to wait on the line again.
+    fn wrote(&mut self, took: Duration) {
+        if took >= HELD {
+            self.draining = true;
+            self.reset();
+        }
+    }
 }
 
 /// Copies one way. `meter` times only the wait for more from `from`, and only while a transfer is moving.
@@ -508,6 +521,103 @@ mod tests {
             pump(from, to, READ, Some(Meter::new(thought.clone(), None)), None).await.unwrap();
             feed.await.unwrap(); drain.await.unwrap();
             assert_eq!(thought.lock().unwrap().bps(Instant::now()), None, "the wait before the first byte is not the line");
+
+            // A slow stream shorter than 512 KB is still not enough to call a sustained rate.
+            let short = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(64 << 10);
+            let (to, mut keep) = tokio::io::duplex(64 << 10);
+            let feed = tokio::spawn(async move {
+                for _ in 0..12 { src.write_all(&[b'c'; 16 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(30)).await; }
+                src.shutdown().await.unwrap();
+            });
+            let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(short.clone(), None)), None).await.unwrap();
+            feed.await.unwrap(); drain.await.unwrap();
+            assert_eq!(short.lock().unwrap().bps(Instant::now()), None, "176 KB is not a sustained figure");
+        });
+    }
+
+    /// Small packets in quick bursts still add up to the real rate.
+    #[test]
+    fn quick_bursts_still_make_a_rate() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fig = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(1200);
+            let (to, mut keep) = tokio::io::duplex(64 << 10);
+            let feed = tokio::spawn(async move {
+                for _ in 0..80 {
+                    for _ in 0..8 { src.write_all(&[b'x'; 1200]).await.unwrap(); tokio::task::yield_now().await; }
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+                src.shutdown().await.unwrap();
+            });
+            let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(fig.clone(), None)), None).await.unwrap();
+            feed.await.unwrap(); drain.await.unwrap();
+            let got = fig.lock().unwrap().bps(Instant::now()).expect("bursts make a sustained figure");
+            assert!(got > 4_000_000 && got < 25_000_000, "close to 9.6 Mbit/s: {got}");
+        });
+    }
+
+    /// A write held over 20 ms means the player is full; the buffered burst after it is not counted.
+    #[test]
+    fn a_held_write_is_not_a_fast_line() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fig = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(2 << 20);
+            let (to, mut drained) = tokio::io::duplex(1024);
+            let writer = tokio::spawn(async move {
+                src.write_all(&vec![b'x'; 1 << 20]).await.unwrap();
+                for _ in 0..40 { src.write_all(&[b'y'; 16 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(12)).await; }
+                src.shutdown().await.unwrap();
+            });
+            let reader = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let mut b = [0u8; 64 << 10];
+                while let Ok(n) = drained.read(&mut b).await { if n == 0 { break; } }
+            });
+            pump(from, to, CHUNK, Some(Meter::new(fig.clone(), None)), None).await.unwrap();
+            writer.await.unwrap(); reader.await.unwrap();
+            let got = fig.lock().unwrap().bps(Instant::now()).expect("the trickle after the hold is measured");
+            assert!(got < 20_000_000, "buffered data after a held write is not counted: {got}");
+        });
+    }
+
+    /// A kept-alive connection pauses before each answer; neither pause nor thinking is the line.
+    #[test]
+    fn pauses_before_answers_are_not_line_rates() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fig = Arc::new(Mutex::new(Figure::default()));
+            let activity = Arc::new(Activity::default());
+            let (mut client_req, up_req) = tokio::io::duplex(64);
+            let (up_peer, mut server_req) = tokio::io::duplex(64);
+            let (mut server_ans, down_ans) = tokio::io::duplex(1 << 20);
+            let (client_ans, down_peer) = tokio::io::duplex(64 << 10);
+            let up = tokio::spawn(pump(up_req, up_peer, READ, None, Some(activity.clone())));
+            let down = tokio::spawn(pump(down_ans, down_peer, READ, Some(Meter::new(fig.clone(), Some(activity.clone()))), None));
+            let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; let mut r = client_ans; while r.read(&mut b).await.unwrap() > 0 {} });
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let mut b = [0u8; 1];
+                    if server_req.read(&mut b).await.unwrap() == 0 { break; }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    server_ans.write_all(&vec![b'z'; 600 << 10]).await.unwrap();
+                }
+                server_ans.shutdown().await.unwrap();
+            });
+            let client = tokio::spawn(async move {
+                client_req.write_all(b"q").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                client_req.write_all(b"q").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                client_req.shutdown().await.unwrap();
+            });
+            up.await.unwrap().unwrap(); down.await.unwrap().unwrap();
+            server.await.unwrap(); client.await.unwrap(); drain.await.unwrap();
+            assert_eq!(fig.lock().unwrap().bps(Instant::now()), None, "a pause before each answer is not a slow line");
         });
     }
 

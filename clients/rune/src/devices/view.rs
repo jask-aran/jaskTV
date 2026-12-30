@@ -45,11 +45,12 @@ fn device_mark(glyph: &'static Icon, lit: bool, dot: Option<u32>) -> El {
         .children(dot.map(|hue| el().pin(None, None, Some(-1.0), Some(-1.0)).size(12.0, 12.0).radius(6.0).fill(c(hue)).border(2.0, c(0x1A1918))))
 }
 
-fn words(head: &str, about: String, lit: bool) -> El {
+fn words(head: &str, about: String, lit: bool, away: Option<El>) -> El {
     let phone = phone_layout();
     col().grow(1.0).shrink().min_w(0.0).gap(if phone { 3.0 } else { 2.0 })
         .child(label(head, if phone { 15.0 } else { 14.0 }, 600.0, white(if lit { 1.0 } else { 0.55 })).truncate())
         .children((!about.is_empty()).then(|| label(about, if phone { 13.0 } else { 12.0 }, 400.0, white(if lit { 0.62 } else { 0.42 })).truncate()))
+        .children(away)
 }
 
 fn line(key: String) -> El {
@@ -76,13 +77,14 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
         let about = if let Some(why) = x["problem"].as_str() { why.to_string() }
             else if from_here { format!("Playing from {}", crate::ui::this_computer(false)) }
             else if serves && near { "Your server".into() } else { idle_words(x) };
-        let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near))
-            .children(serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten());
+        let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten();
+        let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near, away));
         return Some(if sends.is_some() { pressed(one.child(act(format!("play-on-{key}"), &icons::PLAY, "Play", false, None)), move |s, _| sending(s)) }
             else if near && !receiver { pressed(one.child(act(format!("remote-{key}"), &icons::REMOTE, "Remote", false, None)), move |s, _| remote(s)) } else { one });
     };
     let phone = phone_layout();
-    let what = words(&on.title, on.line(name), true)
+    let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten();
+    let what = words(&on.title, on.line(name), true, away)
         .children(on.done.map(|done| el().w_full().h(3.0).mt(4.0).radius(1.5).fill(white(0.16)).child(el().h_full().w_frac(done).radius(1.5).fill(white(0.85)))));
     // Someone else's film isn't stopped by one press.
     let theirs = !on.mine && !receiver;
@@ -123,9 +125,10 @@ fn list(s: &State, to_send: Option<&Choice>) -> El {
     let known = matches!(s.server, crate::model::ServerState::Connected(_) | crate::model::ServerState::Refused(_));
     if to_send.is_none() && serving.is_none() && (s.keeps_library() || known) {
         let glyph = if s.keeps_library() { &icons::COMPUTER } else { &icons::SERVER };
+        let away = crate::ui::downloads::away_el(s, None, 12.0);
         let server = pressed(line("device-server".into()), |s, tx| { close(s); s.open_settings(crate::ui::settings::Page::Server, tx); })
-            .child(device_mark(glyph, true, Some(crate::ui::server_dot(s).unwrap_or(0x8A8A8A)))).child(words(&name, about, true))
-            .children(crate::ui::downloads::away_el(s, None, 12.0)).child(act("device-server-settings".into(), &icons::GEAR, "Settings", false, None));
+            .child(device_mark(glyph, true, Some(crate::ui::server_dot(s).unwrap_or(0x8A8A8A)))).child(words(&name, about, true, away))
+            .child(act("device-server-settings".into(), &icons::GEAR, "Settings", false, None));
         out = out.child(server);
         if !rows.is_empty() { out = out.child(rule()); }
     }
@@ -226,4 +229,51 @@ pub fn sheet(s: &State, h: f32, w: f32) -> El {
     let choice = s.devices.choice.clone().or_else(|| current(s));
     let title = match &choice { Some(c) if !c.title.is_empty() => Some(format!("Play {} on", c.title)), Some(_) => Some("Play on".into()), None => phone_layout().then(|| "Devices".to_string()) };
     framed(s, w, h, title, list(s, choice.as_ref()))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{App, AppSpec};
+
+    fn runtime(fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 900.0) } else { (1440.0, 900.0) };
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        fill(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn away(s: &mut State) {
+        s.prefs.server_base = "http://home.invalid".into();
+        s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+        s.dl.away = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: None }];
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(std::time::Instant::now()); }
+    }
+
+    fn says(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
+
+    /// A serving computer with something on still shows how home is reached, under its name.
+    #[test]
+    fn a_serving_row_with_something_on_still_shows_the_line() {
+        let mut rt = runtime(|s| {
+            away(s);
+            s.devices.rows = Some(vec![json!({ "id": "pc1", "name": "DESKTOP", "kind": "desktop", "near": false,
+                "presence": { "title": "Dune", "playing": true, "positionMs": 0, "durationMs": 1000 } })]);
+            s.devices.open = true;
+        });
+        assert!(rt.presented("away-line-pc1").is_some(), "the serving row carries the line");
+        assert!(says(&rt, "Through a relay"));
+    }
+
+    /// The line sits in the name column, leaving the server's name and status usable on every layout.
+    #[test]
+    fn the_name_keeps_room_beside_the_line() {
+        let rt = runtime(|s| { away(s); s.devices.open = true; });
+        assert!(rt.presented("away-line-home").is_some());
+        let width = rt.elements().iter().filter(|e| e.text.as_deref() == Some("DESKTOP")).map(|e| e.rect[2]).fold(0.0, f32::max);
+        assert!(width >= 60.0, "the server name keeps a usable width: {width}");
+    }
 }

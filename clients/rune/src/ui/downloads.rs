@@ -22,7 +22,7 @@ pub(crate) struct Panel {
     /// The lines home is reached over, as GET /api/away says.
     pub(crate) away: Vec<AwayLine>,
     away_asking: std::sync::atomic::AtomicBool,
-    away_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) away_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// One line to home, from GET /api/away.
@@ -395,9 +395,9 @@ pub(crate) fn away_for(s: &State, device: Option<&str>) -> Option<&AwayLine> {
 /// The one quiet line that says how home is reached, in the same words and with the same icon everywhere.
 pub(crate) fn away_el(s: &State, device: Option<&str>, size: f32) -> Option<El> {
     let line = away_for(s, device)?;
-    Some(row().key(format!("away-line-{}", device.unwrap_or("home"))).gap(6.0).items_center()
+    Some(row().key(format!("away-line-{}", device.unwrap_or("home"))).gap(6.0).items_center().min_w(0.0)
         .child(icon(away_icon(line), size + 2.0).color(c(0x7BD88F)))
-        .child(label(away_words(line), size, 500.0, white(0.7)).truncate()))
+        .child(label(away_words(line), size, 500.0, white(0.7)).truncate().shrink()))
 }
 
 // ---- where a download goes -----------------------------------------------------------------------------------------
