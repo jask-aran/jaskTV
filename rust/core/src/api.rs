@@ -1636,10 +1636,9 @@ impl Api {
             // Fingerprints a client made from audio it already decoded for playback: core compares
             // them with neighbouring episodes and shares the ranges back (and to the account).
             ["skips"] => {
-                return Some((
-                    200,
-                    self.live_ranges(core, query.get("k").map(String::as_str).unwrap_or("")),
-                ))
+                let key = query.get("k").map(String::as_str).unwrap_or("");
+                let introdb = query.get("introdb").is_none_or(|v| v.as_str() != "0");
+                return Some((200, self.live_ranges(core, key, introdb)))
             }
             ["skips", "prints"] => return Some(self.ingest_prints(core, body)),
             // Resolve the receiving device's own copy before releasing a single-stream provider.
@@ -2866,7 +2865,7 @@ impl Api {
     /// Partial model candidates are offered only to the playing client, and can disappear if
     /// a later, wider segment finds no qualifying range. Probes and neighbour references use
     /// the persistent ranges exclusively.
-    fn live_ranges(&self, core: &Core, key: &str) -> Value {
+    fn live_ranges(&self, core: &Core, key: &str, introdb: bool) -> Value {
         let mut ranges = self.stored_ranges(core, key);
         let partial = self.model_partial.lock().unwrap();
         for (head, field, flag) in [
@@ -2882,7 +2881,7 @@ impl Api {
         }
         drop(partial);
         // IntroDB only fills an absent intro on a playing playlist item, never an own file or our own marker.
-        if ranges["intro"].is_null() {
+        if introdb && ranges["intro"].is_null() {
             if let Some((show, tmdb, season, episode)) = self.intro_target(key) {
                 let d = self.titles.details(show, tmdb)
                     .or_else(|| details_here(core, show, tmdb).then(|| details(core, show, tmdb)).flatten());
@@ -7674,6 +7673,45 @@ mod position_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The device's IntroDB switch stops the lookup, and without it a missing intro is asked of IntroDB as before.
+    #[test]
+    fn introdb_is_not_asked_when_the_device_switch_is_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _one = super::introdb::lock_tests();
+        let dir = std::env::temp_dir().join(format!("jasktv-introdb-switch-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = test_core(&dir);
+        let local = core.api.titles.put(false, "tt1234567", json!({ "id": "tt1234567", "type": "movie", "name": "Film" })).unwrap();
+        let login = Login { uid: "one".into(), url: "http://p.example".into(), user: "one".into(), pass: String::new(), agent: String::new(), name: "one".into() };
+        let made = catalogue::Made::new(vec![login]);
+        made.title(false, &Info { tmdb: local, title: "Film".into(), ..Default::default() });
+        made.copy(false, 0, "f", local, 0, 0, "Film");
+        *core.api.index.write().unwrap() = Some(Arc::new(made.index()));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = r.respond(tiny_http::Response::from_string(r#"{"intro":{"start_ms":1500,"end_ms":3000}}"#));
+            }
+        });
+        super::introdb::with_test_base(&base, || {
+            let q = HashMap::from([("k".to_string(), "movie|one|f".to_string()), ("introdb".to_string(), "0".to_string())]);
+            let (code, v) = core.api.handle(&core, &["skips"], &q, None).unwrap();
+            assert_eq!(code, 200);
+            assert!(v["intro"].is_null(), "with IntroDB off it is not asked: {v}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            let q = HashMap::from([("k".to_string(), "movie|one|f".to_string())]);
+            let (code, v) = core.api.handle(&core, &["skips"], &q, None).unwrap();
+            assert_eq!(code, 200);
+            assert_eq!(v["intro"], json!([1.5, 3.0]), "on by default: {v}");
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

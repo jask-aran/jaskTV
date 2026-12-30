@@ -11,6 +11,34 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.introdb.app";
+
+#[cfg(test)]
+thread_local! { static TEST_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+
+/// Runs `f` with IntroDB's base address pointed at a local stand-in for this thread's lookups.
+#[cfg(test)]
+pub(super) fn with_test_base<R>(base: &str, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { TEST_BASE.with(|b| *b.borrow_mut() = None); }
+    }
+    TEST_BASE.with(|b| *b.borrow_mut() = Some(base.to_string()));
+    let _reset = Reset;
+    f()
+}
+
+/// Serialises tests that share IntroDB's running and hold maps or its test hook.
+#[cfg(test)]
+pub(super) fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn base() -> String {
+    #[cfg(test)]
+    if let Some(b) = TEST_BASE.with(|b| b.borrow().clone()) { return b; }
+    BASE.to_string()
+}
 /// How long a cached answer is trusted.
 const KEEP: i64 = 7 * 86_400_000;
 /// A segments answer is a few hundred bytes; nothing larger is read into memory.
@@ -223,7 +251,8 @@ impl Api {
     /// IntroDB's intro for a film or episode this device has no intro for. None on any doubt or failure.
     pub(super) fn lookup(&self, core: &Core, key: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>) -> Option<[f64; 2]> {
         let shared = core.link.shared("sk", key);
-        self.lookup_with(key, imdb, show, season, episode, shared.as_ref(), BASE)
+        let base = base();
+        self.lookup_with(key, imdb, show, season, episode, shared.as_ref(), &base)
     }
 
     fn lookup_with(&self, key: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>, shared: Option<&Value>, base: &str) -> Option<[f64; 2]> {
@@ -325,8 +354,7 @@ mod tests {
 
     /// IntroDB's running/holds maps are process-wide; one test at a time keeps their counts exact.
     fn alone() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: Mutex<()> = Mutex::new(());
-        let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::lock_tests();
         *test_hook().lock().unwrap_or_else(|e| e.into_inner()) = None;
         guard
     }

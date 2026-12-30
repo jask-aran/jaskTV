@@ -609,7 +609,7 @@ fn playback(s: &State) -> Vec<El> {
         #[cfg(engine)]
         setting("Play the next episode by itself", None, toggle("autoplay", "Play the next episode by itself", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
         setting("Look up missing intros on IntroDB", Some("When a title has no intro marker of its own, check IntroDB. This device only"),
-            toggle("introdb", "Look up missing intros on IntroDB", s.introdb_on, |s, _| s.introdb_on = !s.introdb_on)),
+            toggle("introdb", "Look up missing intros on IntroDB", p.introdb, |s, tx| s.set_prefs(|p| p.introdb = !p.introdb, tx))),
     ];
     #[cfg(target_os = "android")]
     if on_tv() {
@@ -1095,6 +1095,23 @@ mod tests {
             });
             assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "{form}: the phone page's code is drawn beside the form");
         }
+    }
+
+    /// The IntroDB switch is saved for this device and changes what a play asks core for.
+    #[test]
+    fn the_introdb_switch_is_saved_and_changes_the_skips_lookup() {
+        let mut rt = settings_rt(Page::Playback, |_| {});
+        let [x, y, w, h] = rt.presented("toggle-introdb").expect("the IntroDB switch").0;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        assert!(rt.state.prefs.introdb);
+        assert_eq!(crate::skips_path("movie|p|1", true), "/api/skips?k=movie%7Cp%7C1");
+        rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);
+        assert!(!rt.state.prefs.introdb, "the switch is off");
+        assert_eq!(crate::skips_path("movie|p|1", rt.state.prefs.introdb), "/api/skips?k=movie%7Cp%7C1&introdb=0");
+        let back: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&rt.state.prefs).unwrap()).unwrap();
+        assert!(!back.introdb, "off is kept across a restart on this device");
+        rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);
+        assert!(rt.state.prefs.introdb, "and can be turned on again");
     }
 
     /// A secret typed into a server or MDBList field is never drawn in words.

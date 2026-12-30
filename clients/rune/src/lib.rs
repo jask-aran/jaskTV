@@ -1494,8 +1494,6 @@ pub struct State {
     pub mdblist_hint: Option<String>,
     pub mdblist_busy: bool,
     pub mdblist_note: Option<String>,
-    /// Look up missing intros on IntroDB when a non-own title plays on this device.
-    pub introdb_on: bool,
     pub account_note: Option<String>,
     /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
     pub(crate) settings_page: Option<ui::settings::Page>,
@@ -10970,7 +10968,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if !p.is_live() && !p.is_past() && now - p.skips_checked_at >= 30.0 && (p.item.intro.is_none() || p.item.credits.is_none() || p.intro_provisional || p.credits_provisional || p.intro_ref.is_empty() || p.credits_ref.is_empty()) {
             p.skips_checked_at = now;
             let asked = p.item.media_key.clone();
-            net::get(&s.handle, &format!("/api/skips?k={}", enc(&asked)), move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            let path = skips_path(&asked, s.prefs.introdb);
+            net::get(&s.handle, &path, move |s: &mut State, r: Result<serde_json::Value, String>, _| {
                 if let Ok(v) = r {
                     if let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == asked) {
                         let range = |o: &serde_json::Value| -> Option<[f64; 2]> {
@@ -11362,6 +11361,12 @@ pub(crate) fn is_encoded(raw: &str, encoded: &str) -> bool {
         }
     }
     i == b.len()
+}
+
+/// A playing title's intro and credits request; IntroDB is asked only while this device's switch is on.
+pub(crate) fn skips_path(key: &str, introdb: bool) -> String {
+    let path = format!("/api/skips?k={}", enc(key));
+    if introdb { path } else { format!("{path}&introdb=0") }
 }
 
 fn play_tv_sound(s: &State, kind: u8) { s.play_nav_sound(kind); }
@@ -12464,7 +12469,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         server_password: TextEdit::new("").secure(), server_token: TextEdit::new("").secure(), server_pending: None,
         server_found: Vec::new(), server_note: None, server_busy: false, server_check_at: 0.0,
         integrations: None, integration_pending: None, integration_note: None, integration_busy: false, integration_poll_at: 0.0,
-        mdblist: None, mdblist_key_edit: TextEdit::new("").secure(), mdblist_hint: None, mdblist_busy: false, mdblist_note: None, introdb_on: true,
+        mdblist: None, mdblist_key_edit: TextEdit::new("").secure(), mdblist_hint: None, mdblist_busy: false, mdblist_note: None,
         account_note: None, found_service: found_subs::Service::new(), manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None, search_waits: 0,
