@@ -264,10 +264,13 @@ impl Waiting {
 }
 
 /// Where the player opens what it plays: refused while another device has the stream, unless that one was stopped.
-pub fn address(key: &str, take: bool) -> String { net::url(&format!("/api/direct?k={}{}", enc(key), if take { "" } else { "&ask=1" })) }
+/// `beside`: this is one pane of a Multiview session, so core keeps the other panes' rows on the same login.
+pub fn address(key: &str, take: bool, beside: bool) -> String {
+    net::url(&format!("/api/direct?k={}{}{}", enc(key), if take { "" } else { "&ask=1" }, if beside { "&beside=1" } else { "" }))
+}
 
 impl Play {
-    pub fn address(&self) -> String { address(&self.item.media_key, self.in_use.take) }
+    pub fn address(&self) -> String { address(&self.item.media_key, self.in_use.take, false) }
     /// A failure isn't one yet: it may be that another device has the stream.
     pub fn asking(&self) -> bool { self.in_use.asking }
     /// For how long the provider has refused it because its stream is taken.
@@ -438,7 +441,15 @@ mod tests {
         assert!(serde_json::from_str::<Asked>(r#"{"holder":null}"#).unwrap().holder.is_none());
         let mut u = InUse::default();
         assert!(!u.refused("5XX: 503") && u.refused("Playback failed (HTTP 409)") && !u.refused("409"), "asked about once");
-        assert!(address("live|a|1", false).ends_with("/api/direct?k=live%7Ca%7C1&ask=1") && !address("live|a|1", true).contains("ask"));
+        assert!(address("live|a|1", false, false).ends_with("/api/direct?k=live%7Ca%7C1&ask=1") && !address("live|a|1", true, false).contains("ask"));
+    }
+
+    /// A Multiview pane asks beside its others, so core does not replace their gate rows when it opens.
+    #[test]
+    fn a_multiview_pane_asks_beside_its_others() {
+        assert!(address("live|a|1", false, true).ends_with("/api/direct?k=live%7Ca%7C1&ask=1&beside=1"));
+        assert!(address("live|a|1", true, true).ends_with("/api/direct?k=live%7Ca%7C1&beside=1"));
+        assert!(!address("live|a|1", true, true).contains("ask=1"), "a takeover still asks nobody");
     }
 
     #[test]

@@ -408,6 +408,7 @@ thread_local! {
     static TEST_BACKENDS: std::cell::RefCell<std::collections::VecDeque<Box<dyn backend::Backend>>> = std::cell::RefCell::new(std::collections::VecDeque::new());
     static TEST_ENDED: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     static TEST_POSITIONS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    static TEST_URLS: std::cell::RefCell<Vec<(u8, String)>> = std::cell::RefCell::new(Vec::new());
     static TEST_LOGIN_STOP: std::cell::RefCell<Option<Result<serde_json::Value, String>>> = std::cell::RefCell::new(None);
     static TEST_STOPPED: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     static TEST_FAULTS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
@@ -421,6 +422,8 @@ fn test_backend(b: Box<dyn backend::Backend>) { TEST_BACKENDS.with(|q| q.borrow_
 fn test_take_ended() -> Vec<String> { TEST_ENDED.with(|v| std::mem::take(&mut *v.borrow_mut())) }
 #[cfg(all(engine, test))]
 fn test_take_positions() -> Vec<String> { TEST_POSITIONS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+#[cfg(all(engine, test))]
+fn test_take_urls() -> Vec<(u8, String)> { TEST_URLS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
 #[cfg(all(engine, test))]
 fn test_claim_pending() -> bool { TEST_CLAIM.with(|c| c.borrow().is_some()) }
 #[cfg(all(engine, test))]
@@ -7992,7 +7995,7 @@ haptics::answered(&r);
         let video = previewed.unwrap_or_else(|| {
             #[cfg(test)]
             if let Some(b) = TEST_BACKENDS.with(|q| q.borrow_mut().pop_front()) { return b; }
-            backend::open(play_address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO)
+            backend::open(play_address(&item.media_key, take, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO)
         });
         #[cfg(engine)]
         {
@@ -8161,6 +8164,10 @@ haptics::answered(&r);
 
     pub fn seek_to(&mut self, at: f64) {
         let waker = self.waker.clone();
+        #[cfg(all(not(all(target_arch = "wasm32", feature = "demo")), engine))]
+        let beside = self.multiview.is_some();
+        #[cfg(all(not(all(target_arch = "wasm32", feature = "demo")), not(engine)))]
+        let beside = false;
         // The position this seek lands on, told to an open room once the player's borrow is done.
         let told = {
             let Some(p) = &mut self.play else { return };
@@ -8198,7 +8205,7 @@ haptics::answered(&r);
                     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
                     { at = shifted; }
                     #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
-                    let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
+                    let player = Player::url(stream_address(&p.item.media_key, at, beside));
                     if let Some(w) = waker { player.set_waker(w); }
                     player.set_volume(p.volume);
                     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -8621,6 +8628,8 @@ impl State {
     /// Opens one backend on `lane`; tests put their mock in front so no engine or network is touched.
     fn open_pane_lane(&self, lane: u8, url: String, start: f64, prefs: prefs::Prefs) -> Box<dyn backend::Backend> {
         #[cfg(test)]
+        TEST_URLS.with(|v| v.borrow_mut().push((lane, url.clone())));
+        #[cfg(test)]
         if let Some(b) = TEST_BACKENDS.with(|q| q.borrow_mut().pop_front()) {
             let _ = (lane, url, start, prefs);
             return b;
@@ -8781,7 +8790,7 @@ impl State {
         let take = if self.mv_take.as_deref() == Some(p.item.media_key.as_str()) { self.mv_take.take(); true } else { false };
         let backend = previewed.unwrap_or_else(|| {
             let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
-            self.open_pane_lane(lane, play_address(&p.item.media_key, take), start, prefs)
+            self.open_pane_lane(lane, play_address(&p.item.media_key, take, true), start, prefs)
         });
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
         let state = pane_state(&**shared);
@@ -9126,7 +9135,7 @@ impl State {
             }
         }
         let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
-        let url = play_address(&key, take);
+        let url = play_address(&key, take, true);
         let backend = self.open_pane_lane(lane, url, at, prefs);
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
         let state = pane_state(&**shared);
@@ -9442,11 +9451,18 @@ fn update_checkpoint(p: &mut Play) {
 /// direct address every other key uses.
 fn recording_route(job: &str) -> String { net::url(&format!("/api/recordings/file/{}", crate::enc(job))) }
 
-fn play_address(key: &str, take: bool) -> String {
+fn play_address(key: &str, take: bool, beside: bool) -> String {
     match key.strip_prefix("rec|") {
         Some(job) => recording_route(job),
-        None => in_use::address(key, take),
+        None => in_use::address(key, take, beside),
     }
+}
+
+/// The route core's ffmpeg feeds a browser or Media Foundation player, at `at` seconds; a Multiview pane asks beside
+/// its others so core keeps their gate rows.
+#[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+fn stream_address(key: &str, at: f64, beside: bool) -> String {
+    net::url(&format!("/api/stream?k={}&t={at:.1}{}", crate::enc(key), if beside { "&beside=1" } else { "" }))
 }
 
 /// The same for a `Play` that is already open, keeping the take/normal address for other keys.
@@ -12764,10 +12780,19 @@ mod tests {
     /// A recording plays through core's file route (which serves ranges and waits for a growing file), not `/api/direct`.
     #[test]
     fn a_recordings_media_key_opens_the_recordings_file_route() {
-        assert!(play_address("rec|job-1", true).ends_with("/api/recordings/file/job-1"), "a recording's route");
-        assert!(play_address("rec|a b", true).ends_with("/api/recordings/file/a%20b"), "ids are escaped in the address");
-        assert!(play_address("movie|p|1", true).contains("/api/direct?k=movie%7Cp%7C1"), "other keys keep the direct route");
-        assert!(!play_address("rec|job-1", false).contains("/api/direct"), "recordings never ask the provider's stream");
+        assert!(play_address("rec|job-1", true, false).ends_with("/api/recordings/file/job-1"), "a recording's route");
+        assert!(play_address("rec|a b", true, false).ends_with("/api/recordings/file/a%20b"), "ids are escaped in the address");
+        assert!(play_address("movie|p|1", true, false).contains("/api/direct?k=movie%7Cp%7C1"), "other keys keep the direct route");
+        assert!(!play_address("rec|job-1", false, false).contains("/api/direct"), "recordings never ask the provider's stream");
+    }
+
+    /// A Multiview pane asks beside its others on both routes, so core keeps the other panes' gate rows.
+    #[test]
+    fn a_multiview_panes_address_asks_beside_its_others() {
+        assert!(play_address("movie|p|1", false, true).ends_with("/api/direct?k=movie%7Cp%7C1&ask=1&beside=1"));
+        assert!(play_address("movie|p|1", true, true).ends_with("/api/direct?k=movie%7Cp%7C1&beside=1"));
+        assert!(stream_address("movie|p|1", 12.5, true).ends_with("/api/stream?k=movie%7Cp%7C1&t=12.5&beside=1"));
+        assert!(stream_address("movie|p|1", 12.5, false).ends_with("/api/stream?k=movie%7Cp%7C1&t=12.5"));
     }
 
     /// ExoPlayer that failed isn't loading: taken for open, a stream that isn't there was asked for four more times and the
@@ -15523,6 +15548,25 @@ mod tests {
             assert!(s.play.as_ref().and_then(|p| p.video.as_ref()).is_some(), "the play still drives the pane");
             s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
             assert!(probe.events().contains(&"playing:true".to_string()), "the proxy reaches the engine");
+        }
+
+        /// Each pane opens and reopens asking beside its others, so core's gate keeps their rows on one login.
+        #[test]
+        fn panes_open_and_reopen_with_beside_so_their_gate_rows_stay() {
+            let _ = crate::test_take_urls();
+            let (mut s, _probes) = fresh_mv(false, &["movie|p|1", "movie|p|2"]);
+            let opened = crate::test_take_urls();
+            assert_eq!(opened.len(), 2, "one opening per accepted pane");
+            for (lane, url) in &opened {
+                assert!(url.contains("&ask=1") && url.contains("&beside=1"), "lane {lane}: {url}");
+            }
+            assert_eq!(opened.iter().map(|(lane, _)| *lane).collect::<Vec<_>>(), vec![0, 1], "each pane opens on its own lane");
+            let probe = Probe::new();
+            crate::test_backend(Box::new(probe));
+            assert!(s.reopen_pane("p0", 0.0, std::time::Duration::ZERO, false));
+            let reopened = crate::test_take_urls();
+            assert_eq!(reopened.len(), 1);
+            assert!(reopened[0].1.contains("/api/direct?") && reopened[0].1.contains("&ask=1") && reopened[0].1.contains("&beside=1"), "{:?}", reopened[0]);
         }
 
         #[test]
