@@ -117,6 +117,7 @@ impl Library {
             }
             self.save(&items);
             drop(items);
+            self.say(None);
             if remove {
                 self.remove(&item.id);
                 if let Some(f) = self.on_done.lock().unwrap().as_ref() { f(); }
@@ -147,6 +148,7 @@ impl Library {
     fn sending(&self, id: &str, change: impl FnOnce(&mut Copying)) -> bool {
         let mut on = false;
         self.set(id, |i| if let Some(c) = i.copying.as_mut().filter(|c| matches!(c.state.as_str(), "running" | "checking")) { change(c); on = true; });
+        self.say(None);
         on
     }
 

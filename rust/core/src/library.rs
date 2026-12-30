@@ -264,6 +264,10 @@ fn saving(items: &[Item]) -> Saving {
     if let Some(i) = items.iter().find(|i| i.state == "running") {
         return Saving::Running { title: called(i), percent: (i.size > 0).then(|| (i.got.min(i.size) * 100 / i.size) as u8), more: queued.len() };
     }
+    // One on its way to the server keeps a phone awake as a download does.
+    if let Some((i, c)) = items.iter().find_map(|i| Some((i, i.copying.as_ref().filter(|c| matches!(c.state.as_str(), "running" | "checking"))?))) {
+        return Saving::Running { title: format!("{} to {}", called(i), c.to), percent: (i.size > 0).then(|| (c.got.min(i.size) * 100 / i.size) as u8), more: 0 };
+    }
     queued.first().map_or(Saving::Nothing, |i| Saving::Waiting { title: called(i), more: queued.len() - 1 })
 }
 
@@ -553,12 +557,13 @@ impl Library {
         true
     }
 
-    /// Requeues a failed download (only a failed one, so a queued or running copy isn't started twice).
+    /// Requeues a failed download, or one whose file is gone (no other, so a queued or running copy isn't started twice).
     pub fn retry(&self, id: &str) -> bool {
         let mut items = self.items.lock().unwrap();
-        let Some(i) = items.iter_mut().find(|i| i.id == id && i.state == "failed") else {
+        let Some(i) = items.iter_mut().find(|i| i.id == id && (i.state == "failed" || i.missing.as_deref() == Some("gone"))) else {
             return false;
         };
+        if i.missing.take().is_some() { (i.file, i.root, i.got, i.copying) = (String::new(), String::new(), 0, None); }
         i.state = "queued".into();
         i.error = None;
         i.speed = 0;

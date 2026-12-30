@@ -1692,7 +1692,8 @@ impl Api {
             ["save"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save(core, &ix, &v) {
                     Ok(id) => (200, json!({ "ok": true, "id": id })),
-                    Err(e) => (400, json!({ "error": e })),
+                    // Said in words, which the page shows: a refusal's own don't reach it.
+                    Err(e) => (200, json!({ "error": e })),
                 },
                 None => (
                     400,

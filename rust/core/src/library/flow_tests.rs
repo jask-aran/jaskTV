@@ -67,6 +67,10 @@ fn the_queue_can_be_paused_and_put_in_another_order() {
     assert!(l.look_for_files() && of(&l, &a).missing.as_deref() == Some("gone"));
     l.add(&film("a", format!("{at}/a.mkv"))).unwrap();
     until("it is here again", || of(&l, &a).state == "done");
+    // The same by its button in the list.
+    std::fs::remove_file(l.place(&of(&l, &a))).unwrap();
+    assert!(!l.retry(&a) && l.look_for_files() && l.retry(&a));
+    until("it is here once more", || of(&l, &a).state == "done" && of(&l, &a).missing.is_none());
     let _ = std::fs::remove_dir_all(l.dir());
 }
 

@@ -23,7 +23,7 @@ type Query = HashMap<String, String>;
 /// Folders a device without a folder picker can keep downloads in, by name: a phone's own storage and its card.
 static STORAGES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-/// The app says which there are, at its start. The first is where downloads go when nothing was chosen.
+/// The app says which there are, at its start. An empty path is jaskTV's own folder, where they go when nothing was chosen.
 pub fn set_storages(all: Vec<(String, String)>) {
     *STORAGES.lock().unwrap() = all.into_iter().map(|(name, path)| (name, PathBuf::from(path))).collect();
 }
@@ -106,7 +106,11 @@ pub(crate) fn here(core: &Core) -> Value {
     let name = crate::jobs::known_as(&core.link.name()).to_string();
     let Some(l) = &core.library else { return json!({ "name": name, "kind": core.link.device_kind(), "items": [] }) };
     look(l);
-    let (items, more) = l.rows(ROWS);
+    let (mut items, more) = l.rows(ROWS);
+    // A finished one plays as any file of your own.
+    for i in items.iter_mut().filter(|i| i["state"] == "done" && i["missing"].is_null()) {
+        if let Some(id) = i["path"].as_str().map(crate::media::id_for) { i["play"] = json!(format!("own:{id}")); }
+    }
     json!({ "name": name, "kind": core.link.device_kind(), "folder": l.folder().display().to_string(), "own_folder": l.choices().dir.is_empty(),
         "used": l.used(), "free": l.free(), "items": items, "more": more })
 }
@@ -126,7 +130,8 @@ fn everywhere(core: &Core) -> Value {
     let mut mine = here(core);
     (mine["id"], mine["here"]) = (json!("here"), json!(true));
     let storages = STORAGES.lock().unwrap().iter().map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy() })).collect::<Vec<_>>();
-    if storages.len() > 1 { mine["storages"] = json!(storages); }
+    // One that was chosen and isn't there any more leaves the way back to the others.
+    if storages.len() > 1 || !storages.is_empty() && mine["own_folder"] == false { mine["storages"] = json!(storages); }
     let mut places = vec![mine];
     let server = server_name(core);
     if let Some(name) = &server {
@@ -246,20 +251,20 @@ pub(super) fn save_there(core: &Core, what: &str, body: Option<&[u8]>) -> Answer
     let mut v: Value = body.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
     if let Some(o) = v.as_object_mut() { o.remove("to"); }
     // A server itself, or a page in a browser: its own library is the server's.
-    if !core.link.in_app() { return (400, json!({ "error": "This is the media server." })); }
+    if !core.link.in_app() { return (200, json!({ "error": "This is the media server." })); }
     if let Some(id) = v["key"].as_str().and_then(|k| k.strip_prefix("own:")) {
         if let Some(path) = core.media.as_ref().and_then(|m| m.file(id)) {
             let l = core.library.as_ref();
             return match l.and_then(|l| Some((l, l.at(&path)?))) {
-                Some((l, item)) => match l.send(&item, false) { Ok(()) => (200, json!({ "ok": true, "id": item, "sent": true })), Err(e) => (400, json!({ "error": e })) },
-                None => (400, json!({ "error": "Only what jaskTV downloaded can be sent to the server." })),
+                Some((l, item)) => match l.send(&item, false) { Ok(()) => (200, json!({ "ok": true, "id": item, "sent": true })), Err(e) => (200, json!({ "error": e })) },
+                None => (200, json!({ "error": "Only what jaskTV downloaded can be sent to the server." })),
             };
         }
-        if !id.starts_with("jf-") { return (400, json!({ "error": "It’s on the server already." })); }
+        if !id.starts_with("jf-") { return (200, json!({ "error": "It’s on the server already." })); }
     }
     let done = ask(core, &format!("/api/{what}"), Some(&v), Duration::from_secs(if what == "save" { 40 } else { 120 }));
     forget("server");
-    match done { Ok(v) => (200, v), Err(e) => (400, json!({ "error": e })) }
+    match done { Ok(v) => (200, v), Err(e) => (200, json!({ "error": e })) }
 }
 
 /// Where the library fetches one from now (library.rs, `address`).

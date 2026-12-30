@@ -197,7 +197,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn id_for(path: &str) -> String {
+pub(crate) fn id_for(path: &str) -> String {
     use sha2::{Digest, Sha256};
     let h = Sha256::digest(path.as_bytes());
     h[..8].iter().map(|b| format!("{b:02x}")).collect()
