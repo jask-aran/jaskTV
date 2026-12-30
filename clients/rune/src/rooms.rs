@@ -1374,7 +1374,8 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
     changed
 }
 
-/// Tells the host what this device has of the room's title, once per title. A guest without it is reported as none.
+/// Tells the host what this device has of the room's title, once per title. A guest is reported as none only after
+/// its own sources were checked and lacked it; another player open meanwhile is not a missing source.
 fn tell_has(s: &mut State) {
     let send = ui(|u| {
         let snap = &u.snapshot;
@@ -1383,9 +1384,20 @@ fn tell_has(s: &mut State) {
         let has = match situation_in(&*u, &*s) {
             Own::Own => "own",
             Own::OtherVersion(_) => "other_version",
-            Own::Missing => "none",
             Own::HostStream => "host_stream",
             Own::Looking => "looking",
+            Own::Missing => {
+                let sig = media_sig(media);
+                let known_none = u.missing_for.as_deref() == Some(sig.as_str())
+                    || u.made_up && u.sample_own.as_ref().is_some_and(|o| *o == Own::Missing);
+                if known_none { "none" } else {
+                    // Keep the last own/other_version for this title while another player is open; until sources are
+                    // checked there is nothing missing to report.
+                    let previous = u.told_has.as_ref().filter(|t| !media.ids.is_empty() && t.ids.as_slice() == media.ids.as_slice())
+                        .map(|t| t.has.as_str());
+                    match previous { Some("own") => "own", Some("other_version") => "other_version", _ => "looking" }
+                }
+            }
         };
         let ids = media.ids.as_slice();
         if u.told_has.as_ref().is_some_and(|t| t.has.as_str() == has && t.ids.as_slice() == ids) { return None; }
@@ -2762,6 +2774,36 @@ mod tests {
         // The show's own copy was read from cached lists: no provider lookup and no probing.
         let paths: Vec<String> = sent_log().into_iter().map(|x| x.0).collect();
         assert!(!paths.iter().any(|p| p.starts_with("/api/title") || p.starts_with("/api/probe") || p.starts_with("/api/live")), "{paths:?}");
+    }
+
+    /// A guest whose own sources hold the room's title keeps saying own while another film is on their player, not
+    /// none; only a source check that finds nothing may report none.
+    #[test]
+    fn a_guest_playing_another_film_never_reports_its_own_copy_as_missing() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 7_200_000, ..Default::default() };
+        let mut s = state();
+        s.clock = 5.0;
+        adopt(&mut s, joined_guest(three_view(media, true, 0), "g-ada", true, 0, 1));
+        played(&mut s, crate::Playing { media_key: "movie|ada|other".into(), title: "Other Film".into(), tmdb: Some(2), ..Default::default() });
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 5.0, &mut tx);
+        answer_get(&mut s, "/api/sources/movie/1", Ok(json!({ "sources": [{ "key": "movie|ada|1", "origin": "playlist", "recommended": true }] })));
+        assert_eq!(s.play.as_ref().expect("Ada's own copy opened").item.media_key, "movie|ada|1");
+        clear_sent();
+        let _ = poll(&mut s, 5.1, &mut tx);
+        assert!(sent_log().iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"own\"")), "the guest tells the host it has the title: {:?}", sent_log());
+        // Another film on the player is not a missing source.
+        played(&mut s, crate::Playing { media_key: "movie|ada|other".into(), title: "Other Film".into(), tmdb: Some(2), ..Default::default() });
+        clear_sent();
+        tell_has(&mut s);
+        assert!(!sent_log().iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"none\"")), "another film playing is not none: {:?}", sent_log());
+        // A failed source check is not none either.
+        let _ = poll(&mut s, 5.2, &mut tx);
+        answer_get(&mut s, "/api/sources/movie/1", Err("http status: 503".into()));
+        clear_sent();
+        let _ = poll(&mut s, 5.3, &mut tx);
+        assert!(!sent_log().iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"none\"")), "a failed source check is not none: {:?}", sent_log());
     }
 
     #[test]

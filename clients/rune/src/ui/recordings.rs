@@ -349,7 +349,7 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
         card = card.child(warn_box(s, ask, "clash-warn").key("clash-warn-box"));
     } else {
         let watchers = clash.watchers.iter().map(|x| if x.name.trim().is_empty() { "a device".to_string() } else { x.name.clone() }).collect::<Vec<_>>().join(", ");
-        let mut buttons = row().gap(8.0).items_center().flex_wrap();
+        let mut buttons = row().gap(8.0).items_center().flex_wrap().shrink().min_w(0.0);
         let (j, t) = (job.clone(), title.clone());
         let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != clash.device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
         let warn = rec::warning("keep watching and stop the recording", clash.watchers, &devices);
@@ -361,19 +361,27 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
         let mut record = main_button("clash-record", "Let it record", move |s, tx| { s.record_act(&j, "record", None); tx.instant(); });
         if on_tv() { record = record.autofocus(); }
         buttons = buttons.child(keep).child(record);
-        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().max_lines(2).key("clash-title"))
-            .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap().key("clash-when"))
+        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().max_lines(2).shrink().min_w(0.0).key("clash-title"))
+            .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap().shrink().min_w(0.0).key("clash-when"))
             .child(buttons.key("clash-buttons"));
     }
     let card = glass_menu(row().key("rec-clash").w((w - 32.0).min(560.0)).padding(if on_tv() { 14.0 } else { 16.0 }).radius(if on_tv() { 16.0 } else { 20.0 }).child(card), 32.0, if on_tv() { 0.92 } else { 0.78 });
-    // Under the player's title bar, clear of the back button, title, clock and the seek and control row; on a page
-    // with no player it is the page's top banner. The small player has no bar, so it stays at its top.
-    let top = match (s.play.is_some() && !s.small, on_tv(), phone_layout()) {
-        (true, true, _) => tv_metrics::PLAYER_TOP_H + 8.0,
-        (true, false, true) => 112.0 + 8.0,
-        // Windowed, the desktop player keeps a band for its window strip above the title row (see `player`).
-        (true, false, false) => 180.0 + if !s.fullscreen && desktop_layout() { 34.0 } else { 0.0 } + 8.0,
-        _ => 14.0,
+    // Under the player's title bar, clear of the back button, title, clock and the seek and control row. With no player
+    // it sits below the page header, back button and status area, or under the title hero on a TV title page; the small
+    // player has no bar, so it stays at its top.
+    let top = if s.play.is_some() {
+        if s.small { 14.0 } else {
+            match (on_tv(), phone_layout()) {
+                (true, _) => tv_metrics::PLAYER_TOP_H + 8.0,
+                (false, true) => 112.0 + 8.0,
+                // Windowed, the desktop player keeps a band for its window strip above the title row (see `player`).
+                (false, false) => 180.0 + if !s.fullscreen && desktop_layout() { 34.0 } else { 0.0 } + 8.0,
+            }
+        }
+    } else if on_tv() && s.open.last().is_some_and(|o| o.person.is_none()) {
+        tv_metrics::title_hero_height(w, h) + 8.0
+    } else {
+        super::header() + 8.0
     };
     Some(col().w_full().pin(Some(0.0), Some(top), Some(0.0), None).items_center().child(card).directional_focus())
 }
@@ -1038,13 +1046,14 @@ mod tests {
     }
 
     /// The clash card sits whole under the player's title bar and clear of the back button, title, clock, seek bar
-    /// and controls on every layout; a long title wraps to two lines at most and ends with an ellipsis.
+    /// and controls on every layout; a long title wraps to two lines at most and ends with an ellipsis. With no player
+    /// on a title page it sits below the header/back area (under the hero on TV), clear of the title and its back button.
     #[test]
     fn the_clash_card_stays_whole_below_the_title_and_clear_of_the_controls_on_every_layout() {
         let sz = layout_size();
         let (w, h) = sz;
+        let long = "Blue Planet II: The Longest Episode Title That Keeps Going and Going Across Several Lines Until It Is Cut Short by the Card's Two Line Limit at the End and Still Has More Words After That";
         let mut rt = runtime_at(sz, "clash", |s| {
-            let long = "Blue Planet II: The Longest Episode Title That Keeps Going and Going Across Several Lines Until It Is Cut Short by the Card's Two Line Limit at the End and Still Has More Words After That";
             if let Some(j) = s.rec.upcoming.iter_mut().find(|j| j.id == "job-clash") { j.title = long.into(); }
         });
         let (card, _) = rt.presented("rec-clash").expect("the clash card is drawn");
@@ -1059,6 +1068,27 @@ mod tests {
         assert!(title.rect[3] <= 2.0 * lh + 2.5, "the title takes at most two lines: {:?} line {:?}", title.rect, lh);
         assert!(inside(title.rect, w, h) && title.rect[0] >= card[0] - 0.5 && title.rect[0] + title.rect[2] <= card[0] + card[2] + 0.5,
             "the title stays inside the card: {:?} in {card:?}", title.rect);
+
+        // No player, on a title page: still a usable back button and a readable title, with the card whole.
+        let mut rt = runtime_at(sz, "clash", |s| {
+            if let Some(j) = s.rec.upcoming.iter_mut().find(|j| j.id == "job-clash") { j.title = long.into(); }
+            s.play = None;
+            let card = crate::Card { key: "movie:1".into(), tmdb: Some(1), title: "Solaris".into(), ..Default::default() };
+            s.open = vec![crate::Open { card, page: Some(crate::model::TitlePage::default()), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }];
+        });
+        let (card, _) = rt.presented("rec-clash").expect("the clash card is drawn over the title page");
+        assert!(inside(card, w, h), "the clash card is whole inside the window over a title page: {card:?} in {w}x{h}");
+        let back_key = if on_tv() { "title-back" } else if phone_layout() { "back" } else { "header-back" };
+        for k in [back_key, "desktop-header"] {
+            if let Some((r, _)) = rt.presented(k) { assert!(!overlaps(card, r), "the clash card must not cover {k}: {card:?} vs {r:?}"); }
+        }
+        for e in rt.elements().into_iter().filter(|e| e.text.as_deref() == Some("Solaris")) {
+            assert!(!overlaps(card, e.rect), "the clash card must not cover the title: {card:?} vs {:?}", e.rect);
+        }
+        let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("clash-title")).expect("the clash title over the page");
+        assert!(title.wrap && title.truncate && title.text_cut, "the long clash title clamps on a title page too: truncate={} cut={}", title.truncate, title.text_cut);
+        assert!(title.rect[0] >= card[0] - 0.5 && title.rect[0] + title.rect[2] <= card[0] + card[2] + 0.5,
+            "the title stays inside the card over a title page: {:?} in {card:?}", title.rect);
     }
 
     /// On a computer the tabs and the recording rows end at the same right edge, not the tabs at the page's edge.

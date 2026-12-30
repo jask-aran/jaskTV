@@ -759,6 +759,57 @@ mod tests {
         assert_eq!(rooms::version_nudge(7_200_000, 7_680_000).unwrap().contains("8 min"), true);
     }
 
+    /// A guest whose library has the room's title and who plays another film keeps that copy in the snapshot their
+    /// host reports, so neither the room sheet nor the player nudge calls it missing.
+    #[test]
+    fn a_guest_with_the_copy_playing_another_film_is_not_told_it_is_missing() {
+        let mut snap = room_snapshot("guest", "joined", false, false, false);
+        if let Some(v) = snap.view.as_mut() {
+            if let Some(m) = v.members.iter_mut().find(|m| m.id == "g") { m.has = "own".into(); }
+        }
+        let mut rt = runtime(|s| {
+            shown(s, snap);
+            s.play(crate::Playing { title: "Other Film".into(), media_key: "movie|none|2".into(), tmdb: Some(2), ..Default::default() }, vec![]);
+        });
+        // Apply the guest's latest has report as the host's snapshot would.
+        fn feed_has(rt: &mut Rt) {
+            let has = rooms::sent_log().into_iter().rev().find(|(p, _)| p == "/api/room/play")
+                .and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(&b).ok())
+                .and_then(|v| v["has"].as_str().map(str::to_string));
+            let Some(has) = has else { return; };
+            rt.update(|s, _| {
+                let mut snap = rooms::snapshot(s);
+                if let Some(v) = snap.view.as_mut() {
+                    if let Some(m) = v.members.iter_mut().find(|m| m.id == "g") { m.has = has.clone(); }
+                }
+                rooms::adopt(s, snap);
+            });
+            settle(rt);
+        }
+        rooms::clear_sent();
+        rt.update(|s, tx| { let _ = rooms::poll(s, s.clock, tx); });
+        feed_has(&mut rt);
+        // The guest's sources have the room's film: answer core's lookup with a copy.
+        rt.update(|s, _| { rooms::answer_room_get(s, "/api/sources/", Ok(json!({ "sources": [{ "key": "movie|ada|1", "origin": "playlist", "recommended": true }] }))); });
+        settle(&mut rt);
+        assert_eq!(rt.state.play.as_ref().map(|p| p.item.media_key.as_str()), Some("movie|ada|1"), "the guest opened their own copy");
+        rooms::clear_sent();
+        rt.update(|s, tx| { let _ = rooms::poll(s, s.clock, tx); });
+        feed_has(&mut rt);
+        // Back to another film: the room still has the copy they reported, and a failed source check changes nothing.
+        rt.update(|s, _| { s.play(crate::Playing { title: "Other Film".into(), media_key: "movie|none|2".into(), tmdb: Some(2), ..Default::default() }, vec![]); });
+        rooms::clear_sent();
+        rt.update(|s, tx| { let _ = rooms::poll(s, s.clock, tx); });
+        feed_has(&mut rt);
+        rt.update(|s, _| { rooms::answer_room_get(s, "/api/sources/", Err("http status: 503".into())); });
+        settle(&mut rt);
+        rooms::clear_sent();
+        rt.update(|s, tx| { let _ = rooms::poll(s, s.clock, tx); });
+        feed_has(&mut rt);
+        assert!(!rooms::sent_log().iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"none\"")), "another player is not a missing source: {:?}", rooms::sent_log());
+        assert!(!says(&rt, "Not in your sources. Stay in the room?"), "no missing notice while their sources hold the copy");
+    }
+
     /// A guest whose own sources have no copy is told so in the room panel even with no player open, and stays in the room.
     #[test]
     fn a_guest_with_no_own_copy_is_told_and_may_stay() {
