@@ -184,7 +184,7 @@ fn upcoming_row(s: &State, j: &JobRow, i: usize, width: f32) -> El {
         .child(row().gap(8.0).items_center().child(label(title.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, c(INK)).truncate().shrink())
             .child(label(state_word(&j.state), 12.0, 600.0, if j.state == "missed" { c(0xFF9A8A) } else { white(0.7) })))
         .child(label(detail, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, c(DIM)).truncate())
-        .children(j.state == "missed".then(|| label("Missed its start. Choose another airing from the guide.", 12.0, 400.0, c(0xFF9A8A))))
+        .children((j.state == "missed").then(|| label("Missed its start. Choose another airing from the guide.", 12.0, 400.0, c(0xFF9A8A))))
         .children(s.rec.last.get(&j.id).map(|l| label(l.clone(), 12.0, 500.0, c(0xFF9A8A))));
     let id = j.id.clone();
     let mut line = row().key(key).w_full().px(12.0).py(9.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
@@ -296,23 +296,23 @@ pub(super) fn library_section(s: &State, w: f32) -> El {
 /// What/When/Where for a clash, drawn at the top of a player on the computer and phone and at the bottom on a TV.
 /// `Let it record` is the default focus on a TV, so a remote with no input records rather than cancels.
 pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
-    let c = s.rec.clash()?;
+    let clash = s.rec.clash()?;
     let now = net::wall_ms();
-    let (_, left) = countdown(c.at, now);
-    let title = c.title.to_string();
-    let job = c.job.to_string();
-    let where_ = if !c.channel.is_empty() { format!("{} on {}", c.channel, s.rec.device_name(c.device)) } else { s.rec.device_name(c.device) };
-    let when = format!("{} · starts in {}", hm(c.at), left);
-    let asking_keep = s.rec.ask.as_ref().filter(|a| a.job == c.job && a.action == "keep");
+    let (_, left) = countdown(clash.at, now);
+    let title = clash.title.to_string();
+    let job = clash.job.to_string();
+    let where_ = if !clash.channel.is_empty() { format!("{} on {}", clash.channel, s.rec.device_name(clash.device)) } else { s.rec.device_name(clash.device) };
+    let when = format!("{} · starts in {}", hm(clash.at), left);
+    let asking_keep = s.rec.ask.as_ref().filter(|a| a.job == clash.job && a.action == "keep");
     let mut card = col().gap(8.0);
     if let Some(ask) = asking_keep {
         card = card.child(warn_box(s, ask, "clash-warn"));
     } else {
-        let watchers = c.watchers.iter().map(|x| if x.name.trim().is_empty() { "a device".to_string() } else { x.name.clone() }).collect::<Vec<_>>().join(", ");
+        let watchers = clash.watchers.iter().map(|x| if x.name.trim().is_empty() { "a device".to_string() } else { x.name.clone() }).collect::<Vec<_>>().join(", ");
         let mut buttons = row().gap(8.0).items_center().flex_wrap();
         let (j, t) = (job.clone(), title.clone());
-        let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != c.device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
-        let warn = rec::warning("keep watching and stop the recording", c.watchers, &devices);
+        let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != clash.device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
+        let warn = rec::warning("keep watching and stop the recording", clash.watchers, &devices);
         let keep = button("clash-keep", "Keep watching", move |s, tx| {
             s.record_ask(&j, "keep", &t, warn.clone(), "Stop recording", None);
             if on_tv() { tx.focus_when_shown("clash-warn-cancel", true); }
@@ -385,13 +385,13 @@ fn logins_view(s: &State) -> El {
         super::settings::card(rows),
     ];
     if let Some(note) = &s.rec.note { out.insert(1, label(note.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()); }
-    vec![col().key("rec-streams").w_full().gap(12.0).children(out)]
+    col().key("rec-streams").w_full().gap(12.0).children(out)
 }
 
 /// Settings > Recordings: the main device, the fallback order, where files go and the space warning, the way into
 /// logins and streams, and where finished recordings are sent. On a TV it is the same page, reached by remote.
 pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
-    if s.rec.streams_open { return logins_view(s); }
+    if s.rec.streams_open { return vec![logins_view(s)]; }
     let devices = &s.rec.devices;
     let mut device_rows = Vec::new();
     if devices.is_empty() { device_rows.push(setting("No device can record yet", Some("Open Recordings on this device to report it"), el())); }
@@ -406,7 +406,7 @@ pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
                 .child(label(if d.name.trim().is_empty() { kind } else { d.name.as_str() }, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate())
                 .child(label(format!("{kind} · {detail}"), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).wrap()));
         if d.main || d.id == s.rec.fleet.main && !d.id.is_empty() {
-            line = line.child(row().h(20.0).px(8.0).radius(10.0).fill(Color::WHITE).items_center().child(label("Main", 11.0, 700, Color::BLACK)));
+            line = line.child(row().h(20.0).px(8.0).radius(10.0).fill(Color::WHITE).items_center().child(label("Main", 11.0, 700.0, Color::BLACK)));
         }
         device_rows.push(line);
     }

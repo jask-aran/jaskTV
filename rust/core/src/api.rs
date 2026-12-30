@@ -1351,7 +1351,7 @@ impl Api {
             }
             ["addons", action] if body.is_some() => {
                 let (code, mut v) = self.addons.action(core, action, body);
-                if code == 200 && matches!(action, "add" | "remove" | "limit") {
+                if code == 200 && matches!(*action, "add" | "remove" | "limit") {
                     v = self.addon_status(core);
                     let _ = core.lan.tell_all(json!({ "type": "settingsChanged", "what": "addons" }));
                 }
@@ -2061,7 +2061,7 @@ impl Api {
     }
 
     /// POST /api/import/file?source=nuvio|tivimate: raw bytes up to 64 MiB, read here before the API's 256 KiB limit.
-    pub fn import_upload(&self, request: tiny_http::Request, query: HashMap<String, String>) -> bool {
+    pub fn import_upload(&self, mut request: tiny_http::Request, query: HashMap<String, String>) -> bool {
         let mut body = Vec::new();
         let read = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), (64 << 20) + 1), &mut body);
         let (code, v) = if read.is_err() {
