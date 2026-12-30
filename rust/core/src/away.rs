@@ -85,12 +85,16 @@ fn prune_rates(rates: &mut HashMap<String, Arc<Mutex<Figure>>>, live: impl Fn(&s
 
 /// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
 /// blocked write, the first byte after a request, and idle time are all left out.
-struct Activity { sent: AtomicU64, last: Mutex<Instant>, line: Option<Arc<Activity>>     /// Bytes are waiting for our own player to take them: it is paused or full, and nothing is stalled.
+struct Activity {
+    sent: AtomicU64,
+    last: Mutex<Instant>,
+    line: Option<Arc<Activity>>,
+    /// Bytes are waiting for our own player to take them: it is paused or full, and nothing is stalled.
     held: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Activity {
-    fn default() -> Self { Self { sent: AtomicU64::new(0), last: Mutex::new(Instant::now()), line: None } }
+    fn default() -> Self { Self { sent: AtomicU64::new(0), last: Mutex::new(Instant::now()), line: None, held: Default::default() } }
 }
 
 impl Activity {
