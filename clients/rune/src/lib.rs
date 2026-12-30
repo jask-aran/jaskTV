@@ -9075,6 +9075,16 @@ fn changed_copy<'a>(kept: Option<&str>, now: Option<&'a str>, copy: impl FnOnce(
     (kept != now).then(|| now.map(copy))
 }
 
+/// The search field's words when they differ from what was searched, copied only then: poll asks on every frame.
+fn changed_query(searched: &str, typed: &str) -> Option<String> {
+    let words = typed.trim();
+    (words != searched).then(|| {
+        #[cfg(test)]
+        copy_watch::bump_query();
+        words.to_owned()
+    })
+}
+
 /// In tests, counts the copies `poll` makes of the focus key, the artwork URL and a live channel's key.
 #[cfg(test)]
 pub(crate) mod copy_watch {
@@ -9083,14 +9093,17 @@ pub(crate) mod copy_watch {
         static FOCUS: Cell<usize> = const { Cell::new(0) };
         static ART: Cell<usize> = const { Cell::new(0) };
         static LIVE_KEY: Cell<usize> = const { Cell::new(0) };
+        static QUERY: Cell<usize> = const { Cell::new(0) };
     }
     pub(crate) fn bump_focus() { FOCUS.with(|n| n.set(n.get() + 1)); }
     pub(crate) fn bump_art() { ART.with(|n| n.set(n.get() + 1)); }
     pub(crate) fn bump_live_key() { LIVE_KEY.with(|n| n.set(n.get() + 1)); }
+    pub(crate) fn bump_query() { QUERY.with(|n| n.set(n.get() + 1)); }
     pub(crate) fn focus() -> usize { FOCUS.with(|c| c.get()) }
     pub(crate) fn art() -> usize { ART.with(|c| c.get()) }
     pub(crate) fn live_key() -> usize { LIVE_KEY.with(|c| c.get()) }
-    pub(crate) fn reset() { FOCUS.with(|n| n.set(0)); ART.with(|n| n.set(0)); LIVE_KEY.with(|n| n.set(0)); }
+    pub(crate) fn query() -> usize { QUERY.with(|c| c.get()) }
+    pub(crate) fn reset() { FOCUS.with(|n| n.set(0)); ART.with(|n| n.set(0)); LIVE_KEY.with(|n| n.set(0)); QUERY.with(|n| n.set(0)); }
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -9118,9 +9131,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// films and shows right away, and for the rest (games, channels, people) after a pause in typing.
 fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.keep_tv_search();
-    let q = s.query.text.trim().to_string();
     let mut changed = false;
-    if q != s.searched {
+    if let Some(q) = changed_query(&s.searched, &s.query.text) {
         // The filters picked stay while the words are changed.
         if !q.is_empty() && !ui::on_tv() && !s.search_open { s.begin_search(); }
         s.searched = q.clone();

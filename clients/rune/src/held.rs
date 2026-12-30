@@ -102,6 +102,20 @@ mod tests {
     }
 
     #[test]
+    fn polling_search_copies_the_query_only_when_it_changes() {
+        let mut rt = runtime();
+        rt.update(|s, tx| { s.query = rune::TextEdit::new("bear"); s.searched = "bear".into(); let now = s.clock; poll_search(s, now, tx); });
+        crate::copy_watch::reset();
+        for _ in 0..30 {
+            rt.update(|s, tx| { let now = s.clock + 0.05; poll_search(s, now, tx); });
+        }
+        assert_eq!(crate::copy_watch::query(), 0, "an unchanged query was copied every poll");
+        rt.update(|s, tx| { s.query = rune::TextEdit::new("bear 2"); let now = s.clock; poll_search(s, now, tx); });
+        assert_eq!(rt.state.searched, "bear 2");
+        assert_eq!(crate::copy_watch::query(), 1, "a changed query was copied once");
+    }
+
+    #[test]
     fn the_rest_of_a_search_leaves_the_titles_where_they_are() {
         let mut rt = runtime();
         type_in(&mut rt, "bear");
