@@ -196,6 +196,8 @@ fn fetch(http: &ureq::Agent, base: &str, imdb: &str, show: bool, season: Option<
 }
 
 fn run_lookup(http: ureq::Agent, path: PathBuf, imdb: String, base: String, show: bool, season: Option<i64>, episode: Option<i64>) -> Option<[f64; 2]> {
+    #[cfg(test)]
+    worker_starts().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if held(&path) { return None; }
     if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
     match fetch(&http, &base, &imdb, show, season, episode) {
@@ -238,6 +240,11 @@ impl Api {
         let path = self.cache_path(imdb, season, episode);
         if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
         if held(&path) { return None; }
+        #[cfg(test)]
+        {
+            let hook = *test_hook().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hook) = hook { hook(&path); }
+        }
         let Some((flight, leader)) = join(&path) else { return None };
         if leader {
             let (worker_path, worker_flight, worker_imdb, worker_base) = (path.clone(), flight.clone(), imdb.to_string(), base.to_string());
@@ -292,12 +299,39 @@ impl Api {
 }
 
 #[cfg(test)]
+fn test_hook() -> &'static Mutex<Option<fn(&Path)>> {
+    static HOOK: std::sync::OnceLock<Mutex<Option<fn(&Path)>>> = std::sync::OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn worker_starts() -> &'static std::sync::atomic::AtomicUsize {
+    static STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    &STARTS
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    /// IntroDB's running/holds maps are process-wide; one test at a time keeps their counts exact.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        *test_hook().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        guard
+    }
+
+    fn wait_no_flights() {
+        for _ in 0..500 {
+            if running().lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[derive(Default)]
     struct Asked {
@@ -357,6 +391,7 @@ mod tests {
 
     #[test]
     fn segments_are_read_in_seconds_and_only_when_the_intro_makes_sense() {
+        let _one = alone();
         let good = json!({"intro":{"start_ms":185000,"end_ms":202500}});
         assert_eq!(parse_segments(&good), Some([185.0, 202.5]));
         for bad in [
@@ -376,6 +411,7 @@ mod tests {
 
     #[test]
     fn an_episode_asks_segments_anonymously_and_reads_the_range_in_seconds() {
+        let _one = alone();
         let (api, dir) = looker("episode");
         let (base, asked) = pretend(&[(200, payload())], Duration::ZERO);
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
@@ -390,6 +426,7 @@ mod tests {
 
     #[test]
     fn a_film_is_asked_with_is_movie_and_no_season() {
+        let _one = alone();
         let (api, dir) = looker("movie");
         let body = r#"{"is_movie":true,"intro":{"start_ms":65000,"end_ms":90000,"start_sec":65.0,"end_sec":90.0,"confidence":1,"submission_count":1,"updated_at":"2026-12-31T00:00:00Z"},"recap":null,"outro":null,"post_credits":null}"#;
         let (base, asked) = pretend(&[(200, body)], Duration::ZERO);
@@ -401,6 +438,7 @@ mod tests {
 
     #[test]
     fn a_good_answer_is_kept_for_a_week_and_does_not_ask_again() {
+        let _one = alone();
         let (api, dir) = looker("cache");
         let (base, asked) = pretend(&[(200, payload())], Duration::ZERO);
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
@@ -430,6 +468,7 @@ mod tests {
 
     #[test]
     fn not_found_null_and_server_errors_are_read_and_failures_are_held_in_memory_only() {
+        let _one = alone();
         let (api, dir) = looker("answers");
         let (base, asked) = pretend(&[
             (404, r#"{"error":"Intro not found"}"#),
@@ -463,14 +502,21 @@ mod tests {
         assert_eq!(count(&asked), 4, "and held again after the second 500");
         // A documented null intro is a real answer and is kept on disk.
         assert_eq!(api.lookup_with("movie|p|3", "tt3333333", false, None, None, None, &base), None);
+        let null_path = api.cache_path("tt3333333", 0, 0);
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&null_path).expect("a documented null intro is kept on disk")).unwrap();
+        assert_eq!(kept["intro"], Value::Null, "the cached answer says there is no intro");
         assert_eq!(api.lookup_with("movie|p|3", "tt3333333", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 5, "a documented null intro is a real answer and is kept");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(api.lookup_with("movie|p|3", "tt3333333", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 5, "the null answer is still served from disk past the memory hold");
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_rate_limit_waits_as_long_as_it_was_told_and_does_not_write_a_cache_file() {
+        let _one = alone();
         let (api, dir) = looker("rate");
         let (base, asked) = pretend_owned(
             vec![
@@ -496,6 +542,7 @@ mod tests {
 
     #[test]
     fn nonsense_and_oversized_answers_are_not_kept_as_good() {
+        let _one = alone();
         let (api, dir) = looker("nonsense");
         let huge = format!("{{\"intro\":{{\"start_ms\":1000,\"end_ms\":2000}},\"pad\":\"{}\"}}", "x".repeat(MOST));
         let (base, asked) = pretend_owned(
@@ -523,6 +570,7 @@ mod tests {
 
     #[test]
     fn your_own_files_a_missing_imdb_or_unknown_numbering_never_ask_anyone() {
+        let _one = alone();
         let (api, dir) = looker("guards");
         let (base, asked) = pretend(&[], Duration::ZERO);
         for (key, imdb, show, season, episode) in [
@@ -549,6 +597,7 @@ mod tests {
 
     #[test]
     fn a_probe_fingerprint_or_model_marker_wins_and_is_never_asked_over() {
+        let _one = alone();
         let (api, dir) = looker("markers");
         let (base, asked) = pretend(&[(200, payload())], Duration::ZERO);
         let key = "ep|p|7/1";
@@ -569,6 +618,11 @@ mod tests {
         assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), None, &base), None, "a provisional model intro wins");
         assert_eq!(api.model_partial.lock().unwrap().get(&(key.to_string(), true)).copied(), Some([10.0, 40.0]));
         api.model_partial.lock().unwrap().remove(&(key.to_string(), true));
+        let on_disk = "ep|p|9/1";
+        api.files.keep(on_disk, &json!({"intro": [12.0, 22.0]}));
+        assert_eq!(api.lookup_with(on_disk, "tt1234568", true, Some(1), Some(1), None, &base), None, "a probe intro saved in files.db wins");
+        assert_eq!(api.files.of(on_disk).unwrap()["intro"], json!([12.0, 22.0]), "the marker on disk is left as it was");
+        assert_eq!(count(&asked), 0);
         let shared = json!({"intro": [13.0, 23.0], "introSrc": "fp"});
         assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), Some(&shared), &base), None, "a shared marker wins");
         assert_eq!(count(&asked), 0);
@@ -581,6 +635,7 @@ mod tests {
 
     #[test]
     fn a_slow_service_times_out_with_none_and_changes_nothing_that_plays() {
+        let _one = alone();
         let (api, dir) = looker("timeout");
         api.probes.lock().unwrap().insert("ep|p|7/1".into(), json!({"duration": 100.0, "intro": null}));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -603,6 +658,7 @@ mod tests {
 
     #[test]
     fn a_hanging_resolver_is_bounded_by_the_lookup_not_the_agent() {
+        let _one = alone();
         let (api, dir) = looker("resolver");
         let resolved = Arc::new(AtomicUsize::new(0));
         let counting = resolved.clone();
@@ -634,42 +690,62 @@ mod tests {
 
     #[test]
     fn a_hold_recorded_between_the_first_check_and_the_lock_stops_the_next_request() {
+        let _one = alone();
+        wait_no_flights();
         let (api, dir) = looker("hold-race");
         let (base, asked) = pretend(&[(200, payload())], Duration::ZERO);
         let path = api.cache_path("tt1234567", 1, 2);
-        // A worker has just recorded its hold and removed its flight; B passed its first `held` check before that.
-        hold(&path, Duration::from_secs(60));
-        assert!(join(&path).is_none(), "the locked recheck sees the hold and reserves nothing");
-        assert!(!running().lock().unwrap().contains_key(&path));
+        let starts = worker_starts().load(Ordering::SeqCst);
+        // A worker records its hold and drops its flight after the caller's first `held` check and before lookup_using joins.
+        *test_hook().lock().unwrap_or_else(|e| e.into_inner()) = Some(|p| hold(p, Duration::from_secs(60)));
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
+        *test_hook().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let map = holds().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(map.get(&path).is_some_and(|until| *until > Instant::now()), "the hook's hold landed after the first check");
+        }
+        assert!(!running().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path), "the locked recheck reserves no flight");
+        assert_eq!(worker_starts().load(Ordering::SeqCst), starts, "no worker is started for a held path");
+        assert_eq!(count(&asked), 0, "no request is sent during the hold");
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
+        assert_eq!(count(&asked), 0, "the next lookup while held still asks nothing");
+        assert!(!running().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&path));
         let http = ureq::Agent::clone(agent());
         assert_eq!(run_lookup(http, path.clone(), "tt1234567".to_string(), base, true, Some(1), Some(2)), None);
         assert_eq!(count(&asked), 0, "a worker entering after the hold checks it before fetching");
-        holds().lock().unwrap().remove(&path);
+        holds().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn holds_keep_at_most_256_entries_and_evict_the_earliest() {
-        let now = Instant::now();
-        let mut map = HashMap::new();
-        for i in 0..256u64 {
-            let path = PathBuf::from(format!("/holds/{i}"));
-            let until = now.checked_add(Duration::from_secs(100 + i)).unwrap();
-            keep_hold(&mut map, &path, until, now);
+        let _one = alone();
+        wait_no_flights();
+        holds().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for i in 0..HOLDS_MOST as u64 {
+            hold(&PathBuf::from(format!("/holds/{i}")), Duration::from_secs(100 + i));
         }
-        assert_eq!(map.len(), 256);
-        let earliest = map.iter().min_by_key(|(_, until)| **until).map(|(path, _)| path.to_path_buf()).unwrap();
-        let newest = PathBuf::from("/holds/257");
-        let until = now.checked_add(Duration::from_secs(500)).unwrap();
-        keep_hold(&mut map, &newest, until, now);
-        assert_eq!(map.len(), 256, "the 257th hold replaces one instead of growing the map");
-        assert!(map.contains_key(&newest));
-        assert!(!map.contains_key(&earliest), "the earliest expiry was evicted");
+        let earliest = {
+            let map = holds().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.len(), HOLDS_MOST);
+            map.iter().min_by_key(|(_, until)| **until).map(|(path, _)| path.to_path_buf()).unwrap()
+        };
+        assert_eq!(earliest, PathBuf::from("/holds/0"));
+        let newest = PathBuf::from(format!("/holds/{HOLDS_MOST}"));
+        hold(&newest, Duration::from_secs(500));
+        {
+            let map = holds().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.len(), HOLDS_MOST, "the 257th hold replaces one instead of growing the map");
+            assert!(map.contains_key(&newest));
+            assert!(!map.contains_key(&earliest), "the earliest expiry was evicted");
+        }
+        holds().lock().unwrap_or_else(|e| e.into_inner()).retain(|path, _| !path.starts_with("/holds/"));
     }
 
     #[test]
     fn two_first_looks_at_one_episode_share_a_single_request() {
+        let _one = alone();
         let (api, dir) = looker("flights");
         let (base, asked) = pretend(&[(200, payload()), (200, payload())], Duration::from_millis(100));
         let barrier = Arc::new(std::sync::Barrier::new(2));
