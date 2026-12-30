@@ -910,6 +910,28 @@ fn the_more_sheet_names_the_same_keys_as_the_row() {
     assert_eq!(help(&rt, "more-episodes"), wants("Episodes", "E"));
 }
 
+/// A TV's keyboard edits a folder path in the folder field, on its keys and from another device, and not in search.
+#[test]
+fn a_tv_types_a_folder_path_into_the_folder_field() {
+    if !on_tv() { return; }
+    let mut rt = runtime(|s| { s.manage.path = TextEdit::new(""); s.query = TextEdit::new(""); });
+    rt.update(|s, _| { s.open_tv_keyboard("folder-path"); s.tv_keyboard_system = true; });
+    frames(&mut rt, 30);
+    rt.ime(rune::Ime::Commit("D".into()));
+    frames(&mut rt, 2);
+    assert_eq!((rt.state.manage.path.text.as_str(), rt.state.query.text.as_str()), ("D", ""), "the system keyboard types the folder path");
+    rt.update(|s, _| { s.tv_keyboard_system = false; s.tv_keyboard_char(':'); });
+    assert_eq!(rt.state.manage.path.text, "D:", "and so do the on-screen keys");
+    assert_eq!(rt.state.tv_field_text("folder-path"), "D:");
+    rt.update(|s, _| s.tv_set_field_text("E".into()));
+    assert_eq!(rt.state.manage.path.text, "E", "text sent from another device");
+    rt.update(|s, _| s.tv_keyboard_system = true);
+    frames(&mut rt, 10);
+    assert!(rt.presented("tv-kb-input").is_some(), "the system field is shown for it");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(r"D:\Movies or \\nas\movies")), "and the keyboard names the folder field");
+    assert_eq!(rt.state.query.text, "", "search is left alone");
+}
+
 /// Add-ons with torrents only say where they play without calling this computer a PC on a Mac or Linux.
 #[test]
 fn torrent_only_addons_say_computer_not_pc() {
