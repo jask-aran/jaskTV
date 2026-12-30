@@ -26,9 +26,15 @@ const MOST_ROWS: usize = 20_000;
 const MOST_SAMPLES: usize = 12;
 
 /// One profile as the backup file has it: its display name and its category object.
+#[derive(Debug)]
 pub(super) struct BackupProfile {
     pub name: String,
     pub data: Value,
+}
+
+/// zedTV profile names hold 24 characters (api/profiles.rs:43); match and plan with the same cut.
+fn cut(name: &str) -> String {
+    name.trim().chars().take(24).collect::<String>().trim().to_string()
 }
 
 /// Reads a `nuvio-backup` v1 file. Anything else, damaged, or over [`MOST_BYTES`] is refused with a plain reason.
@@ -58,7 +64,7 @@ fn parse_up_to(bytes: &[u8], most: usize) -> Result<Vec<BackupProfile>, String> 
         }
         // A missing name still needs a label for matching and the preview; the profile's own number is not a secret.
         let index = entry["profile"]["profile_index"].as_i64().unwrap_or(0);
-        let name: String = entry["profile"]["name"].as_str().unwrap_or("").trim().chars().take(32).collect();
+        let name = cut(entry["profile"]["name"].as_str().unwrap_or(""));
         let name = if name.is_empty() { format!("Profile {index}") } else { name };
         out.push(BackupProfile { name, data: entry["data"].clone() });
     }
@@ -114,6 +120,7 @@ fn target_map(targets: &Value) -> HashMap<String, String> {
         .collect()
 }
 
+#[derive(Clone)]
 enum Slot {
     /// An existing profile of this account, by id.
     Here(String),
@@ -123,13 +130,23 @@ enum Slot {
     Full,
 }
 
+fn same_slot(a: &Slot, b: &Slot) -> bool {
+    match (a, b) {
+        (Slot::Here(x), Slot::Here(y)) => x == y,
+        (Slot::New(x), Slot::New(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
 struct Row {
     show: bool,
     item: String,
     at: Option<(i64, i64)>,
     p: i64,
     d: i64,
-    t: i64,
+    /// Progress time: kept apart from watched/library times so saving an old place never raises it.
+    progress_t: i64,
+    other_t: i64,
     saved: bool,
     watched: bool,
     has_progress: bool,
@@ -138,7 +155,7 @@ struct Row {
 
 impl Default for Row {
     fn default() -> Row {
-        Row { show: false, item: String::new(), at: None, p: 0, d: 0, t: 0, saved: false, watched: false, has_progress: false, meta: json!({}) }
+        Row { show: false, item: String::new(), at: None, p: 0, d: 0, progress_t: 0, other_t: 0, saved: false, watched: false, has_progress: false, meta: json!({}) }
     }
 }
 
@@ -155,7 +172,7 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
     let mut warnings: Vec<String> = Vec::new();
     let mut samples: Vec<Value> = Vec::new();
     let mut addons: Vec<String> = Vec::new();
-    let mut profiles: Vec<Value> = Vec::new();
+    let mut planned: Vec<(Slot, Vec<Row>)> = Vec::new();
     let mut made: Vec<(String, String)> = Vec::new();
     let mut addon_urls: HashSet<String> = HashSet::new();
     let (mut saved, mut watched, mut progress, mut secrets, mut skipped) = (0u32, 0u32, 0u32, 0u32, 0u32);
@@ -163,71 +180,11 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
     let overrides = target_map(targets);
 
     for p in backup {
-        let key = p.name.trim().to_lowercase();
-        let chosen = overrides.get(&key).and_then(|id| here.iter().any(|(i, _)| i == id).then(|| id.to_string()));
-        let existing = chosen.or_else(|| {
-            here.iter().find(|(_, n)| !n.trim().is_empty() && n.trim().to_lowercase() == key).map(|(i, _)| i.clone())
-        });
-        let slot = if let Some(id) = existing {
-            Slot::Here(id)
-        } else if let Some((_, name)) = made.iter().find(|(k, _)| *k == key) {
-            Slot::New(name.clone())
-        } else if here.len() + made.len() < MOST_PROFILES {
-            made.push((key.clone(), p.name.clone()));
-            Slot::New(p.name.clone())
-        } else {
-            Slot::Full
-        };
-        match &slot {
-            Slot::Here(id) => {
-                let label = here.iter().find(|(i, _)| i == id).map(|(_, n)| if n.is_empty() { id.clone() } else { n.clone() }).unwrap_or_else(|| id.clone());
-                add_sample(&mut samples, "Profile", &format!("{} → {label}", p.name));
-            }
-            Slot::New(name) => add_sample(&mut samples, "Profile", &format!("{} → {name} (new)", p.name)),
-            Slot::Full => {
-                warnings.push(format!("Profile “{}” wasn't brought over: there can be at most {MOST_PROFILES} profiles.", p.name));
-                skipped += entries_in(&p.data);
-                add_sample(&mut samples, "Skipped profile", &p.name);
-                continue;
-            }
-        }
-
-        // Add-ons are the account's, so one URL from any profile is added once. The URL can hold a key: never shown.
-        if let Some(v) = p.data.get("addons") {
-            if let Some(list) = v.as_array() {
-                for a in list {
-                    if a["enabled"] == false {
-                        skipped += 1;
-                        continue;
-                    }
-                    let url = a["url"].as_str().map(str::trim).unwrap_or("");
-                    let usable = (url.starts_with("http://") || url.starts_with("https://"))
-                        && url.len() <= 2048
-                        && !url.contains(|c: char| c.is_whitespace() || c.is_control());
-                    if !usable {
-                        skipped += 1;
-                        push_once(&mut warnings, "An add-on in the backup had no usable address and was skipped.");
-                        continue;
-                    }
-                    if addon_urls.insert(url.to_string()) {
-                        if addons.len() < MOST_ADDONS {
-                            addons.push(url.to_string());
-                            let name = words(a["name"].as_str().unwrap_or(""), 120);
-                            add_sample(&mut samples, "Add-on", if name.is_empty() { "Add-on" } else { &name });
-                        } else {
-                            addon_urls.remove(url);
-                            skipped += 1;
-                            push_once(&mut warnings, "The backup had more add-ons than zedTV keeps; the extras were skipped.");
-                        }
-                    }
-                }
-            } else if !v.is_null() {
-                skipped += 1;
-                push_once(&mut warnings, "The backup's add-on list wasn't readable and was skipped.");
-            }
-        }
+        let name = cut(&p.name);
+        let key = name.to_lowercase();
 
         let mut rows: Vec<Row> = Vec::new();
+        let (mut p_saved, mut p_watched, mut p_progress) = (0u32, 0u32, 0u32);
 
         if let Some(v) = p.data.get("progress") {
             match v.as_array() {
@@ -248,11 +205,11 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
                         let meta = meta_of(show, &item, e, false);
                         let row = row_of(&mut rows, show, &item, at, &mut total_rows)?;
                         // Two progress rows for one episode (or an old backup): the newer one stands.
-                        if !row.has_progress || t > row.t {
-                            (row.p, row.d, row.t, row.has_progress) = (p, d, t, true);
+                        if !row.has_progress || t > row.progress_t {
+                            (row.p, row.d, row.progress_t, row.has_progress) = (p, d, t, true);
                         }
                         absorb_meta(&mut row.meta, &meta);
-                        progress += 1;
+                        p_progress += 1;
                     }
                 }
             }
@@ -275,11 +232,9 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
                         let meta = meta_of(show, &item, e, false);
                         let row = row_of(&mut rows, show, &item, at, &mut total_rows)?;
                         row.watched = true;
-                        if t > row.t {
-                            row.t = t;
-                        }
+                        row.other_t = row.other_t.max(t);
                         absorb_meta(&mut row.meta, &meta);
-                        watched += 1;
+                        p_watched += 1;
                     }
                 }
             }
@@ -302,50 +257,105 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
                         let meta = meta_of(show, &item, e, true);
                         let row = row_of(&mut rows, show, &item, at, &mut total_rows)?;
                         row.saved = true;
-                        if t > row.t {
-                            row.t = t;
-                        }
+                        row.other_t = row.other_t.max(t);
                         absorb_meta(&mut row.meta, &meta);
-                        saved += 1;
+                        p_saved += 1;
                     }
                 }
             }
         }
 
-        let mut items: Vec<Value> = Vec::with_capacity(rows.len());
-        for r in &rows {
-            if !r.saved && !r.watched && !r.has_progress {
-                continue;
-            }
-            let title = r.meta["name"].as_str().unwrap_or("");
-            let what = if r.saved { "Library" } else if r.watched { "Watched" } else { "Progress" };
-            if !title.is_empty() {
-                add_sample(&mut samples, what, title);
-            }
-            items.push(json!({
-                "show": r.show, "item": r.item, "at": r.at.map(|(s, e)| json!([s, e])),
-                "p": r.p, "d": r.d, "t": r.t, "saved": r.saved, "watched": r.watched, "meta": r.meta,
-            }));
-        }
-        if !items.is_empty() {
-            // Two backup profiles that land on the same zedTV profile join one entry.
-            let same = profiles.iter_mut().find(|p| match &slot {
-                Slot::Here(id) => p["profile"].as_str() == Some(id.as_str()),
-                Slot::New(name) => p["new"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)),
-                Slot::Full => false,
+        let has_items = rows.iter().any(|r| r.saved || r.watched || r.has_progress);
+        // A profile with no rows takes no slot: its add-ons still belong to the account, but nothing would create it.
+        let slot = if !has_items {
+            None
+        } else {
+            let chosen = overrides.get(&key).and_then(|id| here.iter().any(|(i, _)| i == id).then(|| id.to_string()));
+            let existing = chosen.or_else(|| {
+                here.iter().find(|(_, n)| !cut(n).is_empty() && cut(n).to_lowercase() == key).map(|(i, _)| i.clone())
             });
-            if let Some(entry) = same {
-                match entry["items"].as_array_mut() {
-                    Some(list) => list.extend(items),
-                    None => entry["items"] = json!(items),
+            Some(if let Some(id) = existing {
+                Slot::Here(id)
+            } else if let Some((_, name)) = made.iter().find(|(k, _)| *k == key) {
+                Slot::New(name.clone())
+            } else if here.len() + made.len() < MOST_PROFILES {
+                made.push((key.clone(), name.clone()));
+                Slot::New(name)
+            } else {
+                Slot::Full
+            })
+        };
+        if let Some(Slot::Full) = &slot {
+            warnings.push(format!("Profile “{name}” wasn't brought over: there can be at most {MOST_PROFILES} profiles."));
+            skipped = skipped.saturating_add(entries_in(&p.data));
+            add_sample(&mut samples, "Skipped profile", &name);
+            continue;
+        }
+        match &slot {
+            Some(Slot::Here(id)) => {
+                let label = here.iter().find(|(i, _)| i == id).map(|(_, n)| if n.is_empty() { id.clone() } else { n.clone() }).unwrap_or_else(|| id.clone());
+                add_sample(&mut samples, "Profile", &format!("{name} → {label}"));
+            }
+            Some(Slot::New(new)) => add_sample(&mut samples, "Profile", &format!("{name} → {new} (new)")),
+            _ => {}
+        }
+
+        // Add-ons are the account's, so one URL from any profile is added once. The URL can hold a key: never shown.
+        if let Some(v) = p.data.get("addons") {
+            if let Some(list) = v.as_array() {
+                for a in list {
+                    if a["enabled"] == false {
+                        skipped += 1;
+                        continue;
+                    }
+                    let url = a["url"].as_str().map(str::trim).unwrap_or("");
+                    let usable = (url.starts_with("http://") || url.starts_with("https://"))
+                        && url.len() <= 2048
+                        && !url.contains(|c: char| c.is_whitespace() || c.is_control());
+                    if !usable {
+                        skipped += 1;
+                        push_once(&mut warnings, "An add-on in the backup had no usable address and was skipped.");
+                        continue;
+                    }
+                    if addon_urls.insert(url.to_string()) {
+                        if addons.len() < MOST_ADDONS {
+                            addons.push(url.to_string());
+                            let title = words(a["name"].as_str().unwrap_or(""), 120);
+                            add_sample(&mut samples, "Add-on", if title.is_empty() { "Add-on" } else { &title });
+                        } else {
+                            addon_urls.remove(url);
+                            skipped += 1;
+                            push_once(&mut warnings, "The backup had more add-ons than zedTV keeps; the extras were skipped.");
+                        }
+                    }
+                }
+            } else if !v.is_null() {
+                skipped += 1;
+                push_once(&mut warnings, "The backup's add-on list wasn't readable and was skipped.");
+            }
+        }
+
+        if let Some(slot) = slot {
+            saved = saved.saturating_add(p_saved);
+            watched = watched.saturating_add(p_watched);
+            progress = progress.saturating_add(p_progress);
+            for r in &rows {
+                if !r.saved && !r.watched && !r.has_progress {
+                    continue;
+                }
+                let title = r.meta["name"].as_str().unwrap_or("");
+                let what = if r.saved { "Library" } else if r.watched { "Watched" } else { "Progress" };
+                if !title.is_empty() {
+                    add_sample(&mut samples, what, title);
+                }
+            }
+            // Two backup profiles that land on the same zedTV profile share one entry, one row per title or episode.
+            if let Some((_, into)) = planned.iter_mut().find(|(s, _)| same_slot(s, &slot)) {
+                for r in rows {
+                    fold_row(into, r);
                 }
             } else {
-                let (profile, new) = match &slot {
-                    Slot::Here(id) => (json!(id), Value::Null),
-                    Slot::New(name) => (Value::Null, json!(name)),
-                    Slot::Full => (Value::Null, Value::Null),
-                };
-                profiles.push(json!({ "profile": profile, "new": new, "items": items }));
+                planned.push((slot, rows));
             }
         }
 
@@ -394,12 +404,52 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
         }
     }
 
+    let mut profiles: Vec<Value> = Vec::new();
+    for (slot, rows) in planned {
+        let items: Vec<Value> = rows
+            .iter()
+            .filter(|r| r.saved || r.watched || r.has_progress)
+            .map(|r| json!({
+                "show": r.show, "item": r.item, "at": r.at.map(|(s, e)| json!([s, e])),
+                "p": r.p, "d": r.d, "t": if r.has_progress { r.progress_t } else { r.other_t },
+                "saved": r.saved, "watched": r.watched, "meta": r.meta,
+            }))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let (profile, new) = match slot {
+            Slot::Here(id) => (json!(id), Value::Null),
+            Slot::New(name) => (Value::Null, json!(name)),
+            Slot::Full => (Value::Null, Value::Null),
+        };
+        profiles.push(json!({ "profile": profile, "new": new, "items": items }));
+    }
+
     let apply = !addons.is_empty() || !profiles.is_empty();
     let summary = json!({
         "addons": addons.len(), "playlists": 0, "saved": saved, "watched": watched,
         "progress": progress, "secrets": secrets, "skipped": skipped,
     });
     Ok(Mapped { addons, profiles, summary, warnings, samples, apply })
+}
+
+/// Folds a row from another backup profile that maps to the same zedTV profile: flags add, progress keeps the newer.
+fn fold_row(into: &mut Vec<Row>, r: Row) {
+    if let Some(old) = into.iter_mut().find(|o| o.show == r.show && o.item == r.item && o.at == r.at) {
+        old.saved |= r.saved;
+        old.watched |= r.watched;
+        old.other_t = old.other_t.max(r.other_t);
+        if r.has_progress && (!old.has_progress || r.progress_t > old.progress_t) {
+            old.p = r.p;
+            old.d = r.d;
+            old.progress_t = r.progress_t;
+            old.has_progress = true;
+        }
+        absorb_meta(&mut old.meta, &r.meta);
+    } else {
+        into.push(r);
+    }
 }
 
 /// A row's identity from a progress, watched or library entry: (show, external id, season:episode).
@@ -651,7 +701,7 @@ mod tests {
         })).collect();
         let backup = parse(&backup(Value::Array(profiles))).unwrap();
         let got = map(&backup, &here, &json!({}), false).unwrap();
-        let planned = got.profiles.as_array().unwrap();
+        let planned = &got.profiles;
         assert_eq!(planned.len(), 2, "matched, and one new profile that the later same-name profile joins; overflow skipped");
         assert_eq!(planned[0]["profile"].as_str(), Some("id3"));
         assert_eq!(planned[1]["profile"], Value::Null);
@@ -677,9 +727,9 @@ mod tests {
                 { "content_id": "tt0111161", "content_type": "movie", "title": "The Shawshank Redemption", "watched_at": 50 }
             ]
         } }]));
-        let backup = parse(&bytes).unwrap();
+        let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new())];
-        let got = map(&backup, &here, &json!({}), false).unwrap();
+        let got = map(&read, &here, &json!({}), false).unwrap();
         let items = got.profiles[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "the library, watched and progress rows for one film are one row");
         assert_eq!((items[0]["p"].as_i64(), items[0]["t"].as_i64()), (Some(20), Some(200)));
@@ -694,46 +744,112 @@ mod tests {
     }
 
     #[test]
-    fn partial_apply_keeps_existing_and_running_it_again_adds_nothing() {
-        // What J6's apply does with a planned row: add what is missing, never overwrite, and only take newer progress.
-        fn apply_rows(held: &mut BTreeMap<String, Value>, rows: &[Value]) -> (usize, usize) {
-            let (mut added, mut unchanged) = (0, 0);
-            for r in rows {
-                let key = format!("p:main|ext|{}|{}|{}", if r["show"] == true { "show" } else { "movie" }, r["item"].as_str().unwrap(), r["at"].as_array().map(|a| format!("{}:{}", a[0], a[1])).unwrap_or_default());
-                if let Some(old) = held.get_mut(&key) {
-                    unchanged += 1;
-                    let (saved, watched) = (old["saved"] == true || r["saved"] == true, old["watched"] == true || r["watched"] == true);
-                    old["saved"] = json!(saved);
-                    old["watched"] = json!(watched);
-                    if r["t"].as_i64().unwrap_or(0) > old["t"].as_i64().unwrap_or(0) && r["p"].as_i64().unwrap_or(0) > 0 {
-                        old["p"] = r["p"].clone();
-                        old["t"] = r["t"].clone();
-                    }
-                } else {
-                    added += 1;
-                    held.insert(key, r.clone());
-                }
-            }
-            (added, unchanged)
+    fn watched_and_library_times_do_not_make_old_progress_newer() {
+        let bytes = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
+            "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 600000, "duration": 6000000, "last_watched": 1700000000000 }],
+            "watched": [{ "content_id": "tt0111161", "content_type": "movie", "title": "The Shawshank Redemption", "watched_at": 1760000000000 }],
+            "library": [{ "content_id": "tt0111161", "content_type": "movie", "name": "The Shawshank Redemption", "added_at": 1750000000000 }]
+        } }]));
+        let read = parse(&bytes).unwrap();
+        let here = [("main".to_string(), String::new())];
+        let got = map(&read, &here, &json!({}), false).unwrap();
+        let items = got.profiles[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["t"].as_i64(), Some(1700000000000), "progress keeps last_watched even when saved or watched later");
+        assert_eq!(items[0]["p"].as_i64(), Some(600000));
+        assert_eq!((items[0]["saved"].as_bool(), items[0]["watched"].as_bool()), (Some(true), Some(true)));
+        // A row that never had progress still takes the library's or watched item's time.
+        let bytes = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
+            "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1760000000000 }],
+            "library": [{ "content_id": "tt0068646", "content_type": "movie", "name": "The Godfather", "added_at": 1750000000000 }]
+        } }]));
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        assert_eq!(got.profiles[0]["items"][0]["t"].as_i64(), Some(1760000000000));
+    }
+
+    #[test]
+    fn an_empty_profile_takes_no_slot_before_one_with_history() {
+        let mut here: Vec<(String, String)> = vec![("main".into(), String::new())];
+        for n in 1..=6 {
+            here.push((format!("id{n}"), format!("A{n}")));
         }
-        let backup = parse(&sample_bytes()).unwrap();
+        assert_eq!(here.len(), 7);
+        let bytes = backup(json!([
+            { "profile": { "profile_index": 1, "name": "Spare" }, "data": {
+                "addons": [{ "url": "https://spare.example/manifest.json", "name": "Spare add-on", "enabled": true }],
+                "progress": []
+            } },
+            { "profile": { "profile_index": 2, "name": "Kids" }, "data": {
+                "progress": [{ "content_id": "tt1", "content_type": "movie", "position": 5, "duration": 50, "last_watched": 100 }]
+            } }
+        ]));
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        assert_eq!(got.profiles.len(), 1, "Spare has no rows so no profile is planned; Kids still fits in the eighth slot");
+        assert_eq!(got.profiles[0]["new"].as_str(), Some("Kids"));
+        assert_eq!(got.summary["progress"], 1);
+        assert!(got.addons.iter().any(|a| a.contains("spare.example")), "Spare's add-on is account-wide and still imported");
+        assert!(!got.samples.iter().any(|s| s["what"] == "Profile" && s["name"].as_str().is_some_and(|n| n.starts_with("Spare →"))), "{:?}", got.samples);
+        assert!(!got.warnings.iter().any(|w| w.contains("Kids")), "{:?}", got.warnings);
+    }
+
+    #[test]
+    fn names_are_cut_to_twenty_four_like_profiles_here() {
+        let existing = "The Living Room Televisi";
+        assert_eq!(existing.chars().count(), 24);
+        let here = [("main".to_string(), String::new()), ("p1".to_string(), existing.to_string())];
+        let long_new = "A Very Long Profile Name Indeed X";
+        let bytes = backup(json!([
+            { "profile": { "profile_index": 1, "name": "The Living Room Television" }, "data": {
+                "progress": [{ "content_id": "tt1", "content_type": "movie", "position": 1, "duration": 2, "last_watched": 1 }]
+            } },
+            { "profile": { "profile_index": 2, "name": long_new }, "data": {
+                "progress": [{ "content_id": "tt2", "content_type": "movie", "position": 1, "duration": 2, "last_watched": 1 }]
+            } }
+        ]));
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        assert_eq!(got.profiles.len(), 2);
+        assert_eq!(got.profiles[0]["profile"].as_str(), Some("p1"), "the longer backup name matches the stored 24-character profile");
+        assert_eq!(got.profiles[1]["new"].as_str(), Some("A Very Long Profile Name"), "a new profile's planned name is cut to 24");
+        assert!(got.profiles[1]["new"].as_str().unwrap().chars().count() <= 24);
+    }
+
+    #[test]
+    fn the_same_backup_plans_the_same_rows_and_joined_profiles_share_one_entry() {
+        let bytes = backup(json!([
+            { "profile": { "profile_index": 1, "name": "Sam" }, "data": {
+                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 100000, "duration": 6000000, "last_watched": 1700000000000 }],
+                "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1700000001000 }],
+                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "added_at": 1700000002000 }]
+            } },
+            { "profile": { "profile_index": 2, "name": "sam" }, "data": {
+                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 200000, "duration": 6000000, "last_watched": 1710000000000 }],
+                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "poster": "https://img.example/bb.jpg", "added_at": 1700000009000 }]
+            } }
+        ]));
+        let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new()), ("sam".to_string(), "Sam".to_string())];
-        let got = map(&backup, &here, &json!({}), false).unwrap();
-        let rows = got.profiles[0]["items"].as_array().unwrap();
-        let mut held: BTreeMap<String, Value> = BTreeMap::new();
-        held.insert("p:main|ext|movie|tt0111161|".into(), json!({ "p": 999, "d": 1000, "t": 1800000000000, "saved": true, "watched": false }));
-        let (added, unchanged) = apply_rows(&mut held, rows);
-        assert_eq!((added, unchanged), (2, 1), "existing film stays; the other two are added");
-        assert_eq!(held["p:main|ext|movie|tt0111161|"]["p"], 999, "older progress never overwrites newer");
-        assert_eq!(held["p:main|ext|movie|tt0111161|"]["saved"], true, "flags are added, not replaced");
-        // One record fails to save (say the account refused it): what was already there and the others stay.
-        let kept = held.clone();
-        let mut partially = held.clone();
-        partially.remove("p:main|ext|movie|tt0068646|");
-        assert!(kept.contains_key("p:main|ext|movie|tt0068646|"), "the failed record is retried on the next run");
-        // Running the same plan again changes nothing.
-        let (added_again, unchanged_again) = apply_rows(&mut held, rows);
-        assert_eq!((added_again, unchanged_again), (0, 3));
-        assert_eq!(held, kept);
+        let one = map(&read, &here, &json!({}), false).unwrap();
+        let two = map(&read, &here, &json!({}), false).unwrap();
+        assert_eq!(one.profiles, two.profiles, "planning the same backup twice gives the same rows");
+        assert_eq!(one.summary, two.summary);
+        assert_eq!(one.warnings, two.warnings);
+        assert_eq!(one.samples, two.samples);
+        assert_eq!(one.profiles.len(), 1, "both backup profiles join this account's Sam");
+        let items = one.profiles[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "one row per title or episode even when two backup profiles both have it");
+        let film = items.iter().find(|i| i["item"] == "tt0111161").unwrap();
+        assert_eq!((film["p"].as_i64(), film["t"].as_i64()), (Some(200000), Some(1710000000000)), "the newer progress across joined profiles wins");
+        let show = items.iter().find(|i| i["item"] == "tt0903747").unwrap();
+        assert_eq!(show["meta"]["poster"].as_str(), Some("https://img.example/bb.jpg"));
+        assert_eq!(show["meta"]["name"].as_str(), Some("Breaking Bad"));
+        // No key appears twice among the planned rows.
+        let mut keys: Vec<(bool, String, Option<(i64, i64)>)> = items.iter().map(|i| {
+            let at = i["at"].as_array().map(|a| (a[0].as_i64().unwrap(), a[1].as_i64().unwrap()));
+            (i["show"].as_bool().unwrap(), i["item"].as_str().unwrap().to_string(), at)
+        }).collect();
+        let before = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), before);
     }
 }
