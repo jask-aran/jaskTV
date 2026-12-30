@@ -21,6 +21,9 @@ const CHAT_MOST: usize = 500;
 /// How many chat messages a member may send in one window, and how long that window is.
 const CHAT_BURST: usize = 5;
 const CHAT_WINDOW_MS: i64 = 5_000;
+/// How many other control messages a member may send in one window, so availability and playback can't flood a queue.
+const ACT_BURST: usize = 16;
+const ACT_WINDOW_MS: i64 = 5_000;
 /// Off by more than this, the follower seeks; from the lower figure up to it, it trims speed; below, it runs at 1.0.
 const JUMP_OVER_MS: i64 = 1_500;
 const SPEED_OVER_MS: i64 = 120;
@@ -229,6 +232,8 @@ struct Slot {
     left_at: Option<i64>,
     /// When they last sent chat, to hold them to five in five seconds. The text itself is never kept.
     chat: VecDeque<i64>,
+    /// Times of recent availability, reaction and playback messages, to keep each member to a burst.
+    acts: VecDeque<i64>,
 }
 
 pub struct Room {
@@ -252,7 +257,7 @@ impl Room {
         Room {
             id: id.into(),
             code: code.into(),
-            members: vec![Slot { member: host, left_at: None, chat: VecDeque::new() }],
+            members: vec![Slot { member: host, left_at: None, chat: VecDeque::new(), acts: VecDeque::new() }],
             playback,
             host_only: false,
             sharing: Sharing::default(),
@@ -318,6 +323,7 @@ impl Room {
             member: Member { id: id.into(), name: name.into(), host: false, here: true, has: Has::Looking, device: device.into() },
             left_at: None,
             chat: VecDeque::new(),
+            acts: VecDeque::new(),
         });
         self.seq += 1;
         Ok(())
@@ -342,6 +348,16 @@ impl Room {
         };
         let host = self.members[pos].member.host;
         let name = self.members[pos].member.name.clone();
+        if matches!(up, Up::Has(_) | Up::React { .. } | Up::Play { .. } | Up::Jump { .. }) {
+            let slot = &mut self.members[pos];
+            while slot.acts.front().is_some_and(|t| now.saturating_sub(*t) >= ACT_WINDOW_MS) {
+                slot.acts.pop_front();
+            }
+            if slot.acts.len() >= ACT_BURST {
+                return vec![(To::One(from.into()), Down::No { why: No::Bad })];
+            }
+            slot.acts.push_back(now);
+        }
         match up {
             Up::Hello { .. } => vec![(To::One(from.into()), Down::No { why: No::Bad })],
             Up::Ping { n } => vec![(To::One(from.into()), Down::Pong { n, host_ms: now })],
@@ -1552,5 +1568,20 @@ mod tests {
         r.set_sharing(true, 4_000_000, true);
         r.end();
         assert!(!r.view().sharing.on, "the room ending clears it");
+    }
+
+    #[test]
+    fn a_members_control_messages_are_rate_limited_without_blocking_pings() {
+        let mut r = room();
+        hello(&mut r, "a", "Ann", 0);
+        r.host_plays(media("A film"), true, 0, 0);
+        for i in 0..ACT_BURST {
+            let has = if i % 2 == 0 { Has::Own } else { Has::OtherVersion };
+            assert!(matches!(r.take("a", Up::Has(has), 1_000), [(To::All, Down::View(_))]), "message {i} is allowed");
+        }
+        assert_eq!(r.take("a", Up::Has(Has::Own), 1_000), [(To::One("a".into()), Down::No { why: No::Bad })], "the burst is full");
+        assert_eq!(r.take("a", Up::React { what: "heart".into() }, 1_000), [(To::One("a".into()), Down::No { why: No::Bad })], "reactions share the burst");
+        assert!(matches!(r.take("a", Up::Ping { n: 1 }, 1_000), [(To::One(_), Down::Pong { .. })]), "pings still keep the clock");
+        assert!(matches!(r.take("a", Up::Has(Has::Own), 1_000 + ACT_WINDOW_MS), [(To::All, Down::View(_))]), "the window frees the burst");
     }
 }

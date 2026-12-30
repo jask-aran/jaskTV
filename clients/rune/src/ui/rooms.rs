@@ -102,7 +102,14 @@ fn room_body(s: &State, tv: bool) -> Vec<El> {
         }
         Stage::Failed => {
             let words = snap.error.unwrap_or_else(|| "Couldn't join the room.".into());
+            let code = snap.code.clone();
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
+            if !code.is_empty() {
+                out.push(pill("room-retry", "Try again", &icons::REMOTE, true, move |s, tx| {
+                    s.pair_code_edit = rune::TextEdit::new(&code);
+                    rooms::join_room(s, tx);
+                }));
+            }
             out.push(pill("room-leave", "Close", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
         }
         Stage::Ended => {
