@@ -839,7 +839,10 @@ impl Read for Growing {
             if !self.done {
                 if self.checked.elapsed() >= Duration::from_millis(100) {
                     self.checked = Instant::now();
-                    let still = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active)
+                    // Plain read: this is a reader, and a damaged or busy marker must not be renamed away from the recorder.
+                    let still = std::fs::read(&self.active)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Vec<ActiveEntry>>(&bytes).ok())
                         .is_some_and(|list| list.iter().any(|e| e.job == self.job));
                     if !still {
                         self.done = true;
@@ -1930,6 +1933,36 @@ mod tests {
         assert!(!file.exists(), "the file was kept");
         let text = v.to_string();
         assert!(!text.contains("Show.ts") && !text.contains(dir.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_reader_leaves_a_damaged_active_marker_for_the_recorder() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp("grow-bad-marker");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, vec![0x47u8; 188]).unwrap();
+        let job_id = format!("grow-bad-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        std::fs::write(&ap, b"{broken").unwrap();
+        let mut reader = Growing::open(&path, 0, &job_id).unwrap();
+        let mut buf = [0u8; 256];
+        assert_eq!(reader.read(&mut buf).unwrap(), 188);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0, "the damaged marker ended the stream");
+        let kept = std::fs::read(&ap).ok();
+        let mut bad = ap.as_os_str().to_owned();
+        bad.push(".bad");
+        let _ = std::fs::remove_file(PathBuf::from(bad));
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = crate::link::write_kept(&ap, &old);
+        }
+        assert_eq!(kept.as_deref(), Some(&b"{broken"[..]), "the reader renamed or changed the damaged marker");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
