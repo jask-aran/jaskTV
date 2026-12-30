@@ -2612,8 +2612,8 @@ pub(crate) fn profile_face(name: &str, colour: usize, size: f32) -> El {
     }
 }
 
-/// Who is watching, and the way to the account. On a phone and a TV it is the way to Settings too, in the place the
-/// gear had, and goes by its key.
+/// Who is watching, and the way to the account. Its gold ring is Premium's. On a phone and a TV it is the way to Settings
+/// too, in the place the gear had, and goes by its key.
 fn account_button(s: &State, size: f32) -> El {
     let face = match s.profile().filter(|p| !p.name.is_empty() || s.profiles.len() > 1) {
         Some(p) => profile_face(&p.name, p.colour, size - 12.0),
@@ -2624,7 +2624,8 @@ fn account_button(s: &State, size: f32) -> El {
     let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), &if compact() { String::new() } else { shortcuts::hint(help, shortcuts::Do::Account) }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
     // On a computer Settings has a line of its own, which says it.
-    button.children((!desktop_layout() && s.updates.newer().is_some()).then(|| update_dot().pin(None, Some(1.0), Some(1.0), None)))
+    let button = button.children((!desktop_layout() && s.updates.newer().is_some()).then(|| update_dot().pin(None, Some(1.0), Some(1.0), None)));
+    if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
 }
 
 /// There's a newer version (Settings, About).
@@ -2673,7 +2674,8 @@ fn account_menu(s: &State) -> El {
     let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
     out.child(line("account-page".into()).h(if tv { 48.0 } else { 54.0 }).on_press(to_page)
         .child(el().size(30.0, 30.0).center().child(icon(if desktop_layout() { &icons::GEAR } else { &PERSON }, 18.0).color(c(0xC8C8C8))))
-        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate())))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate()))
+        .children(s.premium().then(|| premium_pill(10.0))))
 }
 
 fn profile_form(s: &State, e: &ProfileEdit) -> El {
@@ -2876,6 +2878,14 @@ fn bars(s: &State, w: f32, root: El) -> El {
                 .child(tabs).child(el().w(search_w).shrink().child(search_field(s, search_w)))
                 .child(el().grow(1.0)).child(buttons))
     }
+}
+
+const PREMIUM: u32 = 0xF2C265;
+
+/// The same in words, on the account's page and in its menu.
+fn premium_pill(text: f32) -> El {
+    row().key("premium-pill").h(text + 9.0).px(text * 0.75).gap(text * 0.35).radius((text + 9.0) / 2.0).items_center().fill(c(PREMIUM))
+        .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label("Premium", text, 700.0, c(0x1A1406)))
 }
 
 /// Open details when metadata exists, or resume the unmatched provider item directly.

@@ -102,16 +102,16 @@ mod tests {
         assert_eq!([shows(None, true), shows(Some(false), true), shows(Some(true), false)], [[false; 3]; 3]);
     }
 
-    /// An old saved Premium mark is ignored: no pill and no word about Premium shows in the account menu.
+    /// Premium's mark: from the start by what was last known, gone when signed out or ended.
     #[test]
-    fn an_old_premium_mark_is_not_shown_anywhere() {
+    fn premium_shows_while_the_account_has_it() {
+        let shows = |premium: bool, account: Option<&str>| runtime(|s| {
+            s.prefs.premium = premium;
+            s.account = account.map(|a| Account { account: a.into(), ..Default::default() });
+        }).state.premium();
+        assert_eq!([shows(true, None), shows(true, Some("signed_in")), shows(true, Some("standalone")), shows(false, Some("signed_in"))], [true, true, false, false]);
         let rt = runtime(|s| (s.prefs.premium, s.account_open) = (true, true));
-        assert!(rt.presented("account-page").is_some() && rt.presented("premium-pill").is_none());
-        let words = rt.elements().iter().any(|e| {
-            let texts = [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref(), e.help.as_deref()];
-            texts.into_iter().flatten().any(|t| t.to_ascii_lowercase().contains("premium"))
-        });
-        assert!(!words, "no word about Premium is shown");
+        assert!(rt.presented("premium-pill").is_some());
     }
 
     /// Who watches here, in the account menu, and one of them being named.

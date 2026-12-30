@@ -3927,12 +3927,22 @@ impl State {
             if s.account_devices_asked != asked { return; }
             // A server from before this answers with an error: the page does without the list.
             match r {
-                Ok(v) if v["devices"].is_array() => s.account_devices = Some(v),
+                Ok(v) if v["devices"].is_array() => {
+                    s.set_premium(v["plan"]["active"] == true);
+                    s.account_devices = Some(v);
+                }
                 Ok(_) => s.account_devices = None,
                 Err(_) => {}
             }
         });
     }
+
+    fn set_premium(&mut self, has: bool) {
+        if self.prefs.premium != has { self.prefs.premium = has; self.save_prefs_checked(); }
+    }
+
+    /// Whether to show Premium's mark: the account's word, or what it last said until it's known to be signed in.
+    pub(crate) fn premium(&self) -> bool { self.prefs.premium && (self.account.is_none() || self.in_account()) }
 
     /// Signs another device out of the account.
     pub(crate) fn remove_account_device(&mut self, id: String) {
@@ -3989,6 +3999,7 @@ impl State {
             s.account = None;
             s.account_devices = None;
             s.account_devices_asked += 1;
+            s.set_premium(false);
             s.account_sync_until = 0.0;
             s.approve_pending = None;
             s.join_showing = None;
@@ -4978,7 +4989,7 @@ impl State {
             let auto_approve = auto_approve_staged(was_in_account, s.in_account(), &s.approve_code_edit.text, s.approve_pending.is_some());
             if auto_approve { s.approve_pair_check(); }
             if s.dest == Dest::Settings && s.in_account() && !was_in_account { s.approve_code_edit = TextEdit::new(""); s.account_note = None; }
-            // At the start too: the account's devices are shown on its page.
+            // At the start too: whether it has Premium is shown on every page.
             if s.in_account() && !was_in_account { s.load_account_devices(); }
             if joined || s.server_due == 0.0 { s.check_servers(); }
             if s.pending_open_url.is_some() { s.consume_pending_open_url(tx); }
