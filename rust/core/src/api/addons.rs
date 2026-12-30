@@ -1,12 +1,12 @@
-//! Stremio add-ons: small web services the user pasted the address of. Asked for a film or an episode by its IMDb
-//! id, one answers with the streams it has, and they join a title's other copies in Sources.
+//! Stremio add-ons: small web services the user pasted the address of. Their manifests say what they offer: streams
+//! (they join a title's other copies in Sources), catalogs, pages and subtitles. Every request is built here.
 //!
 //!  - GET  /api/addons: the add-ons, by name and host. Never the address: it often holds the user's own keys.
 //!  - POST /api/addons/add {"address"}: any form of it people copy (https://, stremio://, its /configure page).
 //!  - POST /api/addons/remove {"id"}
 //!
 //! They are kept in the account's "stremioAddons" setting ([{manifestUrl, name}]), which the Android app and the
-//! server's panel read and write too.
+//! server's panel read and write too. Manifest and resource answers live in memory only: address queries can hold keys.
 //!
 //! A stream's link can stop working after some hours, so it is never kept. Its media key says which stream it was
 //! and the add-on is asked again: `add|<add-on>|movie:<tmdb>|<pick>` or `add|<add-on>|show:<tmdb>:<s>:<e>|<pick>`. The
@@ -35,6 +35,10 @@ const KEPT: Duration = Duration::from_secs(600);
 const KEPT_EMPTY: Duration = Duration::from_secs(60);
 /// How long one that didn't answer is left alone.
 const LEFT_ALONE: Duration = Duration::from_secs(20);
+/// How long a manifest or catalog answer may take: a page is waiting for it.
+const QUICK: Duration = Duration::from_secs(4);
+/// How many manifest and resource answers are kept before old ones are swept.
+const CACHED: usize = 400;
 pub(super) const ANY: &str = "any";
 /// The account's setting for the largest file picked without being asked for, in GB for a film; an episode's is half.
 const LARGEST: &str = "stremioLargestGb";
@@ -100,6 +104,40 @@ pub(super) struct Addon {
     base: String,
     query: String,
     manifest: String,
+}
+
+/// One entry of a manifest's `resources`: just its name, or its name with the types and id prefixes it takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ManifestResource {
+    Short(String),
+    Full { name: String, types: Vec<String>, prefixes: Vec<String> },
+}
+
+impl ManifestResource {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            ManifestResource::Short(name) | ManifestResource::Full { name, .. } => name,
+        }
+    }
+}
+
+/// One catalog a manifest offers.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Catalog {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub extra: Vec<Value>,
+}
+
+/// What an add-on's manifest says it offers. Malformed entries are left out; a manifest with nothing usable is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Manifest {
+    pub name: String,
+    pub resources: Vec<ManifestResource>,
+    pub catalogs: Vec<Catalog>,
+    pub types: Vec<String>,
+    pub prefixes: Vec<String>,
 }
 
 /// One stream an add-on has.
@@ -332,13 +370,15 @@ fn read_list(setting: &Value) -> Vec<Addon> {
     }).collect()
 }
 
-/// An add-on's answer to one address. Errors never say the address: it can hold the user's keys.
-fn ask(url: &str) -> Result<Value, String> {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(12)).user_agent("jaskTV").build()
-    });
-    let reply = match agent.get(url).call() {
+/// The account setting's shape, which the Android app and the server's panel read and write too.
+fn setting_rows(addons: &[Addon]) -> Value {
+    json!(addons.iter().map(|a| json!({ "manifestUrl": a.manifest, "name": a.name })).collect::<Vec<_>>())
+}
+
+/// The answer at one address, read the same way for streams, manifests and resources.
+/// Errors never say the address: it can hold the user's keys.
+fn reply(ask: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
+    let reply = match ask {
         Ok(r) => r,
         // "I have nothing for that", as some say it.
         Err(ureq::Error::Status(404, _)) => return Ok(Value::Null),
@@ -351,17 +391,117 @@ fn ask(url: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|_| "its answer isn’t an add-on’s".to_string())
 }
 
-/// The name of the add-on a manifest describes, when it is one that has streams.
-fn named(manifest: &Value) -> Result<String, String> {
+fn ask(url: &str) -> Result<Value, String> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(12)).user_agent("jaskTV").build()
+    });
+    reply(agent.get(url).call())
+}
+
+/// A manifest or catalog answer, with the short time a page can wait for it.
+fn ask_quick(url: &str, wait: Duration) -> Result<Value, String> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(QUICK).user_agent("jaskTV").build());
+    reply(agent.get(url).timeout(wait).call())
+}
+
+/// The strings of one array field, trimmed and without the empty ones.
+fn texts(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect()
+}
+
+fn read_resources(manifest: &Value) -> Vec<ManifestResource> {
+    manifest["resources"].as_array().into_iter().flatten().filter_map(|r| {
+        if let Some(name) = r.as_str().map(str::trim).filter(|n| !n.is_empty()) {
+            return Some(ManifestResource::Short(name.to_string()));
+        }
+        let name = r["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
+        Some(ManifestResource::Full { name: name.to_string(), types: texts(&r["types"]), prefixes: texts(&r["idPrefixes"]) })
+    }).collect()
+}
+
+/// Whether it offers anything zedTV uses: catalogs, pages, subtitles or streams.
+fn useful(r: &ManifestResource) -> bool {
+    matches!(r.name(), "catalog" | "meta" | "stream" | "subtitles")
+}
+
+/// A manifest as structured data. Malformed manifests are refused with a sentence that never holds the address.
+fn parse_manifest(manifest: &Value) -> Result<Manifest, String> {
     let name = manifest["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
-    let (Some(name), Some(_)) = (name, manifest["id"].as_str()) else {
+    let id = manifest["id"].as_str().map(str::trim).filter(|i| !i.is_empty());
+    let (Some(name), Some(_)) = (name, id) else {
         return Err("There’s no Stremio add-on at that address.".into());
     };
-    let streams = manifest["resources"].as_array().into_iter().flatten().any(|r| r == "stream" || r["name"] == "stream");
-    if !streams {
-        return Err(format!("{name} has no streams, only lists or subtitles, so there’s nothing from it to play."));
+    let resources = read_resources(manifest);
+    if !resources.iter().any(useful) {
+        return Err(format!("{name} has no lists, pages, subtitles or streams, so there’s nothing in it to use."));
     }
-    Ok(name.to_string())
+    let catalogs = manifest["catalogs"].as_array().into_iter().flatten().filter_map(|c| {
+        let kind = c["type"].as_str()?.trim();
+        let id = c["id"].as_str()?.trim();
+        if kind.is_empty() || id.is_empty() {
+            return None;
+        }
+        let name = c["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(id).to_string();
+        Some(Catalog { kind: kind.to_string(), id: id.to_string(), name, extra: c["extra"].as_array().cloned().unwrap_or_default() })
+    }).collect();
+    Ok(Manifest {
+        name: name.to_string(),
+        resources,
+        catalogs,
+        types: texts(&manifest["types"]),
+        prefixes: texts(&manifest["idPrefixes"]),
+    })
+}
+
+/// The name of the add-on a manifest describes, when it is one that has something to use.
+fn named(manifest: &Value) -> Result<String, String> {
+    parse_manifest(manifest).map(|m| m.name)
+}
+
+/// Where a resource of one type and id is asked for, with its extra arguments as the path segment Stremio uses.
+fn resource_url(a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> String {
+    let mut url = format!("{}/{res}/{kind}/{id}", a.base);
+    if !extra.is_empty() {
+        let args: Vec<String> = extra.iter().map(|(k, v)| format!("{}={}", crate::search::enc(k), crate::search::enc(v))).collect();
+        url.push('/');
+        url.push_str(&args.join("&"));
+    }
+    url.push_str(".json");
+    url.push_str(&a.query);
+    url
+}
+
+/// One cached answer, asked for again only when its time is up. A 404 is empty, not a failure; the cache is in RAM.
+fn cached(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, url: &str, fetch: impl FnOnce() -> Result<Value, String>)
+    -> Result<Value, String> {
+    let lives = |got: &Result<Value, String>| match got {
+        Ok(v) if v.is_null() => KEPT_EMPTY,
+        Ok(_) => KEPT,
+        Err(_) => LEFT_ALONE,
+    };
+    {
+        let mut all = cache.lock().unwrap();
+        if let Some((at, got)) = all.get(url) {
+            if at.elapsed() < lives(got) {
+                return got.clone();
+            }
+            all.remove(url);
+        }
+        if all.len() > CACHED {
+            all.retain(|_, (at, got)| at.elapsed() < lives(got));
+            if all.len() > CACHED {
+                let mut times: Vec<Instant> = all.values().map(|(at, _)| *at).collect();
+                times.sort_unstable();
+                let oldest = times[times.len() - CACHED * 3 / 4];
+                all.retain(|_, (at, _)| *at >= oldest);
+            }
+        }
+    }
+    let got = fetch();
+    cache.lock().unwrap().insert(url.to_string(), (Instant::now(), got.clone()));
+    got
 }
 
 /// What an add-on's answer has that can be played, each with a pick of its own.
@@ -622,13 +762,32 @@ struct Given {
 /// One key's, so that a second to ask waits for the first's answer.
 type Slot = Arc<Mutex<Option<Given>>>;
 
-#[derive(Default)]
 pub(super) struct Addons {
     kept: Mutex<Kept>,
     given: Mutex<HashMap<String, Slot>>,
     /// How copies did, by their own keys, and since when.
     did: Mutex<HashMap<String, (i64, Did)>>,
+    /// Manifest answers by address, failures included: a broken add-on is not asked on every page.
+    manifests: Mutex<HashMap<String, (Instant, Result<Value, String>)>>,
+    /// Catalog, page and subtitle answers, likewise. Never written to disk: addresses can hold keys.
+    resources: Mutex<HashMap<String, (Instant, Result<Value, String>)>>,
+    /// How long a quick answer may take.
+    wait: Duration,
     file: Option<PathBuf>,
+}
+
+impl Default for Addons {
+    fn default() -> Self {
+        Addons {
+            kept: Mutex::new(HashMap::new()),
+            given: Mutex::new(HashMap::new()),
+            did: Mutex::new(HashMap::new()),
+            manifests: Mutex::new(HashMap::new()),
+            resources: Mutex::new(HashMap::new()),
+            wait: QUICK,
+            file: None,
+        }
+    }
 }
 
 /// What the add-ons have of one film or episode.
@@ -642,6 +801,69 @@ pub(super) struct Found {
 }
 
 impl Addons {
+    /// The manifest at an address, fetched within the short wait and kept for its time.
+    fn manifest_answer(&self, url: &str) -> Result<Value, String> {
+        let wait = self.wait;
+        cached(&self.manifests, url, || ask_quick(url, wait))
+    }
+
+    /// What an add-on's manifest says it offers.
+    pub(super) fn manifest_json(&self, a: &Addon) -> Result<Manifest, String> {
+        self.manifest_answer(&a.manifest).and_then(|v| parse_manifest(&v))
+    }
+
+    /// One resource's answer: catalogs, pages and subtitles. A 404 is empty; failures never say the address.
+    pub(super) fn resource_json(&self, _core: &Core, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
+        self.resource_at(a, res, kind, id, extra)
+    }
+
+    fn resource_at(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
+        let url = resource_url(a, res, kind, id, extra);
+        let wait = self.wait;
+        cached(&self.resources, &url, || ask_quick(&url, wait))
+    }
+
+    /// Every installed add-on whose manifest can be read, in the order they were added.
+    pub(super) fn manifests(&self, core: &Core) -> Vec<(Addon, Manifest)> {
+        self.manifests_of(list(core))
+    }
+
+    fn manifests_of(&self, addons: Vec<Addon>) -> Vec<(Addon, Manifest)> {
+        addons.into_iter().filter_map(|a| match self.manifest_json(&a) {
+            Ok(m) => Some((a, m)),
+            Err(why) => {
+                eprintln!("api: add-on {}: {why}", a.name);
+                None
+            }
+        }).collect()
+    }
+
+    /// Adds any add-on whose manifest offers something to use, keeping the account's list and sharing it.
+    pub(super) fn add_any(&self, core: &Core, address: &str) -> Result<(), String> {
+        let mut addons = list(core);
+        self.apply(&mut addons, "add", &json!({ "address": address }))?;
+        core.link.put_and_share("st", SETTING, setting_rows(&addons), |r| core.lan.share(r))
+    }
+
+    /// Adds, replaces or removes one add-on in a list read from the account setting.
+    fn apply(&self, addons: &mut Vec<Addon>, action: &str, v: &Value) -> Result<(), String> {
+        match action {
+            "add" => {
+                let manifest = address(v["address"].as_str().unwrap_or(""))?;
+                let answer = self.manifest_answer(&manifest).map_err(|e| format!("Couldn’t add that add-on: {e}."))?;
+                let addon = Addon::new(&manifest, &named(&answer)?).ok_or("That address can’t be used.")?;
+                addons.retain(|a| a.id != addon.id);
+                addons.push(addon);
+                Ok(())
+            }
+            "remove" => {
+                addons.retain(|a| v["id"] != a.id.as_str());
+                Ok(())
+            }
+            _ => Err("unknown action".into()),
+        }
+    }
+
     /// With what is remembered in `dir`.
     pub(super) fn at(dir: &std::path::Path) -> Self {
         let file = dir.join("addon-copies.json");
@@ -732,7 +954,7 @@ impl Addons {
                         return known.clone().ok_or_else(String::new);
                     }
                     let kind = if show { "series" } else { "movie" };
-                    self::ask(&format!("{}/stream/{kind}/{id}.json{}", a.base, a.query)).map(|v| Arc::new(read_streams(&v)))
+                    self::ask(&resource_url(a, "stream", kind, &id, &[])).map(|v| Arc::new(read_streams(&v)))
                 })
             }).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
@@ -938,19 +1160,8 @@ impl Addons {
         }
         let done: Result<(), String> = (|| {
             let mut addons = list(core);
-            match action {
-                "add" => {
-                    let manifest = address(v["address"].as_str().unwrap_or(""))?;
-                    let answer = ask(&manifest).map_err(|e| format!("Couldn’t add that add-on: {e}."))?;
-                    let addon = Addon::new(&manifest, &named(&answer)?).ok_or("That address can’t be used.")?;
-                    addons.retain(|a| a.id != addon.id);
-                    addons.push(addon);
-                }
-                "remove" => addons.retain(|a| v["id"] != a.id.as_str()),
-                _ => return Err("unknown action".into()),
-            }
-            let rows: Vec<Value> = addons.iter().map(|a| json!({ "manifestUrl": a.manifest, "name": a.name })).collect();
-            core.link.put_and_share("st", SETTING, json!(rows), |r| core.lan.share(r))
+            self.apply(&mut addons, action, &v)?;
+            core.link.put_and_share("st", SETTING, setting_rows(&addons), |r| core.lan.share(r))
         })();
         match done {
             Ok(()) => (200, self.status(core)),

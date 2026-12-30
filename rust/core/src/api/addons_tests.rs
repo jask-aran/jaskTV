@@ -26,12 +26,39 @@ fn the_android_apps_list_is_read_and_shows_no_address() {
 }
 
 #[test]
-fn only_an_addon_with_streams_is_taken() {
-    assert_eq!(named(&json!({ "id": "x", "name": " Good ", "resources": ["catalog", "stream"] })).as_deref(), Ok("Good"));
-    assert_eq!(named(&json!({ "id": "x", "name": "Good", "resources": [{ "name": "stream", "types": ["movie"] }] })).as_deref(), Ok("Good"));
-    assert!(named(&json!({ "id": "x", "name": "Lists", "resources": ["catalog", "meta"] })).unwrap_err().contains("Lists has no streams"));
-    assert!(named(&json!({ "hello": 1 })).is_err());
-    assert!(named(&Value::Null).is_err());
+fn an_addon_is_taken_for_whatever_it_offers() {
+    let good = |resources: Value| named(&json!({ "id": "x", "name": " Good ", "resources": resources }));
+    for res in [json!("catalog"), json!("meta"), json!("subtitles"), json!("stream"),
+        json!({ "name": "catalog", "types": ["movie"] }), json!({ "name": "subtitles", "types": ["series"] })] {
+        assert_eq!(good(res.clone()).as_deref(), Ok("Good"), "{res}");
+    }
+    assert_eq!(good(json!(["catalog", "stream"])).as_deref(), Ok("Good"));
+    for none in [json!({ "id": "x", "name": "Lists", "resources": ["addon_catalog"] }), json!({ "id": "x", "name": "Lists", "resources": [] }),
+        json!({ "id": "x", "name": "Lists" }), json!({ "id": "x", "name": "Lists", "resources": [5] }), json!({ "hello": 1 }), Value::Null] {
+        assert!(named(&none).is_err(), "{none}");
+    }
+    let why = named(&json!({ "id": "x", "name": "Lists", "resources": ["catalog_meta"] })).unwrap_err();
+    assert!(why.contains("Lists") && why.contains("nothing in it to use"), "{why}");
+}
+
+#[test]
+fn a_manifest_is_read_whole_and_stream_answers_are_unchanged() {
+    let m = parse_manifest(&json!({
+        "id": "x", "name": " Streams ", "types": ["movie", "series"], "idPrefixes": ["tt"],
+        "resources": ["catalog", { "name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt"] }],
+        "catalogs": [{ "type": "movie", "id": " top ", "name": " Top picks ", "extra": [{ "name": "genre", "options": ["Action"] }] },
+            { "type": "", "id": "bad" }, { "type": "series", "id": "" }, "nonsense"]
+    })).unwrap();
+    assert_eq!(m, Manifest {
+        name: "Streams".into(),
+        resources: vec![ManifestResource::Short("catalog".into()),
+            ManifestResource::Full { name: "stream".into(), types: vec!["movie".into(), "series".into()], prefixes: vec!["tt".into()] }],
+        catalogs: vec![Catalog { kind: "movie".into(), id: "top".into(), name: "Top picks".into(),
+            extra: vec![json!({ "name": "genre", "options": ["Action"] })] }],
+        types: vec!["movie".into(), "series".into()],
+        prefixes: vec!["tt".into()],
+    });
+    assert_eq!(read_streams(&answer("a")).len(), 4, "streams are read as before");
 }
 
 fn answer(link: &str) -> Value {
@@ -313,4 +340,160 @@ fn seasons_are_asked_for_twenty_at_a_time() {
     assert!(asks[0].starts_with("append_to_response=season/1,season/2,") && asks[0].ends_with(",season/20"));
     assert_eq!(asks[1], "append_to_response=season/21");
     assert!(season_asks(&Value::Null).1.is_empty());
+}
+
+/// A server that answers each request with what `reply` says and remembers the paths it was asked for.
+fn serve(reply: impl Fn(&str) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for r in server.incoming_requests() {
+            let url = r.url().to_string();
+            log.lock().unwrap().push(url.clone());
+            let (status, body) = reply(&url);
+            let _ = r.respond(tiny_http::Response::from_string(body).with_status_code(status));
+        }
+    });
+    (base, asked)
+}
+
+#[test]
+fn resource_addresses_encode_their_extra_arguments() {
+    let a = Addon::new("https://a.example/keys=1|x/manifest.json?t=1", "A").unwrap();
+    assert_eq!(resource_url(&a, "catalog", "movie", "top", &[("genre", "Sci-Fi & Fantasy"), ("skip", "100")]),
+        "https://a.example/keys=1|x/catalog/movie/top/genre=Sci-Fi%20%26%20Fantasy&skip=100.json?t=1");
+    assert_eq!(resource_url(&a, "meta", "series", "tt77", &[]), "https://a.example/keys=1|x/meta/series/tt77.json?t=1");
+    assert_eq!(resource_url(&a, "subtitles", "movie", "tt77", &[("videoHash", "abc123"), ("videoSize", "12345")]),
+        "https://a.example/keys=1|x/subtitles/movie/tt77/videoHash=abc123&videoSize=12345.json?t=1");
+    assert_eq!(resource_url(&a, "catalog", "movie", "top", &[("search", "café")]),
+        "https://a.example/keys=1|x/catalog/movie/top/search=caf%C3%A9.json?t=1");
+}
+
+#[test]
+fn a_manifest_is_fetched_once_and_a_broken_one_is_left_out() {
+    let (base, asked) = serve(|url| match url {
+        "/good/manifest.json" => (200, json!({ "id": "g", "name": "Good", "resources": ["catalog"],
+            "catalogs": [{ "type": "movie", "id": "top" }] }).to_string()),
+        _ => (200, "not json".to_string()),
+    });
+    let addons = Addons::default();
+    let good = Addon::new(&format!("{base}/good/manifest.json"), "Old").unwrap();
+    let bad = Addon::new(&format!("{base}/bad/manifest.json"), "Bad").unwrap();
+    let first = addons.manifest_json(&good).unwrap();
+    assert_eq!(first.name, "Good");
+    assert_eq!(first.catalogs, vec![Catalog { kind: "movie".into(), id: "top".into(), name: "top".into(), extra: vec![] }]);
+    assert_eq!(addons.manifest_json(&good).unwrap(), first);
+    let listed = addons.manifests_of(vec![good.clone(), bad.clone()]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.id, good.id);
+    assert_eq!(listed[0].1, first);
+    assert!(addons.manifest_json(&bad).is_err());
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/good/manifest.json").count(), 1, "the cache answers the second ask");
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/bad/manifest.json").count(), 1, "a failure is kept too");
+}
+
+#[test]
+fn a_missing_answer_is_empty_and_failures_are_remembered() {
+    let (base, asked) = serve(|url| match url {
+        "/one/catalog/movie/gone.json" => (404, String::new()),
+        "/one/manifest.json" => (200, "not json".to_string()),
+        "/two/manifest.json" => (500, String::new()),
+        _ => (200, json!({ "metas": [] }).to_string()),
+    });
+    let addons = Addons::default();
+    let one = Addon::new(&format!("{base}/one/manifest.json"), "One").unwrap();
+    let two = Addon::new(&format!("{base}/two/manifest.json"), "Two").unwrap();
+    assert_eq!(addons.resource_at(&one, "catalog", "movie", "gone", &[]), Ok::<Value, String>(Value::Null), "a 404 is an empty answer");
+    assert_eq!(addons.resource_at(&one, "catalog", "movie", "gone", &[]), Ok::<Value, String>(Value::Null));
+    assert!(addons.manifest_json(&one).unwrap_err().contains("isn’t an add-on’s"));
+    assert!(addons.manifest_json(&one).is_err());
+    let err = addons.manifest_json(&two).unwrap_err();
+    assert!(err.contains("error 500"), "{err}");
+    assert!(addons.manifest_json(&two).is_err());
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/one/catalog/movie/gone.json").count(), 1, "the empty answer is kept");
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/one/manifest.json").count(), 1, "a malformed one is kept too");
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/two/manifest.json").count(), 1, "and a failed one");
+    assert_eq!(asked.len(), 3);
+}
+
+#[test]
+fn a_slow_manifest_gives_up_at_the_short_wait_and_is_remembered() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for r in server.incoming_requests() {
+            *count.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = r.respond(tiny_http::Response::from_string("{}"));
+        }
+    });
+    let addons = Addons { wait: Duration::from_millis(80), ..Default::default() };
+    let a = Addon::new(&format!("{base}/slow/manifest.json"), "Slow").unwrap();
+    assert_eq!(addons.manifest_json(&a).unwrap_err().as_str(), "it didn’t answer");
+    assert_eq!(addons.manifest_json(&a).unwrap_err().as_str(), "it didn’t answer");
+    assert_eq!(*asked.lock().unwrap(), 1, "its failure is remembered");
+}
+
+#[test]
+fn errors_never_show_the_address_or_its_keys() {
+    let (base, _) = serve(|url| if url.contains("/bad/") { (200, "not json".to_string()) } else { (500, String::new()) });
+    let addons = Addons::default();
+    let secret = format!("{base}/secret-key-123/manifest.json?token=topsecret");
+    let a = Addon::new(&secret, "A").unwrap();
+    let err = addons.manifest_json(&a).unwrap_err();
+    assert!(err.contains("error 500") && !err.contains("topsecret") && !err.contains("secret-key-123") && !err.contains(base.as_str()), "{err}");
+    let b = Addon::new(&format!("{base}/bad/secret-key-456/manifest.json?token=hidden"), "B").unwrap();
+    let err = addons.manifest_json(&b).unwrap_err();
+    assert!(err.contains("isn’t an add-on’s") && !err.contains("hidden") && !err.contains("secret-key-456") && !err.contains(base.as_str()), "{err}");
+    let err = addons.resource_at(&a, "stream", "movie", "tt1", &[]).unwrap_err();
+    assert!(!err.contains("topsecret") && !err.contains("secret-key-123") && !err.contains(base.as_str()), "{err}");
+    let mut list = Vec::new();
+    let err = addons.apply(&mut list, "add", &json!({ "address": secret })).unwrap_err();
+    assert!(list.is_empty() && err.contains("Couldn’t add that add-on") && !err.contains("topsecret") && !err.contains(base.as_str()), "{err}");
+    let err = address("ftp://user:secret@a.example/manifest.json").unwrap_err();
+    assert!(!err.contains("secret"), "{err}");
+}
+
+#[test]
+fn adding_and_removing_addons_keeps_the_old_setting_shape() {
+    let (base, asked) = serve(|url| match url {
+        "/one/manifest.json?k=1" => (200, json!({ "id": "one", "name": "One", "resources": ["catalog"],
+            "catalogs": [{ "type": "movie", "id": "top", "name": "Top" }] }).to_string()),
+        "/two/manifest.json" => (200, json!({ "id": "two", "name": "Two", "resources": [{ "name": "subtitles", "types": ["movie"] }] }).to_string()),
+        "/none/manifest.json" => (200, json!({ "id": "none", "name": "None", "resources": ["addon_catalog"] }).to_string()),
+        _ => (404, String::new()),
+    });
+    let addons = Addons::default();
+    let mut list = Vec::new();
+    let act = |list: &mut Vec<Addon>, action: &str, body: Value| addons.apply(list, action, &body);
+    act(&mut list, "add", json!({ "address": format!("{base}/one/configure?k=1") })).unwrap();
+    act(&mut list, "add", json!({ "address": format!("{base}/two/manifest.json") })).unwrap();
+    let err = act(&mut list, "add", json!({ "address": format!("{base}/none/manifest.json") })).unwrap_err();
+    assert!(err.contains("nothing in it to use"), "{err}");
+    assert_eq!(list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+    act(&mut list, "add", json!({ "address": format!("{base}/two/manifest.json") })).unwrap();
+    assert_eq!(list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"], "adding the same add-on replaces it");
+    let rows = setting_rows(&list);
+    assert_eq!(rows, json!([
+        { "manifestUrl": format!("{base}/one/manifest.json?k=1"), "name": "One" },
+        { "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two" }
+    ]));
+    for row in rows.as_array().unwrap() {
+        let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["manifestUrl", "name"], "only the old fields");
+    }
+    let again = read_list(&rows);
+    assert_eq!(again.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), "the old shape reads back");
+    act(&mut list, "remove", json!({ "id": again[0].id.as_str() })).unwrap();
+    assert_eq!(setting_rows(&list), json!([{ "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two" }]));
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/one/manifest.json?k=1").count(), 1);
+    assert_eq!(asked.iter().filter(|p| p.as_str() == "/two/manifest.json").count(), 1, "the cached manifest answers a re-add");
 }
