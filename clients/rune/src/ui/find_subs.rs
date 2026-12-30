@@ -352,7 +352,7 @@ fn addon_rows(s: &State, p: &Play) -> Option<Vec<El>> {
         let on = p.found.on.as_ref().is_some_and(|t| t.meta.file == 0 && t.meta.name == o.name && t.meta.language == o.language);
         let under = [o.addon.clone(), found_subs::language(&o.language)];
         let shown = if o.name.is_empty() { found_subs::language(&o.language) } else { o.name.clone() };
-        out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press(move |s: &mut State| s.get_addon_offer(&of, &id)));
+        out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press({ let of = of.clone(); move |s: &mut State| s.get_addon_offer(&of, &id)));
     }
     if fetching.is_some() {
         out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label("Fetching…", lines_size(), 500.0, white(0.8))));

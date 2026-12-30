@@ -4,6 +4,7 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 mod small;
+mod addons;
 mod find_subs;
 mod subs;
 pub(crate) mod manage;
