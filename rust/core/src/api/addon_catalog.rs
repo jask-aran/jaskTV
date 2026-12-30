@@ -1,19 +1,22 @@
 //! Add-on catalog rows and local titles' metadata.
 //!
-//! Home and the Movies and Shows pages add each enabled catalog row as a shelf: `addon:<add-on>:<catalog>`, with cards
-//! made from the catalog's preview metadata. A card's `tmdb` is the stable local id (`ExtTitles`), so opening it takes
-//! the same title and sources routes as any other title. Opening a title fills in its metadata from an add-on that
-//! declares `meta` for it, then from Cinemeta by its IMDb id, and keeps the catalog's preview labels when neither
-//! answers. No TMDB key or TMDB request is used here. Add-on answers, failures included, are cached by `Addons`.
+//! Home and the Movies and Shows pages add each enabled catalog row as a shelf: `addon:<add-on>:<kind>:<catalog>`, with
+//! cards made from the catalog's preview metadata. A card's `tmdb` is the stable local id (`ExtTitles`), so opening it
+//! takes the same title and sources routes as any other title. Opening a title fills in its metadata from an add-on
+//! that declares `meta` for it, then from Cinemeta by its IMDb id, and keeps the catalog's preview labels when neither
+//! answers. No TMDB key or TMDB request is used here. A page's previews are stored in one batch write and capped.
+//! Add-on answers, failures included, are cached by `Addons`. Catalogs that require an extra argument are skipped.
 //!
 //!  - GET  /api/addons: the add-ons and their catalog rows, with whether each row is on (`addonRows` setting).
-//!  - POST /api/addons/rows {"addon", "catalog", "on"}: saves one row's choice in the account's settings.
+//!  - POST /api/addons/rows {"addon", "kind", "catalog", "on"}: saves one row's choice in the account's settings.
+//!
+//! Row choices and shelf ids include the kind, because add-ons commonly use one catalog id for films and shows.
 //!
 //! An add-on's address can hold a key, so nothing here puts it in a shelf, a card or an error.
 
 use super::addons::Addons;
 use super::*;
-use super::addons::{each_in_parallel, Addon, Manifest, ManifestResource};
+use super::addons::{each_in_parallel, Addon, Catalog, Manifest, ManifestResource};
 use super::ext_titles::{local_id, ExtTitle, ExtTitles};
 use std::io::Read;
 
@@ -56,14 +59,22 @@ fn kind_word(show: bool) -> &'static str {
     if show { "series" } else { "movie" }
 }
 
-/// The account's row choices: `{"<add-on>:<catalog>": true|false}`. Rows not named in it are shown.
+/// The account's row choices: `{"<add-on>:<kind>:<catalog>": true|false}`. Rows not named in it are shown.
 fn row_setting(link: &crate::link::Link) -> Value {
     link.synced(|s| s.settings.get(ROWS).cloned()).unwrap_or(Value::Null)
 }
 
-fn row_on(setting: &Value, addon: &str, catalog: &str) -> bool {
-    let key = format!("{addon}:{catalog}");
-    setting.get(key.as_str()).and_then(Value::as_bool).unwrap_or(true)
+fn row_key(addon: &str, kind: &str, catalog: &str) -> String {
+    format!("{addon}:{kind}:{catalog}")
+}
+
+fn row_on(setting: &Value, addon: &str, kind: &str, catalog: &str) -> bool {
+    setting.get(row_key(addon, kind, catalog).as_str()).and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// A catalog that needs an extra argument (search, genre, lastWatched) can't be shown as a plain row.
+fn needs_extra(c: &Catalog) -> bool {
+    c.extra.iter().any(|e| e.get("isRequired").and_then(Value::as_bool) == Some(true))
 }
 
 /// The same bounds `ExtTitles::put` puts on an external id (ext_titles.rs `check_item`).
@@ -120,42 +131,28 @@ fn bare_card(show: bool, local: i64, item: &str, meta: &Value) -> Value {
     })
 }
 
-/// One catalog entry as a card: its local id is made from its external id and the catalog preview is stored if
-/// nothing is known for that title yet (imported or loaded metadata is never replaced by a preview).
-fn preview_card(titles: &ExtTitles, show: bool, meta: &Value) -> Option<Value> {
-    if !meta.is_object() {
-        return None;
-    }
+/// A catalog entry's item and local id, when it names a title of this kind.
+fn preview_meta(show: bool, meta: &Value) -> Option<(String, i64)> {
+    if !meta.is_object() { return None; }
     let item = meta.get("id")?.as_str()?.trim();
-    if !valid_item(item) {
-        return None;
-    }
+    if !valid_item(item) { return None; }
     if let Some(t) = meta.get("type").filter(|v| !v.is_null()) {
-        if t.as_str() != Some(kind_word(show)) {
-            return None;
-        }
+        if t.as_str() != Some(kind_word(show)) { return None; }
     }
-    let local = local_id(show, item);
-    match titles.matches_title(show, local, item) {
-        Some(true) => return card_of(titles, show, local),
-        Some(false) => return None,
-        None => {}
-    }
-    match titles.put(show, item, meta.clone()) {
-        Ok(_) => card_of(titles, show, local),
-        Err(_) => match titles.matches_title(show, local, item) {
-            Some(true) => card_of(titles, show, local),
-            Some(false) => None,
-            None => Some(bare_card(show, local, item, meta)),
-        },
-    }
+    Some((item.to_string(), local_id(show, item)))
+}
+
+/// One card waiting for its page's preview batch: already built, or its preview stored at this batch index.
+enum Draft {
+    Ready(Value),
+    Batch { at: usize, local: i64, item: String, bare: Value },
 }
 
 fn catalogs_from(all: &[(String, Manifest)], setting: &Value) -> Vec<AddonCatalog> {
     let mut out = Vec::new();
     for (addon, m) in all {
         for c in &m.catalogs {
-            if !matches!(c.kind.as_str(), "movie" | "series") {
+            if !matches!(c.kind.as_str(), "movie" | "series") || needs_extra(c) {
                 continue;
             }
             if out.len() >= MOST_CATALOGS {
@@ -166,14 +163,14 @@ fn catalogs_from(all: &[(String, Manifest)], setting: &Value) -> Vec<AddonCatalo
                 id: c.id.clone(),
                 name: c.name.clone(),
                 kind: c.kind.clone(),
-                on: row_on(setting, addon, &c.id),
+                on: row_on(setting, addon, &c.kind, &c.id),
             });
         }
     }
     out
 }
 
-fn row_choice(body: &Value) -> Result<(String, String, bool), String> {
+fn row_choice(body: &Value) -> Result<(String, String, String, bool), String> {
     let part = |key: &str, most: usize, no_colon: bool| -> Option<String> {
         let text = body[key].as_str()?.trim();
         let ok = !text.is_empty() && text.len() <= most && !text.chars().any(|c| c.is_control() || (no_colon && c == ':'));
@@ -181,20 +178,25 @@ fn row_choice(body: &Value) -> Result<(String, String, bool), String> {
     };
     let addon = part("addon", 64, true).ok_or("Choose an add-on.")?;
     let catalog = part("catalog", 200, false).ok_or("Choose a catalog.")?;
+    let kind = match body["kind"].as_str() {
+        Some("movie") => "movie",
+        Some("series") => "series",
+        _ => return Err("Choose a catalog kind.".into()),
+    };
     let on = body["on"].as_bool().ok_or("Say whether the row is shown.")?;
-    Ok((addon, catalog, on))
+    Ok((addon, kind.to_string(), catalog, on))
 }
 
 static ROW_EDIT: Mutex<()> = Mutex::new(());
 
 /// Saves one choice under the lock, so two toggles at once keep each other's rows.
-fn set_row_in(link: &crate::link::Link, addon: &str, catalog: &str, on: bool, share: impl FnOnce(&jasktv_engine::records::WireRecord)) -> Result<(), String> {
+fn set_row_in(link: &crate::link::Link, addon: &str, kind: &str, catalog: &str, on: bool, share: impl FnOnce(&jasktv_engine::records::WireRecord)) -> Result<(), String> {
     let _one = ROW_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = match link.synced(|s| s.settings.get(ROWS).cloned()) {
         Some(Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
-    map.insert(format!("{addon}:{catalog}"), Value::Bool(on));
+    map.insert(row_key(addon, kind, catalog), Value::Bool(on));
     link.put_and_share("st", ROWS, Value::Object(map), share)
 }
 
@@ -353,10 +355,10 @@ impl Addons {
                 if jobs.len() >= MOST_ROWS {
                     break;
                 }
-                if c.kind != kind || !row_on(setting, addon_id, &c.id) {
+                if c.kind != kind || needs_extra(c) || !row_on(setting, addon_id, &c.kind, &c.id) {
                     continue;
                 }
-                if !seen.insert(format!("{addon_id}:{}", c.id)) {
+                if !seen.insert(format!("{addon_id}:{kind}:{}", c.id)) {
                     continue;
                 }
                 jobs.push((item, addon_id.as_str(), addon_name.as_str(), c.id.as_str(), c.name.as_str()));
@@ -372,30 +374,73 @@ impl Addons {
             let (item, _, _, catalog_id, _) = *job;
             ask(item, "catalog", kind, catalog_id, &[])
         });
-        let mut out = Vec::new();
+        struct Row { addon_id: String, addon_name: String, catalog_id: String, catalog_name: String, drafts: Vec<Draft> }
+        let mut rows: Vec<Row> = Vec::new();
+        let mut batch: Vec<(bool, String, Value)> = Vec::new();
         for ((_, addon_id, addon_name, catalog_id, catalog_name), answer) in jobs.into_iter().zip(answers) {
             let Ok(v) = answer else { continue };
             if v.is_null() {
                 continue;
             }
             let Some(metas) = v["metas"].as_array() else { continue };
-            let mut items: Vec<Value> = Vec::new();
+            let mut drafts: Vec<Draft> = Vec::new();
             let mut seen_cards: HashSet<i64> = HashSet::new();
             for meta in metas {
-                if items.len() >= MOST_CARDS {
+                if drafts.len() >= MOST_CARDS {
                     break;
                 }
-                let Some(card) = preview_card(titles, show, meta) else { continue };
-                if !seen_cards.insert(card["tmdb"].as_i64().unwrap_or(0)) {
-                    continue;
+                let Some((item, local)) = preview_meta(show, meta) else { continue };
+                match titles.matches_title(show, local, &item) {
+                    Some(true) => {
+                        if let Some(card) = card_of(titles, show, local) {
+                            if seen_cards.insert(local) { drafts.push(Draft::Ready(card)); }
+                        }
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
                 }
-                items.push(card);
+                if !seen_cards.insert(local) { continue; }
+                let at = batch.len();
+                let bare = bare_card(show, local, &item, meta);
+                batch.push((show, item.clone(), meta.clone()));
+                drafts.push(Draft::Batch { at, local, item, bare });
+            }
+            if drafts.is_empty() {
+                continue;
+            }
+            rows.push(Row {
+                addon_id: addon_id.to_string(), addon_name: addon_name.to_string(),
+                catalog_id: catalog_id.to_string(), catalog_name: catalog_name.to_string(), drafts,
+            });
+        }
+        let results = titles.put_previews(batch);
+        let mut out = Vec::new();
+        for row in rows {
+            let Row { addon_id, addon_name, catalog_id, catalog_name, drafts } = row;
+            let mut items: Vec<Value> = Vec::new();
+            for draft in drafts {
+                let card = match draft {
+                    Draft::Ready(card) => Some(card),
+                    Draft::Batch { at, local, item, bare } => {
+                        if results.get(at).is_some_and(|r| r.is_ok()) {
+                            card_of(titles, show, local).or(Some(bare))
+                        } else {
+                            match titles.matches_title(show, local, &item) {
+                                Some(true) => card_of(titles, show, local),
+                                Some(false) => None,
+                                None => Some(bare),
+                            }
+                        }
+                    }
+                };
+                if let Some(card) = card { items.push(card); }
             }
             if items.is_empty() {
                 continue;
             }
             out.push(json!({
-                "id": format!("addon:{addon_id}:{catalog_id}"),
+                "id": format!("addon:{addon_id}:{kind}:{catalog_id}"),
                 "title": format!("{addon_name} · {catalog_name}"),
                 "style": "posters",
                 "items": items,
@@ -413,8 +458,8 @@ impl Addons {
 
     /// Saves one row's on/off choice in the account's "addonRows" setting and shares that record.
     pub(super) fn set_row(&self, core: &Core, body: &Value) -> Result<(), String> {
-        let (addon, catalog, on) = row_choice(body)?;
-        set_row_in(&core.link, &addon, &catalog, on, |r| core.lan.share(r))
+        let (addon, kind, catalog, on) = row_choice(body)?;
+        set_row_in(&core.link, &addon, &kind, &catalog, on, |r| core.lan.share(r))
     }
 
     /// Resolves a local title's metadata for its page: an add-on's `meta` first, then Cinemeta by IMDb id, then what
@@ -542,7 +587,7 @@ mod tests {
             ("a".to_string(), "a".to_string(), "Alpha".to_string(), a),
             ("b".to_string(), "b".to_string(), "Beta".to_string(), b),
         ];
-        let setting = json!({ "a:off": false, "b:drama": true });
+        let setting = json!({ "a:movie:off": false, "b:series:drama": true });
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = asked.clone();
         let ask = move |who: &String, res: &str, kind: &str, id: &str, _extra: &[(&str, &str)]| -> Result<Value, String> {
@@ -550,11 +595,11 @@ mod tests {
             Ok(json!({ "metas": [meta(&format!("{who}:{id}"), kind, "A Title")] }))
         };
         let movies = addons.rows_from(all.clone(), &setting, false, &titles, &ask);
-        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:top"], "a movie row is only a movie catalog that is on");
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:top"], "a movie row is only a movie catalog that is on");
         assert_eq!((movies[0]["title"].as_str(), movies[0]["style"].as_str()), (Some("Alpha · Top films"), Some("posters")));
         assert_eq!(*asked.lock().unwrap(), ["a|catalog|movie|top"]);
         let shows = addons.rows_from(all.clone(), &setting, true, &titles, &ask);
-        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:shows", "addon:b:drama"]);
+        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:shows", "addon:b:series:drama"]);
         assert_eq!(shows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Alpha · Shows", "Beta · Drama"]);
         let asked = asked.lock().unwrap().clone();
         assert!(asked.contains(&"a|catalog|series|shows".to_string()) && asked.contains(&"b|catalog|series|drama".to_string()));
@@ -609,12 +654,12 @@ mod tests {
         assert!(!items.iter().any(|c| c["title"] == "Wrong kind" || c["title"] == "Long" || c["title"] == "Empty"));
         // The slow add-on's row stays first, and reversing the add-ons reverses the rows.
         let both = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
-        assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:first:top", "addon:second:two"]);
+        assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:first:movie:top", "addon:second:movie:two"]);
         assert_eq!(both[1]["items"][0]["title"], "Second Film");
         let mut reversed = all.clone();
         reversed.reverse();
         let movies = addons.rows_from(reversed, &Value::Null, false, &titles, &ask);
-        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:second:two", "addon:first:top"]);
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:second:movie:two", "addon:first:movie:top"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -748,7 +793,7 @@ mod tests {
         } };
         let rows = addons.rows_from(all, &Value::Null, false, &titles, ask);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], "addon:good:ok");
+        assert_eq!(rows[0]["id"], "addon:good:movie:ok");
         assert_eq!(rows[0]["items"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -759,29 +804,172 @@ mod tests {
         let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
         let titles = ExtTitles::at(&d);
         let addons = Addons::default();
-        set_row_in(&link, "a", "top", false, |_| {}).unwrap();
-        assert_eq!(row_setting(&link), json!({ "a:top": false }));
-        set_row_in(&link, "a", "more", true, |_| {}).unwrap();
-        set_row_in(&link, "a", "off", false, |_| {}).unwrap();
-        assert_eq!(row_setting(&link), json!({ "a:top": false, "a:more": true, "a:off": false }));
-        set_row_in(&link, "a", "top", true, |_| {}).unwrap();
+        set_row_in(&link, "a", "movie", "top", false, |_| {}).unwrap();
+        assert_eq!(row_setting(&link), json!({ "a:movie:top": false }));
+        set_row_in(&link, "a", "movie", "more", true, |_| {}).unwrap();
+        set_row_in(&link, "a", "movie", "off", false, |_| {}).unwrap();
+        assert_eq!(row_setting(&link), json!({ "a:movie:top": false, "a:movie:more": true, "a:movie:off": false }));
+        set_row_in(&link, "a", "movie", "top", true, |_| {}).unwrap();
         let setting = row_setting(&link);
-        assert_eq!(setting, json!({ "a:top": true, "a:more": true, "a:off": false }));
+        assert_eq!(setting, json!({ "a:movie:top": true, "a:movie:more": true, "a:movie:off": false }));
         let m = manifest(vec![catalog("movie", "top", "Top"), catalog("movie", "more", "More"), catalog("movie", "off", "Off")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &setting, false, &titles,
             |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] })));
-        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:top", "addon:a:more"]);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:top", "addon:a:movie:more"]);
         for (body, want) in [
-            (json!({ "catalog": "top", "on": true }), "Choose an add-on."),
-            (json!({ "addon": "a", "on": true }), "Choose a catalog."),
-            (json!({ "addon": "a", "catalog": "top" }), "Say whether the row is shown."),
-            (json!({ "addon": "a:b", "catalog": "top", "on": true }), "Choose an add-on."),
-            (json!({ "addon": "secret-token", "catalog": "c".repeat(300), "on": true }), "Choose a catalog."),
+            (json!({ "catalog": "top", "kind": "movie", "on": true }), "Choose an add-on."),
+            (json!({ "addon": "a", "kind": "movie", "on": true }), "Choose a catalog."),
+            (json!({ "addon": "a", "kind": "movie", "catalog": "top" }), "Say whether the row is shown."),
+            (json!({ "addon": "a", "catalog": "top", "on": true }), "Choose a catalog kind."),
+            (json!({ "addon": "a", "kind": "other", "catalog": "top", "on": true }), "Choose a catalog kind."),
+            (json!({ "addon": "a:b", "kind": "movie", "catalog": "top", "on": true }), "Choose an add-on."),
+            (json!({ "addon": "secret-token", "kind": "movie", "catalog": "c".repeat(300), "on": true }), "Choose a catalog."),
         ] {
             let why = row_choice(&body).unwrap_err();
             assert_eq!(why, want);
             assert!(!why.contains("secret"), "{why}");
         }
+        let (addon, kind, catalog, on) = row_choice(&json!({ "addon": "a", "kind": "series", "catalog": "top", "on": false })).unwrap();
+        assert_eq!((addon.as_str(), kind.as_str(), catalog.as_str(), on), ("a", "series", "top", false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn row_choices_and_shelf_ids_include_the_catalog_kind() {
+        let d = dir("kinds");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+        let both = manifest(vec![catalog("movie", "top", "Top films"), catalog("series", "top", "Top shows")], vec![ManifestResource::Short("catalog".into())], &["movie", "series"], &[]);
+        let all = vec![("a".to_string(), "a".to_string(), "A".to_string(), both.clone())];
+        let ask = |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            Ok(json!({ "metas": [meta(&format!("{kind}:{id}"), kind, &format!("{kind} {id}"))] }))
+        };
+        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let shows = addons.rows_from(all.clone(), &Value::Null, true, &titles, &ask);
+        assert_eq!(movies[0]["id"], "addon:a:movie:top");
+        assert_eq!(shows[0]["id"], "addon:a:series:top");
+        assert_ne!(movies[0]["id"], shows[0]["id"], "one catalog id for both kinds gets two distinct shelves");
+
+        // Turning off the film row leaves the series row on, in the setting and in the checklist.
+        set_row_in(&link, "a", "movie", "top", false, |_| {}).unwrap();
+        let setting = row_setting(&link);
+        assert_eq!(setting, json!({ "a:movie:top": false }));
+        let cats: Vec<(String, Manifest)> = vec![("a".into(), both.clone())];
+        let list = catalogs_from(&cats, &setting);
+        assert_eq!(list.iter().map(|c| (c.kind.as_str(), c.id.as_str(), c.on)).collect::<Vec<_>>(),
+            [("movie", "top", false), ("series", "top", true)]);
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let ask_log = move |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            log.lock().unwrap().push(format!("{kind}:{id}"));
+            Ok(json!({ "metas": [meta(&format!("{kind}:{id}"), kind, "A Title")] }))
+        };
+        assert!(addons.rows_from(all.clone(), &setting, false, &titles, &ask_log).is_empty());
+        let shows = addons.rows_from(all.clone(), &setting, true, &titles, &ask_log);
+        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:top"]);
+        assert_eq!(*asked.lock().unwrap(), ["series:top"], "the film row's off choice never silences the series row");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn catalogs_that_need_an_extra_are_skipped_in_rows_and_the_checklist() {
+        let d = dir("required-extra");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let search = Catalog { kind: "movie".into(), id: "search".into(), name: "Search".into(), extra: vec![json!({ "name": "search", "isRequired": true })] };
+        let genre = Catalog { kind: "movie".into(), id: "genre".into(), name: "Genre".into(), extra: vec![json!({ "name": "genre", "options": ["Drama"] })] };
+        let top = catalog("movie", "top", "Top");
+        let m = manifest(vec![search, genre, top], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let cats: Vec<(String, Manifest)> = vec![("a".into(), m.clone())];
+        let list = catalogs_from(&cats, &Value::Null);
+        assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["genre", "top"], "the search-only catalog is not offered in the checklist");
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let ask = move |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            log.lock().unwrap().push(id.to_string());
+            Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
+        };
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:genre", "addon:a:movie:top"]);
+        assert_eq!(*asked.lock().unwrap(), ["genre", "top"], "the search-only catalog is never asked");
+
+        // Twenty-four search-only catalogs don't take the row slots from a real one after them.
+        let mut many: Vec<Catalog> = (0..MOST_ROWS).map(|i| Catalog {
+            kind: "movie".into(), id: format!("search{i}"), name: "Search".into(),
+            extra: vec![json!({ "name": "search", "isRequired": true })],
+        }).collect();
+        many.push(catalog("movie", "real", "Real"));
+        let m = manifest(many, vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let ask = move |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            log.lock().unwrap().push(id.to_string());
+            Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
+        };
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:real"]);
+        assert_eq!(*asked.lock().unwrap(), ["real"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn catalog_previews_are_stored_in_one_batch_and_pruned_past_the_cap() {
+        let d = dir("previews");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let m = manifest(vec![catalog("movie", "one", "One"), catalog("movie", "two", "Two")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let ask = |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            let metas: Vec<Value> = (0..30).map(|i| meta(&format!("{id}-{i}"), "movie", &format!("Film {id} {i}"))).collect();
+            Ok(json!({ "metas": metas }))
+        };
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        assert_eq!(rows.len(), 2);
+        let per_title = d.join("ext-titles");
+        assert!(!per_title.exists() || std::fs::read_dir(&per_title).unwrap().next().is_none(), "previews must not write one file per card");
+        assert!(d.join("ext-previews.json").exists(), "the page's previews are written together");
+        let local = local_id(false, "one-0");
+        assert_eq!(titles.get(false, local).unwrap().item.as_str(), "one-0");
+        let again = ExtTitles::at(&d);
+        assert_eq!(again.get(false, local).unwrap().meta["name"], "Film one 0", "the batch loads again");
+        let before = std::fs::metadata(d.join("ext-previews.json")).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let same = manifest(vec![catalog("movie", "one", "One"), catalog("movie", "two", "Two")],
+            vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let rows2 = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), same)], &Value::Null, false, &again, &ask);
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(std::fs::metadata(d.join("ext-previews.json")).unwrap().modified().unwrap(), before, "an unchanged page does not rewrite the preview file");
+
+        // A saved or imported row and an opened page survive pruning; old untouched previews don't.
+        let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+        link.put_record("xp", "p:main|ext|movie|saved-one|", json!({ "p": 0, "d": 0, "t": 1, "saved": true, "watched": false, "meta": meta("saved-one", "movie", "Saved") })).unwrap();
+        link.put_record("xp", "p:main|ext|movie|imported-one|", json!({ "p": 1000, "d": 2000, "t": 2, "saved": false, "watched": false, "meta": meta("imported-one", "movie", "Imported") })).unwrap();
+        let opened = titles.put(false, "opened-one", meta("opened-one", "movie", "Opened")).unwrap();
+        let mut batch = vec![
+            (false, "saved-one".to_string(), meta("saved-one", "movie", "Saved")),
+            (false, "imported-one".to_string(), meta("imported-one", "movie", "Imported")),
+            (false, "opened-one".to_string(), meta("opened-one", "movie", "Opened")),
+        ];
+        for i in 0..crate::api::ext_titles::MOST_PREVIEWS {
+            let item = format!("bulk-{i}");
+            batch.push((false, item.clone(), meta(&item, "movie", &item)));
+        }
+        let results = titles.put_previews(batch);
+        assert!(results.iter().all(|r| r.is_ok()));
+        for keep in ["saved-one", "imported-one", "opened-one"] {
+            assert!(titles.get(false, local_id(false, keep)).is_some(), "{keep} must survive the cap");
+        }
+        assert!(titles.get(false, local_id(false, "bulk-0")).is_none(), "oldest unprotected preview is pruned");
+        assert!(titles.get(false, local_id(false, "bulk-1")).is_none(), "the second oldest unprotected preview is pruned too");
+        assert!(titles.get(false, local_id(false, "bulk-2")).is_some());
+        assert!(titles.get(false, local_id(false, &format!("bulk-{}", crate::api::ext_titles::MOST_PREVIEWS - 1))).is_some());
+        let file: Value = serde_json::from_slice(&std::fs::read(d.join("ext-previews.json")).unwrap()).unwrap();
+        assert_eq!(file["rows"].as_array().unwrap().len(), crate::api::ext_titles::MOST_PREVIEWS, "the file itself is capped");
+        let reloaded = ExtTitles::at(&d);
+        assert!(reloaded.get(false, local_id(false, "saved-one")).is_some(), "saved preview survives a restart");
+        assert!(reloaded.get(false, opened).is_some());
+        assert!(reloaded.get(false, local_id(false, "bulk-0")).is_none());
+        drop(link);
         let _ = std::fs::remove_dir_all(&d);
     }
 

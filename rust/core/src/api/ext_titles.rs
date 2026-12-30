@@ -1,8 +1,10 @@
 //! Titles that came from an add-on or an import rather than TMDB. They get ids in a reserved range of their own
 //! (`LOCAL_BASE`), made from the title's Stremio kind and id so the same title keeps the same id over restarts and
 //! devices. A collision is refused, never aliased. The metadata is kept one file per title under `ext-titles/` in
-//! core's cache (the older single `ext-titles.json` is still read); a profile's imported progress and saved state is
-//! the synced "xp" collection, merged into Library and activity, and stands in when this device has no cached file.
+//! core's cache (the older single `ext-titles.json` is still read); catalog previews nobody opened, imported or saved
+//! live together in `ext-previews.json`, written in one batch per page and capped. A profile's imported progress and
+//! saved state is the synced "xp" collection, merged into Library and activity, and stands in when this device has no
+//! cached file.
 //!
 //! Nothing here asks the network: a page is built from what was stored for it. A title with no metadata still has a
 //! minimal page (its id and external id), and its metadata can be stored again when an add-on answers.
@@ -24,6 +26,11 @@ const IMPORT_MOST: usize = 24 * 1024;
 const FOLDER: &str = "ext-titles";
 /// The single file older cores wrote every title into; read once, never written again.
 const FILE: &str = "ext-titles.json";
+/// Catalog previews kept together in one file, written once per page and capped so changing catalogs can't grow it
+/// without limit.
+const PREVIEWS: &str = "ext-previews.json";
+/// The most catalog previews kept that nobody opened, imported or saved.
+pub(crate) const MOST_PREVIEWS: usize = 2000;
 /// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
 static REMEMBER: Mutex<()> = Mutex::new(());
 
@@ -101,9 +108,23 @@ struct StoredTitle {
     meta: Value,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct StoredPreviews {
+    #[serde(default)]
+    rows: Vec<(String, StoredTitle)>,
+}
+
+struct Store {
+    titles: HashMap<i64, ExtTitle>,
+    previews: HashMap<i64, ExtTitle>,
+    /// Preview local ids, least recent first.
+    order: Vec<i64>,
+}
+
 pub(crate) struct ExtTitles {
     folder: PathBuf,
-    titles: Mutex<HashMap<i64, ExtTitle>>,
+    preview_file: PathBuf,
+    store: Mutex<Store>,
 }
 
 fn stored_title(local: i64, s: StoredTitle) -> Option<(i64, ExtTitle)> {
@@ -112,9 +133,29 @@ fn stored_title(local: i64, s: StoredTitle) -> Option<(i64, ExtTitle)> {
     Some((local, ExtTitle { local, show: s.show, item: s.item, imdb, meta: s.meta }))
 }
 
+/// Local ids any profile's imported "xp" rows refer to, so pruning keeps their previews even before a page opens.
+fn xp_locals() -> HashSet<i64> {
+    let mut out = HashSet::new();
+    for link in crate::link::alive_links() {
+        let keys: Vec<String> = link.synced(|s| {
+            s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), _)| k.clone()).collect()
+        });
+        for key in keys {
+            let Some((_, rest)) = key.split_once("|ext|") else { continue };
+            let mut parts = rest.splitn(3, '|');
+            let (Some(kind), Some(item)) = (parts.next(), parts.next()) else { continue };
+            let show = match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None };
+            if let Some(show) = show {
+                if check_item(item).is_ok() { out.insert(local_id(show, item)); }
+            }
+        }
+    }
+    out
+}
+
 impl ExtTitles {
-    /// Loads the per-title files under `ext-titles/` and the older single `ext-titles.json` from `dir`. No network and
-    /// no threads: a missing or damaged file is skipped.
+    /// Loads the per-title files under `ext-titles/`, the older single `ext-titles.json` and the batch file of catalog
+    /// previews from `dir`. No network and no threads: a missing or damaged file is skipped.
     pub(crate) fn at(dir: &Path) -> Self {
         let folder = dir.join(FOLDER);
         let mut titles = HashMap::new();
@@ -134,22 +175,33 @@ impl ExtTitles {
                 if let Some((local, t)) = stored_title(local, s) { titles.insert(local, t); }
             }
         }
-        ExtTitles { folder, titles: Mutex::new(titles) }
+        let mut previews = HashMap::new();
+        let mut order = Vec::new();
+        let saved: StoredPreviews = crate::link::read_kept(&dir.join(PREVIEWS)).unwrap_or_default();
+        for (key, s) in saved.rows {
+            let Ok(local) = key.parse::<i64>() else { continue };
+            if titles.contains_key(&local) || previews.contains_key(&local) { continue; }
+            if let Some((local, t)) = stored_title(local, s) {
+                previews.insert(local, t);
+                order.push(local);
+            }
+        }
+        ExtTitles { folder, preview_file: dir.join(PREVIEWS), store: Mutex::new(Store { titles, previews, order }) }
     }
 
     /// Stores a title's metadata under its stable local id; the same title again updates it, a different title on
-    /// the same id is refused. Only this title's file is written.
+    /// the same id is refused. Only this title's file is written, and its preview copy is dropped.
     pub(crate) fn put(&self, show: bool, item: &str, meta: Value) -> Result<i64, String> {
         check_item(item)?;
         check_meta(&meta)?;
         check_kind(&meta, show)?;
         let local = local_id(show, item);
         let imdb = imdb_of(item, &meta);
-        let mut titles = self.titles.lock().unwrap();
-        if let Some(old) = titles.get(&local) {
-            if old.show != show || old.item != item {
-                return Err("Another title already has that local id.".into());
-            }
+        let mut store = self.store.lock().unwrap();
+        if let Some(old) = store.titles.get(&local).or_else(|| store.previews.get(&local)) {
+            if old.show != show || old.item != item { return Err("Another title already has that local id.".into()); }
+        }
+        if let Some(old) = store.titles.get(&local) {
             if old.meta == meta && old.imdb == imdb { return Ok(local); }
         }
         let stored = StoredTitle { show, item: item.to_string(), imdb: imdb.clone(), meta: meta.clone() };
@@ -157,28 +209,105 @@ impl ExtTitles {
         let file = self.folder.join(format!("{local}.json"));
         std::fs::create_dir_all(&self.folder).and_then(|_| crate::link::write_kept(&file, &text))
             .map_err(|e| format!("The title's details can't be saved: {e}"))?;
-        titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta });
+        if store.previews.remove(&local).is_some() { store.order.retain(|l| *l != local); }
+        store.titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta });
         Ok(local)
+    }
+
+    /// Stores a page's catalog previews in one file write when anything changed. A title already stored from a page
+    /// or an import is left alone, a preview updated when its metadata changed, and older previews nobody opened,
+    /// imported or saved are dropped past the cap. Returns one result per row, in order.
+    pub(crate) fn put_previews(&self, rows: Vec<(bool, String, Value)>) -> Vec<Result<i64, String>> {
+        let mut store = self.store.lock().unwrap();
+        let mut results: Vec<Result<i64, String>> = Vec::with_capacity(rows.len());
+        let mut changed: Vec<bool> = Vec::with_capacity(rows.len());
+        let mut staged: HashMap<i64, ExtTitle> = HashMap::new();
+        let mut touched: Vec<i64> = Vec::new();
+        for (show, item, meta) in rows {
+            let one = (|| -> Result<(i64, bool), String> {
+                check_item(&item)?;
+                check_meta(&meta)?;
+                check_kind(&meta, show)?;
+                let local = local_id(show, &item);
+                if let Some(old) = store.titles.get(&local).or_else(|| store.previews.get(&local)).or_else(|| staged.get(&local)) {
+                    if old.show != show || old.item != item { return Err("Another title already has that local id.".into()); }
+                }
+                if store.titles.contains_key(&local) { return Ok((local, false)); }
+                let imdb = imdb_of(&item, &meta);
+                if let Some(old) = store.previews.get(&local) {
+                    if old.meta == meta && old.imdb == imdb { return Ok((local, false)); }
+                }
+                staged.insert(local, ExtTitle { local, show, item: item.clone(), imdb, meta });
+                if !touched.contains(&local) { touched.push(local); }
+                Ok((local, true))
+            })();
+            match one {
+                Ok((local, did)) => { results.push(Ok(local)); changed.push(did); }
+                Err(why) => { results.push(Err(why)); changed.push(false); }
+            }
+        }
+        if staged.is_empty() { return results; }
+        let mut previews = store.previews.clone();
+        for (local, t) in &staged { previews.insert(*local, t.clone()); }
+        let mut order: Vec<i64> = store.order.iter().copied().filter(|l| !touched.contains(l)).collect();
+        order.extend(touched.iter().copied());
+        if previews.len() > MOST_PREVIEWS {
+            let keep = xp_locals();
+            let mut excess = previews.len() - MOST_PREVIEWS;
+            let mut kept = Vec::with_capacity(order.len());
+            for local in order {
+                if excess > 0 && !keep.contains(&local) {
+                    previews.remove(&local);
+                    excess -= 1;
+                } else {
+                    kept.push(local);
+                }
+            }
+            order = kept;
+        }
+        let saved = StoredPreviews {
+            rows: order.iter().filter_map(|local| previews.get(local).map(|t| {
+                (local.to_string(), StoredTitle { show: t.show, item: t.item.clone(), imdb: t.imdb.clone(), meta: t.meta.clone() })
+            })).collect(),
+        };
+        let text = match serde_json::to_string(&saved) {
+            Ok(text) => text,
+            Err(e) => {
+                let why = format!("The title's details can't be saved: {e}");
+                return results.into_iter().zip(changed).map(|(r, ch)| if ch { Err(why.clone()) } else { r }).collect();
+            }
+        };
+        let written = self.preview_file.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no folder"))
+            .and_then(|dir| std::fs::create_dir_all(dir).and_then(|_| crate::link::write_kept(&self.preview_file, &text)));
+        if let Err(e) = written {
+            let why = format!("The title's details can't be saved: {e}");
+            return results.into_iter().zip(changed).map(|(r, ch)| if ch { Err(why.clone()) } else { r }).collect();
+        }
+        store.previews = previews;
+        store.order = order;
+        results
     }
 
     pub(crate) fn get(&self, show: bool, local: i64) -> Option<ExtTitle> {
         if !is_local(local) { return None; }
-        self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).cloned()
+        let store = self.store.lock().unwrap();
+        let t = store.titles.get(&local).or_else(|| store.previews.get(&local))?;
+        (t.show == show).then(|| t.clone())
     }
 
     /// Whether this device has the title under `local`, and if it is this kind and external id; reads without copying.
     pub(crate) fn matches_title(&self, show: bool, local: i64, item: &str) -> Option<bool> {
         if !is_local(local) { return None; }
-        let titles = self.titles.lock().unwrap();
-        titles.get(&local).map(|t| t.show == show && t.item == item)
+        let store = self.store.lock().unwrap();
+        store.titles.get(&local).or_else(|| store.previews.get(&local)).map(|t| t.show == show && t.item == item)
     }
 
     /// A Library card for a stored title, made from its metadata without copying it or building the full title page.
     pub(crate) fn card(&self, show: bool, local: i64) -> Option<Value> {
         if !is_local(local) { return None; }
         {
-            let titles = self.titles.lock().unwrap();
-            if let Some(t) = titles.get(&local).filter(|t| t.show == show) {
+            let store = self.store.lock().unwrap();
+            if let Some(t) = store.titles.get(&local).or_else(|| store.previews.get(&local)).filter(|t| t.show == show) {
                 return Some(card_of_meta(show, local, &t.item, &t.meta));
             }
         }
