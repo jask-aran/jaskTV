@@ -232,8 +232,13 @@ fn playlist_file_size(
     }
 }
 
+#[cfg(test)]
+thread_local! { static ORIGIN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// The server kind an owned file id belongs to, or None for a file of this device's own folders.
 fn server_origin(id: &str) -> Option<(&'static str, &'static str)> {
+    #[cfg(test)]
+    ORIGIN_CHECKS.with(|c| c.set(c.get() + 1));
     super::media_servers::Kind::ALL.into_iter().find(|k| id.starts_with(k.prefix())).map(|k| (k.origin(), k.label()))
 }
 
@@ -800,11 +805,14 @@ impl Api {
             .into_iter()
             .filter(|f| f.tmdb == Some(tmdb) && f.kind == "episode")
             .collect();
-        for (origin, from) in own_origins() {
-            let files: Vec<&crate::media::MediaFile> = own
-                .iter()
-                .filter(|f| server_origin(&f.id).map_or("server", |s| s.0) == origin)
-                .collect();
+        let origins = own_origins();
+        let mut grouped: BTreeMap<&'static str, Vec<&crate::media::MediaFile>> = origins.iter().map(|&(o, _)| (o, Vec::new())).collect();
+        for f in &own {
+            let origin = server_origin(&f.id).map_or("server", |s| s.0);
+            if let Some(files) = grouped.get_mut(origin) { files.push(f); }
+        }
+        for (origin, from) in origins {
+            let files = grouped.remove(&origin).unwrap_or_default();
             if files.is_empty() {
                 continue;
             }
@@ -1014,11 +1022,16 @@ impl Api {
                 f.tmdb == Some(tmdb) && f.kind == "episode" && f.season == Some(season as i32)
             })
             .collect();
-        for (origin, from) in own_origins() {
-            let mut files: Vec<&crate::media::MediaFile> = own
-                .iter()
-                .filter(|f| server_origin(&f.id).map_or("server", |s| s.0) == origin && f.episode.is_some())
-                .collect();
+        let origins = own_origins();
+        let mut grouped: BTreeMap<&'static str, Vec<&crate::media::MediaFile>> = origins.iter().map(|&(o, _)| (o, Vec::new())).collect();
+        for f in &own {
+            if f.episode.is_some() {
+                let origin = server_origin(&f.id).map_or("server", |s| s.0);
+                if let Some(files) = grouped.get_mut(origin) { files.push(f); }
+            }
+        }
+        for (origin, from) in origins {
+            let mut files = grouped.remove(&origin).unwrap_or_default();
             if files.is_empty() {
                 continue;
             }
@@ -1543,6 +1556,9 @@ mod tests {
         core.api.servers.install_catalog_locked(&mut held, &c, catalog);
     }
 
+    fn reset_origin_checks() { ORIGIN_CHECKS.with(|c| c.set(0)); }
+    fn origin_checks() -> usize { ORIGIN_CHECKS.with(|c| c.get()) }
+
     #[test]
     fn every_media_server_kind_is_listed_as_its_own_origin_in_sources_and_show_sources() {
         let (core, dir) = core_at("origins", config("", ""));
@@ -1561,7 +1577,9 @@ mod tests {
             assert_eq!(got["origin"], kind.origin());
             assert_eq!(got["from"], kind.label());
         }
+        reset_origin_checks();
         let shows = core.api.show_sources(&core, &ix, 77);
+        assert!(origin_checks() <= 4, "show sources checked each own file's origin once per kind: {}", origin_checks());
         let origins: Vec<&str> = shows["sources"].as_array().unwrap().iter().filter_map(|s| s["origin"].as_str()).collect();
         for kind in media_servers::Kind::ALL {
             assert!(origins.contains(&kind.origin()), "{} missing from /api/show-sources: {origins:?}", kind.origin());
@@ -1571,6 +1589,10 @@ mod tests {
             assert_eq!(ep["origins"][kind.origin()], 1, "{} count", kind.origin());
         }
         assert_eq!(ep["sources"], 4);
+        reset_origin_checks();
+        let season = core.api.show_season_sources(&core, &ix, 77, 1, None, false);
+        assert_eq!(season["episodes"].as_array().map(Vec::len), Some(1), "{season}");
+        assert!(origin_checks() <= 4, "season sources checked each own file's origin once per kind: {}", origin_checks());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
