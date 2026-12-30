@@ -1,0 +1,860 @@
+//! Add-on catalog rows and local titles' metadata.
+//!
+//! Home and the Movies and Shows pages add each enabled catalog row as a shelf: `addon:<add-on>:<catalog>`, with cards
+//! made from the catalog's preview metadata. A card's `tmdb` is the stable local id (`ExtTitles`), so opening it takes
+//! the same title and sources routes as any other title. Opening a title fills in its metadata from an add-on that
+//! declares `meta` for it, then from Cinemeta by its IMDb id, and keeps the catalog's preview labels when neither
+//! answers. No TMDB key or TMDB request is used here. Add-on answers, failures included, are cached by `Addons`.
+//!
+//!  - GET  /api/addons: the add-ons and their catalog rows, with whether each row is on (`addonRows` setting).
+//!  - POST /api/addons/rows {"addon", "catalog", "on"}: saves one row's choice in the account's settings.
+//!
+//! An add-on's address can hold a key, so nothing here puts it in a shelf, a card or an error.
+
+use super::*;
+use super::addons::{Addon, Manifest, ManifestResource};
+use super::ext_titles::{local_id, ExtTitle, ExtTitles};
+use std::io::Read;
+
+const ROWS: &str = "addonRows";
+/// The most add-on shelves one page adds, and the most cards one shelf holds: an add-on's answer can be very large.
+const MOST_ROWS: usize = 24;
+const MOST_CARDS: usize = 60;
+/// The most catalog rows the settings checklist lists.
+const MOST_CATALOGS: usize = 200;
+const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
+/// How long Cinemeta's answer, an empty one, and a failure are each trusted, and how long one may take.
+const QUICK: Duration = Duration::from_secs(4);
+const KEPT: Duration = Duration::from_secs(600);
+const KEPT_EMPTY: Duration = Duration::from_secs(60);
+const LEFT_ALONE: Duration = Duration::from_secs(20);
+const LARGEST_META: u64 = 4 << 20;
+const CACHED_META: usize = 400;
+
+/// What an add-on request for a local title names: its Stremio `kind` ("movie" or "series"), the external `id` it is
+/// kept under, and for a film the single video id stream and subtitle requests use (`Some(id)`). A series has a
+/// different video id for each episode, so `video` is None until an episode is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StreamTarget {
+    pub kind: String,
+    pub id: String,
+    pub video: Option<String>,
+}
+
+/// One catalog row in the settings checklist and its on/off choice.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(super) struct AddonCatalog {
+    pub addon: String,
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub on: bool,
+}
+
+fn kind_word(show: bool) -> &'static str {
+    if show { "series" } else { "movie" }
+}
+
+/// The account's row choices: `{"<add-on>:<catalog>": true|false}`. Rows not named in it are shown.
+fn row_setting(link: &crate::link::Link) -> Value {
+    link.synced(|s| s.settings.get(ROWS).cloned()).unwrap_or(Value::Null)
+}
+
+fn row_on(setting: &Value, addon: &str, catalog: &str) -> bool {
+    let key = format!("{addon}:{catalog}");
+    setting.get(key.as_str()).and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// The same bounds `ExtTitles::put` puts on an external id (ext_titles.rs `check_item`).
+fn valid_item(item: &str) -> bool {
+    !item.is_empty() && item.len() <= 200 && !item.chars().any(|c| c == '|' || c.is_control())
+}
+
+/// Whether an add-on's manifest declares the metadata resource for this kind and id, using a full entry's own types
+/// and prefixes when it has them (as subtitle add-ons do).
+fn declares_meta(m: &Manifest, kind: &str, id: &str) -> bool {
+    let fits = |types: &[String], prefixes: &[String]| {
+        (types.is_empty() || types.iter().any(|t| t == kind))
+            && (prefixes.is_empty() || prefixes.iter().any(|p| !p.is_empty() && id.starts_with(p)))
+    };
+    m.resources.iter().any(|r| match r {
+        ManifestResource::Short(name) => name == "meta" && fits(&m.types, &m.prefixes),
+        ManifestResource::Full { name, types, prefixes } if name == "meta" => {
+            let types = if types.is_empty() { &m.types } else { types };
+            fits(types, prefixes)
+        }
+        _ => false,
+    })
+}
+
+/// A card for a stored local title, using the same fields as `ExtTitles::imported`.
+fn card_of(titles: &ExtTitles, show: bool, local: i64) -> Option<Value> {
+    let d = titles.details(show, local)?;
+    Some(json!({
+        "key": format!("{}:{local}", if show { "show" } else { "movie" }),
+        "title": d["title"], "poster": d["poster"], "backdrop": d["backdrop"], "year": d["year"],
+        "rating": d["tmdbScore"], "overview": d["overview"], "tmdb": local, "show": show,
+        "genres": d["genres"], "originalLanguage": d["originalLanguage"], "nsfw": d["nsfw"],
+        "quality": 0, "originalTitle": d["originalTitle"],
+    }))
+}
+
+fn text_of(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn image_of(v: &Value) -> Option<String> {
+    text_of(v).filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+}
+
+/// A card from a catalog entry whose metadata couldn't be stored (it has no name, or is malformed). The card still
+/// opens the local id, and a page load for it fails cleanly with `None` when no metadata can be fetched.
+fn bare_card(show: bool, local: i64, item: &str, meta: &Value) -> Value {
+    let title = text_of(&meta["name"]).unwrap_or_else(|| item.to_string());
+    let overview = text_of(&meta["description"]).or_else(|| text_of(&meta["overview"]));
+    let original = text_of(&meta["originalTitle"]).unwrap_or_else(|| title.clone());
+    let year = meta["year"].as_i64().or_else(|| meta["year"].as_str().and_then(|y| y.trim().parse::<i64>().ok()));
+    let rating = meta["imdbRating"].as_f64().or_else(|| meta["imdbRating"].as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .or_else(|| meta["rating"].as_f64()).filter(|n| *n > 0.0 && *n <= 10.0);
+    json!({
+        "key": format!("{}:{local}", if show { "show" } else { "movie" }),
+        "title": title, "poster": image_of(&meta["poster"]),
+        "backdrop": image_of(&meta["background"]).or_else(|| image_of(&meta["backdrop"])),
+        "year": year, "rating": rating, "overview": overview, "tmdb": local, "show": show,
+        "genres": [], "originalLanguage": text_of(&meta["originalLanguage"]).or_else(|| text_of(&meta["language"])),
+        "nsfw": meta["nsfw"] == true || meta["adult"] == true, "quality": 0, "originalTitle": original,
+    })
+}
+
+/// One catalog entry as a card: its local id is made from its external id and the catalog preview is stored if
+/// nothing is known for that title yet (imported or loaded metadata is never replaced by a preview).
+fn preview_card(titles: &ExtTitles, show: bool, meta: &Value) -> Option<Value> {
+    if !meta.is_object() {
+        return None;
+    }
+    let item = meta.get("id")?.as_str()?.trim();
+    if !valid_item(item) {
+        return None;
+    }
+    if let Some(t) = meta.get("type").filter(|v| !v.is_null()) {
+        if t.as_str() != Some(kind_word(show)) {
+            return None;
+        }
+    }
+    let local = local_id(show, item);
+    if let Some(old) = titles.get(show, local).or_else(|| titles.get(!show, local)) {
+        if old.show != show || old.item != item {
+            return None;
+        }
+        return card_of(titles, show, local);
+    }
+    match titles.put(show, item, meta.clone()) {
+        Ok(local) => card_of(titles, show, local),
+        Err(_) => {
+            if let Some(old) = titles.get(show, local).or_else(|| titles.get(!show, local)) {
+                if old.show != show || old.item != item {
+                    return None;
+                }
+                return card_of(titles, show, local);
+            }
+            Some(bare_card(show, local, item, meta))
+        }
+    }
+}
+
+fn catalogs_from(all: &[(String, Manifest)], setting: &Value) -> Vec<AddonCatalog> {
+    let mut out = Vec::new();
+    for (addon, m) in all {
+        for c in &m.catalogs {
+            if !matches!(c.kind.as_str(), "movie" | "series") {
+                continue;
+            }
+            if out.len() >= MOST_CATALOGS {
+                return out;
+            }
+            out.push(AddonCatalog {
+                addon: addon.clone(),
+                id: c.id.clone(),
+                name: c.name.clone(),
+                kind: c.kind.clone(),
+                on: row_on(setting, addon, &c.id),
+            });
+        }
+    }
+    out
+}
+
+fn row_choice(body: &Value) -> Result<(String, String, bool), String> {
+    let part = |key: &str, most: usize, no_colon: bool| -> Option<String> {
+        let text = body[key].as_str()?.trim();
+        let ok = !text.is_empty() && text.len() <= most && !text.chars().any(|c| c.is_control() || (no_colon && c == ':'));
+        ok.then(|| text.to_string())
+    };
+    let addon = part("addon", 64, true).ok_or("Choose an add-on.")?;
+    let catalog = part("catalog", 200, false).ok_or("Choose a catalog.")?;
+    let on = body["on"].as_bool().ok_or("Say whether the row is shown.")?;
+    Ok((addon, catalog, on))
+}
+
+static ROW_EDIT: Mutex<()> = Mutex::new(());
+
+/// Saves one choice under the lock, so two toggles at once keep each other's rows.
+fn set_row_in(link: &crate::link::Link, addon: &str, catalog: &str, on: bool, share: impl FnOnce(&jasktv_engine::records::WireRecord)) -> Result<(), String> {
+    let _one = ROW_EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = match link.synced(|s| s.settings.get(ROWS).cloned()) {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    map.insert(format!("{addon}:{catalog}"), Value::Bool(on));
+    link.put_and_share("st", ROWS, Value::Object(map), share)
+}
+
+fn stream_target_of(title: &ExtTitle, show: bool) -> StreamTarget {
+    let id = title.item.clone();
+    StreamTarget { kind: kind_word(show).to_string(), id: id.clone(), video: (!show).then_some(id) }
+}
+
+/// Cinemeta metadata kept in memory: answers, empty answers and failures alike, until their time is up.
+struct CinemetaState {
+    cache: Mutex<HashMap<String, (Instant, Result<Value, String>)>>,
+    flights: crate::flight::Flights<Value>,
+}
+
+impl CinemetaState {
+    fn new() -> Self {
+        CinemetaState { cache: Mutex::new(HashMap::new()), flights: crate::flight::Flights::new() }
+    }
+}
+
+static CINEMETA: std::sync::OnceLock<CinemetaState> = std::sync::OnceLock::new();
+
+fn valid_imdb(imdb: &str) -> bool {
+    let Some(rest) = imdb.strip_prefix("tt") else { return false };
+    !rest.is_empty() && rest.len() <= 12 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn lasts_meta(got: &Result<Value, String>) -> Duration {
+    match got {
+        Ok(v) if v.is_null() => KEPT_EMPTY,
+        Ok(_) => KEPT,
+        Err(_) => LEFT_ALONE,
+    }
+}
+
+/// The cached answer for a key: `Some(None)` for a known miss or failure, `None` when nothing is kept.
+fn cinemeta_read(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, key: &str) -> Option<Option<Value>> {
+    let mut all = cache.lock().unwrap();
+    all.retain(|_, (at, got)| at.elapsed() < lasts_meta(got));
+    all.get(key).map(|(_, got)| got.as_ref().ok().filter(|v| v.is_object()).cloned())
+}
+
+/// Cinemeta's answer for one IMDb id, kept ten minutes; failures and empty answers are retried after twenty seconds
+/// and a minute. Concurrent asks for the same key share one fetch.
+fn cinemeta_cached(state: &CinemetaState, base: &str, wait: Duration, show: bool, imdb: &str) -> Option<Value> {
+    if !valid_imdb(imdb) {
+        return None;
+    }
+    let key = format!("{}|{imdb}", kind_word(show));
+    if let Some(answer) = cinemeta_read(&state.cache, &key) {
+        return answer;
+    }
+    state.flights.get(std::path::PathBuf::from(key.as_str()), || {
+        if let Some(answer) = cinemeta_read(&state.cache, &key) {
+            return answer;
+        }
+        let got = cinemeta_get(base, show, imdb, wait);
+        let answer = got.as_ref().ok().filter(|v| v.is_object()).cloned();
+        let mut all = state.cache.lock().unwrap();
+        all.retain(|_, (at, got)| at.elapsed() < lasts_meta(got));
+        if all.len() >= CACHED_META {
+            if let Some(oldest) = all.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                all.remove(&oldest);
+            }
+        }
+        all.insert(key.clone(), (Instant::now(), got));
+        answer
+    })
+}
+
+fn cinemeta_saved(show: bool, imdb: &str) -> Option<Value> {
+    let state = CINEMETA.get_or_init(CinemetaState::new);
+    cinemeta_cached(state, CINEMETA_BASE, QUICK, show, imdb)
+}
+
+/// GET /meta/{movie|series}/{imdb}.json from Cinemeta, one deadline for the whole exchange including redirects,
+/// at most 4 MiB read. A 404 or a null `meta` is no metadata; a malformed answer or failure is an error.
+fn cinemeta_get(base: &str, show: bool, imdb: &str, wait: Duration) -> Result<Value, String> {
+    if !valid_imdb(imdb) {
+        return Ok(Value::Null);
+    }
+    let away = || "Cinemeta didn’t answer.".to_string();
+    let odd = || "Cinemeta’s answer wasn’t what was expected.".to_string();
+    let start = format!("{}/meta/{}/{}.json", base.trim_end_matches('/'), kind_word(show), crate::search::enc(imdb));
+    let until = Instant::now() + wait;
+    let mut at = start;
+    for _ in 0..5 {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(away());
+        }
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(left).timeout(left).user_agent("jaskTV").build();
+        let reply = match agent.get(&at).timeout(left).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Ok(Value::Null),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("Cinemeta answered with error {code}.")),
+            Err(_) => return Err(away()),
+        };
+        if (300..400).contains(&reply.status()) {
+            let Some(to) = reply.header("Location") else { return Err(away()) };
+            let current = agent.get(&at).request_url().map_err(|_| away())?;
+            let next = current.as_url().join(to.trim()).map_err(|_| away())?;
+            if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() || !next.username().is_empty() || next.password().is_some() {
+                return Err(away());
+            }
+            at = next.as_str().to_string();
+            continue;
+        }
+        if reply.status() != 200 {
+            return Err(format!("Cinemeta answered with error {}.", reply.status()));
+        }
+        if reply.header("Content-Length").and_then(|n| n.trim().parse::<u64>().ok()).is_some_and(|n| n > LARGEST_META) {
+            return Err("That title’s details from Cinemeta are too large.".into());
+        }
+        let mut body = Vec::new();
+        reply.into_reader().take(LARGEST_META + 1).read_to_end(&mut body).map_err(|_| "Cinemeta’s answer stopped halfway.".to_string())?;
+        if body.len() as u64 > LARGEST_META {
+            return Err("That title’s details from Cinemeta are too large.".into());
+        }
+        let v: Value = serde_json::from_slice(&body).map_err(|_| odd())?;
+        let Some(meta) = v.get("meta").cloned() else { return Err(odd()) };
+        if meta.is_null() {
+            return Ok(meta);
+        }
+        let named = meta["name"].as_str().is_some_and(|n| !n.trim().is_empty() && n.trim().chars().count() <= 500);
+        let right_kind = meta["type"].is_null() || meta["type"].as_str() == Some(kind_word(show));
+        return if meta.is_object() && named && right_kind { Ok(meta) } else { Err(odd()) };
+    }
+    Err(away())
+}
+
+impl Addons {
+    /// Enabled movie or series catalog shelves, in the add-ons' order. Each card has the title's local id and stores
+    /// the catalog's preview metadata; metadata already kept for that title (an import or a loaded page) is not
+    /// replaced. A failed, empty or malformed catalog omits only its own row.
+    pub(super) fn rows(&self, core: &Core, titles: &ExtTitles, show: bool) -> Vec<Value> {
+        let setting = row_setting(&core.link);
+        let all: Vec<(Addon, String, String, Manifest)> = self.manifests(core).into_iter()
+            .map(|(a, m)| { let (id, name) = (a.id.clone(), a.name.clone()); (a, id, name, m) }).collect();
+        self.rows_from(all, &setting, show, titles, |a, res, kind, id, extra| self.resource_json(core, a, res, kind, id, extra))
+    }
+
+    fn rows_from<T: Sync>(
+        &self,
+        all: Vec<(T, String, String, Manifest)>,
+        setting: &Value,
+        show: bool,
+        titles: &ExtTitles,
+        ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Sync,
+    ) -> Vec<Value> {
+        let kind = kind_word(show);
+        let mut jobs: Vec<(&T, &str, &str, &str, &str)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (item, addon_id, addon_name, manifest) in &all {
+            for c in &manifest.catalogs {
+                if jobs.len() >= MOST_ROWS {
+                    break;
+                }
+                if c.kind != kind || !row_on(setting, addon_id, &c.id) {
+                    continue;
+                }
+                if !seen.insert(format!("{addon_id}:{}", c.id)) {
+                    continue;
+                }
+                jobs.push((item, addon_id.as_str(), addon_name.as_str(), c.id.as_str(), c.name.as_str()));
+            }
+            if jobs.len() >= MOST_ROWS {
+                break;
+            }
+        }
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let ask = &ask;
+        let answers: Vec<Result<Value, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs.iter().map(|(item, _, _, catalog_id, _)| {
+                let (item, catalog_id) = (*item, *catalog_id);
+                scope.spawn(move || ask(item, "catalog", kind, catalog_id, &[]))
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
+        });
+        let mut out = Vec::new();
+        for ((_, addon_id, addon_name, catalog_id, catalog_name), answer) in jobs.into_iter().zip(answers) {
+            let Ok(v) = answer else { continue };
+            if v.is_null() {
+                continue;
+            }
+            let Some(metas) = v["metas"].as_array() else { continue };
+            let mut items: Vec<Value> = Vec::new();
+            let mut seen_cards: HashSet<i64> = HashSet::new();
+            for meta in metas {
+                if items.len() >= MOST_CARDS {
+                    break;
+                }
+                let Some(card) = preview_card(titles, show, meta) else { continue };
+                if !seen_cards.insert(card["tmdb"].as_i64().unwrap_or(0)) {
+                    continue;
+                }
+                items.push(card);
+            }
+            if items.is_empty() {
+                continue;
+            }
+            out.push(json!({
+                "id": format!("addon:{addon_id}:{catalog_id}"),
+                "title": format!("{addon_name} · {catalog_name}"),
+                "style": "posters",
+                "items": items,
+            }));
+        }
+        out
+    }
+
+    /// Every movie or series catalog the add-ons declare, in add-on order, with whether Home shows it.
+    pub(super) fn catalogs(&self, core: &Core) -> Vec<AddonCatalog> {
+        let setting = row_setting(&core.link);
+        let all: Vec<(String, Manifest)> = self.manifests(core).into_iter().map(|(a, m)| (a.id, m)).collect();
+        catalogs_from(&all, &setting)
+    }
+
+    /// Saves one row's on/off choice in the account's "addonRows" setting and shares that record.
+    pub(super) fn set_row(&self, core: &Core, body: &Value) -> Result<(), String> {
+        let (addon, catalog, on) = row_choice(body)?;
+        set_row_in(&core.link, &addon, &catalog, on, |r| core.lan.share(r))
+    }
+
+    /// Resolves a local title's metadata for its page: an add-on's `meta` first, then Cinemeta by IMDb id, then what
+    /// the catalog preview or import stored. Nothing is asked for an id not in the registry, and TMDB is never asked.
+    pub(super) fn load_title(&self, core: &Core, titles: &ExtTitles, show: bool, local: i64) -> Option<ExtTitle> {
+        let all = self.manifests(core);
+        self.load_title_from(titles, show, local, &all, |a, kind, id| self.resource_json(core, a, "meta", kind, id, &[]), |show, imdb| cinemeta_saved(show, imdb))
+    }
+
+    fn load_title_from<T: Sync>(
+        &self,
+        titles: &ExtTitles,
+        show: bool,
+        local: i64,
+        all: &[(T, Manifest)],
+        ask: impl Fn(&T, &str, &str) -> Result<Value, String> + Sync,
+        cinemeta: impl Fn(bool, &str) -> Option<Value>,
+    ) -> Option<ExtTitle> {
+        let known = titles.get(show, local)?;
+        let kind = kind_word(show);
+        let jobs: Vec<&T> = all.iter().filter(|entry| declares_meta(&entry.1, kind, &known.item)).map(|entry| &entry.0).collect();
+        if !jobs.is_empty() {
+            let (ask, wanted) = (&ask, known.item.as_str());
+            let answers: Vec<Result<Value, String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs.iter().map(|item| {
+                    let item = *item;
+                    scope.spawn(move || ask(item, kind, wanted))
+                }).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
+            });
+            for answer in answers {
+                let Ok(v) = answer else { continue };
+                let Some(meta) = v.get("meta").filter(|m| m.is_object()) else { continue };
+                if meta.get("id").and_then(Value::as_str).is_some_and(|id| id.trim() != known.item.as_str()) {
+                    continue;
+                }
+                if titles.put(show, &known.item, meta.clone()).is_ok() {
+                    if let Some(found) = titles.get(show, local) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        if let Some(imdb) = known.imdb.as_deref() {
+            if let Some(meta) = cinemeta(show, imdb) {
+                if meta.is_object() && titles.put(show, &known.item, meta).is_ok() {
+                    if let Some(found) = titles.get(show, local) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        Some(known)
+    }
+
+    /// Where an add-on asks about this local title: its kind, external id and (for a film) video id. Metadata is
+    /// loaded first so a custom id gets its add-on's or Cinemeta's labels.
+    pub(super) fn stream_target(&self, core: &Core, titles: &ExtTitles, show: bool, local: i64) -> Option<StreamTarget> {
+        let title = self.load_title(core, titles, show, local)?;
+        Some(stream_target_of(&title, show))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::addons::Catalog;
+    use crate::link::Link;
+    use std::sync::{Arc, Mutex};
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("jasktv-addon-catalog-{name}-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn manifest(catalogs: Vec<Catalog>, resources: Vec<ManifestResource>, types: &[&str], prefixes: &[&str]) -> Manifest {
+        Manifest {
+            name: "Any".into(),
+            resources,
+            catalogs,
+            types: types.iter().map(|s| s.to_string()).collect(),
+            prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn catalog(kind: &str, id: &str, name: &str) -> Catalog {
+        Catalog { kind: kind.into(), id: id.into(), name: name.into(), extra: Vec::new() }
+    }
+
+    fn meta(id: &str, kind: &str, name: &str) -> Value {
+        json!({
+            "id": id, "type": kind, "name": name,
+            "poster": format!("https://img.example/{id}.jpg"), "description": "About it",
+            "releaseInfo": "2020", "imdbRating": "7.5", "genres": ["Drama"],
+        })
+    }
+
+    fn serve(reply: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let reply = Arc::new(reply);
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let url = r.url().to_string();
+                log.lock().unwrap().push(url.clone());
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    let (status, body) = reply(&url);
+                    let _ = r.respond(tiny_http::Response::from_string(body).with_status_code(status));
+                });
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn rows_show_only_enabled_movie_and_series_catalogs() {
+        let d = dir("enabled");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let a = manifest(vec![catalog("movie", "top", "Top films"), catalog("movie", "off", "Hidden"), catalog("series", "shows", "Shows"), catalog("other", "x", "Other")],
+            vec![ManifestResource::Short("catalog".into())], &["movie", "series"], &[]);
+        let b = manifest(vec![catalog("series", "drama", "Drama")], vec![ManifestResource::Short("catalog".into())], &["series"], &[]);
+        let all = vec![
+            ("a".to_string(), "a".to_string(), "Alpha".to_string(), a),
+            ("b".to_string(), "b".to_string(), "Beta".to_string(), b),
+        ];
+        let setting = json!({ "a:off": false, "b:drama": true });
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let ask = move |who: &String, res: &str, kind: &str, id: &str, _extra: &[(&str, &str)]| -> Result<Value, String> {
+            log.lock().unwrap().push(format!("{who}|{res}|{kind}|{id}"));
+            Ok(json!({ "metas": [meta(&format!("{who}:{id}"), kind, "A Title")] }))
+        };
+        let movies = addons.rows_from(all.clone(), &setting, false, &titles, &ask);
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:top"], "a movie row is only a movie catalog that is on");
+        assert_eq!((movies[0]["title"].as_str(), movies[0]["style"].as_str()), (Some("Alpha · Top films"), Some("posters")));
+        assert_eq!(*asked.lock().unwrap(), ["a|catalog|movie|top"]);
+        let shows = addons.rows_from(all.clone(), &setting, true, &titles, &ask);
+        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:shows", "addon:b:drama"]);
+        assert_eq!(shows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Alpha · Shows", "Beta · Drama"]);
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.contains(&"a|catalog|series|shows".to_string()) && asked.contains(&"b|catalog|series|drama".to_string()));
+        assert!(!asked.iter().any(|a| a.contains("|other|") || a.contains("|x") || a.contains(":off")), "the other kind and disabled rows were never asked: {asked:?}");
+        let cats: Vec<(String, Manifest)> = all.iter().map(|(_, id, _, m)| (id.clone(), m.clone())).collect();
+        let list = catalogs_from(&cats, &setting);
+        assert_eq!(list.iter().map(|c| (c.addon.as_str(), c.id.as_str(), c.kind.as_str(), c.on)).collect::<Vec<_>>(),
+            [("a", "top", "movie", true), ("a", "off", "movie", false), ("a", "shows", "series", true), ("b", "drama", "series", true)]);
+        assert_eq!(serde_json::to_value(&list[0]).unwrap(), json!({ "addon": "a", "id": "top", "name": "Top films", "kind": "movie", "on": true }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rows_keep_addon_order_and_prune_oversized_answers() {
+        let d = dir("order");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let mut metas = vec![
+            json!({ "name": "No id" }), json!({ "id": "", "name": "Empty" }), json!({ "id": "x".repeat(201), "name": "Long" }),
+            json!({ "id": "bad:type", "type": "series", "name": "Wrong kind" }), null,
+        ];
+        for i in 0..MOST_CARDS + 25 {
+            metas.push(meta(&format!("tt{i:05}"), "movie", &format!("Film {i}")));
+        }
+        let first = manifest(vec![catalog("movie", "top", "Top")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let second = manifest(vec![catalog("movie", "two", "Two")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let all = vec![
+            ("first".to_string(), "first".to_string(), "First".to_string(), first),
+            ("second".to_string(), "second".to_string(), "Second".to_string(), second),
+        ];
+        let ask = |who: &String, _: &str, _kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            if who == "first" {
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(json!({ "metas": metas.clone() }))
+            } else {
+                Ok(json!({ "metas": [meta("tt99999", "movie", "Second Film")] }))
+            }
+        };
+        let movies = addons.rows_from(vec![all[0].clone()], &Value::Null, false, &titles, &ask);
+        assert_eq!(movies.len(), 1);
+        let items = movies[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), MOST_CARDS, "an oversized catalog is cut to the limit");
+        assert_eq!(items[0]["title"].as_str(), Some("Film 0"));
+        let last = format!("Film {}", MOST_CARDS - 1);
+        assert_eq!(items[MOST_CARDS - 1]["title"].as_str(), Some(last.as_str()));
+        let local = local_id(false, "tt00000");
+        assert_eq!(items[0]["tmdb"].as_i64(), Some(local));
+        assert_eq!((items[0]["poster"].as_str(), items[0]["year"].as_i64(), items[0]["rating"].as_f64(), items[0]["overview"].as_str()),
+            (Some("https://img.example/tt00000.jpg"), Some(2020), Some(7.5), Some("About it")));
+        assert_eq!(items[0]["genres"], json!(["Drama"]));
+        assert_eq!(titles.get(false, local).unwrap().item.as_str(), "tt00000", "the preview metadata is stored for the page");
+        assert!(!items.iter().any(|c| c["title"] == "Wrong kind" || c["title"] == "Long" || c["title"] == "Empty"));
+        // The slow add-on's row stays first, and reversing the add-ons reverses the rows.
+        let both = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:first:top", "addon:second:two"]);
+        assert_eq!(both[1]["items"][0]["title"], "Second Film");
+        let mut reversed = all.clone();
+        reversed.reverse();
+        let movies = addons.rows_from(reversed, &Value::Null, false, &titles, &ask);
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:second:two", "addon:first:top"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn custom_non_tt_ids_work_in_rows_and_stream_targets() {
+        let d = dir("custom");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let cat = manifest(vec![catalog("movie", "custom", "Custom picks")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let preview = json!({ "id": "custom:film", "type": "movie", "name": "Custom Film", "poster": "https://img.example/c.jpg" });
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), cat)], &Value::Null, false, &titles,
+            |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [preview.clone()] })));
+        let local = local_id(false, "custom:film");
+        assert_eq!((rows[0]["items"][0]["tmdb"].as_i64(), rows[0]["items"][0]["title"].as_str()), (Some(local), Some("Custom Film")));
+        assert_eq!(titles.get(false, local).unwrap().item.as_str(), "custom:film");
+
+        let m = manifest(vec![], vec![ManifestResource::Full { name: "meta".into(), types: vec!["movie".into()], prefixes: vec!["custom:".into()] }], &["movie"], &[]);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let ask_meta = move |_: &String, kind: &str, id: &str| -> Result<Value, String> {
+            log.lock().unwrap().push(format!("{kind}|{id}"));
+            Ok(json!({ "meta": { "id": id, "type": kind, "name": "Custom Film Loaded", "description": "Loaded." } }))
+        };
+        let loaded = addons.load_title_from(&titles, false, local, &[("a".to_string(), m)], ask_meta, |_, _| panic!("Cinemeta asked though the add-on had meta")).unwrap();
+        assert_eq!((loaded.item.as_str(), loaded.meta["name"].as_str()), ("custom:film", Some("Custom Film Loaded")));
+        assert_eq!(titles.details(false, local).unwrap()["title"], "Custom Film Loaded");
+        assert_eq!(*seen.lock().unwrap(), ["movie|custom:film"]);
+        assert_eq!(stream_target_of(&loaded, false), StreamTarget { kind: "movie".into(), id: "custom:film".into(), video: Some("custom:film".into()) });
+
+        let show_local = titles.put(true, "custom:show", json!({ "id": "custom:show", "type": "series", "name": "Custom Show" })).unwrap();
+        let sm = manifest(vec![], vec![ManifestResource::Full { name: "meta".into(), types: vec!["series".into()], prefixes: vec!["custom:".into()] }], &["series"], &[]);
+        let shown = addons.load_title_from(&titles, true, show_local, &[("s".to_string(), sm)], |_: &String, kind: &str, id: &str| {
+            assert_eq!((kind, id), ("series", "custom:show"));
+            Ok(json!({ "meta": { "id": id, "type": kind, "name": "Custom Show Loaded" } }))
+        }, |_, _| panic!("Cinemeta asked")).unwrap();
+        let target = stream_target_of(&shown, true);
+        assert_eq!((target.kind.as_str(), target.id.as_str(), target.video), ("series", "custom:show", None));
+
+        // A meta add-on that takes only tt ids is not asked for a custom id.
+        let tt_only = manifest(vec![], vec![ManifestResource::Full { name: "meta".into(), types: vec!["movie".into()], prefixes: vec!["tt".into()] }], &["movie"], &[]);
+        let kept = addons.load_title_from(&titles, false, local, &[("t".to_string(), tt_only)],
+            |_: &String, _: &str, _: &str| panic!("asked an add-on whose prefixes don’t fit"), |_, _| None).unwrap();
+        assert_eq!(kept.meta["name"], "Custom Film Loaded");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_meta_still_makes_a_preview_card_and_loads_to_none() {
+        let d = dir("bare");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let bare = json!({ "id": "custom:bare", "type": "movie" });
+        let cat = manifest(vec![catalog("movie", "list", "List")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), cat)], &Value::Null, false, &titles,
+            |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [bare.clone()] })));
+        assert_eq!(rows.len(), 1);
+        let card = &rows[0]["items"][0];
+        let local = local_id(false, "custom:bare");
+        assert_eq!((card["tmdb"].as_i64(), card["title"].as_str()), (Some(local), Some("custom:bare")));
+        assert!(titles.get(false, local).is_none(), "the entry without a name isn't stored as metadata");
+        let m = manifest(vec![], vec![ManifestResource::Short("meta".into())], &["movie"], &[]);
+        let loaded = addons.load_title_from(&titles, false, local, &[("a".to_string(), m)],
+            |_: &String, _: &str, _: &str| panic!("asked meta for an id with no registry entry"),
+            |_, _| panic!("asked Cinemeta for an id with no registry entry"));
+        assert!(loaded.is_none(), "a page with no metadata fails cleanly");
+
+        // With only a stored preview, no add-on and no Cinemeta, the page still gets the preview fields.
+        let local2 = titles.put(false, "tt77", json!({ "id": "tt77", "type": "movie", "name": "Preview Film", "poster": "https://img.example/p.jpg" })).unwrap();
+        let no_addons: Vec<(String, Manifest)> = Vec::new();
+        let loaded2 = addons.load_title_from(&titles, false, local2, &no_addons, |_: &String, _: &str, _: &str| Ok(Value::Null), |_, _| None).unwrap();
+        assert_eq!(loaded2.meta["name"], "Preview Film");
+        let page = titles.details(false, local2).unwrap();
+        assert_eq!((page["title"].as_str(), page["poster"].as_str()), (Some("Preview Film"), Some("https://img.example/p.jpg")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn titles_load_from_addon_meta_then_cinemeta_without_tmdb() {
+        let d = dir("load");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let m = manifest(vec![], vec![ManifestResource::Full { name: "meta".into(), types: vec!["movie".into()], prefixes: vec!["tt".into()] }], &["movie"], &["tt"]);
+        let local = titles.put(false, "tt100", json!({ "id": "tt100", "type": "movie", "name": "Preview" })).unwrap();
+        let got = addons.load_title_from(&titles, false, local, &[("a".to_string(), m.clone())],
+            |_: &String, kind: &str, id: &str| { assert_eq!((kind, id), ("movie", "tt100")); Ok(json!({ "meta": { "id": id, "type": kind, "name": "From Add-on" } })) },
+            |_, _| panic!("Cinemeta asked after the add-on answered")).unwrap();
+        assert_eq!(got.meta["name"], "From Add-on");
+
+        let local2 = titles.put(false, "tt200", json!({ "id": "tt200", "type": "movie", "name": "Preview Two" })).unwrap();
+        let no_addons: Vec<(String, Manifest)> = Vec::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let got2 = addons.load_title_from(&titles, false, local2, &no_addons, |_: &String, _: &str, _: &str| panic!("no add-on declares meta"),
+            |show, imdb| {
+                log.lock().unwrap().push(format!("{show}|{imdb}"));
+                Some(json!({ "id": "tt200", "type": "movie", "name": "From Cinemeta", "poster": "https://img.example/cm.jpg" }))
+            }).unwrap();
+        assert_eq!((got2.meta["name"].as_str(), got2.meta["poster"].as_str()), (Some("From Cinemeta"), Some("https://img.example/cm.jpg")));
+        assert_eq!(*seen.lock().unwrap(), ["false|tt200"]);
+        assert_eq!(titles.details(false, local2).unwrap()["title"], "From Cinemeta");
+
+        // A failed add-on meta falls through to Cinemeta; a bad answer doesn't replace the stored preview.
+        let local3 = titles.put(false, "tt300", json!({ "id": "tt300", "type": "movie", "name": "Preview Three" })).unwrap();
+        let got3 = addons.load_title_from(&titles, false, local3, &[("a".to_string(), m)],
+            |_: &String, _: &str, _: &str| Err("it didn’t answer".into()),
+            |show, imdb| { assert_eq!((show, imdb), (false, "tt300")); Some(json!({ "id": "tt300", "type": "movie", "name": "Cinemeta Three" })) }).unwrap();
+        assert_eq!(got3.meta["name"], "Cinemeta Three");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn malformed_empty_or_failed_catalogs_drop_only_their_row() {
+        let d = dir("partial");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let m = |id: &str| manifest(vec![catalog("movie", id, id)], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let all = vec![
+            ("good".to_string(), "good".to_string(), "Good".to_string(), m("ok")),
+            ("empty".to_string(), "empty".to_string(), "Empty".to_string(), m("empty")),
+            ("gone".to_string(), "gone".to_string(), "Gone".to_string(), m("gone")),
+            ("bad".to_string(), "bad".to_string(), "Bad".to_string(), m("bad")),
+            ("error".to_string(), "error".to_string(), "Error".to_string(), m("error")),
+        ];
+        let ask = |who: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> { match who.as_str() {
+            "good" => Ok(json!({ "metas": [meta("tt1", "movie", "Good Film")] })),
+            "empty" => Ok(json!({ "metas": [] })),
+            "gone" => Ok(Value::Null),
+            "bad" => Ok(json!({ "metas": "not a list" })),
+            "error" => Err("it answered with error 500".into()),
+            _ => unreachable!(),
+        } };
+        let rows = addons.rows_from(all, &Value::Null, false, &titles, ask);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "addon:good:ok");
+        assert_eq!(rows[0]["items"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn row_choices_are_read_and_written_in_the_account_setting() {
+        let d = dir("rows-setting");
+        let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        set_row_in(&link, "a", "top", false, |_| {}).unwrap();
+        assert_eq!(row_setting(&link), json!({ "a:top": false }));
+        set_row_in(&link, "a", "more", true, |_| {}).unwrap();
+        set_row_in(&link, "a", "off", false, |_| {}).unwrap();
+        assert_eq!(row_setting(&link), json!({ "a:top": false, "a:more": true, "a:off": false }));
+        set_row_in(&link, "a", "top", true, |_| {}).unwrap();
+        let setting = row_setting(&link);
+        assert_eq!(setting, json!({ "a:top": true, "a:more": true, "a:off": false }));
+        let m = manifest(vec![catalog("movie", "top", "Top"), catalog("movie", "more", "More"), catalog("movie", "off", "Off")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &setting, false, &titles,
+            |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] })));
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:top", "addon:a:more"]);
+        for (body, want) in [
+            (json!({ "catalog": "top", "on": true }), "Choose an add-on."),
+            (json!({ "addon": "a", "on": true }), "Choose a catalog."),
+            (json!({ "addon": "a", "catalog": "top" }), "Say whether the row is shown."),
+            (json!({ "addon": "a:b", "catalog": "top", "on": true }), "Choose an add-on."),
+            (json!({ "addon": "secret-token", "catalog": "c".repeat(300), "on": true }), "Choose a catalog."),
+        ] {
+            let why = row_choice(&body).unwrap_err();
+            assert_eq!(why, want);
+            assert!(!why.contains("secret"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cinemeta_answers_are_bounded_cached_and_clean_on_failure() {
+        let state_replies = Arc::new(Mutex::new(0u8));
+        let replies = state_replies.clone();
+        let (base, asked) = serve(move |url| {
+            let phase = *replies.lock().unwrap();
+            match (url, phase) {
+                ("/meta/movie/tt1.json", 0) => (200, json!({ "meta": { "id": "tt1", "type": "movie", "name": "Cinemeta Film" } }).to_string()),
+                ("/meta/movie/tt1.json", 1) => (500, String::new()),
+                ("/meta/movie/tt1.json", _) => (200, json!({ "meta": { "id": "tt1", "type": "movie", "name": "Cinemeta Film Again" } }).to_string()),
+                ("/meta/series/tt2.json", _) => (404, String::new()),
+                ("/meta/movie/tt3.json", _) => (200, "not json".to_string()),
+                ("/meta/movie/tt4.json", _) => (200, "{}".to_string()),
+                _ => (404, String::new()),
+            }
+        });
+        let state = CinemetaState::new();
+        let wait = Duration::from_secs(2);
+        let first = cinemeta_cached(&state, &base, wait, false, "tt1").unwrap();
+        assert_eq!(first["name"], "Cinemeta Film");
+        assert_eq!(cinemeta_cached(&state, &base, wait, false, "tt1").unwrap()["name"], "Cinemeta Film");
+        let count = |url: &str| asked.lock().unwrap().iter().filter(|u| u.as_str() == url).count();
+        assert_eq!(count("/meta/movie/tt1.json"), 1, "a good answer is kept");
+
+        *state_replies.lock().unwrap() = 1;
+        state.cache.lock().unwrap().get_mut("movie|tt1").unwrap().0 = Instant::now().checked_sub(Duration::from_secs(601)).unwrap();
+        assert!(cinemeta_cached(&state, &base, wait, false, "tt1").is_none());
+        assert_eq!(count("/meta/movie/tt1.json"), 2);
+        assert!(cinemeta_cached(&state, &base, wait, false, "tt1").is_none());
+        assert_eq!(count("/meta/movie/tt1.json"), 2, "a failure is kept for twenty seconds");
+        state.cache.lock().unwrap().get_mut("movie|tt1").unwrap().0 = Instant::now().checked_sub(Duration::from_secs(21)).unwrap();
+        *state_replies.lock().unwrap() = 2;
+        assert_eq!(cinemeta_cached(&state, &base, wait, false, "tt1").unwrap()["name"], "Cinemeta Film Again");
+        assert_eq!(count("/meta/movie/tt1.json"), 3);
+        assert!(cinemeta_cached(&state, &base, wait, true, "tt2").is_none(), "a 404 is no metadata");
+        assert!(cinemeta_cached(&state, &base, wait, false, "tt3").is_none(), "malformed JSON is no metadata");
+        assert!(cinemeta_cached(&state, &base, wait, false, "tt4").is_none(), "a 200 without a meta object is no metadata");
+        assert!(cinemeta_cached(&state, &base, wait, false, "tt4").is_none());
+        assert_eq!(count("/meta/movie/tt4.json"), 1, "that nonsense is cached as a failure, not a good answer");
+        assert!(cinemeta_cached(&state, &base, wait, false, "not-an-imdb").is_none(), "a bad id never makes a request");
+        assert_eq!(count("/meta/movie/not-an-imdb.json"), 0);
+
+        let slow = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let slow_base = format!("http://{}", slow.server_addr());
+        std::thread::spawn(move || {
+            for r in slow.incoming_requests() {
+                std::thread::sleep(Duration::from_millis(800));
+                let _ = r.respond(tiny_http::Response::from_string(json!({ "meta": { "id": "tt9", "type": "movie", "name": "Late" } }).to_string()));
+            }
+        });
+        let started = Instant::now();
+        assert!(cinemeta_cached(&CinemetaState::new(), &slow_base, Duration::from_millis(100), false, "tt9").is_none());
+        assert!(started.elapsed() < Duration::from_millis(700), "gave up within the short wait: {:?}", started.elapsed());
+    }
+}
