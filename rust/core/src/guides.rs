@@ -438,7 +438,8 @@ impl Guides {
             .map_err(|e| e.to_string())?;
         let final_path = self.dir.join(format!("{source}.xml.gz"));
         std::fs::rename(&out_path, &final_path).map_err(|e| e.to_string())?;
-        marks.commit()?;
+        // The guide is there and good: what it says of new episodes is worth less than it.
+        if let Err(e) = marks.commit() { eprintln!("guide: its marks were not kept: {e}"); }
         // Record what this file is (source/regions/format/when) beside it, so a restarted
         // core can tell a genuinely fresh guide from a same-age file built for other regions.
         if let Err(e) = self.write_guide_meta(source, regions, now_ms()) {

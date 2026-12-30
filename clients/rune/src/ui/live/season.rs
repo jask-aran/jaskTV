@@ -897,7 +897,7 @@ fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>,
             if g.over.as_ref() == Some(&me) { over = Some((*r, *at)); }
             let left = (at - 15.0).min(w - 28.0);
             if remote && on_tv() { stops.push((round_key(key, back, *n), left + 15.0)); }
-            lane = lane.child(marker(s, key, r, me, (near(i) >= CLOSE).then_some(size), x.rounds[..*n].iter().all(|r| r.over), remote).absolute((left, 5.0)));
+            lane = lane.child(marker(s, key, r, me, (near(i) >= CLOSE).then_some(size), x.rounds[..*n].iter().all(|r| r.over), remote).absolute(left, 5.0));
         }
         // Under the rounds, or beside the playoffs: who won.
         let won = x.champions.first().filter(|_| !hidden(s)).map(|w| w.name.clone());

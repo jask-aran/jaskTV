@@ -247,13 +247,15 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let (home, friend, stranger) = (here().await, here().await, here().await);
-            let addr = home.addr();
+            let (addr, home2) = (home.addr(), home.clone());
             with(|s| s.known.insert(friend.id(), Instant::now()));
             let ids = tokio::spawn(async move { let mut let_in = vec![]; for _ in 0..2 { let c = home.accept().await.unwrap().await.unwrap(); let known = introduced(&c); let_in.push(known); if known { c.closed().await; } } let_in });
             let c = friend.connect(addr.clone(), WEB).await.unwrap(); c.close(0u8.into(), b"");
             let c = stranger.connect(addr, WEB).await.unwrap();
-            assert!(matches!(c.closed().await, iroh::endpoint::ConnectionError::ApplicationClosed(e) if e.reason.as_ref() == b"not introduced"));
+            let why = c.closed().await;
+            assert!(matches!(&why, iroh::endpoint::ConnectionError::ApplicationClosed(e) if e.reason.as_ref() == b"not introduced"), "{why}");
             assert_eq!(ids.await.unwrap(), [true, false]);
+            drop(home2);
             with(|s| s.known.clear());
         });
     }

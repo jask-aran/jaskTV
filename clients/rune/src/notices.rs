@@ -34,6 +34,9 @@ fn tells_here(android: bool, windows: bool, phone: bool, desktop_layout: bool, t
     ((android || test) && phone) || ((windows || test) && desktop_layout)
 }
 
+/// Whether this is a PC that goes on by the clock when the app is closed.
+fn computer() -> bool { cfg!(any(windows, test)) && ui::desktop_layout() }
+
 /// Whether this is a phone.
 pub(crate) fn phone() -> bool {
     #[cfg(target_os = "android")]
