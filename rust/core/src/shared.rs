@@ -220,10 +220,8 @@ impl Shared {
                     5
                 },
             );
-            let slept = Instant::now();
-            while slept.elapsed() < wait && self.link.sign_in_epoch() == epoch {
-                std::thread::sleep(Duration::from_millis(500));
-            }
+            // Rest on the wake condition until the wait is up or a sign-in moves the epoch.
+            self.link.wait_sign_in_change(epoch, wait);
         }
     }
 

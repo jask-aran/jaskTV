@@ -430,6 +430,8 @@ pub struct Link {
     run_wake: Mutex<()>,
     run_wake_cv: Condvar,
     run_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    rest_checks: std::sync::atomic::AtomicUsize,
     /// Bumped on every transition into a signed-in account (login, pair approval):
     /// background passes that deferred at startup (provider, matcher, shared and
     /// guides on embedded Android) end their deferral at once instead of waiting
@@ -535,6 +537,8 @@ impl Link {
             run_wake: Mutex::new(()),
             run_wake_cv: Condvar::new(),
             run_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            rest_checks: std::sync::atomic::AtomicUsize::new(0),
             sign_in_epoch: std::sync::atomic::AtomicU64::new(0),
         });
         if fresh {
@@ -725,6 +729,32 @@ impl Link {
             self.run_epoch.load(std::sync::atomic::Ordering::SeqCst),
             timeout,
         );
+    }
+
+    /// Waits up to `timeout` while the sign-in epoch stays `epoch`; true when it moved. Rests until a wake
+    /// instead of checking every half second, and wakes at once on a sign-in.
+    pub(crate) fn wait_sign_in_change(&self, epoch: u64, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        let mut seen = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            #[cfg(test)]
+            self.rest_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.sign_in_epoch() != epoch {
+                return true;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let guard = self.run_wake.lock().unwrap();
+            if self.run_epoch.load(std::sync::atomic::Ordering::SeqCst) != seen {
+                drop(guard);
+                seen = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            let _ = self.run_wake_cv.wait_timeout(guard, left).unwrap();
+            seen = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// The current sign-in epoch (see the `sign_in_epoch` field): background
@@ -4364,6 +4394,29 @@ mod tests {
         assert!(matches!(link.status(), Status::Waiting(m) if m == "Starting sign-in…"));
         assert!(link.woke_since(epoch));
         assert_eq!(link.saved.lock().unwrap().tag, "tagtag12");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_for_sign_in_rests_until_the_epoch_moves_or_its_time_ends() {
+        let (dir, link) = load_saved("sign-in-rest", Saved::default(), "");
+        let epoch = link.sign_in_epoch();
+        link.rest_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+        let at = Instant::now();
+        assert!(!link.wait_sign_in_change(epoch, Duration::from_millis(400)), "nothing changed");
+        assert!(at.elapsed() >= Duration::from_millis(300), "the wait ended early");
+        let checks = link.rest_checks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(checks <= 2, "a quiet wait checked {checks} times in 400 ms");
+        let other = link.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            other.sign_in_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            other.wake_run();
+        });
+        let at = Instant::now();
+        assert!(link.wait_sign_in_change(epoch, Duration::from_secs(5)), "the sign-in moved the epoch");
+        assert!(at.elapsed() < Duration::from_secs(1), "a sign-in took too long to wake the wait");
+        stopper.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
