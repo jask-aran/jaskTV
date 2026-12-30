@@ -112,7 +112,7 @@ pub struct LanPeer {
     asked: Mutex<HashMap<u64, (String, Sender<Value>)>>,
     questions: AtomicU64,
     /// Answers a linked device's question: a path of the few home.rs knows.
-    answer: OnceLock<Box<dyn Fn(&str) -> Option<Got> + Send + Sync>>,
+    answer: OnceLock<Box<dyn Fn(&str, Option<&Value>) -> Option<Got> + Send + Sync>>,
     answering: AtomicUsize,
     /// Told of each presence as it comes, with the device's id.
     heard: OnceLock<Box<dyn Fn(&str, &Value) + Send + Sync>>,
@@ -290,24 +290,40 @@ impl LanPeer {
         let _ = self.heard.set(Box::new(heard));
     }
 
-    pub(crate) fn on_ask(&self, answer: impl Fn(&str) -> Option<Got> + Send + Sync + 'static) {
+    pub(crate) fn on_ask(&self, answer: impl Fn(&str, Option<&Value>) -> Option<Got> + Send + Sync + 'static) {
         let _ = self.answer.set(Box::new(answer));
     }
 
-    /// What the linked devices heard from lately do for others.
+    /// What the devices linked on this network, and heard from lately, do for others.
     pub(crate) fn offers(&self) -> Vec<(String, Offer)> {
+        let near = self.near();
         let all = self.offers.lock().unwrap();
-        all.iter().filter(|(_, (_, at))| at.elapsed() < crate::home::GONE).map(|(id, (o, _))| (id.clone(), *o)).collect()
+        all.iter().filter(|(id, (_, at))| near.contains(id) && at.elapsed() < crate::home::GONE).map(|(id, (o, _))| (id.clone(), *o)).collect()
+    }
+
+    /// The same with those linked over the account server, for what is short enough to come that way.
+    pub(crate) fn offers_anywhere(&self) -> Vec<(String, Offer)> {
+        let (mut out, far) = (self.offers(), crate::far::peers());
+        let all = self.offers.lock().unwrap();
+        out.extend(far.into_iter().filter_map(|id| all.get(&id).map(|(o, _)| (id.clone(), *o))));
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
     }
 
     /// Asks a linked device for `path`. None: it has no answer, the link closed, or `within` went by.
-    pub(crate) fn ask(&self, device: &str, path: &str, within: Duration) -> Option<Got> {
+    pub(crate) fn ask(&self, device: &str, path: &str, within: Duration) -> Option<Got> { self.ask_with(device, path, None, within) }
+
+    /// [`Self::ask`], with something to be taken there.
+    pub(crate) fn ask_with(&self, device: &str, path: &str, body: Option<&Value>, within: Duration) -> Option<Got> {
         let until = Instant::now() + within;
         let n = self.questions.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         self.asked.lock().unwrap().insert(n, (device.to_string(), tx));
         let read = || {
-            if !self.send_to(device, json!({ "ask": n, "path": path })) {
+            let mut question = json!({ "ask": n, "path": path });
+            if let Some(b) = body { question["body"] = b.clone(); }
+            if !self.send_to(device, question) {
                 return None;
             }
             let mut got = Got::default();
@@ -329,7 +345,7 @@ impl LanPeer {
     }
 
     /// Works out the answer on a thread of its own, and sends it in pieces: heartbeats and remote keys go in between.
-    fn answer_to(self: &Arc<Self>, device: String, n: u64, path: String) {
+    fn answer_to(self: &Arc<Self>, device: String, n: u64, path: String, body: Option<Value>, far: bool) {
         if self.answering.fetch_add(1, Ordering::SeqCst) >= 8 {
             self.answering.fetch_sub(1, Ordering::SeqCst);
             self.send_to(&device, json!({ "answer": n }));
@@ -338,13 +354,13 @@ impl LanPeer {
         let this = self.clone();
         std::thread::spawn(move || {
             // A panic in an answer must not use up its place.
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.answer.get()?(&path))).ok().flatten();
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.answer.get()?(&path, body.as_ref()))).ok().flatten();
             this.answering.fetch_sub(1, Ordering::SeqCst);
-            let Some((text, got)) = got.and_then(|g| Some((String::from_utf8(g.body.clone()).ok()?, g))) else {
+            let Some((text, got)) = got.filter(|g| !far || g.body.len() <= crate::far::LONGEST).and_then(|g| Some((String::from_utf8(g.body.clone()).ok()?, g))) else {
                 this.send_to(&device, json!({ "answer": n }));
                 return;
             };
-            for (piece, last) in pieces(&text, PIECE) {
+            for (piece, last) in pieces(&text, if far { crate::far::PIECE } else { PIECE }) {
                 let mut f = json!({ "answer": n, "body": piece, "last": last });
                 if last {
                     (f["delta"], f["now"]) = (json!(got.delta), json!(got.now));
@@ -356,8 +372,17 @@ impl LanPeer {
         });
     }
 
-    /// Devices linked to core right now.
+    /// Devices linked to core right now, on this network or over the account server.
     pub fn linked(&self) -> Vec<String> {
+        let mut all = self.near();
+        all.extend(crate::far::peers().into_iter().filter(|d| self.allowed(d)));
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Those on this network.
+    pub(crate) fn near(&self) -> Vec<String> {
         self.writers.lock().unwrap().keys().cloned().collect()
     }
 
@@ -400,7 +425,8 @@ impl LanPeer {
     }
 
     pub fn share(&self, record: &jasktv_engine::records::WireRecord) {
-        for id in self.linked() {
+        // The others get it from the account server as soon.
+        for id in self.near() {
             self.send_to(&id, json!({"records":[record]}));
         }
     }
@@ -412,11 +438,11 @@ impl LanPeer {
         let Some((me, key)) = self.link.mesh_identity() else {
             return false;
         };
-        let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else {
-            return false;
-        };
         f["from"] = json!(me);
         f["at"] = json!(now());
+        let Some((out, theirs)) = self.writers.lock().unwrap().get(device).cloned() else {
+            return crate::far::send(&me, &key, device, f);
+        };
         f["sid"] = json!(theirs);
         let line = crypto::seal(&key, "lan", "frame", &f.to_string());
         let mut o = out.lock().unwrap();
@@ -440,7 +466,7 @@ impl LanPeer {
         if !self.link.in_app() {
             self.refresh_devices(Duration::from_secs(60));
         }
-        let linked = self.linked();
+        let (linked, near) = (self.linked(), self.near());
         let mut presence = self.presence.lock().unwrap().clone();
         // One that isn't on this network has said it over the account server.
         for (id, p) in crate::logins::far() {
@@ -467,7 +493,7 @@ impl LanPeer {
             .filter(|d| d["id"].as_str() != me.as_deref())
             .map(|d| {
                 let id = d["id"].as_str().unwrap_or("");
-                json!({ "id": id, "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"], "near": linked.iter().any(|l| l == id),
+                json!({ "id": id, "name": d["name"], "kind": d["kind"], "lastSeen": d["lastSeen"], "near": near.iter().any(|l| l == id),
                     "platform": presence.get(id).map(|p| p["platform"].clone()),
                     "presence": presence.get(id).filter(|p| fresh(p)) })
             }).collect();
@@ -522,7 +548,7 @@ impl LanPeer {
     }
 
     /// Reads who is in the account, unless that was done less than `within` ago.
-    fn refresh_devices(&self, within: Duration) {
+    pub(crate) fn refresh_devices(&self, within: Duration) {
         {
             let mut devices = self.devices.lock().unwrap();
             if self.link.identity().is_none() {
@@ -709,7 +735,7 @@ impl LanPeer {
                 }
             }
             if !known.is_empty() && Instant::now() >= copy_at {
-                let linked = self.linked();
+                let linked = self.near();
                 copy_at =
                     Instant::now() + Duration::from_secs(if linked.is_empty() { 2 } else { 30 });
                 for (id, addr) in known.values().filter(|(id, _)| linked.contains(id)) {
@@ -882,6 +908,7 @@ impl LanPeer {
             if writers.contains_key(&device) && dial.is_some() != (me < device.as_str()) {
                 return None;
             }
+            crate::far::forget(&device);
             if let Some((old, _)) = writers.insert(device.clone(), (out.clone(), theirs.clone())) {
                 let _ = old.lock().unwrap().shutdown(std::net::Shutdown::Both);
             }
@@ -897,30 +924,10 @@ impl LanPeer {
                 *key,
             );
             std::thread::spawn(move || {
-                let name = this.link.name();
                 while this.current(&me, &key) && this.allowed(&device) && this.active(&device, &out)
                 {
-                    let t = now();
-                    let mut f = json!({"from": me, "at": t, "sid": theirs, "ping": t});
-                    if this.link.serves() {
-                        f["server"] = json!(true);
-                    }
-                    if this.link.in_app() {
-                        let mut p = LOCAL.lock().unwrap().clone();
-                        if !p.is_object() {
-                            p = json!({"at":t});
-                        }
-                        p["device"] = json!(me);
-                        p["deviceKind"] = json!(this.link.device_kind());
-                        p["platform"] = json!(platform_name());
-                        p["name"] = json!(name);
-                        p["who"] = this.link.who();
-                        if p["at"].is_null() {
-                            p["at"] = json!(t);
-                        }
-                        f["presence"] = p;
-                        f["offer"] = json!(crate::home::offer());
-                    }
+                    let mut f = this.state(&me);
+                    (f["from"], f["at"], f["sid"]) = (json!(me), json!(now()), json!(theirs));
                     let line = crypto::seal(&key, "lan", "frame", &f.to_string());
                     if writeln!(out.lock().unwrap(), "{line}").is_err() {
                         break;
@@ -963,44 +970,7 @@ impl LanPeer {
                     self.link.receive_records(key, records);
                 }
             }
-            if self.link.in_app() {
-                if let Ok(o) = serde_json::from_value::<Offer>(f["offer"].clone()) {
-                    self.offers.lock().unwrap().insert(device.clone(), (o, Instant::now()));
-                }
-                if let (Some(n), Some(path)) = (f["ask"].as_u64(), f["path"].as_str()) {
-                    self.answer_to(device.clone(), n, path.to_string());
-                }
-                if let Some(n) = f["answer"].as_u64() {
-                    if let Some((_, to)) = self.asked.lock().unwrap().get(&n).filter(|(of, _)| *of == device) {
-                        let _ = to.send(f.clone());
-                    }
-                }
-            }
-            if f["presence"]["device"] == device {
-                let mut p = f["presence"].clone();
-                // Its app is in front ("remote": it takes a remote's keys), or a player is open there.
-                if p["remote"] == true || p["item"].is_object() || p["title"].is_string() {
-                    crate::skips::note_device();
-                }
-                p["received"] = json!(now());
-                if let Some(heard) = self.heard.get() {
-                    heard(&device, &p);
-                }
-                self.presence.lock().unwrap().insert(device.clone(), p.clone());
-                // After it is kept: the app is told to look again.
-                if self.link.in_app() { crate::typing::heard(me, &device, &p); }
-            }
-            if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
-                // Keep the sender device id on the command so a phone receiving an
-                // "openRemote" request knows which device to point its remote at.
-                let mut command = f["command"].clone();
-                command["from"] = f["from"].clone();
-                match command["type"].as_str() {
-                    Some("askText") => { crate::typing::asked(&device, &command); }
-                    Some("text") if !crate::typing::fits(&command["text"]) => {}
-                    _ => receive(command),
-                }
-            }
+            self.take(me, &device, &f, false);
         }
         let mut writers = self.writers.lock().unwrap();
         if writers
@@ -1025,6 +995,84 @@ impl LanPeer {
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
         Some(())
+    }
+
+    /// What this device says of itself, at every heartbeat and when it changes.
+    pub(crate) fn state(&self, me: &str) -> Value {
+        let t = now();
+        let mut f = json!({ "ping": t });
+        if self.link.serves() {
+            f["server"] = json!(true);
+        }
+        if self.link.in_app() {
+            let mut p = LOCAL.lock().unwrap().clone();
+            if !p.is_object() {
+                p = json!({ "at": t });
+            }
+            p["device"] = json!(me);
+            p["deviceKind"] = json!(self.link.device_kind());
+            p["platform"] = json!(platform_name());
+            p["name"] = json!(self.link.name());
+            p["who"] = self.link.who();
+            if p["at"].is_null() {
+                p["at"] = json!(t);
+            }
+            f["presence"] = p;
+            f["offer"] = json!(crate::home::offer());
+        }
+        f
+    }
+
+    /// What a linked device's frame says or asks. `far`: it came over the account server (far.rs).
+    pub(crate) fn take(self: &Arc<Self>, me: &str, device: &str, f: &Value, far: bool) {
+        if self.link.in_app() || self.link.serves() {
+            if let Ok(o) = serde_json::from_value::<Offer>(f["offer"].clone()) {
+                self.offers.lock().unwrap().insert(device.to_string(), (o, Instant::now()));
+            }
+            if let (Some(n), Some(path)) = (f["ask"].as_u64(), f["path"].as_str()) {
+                self.answer_to(device.to_string(), n, path.to_string(), f.get("body").cloned(), far);
+            }
+            if let Some(n) = f["answer"].as_u64() {
+                if let Some((_, to)) = self.asked.lock().unwrap().get(&n).filter(|(of, _)| *of == device) {
+                    let _ = to.send(f.clone());
+                }
+            }
+        }
+        if f["presence"]["device"] == device {
+            let mut p = f["presence"].clone();
+            // Its app is in front ("remote": it takes a remote's keys), or a player is open there.
+            if p["remote"] == true || p["item"].is_object() || p["title"].is_string() {
+                if far { crate::skips::note_away(); } else { crate::skips::note_device(); }
+            }
+            p["received"] = json!(now());
+            if let Some(heard) = self.heard.get() {
+                heard(device, &p);
+                if far { crate::logins::is_far(device); }
+            }
+            self.presence.lock().unwrap().insert(device.to_string(), p.clone());
+            // After it is kept: the app is told to look again.
+            if self.link.in_app() { crate::typing::heard(me, device, &p); }
+        }
+        if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
+            // Keep the sender device id on the command so a phone receiving an
+            // "openRemote" request knows which device to point its remote at.
+            let mut command = f["command"].clone();
+            command["from"] = f["from"].clone();
+            match command["type"].as_str() {
+                Some("askText") => { crate::typing::asked(device, &command); }
+                Some("text") if !crate::typing::fits(&command["text"]) => {}
+                _ => receive(command),
+            }
+        }
+    }
+
+    /// A device linked over the account server hasn't been heard from for a while.
+    pub(crate) fn far_gone(&self, device: &str, server: bool) {
+        self.presence.lock().unwrap().remove(device);
+        self.offers.lock().unwrap().remove(device);
+        self.asked.lock().unwrap().retain(|_, (of, _)| of != device);
+        crate::typing::gone(device);
+        if server { crate::logins::server_changed(); }
     }
 
     fn active(&self, device: &str, out: &Arc<Mutex<TcpStream>>) -> bool {

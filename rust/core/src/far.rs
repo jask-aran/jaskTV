@@ -1,0 +1,287 @@
+//! The devices' link (lanpeer.rs) between two that aren't on one network: the same frames, carried sealed over the account
+//! server's live connection, which passes them on, stores nothing and can't read them. So who has a playlist's stream is
+//! settled between a phone on a train, a laptop at a friend's and the computer at home as it is in one house: they say what
+//! they have open, ask the home server before they read, and tell each other to let go.
+//!
+//! A device that comes into use greets the others ("hello", with a number of its own); one that hears it answers with its
+//! number, and each then puts the other's in every frame, which also counts up: nothing old can be played back. The link is
+//! kept while one of the two is in use, and lapses when both have been still for a while, so idle devices send nothing.
+//! Where the home network links the two, that is used instead. An older app doesn't answer, and is told the older way (relay.rs).
+
+use crate::Core;
+use jasktv_engine::crypto::{self, AccountKey};
+use jasktv_engine::random_hex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How often a device says again what it does, while either is in use.
+const BEAT: Duration = Duration::from_secs(20);
+/// One not heard from for this long is no longer linked.
+const LAPSE: Duration = Duration::from_secs(70);
+/// The account server drops longer messages (16 KB, with what it adds) without a word.
+const MOST: usize = 15 * 1024;
+/// How much of an answer goes in one frame: sealed, and with its quotes escaped, it still fits.
+pub(crate) const PIECE: usize = 4 * 1024;
+/// Longer answers aren't sent this way.
+pub(crate) const LONGEST: usize = 256 * 1024;
+
+struct Peer {
+    /// Its number.
+    theirs: String,
+    /// It has shown that it knows ours, so it is there now.
+    proven: bool,
+    /// It hasn't heard yet what this device does.
+    new: bool,
+    heard: Instant,
+    server: bool,
+    in_use: bool,
+}
+
+struct State {
+    mine: String,
+    peers: HashMap<String, Peer>,
+    /// How many frames were sent, to anyone, and the last one's number from each device under the number it goes by. Both
+    /// outlast a link: it may have lapsed on one side only.
+    sent: u64,
+    got: HashMap<String, (String, u64)>,
+    queue: Vec<String>,
+    greet: bool,
+    in_use: bool,
+    said: Value,
+    said_at: Option<Instant>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { mine: random_hex(16), peers: HashMap::new(), sent: 0, got: HashMap::new(), queue: Vec::new(), greet: false, in_use: false, said: Value::Null, said_at: None }
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T { f(STATE.lock().unwrap().get_or_insert_with(State::default)) }
+
+/// Its app is in front, or something is open in its player.
+fn in_use(presence: &Value) -> bool { presence["remote"] == true || presence["item"].is_object() || presence["title"].is_string() }
+
+/// What came in a message.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Nothing,
+    /// There is something to send.
+    Send,
+    /// A frame of a linked device, and whether it is the first that says it is the home server.
+    Frame(Value, bool),
+}
+
+impl State {
+    fn wrap(me: &str, key: &AccountKey, v: &Value) -> Option<String> {
+        Some(json!({ "t": "presence", "link": crypto::seal(key, "link", me, &v.to_string()) }).to_string()).filter(|m| m.len() <= MOST)
+    }
+
+    fn send(&mut self, me: &str, key: &AccountKey, device: &str, mut f: Value) -> bool {
+        let Some(p) = self.peers.get(device).filter(|p| p.proven) else { return false };
+        self.sent += 1;
+        (f["sid"], f["n"]) = (json!(p.theirs), json!(self.sent));
+        let Some(m) = State::wrap(me, key, &f) else { return false };
+        self.queue.push(m);
+        true
+    }
+
+    fn receive(&mut self, me: &str, key: &AccountKey, from: &str, f: Value) -> Heard {
+        let known = f["sid"] == self.mine.as_str();
+        if let Some(theirs) = f["hello"].as_str() {
+            let answer = f["sid"].is_null();
+            if theirs.is_empty() || !(answer || known) { return Heard::Nothing; }
+            let new = || Peer { theirs: theirs.into(), proven: false, new: false, heard: Instant::now(), server: false, in_use: false };
+            let p = self.peers.entry(from.to_string()).or_insert_with(new);
+            if p.theirs != theirs { *p = new(); }
+            if answer {
+                self.queue.extend(State::wrap(me, key, &json!({ "hello": self.mine, "sid": theirs })));
+            } else {
+                (p.proven, p.new, p.heard) = (true, true, Instant::now());
+            }
+            return Heard::Send;
+        }
+        if !known { return Heard::Nothing; }
+        let Some(p) = self.peers.get_mut(from) else {
+            // Its link had lapsed here, not there.
+            self.greet = true;
+            return Heard::Send;
+        };
+        let last = self.got.get(from).filter(|(of, _)| *of == p.theirs).map_or(0, |(_, n)| *n);
+        let Some(n) = f["n"].as_u64().filter(|n| *n > last) else { return Heard::Nothing };
+        self.got.insert(from.to_string(), (p.theirs.clone(), n));
+        p.heard = Instant::now();
+        if !p.proven { (p.proven, p.new) = (true, true); }
+        if f["presence"].is_object() { p.in_use = in_use(&f["presence"]); }
+        let server = f["server"] == true && !p.server;
+        p.server |= server;
+        Heard::Frame(f, server)
+    }
+
+    /// Those that lapsed: which, and whether it was the home server.
+    fn lapsed(&mut self) -> Vec<(String, bool)> {
+        let gone: Vec<_> = self.peers.iter().filter(|(_, p)| p.heard.elapsed() >= LAPSE).map(|(id, p)| (id.clone(), p.proven, p.server)).collect();
+        gone.iter().for_each(|(id, ..)| { self.peers.remove(id); });
+        gone.into_iter().filter(|(_, proven, _)| *proven).map(|(id, _, server)| (id, server)).collect()
+    }
+
+    fn active(&self) -> bool { self.in_use || self.peers.values().any(|p| p.proven && p.in_use) }
+
+    /// Queues what is due. `state`: the frame that says what this device does.
+    fn next(&mut self, me: &str, key: &AccountKey, presence: &Value, state: impl FnOnce() -> Value) {
+        let now = in_use(presence);
+        self.greet |= now && !self.in_use;
+        self.in_use = now;
+        if std::mem::take(&mut self.greet) { self.queue.extend(State::wrap(me, key, &json!({ "hello": self.mine }))); }
+        let due = crate::relay::differs(&self.said, presence) || (self.active() && self.said_at.is_none_or(|at| at.elapsed() >= BEAT));
+        let to: Vec<String> = self.peers.iter().filter(|(_, p)| p.proven && (due || p.new)).map(|(id, _)| id.clone()).collect();
+        if due { (self.said, self.said_at) = (presence.clone(), Some(Instant::now())); }
+        if to.is_empty() { return; }
+        let f = state();
+        for id in to {
+            self.send(me, key, &id, f.clone());
+            if let Some(p) = self.peers.get_mut(&id) { p.new = false; }
+        }
+    }
+}
+
+/// The devices linked this way now.
+pub(crate) fn peers() -> Vec<String> {
+    with(|s| s.peers.iter().filter(|(_, p)| p.proven && p.heard.elapsed() < LAPSE).map(|(id, _)| id.clone()).collect())
+}
+
+/// The home server, when it is linked this way.
+pub(crate) fn server() -> Option<String> {
+    with(|s| s.peers.iter().filter(|(_, p)| p.proven && p.server && p.heard.elapsed() < LAPSE).map(|(id, _)| id.clone()).min())
+}
+
+pub(crate) fn send(me: &str, key: &AccountKey, device: &str, f: Value) -> bool {
+    let sent = with(|s| s.send(me, key, device, f));
+    if sent { crate::relay::wake(); }
+    sent
+}
+
+/// The others are greeted: the live connection is there (again), or a device left the home network.
+pub(crate) fn greet() { with(|s| s.greet = true); }
+
+/// The home network links the two now.
+pub(crate) fn forget(device: &str) { with(|s| s.peers.remove(device)); }
+
+/// What the live connection has to send of this now.
+pub(crate) fn outgoing(core: &Core, me: &str, key: &AccountKey) -> Vec<String> {
+    let presence = if core.link.in_app() { crate::lanpeer::local_presence() } else { Value::Null };
+    for (id, server) in with(State::lapsed) { core.lan.far_gone(&id, server); }
+    let state = core.lan.state(me);
+    with(|s| {
+        s.next(me, key, &presence, || state);
+        std::mem::take(&mut s.queue)
+    })
+}
+
+/// How long until something is to be sent, or a link lapses, though nothing happens.
+pub(crate) fn until_next() -> Duration {
+    with(|s| {
+        if !s.queue.is_empty() || s.greet || s.peers.values().any(|p| p.proven && p.new) { return Duration::ZERO; }
+        let beat = s.said_at.filter(|_| s.active() && !s.peers.is_empty()).map(|at| at + BEAT);
+        let lapse = s.peers.values().map(|p| p.heard + LAPSE).min();
+        [beat, lapse].into_iter().flatten().min().map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20))
+    })
+}
+
+/// A message the account server passed on from `from`, one of the account's devices.
+pub(crate) fn received(core: &Core, me: &str, key: &AccountKey, from: &str, sealed: &str) {
+    let Some(f) = crypto::open(key, "link", from, sealed).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+    if core.lan.near().iter().any(|d| d == from) { return; }
+    match with(|s| s.receive(me, key, from, f)) {
+        Heard::Nothing => {}
+        Heard::Send => crate::relay::wake(),
+        Heard::Frame(f, server) => {
+            if server { crate::logins::server_changed(); }
+            core.lan.take(me, from, &f, true);
+            if with(|s| s.peers.get(from).is_some_and(|p| p.new)) { crate::relay::wake(); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: AccountKey = [7; 32];
+
+    /// Two devices and the messages between them. What each took as frames.
+    struct Two { a: State, b: State, pa: Value, pb: Value }
+    impl Two {
+        fn run(&mut self) -> (Vec<Value>, Vec<Value>) {
+            let (mut to_a, mut to_b) = (vec![], vec![]);
+            for _ in 0..6 {
+                self.a.next("a", &KEY, &self.pa, || json!({ "presence": self.pa }));
+                self.b.next("b", &KEY, &self.pb, || json!({ "presence": self.pb, "server": true }));
+                for m in std::mem::take(&mut self.a.queue) { if let Heard::Frame(f, _) = pass(&mut self.b, "b", "a", &m) { to_b.push(f); } }
+                for m in std::mem::take(&mut self.b.queue) { if let Heard::Frame(f, _) = pass(&mut self.a, "a", "b", &m) { to_a.push(f); } }
+            }
+            (to_a, to_b)
+        }
+    }
+    fn pass(to: &mut State, me: &str, from: &str, m: &str) -> Heard {
+        let m: Value = serde_json::from_str(m).unwrap();
+        to.receive(me, &KEY, from, serde_json::from_str(&crypto::open(&KEY, "link", from, m["link"].as_str().unwrap()).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_device_that_comes_into_use_links_itself_to_an_idle_one_and_it_lapses_after() {
+        let mut t = Two { a: State::default(), b: State::default(), pa: json!({}), pb: json!({}) };
+        assert_eq!(t.run(), (vec![], vec![]), "nobody in use: nothing is sent");
+        t.pa = json!({ "remote": true });
+        let (to_a, to_b) = t.run();
+        assert!(to_b.iter().any(|f| f["presence"]["remote"] == true), "home hears that it is in use: {to_b:?}");
+        assert!(to_a.iter().any(|f| f["server"] == true) && t.a.peers["b"].server, "and says that it is the server");
+        assert_eq!(t.run(), (vec![], vec![]), "said once");
+        assert!(t.b.active(), "home keeps the link while the other is in use");
+        t.pa = json!({ "remote": true, "title": "A film", "item": { "id": "1" } });
+        assert_eq!(t.run().1.len(), 1, "what it plays is told at once");
+        t.pa = json!({});
+        assert_eq!(t.run().1.len(), 1, "and that it stopped");
+        assert!(!t.a.active() && !t.b.active());
+        for p in t.b.peers.values_mut() { p.heard = Instant::now().checked_sub(LAPSE).unwrap(); }
+        assert_eq!(t.b.lapsed(), [("a".to_string(), false)]);
+        t.pa = json!({ "remote": true });
+        let (to_a, to_b) = t.run();
+        assert!(t.b.peers["a"].proven && !to_a.is_empty() && !to_b.is_empty(), "it comes back by itself, though it had lapsed on one side only");
+    }
+
+    #[test]
+    fn an_old_frame_or_one_for_someone_else_does_nothing() {
+        let mut t = Two { a: State::default(), b: State::default(), pa: json!({ "remote": true }), pb: json!({}) };
+        t.run();
+        assert!(t.a.send("a", &KEY, "b", json!({ "command": { "type": "release" } })));
+        let m = t.a.queue.pop().unwrap();
+        assert!(matches!(pass(&mut t.b, "b", "a", &m), Heard::Frame(..)));
+        assert_eq!(pass(&mut t.b, "b", "a", &m), Heard::Nothing, "the same again");
+        assert_eq!(pass(&mut State::default(), "c", "a", &m), Heard::Nothing, "another device");
+        assert!(!t.a.send("a", &KEY, "c", json!({})), "not linked");
+        assert!(!t.a.send("a", &KEY, "b", json!({ "body": "x".repeat(MOST) })), "too long to be passed on");
+    }
+
+    #[test]
+    fn a_device_started_again_is_linked_anew() {
+        let mut t = Two { a: State::default(), b: State::default(), pa: json!({ "remote": true }), pb: json!({}) };
+        t.run();
+        t.b = State::default();
+        t.b.greet = true;
+        t.run();
+        assert!(t.b.peers["a"].proven && t.a.peers["b"].proven);
+        assert!(t.b.send("b", &KEY, "a", json!({ "ping": 1 })) && matches!(pass(&mut t.a, "a", "b", &t.b.queue.pop().unwrap()), Heard::Frame(..)));
+    }
+
+    #[test]
+    fn a_piece_of_an_answer_always_fits() {
+        let mut t = Two { a: State::default(), b: State::default(), pa: json!({ "remote": true }), pb: json!({}) };
+        t.run();
+        assert!(t.b.send("b", &KEY, "a", json!({ "answer": 1, "body": "\"".repeat(PIECE), "last": false })));
+    }
+}

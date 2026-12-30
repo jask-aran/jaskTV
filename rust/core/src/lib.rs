@@ -39,6 +39,7 @@ mod logins;
 mod matcher;
 mod peers;
 mod provider;
+mod far;
 pub mod faults;
 mod relay;
 mod reminders;

@@ -2,8 +2,9 @@
 //! on to the account's other devices, stores nothing, and can't read it: it is sealed with the account key, as the
 //! older app's (AccountManager.announce) is. It sees which device sends, when, and how much.
 //!
-//! Sent when something starts, stops or pauses, and once a minute while it plays. While nothing does, only that the app is
-//! in front: when it comes there and every few minutes, so no other device reads from a playlist's one stream then. A device
+//! Devices that both know the link over the account server (far.rs) use that; this is for older ones, and for faults.
+//!
+//! Sent when something starts, stops or pauses, and once a minute while it plays; nothing while nothing does. A device
 //! that has just connected asks the others. Only what is watched goes this way, and "stop it there": that names
 //! the play it means, so one that comes late or twice can't end a later play. And a TV's box to type in: that one is
 //! open and what it's for, said when it opens, is typed in or closes, and back to it the text, for that box only. A device
@@ -20,8 +21,6 @@ use std::time::{Duration, Instant};
 
 /// How often a play is told of again.
 const AGAIN: Duration = Duration::from_secs(60);
-/// How often it is told again that the app is in front. Much less than others wait for (`skips::QUIET`).
-const FRONT: Duration = Duration::from_secs(5 * 60);
 /// How long after connecting an app knows its account.
 const SETTLED: Duration = Duration::from_secs(6);
 /// The account server drops longer ones (16 KB, with what it adds) without a word.
@@ -46,8 +45,6 @@ struct State {
     /// What was last sent: play, title, paused.
     said: Option<(String, String, bool)>,
     said_at: Option<Instant>,
-    /// When it was last told that the app is in front, while it is.
-    front_at: Option<Instant>,
     /// The box to type in that was last sent, and when by this device's clock.
     said_text: Option<Value>,
     text_at: i64,
@@ -134,9 +131,6 @@ impl State {
         let play = self.play.as_ref().map(|(_, id)| id.clone());
         let say = play.clone().zip(now.as_ref()).map(|(id, (_, title, _, paused))| (id, title.clone(), *paused));
         let due = say.is_some() && self.said_at.is_none_or(|at| at.elapsed() >= AGAIN);
-        let front = presence["remote"] == true;
-        if !front { self.front_at = None; }
-        let due_front = front && self.front_at.is_none_or(|at| at.elapsed() >= FRONT);
         let asked_again = std::mem::take(&mut self.again);
         let answer = asked_again && say.is_some();
         let text = text_entry(presence);
@@ -151,11 +145,10 @@ impl State {
         // Whoever can type for this box says so when they hear of it. What they said for the last one may no longer be so.
         let field = |t: &Option<Value>| t.as_ref().map(|t| t["field"].clone());
         if text.is_some() && field(&text) != field(&self.said_text) { for f in self.far.values_mut() { f.reach = None; } }
-        if say == self.said && text == self.said_text && !due && !answer && !due_front && !self.ask {
+        if say == self.said && text == self.said_text && !due && !answer && !self.ask {
             return None;
         }
         let mut p = json!({ "device": me.0, "name": clip(me.1, 60), "at": clock });
-        if front { (p["front"], self.front_at) = (json!(true), Some(Instant::now())); }
         if let (Some((item, title, detail, paused)), Some(id)) = (now, &play) {
             p["title"] = json!(title);
             p["detail"] = json!(detail);
@@ -216,20 +209,22 @@ pub fn outgoing(core: &Core) -> Vec<String> {
         }
         out.extend(s.next(&presence, (&me, &name), &key, crate::link::now_ms()));
         out
-    })
+    }).into_iter().chain(crate::far::outgoing(core, &me, &key)).collect()
 }
 
 /// The live connection is there (again): what plays elsewhere is asked for, and what plays here is said.
 pub fn connected() {
     crate::faults::connected();
+    crate::far::greet();
     with(|s| {
         (s.ask, s.ask_later, s.said, s.said_at, s.said_text) = (true, Some(Instant::now() + SETTLED), None, None, None);
-        (s.said_reach, s.front_at) = (None, None);
+        s.said_reach = None;
     });
 }
 
 /// Asks the other devices now what they play.
 pub fn ask() {
+    crate::far::greet();
     with(|s| s.ask = true);
     wake();
 }
@@ -238,18 +233,24 @@ pub fn ask() {
 pub fn until_next() -> Duration {
     with(|s| {
         let again = s.said.as_ref().and(s.said_at).map(|at| at + AGAIN);
-        let next = [s.ask_later, again, s.front_at.map(|at| at + FRONT)].into_iter().flatten().min();
+        let next = [s.ask_later, again].into_iter().flatten().min();
         next.map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20))
-    })
+    }).min(crate::far::until_next())
 }
 
 /// A message the account server passed on.
 pub fn received(core: &Core, text: &str) {
     let Ok(m) = serde_json::from_str::<Value>(text) else { return };
     let (Some(from), Some((me, key))) = (m["from"].as_str(), core.link.identity()) else { return };
-    if from == me || !core.lan.allowed(from) {
-        return;
+    if from == me { return; }
+    if !core.lan.allowed(from) {
+        // One that holds the key has just joined, perhaps: the list is read now, as when it links itself at home.
+        let sealed = m["link"].as_str().filter(|s| crypto::open(&key, "link", from, s).is_ok());
+        if sealed.is_none() { return; }
+        core.lan.refresh_devices(Duration::from_secs(5));
+        if !core.lan.allowed(from) { return; }
     }
+    if let Some(sealed) = m["link"].as_str() { return crate::far::received(core, &me, &key, from, sealed); }
     // Sealed for its sender's id: one that another device sent doesn't open.
     let open = |k: &str, kind: &str| crypto::open(&key, kind, from, m[k].as_str()?).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(stop) = open("stop", "stop") {
@@ -304,7 +305,6 @@ pub fn received(core: &Core, text: &str) {
         s.far_says(from, Far { play, at, heard: Instant::now(), text: text_entry(p), reach: reach(p), name: clip(p["name"].as_str().unwrap_or(""), 60) })
     });
     if let Some(change) = news {
-        if p["front"] == true { crate::skips::note_away(); }
         if core.link.in_app() { crate::typing::heard(&me, from, p); }
         if change.can_be_asked { crate::lanpeer::receive(json!({ "type": "box" })); }
         if change.box_opened { wake(); }
@@ -478,20 +478,6 @@ mod tests {
         assert_ne!(read(&say(&film("2", true)).unwrap())["now"]["play"], next["now"]["play"], "the same film again is another play");
         s.said_at = Instant::now().checked_sub(AGAIN);
         assert!(s.next(&film("2", true), ("tv", "TV"), &KEY, 1000).is_some(), "once a minute");
-    }
-
-    #[test]
-    fn an_app_in_front_with_nothing_playing_says_so_now_and_then() {
-        let mut s = State::default();
-        let front = json!({ "remote": true });
-        let mut say = |s: &mut State, p: &Value| s.next(p, ("tv", "TV"), &KEY, 1000).map(|m| read(&m)["now"].clone());
-        let first = say(&mut s, &front).unwrap();
-        assert!(first["front"] == true && first["item"].is_null() && first["title"].is_null(), "only that");
-        assert_eq!(say(&mut s, &front), None);
-        s.front_at = Instant::now().checked_sub(FRONT);
-        assert!(say(&mut s, &front).is_some(), "every few minutes");
-        assert_eq!(say(&mut s, &json!({})), None, "leaving is not told");
-        assert!(say(&mut s, &front).is_some(), "coming back is");
     }
 
     #[test]

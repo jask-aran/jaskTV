@@ -439,6 +439,11 @@ fn heard(core: &Core, device: &str, p: &Value) {
     give_way();
 }
 
+/// What `device` plays, it plays on another network.
+pub(crate) fn is_far(device: &str) {
+    for r in LOGINS.state.lock().unwrap().rows.values_mut().flatten().filter(|r| r.device == device && r.open.id == PLAYER) { r.far = true; }
+}
+
 /// The app around this core shows who watches elsewhere: it asks again now, not every few seconds.
 fn say_who_watches() {
     crate::lanpeer::receive(json!({ "type": "watching" }));
@@ -720,6 +725,7 @@ pub(crate) fn server_changed() {
 /// Whether the account's home server answers, as of a minute ago at most. It then does the background reading for every
 /// device, and shares what it finds.
 pub fn served(core: &Core) -> bool {
+    if far_server(core).is_some() { return true; }
     let mut seen = SEEN.lock().unwrap();
     if let Some((at, up)) = *seen {
         if at.elapsed() < Duration::from_secs(60) {
@@ -819,10 +825,37 @@ pub(crate) fn tell_seen(core: &Core, seen: &Value) {
 }
 
 fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value> {
+    if let Some(server) = far_server(core) { return over_link(core, &server, &format!("/api/logins/{what}"), Some(body), within); }
     ask(core, |base| AGENT.post(&format!("{base}/api/logins/{what}")), Some(body), within)
 }
 
+/// The home server, when this device is linked to it over the account server and not to be asked at its address. A server
+/// asks no other: two would ask each other in turn.
+fn far_server(core: &Core) -> Option<String> { crate::far::server().filter(|_| !core.link.serves()) }
+
+fn over_link(core: &Core, server: &str, path: &str, body: Option<&Value>, within: Duration) -> Option<Value> {
+    serde_json::from_slice(&core.lan.ask_with(server, path, body, within)?.body).ok()
+}
+
+/// A linked device's question to this one, the home server: who has the streams, or what it has open, wants or asks to stop.
+pub(crate) fn answer_link(core: &Core, path: &str, body: Option<&Value>) -> Option<Value> {
+    if !core.link.serves() { return None; }
+    let body = body.map(|b| b.to_string().into_bytes());
+    Some(match path {
+        "/api/logins" => table(core),
+        "/api/logins/use" => used(core, body.as_deref()).1,
+        "/api/logins/claim" => claimed(core, body.as_deref()).1,
+        "/api/logins/stop" => stop(core, body.as_deref()).1,
+        _ => return None,
+    })
+}
+
 fn get(core: &Core, within: Duration) -> Option<Value> {
+    if let Some(server) = far_server(core) {
+        // Its passes are for its own network.
+        crate::pass::PASSES.store(false, Ordering::Relaxed);
+        return over_link(core, &server, "/api/logins", None, within);
+    }
     let at = std::cell::RefCell::new(String::new());
     let v = ask(core, |base| { *at.borrow_mut() = base.to_string(); AGENT.get(&format!("{base}/api/logins")) }, None, within)?;
     crate::pass::PASSES.store(v["passes"] == true && crate::api::at_home(&at.borrow()), Ordering::Relaxed);
@@ -996,6 +1029,8 @@ fn watch(core: &Core) {
 
 /// How long a play waits to hear who has the stream.
 const PATIENCE: Duration = Duration::from_millis(300);
+/// The same over the account server, there and back.
+const PATIENCE_FAR: Duration = Duration::from_millis(1200);
 /// How lately a device must have been heard from to keep another from playing: nearby ones speak every 5 s, others 15.
 const FRESH: u64 = 20;
 /// On another network, over the account server: once a minute.
@@ -1039,7 +1074,7 @@ fn login_for(core: &Core, key: &str) -> Option<(Value, Option<Value>)> {
     let told = core.link.in_app().then(|| core.api.core()).flatten().and_then(|core| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(get(&core, Duration::from_secs(2))));
-        rx.recv_timeout(PATIENCE).ok().flatten()
+        rx.recv_timeout(if crate::far::server().is_some() { PATIENCE_FAR } else { PATIENCE }).ok().flatten()
     });
     // No server, or none that answers: the devices linked to this one say themselves what they play.
     let table = told.filter(|t| t["logins"].is_array()).unwrap_or_else(|| table(core));

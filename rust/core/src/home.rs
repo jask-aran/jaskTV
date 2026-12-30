@@ -139,7 +139,8 @@ fn best(all: impl IntoIterator<Item = (String, Offer)>, work: Work) -> Option<St
 /// The linked device that does `work` for this one. None: this one does, or nobody.
 fn keeper(core: &Core, work: Work) -> Option<String> {
     let (me, _) = core.link.identity().filter(|_| core.link.in_app())?;
-    let mut all = core.lan.offers();
+    // One device reads for all of them wherever they are; what the channels show is a long list, and stays in the house.
+    let mut all = if work == Work::Read { core.lan.offers_anywhere() } else { core.lan.offers() };
     if all.is_empty() {
         return None;
     }
@@ -155,7 +156,7 @@ pub fn another_reads(core: &Core) -> bool {
 pub fn start(core: &Arc<Core>) {
     let _ = CORE.set(Arc::downgrade(core));
     let weak = Arc::downgrade(core);
-    core.lan.on_ask(move |path| answer(&*weak.upgrade()?, path));
+    core.lan.on_ask(move |path, body| answer(&*weak.upgrade()?, path, body));
 }
 
 /// An answer from the home server or the keeper.
@@ -258,7 +259,10 @@ fn asked(path: &str) -> Option<Asked> {
 }
 
 /// This device's answer to a linked one that takes it for the keeper.
-fn answer(core: &Core, path: &str) -> Option<Got> {
+fn answer(core: &Core, path: &str, body: Option<&Value>) -> Option<Got> {
+    if path.starts_with("/api/logins") {
+        return Some(Got { body: crate::logins::answer_link(core, path, body)?.to_string().into_bytes(), ..Got::default() });
+    }
     let offer = offer();
     let got = match asked(path)? {
         Asked::Details(key) if offer.read > 0 => Got { body: core.api.details_here(core, &key)?.to_string().into_bytes(), ..Got::default() },
