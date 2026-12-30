@@ -15,41 +15,41 @@ pub(super) fn button(s: &State, size: f32) -> Option<El> {
     let busy = s.syncing.busy();
     if !busy && !s.syncing_open && !(on_tv() && s.last_focus_key.as_deref() == Some("nav-syncing")) { return None; }
     let face = if busy { ring(size * 0.46) } else { icon(&icons::CHECK, size * 0.42).color(c(0xF4F1ED)) };
-    Some(crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "", size, true).label(if busy { "Syncing" } else { "Up to date" }).key("nav-syncing")
+    Some(crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), "", size, true).label(if busy { crate::t!("Syncing") } else { crate::t!("Up to date") }).key("nav-syncing")
         .on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = !s.syncing_open; tx.instant(); }))
 }
 
 /// "from DESKTOP · 41 MB · 52% · 8s"
 fn about(j: &SyncJob) -> String {
-    let time = if j.seconds < 60 { format!("{}s", j.seconds) } else { format!("{}m {}s", j.seconds / 60, j.seconds % 60) };
-    let from = (!j.from.is_empty()).then(|| format!("from {}", j.from));
+    let time = if j.seconds < 60 { crate::tf!("manage.timeSeconds", "seconds" => j.seconds) } else { crate::tf!("manage.timeMinutes", "minutes" => j.seconds / 60, "seconds" => j.seconds % 60) };
+    let from = (!j.from.is_empty()).then(|| crate::tf!("manage.from", "from" => &j.from));
     from.into_iter().chain((!j.detail.is_empty()).then(|| j.detail.clone())).chain(j.progress.map(|p| format!("{:.0}%", p * 100.0))).chain([time]).collect::<Vec<_>>().join(" · ")
 }
 
 pub(super) fn panel(s: &State) -> El {
-    let title = if s.syncing.busy() { "Syncing" } else { "Up to date" };
+    let title = if s.syncing.busy() { crate::t!("Syncing") } else { crate::t!("Up to date") };
     let rows = s.syncing.jobs.iter().map(|j| {
         let bar = j.progress.map(|p| el().w_full().h(3.0).radius(1.5).clip_rounded(1.5).fill(white(0.16)).child(el().w(280.0 * p as f32).h(3.0).fill(white(0.85))));
-        col().w_full().gap(5.0).child(label(j.title.clone(), 14.0, 600.0, c(INK)).truncate()).child(label(about(j), 12.0, 400.0, c(DIM)).truncate()).children(bar)
+        col().w_full().gap(5.0).child(label(j.title.clone(), 14.0, 600.0, c(INK)).wrap().min_w(0.0)).child(label(about(j), 12.0, 400.0, c(DIM)).wrap().min_w(0.0)).children(bar)
     });
     let rest = match (s.syncing.jobs.is_empty(), s.syncing.settling) {
-        (true, true) => Some(if s.syncing.late { "Getting what’s new since this device was last on." } else { "Putting your library together." }),
-        (true, false) => Some("This device has everything in your account."),
+        (true, true) => Some(if s.syncing.late { crate::t!("Getting what’s new since this device was last on.") } else { crate::t!("Putting your library together.") }),
+        (true, false) => Some(crate::t!("This device has everything in your account.")),
         _ => None,
     };
     // A remote needs something in it to be on.
-    let done = on_tv().then(|| el().key("syncing-close").h(36.0).radius(18.0).center().fill(white(0.12)).tv().autofocus().on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = false; tx.instant(); }).child(label("Close", 13.0, 600.0, c(INK))));
+    let done = on_tv().then(|| el().key("syncing-close").h(36.0).radius(18.0).center().fill(white(0.12)).tv().autofocus().on_press(|s: &mut State, tx: &mut Tx| { s.syncing_open = false; tx.instant(); }).child(label(crate::t!("Close"), 13.0, 600.0, c(INK))));
     glass_menu(col().key("syncing-panel").anchored_fit("nav-syncing", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(320.0).padding(20.0).gap(16.0).radius(18.0), 32.0, 0.55)
-        .role("dialog").label("Syncing").modal(true, |s: &mut State| s.syncing_open = false).on_background_press(|_: &mut State| {})
+        .role("dialog").label(crate::t!("Syncing")).modal(true, |s: &mut State| s.syncing_open = false).on_background_press(|_: &mut State| {})
         .child(label(title, 16.0, 700.0, Color::WHITE)).children(rows).children(rest.map(|t| label(t, 13.0, 400.0, c(DIM)).wrap())).children(done)
 }
 
 /// On Home while this device gets its library.
 pub(super) fn settling(s: &State) -> Option<El> {
     if !s.syncing.settling || s.syncing.late { return None; }
-    let now = s.syncing.jobs.last().map_or("Your watchlist and what you’re watching are on their way.".to_string(), |j| format!("{}, {}", j.title, about(j)));
+    let now = s.syncing.jobs.last().map_or(crate::t!("Your watchlist and what you’re watching are on their way.").to_string(), |j| crate::tf!("manage.settlingJob", "title" => &j.title, "about" => about(j)));
     Some(row().key("settling").gap(14.0).px(18.0).py(14.0).radius(16.0).items_center().fill(white(0.06)).child(ring(22.0))
-        .child(col().shrink().min_w(0.0).gap(3.0).child(label("Setting up this device", 14.5, 650.0, c(INK))).child(label(now, 12.5, 400.0, c(DIM)).wrap())))
+        .child(col().shrink().min_w(0.0).gap(3.0).child(label(crate::t!("Setting up this device"), 14.5, 650.0, c(INK)).wrap().min_w(0.0)).child(label(now, 12.5, 400.0, c(DIM)).wrap().min_w(0.0))))
 }
 
 #[cfg(test)]
@@ -161,5 +161,37 @@ mod tests {
         let page = |fill: fn(&mut State)| runtime(fill).presented("drag").is_some_and(|r| r.0[3] > 20.0);
         assert!(page(|s| { s.prefs.welcomed = false; s.account = Some(Account { account: "standalone".into(), ..Default::default() }); s.playlists = Some(vec![]); }), "welcome");
         assert!(page(|s| s.show_sign_in = true), "sign in");
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+    use crate::ui::downloads::testkit;
+
+    fn sync_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        el().w_full().h_full().fill(c(CANVAS))
+            .child(col().w_full().padding(16.0).gap(12.0)
+                .child(row().h(60.0).child(super::button(s, 44.0).unwrap_or_else(el)))
+                .children(super::settling(s)))
+            .child(super::panel(s))
+    }
+
+    /// The syncing panel and the settling banner use the chosen language, with named controls and no overflow.
+    #[test]
+    fn the_syncing_screens_follow_each_language_and_fit() {
+        let from = ["from DESKTOP", "desde DESKTOP", "depuis DESKTOP", "von DESKTOP", "de DESKTOP"];
+        testkit::each_locale(|pref| {
+            let rt = testkit::view(|s| {
+                s.syncing_open = true;
+                s.syncing = Syncing { jobs: vec![SyncJob { title: "Movies".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 }],
+                    settling: true, late: false, bare: None };
+            }, sync_view);
+            assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
+            assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
+            let word = testkit::in_language(pref, &from);
+            assert!(testkit::says(&rt, word), "{pref:?}: no {word:?}");
+            assert!(testkit::says(&rt, testkit::in_language(pref, &["Syncing", "Sincronizando", "Synchronisation", "Wird synchronisiert", "Sincronizando"])), "{pref:?}: no title");
+        });
     }
 }

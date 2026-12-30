@@ -301,3 +301,32 @@ mod tests {
         assert_eq!(discovery_end_target(&rt.state, 0).as_deref(), Some("hero-2"));
     }
 }
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+    use crate::ui::downloads::testkit;
+
+    fn free() -> Free {
+        let channel = FreeChannel { key: "live|free|a".into(), name: "Channel One".into(), what: "News".into(), ..Default::default() };
+        Free { on: true, full: true, channels: vec![channel], discovery: Home::default(), ..Default::default() }
+    }
+
+    fn discovery_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let (w, h) = testkit::sized();
+        col().w_full().h_full().fill(c(CANVAS)).child(super::section(s, w, h, true).unwrap_or_else(el))
+    }
+
+    /// The free discovery shelves, with nothing added, show translated chrome in every language without overflow.
+    #[test]
+    fn the_free_discovery_shelves_follow_each_language_and_fit() {
+        let now = ["On now", "En directo", "En ce moment", "Jetzt im Programm", "Passando agora"];
+        testkit::each_locale(|pref| {
+            let rt = testkit::view(|s| s.free = Some(free()), discovery_view);
+            assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
+            assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
+            let word = testkit::in_language(pref, &now);
+            assert!(testkit::says(&rt, word), "{pref:?}: no {word:?}");
+        });
+    }
+}

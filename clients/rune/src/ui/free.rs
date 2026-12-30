@@ -10,9 +10,9 @@ pub(super) fn add_source(s: &State, i: usize) -> El {
     let stops = [add.as_str(), "browse-free"];
     discovery::stops(s, &format!("browse-add-{i}"), if elsewhere { &stops } else { &stops[..1] });
     col().w_full().pl(page_start() + content_inset()).pr(right_pad()).gap(14.0)
-        .child(label(if i == 1 { "No shows yet." } else { "No movies yet." }, 15.0, 400.0, c(DIM)))
-        .child(row().w_full().gap(10.0).flex_wrap().child(pill("Add a source", &icons::PLUS, true).key(add).tv().on_press(|s: &mut State, tx: &mut Tx| s.set_up(setup::Step::Choose, tx)))
-            .children(elsewhere.then(|| pill("Watch what’s free", &icons::PLAY, false).key("browse-free").tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Home, tx)))))
+        .child(label(if i == 1 { crate::t!("No shows yet.") } else { crate::t!("No movies yet.") }, 15.0, 400.0, c(DIM)).wrap())
+        .child(row().w_full().gap(10.0).flex_wrap().child(pill(crate::t!("Add a source"), &icons::PLUS, true).key(add).tv().on_press(|s: &mut State, tx: &mut Tx| s.set_up(setup::Step::Choose, tx)))
+            .children(elsewhere.then(|| pill(crate::t!("Watch what’s free"), &icons::PLAY, false).key("browse-free").tv().on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Home, tx)))))
 }
 
 fn shelf(s: &State, line: &str, title: &str, keys: Vec<String>, cards: impl FnOnce(Vec<String>) -> El) -> El {
@@ -40,13 +40,13 @@ pub(super) fn films(s: &State, line: &str, title: &str, all: &std::sync::Arc<[Ca
 /// Beside a source of one's own: one row on Home, until it's turned off in Settings.
 pub(super) fn home_row(s: &State, w: f32) -> Option<El> {
     let f = s.free.as_ref().filter(|f| f.on && !f.full && !f.films.is_empty())?;
-    Some(films(s, "free-films", "Free to watch", &f.films, w))
+    Some(films(s, "free-films", crate::t!("Free to watch"), &f.films, w))
 }
 
 /// The free channels, each with what is on it now, or with what it is when it doesn't say.
 pub(super) fn on_now(s: &State, f: &Free) -> El {
     let keys: Vec<String> = f.channels.iter().map(|x| format!("free-{}", x.key)).collect();
-    shelf(s, "free-channels", "On now", keys, |keys| {
+    shelf(s, "free-channels", crate::t!("On now"), keys, |keys| {
         let cards = f.channels.iter().zip(&keys).map(|(x, k)| channel(s, x, k.clone())).collect();
         carousel_keys(s, "free-channels".into(), keys, cards)
     })
@@ -69,5 +69,32 @@ fn channel(s: &State, x: &crate::model::FreeChannel, key: String) -> El {
             None => label(x.what.clone(), 13.0, 400.0, c(DIM)).truncate(),
         });
     let e = if on_tv() { e.tv() } else { e.focusable(true).press_on_return().hover_fill(c(0x262626)) };
-    e.on_act(move |s: &mut State| s.watch_key(&name, &at))
+    e.role("button").label(name.clone()).on_act(move |s: &mut State| s.watch_key(&name, &at))
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+    use crate::ui::downloads::testkit;
+
+    fn add_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        col().w_full().h_full().fill(c(CANVAS)).padding(16.0).child(super::add_source(s, 1))
+    }
+
+    /// With nothing added, the empty Shows words and the free buttons are translated and fit every language.
+    #[test]
+    fn the_nothing_added_buttons_follow_each_language_and_fit() {
+        let source = ["Add a source", "Añadir una fuente", "Ajouter une source", "Quelle hinzufügen", "Adicionar uma fonte"];
+        let free = ["Watch what’s free", "Ver lo gratis", "Regarder ce qui est gratuit", "Kostenlos ansehen", "Ver o que é grátis"];
+        let none = ["No shows yet.", "Aún no hay series.", "Aucune série pour l’instant.", "Noch keine Serien.", "Ainda não há séries."];
+        testkit::each_locale(|pref| {
+            let rt = testkit::view(|s| s.free = Some(crate::model::Free { on: true, full: true, ..Default::default() }), add_view);
+            assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
+            assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
+            for forms in [&source, &free, &none] {
+                let word = testkit::in_language(pref, *forms);
+                assert!(testkit::says(&rt, word), "{pref:?}: no {word:?}");
+            }
+        });
+    }
 }

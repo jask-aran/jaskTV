@@ -118,11 +118,11 @@ impl State {
     pub(crate) fn saved(&mut self, r: &Result<Value, String>, place: &str, many: Option<usize>) -> String {
         self.dl.again = self.clock + 1.5;
         let queued = r.as_ref().ok().and_then(|v| v["queued"].as_u64()).unwrap_or(0) as usize;
-        if let Some(e) = refused(r, "That download couldn't start.") {
-            return if queued > 0 { format!("Queued {queued} on {place}. The others couldn't start: {e}") } else { e };
+        if let Some(e) = refused(r, crate::t!("That download couldn't start.")) {
+            return if queued > 0 { crate::tf!("manage.queuedSome", "queued" => queued, "place" => place, "error" => e) } else { e };
         }
-        if r.as_ref().is_ok_and(|v| v["sent"] == true) { return format!("Queued. This copy goes to {place}."); }
-        match many { Some(n) => { let n = if queued > 0 { queued } else { n }; format!("Queued {n} episode{} on {place}", if n == 1 { "" } else { "s" }) } None => format!("Queued on {place}") }
+        if r.as_ref().is_ok_and(|v| v["sent"] == true) { return crate::tf!("manage.queuedCopyTo", "place" => place); }
+        match many { Some(n) => { let n = if queued > 0 { queued } else { n }; crate::tp!("manage.queuedEpisodes", n as u64, "place" => place) } None => crate::tf!("manage.queuedOn", "place" => place) }
     }
 
     /// What is downloaded where the Download buttons send one.
@@ -132,12 +132,12 @@ impl State {
 
     fn here_name(&self) -> String {
         match self.dl.all.places.iter().find(|p| p.id == "here").map(|p| (p.kind.as_str(), p.name.as_str())) {
-            Some(("tv", _)) => "this TV".into(),
-            Some(("phone", _)) => "this phone".into(),
-            Some(("tablet", _)) => "this tablet".into(),
+            Some(("tv", _)) => crate::t!("this TV").into(),
+            Some(("phone", _)) => crate::t!("this phone").into(),
+            Some(("tablet", _)) => crate::t!("this tablet").into(),
             // A server looked at from elsewhere has a name of its own.
             Some((kind, name)) if kind != "desktop" && !name.is_empty() => name.into(),
-            _ => if on_tv() { "this TV".into() } else if phone_layout() { "this phone".into() } else { this_computer(false).into() },
+            _ => if on_tv() { crate::t!("this TV").into() } else if phone_layout() { crate::t!("this phone").into() } else { this_computer(false).into() },
         }
     }
 
@@ -150,7 +150,7 @@ impl State {
     fn set_downloads(&mut self, place: &str, v: Value) {
         let folder = v["dir"].is_string();
         net::post_then(&self.handle, &format!("/api/downloads/set{}", at(place)), v.to_string(), move |s, r, tx| {
-            match refused(&r, "That couldn’t be changed.") { Some(e) => s.manage.note = Some(e), None if folder => s.dl.looking = None, None => {} }
+            match refused(&r, crate::t!("That couldn’t be changed.")) { Some(e) => s.manage.note = Some(e), None if folder => s.dl.looking = None, None => {} }
             s.look_again(tx);
         });
     }
@@ -163,7 +163,7 @@ impl State {
 
     fn download_do(&mut self, place: &str, id: &str, what: &'static str, body: Value) {
         net::post_then(&self.handle, &format!("/api/downloads/{}/{what}{}", crate::enc(id), at(place)), body.to_string(), move |s, r, tx| {
-            match refused(&r, "That couldn’t be done.") {
+            match refused(&r, crate::t!("That couldn’t be done.")) {
                 Some(e) => s.manage.note = Some(e),
                 None => if what == "remove" { s.load_library(); s.load_owned(); },
             }
@@ -178,7 +178,7 @@ impl State {
         let server = if place == "server" { "&server=1" } else { "" };
         net::get(&self.handle, &format!("/api/manage/folders?path={}{server}", crate::enc(&path)), move |s: &mut State, r: Result<Value, String>, tx| {
             if s.dl.looking.is_none() || s.dl.folder.as_ref() != Some(&place) { return; }
-            match refused(&r, "That folder didn’t open.") {
+            match refused(&r, crate::t!("That folder didn’t open.")) {
                 Some(e) => { s.manage.note = Some(e); if s.dl.looking.as_ref().is_some_and(|v| v["folders"].is_null()) { s.dl.looking = None; } }
                 None => { s.dl.looking = r.ok(); if on_tv() || tx.focus_visible() { tx.focus_when_shown("dl-look-use", true); } }
             }
@@ -188,8 +188,8 @@ impl State {
     fn change_folder(&mut self, place: String, _tx: &mut Tx) {
         #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
         if place == "here" {
-            let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Use this folder");
-            o.title = "Where should downloads go?".into();
+            let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label(crate::t!("Use this folder"));
+            o.title = crate::t!("Where should downloads go?").into();
             return _tx.open_folder(o, move |s: &mut State, r, _| match r {
                 Ok(Some(p)) => s.set_downloads("here", json!({ "dir": p.display().to_string() })),
                 Ok(None) => {}
@@ -277,7 +277,7 @@ fn can(place: &DownloadPlace, d: &DownloadItem, next: bool, server: bool, folder
 /// "S2 E5"
 fn code(d: &DownloadItem) -> Option<String> {
     (d.kind == "episode").then(|| match (d.season, d.episode) {
-        (Some(se), Some(ep)) => format!("S{se} E{ep}"), (Some(se), None) => format!("S{se}"), (None, Some(ep)) => format!("E{ep}"), _ => "Episode".into(),
+        (Some(se), Some(ep)) => format!("S{se} E{ep}"), (Some(se), None) => format!("S{se}"), (None, Some(ep)) => format!("E{ep}"), _ => crate::t!("Episode").to_owned(),
     })
 }
 
@@ -285,7 +285,7 @@ fn code(d: &DownloadItem) -> Option<String> {
 fn left(size: f64, got: f64, speed: u64) -> Option<String> {
     if speed == 0 || size <= got { return None; }
     let m = ((size - got) / speed as f64 / 60.0).ceil() as i64;
-    Some(match m { 0..=1 => "1 min left".into(), 2..=59 => format!("{m} min left"), _ if m < 48 * 60 => format!("{}h {}m left", m / 60, m % 60), _ => format!("{} days left", m / 1440) })
+    Some(match m { 0..=1 => crate::tp!("manage.minutesLeft", 1u64), 2..=59 => crate::tp!("manage.minutesLeft", m as u64), _ if m < 48 * 60 => crate::tf!("manage.hoursLeft", "hours" => m / 60, "minutes" => m % 60), _ => crate::tp!("manage.daysLeft", (m / 1440) as u64) })
 }
 
 /// A download's share of its file, 0 if its size isn't known yet. One in many pieces goes by those.
@@ -299,41 +299,44 @@ pub(crate) fn download_frac(d: &DownloadItem) -> f32 {
 pub(crate) fn download_status_text(d: &DownloadItem) -> String {
     let frac = download_frac(d);
     let known = d.size > 0.0 || d.pieces.is_some();
-    let of = if d.size > 0.0 && d.got > 0.0 { Some(format!("{} of {}", bytes_text(d.got), bytes_text(d.size))) } else if d.size > 0.0 { Some(bytes_text(d.size)) } else { (d.got > 0.0).then(|| bytes_text(d.got)) };
+    let of = if d.size > 0.0 && d.got > 0.0 { Some(crate::tf!("manage.of", "got" => bytes_text(d.got), "size" => bytes_text(d.size))) } else if d.size > 0.0 { Some(bytes_text(d.size)) } else { (d.got > 0.0).then(|| bytes_text(d.got)) };
     let all = |parts: Vec<Option<String>>| parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let speed = |v: u64| (v > 0).then(|| speed_text(v));
     match d.state.as_str() {
-        "running" => all(vec![Some(if known { format!("Downloading {:.0}%", frac * 100.0) } else { "Downloading".into() }), speed(d.speed), left(d.size, d.got, d.speed), of]),
-        "incoming" => all(vec![Some(match d.from.as_deref().filter(|f| !f.is_empty()) { Some(f) => format!("Coming from {f}"), None => "Coming in".into() }), known.then(|| format!("{:.0}%", frac * 100.0)), speed(d.speed), of]),
-        "queued" => all(vec![Some(match d.waiting.as_deref() {
-            Some("playing") => "Waiting while your playlist’s stream is in use",
-            Some("refused") => "Your provider refused it. Trying again soon",
-            Some("network") => "Its source can’t be reached. Trying again soon",
-            Some("mobile") => "Waiting for Wi-Fi",
-            Some("full") => "Not enough space",
-            Some("folder") => "Its folder can’t be found. Is its drive connected?",
-            _ => "Waiting for its turn",
-        }.into()), of]),
-        "paused" => all(vec![Some("Paused".into()), of]),
-        "failed" => all(vec![Some("Download failed".into()), d.error.clone().filter(|e| !e.trim().is_empty()), of]),
+        "running" => all(vec![Some(if known { crate::tf!("manage.downloadingPercent", "percent" => format!("{:.0}", frac * 100.0)) } else { crate::t!("Downloading").to_string() }), speed(d.speed), left(d.size, d.got, d.speed), of]),
+        "incoming" => all(vec![Some(match d.from.as_deref().filter(|f| !f.is_empty()) { Some(f) => crate::tf!("manage.comingFrom", "from" => f), None => crate::t!("Coming in").to_owned() }), known.then(|| format!("{:.0}%", frac * 100.0)), speed(d.speed), of]),
+        "queued" => {
+            let says = match d.waiting.as_deref() {
+                Some("playing") => crate::t!("Waiting while your playlist’s stream is in use"),
+                Some("refused") => crate::t!("Your provider refused it. Trying again soon"),
+                Some("network") => crate::t!("Its source can’t be reached. Trying again soon"),
+                Some("mobile") => crate::t!("Waiting for Wi-Fi"),
+                Some("full") => crate::t!("Not enough space"),
+                Some("folder") => crate::t!("Its folder can’t be found. Is its drive connected?"),
+                _ => crate::t!("Waiting for its turn"),
+            };
+            all(vec![Some(says.to_owned()), of])
+        }
+        "paused" => all(vec![Some(crate::t!("Paused").to_owned()), of]),
+        "failed" => all(vec![Some(crate::t!("Download failed").to_owned()), d.error.clone().filter(|e| !e.trim().is_empty()), of]),
         "done" => match (d.missing.as_deref(), &d.copying) {
-            (Some("gone"), _) => "Its file isn’t there any more".into(),
-            (Some(_), _) => "Its folder can’t be found. Is its drive connected?".into(),
+            (Some("gone"), _) => crate::t!("Its file isn’t there any more").to_owned(),
+            (Some(_), _) => crate::t!("Its folder can’t be found. Is its drive connected?").to_owned(),
             (_, Some(c)) => {
                 let share = (d.size > 0.0).then(|| format!("{:.0}%", (c.got / d.size * 100.0).clamp(0.0, 100.0)));
-                let going = if c.moves { "Moving" } else { "Copying" };
+                let going = if c.moves { crate::t!("Moving") } else { crate::t!("Copying") };
                 match (c.state.as_str(), c.waiting.as_deref()) {
-                    ("running", _) => all(vec![Some(format!("{going} to {}", c.to)), share, speed(c.speed), left(d.size, c.got, c.speed)]),
-                    ("checking", _) => format!("Checking the copy on {}", c.to),
-                    ("queued", Some("network")) => all(vec![Some(format!("{} can’t be reached. Trying again soon", c.to)), share]),
-                    ("queued", Some("mobile")) => format!("Waiting for Wi-Fi to go to {}", c.to),
-                    ("queued", Some("room")) => format!("Not enough space on {}", c.to),
-                    ("queued", _) => format!("Waiting to go to {}", c.to),
-                    ("failed", _) => all(vec![Some(format!("It didn’t get to {}", c.to)), c.error.clone()]),
-                    _ => all(vec![of, Some(format!("Also on {}", c.to))]),
+                    ("running", _) => all(vec![Some(crate::tf!("manage.movingTo", "going" => going, "to" => &c.to)), share, speed(c.speed), left(d.size, c.got, c.speed)]),
+                    ("checking", _) => crate::tf!("manage.checkingCopy", "to" => &c.to),
+                    ("queued", Some("network")) => all(vec![Some(crate::tf!("manage.unreachableSoon", "to" => &c.to)), share]),
+                    ("queued", Some("mobile")) => crate::tf!("manage.waitingWifiTo", "to" => &c.to),
+                    ("queued", Some("room")) => crate::tf!("manage.noSpaceOn", "to" => &c.to),
+                    ("queued", _) => crate::tf!("manage.waitingToGo", "to" => &c.to),
+                    ("failed", _) => all(vec![Some(crate::tf!("manage.didntGetTo", "to" => &c.to)), c.error.clone()]),
+                    _ => all(vec![of, Some(crate::tf!("manage.alsoOn", "to" => &c.to))]),
                 }
             }
-            _ => of.unwrap_or_else(|| "Downloaded".into()),
+            _ => of.unwrap_or_else(|| crate::t!("Downloaded").to_owned()),
         },
         state => state.to_string(),
     }
@@ -402,7 +405,7 @@ fn away_came(s: &mut State, turn: u64, r: Result<Value, String>, tx: &mut Tx) {
 }
 
 pub(crate) fn away_words(line: &AwayLine) -> &'static str {
-    if line.straight { "Straight to your home" } else { "Through a relay" }
+    if line.straight { crate::t!("Straight to your home") } else { crate::t!("Through a relay") }
 }
 
 pub(crate) fn away_icon(line: &AwayLine) -> &'static rune::Icon {
@@ -424,7 +427,7 @@ pub(crate) fn away_el(s: &State, device: Option<&str>, size: f32) -> Option<El> 
     let line = away_for(s, device)?;
     Some(row().key(format!("away-line-{}", device.unwrap_or("home"))).gap(6.0).items_center().min_w(0.0)
         .child(icon(away_icon(&line), size + 2.0).color(c(0x7BD88F)))
-        .child(label(away_words(&line), size, 500.0, white(0.7)).truncate().shrink()))
+        .child(label(away_words(&line), size, 500.0, white(0.7)).wrap().shrink().min_w(0.0)))
 }
 
 // ---- where a download goes -----------------------------------------------------------------------------------------
@@ -438,14 +441,14 @@ pub(super) fn goes_to(s: &State, pre: &str) -> Option<El> {
     let chip = |to: &'static str, name: String, on: bool| {
         let ink = if on { c(0x111111) } else { c(0xE2E2E2) };
         let i = if to == "server" { &icons::SERVER } else { place_icon(s.dl.all.places.first()) };
-        row().key(format!("{pre}-to-{to}")).h(h).px(if on_tv() { 11.0 } else { 12.0 }).gap(6.0).radius(h / 2.0).items_center().shrink().min_w(0.0).cursor(Cursor::Pointer)
+        row().key(format!("{pre}-to-{to}")).role("button").label(name.clone()).min_h(h).px(if on_tv() { 11.0 } else { 12.0 }).py(4.0).gap(6.0).radius(h / 2.0).items_center().shrink().min_w(0.0).cursor(Cursor::Pointer)
             .fill(if on { white(0.92) } else { white(0.08) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
             .focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
             .on_press(move |s: &mut State| s.choose_download(json!({ "to": to })))
-            .child(icon(i, 15.0).color(ink)).child(label(name, if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 600.0, ink).truncate().shrink())
+            .child(icon(i, 15.0).color(ink)).child(label(name, if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 600.0, ink).wrap().shrink().min_w(0.0))
     };
-    Some(row().key(format!("{pre}-to")).gap(if on_tv() { 7.0 } else { 6.0 }).items_center().shrink().min_w(0.0)
-        .child(label("Download to", if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(DIM)).shrink())
+    Some(row().key(format!("{pre}-to")).gap(if on_tv() { 7.0 } else { 6.0 }).items_center().flex_wrap().shrink().min_w(0.0)
+        .child(label(crate::t!("Download to"), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(DIM)).wrap().shrink())
         .child(chip("here", here, !there)).child(chip("server", server, there)))
 }
 
@@ -467,26 +470,27 @@ fn sizes() -> Sizes {
 }
 
 fn act(key: String, i: Option<&'static rune::Icon>, name: impl Into<String>, z: &Sizes, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    row().key(key).h(z.act).px(12.0).gap(6.0).radius(z.act / 2.0).items_center().shrink().cursor(Cursor::Pointer).fill(white(0.09)).hover_fill(white(0.18))
+    let name = name.into();
+    row().key(key).role("button").label(name.clone()).min_h(z.act).px(12.0).py(4.0).gap(6.0).radius(z.act / 2.0).items_center().shrink().min_w(0.0).cursor(Cursor::Pointer).fill(white(0.09)).hover_fill(white(0.18))
         .focusable(true).press_on_return().tv().focus_fill(white(0.18)).on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-        .children(i.map(|i| icon(i, z.icon).color(Color::WHITE))).child(label(name, z.small, 600.0, Color::WHITE).truncate().shrink())
+        .children(i.map(|i| icon(i, z.icon).color(Color::WHITE))).child(label(name, z.small, 600.0, Color::WHITE).wrap().shrink().min_w(0.0))
 }
 
 fn named(what: Do, d: &DownloadItem, server: &str) -> (&'static rune::Icon, String) {
     match what {
-        Do::Play => (&icons::PLAY, "Play".into()),
-        Do::Pause => (&icons::PAUSE, "Pause".into()),
-        Do::Resume => (&icons::DOWNLOAD, "Resume".into()),
-        Do::First => (&icons::CHEVRON_UP, "Move to the top".into()),
-        Do::Retry => (&icons::RETRY, if done(d) { "Download again".into() } else { "Try again".into() }),
-        Do::Title => (if d.kind == "episode" { &icons::TV } else { &icons::MOVIE }, if d.kind == "episode" { "Show page".into() } else { "Movie page".into() }),
-        Do::Folder => (&icons::FOLDER, "Show in folder".into()),
-        Do::Copy => (&icons::SERVER, format!("Copy to {server}")),
-        Do::Move => (&icons::SERVER, format!("Move to {server}")),
-        Do::StopSending => (&icons::CLOSE, "Stop copying".into()),
-        Do::Remove if done(d) && !gone(d) => (&icons::TRASH, "Delete".into()),
-        Do::Remove if d.state == "failed" || done(d) => (&icons::TRASH, "Remove".into()),
-        Do::Remove => (&icons::STOP, "Stop".into()),
+        Do::Play => (&icons::PLAY, crate::t!("Play").to_owned()),
+        Do::Pause => (&icons::PAUSE, crate::t!("Pause").to_owned()),
+        Do::Resume => (&icons::DOWNLOAD, crate::t!("Resume").to_owned()),
+        Do::First => (&icons::CHEVRON_UP, crate::t!("Move to the top").to_owned()),
+        Do::Retry => (&icons::RETRY, String::from(if done(d) { crate::t!("Download again") } else { crate::t!("Try again") })),
+        Do::Title => (if d.kind == "episode" { &icons::TV } else { &icons::MOVIE }, String::from(if d.kind == "episode" { crate::t!("Show page") } else { crate::t!("Movie page") })),
+        Do::Folder => (&icons::FOLDER, crate::t!("Show in folder").to_owned()),
+        Do::Copy => (&icons::SERVER, crate::tf!("manage.copyTo", "server" => server)),
+        Do::Move => (&icons::SERVER, crate::tf!("manage.moveTo", "server" => server)),
+        Do::StopSending => (&icons::CLOSE, crate::t!("Stop copying").to_owned()),
+        Do::Remove if done(d) && !gone(d) => (&icons::TRASH, crate::t!("Delete").to_owned()),
+        Do::Remove if d.state == "failed" || done(d) => (&icons::TRASH, crate::t!("Remove").to_owned()),
+        Do::Remove => (&icons::STOP, crate::t!("Stop").to_owned()),
     }
 }
 
@@ -500,7 +504,8 @@ pub(super) fn line(s: &State, place: &DownloadPlace, d: &DownloadItem, next: boo
     let failed = d.state == "failed" || gone(d) || d.copying.as_ref().is_some_and(|c| c.state == "failed");
     let code = code(d);
     // One can come before core has its title.
-    let title = [&d.title, &d.label].into_iter().find(|t| !t.trim().is_empty()).cloned().or_else(|| code.clone()).unwrap_or_else(|| "Download".into());
+    let title = [&d.title, &d.label].into_iter().find(|t| !t.trim().is_empty()).cloned().or_else(|| code.clone()).unwrap_or_else(|| crate::t!("Download").to_owned());
+    let row_label = title.clone();
     let episode = code.map(|c| match d.episode_title.as_deref().filter(|t| !t.trim().is_empty()) { Some(t) => format!("{c} · {t}"), None => c });
     let about = (!d.label.trim().is_empty() && d.label != title).then(|| d.label.clone());
     let words = [episode, about].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -508,9 +513,9 @@ pub(super) fn line(s: &State, place: &DownloadPlace, d: &DownloadItem, next: boo
     let bar = if done(d) { going } else { (download_frac(d) > 0.0).then(|| download_frac(d)) };
     let (pw, ph) = if on_tv() { (tv_metrics::DL_POSTER_W, tv_metrics::DL_POSTER_H) } else { (36.0, 54.0) };
     let text = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-        .child(label(title, z.title, 600.0, c(INK)).truncate())
-        .children((!words.is_empty()).then(|| label(words, z.text, 400.0, c(DIM)).truncate()))
-        .child(label(download_status_text(d), z.text, 500.0, if failed { c(0xFF9A8A) } else { c(0xDADADA) }).wrap().max_lines(3))
+        .child(label(title, z.title, 600.0, c(INK)).wrap().min_w(0.0))
+        .children((!words.is_empty()).then(|| label(words, z.text, 400.0, c(DIM)).wrap().min_w(0.0)))
+        .child(label(download_status_text(d), z.text, 500.0, if failed { c(0xFF9A8A) } else { c(0xDADADA) }).wrap().min_w(0.0))
         .children(bar.map(|f| download_bar(f, (width - pw - z.act - 50.0).max(80.0), if failed { c(0xFF9A8A) } else { Color::WHITE })));
     let doable = can(place, d, next, s.dl.all.server.is_some() && place.id == "here", cfg!(any(windows, target_os = "macos", feature = "mpv")));
     let server = s.dl.all.server.clone().unwrap_or_default();
@@ -524,7 +529,7 @@ pub(super) fn line(s: &State, place: &DownloadPlace, d: &DownloadItem, next: boo
     });
     let mut out = col().key(format!("{key}-box")).w_full().radius(12.0).fill(white(if open { 0.09 } else { 0.05 })).border(1.0, white(if open { 0.16 } else { 0.08 })).gap(0.0);
     let toggle = me.clone();
-    out = out.child(row().key(key.clone()).w_full().px(10.0).py(8.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
+    out = out.child(row().key(key.clone()).role("button").label(row_label).w_full().px(10.0).py(8.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
         .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.08))
         .on_press(move |s: &mut State| { s.dl.asks = false; s.dl.open = if s.dl.open.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) }; })
         .child(art(s, d.poster.as_deref(), "w92", el().w(pw).h(ph).radius(6.0).clip_rounded(6.0).fill(c(0x282522)).shrink()))
@@ -533,14 +538,14 @@ pub(super) fn line(s: &State, place: &DownloadPlace, d: &DownloadItem, next: boo
     let acts = row().w_full().flex_wrap().gap(if on_tv() { 8.0 } else { 7.0 }).px(10.0).pb(10.0).pt(4.0).items_center();
     if s.dl.asks {
         let name = if place.id == "here" { s.here_name() } else { place.name.clone() };
-        let ask = if done(d) { format!("Delete it from {name}?") } else { format!("Stop, and delete what {name} has of it?") };
+        let ask = if done(d) { crate::tf!("manage.deleteFrom", "name" => &name) } else { crate::tf!("manage.stopDeleteFrom", "name" => &name) };
         let (yes, id, row_key) = (d.clone(), place.id.clone(), key.clone());
         return out.child(acts.child(label(ask, z.small, 500.0, c(INK)).wrap().w_full())
-            .child(act(format!("{key}-keep"), None, "Cancel", &z, |s, _| s.dl.asks = false))
-            .child(act(format!("{key}-delete"), Some(&icons::TRASH), "Delete", &z, move |s, tx| s.press_download(&id, &yes, Do::Remove, row_key.clone(), tx))));
+            .child(act(format!("{key}-keep"), None, crate::t!("Cancel"), &z, |s, _| s.dl.asks = false))
+            .child(act(format!("{key}-delete"), Some(&icons::TRASH), crate::t!("Delete"), &z, move |s, tx| s.press_download(&id, &yes, Do::Remove, row_key.clone(), tx))));
     }
     // Where it is, for whoever looks for the file itself.
-    let path = d.path.as_ref().filter(|_| done(d) && !on_tv()).map(|p| label(p.clone(), 11.0, 400.0, white(0.45)).wrap().max_lines(3).w_full());
+    let path = d.path.as_ref().filter(|_| done(d) && !on_tv()).map(|p| label(p.clone(), 11.0, 400.0, white(0.45)).wrap().w_full());
     out.child(acts.children(path).children(doable.into_iter().map(|w| {
         let (i, name) = named(w, d, &server);
         let (d, id, row_key) = (d.clone(), place.id.clone(), key.clone());
@@ -569,15 +574,15 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
     if let Some(v) = &s.dl.looking {
         let (path, up) = (v["path"].as_str().unwrap_or("").to_string(), v["up"].as_str().map(str::to_string));
         let step = |key: String, name: String, to: String| { let id = p.id.clone(); act(key, Some(&icons::FOLDER), name, z, move |s, _| s.look_through(id.clone(), to.clone())) };
-        out = out.child(label(if path.is_empty() { "Choose a folder".to_string() } else { path.clone() }, z.small, 500.0, c(INK)).wrap());
+        out = out.child(label(if path.is_empty() { crate::t!("Choose a folder").to_string() } else { path.clone() }, z.small, 500.0, c(INK)).wrap());
         let (use_id, use_path) = (p.id.clone(), path.clone());
         let mut top = row().w_full().flex_wrap().gap(8.0);
         // The one a remote lands on.
-        if path.is_empty() { top = top.child(act("dl-look-use".into(), None, "Cancel", z, |s, _| s.dl.looking = None)); }
+        if path.is_empty() { top = top.child(act("dl-look-use".into(), None, crate::t!("Cancel"), z, |s, _| s.dl.looking = None)); }
         else {
-            top = top.child(act("dl-look-use".into(), Some(&icons::CHECK), "Use this folder", z, move |s, _| s.set_downloads(&use_id, json!({ "dir": use_path }))))
-                .child(step("dl-look-up".into(), "Up".into(), up.unwrap_or_default()))
-                .child(act("dl-look-cancel".into(), None, "Cancel", z, |s, _| s.dl.looking = None));
+            top = top.child(act("dl-look-use".into(), Some(&icons::CHECK), crate::t!("Use this folder"), z, move |s, _| s.set_downloads(&use_id, json!({ "dir": use_path }))))
+                .child(step("dl-look-up".into(), crate::t!("Up").into(), up.unwrap_or_default()))
+                .child(act("dl-look-cancel".into(), None, crate::t!("Cancel"), z, |s, _| s.dl.looking = None));
         }
         let inside = v["folders"].as_array().into_iter().flatten().enumerate().map(|(n, f)| step(format!("dl-look-{n}"), f["name"].as_str().unwrap_or("").into(), f["path"].as_str().unwrap_or("").into()));
         return out.child(top).child(row().w_full().flex_wrap().gap(7.0).children(inside));
@@ -593,35 +598,35 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
     }
     if here && cfg!(any(windows, target_os = "macos", feature = "mpv")) {
         let path = p.folder.clone();
-        acts = acts.child(act("dl-folder-open".into(), Some(&icons::FOLDER), "Open", z, move |s, _| s.show_in_folder(&path, true)));
+        acts = acts.child(act("dl-folder-open".into(), Some(&icons::FOLDER), crate::t!("Open"), z, move |s, _| s.show_in_folder(&path, true)));
     }
     if !here || !cfg!(any(target_os = "android", target_arch = "wasm32")) {
         let id = p.id.clone();
-        acts = acts.child(act(format!("dl-folder-change-{}", p.id), Some(&icons::PENCIL), "Change", z, move |s, tx| s.change_folder(id.clone(), tx)));
+        acts = acts.child(act(format!("dl-folder-change-{}", p.id), Some(&icons::PENCIL), crate::t!("Change"), z, move |s, tx| s.change_folder(id.clone(), tx)));
         if !p.own_folder {
             let id = p.id.clone();
-            acts = acts.child(act(format!("dl-folder-own-{}", p.id), None, "Use zedTV’s own folder", z, move |s, _| s.set_downloads(&id, json!({ "dir": "" }))));
+            acts = acts.child(act(format!("dl-folder-own-{}", p.id), None, crate::t!("Use zedTV’s own folder"), z, move |s, _| s.set_downloads(&id, json!({ "dir": "" }))));
         }
     }
     out = out.child(acts);
     if here && matches!(p.kind.as_str(), "phone" | "tablet") {
         let on = s.dl.all.mobile;
-        out = out.child(row().w_full().items_center().gap(10.0).child(label("Use mobile data", z.small, 500.0, c(INK)).grow(1.0).shrink())
-            .child(toggle("dl-mobile", "Use mobile data", on, |s, _| { let on = !s.dl.all.mobile; s.choose_download(json!({ "mobile": on })); })));
+        out = out.child(row().w_full().items_center().gap(10.0).child(label(crate::t!("Use mobile data"), z.small, 500.0, c(INK)).wrap().grow(1.0).shrink().min_w(0.0))
+            .child(toggle("dl-mobile", crate::t!("Use mobile data"), on, |s, _| { let on = !s.dl.all.mobile; s.choose_download(json!({ "mobile": on })); })));
     }
     out
 }
 
 fn head(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
-    let room = [(p.used > 0.0).then(|| format!("{} used", bytes_text(p.used))), (p.free > 0.0).then(|| format!("{} free", bytes_text(p.free)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let mut sub = if p.away { "Can’t be reached".to_string() } else if p.asking { "Asking…".into() } else { room };
+    let room = [(p.used > 0.0).then(|| crate::tf!("manage.used", "used" => bytes_text(p.used))), (p.free > 0.0).then(|| crate::tf!("manage.free", "free" => bytes_text(p.free)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let mut sub = if p.away { crate::t!("Can’t be reached").to_string() } else if p.asking { crate::t!("Asking…").to_string() } else { room };
     if p.id == "server" { if let Some(l) = away_for(s, None) { if !sub.is_empty() { sub.push_str(" · "); } sub.push_str(away_words(&l)); } }
     let mut out = row().w_full().items_center().gap(9.0).pt(4.0)
         .child(icon(place_icon(Some(p)), if on_tv() { 16.0 } else { 17.0 }).color(c(INK)))
-        .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name.clone(), z.title, 650.0, c(INK)).truncate()).children((!sub.is_empty()).then(|| label(sub, z.text, 400.0, c(DIM)).truncate())));
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name.clone(), z.title, 650.0, c(INK)).wrap().min_w(0.0)).children((!sub.is_empty()).then(|| label(sub, z.text, 400.0, c(DIM)).wrap().min_w(0.0))));
     if !p.other && !p.folder.is_empty() {
         let id = p.id.clone();
-        out = out.child(act(format!("dl-folder-of-{}", p.id), Some(&icons::FOLDER), "Folder", z, move |s, _| { s.dl.looking = None; s.dl.folder = if s.dl.folder.as_ref() == Some(&id) { None } else { Some(id.clone()) }; }));
+        out = out.child(act(format!("dl-folder-of-{}", p.id), Some(&icons::FOLDER), crate::t!("Folder"), z, move |s, _| { s.dl.looking = None; s.dl.folder = if s.dl.folder.as_ref() == Some(&id) { None } else { Some(id.clone()) }; }));
     }
     out
 }
@@ -639,18 +644,18 @@ pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
         list = list.child(head(s, p, &z));
         if s.dl.folder.as_ref() == Some(&p.id) { list = list.child(folder(s, p, &z)); }
         let (rows, more) = rows(s, p, "dl", wide);
-        if rows.is_empty() && !p.away && !p.asking { list = list.child(label("Nothing downloaded", z.text, 400.0, c(DIM)).pl(26.0)); }
-        list = list.children(rows).children((more > 0).then(|| label(format!("{more} more"), z.text, 400.0, c(DIM)).pl(26.0)));
+        if rows.is_empty() && !p.away && !p.asking { list = list.child(label(crate::t!("Nothing downloaded"), z.text, 400.0, c(DIM)).wrap().pl(26.0)); }
+        list = list.children(rows).children((more > 0).then(|| label(crate::tp!("manage.moreItems", more as u64), z.text, 400.0, c(DIM)).pl(26.0)));
     }
     let close = if on_tv() { tv_metrics::DL_CLOSE } else if phone { TOUCH } else { 32.0 };
     glass_menu(col().key("downloads-popover").anchored_fit("nav-downloads", Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(width)
         .min_h(0.0).shrink().padding(if phone { 14.0 } else { 12.0 }).gap(10.0).radius(if phone { 22.0 } else { 18.0 }), 32.0, 0.55)
-        .role("dialog").label("Downloads").modal(true, State::close_downloads)
+        .role("dialog").label(crate::t!("Downloads")).modal(true, State::close_downloads)
         // Without this a press on the panel's own ground would fall through to what closes it.
         .on_background_press(|_: &mut State| {}).directional_focus()
         .child(row().key("downloads-head").w_full().items_center().gap(10.0)
-            .child(label("Downloads", if on_tv() { 13.5 } else { 16.0 }, 700.0, Color::WHITE).truncate().grow(1.0).shrink())
-            .child(el().key("downloads-close").size(close, close).radius(close / 2.0).center().fill(white(0.07)).hover_fill(white(0.16)).label("Close Downloads").help("Close").cursor(Cursor::Pointer)
+            .child(label(crate::t!("Downloads"), if on_tv() { 13.5 } else { 16.0 }, 700.0, Color::WHITE).wrap().grow(1.0).shrink().min_w(0.0))
+            .child(el().key("downloads-close").role("button").size(close, close).radius(close / 2.0).center().fill(white(0.07)).hover_fill(white(0.16)).label(crate::t!("Close Downloads")).help(crate::t!("Close")).cursor(Cursor::Pointer)
                 .focusable(true).press_on_return().tv().focus_fill(white(0.18)).autofocus().on_press(State::close_downloads).child(icon(&icons::CLOSE, 15.0).color(Color::WHITE))))
         .children(goes_to(s, "dl")).child(list)
 }
@@ -676,6 +681,100 @@ pub(crate) fn sample(s: &mut State) {
     ] });
     if let Ok(all) = serde_json::from_value(all) { s.downloads_came(all); }
     s.downloads_open = true;
+}
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::*;
+    use rune::{App, AppSpec, Runtime};
+
+    pub(crate) const LOCALES: [crate::i18n::LanguagePref; 5] = [
+        crate::i18n::LanguagePref::En, crate::i18n::LanguagePref::Es, crate::i18n::LanguagePref::Fr,
+        crate::i18n::LanguagePref::De, crate::i18n::LanguagePref::PtBr,
+    ];
+
+    pub(crate) fn sized() -> (f32, f32) {
+        if on_tv() { (960.0, 540.0) } else if forced_phone() { (412.0, 915.0) } else { (1440.0, 900.0) }
+    }
+
+    /// Runs `f` once for each of the five languages, holding the shared locale lock and restoring English after.
+    pub(crate) fn each_locale(mut f: impl FnMut(crate::i18n::LanguagePref)) {
+        let _locale = crate::i18n::lock_locale();
+        let _labels = rune::labels::test_lock();
+        struct English;
+        impl Drop for English { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _english = English;
+        for pref in LOCALES {
+            crate::i18n::install(pref);
+            f(pref);
+        }
+    }
+
+    fn layout() {
+        let compact = forced_phone();
+        let tv = on_tv();
+        let start = if tv || compact { 0.0 } else { 232.0 };
+        crate::ui::set_chrome(crate::ui::Chrome {
+            start,
+            header: if tv { 60.0 } else if compact { 64.0 } else { 86.0 },
+            page_top: if tv || compact { 60.0 } else { 0.0 },
+            foot: if compact { 80.0 } else { 0.0 },
+            compact, tv, unit: 1.0, bars: [0.0; 2], edge: 12.0,
+        });
+    }
+
+    pub(crate) fn view_of(size: (f32, f32), fill: impl FnOnce(&mut State), view: fn(&State, &mut rune::Cx<State>) -> El) -> Runtime<State> {
+        layout();
+        let app = App::new(AppSpec::without_init("t", size, view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        fill(&mut s);
+        let mut rt = Runtime::new(s, view, size, rune::Env::new(true, 1.0));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    pub(crate) fn view(fill: impl FnOnce(&mut State), view: fn(&State, &mut rune::Cx<State>) -> El) -> Runtime<State> {
+        view_of(sized(), fill, view)
+    }
+
+    pub(crate) fn unnamed(rt: &Runtime<State>) -> Vec<String> {
+        rt.a11y_audit().into_iter().filter(|i| i.rule == rune::A11yAuditRule::UnnamedControl).map(|i| format!("{:?} {}: {}", i.key, i.role, i.detail)).collect()
+    }
+
+    pub(crate) fn overflow(rt: &Runtime<State>) -> Vec<String> {
+        rt.overflow_warnings().into_iter().map(|w| w.message).collect()
+    }
+
+    /// Wrapped text cut off by its own stretched box or by a non-scrolling parent: a fixed-height row clipping it.
+    pub(crate) fn clipped(rt: &Runtime<State>) -> Vec<String> {
+        let all = rt.elements();
+        let mut out = Vec::new();
+        for e in &all {
+            if e.text.is_none() || e.truncate { continue; }
+            if let Some([w, h]) = e.text_size {
+                if w > e.rect[2] + 1.0 || h > e.rect[3] + 1.0 {
+                    out.push(format!("{} text {w:.1}x{h:.1} in {:.1}x{:.1}", e.path, e.rect[2], e.rect[3]));
+                    continue;
+                }
+            }
+            let Some(p) = e.parent.and_then(|i| all.get(i)) else { continue };
+            if p.scroll_axes[0] || p.scroll_axes[1] { continue; }
+            if e.rect[0] < p.rect[0] - 1.0 || e.rect[1] < p.rect[1] - 1.0
+                || e.rect[0] + e.rect[2] > p.rect[0] + p.rect[2] + 1.0 || e.rect[1] + e.rect[3] > p.rect[1] + p.rect[3] + 1.0 {
+                out.push(format!("{} cut by {}", e.path, p.path));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn says(rt: &Runtime<State>, needle: &str) -> bool {
+        rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref(), Some(e.path.as_str())].into_iter().flatten().any(|t| t.contains(needle)))
+    }
+
+    /// The catalogue's word for `pref`, where `forms` is English, Spanish, French, German, Portuguese.
+    pub(crate) fn in_language(pref: crate::i18n::LanguagePref, forms: &[&'static str; 5]) -> &'static str {
+        forms[LOCALES.iter().position(|p| *p == pref).expect("a known locale")]
+    }
 }
 
 #[cfg(test)]
@@ -867,4 +966,30 @@ mod tests {
         assert!(!away_due(Some(at), rune::time::Instant::now()), "the stamp keeps the next drawing from asking");
     }
 
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+    use crate::ui::downloads::testkit;
+
+    fn panel_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let (w, h) = testkit::sized();
+        let width = if on_tv() { tv_metrics::DOWNLOADS_W } else if forced_phone() { (w - 24.0).clamp(260.0, 460.0) } else { 460.0 };
+        el().w_full().h_full().fill(c(CANVAS)).child(el().key("nav-downloads").absolute(20.0, 20.0).size(44.0, 44.0))
+            .child(panel(s, width, h))
+    }
+
+    /// Every language's Downloads panel lays out without overflow or a nameless control, and shows translated words.
+    #[test]
+    fn the_downloads_panel_is_translated_without_overflow_or_unnamed_controls() {
+        let words = ["Downloading", "Descargando", "Téléchargement", "Wird heruntergeladen", "Baixando"];
+        testkit::each_locale(|pref| {
+            let rt = testkit::view(sample, panel_view);
+            assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
+            assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
+            let word = testkit::in_language(pref, &words);
+            assert!(testkit::says(&rt, word), "{pref:?}: no {word:?} in the panel");
+        });
+    }
 }
