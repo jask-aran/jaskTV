@@ -839,6 +839,24 @@ fn a_quick_lookup_that_blocks_is_left_behind_at_its_deadline() {
     assert!(began.elapsed() < Duration::from_millis(220), "it returned near its deadline, counted from its start: {:?}", began.elapsed());
 }
 
+/// Takes every stream worker until `release` and says when each has one.
+fn hold_stream_workers() -> Arc<(Mutex<bool>, std::sync::Condvar)> {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (began, heard) = std::sync::mpsc::channel();
+    for _ in 0..STREAM_WORKERS {
+        let (gate, began) = (gate.clone(), began.clone());
+        stream_workers().lock().unwrap().send(Box::new(move || {
+            let _ = began.send(());
+            let (open, change) = &*gate;
+            let _ = change.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(3), |open| !*open).unwrap();
+        })).unwrap();
+    }
+    for _ in 0..STREAM_WORKERS {
+        heard.recv_timeout(Duration::from_secs(5)).expect("every stream worker was taken");
+    }
+    gate
+}
+
 /// Takes every worker of the pool until `release` and says when each has one.
 fn hold_workers() -> Arc<(Mutex<bool>, std::sync::Condvar)> {
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -1147,42 +1165,92 @@ fn what_a_manifest_taught_is_written_once_and_only_when_new() {
 }
 
 #[test]
-fn every_stream_addon_is_asked_at_the_same_time() {
+fn concurrent_stream_lookups_share_the_bounded_stream_workers() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let n = 12;
     let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let (a, m, g) = (active.clone(), most.clone(), gate.clone());
+    let (a, m) = (active.clone(), most.clone());
     let (base, _) = serve(move |url| {
         if !url.contains("/stream/") {
             return (404, String::new());
         }
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        let (lock, ready) = &*g;
-        let mut open = lock.lock().unwrap();
-        if now == n {
-            *open = true;
-            ready.notify_all();
-            drop(open);
-        } else {
-            // Wait for all of them to arrive, so what is counted is the requests sent together and not scheduling luck.
-            drop(ready.wait_timeout_while(open, Duration::from_secs(2), |open| !*open).unwrap());
-        }
+        std::thread::sleep(Duration::from_millis(250));
         a.fetch_sub(1, Ordering::SeqCst);
         (200, json!({ "streams": [{ "name": "A 1080p", "title": "Film 1080p.mkv", "url": "https://v.example/1" }] }).to_string())
     });
-    let addons = Addons::default();
-    let list: Vec<Addon> = (0..n)
+    let addons = Arc::new(Addons::default());
+    let start = Arc::new(std::sync::Barrier::new(3));
+    let mut calls = Vec::new();
+    for who in 0..2 {
+        let (addons, start, base) = (addons.clone(), start.clone(), base.clone());
+        calls.push(std::thread::spawn(move || {
+            let list: Vec<Addon> = (0..4)
+                .map(|i| {
+                    Addon::new(&format!("{base}/c{who}a{i}/manifest.json"), &format!("C{who}A{i}"))
+                        .map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a })
+                        .unwrap()
+                })
+                .collect();
+            start.wait();
+            addons.find_in(list, false, 7, None, true, || Some("tt77".into()))
+        }));
+    }
+    start.wait();
+    for call in calls {
+        let found = call.join().expect("lookup thread finished");
+        assert_eq!(found.streams.len(), 4, "each add-on's answer is kept");
+        assert_eq!(found.streams.iter().map(|(_, s)| s.len()).sum::<usize>(), 4);
+    }
+    let peak = most.load(Ordering::SeqCst);
+    assert!(peak <= STREAM_WORKERS, "two lookups together sent {peak} stream requests at once, more than the {STREAM_WORKERS} shared stream workers");
+}
+
+#[test]
+fn a_stream_lookup_stops_at_one_deadline_and_leaves_queued_addons_unasked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let (base, _) = serve(move |url| {
+        if !url.contains("/stream/") {
+            return (404, String::new());
+        }
+        h.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        (200, json!({ "streams": [{ "name": "A 1080p", "title": "Film 1080p.mkv", "url": "https://v.example/1" }] }).to_string())
+    });
+    let addons = Addons { stream_wait: Duration::from_millis(200), ..Default::default() };
+    let list: Vec<Addon> = (0..12)
         .map(|i| {
-            Addon::new(&format!("{base}/add{i}/manifest.json"), &format!("Add{i}"))
+            Addon::new(&format!("{base}/s{i}/manifest.json"), &format!("S{i}"))
                 .map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a })
                 .unwrap()
         })
         .collect();
+    let started = Instant::now();
     let found = addons.find_in(list, false, 7, None, true, || Some("tt77".into()));
-    assert_eq!(found.streams.len(), n);
-    assert_eq!(found.streams.iter().map(|(_, s)| s.len()).sum::<usize>(), n);
-    let peak = most.load(Ordering::SeqCst);
-    assert_eq!(peak, n, "the most stream lookups in flight was {peak}, not all {n} add-ons together");
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(900), "one deadline cuts all slow add-ons together: {took:?}");
+    assert!(found.streams.is_empty());
+    assert_eq!(found.silent.len(), 12, "every add-on is named, answered or not");
+    assert!(!found.whole, "add-ons that never got a worker are not marked as failed");
+    let asked = hits.load(Ordering::SeqCst);
+    assert!(asked < 12, "queued add-ons were sent at once: {asked} of 12 were started");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(hits.load(Ordering::SeqCst), asked, "a lookup that gave up sends nothing more");
+}
+
+#[test]
+fn slow_stream_lookups_do_not_hold_up_quick_addon_lookups() {
+    let (base, _) = serve(|url| match url {
+        "/q/manifest.json" => (200, json!({ "id": "q", "name": "Q", "resources": ["catalog"] }).to_string()),
+        _ => (404, String::new()),
+    });
+    let addons = Addons::default();
+    let a = Addon::new(&format!("{base}/q/manifest.json"), "Q").unwrap();
+    let gate = hold_stream_workers();
+    let started = Instant::now();
+    assert_eq!(addons.manifest_json(&a).unwrap().name, "Q", "the quick workers still answer");
+    assert!(started.elapsed() < Duration::from_secs(2), "a quick lookup waited for the stream workers: {:?}", started.elapsed());
+    release(&gate);
 }

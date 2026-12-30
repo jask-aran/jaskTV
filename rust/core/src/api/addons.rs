@@ -40,6 +40,8 @@ const LEFT_ALONE: Duration = Duration::from_secs(20);
 const QUICK: Duration = Duration::from_secs(4);
 /// How long a quick lookup may wait for a free worker before it is given up unsent. That is no failure of the add-on.
 const QUEUED: Duration = Duration::from_secs(5);
+/// How long all of one title's stream lookups may take together, queue included.
+const STREAM_WAIT: Duration = Duration::from_secs(12);
 /// How many manifest and resource answers are kept before old ones are swept.
 const CACHED: usize = 400;
 pub(super) const ANY: &str = "any";
@@ -479,49 +481,38 @@ fn setting_rows(addons: &[Addon]) -> Value {
     }).collect::<Vec<_>>())
 }
 
-/// The answer at one address, read the same way for streams, manifests and resources.
-/// Errors never say the address: it can hold the user's keys.
-fn reply(ask: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
-    let reply = match ask {
-        Ok(r) => r,
-        // "I have nothing for that", as some say it.
-        Err(ureq::Error::Status(404, _)) => return Ok(Value::Null),
-        Err(ureq::Error::Status(code, _)) => return Err(format!("it answered with error {code}")),
-        Err(_) => return Err("it didn’t answer".into()),
-    };
-    use std::io::Read;
-    let mut body = Vec::new();
-    reply.into_reader().take(8 << 20).read_to_end(&mut body).map_err(|_| "its answer stopped halfway".to_string())?;
-    serde_json::from_slice(&body).map_err(|_| "its answer isn’t an add-on’s".to_string())
-}
-
-fn ask(url: &str) -> Result<Value, String> {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(12)).user_agent("jaskTV").build()
-    });
-    reply(agent.get(url).call())
-}
-
 /// How many quick lookups may run at once, so a slow name or connection can't hold a page or spawn a thread per add-on.
 const WORKERS: usize = 4;
+/// How many stream lookups may run at once, shared by every caller and kept apart from the quick workers.
+const STREAM_WORKERS: usize = 4;
 
-/// A pool for quick lookups: DNS and connects block their thread, so each lookup is timed from outside.
-fn workers() -> &'static Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> {
-    static POOL: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
-        let rx = Arc::new(Mutex::new(rx));
-        for _ in 0..WORKERS {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name("addon-quick".into()).spawn(move || loop {
-                let job = { rx.lock().unwrap().recv() };
-                let Ok(job) = job else { break };
-                job();
-            });
-        }
-        Mutex::new(tx)
-    })
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// A pool of fixed workers taking jobs from one queue. DNS and connects block their thread, so callers time each job.
+fn pool(name: &'static str, count: usize) -> Mutex<std::sync::mpsc::Sender<Job>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..count {
+        let rx = rx.clone();
+        let _ = std::thread::Builder::new().name(name.into()).spawn(move || loop {
+            let job = { rx.lock().unwrap().recv() };
+            let Ok(job) = job else { break };
+            job();
+        });
+    }
+    Mutex::new(tx)
+}
+
+/// A pool for quick lookups: manifests, catalogs and subtitles.
+fn workers() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    static POOL: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| pool("addon-quick", WORKERS))
+}
+
+/// A pool for stream lookups: slow enough that they must not hold a quick lookup or spawn threads per add-on.
+fn stream_workers() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    static POOL: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| pool("addon-stream", STREAM_WORKERS))
 }
 
 /// How a bounded job ended.
@@ -618,6 +609,15 @@ fn ask_quick(url: &str, wait: Duration, queued: Duration, wide: bool) -> Option<
         Bounded::Done(got) => Some(got),
         Bounded::Late => Some(Err("it didn’t answer".into())),
         Bounded::Unsent => None,
+    }
+}
+
+/// A stream answer read inside the time left; a 404 is an empty list, as before.
+fn stream_answer(url: &str, deadline: Instant) -> Result<Arc<Vec<Stream>>, String> {
+    match quick_answer(url, deadline) {
+        Ok(Some(v)) => Ok(Arc::new(read_streams(&v))),
+        Ok(None) => Ok(Arc::new(Vec::new())),
+        Err(why) => Err(why),
     }
 }
 
@@ -1105,6 +1105,8 @@ pub(super) struct Addons {
     /// How long a quick answer may take once its request starts, and how long it may wait for a worker first.
     wait: Duration,
     queued: Duration,
+    /// How long all of one title's stream lookups may take together.
+    stream_wait: Duration,
     file: Option<PathBuf>,
 }
 
@@ -1122,6 +1124,7 @@ impl Default for Addons {
             changed: AtomicBool::new(false),
             wait: QUICK,
             queued: QUEUED,
+            stream_wait: STREAM_WAIT,
             file: None,
         }
     }
@@ -1372,7 +1375,7 @@ impl Addons {
         addons.into_iter().filter(|a| self.stream_ready(a, show) != Some(false)).collect()
     }
 
-    /// The streams of a film or an episode. `ask`: also from add-ons whose answer isn't kept, all at once.
+    /// The streams of a film or an episode. `ask`: also from add-ons whose answer isn't kept, within one deadline.
     pub(super) fn find(&self, core: &Core, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool) -> Found {
         let found = self.find_in(every(core, show, tmdb), show, tmdb, at, ask, || details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from)));
         self.remember(core);
@@ -1380,6 +1383,7 @@ impl Addons {
     }
 
     fn find_in(&self, addons: Vec<Addon>, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool, imdb: impl FnOnce() -> Option<String>) -> Found {
+        let until = Instant::now() + self.stream_wait;
         let mut found = Found { whole: true, ..Default::default() };
         let (own, addons): (Vec<Addon>, Vec<Addon>) = addons.into_iter().partition(|a| a.id == crate::free::ADDON);
         found.streams.extend(own.into_iter().map(|a| (a, Arc::new(free(tmdb)))));
@@ -1413,31 +1417,80 @@ impl Addons {
         // No IMDb id: nothing to ask with.
         let Some(imdb) = imdb() else { return found };
         let id = at.map_or(imdb.clone(), |(s, e)| format!("{imdb}:{s}:{e}"));
-        let answers: Vec<Result<Arc<Vec<Stream>>, String>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = addons.iter().zip(&held).map(|(a, held)| {
-                let id = &id;
-                scope.spawn(move || {
-                    if let Some(known) = held {
-                        return known.clone().ok_or_else(String::new);
+        let kind = if show { "series" } else { "movie" };
+        enum StreamMsg {
+            Began(usize),
+            Done(usize, Result<Arc<Vec<Stream>>, String>),
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<StreamMsg>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut answers: Vec<Option<Result<Arc<Vec<Stream>>, String>>> = Vec::with_capacity(addons.len());
+        let mut started: Vec<bool> = Vec::with_capacity(addons.len());
+        let mut waiting = 0;
+        for (i, (a, held)) in addons.iter().zip(&held).enumerate() {
+            match held {
+                Some(known) => {
+                    answers.push(Some(known.clone().ok_or_else(String::new)));
+                    started.push(false);
+                }
+                None => {
+                    answers.push(None);
+                    started.push(false);
+                    waiting += 1;
+                    let url = resource_url(a, "stream", kind, &id, &[]);
+                    let (tx, cancelled) = (tx.clone(), cancelled.clone());
+                    let sent = stream_workers().lock().unwrap().send(Box::new(move || {
+                        if cancelled.load(Ordering::Relaxed) || Instant::now() >= until {
+                            return;
+                        }
+                        let _ = tx.send(StreamMsg::Began(i));
+                        let got = stream_answer(&url, until);
+                        let _ = tx.send(StreamMsg::Done(i, got));
+                    }));
+                    if sent.is_err() {
+                        answers[i] = Some(Err("it didn’t answer".into()));
+                        waiting -= 1;
                     }
-                    let kind = if show { "series" } else { "movie" };
-                    self::ask(&resource_url(a, "stream", kind, &id, &[])).map(|v| Arc::new(read_streams(&v)))
-                })
-            }).collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
-        });
+                }
+            }
+        }
+        while waiting > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(left) {
+                Ok(StreamMsg::Began(i)) => started[i] = true,
+                Ok(StreamMsg::Done(i, got)) => {
+                    answers[i] = Some(got);
+                    waiting -= 1;
+                }
+                Err(_) => break,
+            }
+        }
+        cancelled.store(true, Ordering::Relaxed);
         let mut kept = self.kept.lock().unwrap();
-        for (a, answer) in addons.into_iter().zip(answers) {
+        for (i, (a, answer)) in addons.into_iter().zip(answers).enumerate() {
             match answer {
-                Ok(s) => {
+                Some(Ok(s)) => {
                     kept.entry(place(&a)).or_insert_with(|| (Instant::now(), Some(s.clone())));
                     found.streams.push((a, s));
                 }
-                Err(why) => {
+                Some(Err(why)) => {
                     if !why.is_empty() {
                         eprintln!("api: add-on {}: {why}", a.id);
                     }
                     kept.entry(place(&a)).or_insert_with(|| (Instant::now(), None));
+                    found.silent.push(a.name);
+                }
+                None if started[i] => {
+                    let why = "it didn’t answer";
+                    eprintln!("api: add-on {}: {why}", a.id);
+                    kept.entry(place(&a)).or_insert_with(|| (Instant::now(), None));
+                    found.silent.push(a.name);
+                }
+                None => {
+                    found.whole = false;
                     found.silent.push(a.name);
                 }
             }
