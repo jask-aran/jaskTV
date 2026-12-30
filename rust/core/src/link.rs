@@ -2422,11 +2422,11 @@ impl Link {
     pub fn put_many(
         &self,
         coll: &str,
-        rows: Vec<(String, Value)>,
+        rows: Vec<(String, serde_json::Value)>,
         share: impl Fn(&records::WireRecord),
     ) -> Result<(), String> {
         if rows.is_empty() { return Ok(()); }
-        let rows: Vec<(String, Value)> = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
+        let rows: Vec<(String, serde_json::Value)> = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
         if !self.has_account() {
             if KEPT.contains(&coll) {
                 {
@@ -2446,7 +2446,7 @@ impl Link {
         };
         let clock_guard = self.clock.lock().unwrap();
         let clock = clock_guard.as_ref().ok_or("not signed in")?;
-        let mut sending: Vec<(String, Value, String, records::WireRecord)> = Vec::with_capacity(rows.len());
+        let mut sending: Vec<(String, serde_json::Value, String, records::WireRecord)> = Vec::with_capacity(rows.len());
         {
             let synced = self.synced.lock().unwrap();
             for (row_key, value) in rows {

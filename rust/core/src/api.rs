@@ -905,7 +905,7 @@ impl Api {
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
-            titles: Default::default(),
+            titles: ext_titles::ExtTitles::at(&dir),
             addons: addons::Addons::at(&dir),
             subtitles: subtitles::Subtitles::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
