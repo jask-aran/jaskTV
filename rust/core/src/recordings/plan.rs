@@ -40,6 +40,21 @@ impl BuildHasher for FastBuild {
 type FMap<K, V> = HashMap<K, V, FastBuild>;
 type FSet<K> = HashSet<K, FastBuild>;
 
+#[cfg(test)]
+thread_local! {
+    /// Airings touched by the planner on this thread: a per-rule scan shows here, a grouped pass stays near one touch each.
+    static PLAN_TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn touch(n: usize) { PLAN_TOUCHES.with(|c| c.set(c.get() + n)); }
+
+#[cfg(test)]
+fn reset_touches() { PLAN_TOUCHES.with(|c| c.set(0)); }
+
+#[cfg(test)]
+fn touches() -> usize { PLAN_TOUCHES.with(|c| c.get()) }
+
 /// The padding around a programme, and the times a clash is asked.
 const MIN: i64 = 60_000;
 const EARLY: i64 = 2 * MIN;
@@ -306,6 +321,8 @@ impl<'a> Plan<'a> {
         };
         let mut best: Option<usize> = None;
         for &i in &t.airings {
+            #[cfg(test)]
+            touch(1);
             let a = &airings[i];
             let repeat = a.repeat == Some(true);
             if self.skip.contains(&i) || airing_until(a) < self.now || tried.iter().any(|&m| m.abs_diff(a.at) <= SAME as u64) {
@@ -332,6 +349,8 @@ impl<'a> Plan<'a> {
     fn series(&mut self, rule: &Rule, list: &[usize]) {
         let airings = self.airings;
         let mut list = list.to_vec();
+        #[cfg(test)]
+        touch(list.len());
         list.sort_by(|&x, &y| {
             let (a, b) = (&airings[x], &airings[y]);
             (a.episode.is_some(), a.episode.as_deref().unwrap_or(""), a.at).cmp(&(b.episode.is_some(), b.episode.as_deref().unwrap_or(""), b.at)).then_with(|| airing_order(a, b))
@@ -372,6 +391,8 @@ impl<'a> Plan<'a> {
     fn team(&mut self, rule: &Rule, list: &[usize], keys: &[String]) {
         let airings = self.airings;
         let mut list = list.to_vec();
+        #[cfg(test)]
+        touch(list.len());
         list.sort_by(|&x, &y| keys[x].cmp(&keys[y]).then_with(|| airing_order(&airings[x], &airings[y])));
         let mut things: Vec<Thing<'_>> = Vec::new();
         let mut i = 0;
@@ -402,6 +423,8 @@ impl<'a> Plan<'a> {
         let gap = |a: &Airing| a.at.abs_diff(rule.at);
         let same_ch = |a: &Airing| rule.channel.is_empty() || a.channel == rule.channel;
         let pick = |ok: &dyn Fn(&Airing) -> bool| {
+            #[cfg(test)]
+            touch(list.len());
             list.iter().copied().filter(|&i| ok(&airings[i])).min_by(|&x, &y| {
                 let (a, b) = (&airings[x], &airings[y]);
                 (gap(a) != 0, !same_ch(a), gap(a)).cmp(&(gap(b) != 0, !same_ch(b), gap(b))).then_with(|| airing_order(a, b))
@@ -511,6 +534,8 @@ pub fn jobs(rules: &[Rule], airings: &[Airing], done: &[Done], now: i64) -> Vec<
         airings
             .iter()
             .map(|a| {
+                #[cfg(test)]
+                touch(1);
                 let mut teams: Vec<&str> = a.teams.iter().map(String::as_str).collect();
                 teams.sort_unstable();
                 teams.dedup();
@@ -524,6 +549,8 @@ pub fn jobs(rules: &[Rule], airings: &[Airing], done: &[Done], now: i64) -> Vec<
     let mut by_team: FMap<&str, Vec<usize>> = FMap::default();
     let mut by_once: FMap<(&str, &str), Vec<usize>> = FMap::default();
     for (idx, a) in airings.iter().enumerate() {
+        #[cfg(test)]
+        touch(1);
         if has_series {
             by_title.entry(a.title.as_str()).or_default().push(idx);
         }
@@ -905,11 +932,15 @@ mod tests {
                 airings.push(a);
             }
         }
+        reset_touches();
         let started = std::time::Instant::now();
         let got = jobs(&rules, &airings, &[], T0 - HOUR);
         let took = started.elapsed();
+        let touched = touches();
         assert!(!got.is_empty());
-        assert!(took < std::time::Duration::from_millis(100), "jobs took {took:?}");
+        // Rules look their airings up in the grouped lists, so the work stays near the number of airings, not the product.
+        assert!((50_000..=300_000).contains(&touched), "planning touched {touched} airings, not one grouped pass");
+        assert!(took < std::time::Duration::from_secs(5), "jobs took {took:?}");
     }
 
     #[test]

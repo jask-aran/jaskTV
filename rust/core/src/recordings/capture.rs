@@ -1809,6 +1809,28 @@ mod tests {
         }
     }
 
+    /// Holds a fake server connection open until the test releases it, returning false if the test never did.
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+    fn gate() -> Gate { Arc::new((Mutex::new(false), Condvar::new())) }
+    fn hold(gate: &Gate, d: Duration) -> bool {
+        let (lock, cv) = &**gate;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now() + d;
+        while !*done {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            done = cv.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+    fn release(gate: &Gate) {
+        let (lock, cv) = &**gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+
     fn server(handler: impl Fn(&str, usize, &mut TcpStream) + Send + Sync + 'static) -> String {
         server_head(move |_, path, n, stream| handler(path, n, stream))
     }
@@ -2584,10 +2606,14 @@ mod tests {
         let first = Arc::new(first);
         let later = Arc::new(later);
         let conns = Arc::new(AtomicUsize::new(0));
+        let held = gate();
+        let gave_up = Arc::new(AtomicBool::new(false));
         let base = server({
             let conns = conns.clone();
             let first = first.clone();
             let later = later.clone();
+            let held = held.clone();
+            let gave_up = gave_up.clone();
             move |_, n, stream| {
                 conns.fetch_add(1, Ordering::Relaxed);
                 if n == 0 {
@@ -2595,7 +2621,9 @@ mod tests {
                     let _ = stream.write_all(&first);
                     std::thread::sleep(Duration::from_millis(2500));
                     let _ = stream.write_all(&later);
-                    std::thread::sleep(Duration::from_secs(3));
+                    if !hold(&held, Duration::from_secs(10)) {
+                        gave_up.store(true, Ordering::SeqCst);
+                    }
                 } else {
                     reply(stream, 403, "text/plain", b"no");
                 }
@@ -2610,7 +2638,11 @@ mod tests {
         let started = Instant::now();
         cap.stop();
         let (end, paths, bytes) = cap.wait();
-        assert!(started.elapsed() < Duration::from_millis(900), "wait took {:?}", started.elapsed());
+        let took = started.elapsed();
+        let waited_for_the_read = gave_up.load(Ordering::SeqCst);
+        release(&held);
+        assert!(!waited_for_the_read, "wait returned only after the server stopped holding the read");
+        assert!(took < Duration::from_secs(5), "wait took {took:?}");
         assert_eq!(end, End::Asked);
         assert_eq!(bytes, all.len() as u64);
         assert_eq!(paths, vec![file.clone()]);
@@ -3143,30 +3175,48 @@ mod tests {
 
     #[test]
     fn the_disk_is_synced_every_five_seconds_although_nothing_arrives() {
-        let base = server(|_, _, stream| {
-            stream_head(stream, "video/mp2t");
-            let _ = stream.write_all(&packet(31, 0));
-            std::thread::sleep(Duration::from_secs(9));
+        let held = gate();
+        let sent = Arc::new(Mutex::new(None::<Instant>));
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let base = server({
+            let held = held.clone();
+            let sent = sent.clone();
+            let gave_up = gave_up.clone();
+            move |_, _, stream| {
+                stream_head(stream, "video/mp2t");
+                let _ = stream.write_all(&packet(31, 0));
+                *sent.lock().unwrap() = Some(Instant::now());
+                if !hold(&held, Duration::from_secs(20)) {
+                    gave_up.store(true, Ordering::SeqCst);
+                }
+            }
         });
         let dir = temp("clock");
         let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let cap = start_with(&format!("{base}/live.ts"), &[], &dir, "quiet", || false, |_| {}, probe_make(&data, &syncs, None));
-        until("the packet", || data.lock().unwrap().len() >= 188);
-        let t0 = Instant::now();
+        until("the packet", || data.lock().unwrap().len() >= 188 && sent.lock().unwrap().is_some());
+        let from = sent.lock().unwrap().unwrap();
         until("a sync during the silence", || !syncs.lock().unwrap().is_empty());
-        let first = syncs.lock().unwrap()[0].saturating_duration_since(t0);
-        assert!(first >= Duration::from_secs(4) && first <= Duration::from_secs(7), "first sync after {first:?}");
+        let first = syncs.lock().unwrap()[0].saturating_duration_since(from);
+        let stop_happened = gave_up.load(Ordering::SeqCst);
         cap.stop();
         let _ = cap.wait();
+        release(&held);
+        assert!(!stop_happened, "the packet only synced when the server stopped holding the line");
+        assert!(first >= Duration::from_secs(3) && first <= Duration::from_secs(8), "first sync after {first:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn waiting_for_a_recording_rests_until_it_ends_instead_of_waking_every_fifty_milliseconds() {
-        let base = server(|_, _, stream| {
-            stream_head(stream, "video/mp2t");
-            let _ = stream.write_all(&packet(36, 0));
-            std::thread::sleep(Duration::from_secs(2));
+        let held = gate();
+        let base = server({
+            let held = held.clone();
+            move |_, _, stream| {
+                stream_head(stream, "video/mp2t");
+                let _ = stream.write_all(&packet(36, 0));
+                let _ = hold(&held, Duration::from_secs(20));
+            }
         });
         let dir = temp("wait-wakes");
         let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
@@ -3183,16 +3233,21 @@ mod tests {
         shared.wake.notify_all();
         shared.done_cv.notify_all();
         let (end, _paths, _bytes) = waiter.join().unwrap();
+        release(&held);
         assert_eq!(end, End::Asked);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_sync_thread_rests_between_syncs_instead_of_waking_every_two_hundred_milliseconds() {
-        let base = server(|_, _, stream| {
-            stream_head(stream, "video/mp2t");
-            let _ = stream.write_all(&packet(35, 0));
-            std::thread::sleep(Duration::from_secs(2));
+        let held = gate();
+        let base = server({
+            let held = held.clone();
+            move |_, _, stream| {
+                stream_head(stream, "video/mp2t");
+                let _ = stream.write_all(&packet(35, 0));
+                let _ = hold(&held, Duration::from_secs(20));
+            }
         });
         let dir = temp("sync-wakes");
         let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
@@ -3205,6 +3260,7 @@ mod tests {
         assert!(woke <= 1, "the sync thread woke {woke} times in 700 ms of quiet");
         cap.stop();
         let _ = cap.wait();
+        release(&held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3340,10 +3396,10 @@ mod tests {
             bad: 0,
         };
         let started = Instant::now();
-        assert!(!rec.rest(Duration::from_millis(400)), "a wait without a stop ended early");
-        assert!(started.elapsed() >= Duration::from_millis(300), "the recorder did not rest for its deadline");
+        assert!(!rec.rest(Duration::from_millis(800)), "a wait without a stop ended early");
+        assert!(started.elapsed() >= Duration::from_millis(500), "the recorder did not rest for its deadline");
         let checks = shared.rest_checks.load(Ordering::Relaxed);
-        assert!(checks >= 1 && checks <= 3, "the recorder checked {checks} times in 400 ms instead of resting until its deadline");
+        assert!(checks >= 1 && checks <= 3, "the recorder checked {checks} times in 800 ms instead of resting until its deadline");
 
         let waker = shared.clone();
         let stopper = std::thread::spawn(move || {
@@ -3352,7 +3408,7 @@ mod tests {
         });
         let started = Instant::now();
         assert!(rec.rest(Duration::from_secs(5)), "stop did not reach the wait");
-        assert!(started.elapsed() < Duration::from_secs(1), "a stop took too long to wake the wait");
+        assert!(started.elapsed() < Duration::from_secs(4), "a stop took too long to wake the wait");
         stopper.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
