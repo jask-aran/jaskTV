@@ -687,12 +687,15 @@ mod prefer_tests {
         assert_eq!(languages_asked(&asked), ["es", "en", "fr"]);
         assert_eq!(account.languages, ["en", "fr"], "the saved list is not rewritten");
         // One already in the list is searched once, where the preferred language puts it.
+        // What was found is remembered, so clear it to see the next order asked for.
         asked.lock().unwrap().clear();
+        s.found.lock().unwrap().clear();
         let both = Account { prefer: "fr".into(), ..account };
         s.find(&both, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["fr", "en"]);
         // A preferred language takes one of the five places, never a sixth.
         asked.lock().unwrap().clear();
+        s.found.lock().unwrap().clear();
         let full = Account { prefer: "de".into(), languages: vec!["en".into(), "fr".into(), "it".into(), "pt".into(), "ru".into()], ..Default::default() };
         s.find(&full, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["de", "en", "fr", "it", "pt"]);
