@@ -110,10 +110,13 @@ mod tests {
     fn frames(rt: &mut rune::Runtime<State>, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
     fn has(rt: &rune::Runtime<State>, key: &str) -> bool { rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key)) }
     fn says(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
+    // Settle entrance motion and keep the control in view before pressing it, as Rune's own click does.
     fn click(rt: &mut rune::Runtime<State>, key: &str) {
-        let [x, y, w, h] = rt.presented(key).unwrap_or_else(|| panic!("positioned {key}")).0;
-        rt.pointer_down(x + w / 2.0, y + h / 2.0); rt.frame(1.0 / 60.0);
-        rt.pointer_up(x + w / 2.0, y + h / 2.0); rt.frame(1.0 / 60.0);
+        let _ = rt.presented(key).unwrap_or_else(|| panic!("positioned {key}"));
+        rt.update(|_, tx| tx.scroll_into_view(key));
+        frames(rt, 12);
+        rt.click(key);
+        frames(rt, 2);
     }
 
     #[test]

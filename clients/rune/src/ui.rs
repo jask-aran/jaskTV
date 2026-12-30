@@ -12056,11 +12056,11 @@ fn setting(title: &str, sub: Option<&str>, control: El) -> El { setting_row(titl
 fn setting_choice(title: &str, sub: Option<&str>, control: El) -> El { setting_row(title, sub, control, compact()) }
 
 fn setting_row(title: &str, sub: Option<&str>, control: El, under: bool) -> El {
-    // Long names wrap: a category's name would otherwise run out of its row on a phone.
+    // Long names wrap, even inside a word when a button beside them squeezes the row: a translated name must not run out of it.
     let mut words = col().gap(2.0)
-        .child(label(title, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, if on_tv() { tv_metrics::SETTINGS_TITLE_WEIGHT } else { 600.0 }, c(INK)).wrap());
+        .child(label(title, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, if on_tv() { tv_metrics::SETTINGS_TITLE_WEIGHT } else { 600.0 }, c(INK)).wrap_anywhere());
     if let Some(sub) = sub {
-        words = words.child(label(sub, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).wrap());
+        words = words.child(label(sub, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).wrap_anywhere());
     }
     let (px, py) = if on_tv() { (14.0, 7.0) } else { (16.0, 9.0) };
     if under { return col().w_full().px(px).py(py).gap(8.0).child(words).child(control); }

@@ -457,10 +457,15 @@ fn folders(s: &State, v: &Value) -> El {
     }).collect();
     match &m.folder {
         Some(at) => rows.push(choosing(s, at)),
-        None if cfg!(any(windows, target_os = "macos", feature = "mpv")) && !m.server => rows.push(setting(if list.is_empty() { crate::t!("No folders yet") } else { crate::t!("Another folder") }, list.is_empty().then_some(crate::t!("Movies and shows in it join the rest of zedTV")), row().flex_wrap().gap(8.0)
-            .child(main_or_plain(list.is_empty(), "folder-add-films", crate::t!("Add movies"), |s, tx| s.choose_folder("movies", tx)))
-            .child(main_or_plain(list.is_empty(), "folder-add-shows", crate::t!("Add TV shows"), |s, tx| s.choose_folder("shows", tx))))),
-        None => rows.push(setting(if list.is_empty() { crate::t!("No folders yet") } else { crate::t!("Another folder") }, list.is_empty().then_some(crate::t!("Movies and shows in it join the rest of zedTV")),
+        None if cfg!(any(windows, target_os = "macos", feature = "mpv")) && !m.server => rows.push(setting_choice(
+            if list.is_empty() { crate::t!("No folders yet") } else { crate::t!("Another folder") },
+            list.is_empty().then_some(crate::t!("Movies and shows in it join the rest of zedTV")),
+            row().flex_wrap().gap(8.0)
+                .child(main_or_plain(list.is_empty(), "folder-add-films", crate::t!("Add movies"), |s, tx| s.choose_folder("movies", tx)))
+                .child(main_or_plain(list.is_empty(), "folder-add-shows", crate::t!("Add TV shows"), |s, tx| s.choose_folder("shows", tx))))),
+        None => rows.push(setting_choice(
+            if list.is_empty() { crate::t!("No folders yet") } else { crate::t!("Another folder") },
+            list.is_empty().then_some(crate::t!("Movies and shows in it join the rest of zedTV")),
             main_or_plain(list.is_empty(), "folder-add", crate::t!("Add a folder"), |s, _| s.open_folder(String::new())))),
     }
     if !list.is_empty() {
