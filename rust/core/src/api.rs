@@ -39,9 +39,11 @@ mod catalogue;
 pub(crate) mod coming;
 pub(crate) mod downloads;
 mod debrid;
+mod ext_titles;
 mod files;
 mod find;
 mod jellyfin;
+mod import;
 mod live;
 mod live_look;
 mod live_made;
@@ -71,6 +73,7 @@ pub struct Api {
     core: std::sync::OnceLock<std::sync::Weak<Core>>,
     phone_form: phone_form::PhoneForm,
     live: live::Guide,
+    titles: ext_titles::ExtTitles,
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
     addons: addons::Addons,
@@ -902,6 +905,7 @@ impl Api {
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
+            titles: Default::default(),
             addons: addons::Addons::at(&dir),
             subtitles: subtitles::Subtitles::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
