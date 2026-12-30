@@ -1677,23 +1677,23 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// the host's timeline hears it at once instead of on the next poll. The host's own player is reported by poll's
 /// report_host, one at a time; a guest's stays where they put it until the host answers.
 pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut Tx) {
+    // Only a joined guest's move is sent here; check that before copying the snapshot the room may not have.
+    let tells = ui(|u| !u.made_up && !u.following && u.snapshot.open && u.snapshot.state == "joined" && u.snapshot.role == "guest");
+    if !tells { return; }
     let snap = snapshot(s);
-    if ui(|u| u.made_up || u.following) { return; }
     // A live player is only kept in step when the host sends their stream.
     if s.play.as_ref().is_some_and(|p| item_live(&p.item)) && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return; }
-    if snap.open && snap.state == "joined" && snap.role == "guest" {
-        if may_control(&snap) {
-            let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
-            ui(|u| u.guest_hold = Some((seq, snap.refusal.clone())));
-            if snap.view.as_ref().is_some_and(|v| v.playback.playing != playing) {
-                post(s, "/api/room/play", json!({ "playing": playing }), apply_reply);
-            } else {
-                post(s, "/api/room/jump", json!({ "atMs": at_ms.max(0) }), apply_reply);
-            }
+    if may_control(&snap) {
+        let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
+        ui(|u| u.guest_hold = Some((seq, snap.refusal.clone())));
+        if snap.view.as_ref().is_some_and(|v| v.playback.playing != playing) {
+            post(s, "/api/room/play", json!({ "playing": playing }), apply_reply);
         } else {
-            let name = snap.view.as_ref().map(host_name).unwrap_or_else(|| "the host".into());
-            fault(s, format!("Only {name} can control"));
+            post(s, "/api/room/jump", json!({ "atMs": at_ms.max(0) }), apply_reply);
         }
+    } else {
+        let name = snap.view.as_ref().map(host_name).unwrap_or_else(|| "the host".into());
+        fault(s, format!("Only {name} can control"));
     }
     let _ = tx;
 }
@@ -2692,5 +2692,23 @@ mod tests {
         // The Android App Link filter takes /r/ links into the app.
         let manifest = include_str!("../android/AndroidManifest.xml");
         assert!(manifest.contains("android:pathPrefix=\"/r/\""), "the manifest's autoVerify filter has /r/");
+    }
+
+    #[test]
+    fn moving_the_player_outside_a_room_copies_no_room_snapshot() {
+        let mut s = state();
+        s.account = None;
+        s.play(crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+        clear_sent();
+        clear_snapshot_clones();
+        s.toggle_player();
+        assert_eq!(snapshot_clones(), 0, "a play/pause outside a room copied the room snapshot");
+        assert!(sent_log().is_empty(), "a play/pause outside a room told no room");
+        // A host's own move is reported by poll, not from player_action, so it copies nothing either.
+        adopt(&mut s, Snapshot { open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1, ..Default::default() });
+        clear_snapshot_clones();
+        s.toggle_player();
+        assert_eq!(snapshot_clones(), 0, "the host's own play/pause copied the room snapshot");
+        assert!(sent_log().is_empty(), "the host does not echo its own pause through player_action");
     }
 }
