@@ -1,12 +1,13 @@
 //! Watch together, the part that only decides: the host's room and the follower that chases it. No clock, thread or
 //! connection lives here: every time is milliseconds of each side's steady clock, and the host's app sends what these
-//! methods return. A member's own player is only ever asked to play, pause, seek or change pace; what the person did is
-//! told back as an Up, while what the follower itself did is never echoed.
+//! methods return. A member's own player is only ever asked to play, pause, seek or change pace. What the person asked
+//! for is told with `asked_play` and `asked_jump`; reading the player (`step`) never makes a message, so nothing echoes.
 //!
 //! The host orders everything. Members are joined with `join` (or a Hello), and `take` turns what one sends into the
 //! messages to pass on. A room holds eight with the host; a member who drops keeps their seat for a minute. Chat and
 //! reactions pass through and are never kept. A follower measures the host's clock with the best of its last eight
-//! round trips, then jumps over a second and a half, trims 120 to 1500 ms at 5%, and leaves smaller drift alone.
+//! round trips, then jumps over a second and a half, trims 120 to 1500 ms at 5%, and leaves smaller drift alone. Every
+//! position is held to 0 up to the runtime (48 hours when that is unknown or the title is live).
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -29,14 +30,10 @@ const JUMP_GAP_MS: i64 = 3_000;
 const SAMPLES: usize = 8;
 /// Leaving out a small difference when the host says the same timeline again.
 const SAME_TIMELINE_MS: i64 = 200;
-/// A seek while the follower's own seek is being applied lands this near its target.
-const ECHO_OFF_MS: i64 = 400;
-/// A local change smaller than this is player drift, not a person seeking.
-const MINE_DRIFT_MS: i64 = 2_500;
 /// After a person's action is sent, the follower holds back this long while the host answers.
-const MINE_HOLD_MS: i64 = 2_000;
-/// A gap between two readings this long is a device asleep, followed by no seek.
-const SLEEP_MS: i64 = 10_000;
+const HOLD_MS: i64 = 2_000;
+/// The furthest a position may be when the runtime is unknown or the title is live.
+const UNKNOWN_END_MS: i64 = 48 * 3_600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +58,21 @@ pub struct Media {
     pub runtime_ms: i64,
     #[serde(default)]
     pub channel: Option<String>,
+}
+
+/// The furthest a position may be: the runtime, or 48 hours when that is unknown or the title is live.
+fn limit(media: Option<&Media>) -> i64 {
+    media.filter(|m| m.kind != Kind::Live && m.runtime_ms > 0).map_or(UNKNOWN_END_MS, |m| m.runtime_ms.min(UNKNOWN_END_MS))
+}
+
+fn clamp(media: Option<&Media>, at: i64) -> i64 {
+    at.clamp(0, limit(media))
+}
+
+/// Where a playback is at `now`, on the clock it was made with.
+fn project(p: &Playback, now: i64) -> i64 {
+    let at = if p.playing { p.at_ms.saturating_add(now.saturating_sub(p.host_ms)) } else { p.at_ms };
+    clamp(p.media.as_ref(), at)
 }
 
 /// What a member has of what the room is watching.
@@ -208,6 +220,8 @@ pub struct Room {
     sharing: Sharing,
     seq: u64,
     ended: bool,
+    /// Seats were dropped by a join since the last tick, so the next tick tells everyone.
+    dirty: bool,
 }
 
 impl Room {
@@ -224,6 +238,7 @@ impl Room {
             sharing: Sharing::default(),
             seq: 0,
             ended: false,
+            dirty: false,
         }
     }
 
@@ -233,9 +248,7 @@ impl Room {
 
     /// Where the playback is at `now`, on the host's clock.
     fn position_at(&self, now: i64) -> i64 {
-        let p = &self.playback;
-        let at = if p.playing { p.at_ms + (now - p.host_ms) } else { p.at_ms };
-        at.max(0)
+        project(&self.playback, now)
     }
 
     /// A snapshot of what every member is shown. The title is what is playing, empty before anything does.
@@ -261,31 +274,22 @@ impl Room {
         if id.is_empty() || name.is_empty() {
             return Err(No::Bad);
         }
+        self.expire(now);
         if let Some(pos) = self.members.iter().position(|s| s.member.id == id) {
-            let host = self.members[pos].member.host;
-            let here = self.members[pos].member.here;
-            let within = self.members[pos].left_at.is_some_and(|t| now - t < RETURN_MS);
-            if here || host || within {
-                let changed = {
-                    let slot = &mut self.members[pos];
-                    let changed = !slot.member.here || slot.member.name != name || slot.member.device != device;
-                    if !slot.member.here {
-                        (slot.member.here, slot.left_at, slot.member.name, slot.member.device) = (true, None, name.into(), device.into());
-                        slot.chat.clear();
-                        if !slot.member.host {
-                            slot.member.has = Has::Looking;
-                        }
-                    } else {
-                        (slot.member.name, slot.member.device) = (name.into(), device.into());
-                    }
-                    changed
-                };
-                if changed {
-                    self.seq += 1;
+            let slot = &mut self.members[pos];
+            let changed = !slot.member.here || slot.member.name != name || slot.member.device != device;
+            if !slot.member.here {
+                slot.member.here = true;
+                slot.left_at = None;
+                if !slot.member.host {
+                    slot.member.has = Has::Looking;
                 }
-                return Ok(());
             }
-            self.members.remove(pos);
+            (slot.member.name, slot.member.device) = (name.into(), device.into());
+            if changed {
+                self.seq += 1;
+            }
+            return Ok(());
         }
         if self.members.len() >= MOST_MEMBERS {
             return Err(No::Full);
@@ -337,7 +341,7 @@ impl Room {
                 }
                 let allowed = {
                     let slot = &mut self.members[pos];
-                    while slot.chat.front().is_some_and(|t| now - *t >= CHAT_WINDOW_MS) {
+                    while slot.chat.front().is_some_and(|t| now.saturating_sub(*t) >= CHAT_WINDOW_MS) {
                         slot.chat.pop_front();
                     }
                     if slot.chat.len() >= CHAT_BURST {
@@ -380,7 +384,8 @@ impl Room {
                     return vec![(To::One(from.into()), Down::No { why: No::Bad })];
                 }
                 let playing = self.playback.playing;
-                self.set_playback(from, playing, at_ms.max(0), now, What::Jumped);
+                let at_ms = clamp(self.playback.media.as_ref(), at_ms);
+                self.set_playback(from, playing, at_ms, now, What::Jumped);
                 vec![(To::All, Down::Playback(self.playback.clone()))]
             }
         }
@@ -388,7 +393,7 @@ impl Room {
 
     fn set_playback(&mut self, by: &str, playing: bool, at_ms: i64, now: i64, what: What) {
         self.playback.playing = playing;
-        self.playback.at_ms = at_ms.max(0);
+        self.playback.at_ms = at_ms;
         self.playback.host_ms = now;
         self.playback.seq += 1;
         self.playback.by = by.into();
@@ -402,11 +407,11 @@ impl Room {
         if self.ended {
             return vec![(To::One(self.host_id().into()), Down::No { why: No::Ended })];
         }
-        let at_ms = at_ms.max(0);
+        let at_ms = clamp(Some(&media), at_ms);
         let old = self.playback.clone();
         let same_media = old.media.as_ref() == Some(&media);
         // Compare with the timeline followers were last told, not the last report: a slow player's small losses add up.
-        let was_at = if old.playing { old.at_ms + (now - old.host_ms) } else { old.at_ms };
+        let was_at = project(&old, now);
         let what = if !same_media {
             Some(if old.media.is_none() { What::Started } else { What::Changed })
         } else if old.playing != playing {
@@ -423,7 +428,15 @@ impl Room {
         let by = self.host_id().to_string();
         self.playback = Playback { media: Some(media), playing, at_ms, host_ms: now, seq, by, what };
         self.seq += 1;
-        vec![(To::All, Down::Playback(self.playback.clone()))]
+        let mut out = vec![(To::All, Down::Playback(self.playback.clone()))];
+        if !same_media {
+            // What anyone had of the last title says nothing of this one.
+            for s in self.members.iter_mut() {
+                s.member.has = if s.member.host { Has::Own } else { Has::Looking };
+            }
+            out.push((To::All, Down::View(self.view())));
+        }
+        out
     }
 
     pub fn set_host_only(&mut self, on: bool) -> Vec<(To, Down)> {
@@ -461,9 +474,18 @@ impl Room {
         }
         slot.member.here = false;
         slot.left_at = Some(now);
-        slot.chat.clear();
         self.seq += 1;
         vec![(To::All, Down::View(self.view()))]
+    }
+
+    /// Removes those whose minute has passed. Chat times stay with the seat, so coming back does not clear them.
+    fn expire(&mut self, now: i64) {
+        let before = self.members.len();
+        self.members.retain(|s| s.member.host || s.member.here || s.left_at.is_none_or(|t| now.saturating_sub(t) < RETURN_MS));
+        if self.members.len() != before {
+            self.seq += 1;
+            self.dirty = true;
+        }
     }
 
     /// Removes those whose minute has passed, and forgets chat times that no longer count.
@@ -471,17 +493,15 @@ impl Room {
         if self.ended {
             return Vec::new();
         }
-        let before = self.members.len();
-        self.members.retain(|s| s.member.host || s.member.here || s.left_at.is_none_or(|t| now - t < RETURN_MS));
+        self.expire(now);
         for slot in self.members.iter_mut() {
-            while slot.chat.front().is_some_and(|t| now - *t >= CHAT_WINDOW_MS) {
+            while slot.chat.front().is_some_and(|t| now.saturating_sub(*t) >= CHAT_WINDOW_MS) {
                 slot.chat.pop_front();
             }
         }
-        if self.members.len() == before {
+        if !std::mem::take(&mut self.dirty) {
             return Vec::new();
         }
-        self.seq += 1;
         vec![(To::All, Down::View(self.view()))]
     }
 
@@ -495,28 +515,14 @@ impl Room {
     }
 }
 
-/// What the follower asks its own player to do.
+/// What the follower asks its own player to do. `step` may ask for several at once: a Play or Pause that also
+/// puts the pace back to normal comes with its Speed(1.0).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
-    Nothing,
     Play,
     Pause,
     Jump(i64),
     Speed(f32),
-}
-
-struct Seen {
-    playing: bool,
-    at_ms: i64,
-    now: i64,
-    waiting: bool,
-}
-
-#[derive(Clone, Copy)]
-struct PendingJump {
-    at: i64,
-    issued: i64,
-    playing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -531,11 +537,10 @@ pub struct Follower {
     samples: VecDeque<(i64, i64)>,
     /// Host clock minus local clock, from the quickest of those.
     offset: Option<i64>,
-    last_jump: Option<i64>,
+    /// When the last seek was asked for, and the playback it chased.
+    last_jump: Option<(i64, u64)>,
+    /// The pace last asked of the player.
     speed: f32,
-    seen: Option<Seen>,
-    pending_play: Option<bool>,
-    pending_jump: Option<PendingJump>,
     /// While set, a person's action is with the host: step waits for a newer playback, a refusal or two seconds.
     hold: Option<Hold>,
 }
@@ -548,24 +553,14 @@ impl Default for Follower {
 
 impl Follower {
     pub fn new() -> Self {
-        Follower {
-            playback: None,
-            samples: VecDeque::new(),
-            offset: None,
-            last_jump: None,
-            speed: 1.0,
-            seen: None,
-            pending_play: None,
-            pending_jump: None,
-            hold: None,
-        }
+        Follower { playback: None, samples: VecDeque::new(), offset: None, last_jump: None, speed: 1.0, hold: None }
     }
 
     /// A reply to Ping `n`, sent at local `sent` and got at local `got`; `host_ms` was the host's clock then.
     pub fn pong(&mut self, _n: u64, sent: i64, got: i64, host_ms: i64) {
-        let rtt = (got - sent).max(0);
-        let mid = sent + rtt / 2;
-        let offset = host_ms - mid;
+        let rtt = got.saturating_sub(sent).max(0);
+        let mid = sent.saturating_add(rtt / 2);
+        let offset = host_ms.saturating_sub(mid);
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }
@@ -582,23 +577,36 @@ impl Follower {
             self.hold = None;
         }
         let old_media = self.playback.as_ref().and_then(|old| old.media.as_ref());
-        let media_changed = old_media != p.media.as_ref();
-        if media_changed {
+        if old_media != p.media.as_ref() {
+            // A new title starts at normal pace.
             self.last_jump = None;
             self.speed = 1.0;
-            self.seen = None;
-            self.pending_play = None;
-            self.pending_jump = None;
             self.hold = None;
         }
         self.playback = Some(p);
     }
 
-    /// The host said no to the person's action, or the connection let it go: step may put the player back now.
+    /// The host said no to the person's play, pause or seek, or the connection let it go: step may put the player
+    /// back now. A No to a chat or a reaction is not this: call it only when such an action is waiting.
     pub fn refused(&mut self) {
         self.hold = None;
-        self.pending_play = None;
-        self.pending_jump = None;
+    }
+
+    fn hold_from(&mut self, now: i64) {
+        self.hold = Some(Hold { seq: self.playback.as_ref().map_or(0, |p| p.seq), at: now });
+    }
+
+    /// The person pressed play (`on`) or pause in their own player. Send what comes back to the host; step then
+    /// leaves the player alone until the host answers, refuses, or two seconds pass.
+    pub fn asked_play(&mut self, on: bool, now: i64) -> Up {
+        self.hold_from(now);
+        Up::Play { on }
+    }
+
+    /// The person moved to `at_ms` in their own player. The position is held to the title's length.
+    pub fn asked_jump(&mut self, at_ms: i64, now: i64) -> Up {
+        self.hold_from(now);
+        Up::Jump { at_ms: clamp(self.playback.as_ref().and_then(|p| p.media.as_ref()), at_ms) }
     }
 
     /// What the room is doing now: playing or not, and where it should be, with `nudge_ms` added. None until there is
@@ -607,101 +615,62 @@ impl Follower {
         let p = self.playback.as_ref()?;
         p.media.as_ref()?;
         let offset = self.offset?;
-        let at = if p.playing { p.at_ms + (now + offset - p.host_ms) } else { p.at_ms };
-        Some((p.playing, (at + nudge_ms).max(0)))
+        let at = project(p, now.saturating_add(offset)).saturating_add(nudge_ms);
+        Some((p.playing, clamp(p.media.as_ref(), at)))
     }
 
+    /// A seek is allowed three seconds after the last, or at once for a newer word from the host.
     fn may_jump(&self, now: i64) -> bool {
-        self.last_jump.is_none_or(|t| now - t >= JUMP_GAP_MS)
+        let seq = self.playback.as_ref().map_or(0, |p| p.seq);
+        self.last_jump.is_none_or(|(t, s)| seq > s || now.saturating_sub(t) >= JUMP_GAP_MS)
     }
 
-    /// Compares the local player with what the room wants and says what to do about it.
-    pub fn step(&mut self, now: i64, is_playing: bool, at_ms: i64, waiting: bool, nudge_ms: i64) -> Step {
+    /// Compares the local player with what the room wants and says what to do about it, often nothing. It never
+    /// makes a message for the host: only `asked_play` and `asked_jump` do. `waiting` is the player's own loading flag.
+    pub fn step(&mut self, now: i64, is_playing: bool, at_ms: i64, waiting: bool, nudge_ms: i64) -> Vec<Step> {
         if let Some(h) = self.hold {
-            if now - h.at < MINE_HOLD_MS {
-                return Step::Nothing;
+            if now.saturating_sub(h.at) < HOLD_MS {
+                return Vec::new();
             }
             self.hold = None;
         }
         if waiting {
-            return Step::Nothing;
+            return Vec::new();
         }
         let Some((want_play, want_at)) = self.wanted(now, nudge_ms) else {
-            return Step::Nothing;
+            return Vec::new();
         };
         if is_playing != want_play {
-            self.pending_play = Some(want_play);
-            self.speed = 1.0;
-            return if want_play { Step::Play } else { Step::Pause };
+            let mut out = vec![if want_play { Step::Play } else { Step::Pause }];
+            if (self.speed - 1.0).abs() > 0.0001 {
+                self.speed = 1.0;
+                out.push(Step::Speed(1.0));
+            }
+            return out;
         }
-        let off = at_ms - want_at;
-        let mag = off.abs();
-        if mag > JUMP_OVER_MS && self.may_jump(now) {
-            self.last_jump = Some(now);
-            self.pending_jump = Some(PendingJump { at: want_at, issued: now, playing: want_play });
-            return Step::Jump(want_at);
+        let mag = at_ms.saturating_sub(want_at).saturating_abs();
+        if mag > JUMP_OVER_MS {
+            // Too far for a trim; a seek is under way or not yet allowed.
+            if !self.may_jump(now) {
+                return Vec::new();
+            }
+            self.last_jump = Some((now, self.playback.as_ref().map_or(0, |p| p.seq)));
+            return vec![Step::Jump(want_at)];
         }
         if !is_playing {
-            return Step::Nothing;
+            return Vec::new();
         }
         let speed = if mag >= SPEED_OVER_MS {
-            if off > 0 { 0.95 } else { 1.05 }
+            if at_ms > want_at { 0.95 } else { 1.05 }
         } else {
             1.0
         };
         if (speed - self.speed).abs() > 0.0001 {
             self.speed = speed;
-            Step::Speed(speed)
+            vec![Step::Speed(speed)]
         } else {
-            Step::Nothing
+            Vec::new()
         }
-    }
-
-    /// Turns what the person did in their own player into Play or Jump. What the follower asked for, small drift, a
-    /// player that is loading and a device that slept are not passed on. `waiting` is the player's own loading flag.
-    pub fn mine(&mut self, playing: bool, at_ms: i64, now: i64, waiting: bool) -> Option<Up> {
-        let prev = self.seen.replace(Seen { playing, at_ms, now, waiting });
-        let Some(prev) = prev else { return None };
-        let play_changed = prev.playing != playing;
-        let expected = if prev.playing { prev.at_ms + (now - prev.now) } else { prev.at_ms };
-        let slept = now - prev.now > SLEEP_MS;
-        let stalled = waiting || prev.waiting;
-        let seeked = !slept
-            && if stalled {
-                (at_ms - prev.at_ms).abs() > MINE_DRIFT_MS
-            } else {
-                (at_ms - expected).abs() > MINE_DRIFT_MS
-            };
-        let mut own_play = false;
-        if let Some(want) = self.pending_play {
-            if playing == want {
-                own_play = play_changed;
-                self.pending_play = None;
-            } else if play_changed {
-                self.pending_play = None;
-            }
-        }
-        let mut own_jump = false;
-        if let Some(pending) = self.pending_jump {
-            let want = pending.at + if pending.playing { now - pending.issued } else { 0 };
-            if !play_changed && (at_ms - want).abs() <= ECHO_OFF_MS {
-                self.pending_jump = None;
-                own_jump = true;
-            } else if play_changed || seeked {
-                self.pending_jump = None;
-            }
-        }
-        let up = if play_changed && !own_play {
-            Some(Up::Play { on: playing })
-        } else if seeked && !own_jump && !own_play {
-            Some(Up::Jump { at_ms })
-        } else {
-            None
-        };
-        if up.is_some() {
-            self.hold = Some(Hold { seq: self.playback.as_ref().map_or(0, |p| p.seq), at: now });
-        }
-        up
     }
 }
 
@@ -764,9 +733,13 @@ mod tests {
         assert_eq!(r.view().members.len(), 8);
         r.lost("m1", 10);
         assert_eq!(r.join("m8", "M8", "phone", 20), Err(No::Full), "the gone one keeps their place");
-        assert!(matches!(r.tick(60_010).as_slice(), [(To::All, Down::View(_))]));
-        assert_eq!(r.join("m8", "M8", "phone", 60_010), Ok(()));
-        assert_eq!(r.view().members.len(), 8);
+        assert_eq!(r.join("m8", "M8", "phone", 60_009), Err(No::Full), "a place is kept until the minute is over");
+        assert_eq!(r.join("m8", "M8", "phone", 60_010), Ok(()), "an expired place is free without a tick");
+        let v = r.view();
+        assert_eq!(v.members.len(), 8);
+        assert!(v.members.iter().all(|m| m.id != "m1") && v.members.iter().any(|m| m.id == "m8"));
+        assert!(matches!(r.tick(60_011).as_slice(), [(To::All, Down::View(_))]), "the next tick still tells everyone");
+        assert!(r.tick(60_012).is_empty());
     }
 
     #[test]
@@ -796,7 +769,7 @@ mod tests {
         let mut r = room();
         hello(&mut r, "a", "Ann", 0);
         let out = r.host_plays(media("A film"), true, 0, 1_000);
-        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Started && p.by == "h"));
+        assert!(matches!(out.first(), Some((To::All, Down::Playback(p))) if p.what == What::Started && p.by == "h"));
         let out = r.take("a", Up::Play { on: false }, 1_500);
         assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if !p.playing && p.by == "a" && p.what == What::Paused && p.at_ms == 500));
         let out = r.take("a", Up::Jump { at_ms: 5_000 }, 2_000);
@@ -819,7 +792,9 @@ mod tests {
         hello(&mut r, "a", "Ann", 0);
         assert_eq!(r.take("a", Up::Play { on: true }, 0), [(To::One("a".into()), Down::No { why: No::Bad })], "nothing to play yet");
         let out = r.host_plays(media("A film"), true, 100, 1_000);
-        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Started && p.seq == 1 && p.at_ms == 100));
+        assert!(matches!(out.first(), Some((To::All, Down::Playback(p))) if p.what == What::Started && p.seq == 1 && p.at_ms == 100));
+        assert!(matches!(out.get(1), Some((To::All, Down::View(_)))), "a new title comes with the members as they now are");
+        assert_eq!(out.len(), 2);
         let before = r.view();
         assert!(r.host_plays(media("A film"), true, 600, 1_500).is_empty(), "the same timeline sends nothing");
         let after = r.view();
@@ -832,7 +807,7 @@ mod tests {
         let out = r.host_plays(media("A film"), true, 5_000, 3_000);
         assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Jumped && p.seq == 4 && p.at_ms == 5_000));
         let out = r.host_plays(media("Another"), true, 0, 4_000);
-        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Changed && p.seq == 5));
+        assert!(matches!(out.first(), Some((To::All, Down::Playback(p))) if p.what == What::Changed && p.seq == 5));
         let v = r.view();
         assert_eq!(v.title, "Another");
         assert_eq!(r.join("", "Nobody", "phone", 4_000), Err(No::Bad));
@@ -869,7 +844,7 @@ mod tests {
         assert_eq!(out, [(To::One("a".into()), Down::Pong { n: 7, host_ms: 12_345 })]);
         let out = r.take("a", Up::Has(Has::OtherVersion), 12_346);
         assert!(matches!(out.as_slice(), [(To::All, Down::View(v))] if v.members[1].has == Has::OtherVersion));
-        assert_eq!(r.host_plays(media("A film"), true, 0, 12_400).len(), 1);
+        assert_eq!(r.host_plays(media("A film"), true, 0, 12_400).len(), 2);
         assert_eq!(r.end(), [(To::All, Down::End)]);
         assert!(r.end().is_empty(), "ended once");
         assert_eq!(r.take("a", Up::Ping { n: 8 }, 13_000), [(To::One("a".into()), Down::No { why: No::Ended })]);
@@ -900,30 +875,6 @@ mod tests {
         assert_eq!(v.playback.host_ms, 2_000);
         assert!(v.playback.playing && v.host_only);
         assert_eq!(v.seq, r.view().seq);
-    }
-
-    #[test]
-    fn two_members_pressing_at_once_end_in_one_state_without_an_echo_storm() {
-        let mut r = room();
-        hello(&mut r, "a", "Ann", 0);
-        hello(&mut r, "b", "Bob", 0);
-        r.host_plays(media("A film"), true, 0, 1_000);
-        let out_a = r.take("a", Up::Jump { at_ms: 10_000 }, 2_000);
-        let out_b = r.take("b", Up::Jump { at_ms: 20_000 }, 2_000);
-        let seq_a = match &out_a[0].1 { Down::Playback(p) => p.seq, _ => panic!("{out_a:?}") };
-        let seq_b = match &out_b[0].1 { Down::Playback(p) => p.seq, _ => panic!("{out_b:?}") };
-        assert_eq!(seq_b, seq_a + 1, "the host orders the two");
-        let view = r.view();
-        assert_eq!((view.playback.at_ms, view.playback.by.as_str()), (20_000, "b"));
-        assert_eq!(view.seq, r.view().seq, "one state for everyone");
-        let mut f = synced(0);
-        f.playback(view.playback.clone());
-        let mut player = (true, 20_000);
-        f.mine(player.0, player.1, 2_000, false);
-        assert_eq!(f.step(2_100, player.0, player.1, false, 0), Step::Nothing);
-        assert_eq!(f.mine(player.0, player.1 + 100, 2_100, false), None, "being told is never echoed back");
-        player.0 = false;
-        assert_eq!(f.mine(player.0, player.1 + 100, 2_200, false), Some(Up::Play { on: false }));
     }
 
     #[test]
@@ -974,65 +925,11 @@ mod tests {
     }
 
     #[test]
-    fn step_jumps_speeds_or_leaves_a_player_that_is_loading_alone() {
-        let mut f = synced(0);
-        f.playback(playback(true, 0, 0));
-        assert_eq!(f.step(10_000, true, 0, true, 0), Step::Nothing, "loading is not chased");
-        assert_eq!(f.step(10_000, false, 0, false, 0), Step::Play);
-        assert_eq!(f.step(10_000, true, 0, false, 0), Step::Jump(10_000));
-        assert_eq!(f.step(11_000, true, 0, false, 0), Step::Speed(1.05), "no second jump within three seconds");
-        assert_eq!(f.step(12_999, true, 0, false, 0), Step::Nothing, "already trimming");
-        assert_eq!(f.step(13_000, true, 0, false, 0), Step::Jump(13_000));
-
-        let mut g = synced(0);
-        g.playback(playback(true, 0, 0));
-        assert_eq!(g.step(10_000, true, 9_500, false, 0), Step::Speed(1.05));
-        assert_eq!(g.step(10_000, true, 9_500, false, 0), Step::Nothing, "already trimming");
-        assert_eq!(g.step(10_000, true, 10_200, false, 0), Step::Speed(0.95));
-        assert_eq!(g.step(10_000, true, 10_090, false, 0), Step::Speed(1.0));
-        assert_eq!(g.step(10_000, true, 10_090, false, 0), Step::Nothing);
-
-        let mut h = synced(0);
-        h.playback(playback(false, 500, 0));
-        assert_eq!(h.step(10_000, true, 500, false, 0), Step::Pause);
-        assert_eq!(h.step(10_000, false, 500, false, 0), Step::Nothing);
-        assert_eq!(h.step(10_000, false, 2_500, false, 0), Step::Jump(500));
-    }
-
-    #[test]
-    fn mine_reports_the_person_but_never_the_follower() {
-        let mut f = synced(0);
-        f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None, "the first look is only the baseline");
-        assert_eq!(f.mine(false, 0, 100, false), Some(Up::Play { on: false }));
-        assert_eq!(f.mine(false, 0, 200, false), None);
-        assert_eq!(f.mine(true, 0, 300, false), Some(Up::Play { on: true }));
-        assert_eq!(f.mine(true, 60_000, 400, false), Some(Up::Jump { at_ms: 60_000 }));
-        assert_eq!(f.mine(true, 60_100, 500, false), None);
-
-        let mut g = synced(0);
-        g.playback(playback(true, 100_000, 0));
-        assert_eq!(g.mine(true, 0, 0, false), None);
-        let step = g.step(10_000, true, 0, false, 0);
-        assert_eq!(step, Step::Jump(110_000));
-        assert_eq!(g.mine(true, 110_000, 10_000, false), None, "the follower's own jump is not passed on");
-        assert_eq!(g.mine(true, 110_100, 10_100, false), None);
-
-        let mut h = synced(0);
-        h.playback(playback(true, 0, 0));
-        assert_eq!(h.mine(false, 0, 0, false), None);
-        assert_eq!(h.step(100, false, 0, false, 0), Step::Play);
-        assert_eq!(h.mine(true, 0, 100, false), None, "the follower's own play is not passed on");
-        assert_eq!(h.mine(true, 0, 200, false), None);
-        assert_eq!(h.mine(false, 0, 300, false), Some(Up::Play { on: false }), "but the person's pause is");
-    }
-
-    #[test]
     fn host_plays_announces_accumulated_slow_playback_drift() {
         let mut r = room();
         hello(&mut r, "a", "Ann", 0);
         let first = r.host_plays(media("A film"), true, 0, 0);
-        assert!(matches!(first.as_slice(), [(To::All, Down::Playback(_))]));
+        assert!(matches!(first.first(), Some((To::All, Down::Playback(_)))));
         let mut f = synced(0);
         f.playback(r.view().playback);
         let mut told = r.view().playback;
@@ -1055,105 +952,263 @@ mod tests {
         assert!(announced >= 10, "the slow player was announced {announced} times");
     }
 
+
+    #[test]
+    fn a_member_who_drops_and_returns_keeps_their_chat_count() {
+        let mut r = room();
+        hello(&mut r, "a", "Ann", 0);
+        for i in 0..5 {
+            assert!(matches!(r.take("a", Up::Chat { text: "hi".into() }, i * 100).as_slice(), [(To::All, Down::Chat { .. })]));
+        }
+        r.lost("a", 450);
+        assert_eq!(r.join("a", "Ann", "phone", 500), Ok(()));
+        assert_eq!(r.take("a", Up::Chat { text: "six".into() }, 501), [(To::One("a".into()), Down::No { why: No::Bad })]);
+        assert!(matches!(r.take("a", Up::Chat { text: "later".into() }, 5_000).as_slice(), [(To::All, Down::Chat { .. })]), "the window still ends");
+    }
+
+    #[test]
+    fn positions_are_held_to_the_runtime_with_no_overflow() {
+        let mut r = room();
+        hello(&mut r, "a", "Ann", 0);
+        assert!(r.host_plays(media("A film"), true, 0, 0).len() == 2);
+        let out = r.take("a", Up::Jump { at_ms: i64::MAX }, 1_000);
+        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.at_ms == 7_200_000), "{out:?}");
+        let out = r.take("a", Up::Play { on: false }, 1_001);
+        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.at_ms == 7_200_000 && !p.playing), "{out:?}");
+        let out = r.take("a", Up::Jump { at_ms: i64::MIN }, 1_002);
+        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.at_ms == 0), "{out:?}");
+        let out = r.host_plays(media("A film"), true, i64::MAX, i64::MAX);
+        assert!(matches!(out.first(), Some((To::All, Down::Playback(p))) if p.at_ms == 7_200_000), "{out:?}");
+        let _ = r.take("a", Up::Play { on: false }, i64::MAX);
+        let _ = r.take("a", Up::Play { on: true }, i64::MIN);
+        let mut live = media("Live");
+        live.kind = Kind::Live;
+        live.runtime_ms = 0;
+        r.host_plays(live, true, 0, 5_000);
+        let out = r.take("a", Up::Jump { at_ms: i64::MAX }, 5_001);
+        assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.at_ms == 48 * 3_600_000), "{out:?}");
+
+        let mut f = synced(0);
+        f.playback(playback(true, i64::MAX, i64::MIN));
+        assert_eq!(f.wanted(i64::MAX, i64::MAX), Some((true, 7_200_000)));
+        assert!(f.step(i64::MAX, false, i64::MIN, false, i64::MIN).len() <= 2);
+        f.pong(1, i64::MIN, i64::MAX, i64::MAX);
+        assert_eq!(f.asked_jump(i64::MAX, 0), Up::Jump { at_ms: 7_200_000 });
+        assert_eq!(f.asked_jump(-5, 0), Up::Jump { at_ms: 0 });
+        assert_eq!(Follower::new().asked_jump(i64::MAX, 0), Up::Jump { at_ms: 48 * 3_600_000 });
+    }
+
+    #[test]
+    fn a_new_title_asks_every_guest_again() {
+        let mut r = room();
+        hello(&mut r, "a", "Ann", 0);
+        r.host_plays(media("Film A"), true, 0, 100);
+        r.take("a", Up::Has(Has::Own), 200);
+        assert_eq!(r.view().members[1].has, Has::Own);
+        let out = r.host_plays(media("Film B"), true, 0, 300);
+        let [(To::All, Down::Playback(p)), (To::All, Down::View(v))] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(v.playback, *p);
+        assert_eq!((v.members[0].has, v.members[1].has), (Has::Own, Has::Looking));
+        hello(&mut r, "b", "Lee", 400);
+        assert_eq!(r.view().members[2].has, Has::Looking);
+        r.take("a", Up::Has(Has::HostStream), 500);
+        assert!(r.host_plays(media("Film B"), true, 300, 600).is_empty(), "the same title keeps what they said");
+        assert_eq!(r.view().members[1].has, Has::HostStream);
+    }
+
+    const NONE: [Step; 0] = [];
+
+    #[test]
+    fn step_jumps_speeds_or_leaves_a_player_that_is_loading_alone() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.step(10_000, true, 0, true, 0), NONE, "loading is not chased");
+        assert_eq!(f.step(10_000, false, 0, false, 0), [Step::Play]);
+        assert_eq!(f.step(10_000, true, 0, false, 0), [Step::Jump(10_000)]);
+        assert_eq!(f.step(11_000, true, 0, false, 0), NONE, "no second jump within three seconds, and no trim for a gap that big");
+        assert_eq!(f.step(12_999, true, 0, false, 0), NONE);
+        assert_eq!(f.step(13_000, true, 0, false, 0), [Step::Jump(13_000)]);
+        let mut newer = playback(true, 50_000, 13_000);
+        newer.seq = 2;
+        f.playback(newer);
+        assert_eq!(f.step(13_100, true, 13_000, false, 0), [Step::Jump(50_100)], "a newer word from the host may re-aim at once");
+
+        let mut g = synced(0);
+        g.playback(playback(true, 0, 0));
+        assert_eq!(g.step(10_000, true, 9_500, false, 0), [Step::Speed(1.05)]);
+        assert_eq!(g.step(10_000, true, 9_500, false, 0), NONE, "already trimming");
+        assert_eq!(g.step(10_000, true, 10_200, false, 0), [Step::Speed(0.95)]);
+        assert_eq!(g.step(10_000, true, 10_090, false, 0), [Step::Speed(1.0)]);
+        assert_eq!(g.step(10_000, true, 10_090, false, 0), NONE);
+
+        let mut h = synced(0);
+        h.playback(playback(false, 500, 0));
+        assert_eq!(h.step(10_000, true, 500, false, 0), [Step::Pause]);
+        assert_eq!(h.step(10_000, false, 500, false, 0), NONE);
+        assert_eq!(h.step(10_000, false, 2_500, false, 0), [Step::Jump(500)]);
+    }
+
+    #[test]
+    fn play_and_pause_put_the_pace_back_and_say_so() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.step(10_000, true, 9_500, false, 0), [Step::Speed(1.05)]);
+        let mut p = playback(false, 10_000, 10_000);
+        p.seq = 2;
+        f.playback(p);
+        assert_eq!(f.step(10_000, true, 9_500, false, 0), [Step::Pause, Step::Speed(1.0)], "the player was trimmed, so it is told");
+        let mut p = playback(true, 10_000, 10_000);
+        p.seq = 3;
+        f.playback(p);
+        assert_eq!(f.step(10_000, false, 10_000, false, 0), [Step::Play], "already at normal pace");
+        assert_eq!(f.step(10_000, true, 10_000, false, 0), NONE, "nothing left to correct");
+    }
+
+    #[test]
+    fn reading_the_player_never_makes_a_message_and_what_the_person_asked_is_told() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        // A player that buffers, jumps about or reports a different play flag is only ever answered with Steps.
+        let _: Vec<Step> = f.step(100, false, 60_000, true, 0);
+        let _: Vec<Step> = f.step(200, false, 0, false, 0);
+        assert_eq!(f.asked_play(false, 300), Up::Play { on: false });
+        assert_eq!(f.asked_jump(60_000, 310), Up::Jump { at_ms: 60_000 });
+        // Asked while the player is buffering: still told as asked, and not turned into the other kind.
+        assert_eq!(f.asked_play(true, 320), Up::Play { on: true });
+    }
+
     #[test]
     fn a_persons_pause_waits_for_the_hosts_answer_or_two_seconds() {
         let mut f = synced(0);
         f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None);
-        assert_eq!(f.mine(false, 0, 100, false), Some(Up::Play { on: false }));
-        assert_eq!(f.step(200, false, 0, false, 0), Step::Nothing, "does not fight the person");
-        assert_eq!(f.step(2_099, false, 0, false, 0), Step::Nothing);
+        assert_eq!(f.asked_play(false, 100), Up::Play { on: false });
+        assert_eq!(f.step(200, false, 0, false, 0), NONE, "does not fight the person");
+        assert_eq!(f.step(1_900, false, 0, false, 0), NONE, "still waiting well after a short while");
         let mut p = playback(true, 100, 500);
         p.seq = 2;
         f.playback(p);
-        assert_eq!(f.step(2_100, false, 0, false, 0), Step::Play, "follows the host's newer playback");
+        assert_eq!(f.step(1_900, false, 0, false, 0), [Step::Play], "the host's newer playback ends the wait before two seconds");
 
         let mut g = synced(0);
         g.playback(playback(true, 0, 0));
-        assert_eq!(g.mine(true, 0, 0, false), None);
-        assert_eq!(g.mine(false, 0, 100, false), Some(Up::Play { on: false }));
-        assert_eq!(g.step(2_099, false, 0, false, 0), Step::Nothing);
-        assert_eq!(g.step(2_100, false, 0, false, 0), Step::Play, "after two seconds it follows the room again");
+        assert_eq!(g.asked_play(false, 100), Up::Play { on: false });
+        assert_eq!(g.step(2_099, false, 0, false, 0), NONE);
+        assert_eq!(g.step(2_100, false, 0, false, 0), [Step::Play], "after two seconds it follows the room again");
     }
 
     #[test]
     fn a_seek_holds_and_refused_puts_the_player_back_where_the_room_is() {
         let mut f = synced(0);
         f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None);
-        assert_eq!(f.mine(true, 50_000, 100, false), Some(Up::Jump { at_ms: 50_000 }));
-        assert_eq!(f.step(200, true, 50_000, false, 0), Step::Nothing);
-        assert_eq!(f.step(2_099, true, 50_000, false, 0), Step::Nothing);
+        assert_eq!(f.asked_jump(50_000, 100), Up::Jump { at_ms: 50_000 });
+        assert_eq!(f.step(200, true, 50_000, false, 0), NONE);
+        assert_eq!(f.step(1_900, true, 50_000, false, 0), NONE, "no answer yet");
         f.refused();
-        assert_eq!(f.step(2_100, true, 50_000, false, 0), Step::Jump(2_100));
+        assert_eq!(f.step(1_900, true, 50_000, false, 0), [Step::Jump(1_900)], "refused ends the wait before two seconds");
 
         let mut g = synced(0);
         g.playback(playback(true, 0, 0));
-        assert_eq!(g.mine(true, 0, 0, false), None);
-        assert_eq!(g.mine(false, 0, 100, false), Some(Up::Play { on: false }));
-        assert_eq!(g.step(200, false, 0, false, 0), Step::Nothing);
+        assert_eq!(g.asked_play(false, 100), Up::Play { on: false });
+        assert_eq!(g.step(200, false, 0, false, 0), NONE);
         g.refused();
-        assert_eq!(g.step(200, false, 0, false, 0), Step::Play, "puts a refused pause back");
+        assert_eq!(g.step(200, false, 0, false, 0), [Step::Play], "puts a refused pause back");
 
         let mut h = synced(0);
         h.playback(playback(true, 0, 0));
-        assert_eq!(h.mine(true, 0, 0, false), None);
-        assert_eq!(h.mine(true, 50_000, 100, false), Some(Up::Jump { at_ms: 50_000 }));
-        assert_eq!(h.step(200, true, 50_000, false, 0), Step::Nothing);
+        assert_eq!(h.asked_jump(50_000, 100), Up::Jump { at_ms: 50_000 });
+        assert_eq!(h.step(200, true, 50_000, false, 0), NONE);
         let mut p = playback(true, 1_000, 200);
         p.seq = 2;
         h.playback(p);
-        assert_eq!(h.step(300, true, 50_000, false, 0), Step::Jump(1_100), "a newer playback lets it follow again");
+        assert_eq!(h.step(300, true, 50_000, false, 0), [Step::Jump(1_100)], "a newer playback lets it follow again");
     }
 
     #[test]
-    fn mine_ignores_a_player_that_buffers_and_the_first_reading_after() {
+    fn a_player_that_is_loading_is_left_alone_until_it_has_landed() {
         let mut f = synced(0);
         f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None);
-        assert_eq!(f.mine(true, 0, 3_000, true), None);
-        assert_eq!(f.mine(true, 0, 6_000, true), None);
-        assert_eq!(f.mine(true, 0, 6_100, false), None, "the first reading after waiting");
-        assert_eq!(f.mine(true, 100, 6_200, false), None, "then it advances from where it stood");
+        // Three seconds of buffering at 0 while the room moved on: waiting means no seek, no trim, no play or pause.
+        assert_eq!(f.step(3_000, true, 0, true, 0), NONE);
+        assert_eq!(f.step(3_000, false, 0, true, 0), NONE);
+        // Landed, at the same spot: only now is it chased.
+        assert_eq!(f.step(3_100, true, 0, false, 0), [Step::Jump(3_100)]);
+        // A seek that is still landing is not chased again, however long it takes.
+        assert_eq!(f.step(4_000, true, 0, true, 0), NONE);
+        assert_eq!(f.step(4_100, true, 3_100, false, 0), [Step::Speed(1.05)], "landed late: trimmed, not jumped back");
     }
 
-    #[test]
-    fn mine_reports_a_person_seeking_while_the_player_buffers() {
-        let mut f = synced(0);
-        f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None);
-        assert_eq!(f.mine(true, 0, 3_000, true), None);
-        assert_eq!(f.mine(true, 60_000, 3_100, true), Some(Up::Jump { at_ms: 60_000 }));
-
-        let mut g = synced(0);
-        g.playback(playback(true, 10_000, 0));
-        assert_eq!(g.mine(true, 10_000, 0, false), None);
-        assert_eq!(g.mine(true, 10_000, 3_000, true), None);
-        assert_eq!(g.mine(true, 2_000, 3_100, true), Some(Up::Jump { at_ms: 2_000 }));
+    /// The simulated player: it moves, buffers, lands a seek late and does what step asks.
+    struct Player {
+        playing: bool,
+        place: f64,
+        speed: f32,
+        stall_until: i64,
+        land: Option<(i64, f64)>,
     }
 
-    #[test]
-    fn mine_ignores_a_device_that_slept() {
-        let mut f = synced(0);
-        f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0, false), None);
-        assert_eq!(f.mine(true, 0, 20_000, false), None, "a reading more than ten seconds later is no seek");
-        assert_eq!(f.mine(true, 100, 20_100, false), None);
+    const LAND_MS: i64 = 400;
+
+    impl Player {
+        fn new() -> Self {
+            Player { playing: false, place: 0.0, speed: 1.0, stall_until: 0, land: None }
+        }
+
+        fn waiting(&self, t: i64) -> bool {
+            self.land.is_some() || t < self.stall_until
+        }
+
+        fn advance(&mut self, t: i64, dt: i64) {
+            if let Some((when, at)) = self.land {
+                if t >= when {
+                    self.place = at;
+                    self.land = None;
+                }
+                return;
+            }
+            if self.playing && t >= self.stall_until {
+                self.place += dt as f64 * f64::from(self.speed);
+            }
+        }
+
+        fn read(&self) -> (bool, i64) {
+            (self.playing, self.place.round() as i64)
+        }
+
+        fn seek(&mut self, at: i64, t: i64) {
+            self.land = Some((t + LAND_MS, at as f64));
+        }
+
+        fn obey(&mut self, steps: &[Step], t: i64) {
+            for step in steps {
+                match *step {
+                    Step::Play => self.playing = true,
+                    Step::Pause => self.playing = false,
+                    Step::Jump(at) => self.seek(at, t),
+                    Step::Speed(s) => self.speed = s,
+                }
+            }
+        }
     }
 
-    struct Remote {
+    #[derive(Default)]
+    struct Tally {
+        play: usize,
+        pause: usize,
+        jump: usize,
+        speed: usize,
+    }
+
+    struct Node {
         id: String,
         skew: i64,
         follower: Follower,
-        playing: bool,
-        waiting: bool,
-        place: f64,
-        speed: f32,
+        player: Player,
         ping_n: u64,
         next_ping: i64,
         sents: Vec<(u64, i64)>,
         up_seed: usize,
         down_seed: usize,
+        tally: Tally,
     }
 
     struct Event {
@@ -1163,341 +1218,288 @@ mod tests {
         down: Option<Down>,
     }
 
-    fn delay(seed: usize) -> i64 {
-        const DELAYS: [i64; 6] = [20, 400, 70, 350, 40, 30];
-        DELAYS[seed % DELAYS.len()]
+    /// A room, the host's own player (node 0, which hears the room at once) and members behind late, shuffled mail.
+    struct Sim {
+        r: Room,
+        nodes: Vec<Node>,
+        events: Vec<Event>,
+        delays: [i64; 6],
+        ping_every: i64,
+        host_on: bool,
+        plays: usize,
+        ups_play: usize,
+        ups_jump: usize,
     }
+
+    impl Sim {
+        fn new(members: &[(&str, i64)], delays: [i64; 6], ping_every: i64) -> Sim {
+            let mut r = room();
+            let mut hostf = Follower::new();
+            hostf.pong(0, 0, 0, 0);
+            let mut nodes = vec![Node {
+                id: "h".into(),
+                skew: 0,
+                follower: hostf,
+                player: Player::new(),
+                ping_n: 0,
+                next_ping: i64::MAX,
+                sents: Vec::new(),
+                up_seed: 0,
+                down_seed: 0,
+                tally: Tally::default(),
+            }];
+            for (i, (id, skew)) in members.iter().enumerate() {
+                let out = r.take(id, Up::Hello { name: id.to_uppercase(), device: "phone".into() }, 0);
+                assert!(matches!(out.as_slice(), [(To::All, Down::View(_))]));
+                nodes.push(Node {
+                    id: (*id).into(),
+                    skew: *skew,
+                    follower: Follower::new(),
+                    player: Player::new(),
+                    ping_n: 0,
+                    next_ping: 0,
+                    sents: Vec::new(),
+                    up_seed: i + 1,
+                    down_seed: i + 3,
+                    tally: Tally::default(),
+                });
+            }
+            Sim { r, nodes, events: Vec::new(), delays, ping_every, host_on: false, plays: 0, ups_play: 0, ups_jump: 0 }
+        }
+
+        fn late(&mut self, i: usize, up: bool) -> i64 {
+            let n = &mut self.nodes[i];
+            let seed = if up { &mut n.up_seed } else { &mut n.down_seed };
+            *seed += 1;
+            self.delays[(*seed - 1) % self.delays.len()]
+        }
+
+        /// What the host's app does with what the room says: the host's player hears it at once, members late.
+        fn send(&mut self, outs: Vec<(To, Down)>, t: i64) {
+            for (to, down) in outs {
+                if matches!(down, Down::Playback(_)) {
+                    self.plays += 1;
+                }
+                for i in 0..self.nodes.len() {
+                    let go = match &to {
+                        To::All => true,
+                        To::But(id) => &self.nodes[i].id != id,
+                        To::One(id) => &self.nodes[i].id == id,
+                    };
+                    if !go {
+                        continue;
+                    }
+                    if i == 0 {
+                        self.hear(0, down.clone(), t);
+                    } else {
+                        let at = t + self.late(i, false);
+                        self.events.push(Event { at, to: i, up: None, down: Some(down.clone()) });
+                    }
+                }
+            }
+        }
+
+        fn hear(&mut self, i: usize, down: Down, t: i64) {
+            let node = &mut self.nodes[i];
+            match down {
+                Down::Playback(p) => node.follower.playback(p),
+                Down::View(v) => node.follower.playback(v.playback),
+                Down::Pong { n, host_ms } => {
+                    if let Some(at) = node.sents.iter().position(|(want, _)| *want == n) {
+                        let (_, one_sent) = node.sents.remove(at);
+                        node.follower.pong(n, one_sent, t + node.skew, host_ms);
+                    }
+                }
+                Down::No { .. } => node.follower.refused(),
+                _ => {}
+            }
+        }
+
+        fn tell(&mut self, i: usize, up: Up, t: i64) {
+            match up {
+                Up::Play { .. } => self.ups_play += 1,
+                Up::Jump { .. } => self.ups_jump += 1,
+                _ => {}
+            }
+            let at = t + self.late(i, true);
+            self.events.push(Event { at, to: i, up: Some(up), down: None });
+        }
+
+        /// A person presses play or pause on node `i`: their player does it, and the follower says so.
+        fn person_press(&mut self, i: usize, on: bool, t: i64) {
+            self.nodes[i].player.playing = on;
+            let now = t + self.nodes[i].skew;
+            let up = self.nodes[i].follower.asked_play(on, now);
+            self.tell(i, up, t);
+        }
+
+        fn person_seek(&mut self, i: usize, at: i64, t: i64) {
+            self.nodes[i].player.seek(at, t);
+            let now = t + self.nodes[i].skew;
+            let up = self.nodes[i].follower.asked_jump(at, now);
+            self.tell(i, up, t);
+        }
+
+        fn host_starts(&mut self, t: i64) {
+            self.nodes[0].player.playing = true;
+            self.host_on = true;
+            let out = self.r.host_plays(media("A film"), true, 0, t);
+            self.send(out, t);
+        }
+
+        fn run(&mut self, end: i64, dt: i64, mut script: impl FnMut(&mut Sim, i64)) {
+            let mut t = 0;
+            loop {
+                if t > 0 {
+                    for n in self.nodes.iter_mut() {
+                        n.player.advance(t, dt);
+                    }
+                }
+                self.events.sort_by_key(|e| e.at);
+                while self.events.first().is_some_and(|e| e.at <= t) {
+                    let e = self.events.remove(0);
+                    if let Some(up) = e.up {
+                        let from = self.nodes[e.to].id.clone();
+                        let out = self.r.take(&from, up, t);
+                        self.send(out, t);
+                    } else if let Some(down) = e.down {
+                        self.hear(e.to, down, t);
+                    }
+                }
+                script(self, t);
+                for i in 0..self.nodes.len() {
+                    let now = t + self.nodes[i].skew;
+                    if i > 0 && t >= self.nodes[i].next_ping {
+                        let n = &mut self.nodes[i];
+                        n.next_ping = t + self.ping_every;
+                        n.ping_n += 1;
+                        n.sents.push((n.ping_n, now));
+                        let up = Up::Ping { n: n.ping_n };
+                        self.tell(i, up, t);
+                    }
+                    let n = &mut self.nodes[i];
+                    let (playing, at) = n.player.read();
+                    let steps = n.follower.step(now, playing, at, n.player.waiting(t), 0);
+                    for s in &steps {
+                        match s {
+                            Step::Play => n.tally.play += 1,
+                            Step::Pause => n.tally.pause += 1,
+                            Step::Jump(_) => n.tally.jump += 1,
+                            Step::Speed(_) => n.tally.speed += 1,
+                        }
+                    }
+                    n.player.obey(&steps, t);
+                    // The host's app reports its player after it has applied what the room said, never before.
+                    if i == 0 && self.host_on && !self.nodes[0].player.waiting(t) {
+                        let (playing, at) = self.nodes[0].player.read();
+                        let out = self.r.host_plays(media("A film"), playing, at, t);
+                        self.send(out, t);
+                    }
+                }
+                if t >= end {
+                    break;
+                }
+                t += dt;
+            }
+        }
+
+        fn host_place(&self) -> i64 {
+            self.nodes[0].player.read().1
+        }
+    }
+
+    const DELAYS: [i64; 6] = [20, 400, 70, 350, 40, 30];
+    const DELAYS_SLOW: [i64; 6] = [40, 300, 80, 260, 50, 180];
 
     #[test]
     fn a_simulated_room_of_four_keeps_everyone_within_three_hundred_ms() {
-        let mut r = room();
-        let mut remotes: Vec<Remote> = [
-            ("a", 3 * 3_600_000i64),
-            ("b", -7 * 3_600_000i64),
-            ("c", 5 * 3_600_000i64 + 123),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (id, skew))| {
-            let out = r.take(id, Up::Hello { name: id.to_uppercase(), device: "phone".into() }, 0);
-            assert!(matches!(out.as_slice(), [(To::All, Down::View(_))]));
-            Remote {
-                id: id.into(),
-                skew,
-                follower: Follower::new(),
-                playing: false,
-                waiting: false,
-                place: 0.0,
-                speed: 1.0,
-                ping_n: 0,
-                next_ping: 0,
-                sents: Vec::new(),
-                up_seed: i,
-                down_seed: i + 2,
+        let skews = [("a", 3 * 3_600_000i64), ("b", -7 * 3_600_000i64), ("c", 5 * 3_600_000i64 + 123)];
+        let mut sim = Sim::new(&skews, DELAYS, 200);
+        sim.run(20_000, 50, |s, t| {
+            if t == 1_000 {
+                s.host_starts(t);
             }
-        })
-        .collect();
-        let mut events: Vec<Event> = Vec::new();
-        let sent = |events: &mut Vec<Event>, remotes: &mut [Remote], to: To, down: Down, t: i64| {
-            for (i, remote) in remotes.iter_mut().enumerate() {
-                let go = match &to {
-                    To::All => true,
-                    To::But(id) => &remote.id != id,
-                    To::One(id) => &remote.id == id,
-                };
-                if go {
-                    let at = t + delay(remote.down_seed);
-                    remote.down_seed += 1;
-                    events.push(Event { at, to: i, up: None, down: Some(down.clone()) });
-                }
+            if t == 4_000 {
+                let p = &mut s.nodes[2].player;
+                p.place = (p.place - 2_000.0).max(0.0);
             }
-        };
-        let mut started = false;
-        let mut lost = false;
-        let mut prev_t = 0;
-        for t in (0..=11_000).step_by(50) {
-            // Players move between looks, at whatever speed the follower last chose.
-            if t > 0 {
-                let dt = (t - prev_t) as f64;
-                for remote in remotes.iter_mut() {
-                    if remote.playing && !remote.waiting {
-                        remote.place += dt * f64::from(remote.speed);
-                    }
-                }
+            if t == 7_000 {
+                s.nodes[3].player.stall_until = 7_500;
             }
-            prev_t = t;
-            events.sort_by_key(|e| e.at);
-            let mut due = Vec::new();
-            while events.first().is_some_and(|e| e.at <= t) {
-                due.push(events.remove(0));
-            }
-            for event in due {
-                let i = event.to;
-                if i >= remotes.len() {
-                    continue;
-                }
-                if let Some(up) = event.up {
-                    let from = remotes[i].id.clone();
-                    let out = r.take(&from, up, t);
-                    for (to, down) in out {
-                        sent(&mut events, &mut remotes, to, down, t);
-                    }
-                } else if let Some(down) = event.down {
-                    match down {
-                        Down::Playback(p) => remotes[i].follower.playback(p),
-                        Down::View(v) => remotes[i].follower.playback(v.playback),
-                        Down::Pong { n, host_ms } => {
-                            let remote = &mut remotes[i];
-                            if let Some(at) = remote.sents.iter().position(|(want, _)| *want == n) {
-                                let (_, one_sent) = remote.sents.remove(at);
-                                let got = t + remote.skew;
-                                remote.follower.pong(n, one_sent, got, host_ms);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if t == 1_000 && !started {
-                started = true;
-                let out = r.host_plays(media("A film"), true, 0, t);
-                for (to, down) in out {
-                    sent(&mut events, &mut remotes, to, down, t);
-                }
-            }
-            if t == 4_000 && !lost {
-                lost = true;
-                let remote = &mut remotes[1];
-                remote.place = (remote.place - 2_000.0).max(0.0);
-            }
-            for i in 0..remotes.len() {
-                if t >= remotes[i].next_ping {
-                    let remote = &mut remotes[i];
-                    remote.next_ping = t + 200;
-                    remote.ping_n += 1;
-                    let n = remote.ping_n;
-                    let one_sent = t + remote.skew;
-                    remote.sents.push((n, one_sent));
-                    let at = t + delay(remote.up_seed);
-                    remote.up_seed += 1;
-                    events.push(Event { at, to: i, up: Some(Up::Ping { n }), down: None });
-                }
-                let remote = &mut remotes[i];
-                let now = t + remote.skew;
-                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
-                let step = remote.follower.step(now, is_playing, at_ms, waiting, 0);
-                match step {
-                    Step::Nothing => {}
-                    Step::Play => {
-                        remote.playing = true;
-                        remote.speed = 1.0;
-                    }
-                    Step::Pause => {
-                        remote.playing = false;
-                        remote.speed = 1.0;
-                    }
-                    Step::Jump(at) => remote.place = at as f64,
-                    Step::Speed(s) => remote.speed = s,
-                }
-                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
-                if let Some(up) = remote.follower.mine(is_playing, at_ms, now, waiting) {
-                    let at = t + delay(remote.up_seed);
-                    remote.up_seed += 1;
-                    events.push(Event { at, to: i, up: Some(up), down: None });
-                }
-            }
+        });
+        assert!(sim.r.view().playback.playing);
+        let host = sim.host_place();
+        assert!((host - 19_000).abs() <= 300, "the host's own player stays on the room's line: {host}");
+        for n in &sim.nodes {
+            let (playing, at) = n.player.read();
+            assert!(playing, "{} plays", n.id);
+            assert!((at - host).abs() <= 300, "{} is {} ms off at {at}", n.id, (at - host).abs());
         }
-        let host_place = 11_000 - 1_000;
-        assert!(r.view().playback.playing);
-        for remote in &remotes {
-            let off = (remote.place.round() as i64 - host_place).abs();
-            assert!(off <= 300, "{} is {off} ms off at {:.0}", remote.id, remote.place);
+        assert_eq!((sim.ups_play, sim.ups_jump), (0, 0), "nobody pressed anything, so nothing was sent");
+        assert!(sim.plays <= 5, "{} orders", sim.plays);
+        for n in &sim.nodes[1..] {
+            let t = &n.tally;
+            assert!(t.play <= 1 && t.pause == 0 && t.jump <= 2 && t.speed <= 40, "{}: {} {} {} {}", n.id, t.play, t.pause, t.jump, t.speed);
         }
-        assert!(remotes.iter().all(|remote| !remote.sents.is_empty() || remote.ping_n > 0), "everyone kept measuring the clock");
     }
 
-    fn delay_slow(seed: usize) -> i64 {
-        const DELAYS: [i64; 6] = [40, 300, 80, 260, 50, 180];
-        DELAYS[seed % DELAYS.len()]
+    #[test]
+    fn two_members_pressing_at_once_end_in_one_state_without_an_echo_storm() {
+        let mut sim = Sim::new(&[("a", 4 * 3_600_000), ("b", -2 * 3_600_000)], DELAYS, 200);
+        sim.run(14_000, 50, |s, t| {
+            if t == 1_000 {
+                s.host_starts(t);
+            }
+            if t == 4_000 {
+                s.person_seek(1, 10_000, t);
+                s.person_seek(2, 20_000, t);
+            }
+        });
+        assert_eq!(sim.ups_jump, 2, "one seek each, and no echo of what they were told");
+        assert_eq!(sim.ups_play, 0);
+        assert!(sim.plays <= 8, "{} orders", sim.plays);
+        let host = sim.host_place();
+        let near = |w: i64| (host - (w + 10_000)).abs() <= 1_500;
+        assert!(near(10_000) || near(20_000), "the host's own player took one of the two orders: {host}");
+        for n in &sim.nodes {
+            let at = n.player.read().1;
+            assert!((at - host).abs() <= 400, "{} is {} ms off at {at}", n.id, (at - host).abs());
+        }
+        for n in &sim.nodes[1..] {
+            assert!(n.tally.jump <= 3 && n.tally.speed <= 40, "{}: {} {}", n.id, n.tally.jump, n.tally.speed);
+        }
     }
 
     #[test]
     fn a_five_minute_room_with_stalls_and_a_person_stays_steady_with_few_messages() {
-        let mut r = room();
-        let mut remotes: Vec<Remote> = [("a", 4 * 3_600_000i64), ("b", -6 * 3_600_000i64)]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (id, skew))| {
-                let out = r.take(id, Up::Hello { name: id.to_uppercase(), device: "phone".into() }, 0);
-                assert!(matches!(out.as_slice(), [(To::All, Down::View(_))]));
-                Remote {
-                    id: id.into(),
-                    skew,
-                    follower: Follower::new(),
-                    playing: false,
-                    waiting: false,
-                    place: 0.0,
-                    speed: 1.0,
-                    ping_n: 0,
-                    next_ping: 0,
-                    sents: Vec::new(),
-                    up_seed: i,
-                    down_seed: i + 2,
-                }
-            })
-            .collect();
-        let mut events: Vec<Event> = Vec::new();
-        let mut messages = 0usize;
-        let sent = |events: &mut Vec<Event>, remotes: &mut [Remote], messages: &mut usize, to: To, down: Down, t: i64| {
-            for (i, remote) in remotes.iter_mut().enumerate() {
-                let go = match &to {
-                    To::All => true,
-                    To::But(id) => &remote.id != id,
-                    To::One(id) => &remote.id == id,
-                };
-                if go {
-                    let at = t + delay_slow(remote.down_seed);
-                    remote.down_seed += 1;
-                    *messages += 1;
-                    events.push(Event { at, to: i, up: None, down: Some(down.clone()) });
-                }
-            }
-        };
-        let mut started = false;
-        let (mut paused, mut sought, mut resumed) = (false, false, false);
-        let mut prev_t = 0;
-        for t in (0..=300_000).step_by(100) {
-            remotes[0].waiting = (60_000..64_000).contains(&t) || (200_000..202_000).contains(&t);
-            remotes[1].waiting = (25_000..28_000).contains(&t);
-            if t > 0 {
-                let dt = (t - prev_t) as f64;
-                for remote in remotes.iter_mut() {
-                    if remote.playing && !remote.waiting {
-                        remote.place += dt * f64::from(remote.speed);
-                    }
-                }
-            }
-            prev_t = t;
-            events.sort_by_key(|e| e.at);
-            let mut due = Vec::new();
-            while events.first().is_some_and(|e| e.at <= t) {
-                due.push(events.remove(0));
-            }
-            for event in due {
-                let i = event.to;
-                if i >= remotes.len() {
-                    continue;
-                }
-                if let Some(up) = event.up {
-                    let from = remotes[i].id.clone();
-                    let out = r.take(&from, up, t);
-                    for (to, down) in out {
-                        sent(&mut events, &mut remotes, &mut messages, to, down, t);
-                    }
-                } else if let Some(down) = event.down {
-                    match down {
-                        Down::Playback(p) => remotes[i].follower.playback(p),
-                        Down::View(v) => remotes[i].follower.playback(v.playback),
-                        Down::Pong { n, host_ms } => {
-                            let remote = &mut remotes[i];
-                            if let Some(at) = remote.sents.iter().position(|(want, _)| *want == n) {
-                                let (_, one_sent) = remote.sents.remove(at);
-                                let got = t + remote.skew;
-                                remote.follower.pong(n, one_sent, got, host_ms);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if t == 2_000 && !started {
-                started = true;
-                let out = r.host_plays(media("A film"), true, 0, t);
-                for (to, down) in out {
-                    sent(&mut events, &mut remotes, &mut messages, to, down, t);
-                }
-            }
-            if t == 80_000 && !paused {
-                paused = true;
-                let now = t + remotes[0].skew;
-                remotes[0].playing = false;
-                let at = remotes[0].place.round() as i64;
-                let up = remotes[0].follower.mine(false, at, now, false);
-                assert!(matches!(&up, Some(Up::Play { on: false })), "{up:?}");
-                let at_net = t + delay_slow(remotes[0].up_seed);
-                remotes[0].up_seed += 1;
-                messages += 1;
-                events.push(Event { at: at_net, to: 0, up, down: None });
-            }
-            if t == 120_000 && !sought {
-                sought = true;
-                remotes[0].place = 90_000.0;
-                let now = t + remotes[0].skew;
-                let up = remotes[0].follower.mine(false, 90_000, now, false);
-                assert!(matches!(&up, Some(Up::Jump { at_ms: 90_000 })), "{up:?}");
-                let at_net = t + delay_slow(remotes[0].up_seed);
-                remotes[0].up_seed += 1;
-                messages += 1;
-                events.push(Event { at: at_net, to: 0, up, down: None });
-            }
-            if t == 160_000 && !resumed {
-                resumed = true;
-                remotes[0].playing = true;
-                let now = t + remotes[0].skew;
-                let at = remotes[0].place.round() as i64;
-                let up = remotes[0].follower.mine(true, at, now, false);
-                assert!(matches!(&up, Some(Up::Play { on: true })), "{up:?}");
-                let at_net = t + delay_slow(remotes[0].up_seed);
-                remotes[0].up_seed += 1;
-                messages += 1;
-                events.push(Event { at: at_net, to: 0, up, down: None });
-            }
-            for i in 0..remotes.len() {
-                if t >= remotes[i].next_ping {
-                    let remote = &mut remotes[i];
-                    remote.next_ping = t + 2_000;
-                    remote.ping_n += 1;
-                    let n = remote.ping_n;
-                    let one_sent = t + remote.skew;
-                    remote.sents.push((n, one_sent));
-                    let at = t + delay_slow(remote.up_seed);
-                    remote.up_seed += 1;
-                    messages += 1;
-                    events.push(Event { at, to: i, up: Some(Up::Ping { n }), down: None });
-                }
-                let remote = &mut remotes[i];
-                let now = t + remote.skew;
-                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
-                let step = remote.follower.step(now, is_playing, at_ms, waiting, 0);
-                match step {
-                    Step::Nothing => {}
-                    Step::Play => {
-                        remote.playing = true;
-                        remote.speed = 1.0;
-                    }
-                    Step::Pause => {
-                        remote.playing = false;
-                        remote.speed = 1.0;
-                    }
-                    Step::Jump(at) => remote.place = at as f64,
-                    Step::Speed(s) => remote.speed = s,
-                }
-                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
-                if let Some(up) = remote.follower.mine(is_playing, at_ms, now, waiting) {
-                    let at = t + delay_slow(remote.up_seed);
-                    remote.up_seed += 1;
-                    messages += 1;
-                    events.push(Event { at, to: i, up: Some(up), down: None });
-                }
-            }
-        }
-        let view = r.view();
+        let mut sim = Sim::new(&[("a", 4 * 3_600_000), ("b", -6 * 3_600_000)], DELAYS_SLOW, 2_000);
+        sim.run(300_000, 100, |s, t| match t {
+            2_000 => s.host_starts(t),
+            25_000 => s.nodes[2].player.stall_until = t + 3_000,
+            60_000 => s.nodes[1].player.stall_until = t + 4_000,
+            80_000 => s.person_press(1, false, t),
+            120_000 => s.person_seek(1, 90_000, t),
+            160_000 => s.person_press(1, true, t),
+            200_000 => s.nodes[1].player.stall_until = t + 2_000,
+            _ => {}
+        });
+        let view = sim.r.view();
         assert!(view.playback.playing);
-        let host_at = view.playback.at_ms + (300_000 - view.playback.host_ms);
-        for remote in &remotes {
-            let off = (remote.place.round() as i64 - host_at).abs();
-            assert!(off <= 1_500, "{} is {off} ms off at {:.0}", remote.id, remote.place);
+        let line = project(&view.playback, 300_000);
+        let host = sim.host_place();
+        assert!((host - line).abs() <= 500, "the host's player is {host}, the room's line {line}");
+        assert!((host - 229_800).abs() <= 1_500, "the host's player paused at 80 s, jumped to 90 s and ran again from 160 s: {host}");
+        for n in &sim.nodes {
+            let (playing, at) = n.player.read();
+            assert!(playing, "{} plays", n.id);
+            assert!((at - host).abs() <= 500, "{} is {} ms off at {at}", n.id, (at - host).abs());
         }
-        assert!(messages < 1_000, "{messages} messages in five minutes is not small");
+        assert_eq!((sim.ups_play, sim.ups_jump), (2, 1), "only what the person did was sent");
+        assert!(sim.plays <= 10, "{} orders in five minutes", sim.plays);
+        for n in &sim.nodes {
+            let t = &n.tally;
+            assert!(t.play <= 3 && t.pause <= 3 && t.jump <= 6 && t.speed <= 60, "{}: {} {} {} {}", n.id, t.play, t.pause, t.jump, t.speed);
+        }
+        assert!(sim.nodes[0].tally.pause >= 1 && sim.nodes[0].tally.jump >= 1, "the host's own player obeyed the member");
     }
 }
