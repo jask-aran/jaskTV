@@ -2,7 +2,7 @@
 # Builds the Linux app (clients/rune): .local/linux/zedTV-linux.AppImage, one file with libmpv and what it needs inside.
 # It runs on systems with a glibc as new as the one it is built on, or newer, so releases are built on Ubuntu 22.04 (release.yml).
 #
-#   tools/rune-linux.sh      needs libmpv-dev, and Rust 1.99.1
+#   tools/rune-linux.sh      needs libmpv-dev, libxkbcommon-x11-0 and libxcb-xkb1, and Rust 1.99.1
 #
 # The OpenSubtitles key is optional: JASKTV_OPENSUBTITLES_KEY, else .local/opensubtitles-key if there is one.
 set -euo pipefail
@@ -36,12 +36,30 @@ app=$out/AppDir; rm -rf "$app" "$out"/zedTV*.AppImage; mkdir -p "$app/usr/bin"
 cp "$rune/target/release/jasktv" "$app/usr/bin/zedTV"
 cp clients/rune/assets/icon-256.png "$out/app.jasktv.png"
 printf '[Desktop Entry]\nType=Application\nName=zedTV\nComment=Movies, shows and live TV\nExec=zedTV\nIcon=app.jasktv\nStartupWMClass=app.jasktv\nCategories=AudioVideo;Video;Player;TV;\n' > "$out/app.jasktv.desktop"
-# The graphics card's video decoder is the system's own, and each keeps it elsewhere.
-mkdir -p "$app/apprun-hooks"
-echo 'export LIBVA_DRIVERS_PATH="${LIBVA_DRIVERS_PATH:-/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri-nonfree:/usr/lib64/dri-freeworld:/usr/lib64/dri:/usr/lib/dri:/run/opengl-driver/lib/dri}"' > "$app/apprun-hooks/video.sh"
+# These work together with parts of the system that aren't in here (the keyboard's X11 half, the graphics card's drivers), and an
+# older one of ours beside those crashes at a key or finds no driver. So they are the system's, and ours only where it has none.
+mkdir -p "$app/apprun-hooks"; leave=()
+libs=/usr/lib/x86_64-linux-gnu
+own() { # folder, then its libraries: the first says whether the system has them
+  local to=$app/usr/own/$1 l; shift; mkdir -p "$to"
+  for l in "$@"; do cp -L "$libs/$l" "$to/"; leave+=(--exclude-library "$l"); done
+}
+own xkb libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1
+own va libva.so.2 libva-drm.so.2 libva-x11.so.2 libva-wayland.so.2
+own vulkan libvulkan.so.1
+cat > "$app/apprun-hooks/system.sh" <<'HOOK'
+here=${APPDIR:-$this_dir}
+has() { for d in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64 /usr/lib /lib; do [ -e "$d/$1" ] && return 0; done; return 1; }
+for l in xkb:libxkbcommon.so.0 xkb:libxkbcommon-x11.so.0 va:libva.so.2 vulkan:libvulkan.so.1; do
+  has "${l#*:}" || case ":${LD_LIBRARY_PATH:-}:" in *":$here/usr/own/${l%%:*}:"*) ;; *) export LD_LIBRARY_PATH="$here/usr/own/${l%%:*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;; esac
+done
+# Each system keeps its video decoder's drivers elsewhere, which matters to our libva only.
+has libva.so.2 || export LIBVA_DRIVERS_PATH="${LIBVA_DRIVERS_PATH:-/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri-nonfree:/usr/lib64/dri-freeworld:/usr/lib64/dri:/usr/lib/dri}"
+HOOK
 export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 LDAI_OUTPUT=$out/zedTV-linux.AppImage
-(cd "$out" && ./linuxdeploy-x86_64.AppImage --appdir "$app" --executable "$app/usr/bin/zedTV" --desktop-file app.jasktv.desktop --icon-file app.jasktv.png --output appimage)
+(cd "$out" && ./linuxdeploy-x86_64.AppImage --appdir "$app" --executable "$app/usr/bin/zedTV" --desktop-file app.jasktv.desktop --icon-file app.jasktv.png "${leave[@]}" --output appimage)
 [ -s "$out/zedTV-linux.AppImage" ] || { echo "no AppImage was made" >&2; exit 1; }
+for l in "$app"/usr/own/*/*; do [ ! -e "$app/usr/lib/${l##*/}" ] || { echo "${l##*/} was packed as ours" >&2; exit 1; }; done
 missing=$(find "$app/usr" -type f \( -name '*.so*' -o -name zedTV \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)
 [ -z "$missing" ] || { echo "it needs what isn't there:"; echo "$missing"; exit 1; } >&2
 echo "Built $out/zedTV-linux.AppImage ($(du -h "$out/zedTV-linux.AppImage" | cut -f1)), for glibc $(ldd --version | sed -n '1s/.* //p') or newer."

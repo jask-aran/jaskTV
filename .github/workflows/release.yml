@@ -64,7 +64,7 @@ jobs:
           keytool -list -keystore .local/rune-android-debug.keystore -storepass android | grep 'CD:92:4D:EF' >/dev/null
       - if: matrix.app == 'linux'
         name: The player's library
-        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libmpv-dev
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libmpv-dev libxkbcommon-x11-0 libxcb-xkb1
       - name: Build
         run: ${{ matrix.run }}
       - if: matrix.app == 'windows'
