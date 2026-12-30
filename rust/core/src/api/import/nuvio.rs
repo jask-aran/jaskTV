@@ -598,9 +598,9 @@ mod tests {
                 { "url": "https://one.example/manifest.json", "name": "One again", "enabled": true, "sort_order": 2 },
                 { "url": "https://three.example/manifest.json", "name": "Off", "enabled": false, "sort_order": 3 }
             ],
-            "progress": [{ "content_id": "tt0111161", "content_type": "movie", "video_id": "tt0111161", "position": 120000, "duration": 600000, "last_watched": 1700000000000, "progress_key": "tt0111161|tt0111161" }],
-            "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1700000001000 }],
-            "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "poster": "https://img.example/bb.jpg", "background": null, "logo": null, "description": "Chemistry.", "release_info": "2008–2013", "imdb_rating": 9.5, "genres": ["Crime", "Drama"], "addon_base_url": "https://one.example", "added_at": 1700000002000 }]
+            "progress": [{ "content_id": "tt0111161", "content_type": "movie", "video_id": "tt0111161", "position": 120000, "duration": 600000, "last_watched": 1700000000000i64, "progress_key": "tt0111161|tt0111161" }],
+            "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1700000001000i64 }],
+            "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "poster": "https://img.example/bb.jpg", "background": null, "logo": null, "description": "Chemistry.", "release_info": "2008–2013", "imdb_rating": 9.5, "genres": ["Crime", "Drama"], "addon_base_url": "https://one.example", "added_at": 1700000002000i64 }]
         } }]))
     }
 
@@ -746,9 +746,9 @@ mod tests {
     #[test]
     fn watched_and_library_times_do_not_make_old_progress_newer() {
         let bytes = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
-            "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 600000, "duration": 6000000, "last_watched": 1700000000000 }],
-            "watched": [{ "content_id": "tt0111161", "content_type": "movie", "title": "The Shawshank Redemption", "watched_at": 1760000000000 }],
-            "library": [{ "content_id": "tt0111161", "content_type": "movie", "name": "The Shawshank Redemption", "added_at": 1750000000000 }]
+            "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 600000, "duration": 6000000, "last_watched": 1700000000000i64 }],
+            "watched": [{ "content_id": "tt0111161", "content_type": "movie", "title": "The Shawshank Redemption", "watched_at": 1760000000000i64 }],
+            "library": [{ "content_id": "tt0111161", "content_type": "movie", "name": "The Shawshank Redemption", "added_at": 1750000000000i64 }]
         } }]));
         let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new())];
@@ -760,8 +760,8 @@ mod tests {
         assert_eq!((items[0]["saved"].as_bool(), items[0]["watched"].as_bool()), (Some(true), Some(true)));
         // A row that never had progress still takes the library's or watched item's time.
         let bytes = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
-            "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1760000000000 }],
-            "library": [{ "content_id": "tt0068646", "content_type": "movie", "name": "The Godfather", "added_at": 1750000000000 }]
+            "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1760000000000i64 }],
+            "library": [{ "content_id": "tt0068646", "content_type": "movie", "name": "The Godfather", "added_at": 1750000000000i64 }]
         } }]));
         let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
         assert_eq!(got.profiles[0]["items"][0]["t"].as_i64(), Some(1760000000000));
@@ -817,13 +817,13 @@ mod tests {
     fn the_same_backup_plans_the_same_rows_and_joined_profiles_share_one_entry() {
         let bytes = backup(json!([
             { "profile": { "profile_index": 1, "name": "Sam" }, "data": {
-                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 100000, "duration": 6000000, "last_watched": 1700000000000 }],
-                "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1700000001000 }],
-                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "added_at": 1700000002000 }]
+                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 100000, "duration": 6000000, "last_watched": 1700000000000i64 }],
+                "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1700000001000i64 }],
+                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "added_at": 1700000002000i64 }]
             } },
             { "profile": { "profile_index": 2, "name": "sam" }, "data": {
-                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 200000, "duration": 6000000, "last_watched": 1710000000000 }],
-                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "poster": "https://img.example/bb.jpg", "added_at": 1700000009000 }]
+                "progress": [{ "content_id": "tt0111161", "content_type": "movie", "position": 200000, "duration": 6000000, "last_watched": 1710000000000i64 }],
+                "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Breaking Bad", "poster": "https://img.example/bb.jpg", "added_at": 1700000009000i64 }]
             } }
         ]));
         let read = parse(&bytes).unwrap();
