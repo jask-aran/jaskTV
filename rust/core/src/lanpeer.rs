@@ -478,7 +478,7 @@ impl LanPeer {
     }
 
     pub fn devices(&self) -> Value {
-        if self.link.mesh_identity().0.is_none() {
+        if self.link.mesh_identity().is_none() {
             return json!([]);
         }
         if !self.link.in_app() {

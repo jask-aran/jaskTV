@@ -847,7 +847,8 @@ pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
         let Some(playlist) = core.api.playlist_of_login(core, &h.login) else { continue };
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };
-        out.push((h.login, held_open(&h, kind, playlist)));
+        let open = held_open(&h, kind, playlist);
+        out.push((h.login, open));
     }
     out
 }
