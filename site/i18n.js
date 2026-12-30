@@ -22,8 +22,9 @@ export function keyStaysOnPage(e) {
   return e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || !!e.target?.closest?.("input, textarea, select") || controlActivatesNatively(e.target, e.key);
 }
 
-/** Takes keys for the taken-over app, lighting that TV's on-screen remote for every remote key whether the key came from
- *  the page, the canvas itself or the browser. Page keys are left alone. Returns a function that stops listening. */
+/** Takes keys for the taken-over app, lighting that TV's on-screen remote for every remote key the app receives, whether
+ *  it came from the page or the canvas itself. Keys the page keeps and untrusted ones are left alone and light nothing.
+ *  Returns a function that stops listening. */
 export function installKeyCapture({
   getTaken, getPad, keys, send,
   on = (type, fn, capture) => globalThis.addEventListener?.(type, fn, capture),
@@ -33,11 +34,11 @@ export function installKeyCapture({
   for (const type of ["keydown", "keyup"]) {
     handlers[type] = (e) => {
       const canvas = getTaken();
-      if (!canvas) return;
+      if (!canvas || !e.isTrusted || keyStaysOnPage(e)) return;
       const pad = getPad?.(canvas);
       const name = pad && Object.keys(keys).find((k) => keys[k] === e.key);
       if (name) pad.light(name, type === "keydown");
-      if (!e.isTrusted || e.target === canvas || keyStaysOnPage(e)) return;
+      if (e.target === canvas) return;
       e.preventDefault(); e.stopImmediatePropagation();
       send(canvas, type, e);
     };
@@ -833,6 +834,11 @@ async function runTests() {
       assert.equal(e.stopped, false, `language select keydown ${key} still propagates`);
       assert.equal(sends.length, 0, `language select keydown ${key} is not sent to the app`);
     }
+    assert.deepEqual(pad.lights, [], "keys the page keeps do not light the TV's remote");
+    const fake = keyEvent(node("div"), "ArrowDown", { isTrusted: false });
+    fire("keydown", fake);
+    assert.deepEqual(pad.lights, [], "an untrusted key does not light the remote or reach the app");
+    assert.equal(sends.length, 0, "an untrusted key is not sent to the app");
     language.dispatch("change");
     assert.equal(doc.documentElement.lang, "fr", "the language select still switches language while a canvas is taken");
 
