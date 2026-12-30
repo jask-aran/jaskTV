@@ -397,14 +397,21 @@ fn pill_with(key: String, words: &str, glyph: &'static rune::Icon, primary: bool
 }
 
 #[cfg(test)]
-thread_local! { static ROOM_BUTTONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static ROOM_BUTTONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROOM_LAYERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// How many times the player's Watch together button was built since the last call.
 #[cfg(test)]
 pub(crate) fn take_room_buttons() -> usize { ROOM_BUTTONS.with(|c| c.replace(0)) }
 
+/// How many times the player's room layer was built since the last call.
+#[cfg(test)]
+pub(crate) fn take_room_layers() -> usize { ROOM_LAYERS.with(|c| c.replace(0)) }
+
 /// The player's room layer: the Room button in its top bar, the chat and reactions beside (TV, computer) or over
-/// (phone) the picture, and the pause/seek toast and version nudge. None for the button only when no player is up.
+/// (phone) the picture, and the pause/seek toast and version nudge. None when none of those is there to draw.
 pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
@@ -412,6 +419,9 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     let in_room = chrome.in_room;
     let layer_open = rooms::is_open(s);
     let shown = s.play.as_ref().is_some_and(|p| p.controls_shown(s.clock, playing));
+    if !shown && chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
+    #[cfg(test)]
+    ROOM_LAYERS.with(|c| c.set(c.get() + 1));
     let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
     let top = (safe[0] + 12.0).max(16.0);
     let right = (safe[1] + 14.0).max(16.0);
@@ -1002,6 +1012,24 @@ mod tests {
         for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert!(take_room_buttons() > 0, "a shown player still builds its Watch together button");
         assert!(has(&rt, "player-room"));
+    }
+
+    /// With no room and the controls hidden, the player builds no empty room layer; showing the controls brings it back.
+    #[test]
+    fn a_hidden_player_with_no_room_builds_no_empty_room_layer() {
+        let mut rt = runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+        });
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
+        settle(&mut rt);
+        let _ = take_room_layers();
+        for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert_eq!(take_room_layers(), 0, "the hidden player built its empty room layer every frame");
+        assert!(!has(&rt, "player-room-layer"), "no empty room layer is mounted");
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
+        for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert!(take_room_layers() > 0, "a shown player still builds its room layer");
+        assert!(has(&rt, "player-room-layer") && has(&rt, "player-room"));
     }
 
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
