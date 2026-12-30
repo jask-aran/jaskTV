@@ -223,11 +223,18 @@ impl State {
         p.found.on.is_some() || video(p).is_some_and(|v| v.subtitle_track() >= 0)
     }
 
+    /// Hands the engine the current look and timing whether or not a track is showing yet: a film's
+    /// embedded subtitles must use them from their first line as it opens.
+    pub(crate) fn prime_subtitles(&self) {
+        let Some(p) = &self.play else { return };
+        if let Some(v) = video(p) { v.set_subtitles(self.subtitle_how(p)); }
+    }
+
     /// The engine hears of it at every poll while subtitles are on, and here at once.
     pub(crate) fn tell_subtitles(&self) {
         let Some(p) = &self.play else { return };
         if !self.subtitles_on(p) { return; }
-        if let Some(v) = video(p) { v.set_subtitles(self.subtitle_how(p)); }
+        self.prime_subtitles();
     }
 
     /// `by` ms later, or earlier below 0; None: as in the file.

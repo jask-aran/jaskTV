@@ -8036,6 +8036,9 @@ haptics::answered(&r);
             slow_seen: false, slow_line: None,
         });
         }
+        // An embedded track starting with the film must use the saved look and timing from its first line,
+        // not the engine's defaults until the next poll.
+        self.prime_subtitles();
         // A volume persisted by a boost-capable engine (or an older build) must not
         // sit above this backend's ceiling: Android ExoPlayer clamps at 1.0, so clamp
         // here and let poll's coalesced save persist the clamped value.
@@ -8135,6 +8138,7 @@ haptics::answered(&r);
                 self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
             p.apply_volume();
             if !recording { self.ask_who_plays(); }
+            self.prime_subtitles();
         }
         #[cfg(not(engine))]
         self.fall_back(at);
@@ -8914,6 +8918,7 @@ impl State {
         self.mv_play_lane = self.mv_lanes.get(&id).map_or(0, |l| l.lane);
         self.mv_bound = Some(id);
         self.sync_mv_volume();
+        self.prime_subtitles();
         #[cfg(linked)]
         devices::presence_changed(self);
     }
@@ -9025,6 +9030,7 @@ impl State {
                 p.video = Some(SharedBackend::boxed(&shared));
                 p.apply_volume();
             }
+            self.prime_subtitles();
         }
         self.multiview = Some(m);
         #[cfg(not(test))]
@@ -9178,6 +9184,7 @@ impl State {
                 p.last_saved = None;
                 p.apply_volume();
             }
+            self.prime_subtitles();
         }
         true
     }
@@ -11020,6 +11027,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let others = s.live.more_to_try();
     if s.play.is_some() { ui::downloads::watch_away(s); }
     s.ensure_slow_sources(now);
+    #[cfg(engine)]
+    let mut opened_now = false;
+    #[cfg(not(engine))]
+    let opened_now = false;
     if let Some(p) = &mut s.play {
         let previous = p.checkpoint;
         update_checkpoint(p);
@@ -11094,6 +11105,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if !p.opened && has_opened(v.loading(), v.failed().is_some()) {
                 if v.failed().is_none() { eprintln!("jasktv: first picture {} ms after Play ({})", net::wall_ms() - p.pressed, p.item.media_key.split('|').next().unwrap_or("")); }
                 p.opened = true;
+                opened_now = true;
                 changed = true;
             }
             // Source attempts are preserved until this source is actually playing — a
@@ -11209,6 +11221,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.mv_play_lane = 0;
                     p.video = Some(backend::open(play_play_address(p), at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
+                    s.prime_subtitles();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }
@@ -11230,6 +11243,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.mv_play_lane = 0;
                     p.video = Some(backend::open(url, at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(2)));
                     p.apply_volume();
+                    s.prime_subtitles();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
                 }
@@ -11272,6 +11286,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.mv_play_lane = 0;
                     p.video = Some(backend::open(play_play_address(p), 0.0, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
+                    s.prime_subtitles();
                 } else if p.is_live() {
                     p.error = Some(BROADCAST_ENDED.into());
                     (p.opened, p.stream_noted) = (false, true);
@@ -11322,6 +11337,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         #[cfg(not(engine))]
         let quiet_overlay = false;
         tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else if quiet_overlay { 1000 } else { 250 }));
+        // A backend that has just opened with a track (or is about to pick one, as Exo does) must have
+        // the look and timing before this tick reads which line is up.
+        if opened_now { s.prime_subtitles(); }
         // A line comes and goes when it is to, not at the next of those.
         let later = s.play.as_ref().filter(|p| s.subtitles_on(p)).map_or(0, |p| s.subtitle_timing(p));
         #[cfg(not(engine))]
@@ -11335,7 +11353,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         s.tend_found_subtitles();
-        s.tell_subtitles();
+        if !opened_now { s.tell_subtitles(); }
         // The native surface presents each picture independently. While controls are hidden,
         // UI updates need only follow subtitle changes and the coarse skip-button clock.
         if let Some(p) = &mut s.play {

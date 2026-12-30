@@ -452,13 +452,18 @@ mod tests {
         playing: AtomicBool,
         at: Mutex<f64>,
         held: Mutex<Option<(f64, f64)>>,
+        subtitle: std::sync::atomic::AtomicI32,
+        tracks: Mutex<Arc<[backend::Track]>>,
+        how: Mutex<Option<crate::subs::How>>,
         log: Mutex<Vec<String>>,
     }
 
     impl Probe {
         fn new(overlay: bool) -> Arc<Probe> {
             Arc::new(Probe { surface: NativeSurface::new(), overlay, unsupported: AtomicBool::new(false),
-                playing: AtomicBool::new(false), at: Mutex::new(0.0), held: Mutex::new(None), log: Mutex::new(Vec::new()) })
+                playing: AtomicBool::new(false), at: Mutex::new(0.0), held: Mutex::new(None),
+                subtitle: std::sync::atomic::AtomicI32::new(-1), tracks: Mutex::new(Arc::from(Vec::<backend::Track>::new())),
+                how: Mutex::new(None), log: Mutex::new(Vec::new()) })
         }
     }
 
@@ -480,13 +485,13 @@ mod tests {
         fn seek(&self, _: f64) {}
         fn set_speed(&self, _: f64) {}
         fn set_volume(&self, volume: f32) { self.0.log.lock().unwrap().push(format!("volume:{volume}")); }
-        fn tracks(&self) -> Arc<[backend::Track]> { Arc::from(Vec::<backend::Track>::new()) }
+        fn tracks(&self) -> Arc<[backend::Track]> { self.0.tracks.lock().unwrap().clone() }
         fn audio_track(&self) -> i32 { -1 }
         fn select_audio(&self, _: i32) {}
-        fn subtitle_track(&self) -> i32 { -1 }
-        fn select_subtitle(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { self.0.subtitle.load(Ordering::Relaxed) }
+        fn select_subtitle(&self, index: i32) { self.0.subtitle.store(index, Ordering::Relaxed); }
         fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
-        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn set_subtitles(&self, how: crate::subs::How) { *self.0.how.lock().unwrap() = Some(how); }
         fn badge(&self) -> Option<String> { None }
         fn reading(&self) -> Option<backend::Reading> { None }
         fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
@@ -592,6 +597,36 @@ mod tests {
         frames(&mut rt, 3);
         assert!(rt.state.play.as_ref().is_some_and(|p| p.live_span(rt.state.clock).is_some()), "the live stream has a rewind buffer");
         assert!(has(&rt, "rewind") && has(&rt, "forward"), "hidden Multiview controls still offer the 10 s skips");
+    }
+
+    /// Choosing a subtitle track in the player's list hands the engine the saved timing and the
+    /// look changed while subtitles were off in the same press, not at the next poll.
+    #[test]
+    fn choosing_a_subtitle_track_hands_the_engine_the_look_at_once() {
+        let probe = Probe::new(false);
+        probe.playing.store(true, Ordering::Relaxed);
+        let inside = probe.clone();
+        let mut rt = runtime(size(), move |s| {
+            let t = |index, kind, label: &str| backend::Track { index, kind, label: label.into(), readable: true, picture: false, english: true, original: false, forced: false };
+            *inside.tracks.lock().unwrap() = Arc::from(vec![t(1, 1, "English"), t(4, 2, "English")]);
+            s.prefs.subtitle_timing = vec![crate::subs::Timing { key: "movie|u|a".into(), ms: 250 }];
+            panes_into(s, &["movie|u|a"], &[inside]);
+        });
+        rt.update(|s, tx| { s.size_subtitles(1, tx); s.style_subtitles(|st| st.ink = 1, tx); });
+        let before = *probe.how.lock().unwrap();
+        assert_eq!(before.map(|h| (h.scale, h.ink)), Some((1.0, 0)), "while off the engine keeps the look from opening");
+        rt.update(|s, _| {
+            let p = s.play.as_mut().expect("the chosen pane drives the play");
+            p.player_menu = Some(crate::PlayerMenu::Tracks);
+            p.controls_pinned = true;
+        });
+        frames(&mut rt, 12);
+        rt.update(|_, tx| tx.focus("track-4", true));
+        frames(&mut rt, 5);
+        press(&mut rt, Key::Enter);
+        assert_eq!(probe.subtitle.load(Ordering::Relaxed), 4, "the English track is on");
+        let how = probe.how.lock().unwrap().expect("the engine was told the look");
+        assert_eq!((how.later_ms, how.scale, how.ink), (250, 1.25, 1), "the engine hears the look as the track is chosen");
     }
 
     #[test]

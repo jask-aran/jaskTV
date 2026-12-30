@@ -639,6 +639,7 @@ fn subtitles(s: &mut State, tx: &mut Tx) {
     let Some(p) = &mut s.play else { return };
     let Some(v) = video(p) else { return };
     let (now, of) = (v.subtitle_track(), p.item.media_key.clone());
+    let mut on = false;
     let note = if now >= 0 {
         v.select_subtitle(-1);
         s.keys.subtitle = Some((of, now));
@@ -648,6 +649,7 @@ fn subtitles(s: &mut State, tx: &mut Tx) {
         match subtitle_to_show(&v.tracks(), last) {
             Some(t) => {
                 v.select_subtitle(t.index);
+                on = true;
                 if t.label.is_empty() { crate::t!("Subtitles on").to_string() } else { crate::tf!("sub.said.with", "what" => t.label.clone()) }
             }
             None => crate::t!("It has no subtitles").to_string(),
@@ -655,4 +657,6 @@ fn subtitles(s: &mut State, tx: &mut Tx) {
     };
     tx.announce(note.clone(), rune::LiveRegion::Polite);
     p.note = Some((note, clock + 1.5));
+    // The engine may not report the new track as chosen yet (Exo caches its snapshot), so hand it the look directly.
+    if on { s.prime_subtitles(); }
 }

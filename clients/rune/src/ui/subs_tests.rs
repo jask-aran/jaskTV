@@ -156,6 +156,41 @@ fn a_film_with_subtitles_off_reads_no_timing_while_polling() {
     assert!(super::TIMING_READS.with(|c| c.get()) > 0, "with subtitles on the poll reads the timing");
 }
 
+/// The subtitles shortcut turns a track on and hands the engine the saved timing and the look
+/// changed while they were off in the same press, not on the next poll.
+#[test]
+fn the_subtitles_shortcut_hands_the_engine_the_look_at_once() {
+    let _lock = crate::i18n::lock_locale();
+    let engine = engine();
+    engine.subtitle.set(-1);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    rt.state.prefs.subtitle_timing = vec![crate::subs::Timing { key: "movie|x|1".into(), ms: 250 }];
+    film(rt);
+    rt.update(|s, tx| { s.size_subtitles(1, tx); s.style_subtitles(|st| st.ink = 1, tx); });
+    assert_eq!((engine.how.get().later_ms, engine.how.get().scale, engine.how.get().ink), (250, 1.0, 0), "while off the engine keeps the look from opening");
+    press(rt, "c");
+    assert_eq!(engine.subtitle.get(), 4, "the shortcut turns the English track on");
+    let how = engine.how.get();
+    assert_eq!((how.later_ms, how.scale, how.ink), (250, 1.25, 1), "the shortcut hands the engine the look at once");
+}
+
+/// A film that opens with an embedded track already chosen gets the saved timing and look from
+/// its first line, without waiting for a poll.
+#[test]
+fn a_film_opening_with_subtitles_on_hands_the_engine_the_look_at_once() {
+    let _lock = crate::i18n::lock_locale();
+    let engine = engine();
+    engine.subtitle.set(4);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    rt.state.prefs.subtitle_timing = vec![crate::subs::Timing { key: "movie|x|1".into(), ms: 250 }];
+    rt.state.prefs.subtitle_style.ink = 1;
+    film(rt);
+    let how = engine.how.get();
+    assert_eq!((how.later_ms, how.ink), (250, 1), "the opening track starts with the saved timing and look");
+}
+
 #[test]
 fn the_panel_sets_the_time_and_the_size() {
     let _lock = crate::i18n::lock_locale();

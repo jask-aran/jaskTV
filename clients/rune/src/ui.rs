@@ -11989,6 +11989,8 @@ fn tracks_panel(
                 p.player_menu = None;
                 p.shown_until = s.clock + 3.0;
             }
+            // The engine may not report the new track as chosen yet (Exo caches its snapshot), so hand it the look directly.
+            if kind == 2 && index >= 0 { s.prime_subtitles(); }
         };
         let mut list = col().key(heading).w_full().max_h(list_cap)
             .scroll(ScrollSpec { stick_bottom: false });
