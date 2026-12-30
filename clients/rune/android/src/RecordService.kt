@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.system.Os
 import android.util.Log
 import java.io.File
 import org.json.JSONObject
@@ -26,26 +27,29 @@ private external fun recordWake(dir: String, job: String): Boolean
 
 private data class PlanJob(val id: String, val at: Long, val end: Long, val action: String, val title: String)
 
-private data class Task(val id: String, val title: String, val end: Long)
+private data class Task(val id: String, val title: String, val at: Long, val end: Long)
 
 /**
  * Records a scheduled job with the app closed and the screen off. Core writes its wake plan to `core/recordings/plan.json`
  * (recordings/wake.rs): `{ "jobs": [{ "id", "at", "end", "action": "start"|"check", "title"? }] }`, times are this device's
  * milliseconds and `at`/`end` are the padded recording's start and end. From that file alone this sets one alarm for the nearest
  * job: two minutes before `at` by an exact alarm where allowed, or an hour earlier than that by an inexact one (setAndAllowWhileIdle
- * may be up to an hour late). No file, an empty one or no live job cancels the alarm and disables [RecordReceiver].
+ * may be up to an hour late). A job isn't marked fired until the service is in the foreground; a refused start or a failed wake
+ * clears that mark and sets a retry alarm a minute later. No file, an empty one or no live job cancels the alarm and disables
+ * [RecordReceiver].
  *
  * When the alarm rings [RecordService] puts a continuing notification up first, keeps the CPU and Wi-Fi on with a partial wake lock
- * (never turning the screen on) and a high-performance Wi-Fi lock, and lets core run the job in this process on a thread of its own.
- * It stops and lets both locks go when core returns, on disk full or success, and has a deadline past the job's end in case it
- * doesn't. `specialUse` is the foreground type: Android 15 caps `dataSync` and `mediaProcessing` at six hours in twenty-four, while
- * `specialUse` covers this valid long-running use and has no such limit. Main thread only, but for the recording thread's return.
+ * (never turning the screen on) and a high-performance Wi-Fi lock, and lets core run each job in this process on a thread of its own,
+ * keyed by job id: core decides how many streams may run at once. It stops and lets both locks go when the last job returns, on disk
+ * full or success, and has a deadline past the last job's end in case it doesn't. Android redelivers the last intent if the process
+ * dies while it runs. `specialUse` is the foreground type: Android 15 caps `dataSync` and `mediaProcessing` at six hours in
+ * twenty-four, while `specialUse` covers this valid long-running use and has no such limit. Main thread only, but for the recording
+ * threads' return.
  */
 class RecordService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
-    private var going: Thread? = null
-    private val waiting = ArrayDeque<Task>()
+    private val going = HashMap<String, Thread>()
     private var dueEnd = 0L
     private val deadline = Runnable { stop(this) }
 
@@ -69,13 +73,19 @@ class RecordService : Service() {
         // Android ends an app whose service was started and doesn't show itself, so that comes first in any case.
         val shows = show(task?.title.orEmpty())
         if (!shows || task == null) {
-            stop(this)
+            if (task != null) retryLater(applicationContext, task)
+            arm(applicationContext)
+            if (going.isEmpty()) stop(this)
             return START_NOT_STICKY
         }
         running = this
+        // In the foreground now: from here arm() may skip it, and a retry is no longer needed.
+        mark(task)
+        arm(applicationContext)
         later(task.end)
-        if (going == null) begin(task) else waiting.add(task)
-        return START_NOT_STICKY
+        // One thread per job, keyed by its id; the same job never runs twice, and core arbitrates the streams.
+        if (!going.containsKey(task.id)) begin(task)
+        return START_REDELIVER_INTENT
     }
 
     // specialUse has no six-hour limit; if Android ever ends the service anyway, let go at once.
@@ -84,8 +94,7 @@ class RecordService : Service() {
     override fun onDestroy() {
         if (running === this) running = null
         main.removeCallbacks(deadline)
-        waiting.clear()
-        going = null
+        going.clear()
         runCatching { wake?.release() }
         runCatching { wifi?.release() }
         wake = null
@@ -97,7 +106,14 @@ class RecordService : Service() {
     private fun taskOf(intent: Intent?): Task? {
         val id = intent?.getStringExtra(JOB).orEmpty()
         if (id.isEmpty()) return null
-        return Task(id, intent?.getStringExtra(TITLE).orEmpty(), intent?.getLongExtra(END, 0L) ?: 0L)
+        return Task(id, intent?.getStringExtra(TITLE).orEmpty(), intent?.getLongExtra(AT, 0L) ?: 0L, intent?.getLongExtra(END, 0L) ?: 0L)
+    }
+
+    private fun mark(task: Task) {
+        kept(applicationContext).edit()
+            .putLong(firedKey(task.id, task.at, task.end), System.currentTimeMillis())
+            .remove(retryKey(task.id, task.at, task.end))
+            .apply()
     }
 
     private fun show(title: String): Boolean = runCatching {
@@ -109,24 +125,26 @@ class RecordService : Service() {
     private fun begin(task: Task) {
         val s = this
         val app = applicationContext
-        going = Thread({
+        val thread = Thread({
             val ok = runCatching {
+                // Set before the library loads: without it JNI_OnLoad takes the multicast lock for as long as this process is kept
+                // (android.rs), though a recording has nobody to hear.
+                runCatching { Os.setenv("JASKTV_JOB", "1", false) }
                 System.loadLibrary("jasktv_rune")
                 recordWake(File(app.filesDir, "core").path, task.id)
             }.onFailure { Log.w(TAG, "a recording wasn't handed to core", it) }.getOrDefault(false)
             if (!ok) Log.w(TAG, "a recording ended without a whole file")
             main.post {
+                if (!ok) retryLater(app, task)
                 if (running === s) {
-                    val next = waiting.removeFirstOrNull()
-                    if (next != null) {
-                        later(next.end)
-                        begin(next)
-                    } else {
-                        stop(s)
-                    }
-                }
+                    going.remove(task.id)
+                    arm(app)
+                    if (going.isEmpty()) stop(s)
+                } else if (!ok) arm(app)
             }
-        }, "jasktv-record").apply { start() }
+        }, "jasktv-record")
+        going[task.id] = thread
+        thread.start()
     }
 
     /** A recording that outlives its padded end by much is stopped even if core never answers. */
@@ -142,14 +160,18 @@ class RecordService : Service() {
         const val TAG = "jasktv-record"
         private const val JOB = "job"
         private const val TITLE = "title"
+        private const val AT = "at"
         private const val END = "end"
         private const val NOTE = 4803
         private const val WAKE_BEFORE = 2 * 60_000L
         /// setAndAllowWhileIdle may be delivered up to an hour after its trigger on Android 12+ (AlarmManager's documentation).
         private const val INEXACT_EARLY = 3_600_000L
         private const val GRACE = 10 * 60_000L
+        /// A refused start or a core that couldn't start is tried again after this, while the job is still live.
+        private const val RETRY_AFTER = 60_000L
         private const val PLAN = "core/recordings/plan.json"
         private const val FIRED = "fired|"
+        private const val RETRY = "retry|"
         private val main = Handler(Looper.getMainLooper())
         private var running: RecordService? = null
 
@@ -169,7 +191,18 @@ class RecordService : Service() {
 
         private fun kept(context: Context): SharedPreferences = context.getSharedPreferences("recording", Context.MODE_PRIVATE)
 
-        private fun firedKey(j: PlanJob): String = "$FIRED${j.id}|${j.at}|${j.end}"
+        private fun firedKey(id: String, at: Long, end: Long): String = "$FIRED$id|$at|$end"
+        private fun firedKey(j: PlanJob): String = firedKey(j.id, j.at, j.end)
+        private fun retryKey(id: String, at: Long, end: Long): String = "$RETRY$id|$at|$end"
+        private fun retryKey(j: PlanJob): String = retryKey(j.id, j.at, j.end)
+
+        /** A start that didn't happen isn't fired: clear the mark and try again a minute later while the job is live. */
+        private fun retryLater(context: Context, id: String, at: Long, end: Long) {
+            kept(context).edit().remove(firedKey(id, at, end))
+                .putLong(retryKey(id, at, end), System.currentTimeMillis() + RETRY_AFTER).apply()
+        }
+        private fun retryLater(context: Context, j: PlanJob) = retryLater(context, j.id, j.at, j.end)
+        private fun retryLater(context: Context, t: Task) = retryLater(context, t.id, t.at, t.end)
 
         /** The plan, null when there isn't one that can be read: then no alarm either way. */
         private fun plan(context: Context): List<PlanJob>? {
@@ -207,25 +240,31 @@ class RecordService : Service() {
             val jobs = plan(app)
             val prefs = kept(app)
             if (jobs == null) {
+                val edit = prefs.edit()
+                for (key in prefs.all.keys) if (key.startsWith(FIRED) || key.startsWith(RETRY)) edit.remove(key)
+                edit.apply()
                 alarms.cancel(ring)
                 woken(app, false)
                 return
             }
             val live = jobs.filter { it.end > now }
             val keys = live.map(::firedKey).toSet()
+            val retries = live.map(::retryKey).toSet()
             val edit = prefs.edit()
             for (key in prefs.all.keys) if (key.startsWith(FIRED) && key !in keys) edit.remove(key)
+            for (key in prefs.all.keys) if (key.startsWith(RETRY) && key !in retries) edit.remove(key)
             edit.apply()
             val lead = WAKE_BEFORE + if (exact(alarms)) 0L else INEXACT_EARLY
+            val ready: (PlanJob) -> Long = { j -> maxOf(j.at - lead, prefs.getLong(retryKey(j), 0L)) }
             val next = live.filter { !prefs.contains(firedKey(it)) }
-                .minWithOrNull(compareBy<PlanJob> { it.at }.thenBy { it.end }.thenBy { it.id })
+                .minWithOrNull(compareBy<PlanJob> { ready(it) }.thenBy { it.at }.thenBy { it.end }.thenBy { it.id })
             if (next == null) {
                 alarms.cancel(ring)
                 // A job already woken stays in the plan while it records: keep the receiver on for a restart or update.
                 woken(app, live.isNotEmpty())
                 return
             }
-            val trigger = maxOf(next.at - lead, now)
+            val trigger = maxOf(ready(next), now)
             if (exact(alarms)) alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, ring)
             else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, ring)
             woken(app, true)
@@ -239,23 +278,29 @@ class RecordService : Service() {
             val prefs = kept(app)
             val alarms = app.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val lead = WAKE_BEFORE + if (exact(alarms)) 0L else INEXACT_EARLY
-            val due = jobs.filter { it.end > now && it.at - lead <= now && !prefs.contains(firedKey(it)) }
+            val due = jobs.filter {
+                it.end > now && it.at - lead <= now && prefs.getLong(retryKey(it), 0L) <= now && !prefs.contains(firedKey(it))
+            }
             val next = due.minWithOrNull(compareBy<PlanJob> { it.at }.thenBy { it.end }.thenBy { it.id })
             if (next == null) {
                 arm(app)
                 return
             }
-            prefs.edit().putLong(firedKey(next), now).apply()
-            val start = Intent(app, RecordService::class.java).putExtra(JOB, next.id).putExtra(TITLE, next.title).putExtra(END, next.end)
-            runCatching { app.startForegroundService(start) }.onFailure { Log.w(TAG, "a recording couldn't be started in the background", it) }
-            arm(app)
+            val start = Intent(app, RecordService::class.java)
+                .putExtra(JOB, next.id).putExtra(TITLE, next.title).putExtra(AT, next.at).putExtra(END, next.end)
+            // Not marked yet: the service marks it once it is in the foreground. If Android refuses the start, try again later.
+            val started = runCatching { app.startForegroundService(start) }.onFailure {
+                Log.w(TAG, "a recording couldn't be started in the background", it)
+                retryLater(app, next)
+            }.isSuccess
+            if (!started) arm(app) // on success the service arms once it has marked the job, so arm() doesn't wake it again now
         }
 
         /** A restart or an update starts again for a job that was under way, not only the ones still to come. */
         fun forget(context: Context) {
             val prefs = kept(context)
             val edit = prefs.edit()
-            for (key in prefs.all.keys) if (key.startsWith(FIRED)) edit.remove(key)
+            for (key in prefs.all.keys) if (key.startsWith(FIRED) || key.startsWith(RETRY)) edit.remove(key)
             edit.apply()
         }
     }

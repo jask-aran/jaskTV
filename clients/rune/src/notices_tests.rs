@@ -96,3 +96,52 @@ fn a_phone_and_a_pc_have_a_notifications_page_and_the_bells_say_what_is_so() {
     });
     assert!(!crate::prefs::Notify::default().episodes);
 }
+
+// Android's own files can't run here; these keep the recording service's wake contract from drifting back.
+const RECORD_SERVICE: &str = include_str!("../android/src/RecordService.kt");
+
+fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+    let start = text.find(from).unwrap_or_else(|| panic!("missing {from}"));
+    let rest = &text[start + from.len()..];
+    let end = rest.find(to).unwrap_or_else(|| panic!("missing {to}"));
+    &rest[..end]
+}
+
+#[test]
+fn a_recording_runs_each_job_on_its_own_thread_and_never_twice() {
+    assert!(!RECORD_SERVICE.contains("waiting.add") && !RECORD_SERVICE.contains("ArrayDeque<Task>"));
+    assert!(RECORD_SERVICE.contains("private val going = HashMap<String, Thread>()"));
+    let start = between(RECORD_SERVICE, "override fun onStartCommand", "// specialUse");
+    assert!(start.contains("if (!going.containsKey(task.id)) begin(task)"), "the same job runs once");
+    let begin = between(RECORD_SERVICE, "private fun begin(task: Task)", "private fun later");
+    assert!(begin.contains("going[task.id] = thread") && begin.contains("thread.start()"), "a job has its own thread");
+    assert!(begin.contains("going.remove(task.id)") && begin.contains("if (going.isEmpty()) stop(s)"), "only the last job ends the service");
+}
+
+#[test]
+fn a_job_is_marked_only_in_the_foreground_and_its_failure_retries() {
+    let wake = between(RECORD_SERVICE, "fun wake(context: Context)", "/** A restart");
+    assert!(!wake.contains("putLong(firedKey"), "wake() must not mark a job before the service is up");
+    assert!(wake.contains("retryLater(app, next)") && wake.contains("if (!started) arm(app)"));
+    let start = between(RECORD_SERVICE, "override fun onStartCommand", "// specialUse");
+    let shown = start.find("val shows = show").unwrap();
+    let refused = start.find("return START_NOT_STICKY").unwrap();
+    let marked = start.find("mark(task)").unwrap();
+    assert!(shown < refused && refused < marked, "the mark waits for the foreground");
+    assert!(start.contains("START_REDELIVER_INTENT"), "a killed process gets its job back");
+    let retry = between(RECORD_SERVICE, "private fun retryLater(context: Context, id: String", "private fun retryLater(context: Context, j: PlanJob)");
+    assert!(retry.contains(".remove(firedKey(id, at, end))") && retry.contains(".putLong(retryKey(id, at, end), System.currentTimeMillis() + RETRY_AFTER)"));
+    let begin = between(RECORD_SERVICE, "private fun begin(task: Task)", "private fun later");
+    assert!(begin.contains("if (!ok) retryLater(app, task)"), "a core that couldn't start is tried again");
+    let arm = between(RECORD_SERVICE, "fun arm(context: Context)", "fun wake(context: Context)");
+    assert!(arm.contains("prefs.getLong(retryKey(j), 0L)") && arm.contains("prefs.getLong(retryKey(it), 0L) <= now"));
+}
+
+#[test]
+fn a_recording_loads_the_library_without_the_multicast_lock() {
+    let begin = between(RECORD_SERVICE, "private fun begin(task: Task)", "private fun later");
+    let env = begin.find("Os.setenv(\"JASKTV_JOB\", \"1\", false)").expect("the job flag before the library loads");
+    let load = begin.find("System.loadLibrary(\"jasktv_rune\")").expect("the library");
+    let call = begin.find("recordWake(").expect("the wake call");
+    assert!(env < load && load < call, "JASKTV_JOB is set before loadLibrary");
+}
