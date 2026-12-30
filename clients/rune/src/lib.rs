@@ -15873,8 +15873,12 @@ mod tests {
             let polls = 10;
             for _ in 0..polls { s.poll_multiview(1.0, &mut tx); }
             let reads: usize = probes.iter().map(|p| p.reads()).sum();
-            // A quiet poll reads each pane's backend once; reading again to save or wake took about 21, and twice about 29.
-            assert!(reads <= polls * 18, "ten quiet polls of two panes read their backends {reads} times");
+            // A quiet poll reads each pane's backend once: engine_unsupported plus pane_obs's seven fields, 8 per pane.
+            // Reading again to save or wake adds two reads per affected pane and must fail, so pin the exact count.
+            for (i, p) in probes.iter().enumerate() {
+                assert_eq!(p.reads(), polls * 8, "pane {i}'s backend was read {} times by {polls} quiet polls, expected {}", p.reads(), polls * 8);
+            }
+            assert_eq!(reads, polls * 16, "ten quiet polls of two panes read their backends {reads} times");
         }
     }
 
