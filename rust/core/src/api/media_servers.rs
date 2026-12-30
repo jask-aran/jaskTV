@@ -1,6 +1,7 @@
 //! Shared media-server layer: kinds, connections, catalogue cache and the Jellyfin-compatible shared adapter.
 
 mod emby;
+mod plex;
 mod silo;
 use super::{owned_files_changed, same_media_files};
 use crate::link::Link;
