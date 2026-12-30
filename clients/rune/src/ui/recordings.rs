@@ -288,8 +288,8 @@ pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
 
 // ---- the clash card -----------------------------------------------------------------------------------------------
 
-/// What/When/Where for a clash, drawn at the top of a player on the computer and phone and at the bottom on a TV.
-/// `Let it record` is the default focus on a TV, so a remote with no input records rather than cancels.
+/// What/When/Where for a clash, drawn at the top under the player's title bar on every layout and at the top of a
+/// page with no player. `Let it record` is the default focus on a TV, so a remote with no input records rather than cancels.
 pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
     if !rec::enabled() { return None; }
     let clash = s.rec.clash()?;
