@@ -1121,43 +1121,34 @@ fn every_origin_has_its_own_label() {
 }
 }
 
-/// A TV's keyboard edits every new debrid and import field, on its own keys, the system keyboard and another device,
-/// and the TV masks the debrid key and import password as the other layouts' fields do.
+/// A TV's keyboard edits the debrid key on its own keys, the system keyboard and another device, and masks it.
 #[test]
-fn a_tv_types_debrid_and_import_fields_and_masks_their_secrets() {
+fn a_tv_types_the_debrid_key_and_masks_it() {
     let mut rt = runtime(|s| {
         s.dest = Dest::Settings;
         s.settings_page = Some(settings::Page::Sources);
         s.ext.debrid = Some(crate::model::DebridStatus { active: None, services: vec![crate::model::DebridService { service: "torbox".into(), set: false }] });
         s.ext.debrid_service = Some("torbox".into());
         s.ext.debrid_key = TextEdit::new("tb-secret").secure();
-        s.ext.import.source = "iptv".into();
-        s.ext.import.password = TextEdit::new("hunter2").secure();
-        s.settings_form = Some("import");
     });
     frames(&mut rt, 20);
     let shown = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>().join("\n");
-    assert!(!shown.contains("tb-secret") && !shown.contains("hunter2"), "neither secret is drawn in the clear");
+    assert!(!shown.contains("tb-secret"), "the debrid key is not drawn in the clear");
     if !on_tv() { return; }
-    assert!(shown.contains(&"•".repeat(9)) && shown.contains(&"•".repeat(7)), "the TV shows bullets for the debrid key and the password");
-    rt.update(|s, _| {
-        s.settings_form = None;
-        s.ext.debrid_key = TextEdit::new("").secure();
-        s.ext.import.password = TextEdit::new("").secure();
-    });
-    for key in ["debrid-key", "import-email", "import-password", "import-link", "import-url", "import-user", "import-mac"] {
-        assert_ne!(tv::field_hint(&rt.state, key), "Text", "{key} has its own hint");
-        rt.update(|s, _| { s.open_tv_keyboard(key); s.tv_keyboard_system = false; s.tv_keyboard_char('q'); });
-        assert_eq!(rt.state.tv_field_text(key), "q", "{key} takes the on-screen key");
-        rt.update(|s, _| { s.tv_set_field_text("r".into()); });
-        assert_eq!(rt.state.tv_field_text(key), "r", "{key} takes text sent from another device");
-        rt.update(|s, _| { s.tv_set_field_text(String::new()); s.open_tv_keyboard(key); s.tv_keyboard_system = true; });
-        frames(&mut rt, 20);
-        rt.ime(rune::Ime::Commit("w".into()));
-        frames(&mut rt, 2);
-        assert_eq!(rt.state.tv_field_text(key), "w", "{key} takes the system keyboard, not search");
-        assert_eq!(rt.state.query.text, "", "search is left alone");
-    }
+    assert!(shown.contains(&"•".repeat(9)), "the TV shows bullets for the debrid key");
+    rt.update(|s, _| { s.ext.debrid_key = TextEdit::new("").secure(); });
+    let key = "debrid-key";
+    assert_ne!(tv::field_hint(&rt.state, key), "Text", "{key} has its own hint");
+    rt.update(|s, _| { s.open_tv_keyboard(key); s.tv_keyboard_system = false; s.tv_keyboard_char('q'); });
+    assert_eq!(rt.state.tv_field_text(key), "q", "{key} takes the on-screen key");
+    rt.update(|s, _| { s.tv_set_field_text("r".into()); });
+    assert_eq!(rt.state.tv_field_text(key), "r", "{key} takes text sent from another device");
+    rt.update(|s, _| { s.tv_set_field_text(String::new()); s.open_tv_keyboard(key); s.tv_keyboard_system = true; });
+    frames(&mut rt, 20);
+    rt.ime(rune::Ime::Commit("w".into()));
+    frames(&mut rt, 2);
+    assert_eq!(rt.state.tv_field_text(key), "w", "{key} takes the system keyboard, not search");
+    assert_eq!(rt.state.query.text, "", "search is left alone");
 }
 
 fn guest_room_state(s: &mut State) {

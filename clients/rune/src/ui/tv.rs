@@ -255,12 +255,6 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "pl-pass" => "Xtream password",
         "pl-mac" => "MAC address (AA:BB:CC:DD:EE:FF)",
         "debrid-key" => "Paste your API key",
-        "import-email" => "Stremio email",
-        "import-password" => "Password",
-        "import-link" => "M3U, Xtream or Stalker link",
-        "import-url" => "Or server address",
-        "import-user" => "Username",
-        "import-mac" => "MAC address, for Stalker (AA:BB:CC:DD:EE:FF)",
         _ => "Text",
     }
 }
@@ -268,7 +262,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
 /// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
 pub(super) fn secure_field(key: &str) -> bool {
     matches!(key, "jellyfin-password" | "server-password" | "plex-token" | "mdblist-key" | "opensubtitles-password"
-        | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code" | "debrid-key" | "import-password")
+        | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code" | "debrid-key")
 }
 
 /// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`
@@ -337,12 +331,6 @@ fn system_field(s: &State, hint: &str) -> El {
         "pl-pass" => (&s.pl_pass, |s: &mut State| &mut s.pl_pass),
         "pl-mac" => (&s.pl_mac, |s: &mut State| &mut s.pl_mac),
         "debrid-key" => (&s.ext.debrid_key, |s: &mut State| &mut s.ext.debrid_key),
-        "import-email" => (&s.ext.import.email, |s: &mut State| &mut s.ext.import.email),
-        "import-password" => (&s.ext.import.password, |s: &mut State| &mut s.ext.import.password),
-        "import-link" => (&s.ext.import.link, |s: &mut State| &mut s.ext.import.link),
-        "import-url" => (&s.ext.import.url, |s: &mut State| &mut s.ext.import.url),
-        "import-user" => (&s.ext.import.username, |s: &mut State| &mut s.ext.import.username),
-        "import-mac" => (&s.ext.import.mac, |s: &mut State| &mut s.ext.import.mac),
         _ => (&s.query, |s: &mut State| &mut s.query),
     };
     text_input(edit, TextStyle::new(14.5, 400.0))
