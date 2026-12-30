@@ -284,8 +284,13 @@ struct ActiveEntry {
     started: i64,
 }
 
+#[cfg(test)]
+thread_local! { static ACTIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// The running recordings of this core, taking over a pre-update marker from its old place once.
 pub(crate) fn read_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
+    #[cfg(test)]
+    ACTIVE_READS.with(|c| c.set(c.get() + 1));
     let new = active_path(core);
     if let Some(entries) = crate::link::read_kept::<T>(&new) {
         return Some(entries);
@@ -777,9 +782,17 @@ fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
     None
 }
 
+/// The job whose growing file is at `path`, reading the marker once for the caller.
+fn growing_job(core: &Core, path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    active_entries(core).into_iter().find_map(|e| {
+        let p = active_file(&e)?.canonicalize().ok()?;
+        (p.as_path() == path).then_some(e.job)
+    })
+}
+
 pub(crate) fn is_growing(core: &Core, path: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else { return false };
-    active_entries(core).iter().any(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path))
+    growing_job(core, path).is_some()
 }
 
 fn serve_closed(request: tiny_http::Request, path: &Path) {
@@ -984,18 +997,14 @@ pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Q
     }
 }
 
-/// Serves a media-library file that is a recording growing right now, from the same stream as `/api/recordings/file`.
-pub(crate) fn media_growing(core: &Core, request: tiny_http::Request, path: &Path) -> bool {
-    if !is_growing(core, path) {
-        return false;
+/// Serves a media-library file: from the same stream as `/api/recordings/file` while it is a recording growing
+/// right now, otherwise as a finished file. The marker is read once.
+pub(crate) fn serve_media(core: &Core, request: tiny_http::Request, path: &PathBuf) {
+    if let Some(job) = growing_job(core, path) {
+        serve_growing(request, path, &job, &active_path(core));
+    } else {
+        crate::library::serve(request, path);
     }
-    let job = active_entries(core)
-        .into_iter()
-        .find(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path.canonicalize().unwrap_or_default()))
-        .map(|e| e.job)
-        .unwrap_or_default();
-    serve_growing(request, path, &job, &active_path(core));
-    true
 }
 
 fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
@@ -1701,6 +1710,26 @@ mod tests {
         (String::from_utf8(all[..at].to_vec()).unwrap(), all[at + 4..].to_vec())
     }
 
+    fn ask_media(core: &Arc<Core>, id: &str, name: &str, range: Option<&str>) -> (String, Vec<u8>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let path = format!("/s/{}/media/{id}/{name}", core.link.access_secret());
+        let range = range.map(str::to_string);
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+            write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\n{range}Connection: close\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            c.read_to_end(&mut all).unwrap();
+            all
+        });
+        let request = server.recv().unwrap();
+        core.handle(request, false);
+        let all = client.join().unwrap();
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8(all[..at].to_vec()).unwrap(), all[at + 4..].to_vec())
+    }
+
     fn done_record(id: &str, file: &str, bytes: u64, at: i64) -> Value {
         serde_json::to_value(Finished {
             job: id.into(), title: "Show".into(), at, end: at + 3_600_000, device: "device-1".into(),
@@ -2184,6 +2213,29 @@ mod tests {
             let _ = crate::link::write_kept(&ap, &old);
         }
         assert_eq!(kept.as_deref(), Some(&b"{broken"[..]), "the reader renamed or changed the damaged marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_media_request_for_a_growing_recording_reads_its_marker_once() {
+        let dir = temp("media-growing-once");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, vec![0x47u8; 188]).unwrap();
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let media = json!({ "files": [{ "id": "m1", "path": path.to_string_lossy().to_string() }] });
+        std::fs::write(dir.join("media/media.json"), media.to_string()).unwrap();
+        let job = format!("grow-media-{}", std::process::id());
+        let entry = json!({ "job": job, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        crate::link::write_kept(&dir.join("active.json"), &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        ACTIVE_READS.with(|c| c.set(0));
+        let (head, body) = ask_media(&core, "m1", "grow.ts", Some("bytes=0-187"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Range: bytes 0-187/*"), "served as a growing recording: {head}");
+        assert!(body.windows(188).any(|w| w.iter().all(|&b| b == 0x47)), "the growing bytes were served");
+        assert_eq!(ACTIVE_READS.with(|c| c.get()), 1, "the media route read the recording marker per step instead of once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
