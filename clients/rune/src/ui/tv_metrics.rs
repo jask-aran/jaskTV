@@ -29,7 +29,7 @@ pub(crate) const TOPBAR_TOP_PAD: f32 = 24.0;
 pub(crate) const TOPBAR_BAR_H: f32 = 102.0;
 /// Height of the bar's control row: total bar height less the top padding (78pt).
 pub(crate) const TOPBAR_ROW_H: f32 = TOPBAR_BAR_H - TOPBAR_TOP_PAD;
-pub(crate) const TOPBAR_WORDMARK_W: f32 = 108.0;
+pub(crate) const TOPBAR_WORDMARK_W: f32 = crate::icons::WORDMARK_W[1];
 pub(crate) const TOPBAR_TABS_H: f32 = 56.0;
 pub(crate) const TOPBAR_TABS_RADIUS: f32 = 28.0;
 pub(crate) const TOPBAR_TABS_PAD: f32 = 4.0;

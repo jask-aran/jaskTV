@@ -2453,7 +2453,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let room = available - fixed - 2.0 * pad;
     let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
         .px(10.0).py(pad).directional_focus();
-    let logo_width = (page_start() - GAP - 32.0).clamp(96.0, if mac() { 120.0 } else { 144.0 });
+    let logo_width = (page_start() - GAP - 32.0).clamp(96.0, if mac() { icons::WORDMARK_W[0] } else { 144.0 });
     let logo_height = logo_width * 23.3 / 136.3;
     let logo = el().w(logo_width).h(logo_height).clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, logo_width).color(c(0xF4F4F4))
@@ -2731,7 +2731,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
     let mut buttons_w = 2.0 * size + 10.0;
     #[cfg(engine)]
     if net::embedded() { buttons_w += size + 10.0; }
-    let wordmark_w = if small { 128.0 }
+    let wordmark_w = if small { icons::WORDMARK_W[2] }
         else if w - 2.0 * inset - 128.0 - tabs_w - buttons_w - 5.0 * 14.0 >= 150.0 { 128.0 }
         else { 0.0 };
     let wordmark = el().w(wordmark_w).h(22.0).shrink().clip_corners([0.0; 4])
