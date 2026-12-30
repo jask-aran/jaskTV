@@ -17,6 +17,7 @@ mod i18n;
 mod i18n_store;
 mod in_use;
 mod net;
+mod rooms;
 mod sound;
 pub mod prefs;
 #[cfg(windows)]
@@ -6260,6 +6261,7 @@ impl State {
             "tmdb-key" => &mut self.tmdb_key_edit,
             "omdb-key" => &mut self.omdb_key_edit,
             "pair-code" => &mut self.pair_code_edit,
+            "room-code-input" => &mut self.pair_code_edit,
             "approve-code" => &mut self.approve_code_edit,
             "server-addr" => &mut self.server_addr_edit,
             "server-secret" => &mut self.server_secret_edit,
@@ -6287,6 +6289,7 @@ impl State {
             "tmdb-key" => &self.tmdb_key_edit.text,
             "omdb-key" => &self.omdb_key_edit.text,
             "pair-code" => &self.pair_code_edit.text,
+            "room-code-input" => &self.pair_code_edit.text,
             "approve-code" => &self.approve_code_edit.text,
             "server-addr" => &self.server_addr_edit.text,
             "server-secret" => &self.server_secret_edit.text,

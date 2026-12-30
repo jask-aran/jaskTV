@@ -121,10 +121,21 @@ fn off_body(s: &State, tv: bool) -> Vec<El> {
 fn join_body(s: &State, tv: bool) -> Vec<El> {
     let mut out = Vec::new();
     out.push(label("Join by code", if tv { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).key("room-join-label"));
-    let field = text_input(&s.pair_code_edit, TextStyle::new(if tv { 15.0 } else { 16.0 }, 600.0))
-        .key("room-code-input").label("Room code").placeholder("ABCD23", c(0x9A9693)).color(Color::WHITE)
-        .single_line().max_len(16).grow(1.0).shrink().min_w(0.0).on_edit(|s: &mut State| &mut s.pair_code_edit)
-        .on_submit(|s: &mut State, tx: &mut Tx| rooms::join_room(s, tx));
+    // A remote can't type into an inline field: on a TV, OK opens the TV keyboard for the room code, as every other field does.
+    let code = s.pair_code_edit.text.as_str();
+    let field: El = if tv {
+        row().key("room-code-input").grow(1.0).shrink().min_w(0.0).h(44.0).items_center().cursor(Cursor::Pointer)
+            .help("Edit with the on-screen keyboard").tv()
+            .on_press(|s: &mut State| s.open_tv_keyboard("room-code-input"))
+            .child(label(if code.is_empty() { "ABCD23".to_string() } else { code.to_string() }, 15.0, 600.0,
+                if code.is_empty() { c(0x9A9693) } else { Color::WHITE }).truncate().grow(1.0).shrink())
+            .child(icon(&icons::PENCIL, 14.5).color(white(0.55)))
+    } else {
+        text_input(&s.pair_code_edit, TextStyle::new(16.0, 600.0))
+            .key("room-code-input").label("Room code").placeholder("ABCD23", c(0x9A9693)).color(Color::WHITE)
+            .single_line().max_len(16).grow(1.0).shrink().min_w(0.0).on_edit(|s: &mut State| &mut s.pair_code_edit)
+            .on_submit(|s: &mut State, tx: &mut Tx| rooms::join_room(s, tx))
+    };
     out.push(glass_live_art(row().w_full().h(if tv { 44.0 } else { 48.0 }).px(14.0).radius(12.0).items_center(), 24.0)
         .child(field));
     out.push(row().w_full().gap(10.0).items_center().flex_wrap()
@@ -779,6 +790,26 @@ mod tests {
         settle(&mut rt);
         press_key(&mut rt, "room-react-heart");
         assert!(rooms::sent_log().is_empty(), "the sample is local only");
+    }
+
+    /// A TV's remote types a room code through the TV keyboard; a computer or phone types into the field directly.
+    #[test]
+    fn a_tv_types_a_room_code_into_the_room_field() {
+        let mut rt = runtime(|_| {});
+        rt.update(|s, tx| { rooms::reset(); rooms::open(s); rooms::show_join(s, tx); });
+        settle(&mut rt);
+        assert!(has(&rt, "room-code-input"), "the join form has a room code field");
+        if !on_tv() { return; }
+        // OK on the field opens the TV keyboard bound to the room code; its keys edit the code Join sends.
+        press_key(&mut rt, "room-code-input");
+        assert_eq!(rt.state.tv_field_key, "room-code-input");
+        rt.update(|s, _| for ch in "abcd234".chars() { s.tv_keyboard_char(ch); });
+        assert_eq!(rt.state.pair_code_edit.text, "abcd234");
+        rooms::clear_sent();
+        rt.update(|s, tx| rooms::join_room(s, tx));
+        let log = rooms::sent_log();
+        assert_eq!(log.first().map(|x| x.0.as_str()), Some("/api/room/join"));
+        assert!(log.first().is_some_and(|x| x.1.contains("ABCD234")));
     }
 
     /// The player's room layer puts chat and reactions beside the picture on TV and a computer, over it on a

@@ -19,6 +19,7 @@ mod free;
 pub(crate) mod tv_metrics;
 mod tv;
 mod discovery;
+mod rooms;
 
 use rune::{
     col, el, icon, row, text, text_input, Align, Color, Cursor, Cx, El,
