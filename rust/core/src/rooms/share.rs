@@ -407,6 +407,7 @@ pub(crate) type Outcome = io::Result<Chunk>;
 struct TapsInner {
     state: Mutex<TapsState>,
     changed: Condvar,
+    read_limit: Duration,
 }
 
 #[derive(Default)]
@@ -417,6 +418,7 @@ struct TapsState {
 /// One live channel being pulled from the provider once for all the guests watching it.
 struct Pass {
     channel: String,
+    read_limit: Duration,
     /// The guests and the short backlog are guarded together, so a new guest gets the backlog and then every chunk
     /// after it without a gap.
     inner: Mutex<PassInner>,
@@ -447,9 +449,10 @@ struct Watching {
 }
 
 impl Pass {
-    fn new(channel: &str) -> Self {
+    fn new(channel: &str, read_limit: Duration) -> Self {
         Pass {
             channel: channel.to_string(),
+            read_limit,
             inner: Mutex::new(PassInner { guests: HashMap::new(), history: Vec::new(), opening: true, finished: false }),
             stopping: AtomicBool::new(false),
             deadline_hit: AtomicBool::new(false),
@@ -481,13 +484,19 @@ pub(crate) struct Taps {
 
 impl Default for Taps {
     fn default() -> Self {
-        Taps { inner: Arc::new(TapsInner { state: Mutex::new(TapsState::default()), changed: Condvar::new() }) }
+        Taps { inner: Arc::new(TapsInner { state: Mutex::new(TapsState::default()), changed: Condvar::new(), read_limit: READ_LIMIT }) }
     }
 }
 
 impl Taps {
     pub fn new() -> Self {
         Taps::default()
+    }
+
+    /// A registry with its own silent-read deadline, so tests can keep sharing clear of the short test watchdog.
+    #[cfg(test)]
+    fn with_read_limit(read_limit: Duration) -> Self {
+        Taps { inner: Arc::new(TapsInner { state: Mutex::new(TapsState::default()), changed: Condvar::new(), read_limit }) }
     }
 
     /// Subscribes `guest` to `channel`. `gate` acquires the provider gate and `source` opens the connection under it;
@@ -522,7 +531,7 @@ impl Taps {
                 inner.guests.insert(guest.to_string(), tx);
                 return Ok(rx);
             }
-            let pass = Arc::new(Pass::new(channel));
+            let pass = Arc::new(Pass::new(channel, self.inner.read_limit));
             state.open.insert(channel.to_string(), pass.clone());
             break pass;
         };
@@ -638,7 +647,7 @@ struct Pull {
     lease: Box<dyn Send>,
 }
 
-/// Watches one upstream read: a read silent for [READ_LIMIT] is interrupted, which unblocks it.
+/// Watches one upstream read: a read silent for its read limit is interrupted, which unblocks it.
 fn watch_reads(pass: Arc<Pass>, cancel: Cancel) {
     let mut w = pass.watching.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -647,7 +656,7 @@ fn watch_reads(pass: Arc<Pass>, cancel: Cancel) {
         }
         match w.reading_since {
             Some(at) => {
-                let left = READ_LIMIT.saturating_sub(at.elapsed());
+                let left = pass.read_limit.saturating_sub(at.elapsed());
                 if left.is_zero() {
                     pass.deadline_hit.store(true, Ordering::Release);
                     drop(w);
@@ -941,7 +950,7 @@ mod tests {
     #[test]
     fn two_guests_of_one_live_channel_make_one_stream_at_the_provider() {
         let opened = Arc::new(AtomicUsize::new(0));
-        let taps = Taps::new();
+        let taps = Taps::with_read_limit(Duration::from_secs(60));
         let (shared, _cancel) = fake(None);
         let a = taps.watch("ada", "live|p|game", open_gate, {
             let opened = opened.clone();
@@ -960,6 +969,12 @@ mod tests {
             }
         }).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 1, "two guests, one provider connection");
+        wait_until("the shared pull to wait for a chunk", || {
+            let (lock, _) = &*shared;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).reading
+        });
+        // A live channel may stay quiet longer than the short test watchdog; the long limit keeps both guests attached.
+        std::thread::sleep(Duration::from_millis(450));
         push(&shared, b"hello".to_vec());
         let got = |rx: &Receiver<Outcome>| {
             match rx.recv_timeout(Duration::from_secs(4)) {
@@ -1166,7 +1181,7 @@ mod tests {
     /// is not held forever by a dead provider connection.
     #[test]
     fn a_silent_read_is_interrupted_at_the_deadline_and_reported() {
-        let taps = Taps::new();
+        let taps = Taps::with_read_limit(Duration::from_millis(50));
         let (shared, _) = fake(None);
         let rx = taps.watch("ada", "live|silent", open_gate, {
             let shared = shared.clone();

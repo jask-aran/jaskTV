@@ -287,14 +287,9 @@ struct ActiveEntry {
 #[cfg(test)]
 thread_local! { static ACTIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The running recordings of this core, taking over a pre-update marker from its old place once.
-pub(crate) fn read_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
-    #[cfg(test)]
-    ACTIVE_READS.with(|c| c.set(c.get() + 1));
+/// Takes over a pre-update marker from its old place once, moving it beside state.
+fn take_old_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
     let new = active_path(core);
-    if let Some(entries) = crate::link::read_kept::<T>(&new) {
-        return Some(entries);
-    }
     let old = old_active_path(core);
     let bytes = std::fs::read(&old).ok()?;
     let entries: T = serde_json::from_slice(&bytes).ok()?;
@@ -313,8 +308,33 @@ pub(crate) fn read_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
     Some(entries)
 }
 
+/// The running recordings of this core, taking over a pre-update marker from its old place once. For the recorder's
+/// own recovery, so a damaged marker is kept as .bad and the recorder can start again from nothing.
+pub(crate) fn read_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
+    #[cfg(test)]
+    ACTIVE_READS.with(|c| c.set(c.get() + 1));
+    let new = active_path(core);
+    if let Some(entries) = crate::link::read_kept::<T>(&new) {
+        return Some(entries);
+    }
+    take_old_active(core)
+}
+
+/// The marker as a reader sees it: a plain read, so a damaged or busy marker is left for the recorder to recover.
+fn read_active_plain<T: DeserializeOwned>(core: &Core) -> Option<T> {
+    #[cfg(test)]
+    ACTIVE_READS.with(|c| c.set(c.get() + 1));
+    let new = active_path(core);
+    match std::fs::read(&new) {
+        Ok(bytes) => return serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    take_old_active(core)
+}
+
 fn active_entries(core: &Core) -> Vec<ActiveEntry> {
-    read_active::<Vec<ActiveEntry>>(core).unwrap_or_default()
+    read_active_plain::<Vec<ActiveEntry>>(core).unwrap_or_default()
 }
 
 fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
@@ -2236,6 +2256,26 @@ mod tests {
         assert!(head.contains("Content-Range: bytes 0-187/*"), "served as a growing recording: {head}");
         assert!(body.windows(188).any(|w| w.iter().all(|&b| b == 0x47)), "the growing bytes were served");
         assert_eq!(ACTIVE_READS.with(|c| c.get()), 1, "the media route read the recording marker per step instead of once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_leave_a_damaged_active_marker_for_the_recorder() {
+        let dir = temp("routes-bad-marker");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("grow.ts"), vec![0x47u8; 188]).unwrap();
+        let ap = dir.join("active.json");
+        std::fs::write(&ap, b"{broken").unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let (code, _) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        let (head, _) = ask_file(&core, "grow-bad", None);
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        let mut bad = ap.as_os_str().to_owned();
+        bad.push(".bad");
+        assert!(!PathBuf::from(bad).exists(), "a route kept a .bad copy of the damaged marker");
+        assert_eq!(std::fs::read(&ap).ok().as_deref(), Some(&b"{broken"[..]), "a route renamed or changed the damaged marker");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
