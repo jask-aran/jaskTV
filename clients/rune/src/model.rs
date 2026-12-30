@@ -426,6 +426,10 @@ pub struct Source {
     /// A file of your own: the device it is on, and whether that is this one.
     pub on: Option<String>,
     pub here: bool,
+    /// Only reachable through the home server (own files, Jellyfin, torrents), so an away line must carry it.
+    pub home: bool,
+    /// Why core chose this copy over the first, when the line to home is too slow for it.
+    pub reason: Option<String>,
 }
 
 /// One of core's saved copies (/api/downloads): a download in flight, failed, or kept in its library.

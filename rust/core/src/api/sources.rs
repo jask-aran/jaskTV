@@ -119,6 +119,9 @@ impl Debrid {
     }
 }
 
+/// Why a copy further down the list is the one recommended: the line to home is too slow for the first.
+const AWAY_SLOW_REASON: &str = "Your line to home is too slow for the first copy; this one fits";
+
 /// Where the library fetches a copy from, as it is kept on disk. Your own copies come through core's /api/direct,
 /// whatever they are: named without core's token, which `Library::own_token` adds when it fetches.
 pub(super) fn saved_address(key: &str, source: String, core: &str) -> String {
@@ -590,12 +593,47 @@ impl Api {
             let failed = self.failed_torrents.lock().unwrap().clone();
             torrent_health::judge(&mut out, Some(seconds), &failed, &|r| { let (lang, tier, distance, ..) = policy.rank_row(r); (lang, tier, distance) });
         }
+        // A line to home known to be too slow for the first home copy picks the first copy that fits it.
+        let away_bps = crate::away::state()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|line| line["device"].as_str())
+            .filter_map(crate::away::bps)
+            .max();
+        let seconds = out
+            .iter()
+            .find_map(|r| r["probe"]["duration"].as_f64().filter(|d| *d > 0.0))
+            .or_else(|| {
+                titles
+                    .details(show, tmdb)
+                    .or_else(|| details_here(core, show, tmdb).then(|| details(core, show, tmdb)).flatten())
+                    .and_then(|d| d["runtime"].as_f64())
+                    .filter(|m| *m > 0.0)
+                    .map(|m| m * 60.0)
+            });
+        let mut home: Vec<usize> = out.iter().enumerate().filter(|(_, r)| r["home"] == true).map(|(i, _)| i).collect();
+        home.sort_by_key(|i| {
+            let r = &out[*i];
+            (torrent_health::place(r), policy.rank_row(r), -r["seeders"].as_i64().unwrap_or(0))
+        });
+        let home_rows: Vec<Value> = home.iter().map(|i| out[*i].clone()).collect();
+        let away_fit = crate::away::choice(&home_rows, away_bps, seconds)
+            .and_then(|n| home.get(n))
+            .and_then(|i| out[*i]["key"].as_str())
+            .map(str::to_owned);
+        if let Some(key) = &away_fit {
+            if let Some(r) = out.iter_mut().find(|r| r["key"].as_str() == Some(key.as_str())) {
+                r["reason"] = json!(AWAY_SLOW_REASON);
+            }
+        }
         // Recommended is the copy Play would actually pick for this episode: the user's set
-        // source if there is one, else the one carrying the most recent meaningful position (the
-        // resume copy, finished or not: finished positions are meaningful, and the copy an episode
-        // was last played on is still the one its tile and Play use), else the policy's best. A
-        // fresh rank-only pick here is how the badge ended up on a 1080p copy while the title
-        // page's Play resumed the 4K one.
+        // source if there is one, else the home copy that fits a slow line, else the one
+        // carrying the most recent meaningful position (the resume copy, finished or not:
+        // finished positions are meaningful, and the copy an episode was last played on is
+        // still the one its tile and Play use), else the policy's best. A fresh rank-only pick
+        // here is how the badge ended up on a 1080p copy while the title page's Play resumed
+        // the 4K one.
         let preferred = pref.as_ref().and_then(|p| {
             out.iter()
                 .find(|r| pref_matches(p, r["key"].as_str().unwrap_or("")))
@@ -611,7 +649,7 @@ impl Api {
             .max_by_key(|r| r["position"]["t"].as_i64().unwrap_or(0))
             .and_then(|r| r["key"].as_str())
             .map(str::to_owned);
-        let recommended = preferred.clone().or(resumed).or_else(|| {
+        let recommended = preferred.clone().or_else(|| away_fit.clone()).or(resumed).or_else(|| {
             // Play takes an add-on's only when nothing else has the title: its page doesn't ask them.
             let others = out.iter().any(|r| r["origin"] != "torrent" && r["origin"] != "addon");
             out.iter()
@@ -663,9 +701,11 @@ impl Api {
                 out[i]["instant"] = json!(service.name());
             }
         }
+        let lead = away_fit.as_deref();
         out.sort_by_key(|r| {
             let torrent = r["origin"] == "torrent";
             (
+                lead.is_some_and(|k| r["key"] != k),
                 match r["origin"].as_str() {
                     Some("server" | "jellyfin") => 0,
                     Some("playlist") => 1,
@@ -1711,6 +1751,66 @@ mod tests {
         let season = core.api.show_season_sources(&core, &ix, 77, 1, None, false);
         assert_eq!(season["episodes"].as_array().map(Vec::len), Some(0), "{season}");
         assert_eq!(count_kept_clones(false), 0, "season sources copied every cached size");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A core with two own films of TMDB 7, both two hours long: 8 GB and 1 GB.
+    fn away_core(dir: &std::path::Path) -> Arc<Core> {
+        let media = dir.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("media.json"), json!({ "files": [
+            { "id": "big", "path": "/media/big.mkv", "size": 8_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 },
+            { "id": "small", "path": "/media/small.mkv", "size": 1_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 }
+        ] }).to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("away-state.json"), "", 0, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("away-core.db"), link.clone(), provider.clone(), false).unwrap();
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let images = Arc::new(crate::images::Images::new(dir.join("images"), 0));
+        let meta = Arc::new(crate::meta::Meta::new(dir.join("meta")));
+        let anime = crate::anime::Anime::nobody(&dir.join("anime"));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let search = crate::search::Search::new(config("", ""), services.clone());
+        let api = Api::new(dir.join("api"));
+        Arc::new(Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: Vec::new(),
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images, meta, anime,
+            library: None, media: Some(Arc::new(crate::media::Media::new(&media))), api,
+        })
+    }
+
+    /// Two home copies: a slow line takes the smaller one and says why; a fast or unknown line leaves the first.
+    #[test]
+    fn a_slow_line_to_home_picks_the_fitting_copy_and_sources_says_why() {
+        let dir = temp_dir("away-pick");
+        let core = away_core(&dir);
+        *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
+        for key in ["own:big", "own:small"] {
+            core.api.probes.lock().unwrap().insert(key.into(), json!({ "duration": 7200.0 }));
+        }
+        let ask = |bps: Option<u64>| crate::away::with_line_for_test("test-home", bps, || {
+            let (code, v) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
+            assert_eq!(code, 200);
+            v
+        });
+        let slow = ask(Some(5_000_000));
+        let rows = slow["sources"].as_array().unwrap();
+        assert_eq!(rows[0]["key"], "own:small", "the 1 GB copy fits 5 Mbit/s over two hours");
+        assert_eq!(rows[0]["recommended"], true);
+        assert_eq!(rows[1]["recommended"], false);
+        assert_eq!(rows[1]["key"], "own:big");
+        assert_eq!(rows[0]["reason"].as_str(), Some(AWAY_SLOW_REASON));
+        assert!(rows[1]["reason"].is_null(), "the copy left out says nothing");
+        for (bps, want_big) in [(Some(50_000_000), true), (None, true)] {
+            let got = ask(bps);
+            let rows = got["sources"].as_array().unwrap();
+            assert_eq!(rows[0]["key"], if want_big { "own:big" } else { "own:small" }, "{bps:?}");
+            assert_eq!(rows[0]["recommended"], true, "{bps:?}");
+            assert!(rows[0]["reason"].is_null(), "a fast or unknown line says nothing: {bps:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

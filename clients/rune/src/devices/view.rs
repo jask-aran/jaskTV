@@ -249,7 +249,7 @@ mod tests {
     fn away(s: &mut State) {
         s.prefs.server_base = "http://home.invalid".into();
         s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
-        s.dl.away = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: None }];
+        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: None }];
         if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
     }
 
@@ -260,7 +260,7 @@ mod tests {
     fn a_serving_row_with_something_on_still_shows_the_line() {
         let mut rt = runtime(|s| {
             away(s);
-            s.dl.away[0].device = "pc1".into();
+            s.dl.away.lock().unwrap_or_else(|e| e.into_inner())[0].device = "pc1".into();
             s.devices.rows = Some(vec![json!({ "id": "pc1", "name": "DESKTOP", "kind": "desktop", "near": false,
                 "presence": { "title": "Dune", "playing": true, "positionMs": 0, "durationMs": 1000 } })]);
             s.devices.open = true;

@@ -6584,6 +6584,7 @@ fn source_details(
         let m = (p.duration / 60.0).round() as i64;
         if m > 0 { facts.push(("Length", if m >= 60 { format!("{}h {}m", m / 60, m % 60) } else { format!("{m}m") })); }
     }
+    if let Some(why) = src.reason.as_deref().filter(|r| !r.trim().is_empty()) { facts.push(("Why", why.to_string())); }
     let container = src.container.as_deref().filter(|c| !c.trim().is_empty()).map(|c| c.to_uppercase())
         .or_else(|| file.and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_uppercase()).filter(|e| e.len() <= 5));
     if let Some(c) = container { facts.push(("Container", c)); }
@@ -8163,6 +8164,11 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     if !bits.is_empty() {
         words = words.child(label(bits.join(" · "), if on_tv() { if narrow { tv_metrics::CAPTION } else { tv_metrics::CONTROL_LABEL_SM } } else if narrow { 12.0 } else { 13.0 }, 500.0, c(0xDADADA)).truncate());
     }
+    if let Some(why) = src.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        words = words.child(row().key(format!("reason-{}", src.key)).gap(5.0).items_center()
+            .child(icon(&icons::INFO, if on_tv() { 11.0 } else { 13.0 }).color(c(0x7BD88F)))
+            .child(label(why.to_string(), if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0x7BD88F)).truncate()));
+    }
     // A finished copy's state is its pill (below); only an unsettled or failed one earns a third line.
     if let Some(d) = download {
         match d.state.as_str() {
@@ -9414,6 +9420,9 @@ fn volume_help(muted: bool, percent: f32, desktop: bool, arrows: bool) -> String
     }
 }
 
+/// The quiet line over a stalled film whose line to home is too slow for its copy.
+const SLOW_LINE: &str = "Your line to home is too slow for this copy";
+
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
     let (t, dur) = (p.time(), p.duration);
     // A phone turned sideways is short (about 360-430 pt tall): the desktop chrome at desktop sizes
@@ -9640,6 +9649,29 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         // Under the title, which the controls have at the top.
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0).items_center().inert()
             .child(el().key("copy-note").px(16.0).py(9.0).radius(18.0).fill(black(0.72)).child(label(note.clone(), 14.0, 600.0, Color::WHITE).wrap())));
+    }
+    if let Some(offer) = &p.slow_line {
+        // One quiet line over the picture: the way out is a control a remote can reach.
+        let h = if phone { TOUCH } else if tv { tv_metrics::SHEET_CHIP_H } else { 34.0 };
+        let action = |key: &str, glyph: &'static rune::Icon, name: &str, src: model::Source, go: fn(&mut State, &model::Source)| {
+            row().key(key).h(h).px(14.0).gap(7.0).radius(h / 2.0).items_center().shrink().cursor(Cursor::Pointer)
+                .fill(white(0.92)).hover_fill(Color::WHITE).focusable(true).press_on_return().tv().focus_fill(black(0.12))
+                .on_act(move |s: &mut State| go(s, &src))
+                .child(icon(glyph, if tv { 14.0 } else { 15.0 }).color(Color::BLACK))
+                .child(label(name.to_string(), if tv { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::BLACK))
+        };
+        let mut line = row().key("away-stall").pin(Some(0.0), None, Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0)
+            .justify_center().items_center().gap(10.0)
+            .child(row().h(h).px(14.0).gap(8.0).radius(h / 2.0).items_center().shrink().fill(black(0.72))
+                .child(icon(&icons::INFO, if tv { 14.0 } else { 16.0 }).color(Color::WHITE))
+                .child(label(SLOW_LINE, if tv { tv_metrics::CAPTION } else if phone { 13.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().shrink()));
+        if let Some(smaller) = &offer.smaller {
+            line = line.child(action("away-smaller", &icons::PLAY, "Play smaller copy", smaller.clone(), |s: &mut State, src: &model::Source| s.play_smaller_copy(src)));
+        }
+        if let Some(save) = &offer.save {
+            line = line.child(action("away-save", &icons::DOWNLOAD, "Save for later", save.clone(), |s: &mut State, src: &model::Source| s.save_slow_copy(src)));
+        }
+        root = root.child(line);
     }
     // The Sources and Episodes popovers, over the picture — mounted last (see mount_sheets
     // calls at the early return and after the controls) so they paint above the control grid

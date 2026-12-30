@@ -398,6 +398,13 @@ fn pane_state(v: &dyn backend::Backend) -> multiview::PaneState {
     }
 }
 
+/// What a stalled film from home can offer: a smaller copy that fits the line, or saving this one for later.
+#[derive(Clone, Default)]
+pub struct SlowOffer {
+    pub smaller: Option<model::Source>,
+    pub save: Option<model::Source>,
+}
+
 pub struct Play {
     /// When Play was pressed (wall clock, ms), for the log's "first picture".
     pressed: i64,
@@ -556,6 +563,10 @@ pub struct Play {
     copy_tries: u32,
     copy_asked: bool,
     copy_played: bool,
+    /// The line-to-home notice has been given once this play.
+    pub slow_seen: bool,
+    /// The quiet line over the picture while a film from home is stalled on a slow line.
+    pub slow_line: Option<SlowOffer>,
 }
 
 /// Whether keyboard focus sitting on `key` must keep the TV player controls mounted:
@@ -575,6 +586,51 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
 
 #[cfg(all(test, not(engine)))]
 thread_local! { pub(crate) static HELD: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) }; }
+
+/// Tests without an engine say when the player is waiting for more of its stream.
+#[cfg(test)]
+thread_local! { pub(crate) static STALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// What a stalled film from home can offer: a smaller copy that fits the line, else saving this one for later.
+fn slow_offer(p: &Play, sources: Option<&(String, model::Sources)>, lines: &[ui::downloads::AwayLine]) -> Option<SlowOffer> {
+    if p.is_live() || p.is_past() { return None; }
+    let bps = lines.iter().filter_map(|l| l.bps).filter(|b| b.is_finite() && *b > 0.0).fold(None::<f64>, |m, b| Some(m.map_or(b, |x| x.max(b))))?;
+    let key = p.copy.as_deref().unwrap_or(p.item.media_key.as_str());
+    let rows = sources.map(|(_, l)| l.sources.as_slice()).unwrap_or(&[]);
+    let playing = rows.iter().find(|x| x.key.as_str() == key);
+    let home = match playing {
+        Some(x) => x.home && !x.here,
+        None => key.starts_with("own:") || key.starts_with("tor|"),
+    };
+    if !home { return None; }
+    let seconds = if p.duration > 0.0 { p.duration } else { playing.and_then(|x| x.probe.as_ref().map(|q| q.duration)).filter(|d| *d > 0.0).unwrap_or(0.0) };
+    let size = playing.and_then(|x| x.size.filter(|s| *s > 0.0).or_else(|| x.probe.as_ref().and_then(|q| q.size).filter(|s| *s > 0.0)));
+    let Some(size) = size else { return None };
+    if !(seconds > 0.0) || !(size * 8.0 / seconds > bps) { return None; }
+    let smaller = rows.iter().filter(|x| x.key.as_str() != key).find(|x| {
+        let s = x.size.filter(|s| *s > 0.0).or_else(|| x.probe.as_ref().and_then(|q| q.size).filter(|s| *s > 0.0));
+        s.is_some_and(|s| s * 8.0 / seconds <= bps)
+    }).cloned();
+    let save = if smaller.is_none() {
+        Some(playing.cloned().unwrap_or_else(|| model::Source { key: key.to_string(), version: p.item.title.clone(), ..Default::default() }))
+    } else { None };
+    Some(SlowOffer { smaller, save })
+}
+
+/// Shows the slow-line offer once per play while stalled, and clears it when playback moves again.
+fn slow_line_check(p: &mut Play, sources: Option<&(String, model::Sources)>, lines: &[ui::downloads::AwayLine]) -> bool {
+    if p.stalled() {
+        if p.slow_seen { return false; }
+        let Some(offer) = slow_offer(p, sources, lines) else { return false; };
+        p.slow_seen = true;
+        p.slow_line = Some(offer);
+        true
+    } else if p.slow_line.take().is_some() {
+        true
+    } else {
+        false
+    }
+}
 
 impl Play {
     fn is_live(&self) -> bool { self.item.media_key.starts_with("live|") }
@@ -732,6 +788,8 @@ impl Play {
 
     /// Stopped mid-film waiting for more of it: the ring turns over the picture.
     pub fn stalled(&self) -> bool {
+        #[cfg(test)]
+        if STALLED.get() { return self.opened && self.error.is_none(); }
         #[cfg(engine)]
         if let Some(v) = &self.video { return self.opened && self.error.is_none() && v.stalled(); }
         false
@@ -1545,6 +1603,8 @@ pub struct State {
     /// is retargeted or closed, so a late answer for a previous title/episode is dropped.
     sources_gen: u64,
     sources_target: Option<String>,
+    /// The path and next retry time of a Sources ask made on a stall, to know what line to home is carrying.
+    slow_sources_asked: Option<(String, f64)>,
     /// The show-level Sources overview (/api/show-sources/<tmdb>) for the open title: its list
     /// (None while asked), whether it is showing, the season chosen in it, and when it was asked.
     pub show_sources: Option<model::ShowSources>,
@@ -6916,6 +6976,27 @@ impl State {
         }
     }
 
+    /// On a stall, finds the playing title's Sources to know its size, length and any smaller copy that fits.
+    fn ensure_slow_sources(&mut self, now: f64) {
+        let Some(p) = &self.play else { return };
+        if !p.stalled() || p.slow_seen || p.is_live() || p.is_past() { return; }
+        let Some(tmdb) = p.item.tmdb else { return };
+        let path = self.sources_path(tmdb, p.item.show, p.item.season.zip(p.item.episode));
+        if self.sources.as_ref().is_some_and(|(at, _)| *at == path) { return; }
+        if self.slow_sources_asked.as_ref().is_some_and(|(at, until)| *at == path && now < *until) { return; }
+        self.slow_sources_asked = Some((path.clone(), now + 10.0));
+        let key = p.item.media_key.clone();
+        net::get(&self.handle, &path, move |s: &mut State, r: Result<model::Sources, String>, tx| {
+            if let Ok(list) = r {
+                if s.play.as_ref().is_some_and(|p| p.item.media_key == key || p.copy.as_deref() == Some(key.as_str())) {
+                    s.sources = Some((path.clone(), list));
+                    s.slow_sources_asked = None;
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                }
+            }
+        });
+    }
+
     /// Asks for the open dialog's sources; `full` adds torrents and sizes. A late answer for another title is dropped.
     pub fn fetch_sources(&mut self, path: &str, full: bool) { self.fetch_sources_with(path, full, false) }
 
@@ -7014,6 +7095,39 @@ impl State {
             s.source_note = Some(s.saved(&r, &place, None));
             s.load_downloads();
             if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
+        });
+    }
+
+    /// Goes on with a smaller copy offered after a slow line to home stalled the first.
+    pub fn play_smaller_copy(&mut self, src: &model::Source) {
+        let Some(p) = &self.play else { return };
+        let item = Playing {
+            media_key: src.key.clone(), title: p.item.title.clone(), subtitle: p.item.subtitle.clone(),
+            tmdb: p.item.tmdb, show: p.item.show, season: p.item.season, episode: p.item.episode,
+            ..Default::default()
+        };
+        self.player_sources = false;
+        self.switch_source(item);
+    }
+
+    /// Has the server save this copy for later, as any Download does (/api/save).
+    pub fn save_slow_copy(&mut self, src: &model::Source) {
+        let Some(p) = &self.play else { return };
+        let body = serde_json::json!({ "key": src.key, "tmdb": p.item.tmdb, "show": p.item.show,
+            "season": p.item.season, "episode": p.item.episode, "version": src.version });
+        let (body, place) = self.save_body(body, &src.key);
+        self.source_note = Some("Starting download…".into());
+        let until = self.clock + 4.0;
+        if let Some(p) = &mut self.play {
+            p.slow_line = None;
+            p.note = Some(("Saving for later…".into(), until));
+        }
+        net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
+            haptics::answered(&r);
+            let said = s.saved(&r, &place, None);
+            s.load_downloads();
+            let until = s.clock + 4.0;
+            if let Some(p) = &mut s.play { p.note = Some((said, until)); }
         });
     }
 
@@ -7550,6 +7664,7 @@ haptics::answered(&r);
             busy_tries: 0,
             tried_sources: vec![], fallback_requested: false,
             copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
+            slow_seen: false, slow_line: None,
         }
     }
 
@@ -7571,6 +7686,7 @@ haptics::answered(&r);
         #[cfg(engine)]
         let previewed = self.live.take_preview(&item.media_key);
         self.reset_player_popovers();
+        self.slow_sources_asked = None;
         // Playback replaces the browsing UI: no downloads popover or show overview left open over it.
         self.downloads_open = false;
         self.menu = None;
@@ -7634,6 +7750,7 @@ haptics::answered(&r);
             busy_tries: 0,
             tried_sources: vec![], fallback_requested: false,
             copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
+            slow_seen: false, slow_line: None,
         });
         }
         // A volume persisted by a boost-capable engine (or an older build) must not
@@ -9983,6 +10100,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     #[cfg(engine)]
     let others = s.live.more_to_try();
+    s.ensure_slow_sources(now);
     if let Some(p) = &mut s.play {
         let previous = p.checkpoint;
         update_checkpoint(p);
@@ -10251,6 +10369,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if ended {
             if !cfg!(engine) || s.prefs.autoplay { s.next(tx); }
             else if let Some(pl) = &p.player { pl.pause(); }
+        }
+        {
+            let lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
+            if slow_line_check(p, s.sources.as_ref(), lines.as_slice()) { changed = true; }
         }
         // While it opens, the spinner turns smoothly; otherwise four checks a second are enough.
         let opening = s.play.as_ref().is_some_and(|p| p.loading() || p.stalled() || p.waits.is_some());
@@ -11476,7 +11598,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         hero_visible: [false; 3],
         hover_row: None,
         probes: HashMap::new(),
-        sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, episodes_gen: 0, source_filter: 0, source_expanded: None, source_copies: None, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,
+        sources: None, sources_at: 0.0, sources_gen: 0, sources_target: None, slow_sources_asked: None, episodes_gen: 0, source_filter: 0, source_expanded: None, source_copies: None, source_note: None, player_sources: false, fallback_pending: false, fallback_for: None,
         show_sources: None, show_sources_open: false, show_sources_season: 0, show_sources_at: 0.0, show_sources_gen: 0, show_sources_target: None,
         show_season_sources: None, show_season_download_open: false, show_season_source: None, show_season_episodes: Vec::new(), show_season_sizes_loading: false, show_season_note: None, show_quick_note: None, show_season_gen: 0, show_season_target: None, show_season_sizes_gen: 0, show_season_sizes_target: None,
         player_episodes: false, player_title: None, player_episode_season: None,
@@ -14016,6 +14138,90 @@ mod tests {
         assert_eq!(rt.state.art.as_deref(), Some("/second.jpg"));
         assert_eq!(copy_watch::art(), 1, "an artwork change was copied once");
         assert_eq!(copy_watch::focus(), 0, "unchanged focus was not copied with it");
+    }
+
+    /// A film from home over a 2 Mbit/s line, with a 8 GB two-hour copy playing and optionally a 1 GB copy beside it.
+    fn away_stall_rt(with_small: bool) -> rune::Runtime<State> {
+        let size = if ui::on_tv() { (960.0, 540.0) } else if ui::forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) };
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(Account { account: "signed_in".into(), ..Default::default() });
+        s.prefs.source_height = 720;
+        s.server = ServerState::Connected(ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) =
+            vec![ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(20.0), bps: Some(2_000_000.0) }];
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
+        let mut list = vec![Source {
+            key: "own:big".into(), origin: "server".into(), version: "1080p".into(), home: true, size: Some(8.0e9),
+            probe: Some(Probe { duration: 7200.0, size: Some(8.0e9), ..Default::default() }),
+            server: true, stream: true, ..Default::default()
+        }];
+        if with_small {
+            list.push(Source {
+                key: "own:small".into(), origin: "server".into(), version: "720p".into(), home: true, size: Some(1.0e9),
+                probe: Some(Probe { duration: 7200.0, size: Some(1.0e9), ..Default::default() }),
+                server: true, stream: true, ..Default::default()
+            });
+        }
+        let path = s.sources_path(7, false, None);
+        s.sources = Some((path, Sources { sources: list, ..Default::default() }));
+        let mut rt = rune::Runtime::new(s, ui::view, size, rune::Env::new(true, 1.0));
+        rt.update(|s, _| {
+            s.play(Playing { media_key: "movie|test|1".into(), title: "Film".into(), tmdb: Some(7), ..Default::default() }, vec![]);
+            if let Some(p) = s.play.as_mut() {
+                p.item.media_key = "own:big".into();
+                p.duration = 7200.0;
+                p.opened = true;
+                p.error = None;
+                p.offset = 0.0;
+                p.player = None;
+            }
+        });
+        rt
+    }
+
+    fn stall_tick(rt: &mut rune::Runtime<State>) {
+        crate::STALLED.set(true);
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        crate::STALLED.set(false);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// A stalled film from home on a slow line says so once, then offers the smaller copy or saving it for later.
+    #[test]
+    fn a_slow_line_is_said_once_on_a_stall_and_offers_a_way_out() {
+        if cfg!(engine) { return; }
+        let says = |rt: &rune::Runtime<State>, words: &str| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words)));
+        let mut rt = away_stall_rt(true);
+        stall_tick(&mut rt);
+        assert!(rt.presented("away-stall").is_some(), "the quiet line is shown");
+        assert!(says(&rt, "Your line to home is too slow for this copy"));
+        assert!(rt.presented("away-smaller").is_some() && rt.presented("away-save").is_none());
+        for _ in 0..3 { stall_tick(&mut rt); }
+        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Your line to home is too slow for this copy")).count(), 1, "said once, not a dialog every tick");
+        // It is not said again after playback moves and stalls once more.
+        rt.update(|s, _| { let p = s.play.as_mut().unwrap(); p.opened = false; });
+        stall_tick(&mut rt);
+        assert!(rt.presented("away-stall").is_none(), "gone when it plays again");
+        rt.update(|s, _| { let p = s.play.as_mut().unwrap(); p.opened = true; });
+        stall_tick(&mut rt);
+        assert!(rt.presented("away-stall").is_none(), "once per play");
+
+        // The smaller copy alone is offered and plays.
+        let mut rt = away_stall_rt(true);
+        stall_tick(&mut rt);
+        rt.click("away-smaller");
+        assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "own:small");
+        assert!(rt.state.play.as_ref().unwrap().slow_line.is_none());
+
+        // With no smaller copy that fits, saving it for later goes through /api/save.
+        let mut rt = away_stall_rt(false);
+        stall_tick(&mut rt);
+        assert!(rt.presented("away-save").is_some() && rt.presented("away-smaller").is_none());
+        rt.click("away-save");
+        assert_eq!(rt.state.source_note.as_deref(), Some("Starting download…"));
+        assert!(rt.state.play.as_ref().unwrap().slow_line.is_none());
+        crate::STALLED.set(false);
     }
 
     #[cfg(engine)]

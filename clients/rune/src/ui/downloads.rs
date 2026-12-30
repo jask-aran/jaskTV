@@ -20,9 +20,11 @@ pub(crate) struct Panel {
     /// They are the ones of [`sample`], which core's answer mustn't replace.
     pub(crate) made_up: bool,
     /// The lines home is reached over, as GET /api/away says.
-    pub(crate) away: Vec<AwayLine>,
+    pub(crate) away: std::sync::Mutex<Vec<AwayLine>>,
     away_asking: std::sync::atomic::AtomicBool,
     pub(crate) away_at: std::sync::Mutex<Option<rune::time::Instant>>,
+    /// Bumped whenever a line's answer is wanted or dropped; a callback from another generation is stale.
+    pub(crate) away_gen: std::sync::atomic::AtomicU64,
 }
 
 /// One line to home, from GET /api/away.
@@ -341,13 +343,14 @@ pub(crate) fn download_status_text(d: &DownloadItem) -> String {
 
 use std::sync::atomic::Ordering;
 
-/// No server away: nothing to ask of /api/away.
+/// Whether the home server is away now: it says it is public, and a device elsewhere may have a line to it.
+fn server_away(s: &State) -> bool {
+    s.signed_in() && !s.keeps_library() && matches!(&s.server, crate::model::ServerState::Connected(st) if st.public == Some(true))
+}
+
+/// No server away and no line shown: nothing to ask of /api/away.
 pub(crate) fn away_possible(s: &State) -> bool {
-    s.signed_in() && !s.keeps_library() && match &s.server {
-        crate::model::ServerState::Connected(st) => st.public == Some(true),
-        crate::model::ServerState::Refused(_) => true,
-        _ => false,
-    }
+    server_away(s) || s.signed_in() && !s.keeps_library() && !s.dl.away.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Whether the last ask is old enough to ask again. Uses the app's clock, which the browser can read.
@@ -357,27 +360,45 @@ fn away_due(at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
 
 /// Asks core how home is reached while a server is away and something shows the line. False: nothing was asked.
 pub(crate) fn watch_away(s: &State) -> bool {
-    if !away_possible(s) { return false; }
+    if !server_away(s) {
+        let mut lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
+        let had = !lines.is_empty() || s.dl.away_asking.swap(false, Ordering::SeqCst);
+        let throttled = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if had || throttled {
+            lines.clear();
+            *s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            s.dl.away_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        return false;
+    }
     let now = rune::time::Instant::now();
-    {
+    let gen = {
         let mut at = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner());
         if !away_due(*at, now) { return false; }
         if s.dl.away_asking.swap(true, Ordering::SeqCst) { return false; }
         *at = Some(now);
-    }
-    net::get(&s.handle, "/api/away", move |s: &mut State, r: Result<Value, String>, tx| {
-        s.dl.away_asking.store(false, Ordering::SeqCst);
-        // Only a list is an answer. Anything else is tried again rather than kept as "no line".
-        if let Ok(v) = r {
-            if let Some(lines) = v["lines"].as_array() {
-                s.dl.away = lines.iter().filter_map(|l| serde_json::from_value::<AwayLine>(l.clone()).ok()).collect();
-            } else {
-                if let Ok(mut at) = s.dl.away_at.lock() { *at = None; }
-            }
-        }
-        tx.wake_after(std::time::Duration::from_secs(5));
-    });
+        s.dl.away_gen.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    net::get(&s.handle, "/api/away", move |s: &mut State, r: Result<Value, String>, tx| away_came(s, gen, r, tx));
     true
+}
+
+/// Core's answer to GET /api/away. Only a list is one: anything else drops the line and lets it be asked again.
+fn away_came(s: &mut State, gen: u64, r: Result<Value, String>, tx: &mut Tx) {
+    if s.dl.away_gen.load(Ordering::SeqCst) != gen { return; }
+    s.dl.away_asking.store(false, Ordering::SeqCst);
+    let lines = match &r {
+        Ok(v) => v["lines"].as_array().map(|all| all.iter().filter_map(|l| serde_json::from_value::<AwayLine>(l.clone()).ok()).collect::<Vec<_>>()),
+        Err(_) => None,
+    };
+    match lines {
+        Some(lines) => *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = lines,
+        None => {
+            *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            *s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    tx.wake_after(std::time::Duration::from_secs(5));
 }
 
 pub(crate) fn away_words(line: &AwayLine) -> &'static str {
@@ -389,11 +410,12 @@ pub(crate) fn away_icon(line: &AwayLine) -> &'static rune::Icon {
 }
 
 /// The line to the home server, or to `device` where it is named. Gone as soon as the server isn't away any more.
-pub(crate) fn away_for<'a>(s: &'a State, device: Option<&str>) -> Option<&'a AwayLine> {
+pub(crate) fn away_for(s: &State, device: Option<&str>) -> Option<AwayLine> {
     if !away_possible(s) { return None; }
+    let lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
     match device {
-        Some(d) => s.dl.away.iter().find(|l| l.device == d),
-        None => s.dl.away.first(),
+        Some(d) => lines.iter().find(|l| l.device == d).cloned(),
+        None => lines.first().cloned(),
     }
 }
 
@@ -401,8 +423,8 @@ pub(crate) fn away_for<'a>(s: &'a State, device: Option<&str>) -> Option<&'a Awa
 pub(crate) fn away_el(s: &State, device: Option<&str>, size: f32) -> Option<El> {
     let line = away_for(s, device)?;
     Some(row().key(format!("away-line-{}", device.unwrap_or("home"))).gap(6.0).items_center().min_w(0.0)
-        .child(icon(away_icon(line), size + 2.0).color(c(0x7BD88F)))
-        .child(label(away_words(line), size, 500.0, white(0.7)).truncate().shrink()))
+        .child(icon(away_icon(&line), size + 2.0).color(c(0x7BD88F)))
+        .child(label(away_words(&line), size, 500.0, white(0.7)).truncate().shrink()))
 }
 
 // ---- where a download goes -----------------------------------------------------------------------------------------
@@ -593,7 +615,7 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
 fn head(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
     let room = [(p.used > 0.0).then(|| format!("{} used", bytes_text(p.used))), (p.free > 0.0).then(|| format!("{} free", bytes_text(p.free)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let mut sub = if p.away { "Can’t be reached".to_string() } else if p.asking { "Asking…".into() } else { room };
-    if p.id == "server" { if let Some(l) = away_for(s, None) { if !sub.is_empty() { sub.push_str(" · "); } sub.push_str(away_words(l)); } }
+    if p.id == "server" { if let Some(l) = away_for(s, None) { if !sub.is_empty() { sub.push_str(" · "); } sub.push_str(away_words(&l)); } }
     let mut out = row().w_full().items_center().gap(9.0).pt(4.0)
         .child(icon(place_icon(Some(p)), if on_tv() { 16.0 } else { 17.0 }).color(c(INK)))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name.clone(), z.title, 650.0, c(INK)).truncate()).children((!sub.is_empty()).then(|| label(sub, z.text, 400.0, c(DIM)).truncate())));
@@ -763,7 +785,7 @@ mod tests {
     fn away_state(s: &mut State, straight: bool) {
         s.prefs.server_base = "http://home.invalid".into();
         s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
-        s.dl.away = vec![AwayLine { device: "home".into(), straight, ms: Some(42.0), bps: Some(2_000_000.0) }];
+        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = vec![AwayLine { device: "home".into(), straight, ms: Some(42.0), bps: Some(2_000_000.0) }];
         if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
     }
 
@@ -775,7 +797,7 @@ mod tests {
         let mut rt = runtime(|s| { away_state(s, false); s.devices.open = true; });
         assert!(rt.presented("away-line-home").is_some(), "the home server's row carries the line");
         assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Through a relay")).count(), 1, "said once on the row");
-        rt.update(|s, _| s.dl.away[0].straight = true);
+        rt.update(|s, _| s.dl.away.lock().unwrap_or_else(|e| e.into_inner())[0].straight = true);
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("away-line-home").is_some() && says(&rt, "Straight to your home"));
         assert!(!says(&rt, "Through a relay"));
@@ -798,6 +820,38 @@ mod tests {
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert!(away_for(&rt.state, None).is_none(), "coming home hides the line");
         assert!(!says(&rt, "Through a relay"));
+        // A server that refuses this device at home is not away: nothing is asked of the line.
+        rt.update(|s, _| {
+            s.server = crate::model::ServerState::Refused("DESKTOP".into());
+            if let Ok(mut at) = s.dl.away_at.lock() { *at = None; }
+        });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(!away_possible(&rt.state) && !watch_away(&rt.state), "Refused at home asks nothing");
+        assert!(rt.state.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+
+    /// A failed or non-list answer drops the line, and an older generation's answer cannot bring it back.
+    #[test]
+    fn a_failed_away_answer_hides_the_line_and_a_stale_one_cannot_return() {
+        let cases: [Result<Value, String>; 2] = [Err("no answer".to_string()), Ok(json!({ "error": "no" }))];
+        for bad in cases {
+            let mut rt = runtime(sample);
+            rt.update(|s, _| away_state(s, false));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(says(&rt, "Through a relay"), "the line was shown");
+            let gen = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let answer = bad.clone();
+            rt.update(move |s, tx| away_came(s, gen, answer, tx));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(away_for(&rt.state, None).is_none(), "a failed answer clears the line: {bad:?}");
+            assert!(!says(&rt, "Through a relay"));
+            // A late answer from the old generation is ignored while a newer ask is in flight.
+            let now_gen = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(now_gen > gen, "a new ask makes the old generation stale");
+            rt.update(move |s, tx| away_came(s, gen, Ok(json!({ "lines": [{ "device": "home", "straight": false, "ms": 42.0 }] })), tx));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(away_for(&rt.state, None).is_none(), "a stale answer writes nothing");
+        }
     }
 
     /// The line is asked for again after five seconds, timed by the app's clock that the browser can also read.

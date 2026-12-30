@@ -634,6 +634,7 @@ fn share_row(s: &State, forced: Option<bool>) -> El {
 }
 
 fn server(s: &State) -> Vec<El> {
+    crate::ui::downloads::watch_away(s);
     let (name, detail) = server_labels(s);
     let health = s.server_health.as_ref();
     let own = s.prefs.server_base.is_empty();
@@ -648,6 +649,9 @@ fn server(s: &State) -> Vec<El> {
     // Nothing to say of one there isn't, where this is the server.
     if !(s.keeps_library() && matches!(s.server, ServerState::Offline | ServerState::Checking)) { status.push(
         setting(name, Some(&detail), button("refresh-server", "Check", |s, _| { if s.server_due.is_finite() { s.check_servers(); } s.load_server_health(); }))); }
+    if let Some(away) = crate::ui::downloads::away_el(s, None, 12.0) {
+        status.push(row().w_full().px(16.0).py(6.0).child(away));
+    }
     // Another server has pages of its own.
     if !own { status.push(setting("This app runs on that server", Some(&core), button("open-dashboard", "Dashboard", |s, _| net::open_dashboard(&s.handle)))); }
     else if !s.keeps_library() { status.push(setting("This app runs on its own", Some(&core), el())); }
@@ -826,5 +830,41 @@ mod tests {
             }
         }
         FORCED_IN_ROW.with(|f| f.set(None));
+    }
+
+    /// Settings > Home server says how home is reached, as PC, phone and TV, and asks when no line is known.
+    #[test]
+    fn the_line_to_home_is_shown_on_the_home_server_settings_page() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) };
+        {
+            let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+            let mut p = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+            p.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+            p.prefs.server_base = "http://home.invalid".into();
+            p.server = ServerState::Connected(ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+            p.dest = Dest::Settings;
+            p.settings_page = Some(Page::Server);
+            let before = p.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = server(&p);
+            assert!(p.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst) > before, "the page asks /api/away");
+        }
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        s.prefs.server_base = "http://home.invalid".into();
+        s.server = ServerState::Connected(ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: Some(2_000_000.0) }];
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
+        s.dest = Dest::Settings;
+        s.settings_page = Some(Page::Server);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        let says = |rt: &rune::Runtime<State>, words: &str| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words)));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("away-line-home").is_some(), "the Home server page carries the line");
+        assert!(says(&rt, "Through a relay"));
+        rt.update(|s, _| s.dl.away.lock().unwrap_or_else(|e| e.into_inner())[0].straight = true);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("away-line-home").is_some() && says(&rt, "Straight to your home"));
+        assert!(!says(&rt, "Through a relay"));
     }
 }

@@ -72,9 +72,9 @@ impl Figure {
     fn fresh(&self, at: Instant) -> bool { self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) < FIGURE) }
 }
 
-/// Keeps only figures for lines that are still here and recent.
+/// Keeps figures for lines that are still here: recent ones and a live line's empty one a request is about to fill.
 fn prune_rates(rates: &mut HashMap<String, Arc<Mutex<Figure>>>, live: impl Fn(&str) -> bool, now: Instant) {
-    rates.retain(|device, figure| live(device) && figure.lock().unwrap_or_else(|e| e.into_inner()).fresh(now));
+    rates.retain(|device, figure| live(device) && { let f = figure.lock().unwrap_or_else(|e| e.into_inner()); f.samples.is_empty() || f.fresh(now) });
 }
 
 /// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
@@ -130,7 +130,7 @@ impl Meter {
             self.draining = false;
             self.reset();
         }
-        if self.wrote >= BUFFERED && self.wrote > self.waited / 16 {
+        if self.wrote > self.waited / 16 {
             self.draining = true;
             self.reset();
             return;
@@ -150,7 +150,7 @@ impl Meter {
     /// was already buffered until a read has to wait on the line again.
     fn wrote(&mut self, took: Duration, wait: Duration) {
         self.wrote = self.wrote.saturating_add(took);
-        if took >= HELD || (took >= BUFFERED && took > wait) || self.wrote > self.waited / 16 && self.wrote >= BUFFERED {
+        if took >= HELD || (took >= BUFFERED && took > wait) || self.wrote > self.waited / 16 {
             self.draining = true;
             self.reset();
         }
@@ -410,6 +410,35 @@ pub(crate) fn state() -> Value {
         row
     }).collect();
     json!(rows)
+}
+
+/// A live line to `device` for a test, with `bps` as its figure when one is given.
+#[cfg(test)]
+pub(crate) fn with_line_for_test<R>(device: &str, bps: Option<u64>, f: impl FnOnce() -> R) -> R {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async move {
+        let home = Endpoint::builder(presets::Minimal).alpns(vec![WEB.to_vec()]).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let out = Endpoint::builder(presets::Minimal).alpns(vec![WEB.to_vec()]).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let addr = home.addr();
+        let keep = tokio::spawn(async move {
+            if let Ok(incoming) = home.accept().await {
+                if let Ok(c) = incoming.await { let _ = c.closed().await; }
+            }
+        });
+        let c = out.connect(addr, WEB).await.unwrap();
+        with(|s| {
+            s.lines.insert(device.to_string(), (c, Instant::now()));
+            if let Some(bps) = bps {
+                let mut f = Figure::default();
+                f.samples.push_back(Sample { at: Instant::now(), bps });
+                s.rates.insert(device.to_string(), Arc::new(Mutex::new(f)));
+            }
+        });
+        let got = f();
+        with(|s| { s.lines.remove(device); s.rates.remove(device); });
+        keep.abort();
+        got
+    })
 }
 
 #[cfg(test)]
@@ -713,6 +742,48 @@ mod tests {
         assert_eq!(choice(&rows, Some(50_000_000), hour), None, "a fast line keeps the first");
         assert_eq!(choice(&rows, None, hour), None, "an unknown line changes nothing");
         assert!(fits(20_000_000, 8_000_000_000, 3600.0) && !fits(10_000_000, 8_000_000_000, 3600.0));
+    }
+
+    /// A buffered burst drained by sub-millisecond writes leaves no bytes behind, so the slow line after it is not fast.
+    #[test]
+    fn a_sub_millisecond_buffered_drain_does_not_make_a_fast_line() {
+        let fig = Arc::new(Mutex::new(Figure::default()));
+        let mut m = Meter::new(fig.clone(), None);
+        for _ in 0..16 {
+            m.read(64 << 10, Duration::ZERO);
+            m.wrote(Duration::from_micros(50), Duration::ZERO);
+        }
+        for _ in 0..64 {
+            m.read(8 << 10, Duration::from_millis(30));
+            m.wrote(Duration::from_micros(50), Duration::from_millis(30));
+        }
+        let got = fig.lock().unwrap().bps(Instant::now()).expect("the slow trickle is measured");
+        assert!(got > 1_500_000 && got < 4_000_000, "the 1 MiB buffer is not part of the trickle's rate: {got}");
+    }
+
+    /// A live line's empty or recent figure survives pruning; a closed line's and a stale one go.
+    #[test]
+    fn a_live_empty_or_recent_figure_survives_pruning() {
+        let now = Instant::now();
+        let empty = Arc::new(Mutex::new(Figure::default()));
+        let recent = Arc::new(Mutex::new(Figure::default()));
+        recent.lock().unwrap().add(now, 1_000_000, Duration::from_secs(1));
+        let mut rates = HashMap::from([("live-empty".to_string(), empty.clone()), ("live-recent".to_string(), recent.clone())]);
+        prune_rates(&mut rates, |d| d == "live-empty" || d == "live-recent", now + Duration::from_secs(1));
+        assert!(rates.contains_key("live-empty") && rates.contains_key("live-recent"), "a live line's entry stays while a request fills it");
+        let held = rates["live-empty"].clone();
+        held.lock().unwrap().add(now + Duration::from_secs(2), 2_000_000, Duration::from_secs(1));
+        prune_rates(&mut rates, |d| d == "live-empty" || d == "live-recent", now + Duration::from_secs(3));
+        assert!(Arc::ptr_eq(&rates["live-empty"], &held), "the request's figure is still the map's");
+        assert_eq!(rates["live-empty"].lock().unwrap().bps(now + Duration::from_secs(3)), Some(16_000_000));
+
+        prune_rates(&mut rates, |_| false, now + Duration::from_secs(3));
+        assert!(rates.is_empty(), "a closed line's figure goes");
+        let stale = Arc::new(Mutex::new(Figure::default()));
+        stale.lock().unwrap().add(now, 1_000_000, Duration::from_secs(1));
+        let mut rates = HashMap::from([("live-stale".to_string(), stale)]);
+        prune_rates(&mut rates, |_| true, now + FIGURE);
+        assert!(rates.is_empty(), "a stale figure goes even on a live line");
     }
 
 }
