@@ -89,8 +89,10 @@ fn now() -> i64 {
 /// Whether there are other devices to work with: with a core of its own, or on the website, where its screens have each other.
 /// A computer with Linux has this code for its tests only.
 pub(crate) fn linked() -> bool {
-    #[cfg(engine)]
+    #[cfg(all(engine, not(test)))]
     { net::embedded() }
+    #[cfg(all(engine, test))]
+    { net::embedded() || typing::testing() }
     #[cfg(target_arch = "wasm32")]
     { crate::demo::linked() }
     #[cfg(not(any(engine, target_arch = "wasm32")))]

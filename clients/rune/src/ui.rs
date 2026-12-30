@@ -11026,8 +11026,8 @@ mod stats_phone_tests {
         assert_eq!(l.width, 272.0);
         assert!(!l.wide);
         assert_eq!(l.facts_cols, 1);
-        assert_eq!(l.body_h, 429.0);
-        // 360x240pt: the usable height is only 29pt, so the scrollable body takes exactly that
+        assert_eq!(l.body_h, 640.0 - 56.0 - 104.0 - 47.0 - 8.0);
+        // 360x240pt: the usable height is only 25pt, so the scrollable body takes exactly that
         // and stays 8pt clear above the seek row instead of flooring at 64pt (a 35pt overlap).
         let l = stats_phone_layout(360.0, 240.0, 0.0, 16.0, 16.0, 104.0);
         assert_eq!(l.top_pin, 56.0);

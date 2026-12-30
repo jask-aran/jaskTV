@@ -330,7 +330,7 @@ thread_local! {
     static TESTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SENT: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-#[cfg(all(test, not(any(engine, target_arch = "wasm32"))))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn testing() -> bool { TESTING.get() }
 #[cfg(all(not(test), not(any(engine, target_arch = "wasm32"))))]
 pub(super) fn testing() -> bool { false }

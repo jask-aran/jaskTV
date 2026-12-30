@@ -98,9 +98,8 @@ fn grid(n: usize, w: f32, h: f32) -> Vec<[f32; 4]> {
         1 => vec![[0.0, 0.0, w, h]],
         2 => split(2, true, w, h),
         3 | 4 => {
-            let (left, right) = edge(w, 0, 2);
-            let (top, bottom) = edge(h, 0, 2);
-            let cells = [[0.0, 0.0, left, top], [left, 0.0, right, top], [0.0, top, left, bottom], [left, top, right, bottom]];
+            let ((x, right), (y, bottom)) = (edge(w, 1, 2), edge(h, 1, 2));
+            let cells = [[0.0, 0.0, x, y], [x, 0.0, right, y], [0.0, y, x, bottom], [x, y, right, bottom]];
             cells[..n.min(4)].to_vec()
         }
         _ => split(n, true, w, h),

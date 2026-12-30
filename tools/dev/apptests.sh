@@ -6,6 +6,10 @@
 # crates' first files are marked as changed.
 exec 9> $ROOT/.local/build.lock; flock 9
 cd $ROOT/.local/rune-src && rsync -a --delete --exclude target --exclude Cargo.toml --exclude Cargo.lock $ROOT/clients/rune/ examples/jasktv/ && touch examples/jasktv/build.rs examples/jasktv/src/lib.rs $ROOT/rust/{core,engine,torrent}/src/lib.rs && export CARGO_BUILD_JOBS=4 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0; L=$LOGS
+# What the tests rely on: a day that begins at midnight UTC, and a film for the player.
+export TZ=UTC; film=$ROOT/.local/macplayer.mkv
+[ -f "$film" ] || ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=24:d=40 -f lavfi -i sine=d=40 -c:v libx264 -preset ultrafast -c:a aac "$film"
+export JASKTV_TEST_FILM=$film
 F=(); if command -v nix > /dev/null; then export MPV_DIR=$(nix build --no-link --print-out-paths 'nixpkgs#mpv-unwrapped^out'); F=(--features mpv); export LD_LIBRARY_PATH=$MPV_DIR/lib; fi
 cargo +1.99.1 --config "$DEV/test-profile.toml" test -p jasktv --lib "${F[@]}" --no-run > $L/t-build.log 2>&1 || { grep -E "^error" -A6 $L/t-build.log | head -20; echo "ALL DONE build failed"; exit 1; }
 t(){ env $2 cargo +1.99.1 --config "$DEV/test-profile.toml" test -p jasktv --lib "${F[@]}" > $L/t-$1.log 2>&1; echo "$1 exit $?"; }
