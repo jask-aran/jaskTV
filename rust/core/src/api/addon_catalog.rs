@@ -874,7 +874,8 @@ mod tests {
 
         let local = titles.put(false, "ttcustom", json!({ "id": "ttcustom", "type": "movie", "name": "Known" })).unwrap();
         for n in [&active, &most, &calls] { n.store(0, Ordering::Relaxed); }
-        let loaded = addons.load_title_from(&titles, false, local, &all, |who, kind, id| ask(who, "meta", kind, id, &[]), |_, _| None).expect("title loaded from add-ons");
+        let named: Vec<(String, Manifest)> = all.iter().map(|x| (x.0.clone(), x.3.clone())).collect();
+        let loaded = addons.load_title_from(&titles, false, local, &named, |who, kind, id| ask(who, "meta", kind, id, &[]), |_, _| None).expect("title loaded from add-ons");
         assert_eq!(loaded.meta["name"].as_str(), Some("Loaded"));
         assert_eq!(calls.load(Ordering::Relaxed), 10, "each add-on with meta is asked once");
         let seen = most.load(Ordering::Relaxed);
