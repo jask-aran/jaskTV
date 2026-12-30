@@ -23,7 +23,9 @@ cp site/_headers "$out/"
 if [ -d .local/site-legacy ]; then rsync -a --exclude index.html .local/site-legacy/ "$out/site/legacy/"; cp .local/site-legacy/index.html "$out/legacy.html"; fi
 # The apps to download from here, in pieces: Cloudflare takes no file over 25 MiB. They're kept in .local/site-get.
 for name in $(grep -oE '/site/get/[A-Za-z0-9_-]+\.zip' site/index.html | sort -u | xargs -n1 basename); do
-  from=.local/site-get/$name; [ -f "$from" ] || { echo "the page offers $name, which isn't in .local/site-get" >&2; exit 1; }
+  [ -f ".local/site-get/$name" ] || { echo "the page offers $name, which isn't in .local/site-get" >&2; exit 1; }
+done
+for from in $(find .local/site-get -type f 2>/dev/null); do name=$(basename "$from")
   mkdir -p "$out/site/get"; split -b 20M -d -a 1 "$from" "$out/site/get/$name."
   echo "{\"pieces\":$(ls "$out/site/get/$name".[0-9] | wc -l),\"size\":$(stat -c %s "$from")}" > "$out/site/get/$name.json"
 done

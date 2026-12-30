@@ -37,7 +37,7 @@ async function packed(request, env) {
 async function whole(request, env, url) {
   const piece = (n) => env.ASSETS.fetch(new Request(`${url.origin}${url.pathname}.${n}`));
   const about = await piece("json"); if (about.status !== 200) return new Response("", { status: 404 });
-  const { pieces, size } = await about.json(), headers = { "Content-Type": "application/zip", "Content-Length": String(size), "Content-Disposition": `attachment; filename="${url.pathname.split("/").pop()}"`, "Cache-Control": "no-cache" };
+  const { pieces, size } = await about.json(), headers = { "Content-Type": url.pathname.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/zip", "Content-Length": String(size), "Content-Disposition": `attachment; filename="${url.pathname.split("/").pop()}"`, "Cache-Control": "no-cache" };
   if (request.method === "HEAD") return new Response(null, { headers });
   const { readable, writable } = new FixedLengthStream(size);
   (async () => { try { for (let n = 0; n < pieces; n++) { const p = await piece(n); if (p.status !== 200) throw new Error(`piece ${n}: ${p.status}`); await p.body.pipeTo(writable, { preventClose: true }); } await writable.close(); } catch (e) { await writable.abort(e).catch(() => {}); } })();
@@ -47,7 +47,9 @@ async function whole(request, env, url) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
-    if (/^\/site\/get\/[\w-]+\.zip$/.test(url.pathname)) return whole(request, env, url);
+    // Short enough to type with a TV's remote.
+    if (/^\/tv\/?$/.test(url.pathname)) return Response.redirect(`${url.origin}/site/get/almanac-tv.apk`, 302);
+    if (/^\/site\/get\/[\w-]+\.(zip|apk)$/.test(url.pathname)) return whole(request, env, url);
     if (/^\/site\/(legacy\/)?app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });
