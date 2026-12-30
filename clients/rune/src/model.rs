@@ -1,5 +1,5 @@
 //! What the zedTV server's /api answers (rust/core/src/api.rs), as the client reads it.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Safe subset of an account server's health. Library counts are grouped films and shows.
 #[derive(Deserialize, Default)]
@@ -242,7 +242,7 @@ pub struct FreeNow { pub now: std::collections::HashMap<String, String>, pub eve
 #[serde(default)]
 pub struct FreeChannel { pub key: String, pub name: String, pub about: String, pub what: String, pub logo: String, pub country: String, pub language: String, pub owner: String }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Position { pub p: i64, pub d: i64, pub t: i64 }
 
@@ -381,7 +381,7 @@ pub struct Copy {
 }
 
 /// /api/sources: one copy of a title, from wherever (see the server's api/sources.rs).
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Source {
     pub key: String,
@@ -400,6 +400,8 @@ pub struct Source {
     pub size: Option<f64>,
     pub seeders: Option<i64>,
     pub leechers: Option<i64>,
+    /// A torrent in a debrid service's cache ("torbox", "premiumize", "realdebrid"); None when unknown or not checked.
+    pub instant: Option<String>,
     /// A torrent: how it will stream ("great", "good", "slow", "poor", "dead"), by those who have it against what it needs a second.
     pub goes: Option<String>,
     /// The torrent to take, when one will do.
@@ -640,7 +642,7 @@ pub struct ShowSourceFile {
 }
 
 /// /api/probe: what a file actually is, read by the server's ffprobe.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Probe {
     pub duration: f64, pub video: Option<String>, pub audio: Option<String>, pub width: Option<i64>, pub height: Option<i64>,
@@ -694,18 +696,95 @@ pub struct Profile { pub id: String, pub name: String, pub colour: usize, pub ac
     pub subtitles: Option<crate::subs::Style> }
 
 /// One of the user's Stremio add-ons (/api/addons). Its address stays in core: it often holds keys.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Addon { pub id: String, pub name: String, pub host: String }
 
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+/// One catalog row an add-on declares, and whether Home, Movies or Shows shows it.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct AddonCatalog { pub addon: String, pub id: String, pub name: String, pub kind: String, pub on: bool }
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Addons {
     pub addons: Vec<Addon>,
     /// The largest film to pick by itself, in GB; 0 for any.
     #[serde(rename = "largestGb")]
     pub largest_gb: u64,
+    /// The add-ons' catalog rows; absent from an older server.
+    pub catalogs: Vec<AddonCatalog>,
 }
+
+/// One of the three debrid services (/api/debrid), and whether it has a key. The key never comes back.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct DebridService { pub service: String, pub set: bool }
+
+/// Which debrid service is active ("torbox", "premiumize", "realdebrid", or null), and all three services' state.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct DebridStatus { pub active: Option<String>, pub services: Vec<DebridService> }
+
+/// One thing an import would bring over, named for the person rather than by its raw id.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ImportSample { pub what: String, pub name: String }
+
+/// What an import preview would add, without having written anything yet; counts are in `summary`.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ImportPreview {
+    pub plan: String,
+    pub source: String,
+    pub summary: serde_json::Value,
+    pub warnings: Vec<String>,
+    pub samples: Vec<ImportSample>,
+    pub apply: bool,
+}
+
+/// What applying an import added, how many were already there, and which additions failed.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ImportReport {
+    pub added: serde_json::Value,
+    pub unchanged: u32,
+    pub failed: Vec<serde_json::Value>,
+}
+
+/// Body of POST /api/import/preview: a Stremio sign-in, an IPTV link or login, or a Nuvio backup's details.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImportPreviewRequest {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    /// Which profile to import into; absent means the active one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Include credentials found in a Nuvio backup; unchecked by default.
+    pub include_secrets: bool,
+}
+
+/// Body of POST /api/import/apply and /api/import/cancel: the plan id a preview returned.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ImportPlanRequest { pub plan: String }
+
+/// A route's refusal: `{"error":"..."}` in a fixed sentence, never carrying a key or address.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ApiError { pub error: String }
 
 /// The key that plays another episode as `key` plays its own, from the same add-on in the same version or the same torrent.
 /// None for a key that is neither's.
@@ -779,5 +858,82 @@ mod tests {
         let b = a.clone();
         assert_eq!(a, b);
         assert!(std::sync::Arc::ptr_eq(&a.items, &b.items));
+    }
+
+    #[test]
+    fn old_addon_and_source_json_still_reads() {
+        // Answers from before catalogs and instant existed must parse with those fields empty.
+        let addons: Addons = serde_json::from_str(r#"{"addons":[{"id":"a","name":"Lists","host":"lists.example"}],"largestGb":12}"#).unwrap();
+        assert_eq!((addons.addons.len(), addons.largest_gb, addons.catalogs.len()), (1, 12, 0));
+        let source: Source = serde_json::from_str(r#"{"key":"k","origin":"torrent","from":"Index","version":"1080p","res":3,"resolution":1080}"#).unwrap();
+        assert_eq!((source.key.as_str(), source.origin.as_str(), source.instant), ("k", "torrent", None));
+    }
+
+    #[test]
+    fn missing_or_null_instant_reads_as_not_instant() {
+        // Old servers omit the field; a server with no debrid check sends null. Neither is an Instant badge.
+        let missing: Source = serde_json::from_str(r#"{"key":"t","origin":"torrent"}"#).unwrap();
+        let null: Source = serde_json::from_str(r#"{"key":"t","origin":"torrent","instant":null}"#).unwrap();
+        let instant: Source = serde_json::from_str(r#"{"key":"t","origin":"torrent","instant":"torbox"}"#).unwrap();
+        assert_eq!(missing.instant, None);
+        assert_eq!(null.instant, None);
+        assert_eq!(instant.instant.as_deref(), Some("torbox"));
+    }
+
+    #[test]
+    fn addon_catalogs_and_instant_round_trip() {
+        let addons = Addons {
+            addons: vec![Addon { id: "a".into(), name: "Lists".into(), host: "lists.example".into() }],
+            largest_gb: 8,
+            catalogs: vec![AddonCatalog { addon: "a".into(), id: "new".into(), name: "New".into(), kind: "series".into(), on: false }],
+        };
+        let json = serde_json::to_string(&addons).unwrap();
+        assert!(json.contains("\"largestGb\":8") && json.contains("\"catalogs\":["));
+        assert_eq!(serde_json::from_str::<Addons>(&json).unwrap(), addons);
+        let source = Source { key: "tor|movie:1|h".into(), origin: "torrent".into(), instant: Some("premiumize".into()), ..Default::default() };
+        let json = serde_json::to_string(&source).unwrap();
+        assert!(json.contains("\"instant\":\"premiumize\""));
+        assert_eq!(serde_json::from_str::<Source>(&json).unwrap(), source);
+    }
+
+    #[test]
+    fn debrid_and_import_answers_round_trip() {
+        let status: DebridStatus = serde_json::from_str(
+            r#"{"active":"torbox","services":[{"service":"torbox","set":true},{"service":"premiumize","set":false},{"service":"realdebrid","set":false}]}"#,
+        ).unwrap();
+        assert_eq!((status.active.as_deref(), status.services.len(), status.services[0].set), (Some("torbox"), 3, true));
+        assert_eq!(serde_json::from_str::<DebridStatus>(&serde_json::to_string(&status).unwrap()).unwrap(), status);
+        let preview: ImportPreview = serde_json::from_str(concat!(
+            r#"{"plan":"p1","source":"stremio","expires":1700000000000,"summary":{"addons":2,"playlists":0,"saved":1,"watched":3,"#,
+            r#""progress":1,"secrets":4,"skipped":1},"warnings":["Skipped 1 item(s)."],"#,
+            r#""samples":[{"what":"addon","name":"lists.example"}],"apply":true}"#,
+        )).unwrap();
+        assert_eq!((preview.plan.as_str(), preview.source.as_str(), preview.samples[0].what.as_str(), preview.apply), ("p1", "stremio", "addon", true));
+        assert_eq!(preview.summary["watched"].as_u64(), Some(3));
+        assert_eq!(serde_json::from_str::<ImportPreview>(&serde_json::to_string(&preview).unwrap()).unwrap(), preview);
+        let report: ImportReport = serde_json::from_str(
+            r#"{"added":{"addons":1,"playlists":0,"saved":1,"watched":0,"progress":0,"secrets":0,"skipped":0},"unchanged":2,"failed":[{"what":"addon","name":"x","why":"broken"}]}"#,
+        ).unwrap();
+        assert_eq!((report.unchanged, report.failed.len(), report.failed[0]["why"].as_str()), (2, 1, Some("broken")));
+        assert_eq!(serde_json::from_str::<ImportReport>(&serde_json::to_string(&report).unwrap()).unwrap(), report);
+    }
+
+    #[test]
+    fn import_requests_and_server_errors_decode_and_round_trip() {
+        let req: ImportPreviewRequest = serde_json::from_str(
+            r#"{"source":"iptv","link":"http://example.invalid/get.php","includeSecrets":true,"unknown":1}"#,
+        ).unwrap();
+        assert_eq!((req.source.as_str(), req.link.as_deref(), req.include_secrets), ("iptv", Some("http://example.invalid/get.php"), true));
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"includeSecrets\":true") && !json.contains("mac") && !json.contains("\"email\""));
+        assert_eq!(serde_json::from_str::<ImportPreviewRequest>(&json).unwrap(), req);
+        // A Stremio sign-in leaves unused fields absent, and secrets stay off unless asked for.
+        let bare: ImportPreviewRequest = serde_json::from_str(r#"{"source":"stremio","email":"a@b","password":"x"}"#).unwrap();
+        assert!(!bare.include_secrets && bare.profile.is_none() && bare.mac.is_none() && bare.link.is_none());
+        let plan: ImportPlanRequest = serde_json::from_str(r#"{"plan":"abc"}"#).unwrap();
+        assert_eq!(serde_json::from_str::<ImportPlanRequest>(&serde_json::to_string(&plan).unwrap()).unwrap(), plan);
+        let err: ApiError = serde_json::from_str(r#"{"error":"That key didn’t work.","extra":1}"#).unwrap();
+        assert_eq!(err.error, "That key didn’t work.");
+        assert_eq!(serde_json::from_str::<ApiError>(&serde_json::to_string(&err).unwrap()).unwrap(), err);
     }
 }
