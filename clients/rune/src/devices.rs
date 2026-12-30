@@ -76,6 +76,8 @@ pub(crate) struct Devices {
     sure: Option<String>,
     /// Someone started or stopped watching elsewhere (core says so): the list is read again though it isn't open.
     news: bool,
+    /// "Watch here" was pressed: what the other device was told to let go of, for the player that opens it.
+    pub(crate) taking: Option<String>,
     /// Made-up devices, for looking at this (JASKTV_START).
     sample: bool,
     /// The address for other screens was copied, since the list was opened.
@@ -423,6 +425,7 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
     let generation = s.devices.generation;
     s.devices.pending = true;
     let live = item.kind == "live";
+    let taken = media_key.clone();
     let resolve = if live { "/api/devices/resolve?category=1" } else { "/api/devices/resolve" };
     net::post_then(&s.handle, resolve, json!(item).to_string(), move |s, result, tx| {
         if generation != s.devices.generation { return; }
@@ -450,7 +453,7 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
         if let Some((id, at)) = from {
             send(s, &id, json!({"type":"release"}), move |s, tx, sent| {
                 if generation != s.devices.generation { return; }
-                if sent { start(s, tx, if at > 0 { now().saturating_sub(at).clamp(0, 180_000) } else { 0 }); }
+                if sent { s.devices.taking = Some(taken); start(s, tx, if at > 0 { now().saturating_sub(at).clamp(0, 180_000) } else { 0 }); }
                 else { lost(s); }
             });
         } else { start(s, tx, 0); }
@@ -482,7 +485,7 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
                 tx.focus_when_shown("taken-ok", true);
             }
         }
-        "watching" => s.devices.news = true,
+        "watching" => { s.devices.news = true; s.others_moved_on(); }
         "text" if s.devices.focused && s.tv_keys => {
             // Reject text meant for a field that is no longer the one open here (the TV user
             // switched fields while the phone was typing). An older sender that omits "field"

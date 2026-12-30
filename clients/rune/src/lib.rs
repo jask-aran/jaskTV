@@ -7191,10 +7191,12 @@ impl State {
         let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         #[cfg(engine)]
         let carried = previewed.is_some();
+        // Asked for all the same, a stream the other device has only just let go of was shown as still in use there.
+        let take = self.devices.taking.take().is_some_and(|key| key == item.media_key);
         #[cfg(engine)]
-        let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, false), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+        let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         self.play = Some(Play {
-            player: None, previous: None, opened: false, in_use: Default::default(), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
+            player: None, previous: None, opened: false, in_use: in_use::InUse::new(take), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
             pressed: net::wall_ms(), saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
             tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
             tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
@@ -9126,8 +9128,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 p.error = Some(if busy { "The provider is busy: another stream is using your connection. Retrying automatically…".into() }
                     else { format!("Couldn't play this ({why})") });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
-                // every 10 s after the fast retries above, for as long as the player stays open.
-                if busy { p.retry_at = now + 10.0; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
+                // for as long as the player stays open, and as often: a channel is let go of after about a minute, and starts
+                // as soon as it is. One that only says nothing is asked less.
+                if busy { p.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 }; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
                 // It may have played before: it's as good as never opened now, and the next one is tried. Remembered
                 // against it only when it is the stream's own doing.
                 if live { p.opened = false; p.stream_noted |= !its_own_doing(&why); }
