@@ -2333,9 +2333,9 @@ pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix
             let mut buf = vec![0u8; 64 << 10];
             loop {
                 match recv.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => { if tx.send(Ok(buf[..n].to_vec())).await.is_err() { break; } }
-                    Err(e) => { let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string()))).await; break; }
+                    Ok(None | Some(0)) => break,
+                    Ok(Some(n)) => { if tx.send(Ok(buf[..n].to_vec())).await.is_err() { break; } }
+                    Err(e) => { let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e.to_string()))).await; break; }
                 }
             }
         });
