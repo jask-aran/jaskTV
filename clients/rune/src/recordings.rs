@@ -106,7 +106,14 @@ pub(crate) struct Fleet { pub main: String, pub order: Vec<String>, pub low_byte
 thread_local! {
     static FLEET_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(crate) fn clear_clash_calls() { CLASH_CALLS.with(|c| c.set(0)); }
+
+#[cfg(test)]
+pub(crate) fn clash_calls() -> usize { CLASH_CALLS.with(|c| c.get()) }
 
 impl Clone for Fleet {
     fn clone(&self) -> Self {
@@ -384,6 +391,8 @@ impl Recordings {
 
     /// The job due nearest with a clash, if any is due now and has not been answered.
     pub(crate) fn clash(&self) -> Option<ClashOut<'_>> {
+        #[cfg(test)]
+        CLASH_CALLS.with(|c| c.set(c.get() + 1));
         let run = self.now.iter().filter(|r| r.clash.as_ref().is_some_and(|c| !self.answered.get(&r.job).is_some_and(|a| a.commits || a.at == c.at)) && !r.job.is_empty()).min_by(|a, b| {
             (a.clash.as_ref().map_or(i64::MAX, |c| c.at), &a.job).cmp(&(b.clash.as_ref().map_or(i64::MAX, |c| c.at), &b.job))
         })?;
@@ -460,7 +469,11 @@ pub(crate) fn enabled() -> bool { !crate::ui::settings::preview() }
 /// line says what is scheduled), while a clash is held over any page, and while a stream is playing so a clash over
 /// any page can be shown. Nothing is asked for on an untouched Home.
 pub(crate) fn recordings_wanted(s: &State) -> bool {
-    enabled() && (s.dest == Dest::Library || s.dest == Dest::Settings || s.play.is_some() || s.rec.clash().is_some())
+    recordings_wanted_with(s, s.rec.clash().is_some())
+}
+
+fn recordings_wanted_with(s: &State, held_clash: bool) -> bool {
+    enabled() && (s.dest == Dest::Library || s.dest == Dest::Settings || s.play.is_some() || held_clash)
 }
 
 impl State {
@@ -515,6 +528,7 @@ impl State {
     pub(crate) fn poll_recordings(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut redraw = false;
         let clash = self.rec.clash().map(|c| (c.job.to_string(), c.at));
+        let held_clash = clash.is_some();
         match &clash {
             Some((job, _)) if self.rec.focus_clash.as_deref() != Some(job.as_str()) => {
                 self.rec.focus_clash = Some(job.clone());
@@ -529,9 +543,9 @@ impl State {
             tx.wake_after(std::time::Duration::from_millis(250));
         }
         if self.rec.made_up { return redraw; }
-        let wanted = recordings_wanted(self);
+        let wanted = recordings_wanted_with(self, held_clash);
         if wanted {
-            let every = if self.rec.failed || self.rec.asked_at.is_none() || !self.rec.now.is_empty() || self.rec.clash().is_some() { 2.0 }
+            let every = if self.rec.failed || self.rec.asked_at.is_none() || !self.rec.now.is_empty() || held_clash { 2.0 }
                 else if self.play.is_some() { 5.0 } else { 20.0 };
             if self.rec.asked_at.is_none_or(|at| now - at >= every) { self.load_recordings(); }
         }
@@ -962,6 +976,22 @@ mod tests {
         s.rec = rec;
         s.account = None;
         assert!(recordings_wanted(&s), "a held clash keeps its poll over any page");
+    }
+
+    #[test]
+    fn a_poll_scans_the_clash_list_once() {
+        use rune::{App, AppSpec};
+        let app = App::new(AppSpec::without_init("t", (800.0, 600.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        s.rec.made_up = false;
+        s.rec.asked_at = Some(1e9);
+        s.dest = Dest::Home;
+        s.play = None;
+        clear_clash_calls();
+        let mut tx = Tx::default();
+        s.poll_recordings(1.0, &mut tx);
+        assert_eq!(clash_calls(), 1, "one poll read the clash list more than once");
     }
 
     #[test]
