@@ -44,7 +44,10 @@ fn next(rest: &mut Vec<String>, free: &str) -> Next {
 
 fn playlist(key: &str) -> &str { key.split('|').next().unwrap_or("") }
 
-pub(super) fn can_preview() -> bool { cfg!(windows) }
+/// Any engine that draws into the page can show a preview; Android's picture is behind the whole app.
+fn preview_platform(engine: bool, android: bool) -> bool { engine && !android }
+
+pub(super) fn can_preview() -> bool { preview_platform(cfg!(engine), cfg!(target_os = "android")) }
 
 impl Guide {
     /// Ends the preview. Its player, when it's showing just what is about to play.
@@ -182,6 +185,13 @@ pub(super) fn over(s: &State, e: &Event, picture: El, w: f32, h: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_is_where_the_picture_draws_in_the_page() {
+        assert!(preview_platform(true, false));
+        assert!(!preview_platform(true, true), "Android's picture plays behind the whole app");
+        assert!(!preview_platform(false, false), "the browser has no engine to preview with");
+    }
 
     #[test]
     fn a_preview_asks_about_every_playlist_it_moves_on_to() {
