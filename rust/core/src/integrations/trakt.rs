@@ -1,7 +1,7 @@
 //! Trakt: device sign-in, single-use token refresh, watched history pull/push and playback scrobbles for one profile.
 //!
 //! The client id comes from the build (`JASKTV_TRAKT_CLIENT_ID`, like the OpenSubtitles key) and is never a person's
-//! secret. Tokens live only in the account "st" record `traktConnection:<profile>`; refresh exchanges serialise, only
+//! secret. Tokens live only in the account "st" record `traktConnection:<profile>`; refresh exchanges serialise per profile, only
 //! run while this device may hold the sync lease and catch up the account first, replacing both tokens in one write
 //! because Trakt's refresh token is single-use. No token, URL or device code is put in
 //! an error, a log line or a request sent anywhere else. Pull uses `/sync/last_activities` to skip an unchanged watched
@@ -373,13 +373,25 @@ impl Trakt {
         holder.is_empty() || holder == me.as_str() || until <= self.link.server_now()
     }
 
-    /// Exchange the single-use refresh token under a lock, replacing both tokens in the stored connection. Catch up
-    /// the account first and on 400/401: another device may have spent the token we hold, and its newer connection is
-    /// the one to use instead of spending an already-used refresh token.
+    /// One refresh at a time per profile, so a token is spent once, while another profile's exchange isn't held up.
+    fn refresh_lock(profile: &str) -> Arc<Mutex<()>> {
+        static REFRESH: Mutex<Vec<(String, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+        let mut all = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, lock)) = all.iter().find(|(p, _)| p == profile) {
+            return lock.clone();
+        }
+        let lock = Arc::new(Mutex::new(()));
+        all.push((profile.to_string(), lock.clone()));
+        lock
+    }
+
+    /// Exchange the single-use refresh token under a per-profile lock, replacing both tokens in the stored connection.
+    /// Catch up the account first and on 400/401: another device may have spent the token we hold, and its newer
+    /// connection is the one to use instead of spending an already-used refresh token.
     fn exchange_refresh(&self, profile: &str, seen_token: Option<&str>) -> Result<Connection, String> {
-        static REFRESH: Mutex<()> = Mutex::new(());
-        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         self.link.catch_up_now();
+        let refresh = Self::refresh_lock(profile);
+        let _guard = refresh.lock().unwrap_or_else(|e| e.into_inner());
         let conn = read_connection(&self.link, profile)?;
         if conn.token.trim().is_empty() {
             return Err("Trakt isn't connected.".into());
@@ -1406,6 +1418,70 @@ mod tests {
         assert_eq!(token_calls[0].body["refresh_token"], json!("r1"));
         let activities = seen.iter().find(|r| r.path == "/sync/last_activities").unwrap();
         assert_eq!(activities.headers.get("authorization").map(String::as_str), Some("Bearer a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refreshing_one_profile_does_not_wait_for_another_profiles_token_request() {
+        let account = AccountFake::start();
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let gate_for_fake = gate.clone();
+        let inside = Arc::new(AtomicUsize::new(0));
+        let inside_for_fake = inside.clone();
+        let most = Arc::new(AtomicUsize::new(0));
+        let most_for_fake = most.clone();
+        let fake = Fake::start(move |method, path, body, _| match (method, path) {
+            ("POST", "/oauth/token") => {
+                let n = inside_for_fake.fetch_add(1, Ordering::SeqCst) + 1;
+                most_for_fake.fetch_max(n, Ordering::SeqCst);
+                if body["refresh_token"] == json!("ra") {
+                    let (lock, cv) = &*gate_for_fake;
+                    let mut g = lock.lock().unwrap();
+                    g.0 = true;
+                    cv.notify_all();
+                    while !g.1 {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                inside_for_fake.fetch_sub(1, Ordering::SeqCst);
+                let (token, refresh) = if body["refresh_token"] == json!("ra") { ("a2", "ra2") } else { ("b2", "rb2") };
+                (200, json!({ "access_token": token, "token_type": "bearer", "expires_in": 604800, "refresh_token": refresh, "scope": "public", "created_at": 1 }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let t = 1_800_000_000_000;
+        let _clock = clock(t);
+        let (link, dir) = signed_folder("refresh-profiles", &account.url, "device-a");
+        connect(&link, "a", "a1", "ra", t + 86_400_000);
+        connect(&link, "b", "b1", "rb", t + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let first = trakt.clone();
+        let one = std::thread::spawn(move || first.refresh("a").map(|c| c.token));
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+        drop(g);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = trakt.clone();
+        let two = std::thread::spawn(move || {
+            let _ = tx.send(second.refresh("b").map(|c| c.token));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(2));
+        let peak = most.load(Ordering::SeqCst);
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        two.join().unwrap();
+        assert_eq!(got.expect("profile b waited for profile a's token request"), Ok("b2".into()));
+        assert_eq!(peak, 2, "both profiles' token requests were in flight at once");
+        assert_eq!(one.join().unwrap(), Ok("a2".into()));
+        assert_eq!(stored(&link, "a").token, "a2");
+        assert_eq!(stored(&link, "b").token, "b2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
