@@ -97,13 +97,32 @@ fn answer(core: &Weak<Core>, mut request: Request, path: &str) -> Option<Value> 
 fn add(core: &Core, mut v: Value) -> (u16, Value) {
     let kind = v["kind"].as_str().unwrap_or("").to_string();
     let body = |v: &Value| v.to_string().into_bytes();
-    let (code, mut out) = match kind.as_str() {
-        "addon" => core.api.addons.action(core, "add", Some(&body(&v))),
-        "jellyfin" => core.api.jellyfin.action(core, "password", Some(&body(&v))),
-        "xtream" | "m3u" | "stalker" => { v["kind"] = json!(kind.to_uppercase()); super::add_playlist(core, Some(&body(&v))) }
-        _ => return (400, json!({ "error": "That didn’t arrive. Try again." })),
+    let server = match kind.as_str() {
+        "jellyfin" => Some(super::media_servers::Kind::Jellyfin),
+        "emby" => Some(super::media_servers::Kind::Emby),
+        "silo" => Some(super::media_servers::Kind::Silo),
+        "plex" => Some(super::media_servers::Kind::Plex),
+        _ => None,
     };
-    let what = match kind.as_str() { "addon" => "addon", "jellyfin" => "jellyfin", _ => "playlist" };
+    let (code, mut out) = match (kind.as_str(), server) {
+        ("addon", _) => core.api.addons.action(core, "add", Some(&body(&v))),
+        // Plex signs in with an address and token; the other three with a username and password.
+        (_, Some(kind)) => core.api.servers.action(core, kind, if kind == super::media_servers::Kind::Plex { "connect" } else { "password" }, Some(&body(&v))),
+        ("xtream" | "m3u" | "stalker", _) => { v["kind"] = json!(kind.to_uppercase()); super::add_playlist(core, Some(&body(&v))) }
+        _ => {
+            // The person's own MDBList key, saved like the settings page does.
+            if kind == "mdblist" {
+                let key = v["key"].as_str().map(str::trim).unwrap_or("");
+                return match (key.is_empty(), core.link.put_record("st", "mdblistKey", json!(key))) {
+                    (true, _) => (400, json!({ "error": "Paste your MDBList key." })),
+                    (false, Ok(())) => (200, json!({ "what": "mdblist" })),
+                    (false, Err(e)) => (400, json!({ "error": e })),
+                };
+            }
+            return (400, json!({ "error": "That didn’t arrive. Try again." }));
+        }
+    };
+    let what = match kind.as_str() { "addon" | "jellyfin" | "emby" | "silo" | "plex" => kind.as_str(), _ => "playlist" };
     if code == 200 && out["error"].is_null() { out = json!({ "what": what, "uid": out["uid"] }); }
     (code, out)
 }

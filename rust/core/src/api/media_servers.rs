@@ -346,6 +346,14 @@ impl Servers {
         servers.register(adapter);
         servers
     }
+    /// Every media-server kind core knows: Jellyfin, Emby and Silo share Compat; Plex has its own adapter.
+    pub(super) fn all(cache_dir: PathBuf) -> Self {
+        let mut servers = Self::new(cache_dir);
+        servers.register(emby::adapter());
+        servers.register(silo::adapter());
+        servers.register(plex::adapter());
+        servers
+    }
     pub(super) fn with_adapter(cache_dir: PathBuf, adapter: Arc<dyn ServerAdapter>) -> Self {
         let mut servers = Self::empty(cache_dir);
         servers.register(adapter);

@@ -2443,8 +2443,7 @@ impl Link {
                 synced.pending.remove(&at(here));
                 if coll == "pl" {
                     rename(synced, |c, k| rekey_uid(c, k, here, &there), |c, v| repoint(c, v, here, &there));
-                } else {
-                    let item = |k: &str| jellyfin_item(k, here, &there);
+                } else if let Some((_setting, item)) = server_item(here, &there) {
                     let part = |k: &str| k.split('|').map(|p| item(p).unwrap_or_else(|| p.into())).collect::<Vec<_>>().join("|");
                     rename(synced, |_, k| Some(part(k)).filter(|n| n != k),
                         |c, v| if let (true, Some(to)) = (c == "srcpref", v.as_str().and_then(item)) { *v = json!(to); });
@@ -3388,11 +3387,27 @@ fn place(url: &str) -> String {
     format!("{}{}", host.strip_suffix(usual).unwrap_or(&host), path.trim_end_matches('/'))
 }
 
-/// What two playlists ("pl") or Jellyfin connections (settings of that name) have in common when they are the same one.
+/// The media-server connection settings, matched by key prefix: (setting, item prefix).
+const SERVER_KINDS: [(&str, &str); 4] = [
+    ("jellyfinConnection", "jf-"),
+    ("embyConnection", "emby-"),
+    ("siloConnection", "silo-"),
+    ("plexConnection", "plex-"),
+];
+
+/// The media-server kind a connection setting key belongs to: `kind`'s setting or `<setting>:<id>`.
+fn connection_kind(key: &str) -> Option<(&'static str, &'static str)> {
+    SERVER_KINDS.into_iter().find(|(setting, _)| {
+        key == *setting || key.strip_prefix(setting).is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+/// What two playlists ("pl") or media-server connections for the same kind (settings of that name) have in common when they are the same one.
 fn same_as(coll: &str, key: &str, v: &serde_json::Value) -> Option<[String; 4]> {
     let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
     if coll == "pl" { return Some([text("kind"), place(&text("url")), text("username"), text("macAddress")]); }
-    (key.starts_with("jellyfinConnection") && !text("user").is_empty()).then(|| [String::new(), place(&text("base")), text("user"), String::new()])
+    let (setting, _) = connection_kind(key)?;
+    (!text("user").is_empty()).then(|| [setting.to_string(), place(&text("base")), text("user"), String::new()])
 }
 
 /// A setting that is a list, however it was written.
@@ -3411,10 +3426,17 @@ fn entry(v: &serde_json::Value) -> String {
     format!("{}?{query}", path.strip_suffix("/manifest.json").or(path.strip_suffix("/configure")).unwrap_or(path))
 }
 
-/// A Jellyfin item ("own:jf-<connection>-<item>") of connection `from`, as one of `to`.
-fn jellyfin_item(item: &str, from: &str, to: &str) -> Option<String> {
-    let of = |c: &str| c.strip_prefix("jellyfinConnection:").map_or("own:jf-".to_string(), |id| format!("own:jf-{id}-"));
+/// A media-server item ("own:<prefix><connection>-<item>") of one connection kind, from `from`'s connection as `to`'s.
+fn server_item_for(setting: &str, prefix: &str, item: &str, from: &str, to: &str) -> Option<String> {
+    let of = |c: &str| c.strip_prefix(&format!("{setting}:")).map_or(format!("own:{prefix}"), |id| format!("own:{prefix}{id}-"));
     item.strip_prefix(&of(from)).filter(|id| !id.contains('-')).map(|id| format!("{}{id}", of(to)))
+}
+
+/// The remap function for two connection keys of the same media-server kind, or None if they aren't.
+fn server_item(from: &str, to: &str) -> Option<(&'static str, impl Fn(&str) -> Option<String> + '_)> {
+    let (setting, prefix) = connection_kind(from)?;
+    let same = connection_kind(to).is_some_and(|(s, _)| s == setting);
+    same.then(move || (setting, move |item: &str| server_item_for(setting, prefix, item, from, to)))
 }
 
 /// Gives records other keys (`key`, None: as it is) and has what's in them follow (`value`). Of two that come to the same
@@ -4815,6 +4837,32 @@ mod profile_tests {
         assert_eq!(s.shared[&at]["off"], json!(true));
         Link::apply_client_record(None, &mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "3".into(), value: None, seq: 3 });
         assert!(!s.shared.contains_key(&at));
+    }
+}
+
+#[cfg(test)]
+mod server_connection_tests {
+    use super::*;
+
+    #[test]
+    fn every_server_kind_joins_by_kind_and_remaps_its_own_prefix_only() {
+        for (setting, prefix) in SERVER_KINDS {
+            let a = format!("{setting}:aa");
+            let b = format!("{setting}:bb");
+            let v = json!({ "base": "http://one.test", "token": "t", "user": "u" });
+            assert!(same_as("st", &a, &v).is_some(), "{setting} connections must join");
+            let item = format!("own:{prefix}aa-123");
+            assert_eq!(server_item_for(setting, prefix, &item, &a, &b), Some(format!("own:{prefix}bb-123")));
+            assert_eq!(server_item_for(setting, prefix, &item, &b, &a), None, "another connection's item is not remapped");
+        }
+        let jellyfin = json!({ "base": "http://one.test", "token": "t", "user": "u" });
+        let plex = json!({ "base": "http://one.test", "token": "t", "user": "u" });
+        assert_ne!(
+            same_as("st", "jellyfinConnection:aa", &jellyfin),
+            same_as("st", "plexConnection:aa", &plex),
+            "two kinds of server that happen to share an address and user are not the same connection"
+        );
+        assert!(server_item("jellyfinConnection:aa", "plexConnection:bb").is_none());
     }
 }
 

@@ -2,6 +2,7 @@
 //! it comes from, in one list every client draws the same way:
 //!
 //!  - "server": your own files on this PC (the library folders, and what the server has saved).
+//!  - "jellyfin", "emby", "silo", "plex": the same, from a media server zedTV is connected to.
 //!  - "playlist": the provider copies in the account's playlists.
 //!  - "addon": the streams of the user's Stremio add-ons (addons.rs).
 //!  - "torrent": Prowlarr's releases, played and fetched through this PC's TorrServer.
@@ -16,7 +17,7 @@
 //!    (kept 10 minutes) and `torrents=1` also searches Prowlarr
 //!    (seconds the first time, kept 15 minutes), so a client asks twice: at once without, then with.
 //!  - GET  /api/show-sources/<tmdb>: show-wide source summaries (own files per origin, one per playlist series
-//!    copy; each carries a stable `id` — "server", "jellyfin", "pl:<uid>:<series>") and per-episode availability
+//!    copy; each carries a stable `id` — "server", "jellyfin", "emby", "silo", "plex", "pl:<uid>:<series>") and per-episode availability
 //!    across them, from cached provider lists (no provider requests).
 //!  - GET  /api/show-season-sources/<tmdb>/<season>[?source=<id>&sizes=1]: one season's episodes and, per source
 //!    owning files this season, its files with sizes for a space estimate; `sizes=1` with a matching `source`
@@ -231,6 +232,18 @@ fn playlist_file_size(
     }
 }
 
+/// The server kind an owned file id belongs to, or None for a file of this device's own folders.
+fn server_origin(id: &str) -> Option<(&'static str, &'static str)> {
+    super::media_servers::Kind::ALL.into_iter().find(|k| id.starts_with(k.prefix())).map(|k| (k.origin(), k.label()))
+}
+
+/// Own-file origins in display order: this device's files first, then each media-server kind.
+fn own_origins() -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![("server", "Your server")];
+    out.extend(super::media_servers::Kind::ALL.into_iter().map(|k| (k.origin(), k.label())));
+    out
+}
+
 impl Api {
     pub(super) fn sources(
         &self,
@@ -301,11 +314,11 @@ impl Api {
                 }
                 let name = f.path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
                 let (res, label) = picture(&name);
-                let jellyfin = f.id.starts_with("jf-");
+                let server = server_origin(&f.id);
                 let mut r = row(
                     &format!("own:{}", f.id),
-                    if jellyfin { "jellyfin" } else { "server" },
-                    if jellyfin { "Jellyfin" } else { "Your server" }.into(),
+                    server.map_or("server", |s| s.0),
+                    server.map_or_else(|| "Your server".to_string(), |s| s.1.to_string()),
                     if label.is_empty() {
                         "Your file".into()
                     } else {
@@ -314,7 +327,7 @@ impl Api {
                     res,
                     Some(f.size),
                 );
-                if jellyfin {
+                if server.is_some() {
                     r["server"] = json!(core.link.in_app());
                 } else {
                     // Which copies are here is known by their path; what is at the server needn't be sent there.
@@ -711,7 +724,7 @@ impl Api {
             (
                 lead.is_some_and(|k| r["key"] != k),
                 match r["origin"].as_str() {
-                    Some("server" | "jellyfin") => 0,
+                    Some("server" | "jellyfin" | "emby" | "silo" | "plex") => 0,
                     Some("playlist") => 1,
                     Some("addon") => 2,
                     _ => 3,
@@ -737,8 +750,7 @@ impl Api {
             name: Option<String>,
             still: Option<String>,
             overview: Option<String>,
-            server: usize,
-            jellyfin: usize,
+            origins: BTreeMap<&'static str, usize>,
             playlist: usize,
             best: i64,
             position: Option<Value>,
@@ -788,10 +800,10 @@ impl Api {
             .into_iter()
             .filter(|f| f.tmdb == Some(tmdb) && f.kind == "episode")
             .collect();
-        for jellyfin in [false, true] {
+        for (origin, from) in own_origins() {
             let files: Vec<&crate::media::MediaFile> = own
                 .iter()
-                .filter(|f| f.id.starts_with("jf-") == jellyfin)
+                .filter(|f| server_origin(&f.id).map_or("server", |s| s.0) == origin)
                 .collect();
             if files.is_empty() {
                 continue;
@@ -821,20 +833,15 @@ impl Api {
                 if let (Some(s), Some(e)) = (f.season, f.episode) {
                     seen.insert((s as i64, e as i64));
                     let ep = eps.entry((s == 0, s as i64, e as i64)).or_default();
-                    if jellyfin {
-                        ep.jellyfin += 1;
-                    } else {
-                        ep.server += 1;
-                    }
+                    *ep.origins.entry(origin).or_default() += 1;
                     ep.best = ep.best.max(res);
                     take(&mut ep.name, f.ep_title.clone());
                     take(&mut ep.still, f.still.clone());
                     take(&mut ep.overview, f.ep_overview.clone());
                     let key = format!("own:{}", f.id);
                     prefer_position(&mut ep.position, positions.get(&key));
-                    let origin = if jellyfin { "jellyfin" } else { "server" };
                     let probe = self.probes.lock().unwrap().get(&key).cloned();
-                    ep.cands.push(Cand { key: key.clone(), origin, from: if jellyfin { "Jellyfin".into() } else { "Your server".into() },
+                    ep.cands.push(Cand { key: key.clone(), origin, from: from.to_string(),
                         version, resolution: res, size: f.size, estimated: false,
                         episode_title: f.ep_title.clone().filter(|t| !t.is_empty()),
                         row: json!({ "key": key, "origin": origin, "quality": 0, "probe": probe, "file": name, "added": f.added, "position": positions.get(&key) }),
@@ -850,7 +857,7 @@ impl Api {
             } else {
                 format!("{} files", files.len())
             };
-            summaries.push(json!({ "id": if jellyfin { "jellyfin" } else { "server" }, "origin": if jellyfin { "jellyfin" } else { "server" }, "from": if jellyfin { "Jellyfin" } else { "Your server" },
+            summaries.push(json!({ "id": origin, "origin": origin, "from": from,
                 "version": version, "quality": rank_of(resolution), "resolution": resolution, "episodes": seen.len(), "seasons": seasons }));
         }
 
@@ -941,10 +948,11 @@ impl Api {
             };
             let default = chosen.map(|c| json!({ "key": c.key.clone(), "version": c.version.clone(), "origin": c.origin, "from": c.from.clone(),
                 "resolution": c.resolution, "size": c.size, "estimated": c.estimated, "episodeTitle": c.episode_title.clone() }));
+            let mut origins = json!({ "server": 0, "jellyfin": 0, "emby": 0, "silo": 0, "plex": 0, "playlist": ep.playlist });
+            for (origin, count) in &ep.origins { origins[*origin] = json!(count); }
             let row = json!({ "season": season, "episode": episode, "name": ep.name, "still": ep.still, "overview": ep.overview,
-                "sources": ep.server + ep.jellyfin + ep.playlist, "bestResolution": ep.best,
-                "origins": { "server": ep.server, "jellyfin": ep.jellyfin, "playlist": ep.playlist },
-                "position": ep.position, "watched": watched, "default": default });
+                "sources": ep.origins.values().sum::<usize>() + ep.playlist, "bestResolution": ep.best,
+                "origins": origins, "position": ep.position, "watched": watched, "default": default });
             match seasons.last_mut() {
                 Some(last) if last["season"].as_i64() == Some(season) => {
                     last["episodes"].as_array_mut().unwrap().push(row)
@@ -999,17 +1007,17 @@ impl Api {
         };
         let mut summaries: Vec<Value> = Vec::new();
 
-        // Your files this season: one source per origin (server, then Jellyfin).
+        // Your files this season: one source per origin (server, then each media-server kind).
         let own: Vec<_> = media_files(core)
             .into_iter()
             .filter(|f| {
                 f.tmdb == Some(tmdb) && f.kind == "episode" && f.season == Some(season as i32)
             })
             .collect();
-        for jellyfin in [false, true] {
+        for (origin, from) in own_origins() {
             let mut files: Vec<&crate::media::MediaFile> = own
                 .iter()
-                .filter(|f| f.id.starts_with("jf-") == jellyfin && f.episode.is_some())
+                .filter(|f| server_origin(&f.id).map_or("server", |s| s.0) == origin && f.episode.is_some())
                 .collect();
             if files.is_empty() {
                 continue;
@@ -1050,8 +1058,8 @@ impl Api {
             } else {
                 format!("{} files", rows.len())
             };
-            summaries.push(json!({ "id": if jellyfin { "jellyfin" } else { "server" }, "origin": if jellyfin { "jellyfin" } else { "server" },
-                "from": if jellyfin { "Jellyfin" } else { "Your server" }, "version": version, "quality": rank_of(resolution),
+            summaries.push(json!({ "id": origin, "origin": origin,
+                "from": from, "version": version, "quality": rank_of(resolution),
                 "resolution": resolution, "episodes": seen.len(), "files": rows }));
         }
 
@@ -1400,6 +1408,7 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::media_servers;
 
     /// The away line tests share the one process-wide away state, so they run one at a time.
     static AWAY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1521,6 +1530,48 @@ mod tests {
             "poster": "https://img.example/p.jpg", "background": "https://img.example/b.jpg", "description": "About it.",
             "released": "2020-01-01T00:00:00.000Z", "releaseInfo": "2020", "imdbRating": "7.5", "runtime": "100 min", "genres": ["Drama"], "videos": [] } });
         std::fs::write(meta.join(format!("{:x}.json", Sha256::digest(key.as_bytes()))), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    fn add_server_catalog(core: &Core, kind: media_servers::Kind, files: Vec<crate::media::MediaFile>) {
+        let setting = kind.setting();
+        core.link
+            .put_record("st", setting, json!({ "base": format!("http://{}.test", kind.origin()), "token": "t", "user": "u", "name": kind.label() }))
+            .unwrap();
+        let c = media_servers::connections(&core.link, kind).into_iter().next().unwrap();
+        let catalog = media_servers::Catalog { connection: Some(c.clone()), files, positions: Default::default(), error: None, refreshed: Some(1) };
+        let mut held = core.api.servers.catalog.write().unwrap();
+        core.api.servers.install_catalog_locked(&mut held, &c, catalog);
+    }
+
+    #[test]
+    fn every_media_server_kind_is_listed_as_its_own_origin_in_sources_and_show_sources() {
+        let (core, dir) = core_at("origins", config("", ""));
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        for kind in media_servers::Kind::ALL {
+            let p = kind.prefix();
+            add_server_catalog(&core, kind, vec![
+                crate::media::MediaFile { id: format!("{p}film"), path: format!("{}.mkv", kind.origin()), title: Some("Film".into()), kind: "movie".into(), tmdb: Some(77), ..Default::default() },
+                crate::media::MediaFile { id: format!("{p}ep"), path: format!("{} s01e01.mkv", kind.origin()), title: Some("Show".into()), kind: "episode".into(), tmdb: Some(77), season: Some(1), episode: Some(1), ..Default::default() },
+            ]);
+        }
+        let out = core.api.sources(&core, &ix, false, 77, None, false, false, SourcePolicy::default(), &Debrid::new(), &ExtTitles::at(&dir));
+        let rows = out["sources"].as_array().unwrap();
+        for kind in media_servers::Kind::ALL {
+            let got = rows.iter().find(|r| r["key"] == format!("own:{}film", kind.prefix())).unwrap_or_else(|| panic!("{} missing from /api/sources", kind.origin()));
+            assert_eq!(got["origin"], kind.origin());
+            assert_eq!(got["from"], kind.label());
+        }
+        let shows = core.api.show_sources(&core, &ix, 77);
+        let origins: Vec<&str> = shows["sources"].as_array().unwrap().iter().filter_map(|s| s["origin"].as_str()).collect();
+        for kind in media_servers::Kind::ALL {
+            assert!(origins.contains(&kind.origin()), "{} missing from /api/show-sources: {origins:?}", kind.origin());
+        }
+        let ep = &shows["seasons"][0]["episodes"][0];
+        for kind in media_servers::Kind::ALL {
+            assert_eq!(ep["origins"][kind.origin()], 1, "{} count", kind.origin());
+        }
+        assert_eq!(ep["sources"], 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub struct Api {
     subtitle_addons: subtitle_addons::SubtitleAddons,
     /// Offers just listed, by opaque id: their language and name for the track's meta (never their URL).
     addon_offers: Mutex<Vec<(String, String, String, Instant)>>,
-    jellyfin: jellyfin::Jellyfin,
+    servers: media_servers::Servers,
     remote_media: remote_media::RemoteMedia,
     watched: Mutex<Option<Watched>>,
     warm: warm::Warmer,
@@ -588,7 +588,7 @@ fn settings_view(core: &Core) -> Value {
                 values.insert(k.to_string(), v.clone());
             }
         }
-        json!({ "tmdbKey": masked("tmdbKey"), "omdbKey": masked("omdbKey"), "values": values })
+        json!({ "tmdbKey": masked("tmdbKey"), "omdbKey": masked("omdbKey"), "mdblistKey": masked("mdblistKey"), "values": values })
     })
 }
 
@@ -597,7 +597,7 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
         return (400, json!({ "error": "expected settings keys" }));
     };
-    let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey"];
+    let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey", "mdblistKey"];
     keys.extend(ENROLLED_KEYS);
     for k in keys {
         let Some(val) = v.get(k) else { continue };
@@ -822,6 +822,53 @@ fn entry_card(owned: &[Owned], show: bool, e: Entry) -> Option<Value> {
     })
 }
 
+/// A Simkl sign-in waiting for approval: the code the TV shows and the device code to poll with.
+struct PendingSimkl {
+    device_code: String,
+    user_code: String,
+    expires_at: i64,
+}
+static SIMKL_PENDING: std::sync::LazyLock<Mutex<HashMap<String, PendingSimkl>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn simkl_pending_code(profile: &str) -> Option<String> {
+    let now = now_ms();
+    let mut all = SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if all.get(profile).is_some_and(|p| now >= p.expires_at) {
+        all.remove(profile);
+    }
+    all.get(profile).map(|p| p.user_code.clone())
+}
+
+/// What Settings shows for both watch-history services: only what is stored here, no request.
+fn integrations_status(core: &Core) -> Value {
+    use crate::integrations::{state, Service};
+    let profile = core.link.profile();
+    let services: Vec<Value> = [Service::Trakt, Service::Simkl].into_iter().map(|service| {
+        let conn: Option<state::Connection> = core.link.synced(|s| s.settings.get(&service.connection_key(&profile)).cloned())
+            .and_then(|v| serde_json::from_value(v).ok());
+        let st: Option<state::State> = core.link.synced(|s| s.settings.get(&service.state_key(&profile)).cloned())
+            .and_then(|v| serde_json::from_value(v).ok());
+        let connected = conn.as_ref().is_some_and(|c| !c.token.trim().is_empty());
+        let code = match service {
+            Service::Trakt => crate::integrations::trakt::pending_code(&profile),
+            Service::Simkl => simkl_pending_code(&profile),
+        };
+        json!({
+            "name": service.name(), "connected": connected,
+            "user": conn.map(|c| c.user).unwrap_or_default(), "code": code,
+            "lastSync": st.as_ref().and_then(|s| s.last_sync),
+            "lastError": st.as_ref().and_then(|s| s.last_error.clone()),
+            "pending": st.as_ref().map_or(0, |s| s.pending.len()),
+        })
+    }).collect();
+    json!({ "profile": profile, "services": services })
+}
+
+fn server_prefix(id: &str) -> bool {
+    media_servers::Kind::ALL.iter().any(|k| id.starts_with(k.prefix()))
+}
+
 fn own_key(title: &str, year: Option<i64>) -> String {
     format!(
         "{}|{}",
@@ -931,7 +978,7 @@ impl Api {
             subtitles: subtitles::Subtitles::at(&dir),
             subtitle_addons: subtitle_addons::SubtitleAddons::at(&dir),
             addon_offers: Mutex::new(Vec::new()),
-            jellyfin: jellyfin::Jellyfin::new(dir.clone()),
+            servers: media_servers::Servers::all(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             watched: Mutex::new(None),
             warm: warm::Warmer::default(),
@@ -982,6 +1029,8 @@ impl Api {
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
         let _ = self.core.set(Arc::downgrade(&core));
+        crate::integrations::provide(crate::integrations::Service::Trakt, crate::integrations::trakt::open);
+        crate::integrations::provide(crate::integrations::Service::Simkl, crate::integrations::simkl::open);
         let weak = Arc::downgrade(&core);
         core.images.ask_first(Box::new(move |path| {
             let core = weak.upgrade().filter(|c| c.link.in_app())?;
@@ -998,7 +1047,7 @@ impl Api {
                 let mut read = None;
                 loop {
                     crate::wait_for_window();
-                    core.api.jellyfin.keep(&core, &mut read);
+                    core.api.servers.keep(&core, &mut read);
                     std::thread::sleep(Duration::from_secs(30));
                 }
             });
@@ -1319,7 +1368,7 @@ impl Api {
                 return Some((200, json!({ "heap": crate::heap_in_use(), "live": self.live.weight(), "channels": self.whats_on.channels().map(|c| c.channels.len()) })));
             }
             ["profiles"] => {
-                let Some(b) = body else { return Some((200, self.profiles(core))) };
+                let Some(b) = body else { self.trigger_history("app-foreground"); return Some((200, self.profiles(core))) };
                 return Some(match serde_json::from_slice::<Value>(b).map_err(|e| e.to_string()).and_then(|v| self.set_profile(core, &v)) {
                     Ok(v) => (200, v),
                     // Said in so many words, which the page shows: a refusal's own words don't reach it.
@@ -1336,7 +1385,8 @@ impl Api {
             // For the media server to fetch, which has the lists for it too.
             [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
-            ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
+            ["jellyfin"] => return Some((200, self.servers.status_kind(core, media_servers::Kind::Jellyfin))),
+            ["media-servers"] => return Some((200, self.servers.status(core))),
             ["addons"] => return Some((200, self.addon_status(core))),
             ["addons", "opened"] => return Some((200, self.addons.opened(query.get("k").map_or("", String::as_str)))),
             ["addons", "rows"] if body.is_some() => {
@@ -1358,7 +1408,29 @@ impl Api {
                 return Some((code, v));
             }
             ["jellyfin", action] if body.is_some() => {
-                return Some(self.jellyfin.action(core, action, body))
+                return Some(self.servers.action(core, media_servers::Kind::Jellyfin, action, body))
+            }
+            ["servers", kind, action] if body.is_some() => {
+                let Some(kind) = media_servers::Kind::parse(*kind) else { return Some((404, json!({ "error": "Unknown media server." }))) };
+                return Some(self.servers.action(core, kind, action, body));
+            }
+            ["mdblist"] => return Some((200, mdblist::status(core))),
+            ["mdblist", "lists"] if body.is_some() => {
+                let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+                return Some(match mdblist::set_row(core, &v) {
+                    Ok(()) => (200, mdblist::status(core)),
+                    Err(e) => (400, json!({ "error": e })),
+                });
+            }
+            ["mdblist", "ratings", kind @ ("movie" | "show"), id] => {
+                let Ok(id) = id.parse::<i64>() else { return Some((400, json!({ "error": "bad id" }))); };
+                if id <= 0 { return Some((400, json!({ "error": "bad id" }))); }
+                return Some((200, mdblist::ratings(core, *kind == "show", id).unwrap_or(Value::Null)));
+            }
+            ["integrations"] => return Some((200, integrations_status(core))),
+            ["integrations", name, action] => {
+                let Some(service) = crate::integrations::Service::parse(*name) else { return Some((404, json!({ "error": "Unknown service." }))); };
+                return Some(self.integration_action(core, service, action, body));
             }
             ["card-art", kind @ ("movie" | "show"), id] => {
                 return Some(match id.parse::<i64>() {
@@ -2162,13 +2234,18 @@ impl Api {
     }
 
     pub fn jellyfin_image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {
-        self.jellyfin.image(core, request, id, kind);
+        self.servers.image(core, request, id, kind, Some(media_servers::Kind::Jellyfin.prefix()));
+    }
+
+    /// An image of any media server kind, under /img/servers/<kind>/<id>/<Primary|Backdrop>.
+    pub fn server_image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {
+        self.servers.image(core, request, id, kind, None);
     }
 
     /// Where a media key's file is: a provider URL with the playlist's user agent, or a file on this PC.
     fn source(&self, core: &Core, ix: &Index, key: &str) -> Option<(String, Option<String>)> {
         if let Some(id) = key.strip_prefix("own:") {
-            if id.starts_with("jf-") && self.jellyfin.contains(core, id) {
+            if self.servers.contains(core, id) {
                 return Some((
                     format!(
                         "{}/api/direct?k={}",
@@ -2779,7 +2856,33 @@ impl Api {
                 }
             }
         }
+        drop(partial);
+        // IntroDB only fills an absent intro on a playing playlist item, never an own file or our own marker.
+        if ranges["intro"].is_null() {
+            if let Some((show, tmdb, season, episode)) = self.intro_target(key) {
+                let d = self.titles.details(show, tmdb)
+                    .or_else(|| details_here(core, show, tmdb).then(|| details(core, show, tmdb)).flatten());
+                if let Some(imdb) = d.as_ref().and_then(|d| d["imdb"].as_str()).filter(|s| !s.is_empty()) {
+                    if let Some(range) = self.lookup(core, key, imdb, show, season, episode) {
+                        ranges["intro"] = json!(range);
+                    }
+                }
+            }
+        }
         ranges
+    }
+
+    /// The TMDB identity of a playing playlist film, for fallbacks that need an IMDb id.
+    fn intro_target(&self, key: &str) -> Option<(bool, i64, Option<i64>, Option<i64>)> {
+        let mut parts = key.splitn(3, '|');
+        let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
+        if kind != "movie" {
+            // IntroDB indexes episodes by TVDB aired order; a playlist's season/episode numbering isn't known to agree.
+            return None;
+        }
+        let ix = self.index()?;
+        let login = ix.logins.iter().position(|l| l.uid == uid)?;
+        Some((false, ix.film_of(login, rest)?, None, None))
     }
 
     /// The ±2 neighbouring episode keys of a provider episode key, in series order.
@@ -3354,6 +3457,108 @@ impl Api {
         self.core.get()?.upgrade()
     }
 
+    /// Nudges the history sync worker; it scans only and does nothing without a connected service.
+    fn trigger_history(&self, why: &str) {
+        if let Some(core) = self.core() {
+            crate::integrations::trigger(&core, why);
+        }
+    }
+
+    /// One settings action for Trakt or Simkl on the active profile.
+    fn integration_action(&self, core: &Core, service: crate::integrations::Service, action: &str, body: Option<&[u8]>) -> (u16, Value) {
+        use crate::integrations::{state, simkl, trakt};
+        let profile = core.link.profile();
+        let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(json!({}));
+        let result: Result<Value, String> = (|| match action {
+            "start" => match service {
+                crate::integrations::Service::Trakt => {
+                    let arc = self.core().ok_or("Trakt sign-in needs the running core.")?;
+                    trakt::device_start(&arc, &profile)
+                }
+                crate::integrations::Service::Simkl => {
+                    let client_id = simkl::client_id()?;
+                    let auth = simkl::device_start(client_id)?;
+                    let expires_at = now_ms().saturating_add(i64::try_from(auth.expires_in).unwrap_or(900).saturating_mul(1000));
+                    SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(profile.clone(), PendingSimkl {
+                        device_code: auth.device_code, user_code: auth.user_code.clone(), expires_at,
+                    });
+                    Ok(json!({ "code": auth.user_code, "url": auth.verification_uri_complete, "interval": auth.interval, "expiresAt": expires_at }))
+                }
+            },
+            "poll" => match service {
+                crate::integrations::Service::Trakt => {
+                    let arc = self.core().ok_or("Trakt sign-in needs the running core.")?;
+                    trakt::device_poll(&arc, &profile)
+                }
+                crate::integrations::Service::Simkl => {
+                    let client_id = simkl::client_id()?;
+                    let (code, user_code, expires_at) = {
+                        let all = SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                        let p = all.get(&profile).ok_or("No Simkl sign-in is waiting.")?;
+                        (p.device_code.clone(), p.user_code.clone(), p.expires_at)
+                    };
+                    if now_ms() >= expires_at {
+                        SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                        return Err("That Simkl code has expired; start again.".into());
+                    }
+                    match simkl::device_poll(client_id, &code, now_ms())? {
+                        simkl::DevicePoll::Ready(tokens) => {
+                            let conn = simkl::connect(&core.link, &profile, &tokens, client_id)?;
+                            SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                            Ok(json!({ "state": "connected", "user": conn.user }))
+                        }
+                        simkl::DevicePoll::Pending | simkl::DevicePoll::SlowDown => Ok(json!({ "state": "pending", "code": user_code })),
+                        simkl::DevicePoll::Expired => {
+                            SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                            Err("That Simkl code has expired; start again.".into())
+                        }
+                    }
+                }
+            },
+            "cancel" => {
+                match service {
+                    crate::integrations::Service::Trakt => trakt::cancel(&profile),
+                    crate::integrations::Service::Simkl => { SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile); }
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "disconnect" => {
+                for key in [service.connection_key(&profile), service.state_key(&profile)] {
+                    core.link.remove_and_share("st", &key, |_| {})?;
+                }
+                match service {
+                    crate::integrations::Service::Trakt => trakt::cancel(&profile),
+                    crate::integrations::Service::Simkl => { SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile); }
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "sync" => {
+                self.trigger_history("manual");
+                Ok(json!({ "ok": true }))
+            }
+            "remove" => {
+                if v["confirm"] != true { return Err("Confirm removing it from watch history.".into()); }
+                let tmdb = v["tmdb"].as_i64().filter(|id| *id > 0).ok_or("no tmdb")?;
+                let show = v["show"] == true;
+                let season = v["season"].as_i64().and_then(|n| i32::try_from(n).ok());
+                let episode = v["episode"].as_i64().and_then(|n| i32::try_from(n).ok());
+                let at_ms = v["at_ms"].as_i64().or_else(|| v["at"].as_i64()).unwrap_or_else(now_ms);
+                let play = crate::integrations::Play { tmdb, show, season, episode, at_ms };
+                let arc = self.core().ok_or("Removing history needs the running core.")?;
+                state::enqueue(&arc, service, &profile, &play, true, true)?;
+                Ok(json!({ "ok": true }))
+            }
+            _ => Err("Unknown watch-history action.".into()),
+        })();
+        if result.as_ref().is_ok_and(|v| v["state"] == "connected") {
+            self.trigger_history("connected");
+        }
+        match result {
+            Ok(v) => (200, v),
+            Err(e) => (400, json!({ "error": e })),
+        }
+    }
+
     /// The login a playlist of the account plays from.
     pub(crate) fn login_of_playlist(&self, core: &Core, uid: &str) -> Option<String> {
         login_of(core, &format!("live|{uid}|"))
@@ -3379,7 +3584,7 @@ impl Api {
     /// Whether cached playlists, catalogue, channels or own files can play `key`; asks no provider and opens nothing.
     pub(crate) fn known_key(&self, core: &Core, key: &str) -> bool {
         if let Some(id) = key.strip_prefix("own:") {
-            if id.starts_with("jf-") && self.jellyfin.contains(core, id) {
+            if self.servers.contains(core, id) {
                 return true;
             }
             if core.media.as_ref().is_some_and(|m| m.file(id).is_some()) || core.library.as_ref().is_some_and(|l| l.file(id).is_some()) {
@@ -3682,14 +3887,14 @@ impl Api {
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login), beside_request(&request)));
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
-            if id.starts_with("jf-") {
+            if self.servers.contains(core, id) {
                 if resolve_only {
-                    let _ = request.respond(match self.jellyfin.base(core, id) {
+                    let _ = request.respond(match self.servers.base(core, id) {
                         Some(base) => play_from_here(&base),
                         None => tiny_http::Response::empty(404),
                     });
                 } else {
-                    self.jellyfin.serve(core, request, id);
+                    self.servers.serve(core, request, id);
                 }
                 return;
             }
@@ -4056,6 +4261,8 @@ impl Api {
         }
         // Enabled add-on catalogs below the rest; with none installed this reads nothing and asks nothing.
         shelves.extend(self.addons.rows(core, &self.titles, shows));
+        // MDBList lists switched on: no key means no request and no rows.
+        shelves.extend(mdblist::shelves(core, shows));
         // The hero's logo art, from TMDB's details (cached here, so the title page then opens at once).
         if logos {
             // At most six TMDB detail fetches (cached by meta): bounded and in featured order.
@@ -4492,7 +4699,7 @@ impl Api {
                 }
             }
         });
-        for (key, value) in if main { self.jellyfin.positions(core) } else { Default::default() } {
+        for (key, value) in if main { self.servers.positions(core) } else { Default::default() } {
             if out.get(&key).and_then(|p| p["t"].as_i64()).unwrap_or(0)
                 < value["t"].as_i64().unwrap_or(0)
             {
@@ -4542,23 +4749,25 @@ impl Api {
         if let Some(login) = login_of(core, key) {
             GATE.heard(&login, key, v["final"] == true);
         }
-        if let Some(id) = key.strip_prefix("own:jf-") {
-            if !self.jellyfin.contains(core, &format!("jf-{id}")) {
-                return Err("unknown Jellyfin item".into());
+        if let Some(id) = key.strip_prefix("own:") {
+            if server_prefix(id) {
+                if !self.servers.contains(core, id) {
+                    return Err("unknown server item".into());
+                }
+                if profile == "main" {
+                    self.servers.report(core, id, p, v["final"] == true);
+                }
+                let full = format!("{profile}|{key}");
+                core.link.remember_position(&full, record.clone());
+                if v["final"] == true { self.trigger_history("playback-finish"); }
+                let urgent = v["final"].as_bool().unwrap_or(false);
+                let link = core.link.clone();
+                let lan = core.lan.clone();
+                std::thread::spawn(move || {
+                    let _ = link.sync_position(&full, record, urgent, |r| lan.share(r));
+                });
+                return Ok(());
             }
-            if profile == "main" {
-                self.jellyfin
-                    .report(core, &format!("jf-{id}"), p, v["final"] == true);
-            }
-            let full = format!("{profile}|{key}");
-            core.link.remember_position(&full, record.clone());
-            let urgent = v["final"].as_bool().unwrap_or(false);
-            let link = core.link.clone();
-            let lan = core.lan.clone();
-            std::thread::spawn(move || {
-                let _ = link.sync_position(&full, record, urgent, |r| lan.share(r));
-            });
-            return Ok(());
         }
         let mut parts = key.splitn(3, '|');
         let (kind, uid) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -4569,6 +4778,7 @@ impl Api {
         }
         let full = format!("{profile}|{key}");
         core.link.remember_position(&full, record.clone());
+        if v["final"] == true { self.trigger_history("playback-finish"); }
         // A client saves every few seconds while playing. Every account write reaches every signed-in device, so
         // the account gets one at most once a minute, and at once when playback pauses or stops ("final").
         let urgent = v["final"].as_bool().unwrap_or(false);
@@ -5775,7 +5985,7 @@ fn media_files(core: &Core) -> Vec<crate::media::MediaFile> {
         .as_ref()
         .map(|media| media.list_full())
         .unwrap_or_default();
-    files.extend(core.api.jellyfin.files(core));
+    files.extend(core.api.servers.files(core));
     if core.link.in_app() {
         let local_ids: HashSet<_> = files.iter().map(|f| f.id.clone()).collect();
         files.extend(
@@ -5968,7 +6178,7 @@ fn build_owned(files: &[crate::media::MediaFile], probes: &HashMap<String, Value
             let name = g.path.rsplit(['\\', '/']).next().unwrap_or("video.mkv");
             let label = if show { format!("S{} E{}", g.season.unwrap_or(1), g.episode.unwrap_or(0)) } else { name.to_string() };
             json!({ "id": g.id, "label": label, "season": g.season, "episode": g.episode, "name": g.ep_title, "still": g.still, "overview": g.ep_overview,
-                "url": if g.id.starts_with("jf-") { format!("/api/direct?k={}", crate::search::enc(&format!("own:{}", g.id))) } else { format!("/media/{}/{}", g.id, crate::search::enc(name).replace('+', "%20")) }, "mediaKey": format!("own:{}", g.id),
+                "url": if server_prefix(&g.id) { format!("/api/direct?k={}", crate::search::enc(&format!("own:{}", g.id))) } else { format!("/media/{}/{}", g.id, crate::search::enc(name).replace('+', "%20")) }, "mediaKey": format!("own:{}", g.id),
                 "intro": g.intro, "credits": g.credits, "quality": owned_file_quality(g, name, probes), "sourceName": name, "added": g.added })
         }).collect();
         let spare = crate::media::spare(&group);
@@ -6001,7 +6211,7 @@ struct OwnedRevs {
 fn owned_revisions(core: &Core) -> OwnedRevs {
     OwnedRevs {
         local: core.media.as_ref().map(|m| m.revision()).unwrap_or(0),
-        jellyfin: core.api.jellyfin.revision(core),
+        jellyfin: core.api.servers.revision(core),
         remote: if core.link.in_app() {
             core.api.remote_media.revision(core)
         } else {
@@ -6124,7 +6334,11 @@ fn bare(core: &Core) -> Option<bool> {
 
 /// Whether there is anything to watch from but playlists: a Jellyfin, an add-on or a server of its own.
 fn other_sources(core: &Core) -> bool {
-    core.link.synced(|s| s.settings.keys().any(|k| k.starts_with("jellyfinConnection"))) || core.api.addons.has(core) || !core.link.server_records().is_empty()
+    let server = |k: &str| media_servers::Kind::ALL.iter().any(|kind| {
+        let setting = kind.setting();
+        k == setting || k.strip_prefix(setting).is_some_and(|rest| rest.starts_with(':'))
+    });
+    core.link.synced(|s| s.settings.keys().any(|k| server(k))) || core.api.addons.has(core) || !core.link.server_records().is_empty()
 }
 
 fn tmdb(core: &Core, path: &str, query: &str) -> Option<Value> {
@@ -7343,6 +7557,78 @@ mod position_tests {
         assert!(meaningful(&at(30_322, true)) && !meaningful(&at(30_322, false)));
         assert!(!meaningful(&at(12_000, true)) && meaningful(&at(120_000, false)));
     }
+    #[test]
+    fn introdb_is_only_considered_for_playlist_films_never_own_files_or_episodes() {
+        let dir = std::env::temp_dir().join(format!("jasktv-intro-target-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let api = Api::new(dir.join("api"));
+        let login = Login { uid: "one".into(), url: "http://p.example".into(), user: "one".into(), pass: String::new(), agent: String::new(), name: "one".into() };
+        let made = catalogue::Made::new(vec![login]);
+        made.copy(false, 0, "f", 77, 0, 0, "Film");
+        *api.index.write().unwrap() = Some(made.index());
+        assert_eq!(api.intro_target("movie|one|f").map(|t| (t.0, t.1)), Some((false, 77)));
+        assert!(api.intro_target("own:plex-1").is_none(), "own files are never looked up");
+        assert!(api.intro_target("ep|one|7/1").is_none(), "episode numbering is not known to agree with TVDB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingAdapter(Arc<Mutex<Vec<(String, i64, bool)>>>);
+    impl media_servers::ServerAdapter for RecordingAdapter {
+        fn kind(&self) -> media_servers::Kind { media_servers::Kind::Plex }
+        fn refresh(&self, _core: &Core, _conn: &media_servers::Connection) -> Result<media_servers::Catalog, String> { Ok(Default::default()) }
+        fn headers(&self, _core: &Core, _conn: &media_servers::Connection) -> Vec<(String, String)> { Vec::new() }
+        fn stream_url(&self, _core: &Core, _conn: &media_servers::Connection, _item: &str) -> (String, bool) { unreachable!() }
+        fn image_url(&self, _conn: &media_servers::Connection, _id: &str) -> String { unreachable!() }
+        fn report(&self, _core: &Core, _conn: &media_servers::Connection, id: &str, ms: i64, final_: bool) {
+            self.0.lock().unwrap().push((id.to_string(), ms, final_));
+        }
+        fn action(&self, _core: &Core, _action: &str, _body: Option<&[u8]>) -> (u16, Value) { unreachable!() }
+    }
+
+    #[test]
+    fn a_server_file_position_reaches_its_server_and_a_newer_server_position_reaches_positions() {
+        let dir = std::env::temp_dir().join(format!("jasktv-server-position-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = test_core(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        core.api.servers.register(Arc::new(RecordingAdapter(seen.clone())));
+        let key = media_servers::Kind::Plex.setting();
+        core.link.put_record("st", key, json!({ "base": "http://plex.test", "token": "t", "user": "u", "name": "Plex" })).unwrap();
+        let c = media_servers::connections(&core.link, media_servers::Kind::Plex).into_iter().next().unwrap();
+        let catalog = |positions: serde_json::Map<String, Value>| media_servers::Catalog {
+            connection: Some(c.clone()),
+            files: vec![crate::media::MediaFile { id: "plex-id1".into(), path: "Film.mkv".into(), title: Some("Film".into()), kind: "movie".into(), tmdb: Some(7), ..Default::default() }],
+            positions,
+            error: None,
+            refreshed: Some(1),
+        };
+        {
+            let mut held = core.api.servers.catalog.write().unwrap();
+            core.api.servers.install_catalog_locked(&mut held, &c, catalog(Default::default()));
+        }
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        core.api.save_position(&core, &ix, &json!({ "key": "own:plex-id1", "p": 5000, "d": 60000, "final": true })).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [("id1".to_string(), 5000, true)], "the position was not reported to the Plex adapter");
+        let local_t = core.link.synced(|s| s.positions.get("main|own:plex-id1").and_then(|p| p["t"].as_i64())).expect("position kept");
+        let mut newer = serde_json::Map::new();
+        newer.insert("own:plex-id1".into(), json!({ "p": 9000, "d": 60000, "t": local_t + 10_000_000 }));
+        {
+            let mut held = core.api.servers.catalog.write().unwrap();
+            core.api.servers.install_catalog_locked(&mut held, &c, catalog(newer));
+        }
+        assert_eq!(core.api.positions(&core).get("own:plex-id1").unwrap()["p"], 9000, "a newer server position should reach positions");
+        let mut older = serde_json::Map::new();
+        older.insert("own:plex-id1".into(), json!({ "p": 1000, "d": 60000, "t": 1 }));
+        {
+            let mut held = core.api.servers.catalog.write().unwrap();
+            core.api.servers.install_catalog_locked(&mut held, &c, catalog(older));
+        }
+        assert_eq!(core.api.positions(&core).get("own:plex-id1").unwrap()["p"], 5000, "an older server position must not replace the local one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 
 #[cfg(test)]

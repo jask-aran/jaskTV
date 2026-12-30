@@ -22,7 +22,11 @@ const KINDS={
  m3u:["M3U",[["url","Playlist link","url"]]],
  stalker:["Stalker",[["url","Portal address","url"],["macAddress","MAC address","text"]]],
  addon:["Stremio",[["address","Add-on link","url"]]],
- jellyfin:["Jellyfin",[["address","Server address","url"],["username","Username","text"],["password","Password","password"]]]};
+ jellyfin:["Jellyfin",[["address","Server address","url"],["username","Username","text"],["password","Password","password"]]],
+ emby:["Emby",[["address","Server address","url"],["username","Username","text"],["password","Password","password"]]],
+ silo:["Silo",[["address","Server address","url"],["username","Username # profile","text"],["password","Password # PIN","password"]]],
+ plex:["Plex",[["address","Server address","url"],["token","Plex token","password"]]],
+ mdblist:["MDBList",[["key","MDBList API key","password"]]]};
 let kind=KINDS[location.hash.slice(1)]?location.hash.slice(1):"xtream";const $=i=>document.getElementById(i);
 function draw(){
  $("tabs").replaceChildren(...Object.entries(KINDS).map(([k,[n]])=>{const b=document.createElement("button");b.type="button";b.textContent=n;b.setAttribute("aria-pressed",k===kind);b.onclick=()=>{kind=k;$("said").textContent="";draw()};return b}));

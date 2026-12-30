@@ -2156,6 +2156,10 @@ impl Core {
                 self.api.jellyfin_image(self, request, id, kind);
                 return;
             }
+            (["img", "servers", _server, id, kind], true) => {
+                self.api.server_image(self, request, id, kind);
+                return;
+            }
             (["img", "drawn", name], true) => match jasktv_engine::live::events::drawn(name) {
                 Some(png) => Response::from_data(png).with_header(header("Content-Type", "image/png")).with_header(header("Cache-Control", "max-age=86400")),
                 None => Response::from_string("not found").with_status_code(404),
@@ -3200,6 +3204,7 @@ fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> Str
         vec![
             ("tmdbKey", "TMDB key", secret("tmdbKey")),
             ("omdbKey", "OMDb key", secret("omdbKey")),
+            ("mdblistKey", "MDBList key", secret("mdblistKey")),
             (
                 "prowlarrUrl",
                 "Prowlarr",
@@ -3837,11 +3842,13 @@ fn live(core: Arc<Core>) {
                                 core.link.catch_up_now();
                             }
                             run_commands(&core);
+                            crate::integrations::trigger(&core, "account-sync");
                         } else if text.contains("\"t\":\"hello\"") {
                             // (Re)connected: catch up on whatever was missed while away.
                             core.link.catch_up_now();
                             run_commands(&core);
                             core.link.refresh_asks();
+                            crate::integrations::trigger(&core, "account-sync");
                         } else if text.contains("\"t\":\"asks\"") {
                             core.link.refresh_asks();
                         } else if text.contains("\"t\":\"presence\"") {
