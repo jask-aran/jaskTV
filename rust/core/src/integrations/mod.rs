@@ -25,7 +25,7 @@ pub(crate) fn provide(service: Service, open: Opener) {
 /// Start the one-shot history sync worker when at least one service has a connection. No connection means no scan
 /// beyond the settings map and no thread; nothing is pulled, refreshed or pushed without a connected profile.
 pub(crate) fn trigger(core: &Arc<Core>, why: &str) {
-    let store: Arc<dyn state::Store> = Arc::new(state::LinkStore::new(core.clone()));
+    let store: Arc<dyn state::Store> = Arc::new(state::LinkStore::new(core));
     let c = core.clone();
     let open: Arc<dyn Fn(Service, &str) -> Option<Box<dyn HistoryService>> + Send + Sync> = Arc::new(move |service, profile| {
         let f = OPENERS
@@ -152,6 +152,19 @@ fn keep_newest(into: &mut BTreeMap<String, Play>, play: Play) {
     }
 }
 
+/// Confirmed removals in `sent` are tombstones: `<identity>|<watched_at_ms>|remove`. Only remote watches at or before
+/// that time are hidden; a later watch elsewhere is a new watch, not something to delete again.
+fn tombstone_map(sent: &BTreeSet<String>) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for key in sent {
+        let Some(rest) = key.strip_suffix("|remove") else { continue };
+        let Some((id, at)) = rest.rsplit_once('|') else { continue };
+        let Ok(at) = at.parse::<i64>() else { continue };
+        out.entry(id.to_string()).and_modify(|t| if at > *t { *t = at }).or_insert(at);
+    }
+    out
+}
+
 /// Union local and remote watched state, without deleting local watched because a service lacks it. Remote plays are
 /// queued for pushing only when their token is not in `sent` and they are newer than the service's last watch of that
 /// identity. Absence from local is never a removal unless its identity is in `confirmed`.
@@ -167,13 +180,15 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     for p in &local {
         keep_newest(&mut union, p.clone());
     }
+    let tombstones = tombstone_map(sent);
     let mut remove: BTreeMap<String, Play> = BTreeMap::new();
     for (id, p) in &remote_latest {
         if confirmed.contains(id) && !local_ids.contains(id) {
-            // A tombstone already sent is kept as a mark so a stale remote copy doesn't come back or get removed twice.
-            if !sent.contains(&format!("{}|remove", p.key())) && !sent.contains(id) {
+            if tombstones.get(id).is_none_or(|t| *t < p.at_ms) {
                 remove.insert(id.clone(), p.clone());
             }
+        } else if tombstones.get(id).is_some_and(|t| *t >= p.at_ms) {
+            // A remote copy at or before a confirmed removal is stale and stays hidden, not removed again.
         } else {
             keep_newest(&mut union, p.clone());
         }
@@ -186,6 +201,9 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     for p in local_sorted {
         let token = p.key();
         if sent.contains(&token) || !seen.insert(token.clone()) {
+            continue;
+        }
+        if tombstones.get(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
             continue;
         }
         let last = remote_latest.get(&p.identity()).map_or(-1, |r| r.at_ms);
@@ -254,5 +272,15 @@ mod tests {
         assert!(second.push.is_empty());
         let caught_up = Pull { plays: vec![film(1, 100)], cursor: None };
         assert!(reconcile(&local, &caught_up, &BTreeSet::new(), &BTreeSet::new()).push.is_empty());
+    }
+
+    #[test]
+    fn a_tombstone_hides_only_older_remote_watches_and_never_another_removal() {
+        let sent: BTreeSet<String> = [format!("{}|remove", film(4, 400).key())].into();
+        let stale = reconcile(&[], &Pull { plays: vec![film(4, 400)], cursor: None }, &sent, &BTreeSet::new());
+        assert!(stale.union.is_empty() && stale.remove.is_empty());
+        let newer = reconcile(&[], &Pull { plays: vec![film(4, 900)], cursor: None }, &sent, &BTreeSet::new());
+        assert_eq!(newer.union, vec![film(4, 900)]);
+        assert!(newer.remove.is_empty(), "a later watch elsewhere is not removed without asking");
     }
 }

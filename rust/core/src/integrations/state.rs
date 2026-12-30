@@ -3,6 +3,7 @@
 //! after the service acknowledged them or a later pull already contains them.
 
 use super::{reconcile, Ack, HistoryService, Play, Pull, Service};
+use crate::link::Link;
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -81,7 +82,7 @@ pub(crate) trait Store: Send + Sync {
     fn shared(&self, coll: &str, key: &str) -> Option<Value>;
     fn put_shared(&self, coll: &str, key: &str, value: Value) -> Result<(), String>;
     fn wp_for(&self, profile: &str) -> Vec<(String, Value)>;
-    fn put_watched(&self, profile: &str, play: &Play) -> Result<(), String>;
+    fn put_watched(&self, profile: &str, plays: &[Play]) -> Result<(), String>;
     fn now(&self) -> i64;
     fn device(&self) -> String;
     fn rank(&self) -> i64;
@@ -92,12 +93,17 @@ pub(crate) trait Store: Send + Sync {
 /// Core's link as the worker's store: "st" records for connections/state/cursors, "lease" for the owner, "wp" for
 /// the union. Reads never wait for the account; writes keep working offline through Link's pending records.
 pub(crate) struct LinkStore {
-    core: Arc<Core>,
+    link: Arc<Link>,
 }
 
 impl LinkStore {
-    pub(crate) fn new(core: Arc<Core>) -> Self {
-        LinkStore { core }
+    pub(crate) fn new(core: &Arc<Core>) -> Self {
+        LinkStore { link: core.link.clone() }
+    }
+
+    #[cfg(test)]
+    fn from_link(link: Arc<Link>) -> Self {
+        LinkStore { link }
     }
 }
 
@@ -111,63 +117,73 @@ fn wp_key(play: &Play) -> String {
 
 impl Store for LinkStore {
     fn setting(&self, key: &str) -> Option<Value> {
-        self.core.link.synced(|s| s.settings.get(key).cloned())
+        self.link.synced(|s| s.settings.get(key).cloned())
     }
 
     fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)> {
-        self.core.link.synced(|s| {
+        self.link.synced(|s| {
             s.settings.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
         })
     }
 
     fn put_setting(&self, key: &str, value: Value) -> Result<(), String> {
-        self.core.link.put_record("st", key, value)
+        self.link.put_record("st", key, value)
     }
 
     fn remove_setting(&self, key: &str) -> Result<(), String> {
-        self.core.link.remove_and_share("st", key, |_| {})
+        self.link.remove_and_share("st", key, |_| {})
     }
 
     fn shared(&self, coll: &str, key: &str) -> Option<Value> {
-        self.core.link.shared(coll, key)
+        self.link.shared(coll, key)
     }
 
     fn put_shared(&self, coll: &str, key: &str, value: Value) -> Result<(), String> {
-        self.core.link.put_record(coll, key, value)?;
+        self.link.put_record(coll, key, value)?;
         // Two devices may claim at once; read back which write won before acting as owner.
+        if coll == "lease" && self.link.catch_up_now() {
+            return Ok(());
+        }
         if coll == "lease" {
-            self.core.link.catch_up_now();
+            return Err("couldn't read the lease back".into());
         }
         Ok(())
     }
 
     fn wp_for(&self, profile: &str) -> Vec<(String, Value)> {
         let prefix = format!("{profile}|");
-        self.core.link.synced(|s| {
+        self.link.synced(|s| {
             s.positions.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect()
         })
     }
 
-    fn put_watched(&self, profile: &str, play: &Play) -> Result<(), String> {
-        let full = format!("{profile}|{}", wp_key(play));
-        if self.core.link.synced(|s| s.positions.get(&full).and_then(|p| p["t"].as_i64()).unwrap_or(0) >= play.at_ms) {
+    fn put_watched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
+        let batch: Vec<(String, Value)> = plays.iter().filter_map(|play| {
+            let full = format!("{profile}|{}", wp_key(play));
+            if self.link.synced(|s| s.positions.get(&full).and_then(|p| p["t"].as_i64()).unwrap_or(0) >= play.at_ms) {
+                return None;
+            }
+            Some((full, json!({ "p": 1, "d": 1, "t": play.at_ms })))
+        }).collect();
+        if batch.is_empty() {
             return Ok(());
         }
-        self.core.link.put_record("wp", &full, json!({ "p": 1, "d": 1, "t": play.at_ms }))
+        self.link.put_positions(batch, |_| {});
+        Ok(())
     }
 
     fn now(&self) -> i64 {
-        self.core.link.server_now()
+        self.link.server_now()
     }
 
     fn device(&self) -> String {
-        self.core.link.identity().map(|(id, _)| id).unwrap_or_else(|| "local".into())
+        self.link.identity().map(|(id, _)| id).unwrap_or_else(|| "local".into())
     }
 
     fn rank(&self) -> i64 {
-        if self.core.link.role() == "helper" {
+        if self.link.role() == "helper" {
             1
-        } else if self.core.link.in_app() {
+        } else if self.link.in_app() {
             2
         } else {
             3
@@ -175,11 +191,11 @@ impl Store for LinkStore {
     }
 
     fn account(&self) -> bool {
-        self.core.link.has_account()
+        self.link.has_account()
     }
 
     fn profile_exists(&self, profile: &str) -> bool {
-        profile == "main" || self.core.link.profile() == profile || self.core.link.shared("pr", profile).is_some()
+        profile == "main" || self.link.profile() == profile || self.link.shared("pr", profile).is_some()
     }
 }
 
@@ -364,12 +380,32 @@ fn active_jobs(store: &dyn Store) -> Vec<(Service, String)> {
     jobs
 }
 
-fn tombstoned(sent: &BTreeSet<String>) -> BTreeSet<String> {
-    sent.iter().filter_map(|k| {
-        let rest = k.strip_suffix("|remove")?;
-        let (id, _) = rest.rsplit_once('|')?;
-        Some(id.to_string())
-    }).collect()
+fn sent_mark(key: &str) -> Option<(String, i64, bool)> {
+    let (rest, remove) = match key.strip_suffix("|remove") {
+        Some(rest) => (rest, true),
+        None => (key, false),
+    };
+    let (id, at) = rest.rsplit_once('|')?;
+    Some((id.to_string(), at.parse().ok()?, remove))
+}
+
+/// Keep one newest mark per title (a tombstone wins a tie with a watch at the same time), so one st record doesn't
+/// grow with every play ever synced.
+fn prune_sent(sent: &mut BTreeMap<String, bool>) {
+    let mut best: BTreeMap<String, (i64, bool, String)> = BTreeMap::new();
+    let mut keep = BTreeSet::new();
+    for key in sent.keys() {
+        let Some((id, at, remove)) = sent_mark(key) else {
+            keep.insert(key.clone());
+            continue;
+        };
+        let replace = best.get(&id).is_none_or(|(old_at, old_remove, _)| (at, remove) > (*old_at, *old_remove));
+        if replace {
+            best.insert(id, (at, remove, key.clone()));
+        }
+    }
+    keep.extend(best.into_values().map(|(_, _, key)| key));
+    sent.retain(|key, _| keep.contains(key));
 }
 
 fn commit(
@@ -379,7 +415,6 @@ fn commit(
     done: &BTreeSet<String>,
     removed: &[Play],
     cursor: Option<Value>,
-    all_remote_ids: &BTreeSet<String>,
 ) -> Result<(), String> {
     let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = read_state(store, service, profile);
@@ -390,14 +425,14 @@ fn commit(
     for play in removed {
         state.sent.insert(format!("{}|remove", play.key()), true);
     }
+    prune_sent(&mut state.sent);
     let held = state.sent.clone();
     state.pending.retain(|p| {
         if !p.remove {
             let key = p.key();
             return !done.contains(&key) && !held.contains_key(&key);
         }
-        let gone = removed_ids.contains(&p.id) || (p.confirm && !all_remote_ids.contains(&p.id));
-        !gone
+        !removed_ids.contains(&p.id)
     });
     if let Some(cursor) = cursor {
         state.cursor = Some(cursor);
@@ -439,18 +474,28 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     };
     let local = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
-    let mut confirmed: BTreeSet<String> = tombstoned(&sent);
+    let mut confirmed: BTreeSet<String> = BTreeSet::new();
     for p in &state.pending {
         if p.remove && p.confirm {
             confirmed.insert(p.id.clone());
         }
     }
     let plan = reconcile(&local, &pulled, &sent, &confirmed);
-    for play in &plan.union {
+    let mut remove = plan.remove.clone();
+    for p in &state.pending {
+        if p.remove && p.confirm {
+            let play = p.play();
+            let already = sent.contains(&format!("{}|remove", play.key())) || remove.iter().any(|r| r.identity() == p.id);
+            if !already {
+                remove.push(play);
+            }
+        }
+    }
+    if !plan.union.is_empty() {
         if read_connection(store, service, profile).is_none() {
             return Ok(());
         }
-        store.put_watched(profile, play)?;
+        store.put_watched(profile, &plan.union)?;
     }
     let mut cursor = pulled.cursor.clone();
     if !plan.push.is_empty() {
@@ -469,11 +514,11 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
             }
         }
     }
-    if !plan.remove.is_empty() {
+    if !remove.is_empty() {
         if !lease_valid(store, service, profile) {
             return Err("another device took over the sync".into());
         }
-        match svc.remove(profile, &plan.remove) {
+        match svc.remove(profile, &remove) {
             Ok(Ack { cursor: c }) => {
                 if c.is_some() {
                     cursor = c;
@@ -491,16 +536,13 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     if !lease_valid(store, service, profile) {
         return Err("another device took over the sync".into());
     }
-    let remote_keys: BTreeSet<String> = pulled.plays.iter().map(Play::key).collect();
-    let all_remote_ids: BTreeSet<String> = pulled.plays.iter().map(Play::identity).collect();
-    let mut done: BTreeSet<String> = plan.push.iter().map(Play::key).collect();
-    for play in &local {
-        let key = play.key();
-        if remote_keys.contains(&key) {
-            done.insert(key);
-        }
-    }
-    commit(store, service, profile, &done, &plan.remove, cursor, &all_remote_ids)
+    let done: BTreeSet<String> = plan
+        .push
+        .iter()
+        .chain(pulled.plays.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
+        .map(Play::key)
+        .collect();
+    commit(store, service, profile, &done, &remove, cursor)
 }
 
 /// Queue a local play (or a removal, confirmed only after the person said yes) without any network call except the
@@ -508,6 +550,9 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
 pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &Play, remove: bool, confirm: bool) -> Result<(), String> {
     if play.tmdb <= 0 || play.at_ms < 0 {
         return Err("invalid play".into());
+    }
+    if read_connection(store, service, profile).is_none() {
+        return Ok(());
     }
     let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = read_state(store, service, profile);
@@ -605,16 +650,17 @@ pub(crate) fn trigger_on(
 
 /// The public state functions J9's routes can use without the trait: queue an event and forget a profile.
 pub(crate) fn enqueue(core: &Arc<Core>, service: Service, profile: &str, play: &Play, remove: bool, confirm: bool) -> Result<(), String> {
-    let store = LinkStore::new(core.clone());
+    let store = LinkStore::new(core);
+    let before = read_connection(&store, service, profile).is_some();
     let result = queue(&store, service, profile, play, remove, confirm);
-    if result.is_ok() {
+    if result.is_ok() && before {
         super::trigger(core, "queue");
     }
     result
 }
 
 pub(crate) fn forget(core: &Arc<Core>, profile: &str) -> Result<(), String> {
-    forget_profile(&LinkStore::new(core.clone()), profile)
+    forget_profile(&LinkStore::new(core), profile)
 }
 
 #[cfg(test)]
@@ -696,13 +742,15 @@ mod tests {
             self.0.lock().unwrap().positions.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect()
         }
 
-        fn put_watched(&self, profile: &str, play: &Play) -> Result<(), String> {
+        fn put_watched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
             let mut d = self.0.lock().unwrap();
-            let key = format!("{profile}|{}", wp_key(play));
-            if d.positions.get(&key).and_then(|p| p["t"].as_i64()).unwrap_or(0) >= play.at_ms {
-                return Ok(());
+            for play in plays {
+                let key = format!("{profile}|{}", wp_key(play));
+                if d.positions.get(&key).and_then(|p| p["t"].as_i64()).unwrap_or(0) >= play.at_ms {
+                    continue;
+                }
+                d.positions.insert(key, json!({ "p": 1, "d": 1, "t": play.at_ms }));
             }
-            d.positions.insert(key, json!({ "p": 1, "d": 1, "t": play.at_ms }));
             Ok(())
         }
 
@@ -762,7 +810,8 @@ mod tests {
                 let mut d = self.memory.0.lock().unwrap();
                 let key = Service::Trakt.lease_key("main");
                 d.now += 10 * LEASE_MS;
-                d.shared.insert(("lease".into(), key), json!({ "holder": "device-b", "rank": 3, "until": d.now + LEASE_MS }));
+                let until = d.now + LEASE_MS;
+                d.shared.insert(("lease".into(), key), json!({ "holder": "device-b", "rank": 3, "until": until }));
             }
             Ok(Pull { plays: self.remote.lock().unwrap().clone(), cursor: Some(json!("c2")) })
         }
@@ -888,6 +937,123 @@ mod tests {
         assert_eq!(fake.push_count(), 0);
         assert_eq!(memory.state(Service::Trakt, "main").pending.len(), 1);
         assert_eq!(memory.wp_for("main")[0].0, "movie|tmdb|5", "the union kept the remote watch");
+    }
+
+    #[test]
+    fn a_pulled_play_is_marked_sent_so_an_empty_delta_does_not_push_it_back() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(2, 200)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert!(memory.state(Service::Trakt, "main").sent.contains_key(&film(2, 200).key()));
+        assert_eq!(fake.push_count(), 0);
+        *fake.remote.lock().unwrap() = Vec::new(); // the next delta has nothing new
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the imported play must not be pushed back");
+    }
+
+    #[test]
+    fn a_confirmed_removal_is_sent_even_when_the_delta_pull_no_longer_has_it() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap(); // saves a cursor
+        queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.removes.lock().unwrap().len(), 1);
+        assert_eq!(fake.removes.lock().unwrap()[0], vec![film(4, 400)]);
+        assert!(memory.state(Service::Trakt, "main").pending.is_empty());
+    }
+
+    #[test]
+    fn a_later_watch_elsewhere_is_not_deleted_by_an_old_tombstone() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(4, 400)];
+        queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        *fake.remote.lock().unwrap() = vec![film(4, 900)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.removes.lock().unwrap().len(), 1, "only the confirmed removal was sent");
+        assert_eq!(memory.wp_for("main")[0].1["t"], json!(900), "the later watch joins local watched state");
+    }
+
+    #[test]
+    fn sent_marks_keep_only_the_newest_per_title() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        queue(&memory, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        queue(&memory, Service::Trakt, "main", &film(1, 200), false, false).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let sent = memory.state(Service::Trakt, "main").sent;
+        assert_eq!(sent.keys().cloned().collect::<Vec<_>>(), vec![film(1, 200).key()]);
+    }
+
+    #[test]
+    fn queueing_for_a_disconnected_profile_writes_no_state() {
+        let memory = Memory::new(false);
+        queue(&memory, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        assert!(memory.setting(&Service::Trakt.state_key("main")).is_none());
+    }
+
+    #[test]
+    fn pulled_positions_are_written_through_a_real_account_backed_link() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let sent: Value = serde_json::from_slice(&body).unwrap();
+            let accepted: Vec<Value> = sent["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, r)| json!({ "id": r["id"], "seq": i + 1 }))
+                .collect();
+            let reply = json!({ "seq": 1, "accepted": accepted, "stale": [], "rejected": [], "now": crate::link::now_ms() }).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            let _ = tell.send(sent);
+        });
+        let dir = std::env::temp_dir().join(format!("jasktv-sync-link-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = [7u8; 32];
+        let saved = json!({
+            "access_secret": "secret", "server": url.clone(), "token": "t", "device_id": "id",
+            "email": "e@example.invalid", "account_key": jasktv_engine::crypto::key_to_text(&key),
+            "record_rev": 0, "tag": "12345678", "paired_clients": [], "paired_mesh_key": null,
+            "pair_epoch": 0, "left": [], "ended_at": null
+        });
+        let path = dir.join("state.json");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let link = Link::load(path, &url, 7000, "full", vec![]);
+        assert!(link.has_account());
+        let store = LinkStore::from_link(link.clone());
+        let play = film(2, 200);
+        store.put_watched("main", &[play.clone(), film(3, 300)]).unwrap();
+        assert_eq!(store.wp_for("main").len(), 2, "written locally at once");
+        assert!(link.synced(|s| s.positions.contains_key("main|movie|tmdb|2") && s.positions.contains_key("main|movie|tmdb|3")));
+        let sent = got.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(sent["records"].as_array().unwrap().len(), 2, "both records reached the account in one batch");
     }
 
     #[test]
