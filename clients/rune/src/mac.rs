@@ -212,6 +212,8 @@ struct Shared {
     waker: Option<Waker>,
     frames: AtomicU64,
     opened: Instant,
+    /// A live stream that has only shown one flat colour since it opened, for long enough to say so.
+    black: AtomicBool,
 }
 
 impl Shared {
@@ -298,6 +300,7 @@ fn new_shared(quit: Arc<AtomicBool>, start: f64, volume: f32, waker: Option<Wake
         waker,
         frames: AtomicU64::new(0),
         opened: Instant::now(),
+        black: AtomicBool::new(false),
     })
 }
 
@@ -444,7 +447,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     // The picture thread.
     let drawer = {
         let (s, signal, surface, render) = (s.clone(), signal.clone(), surface, render as usize);
-        std::thread::Builder::new().name("mpv-draw".into()).spawn(move || draw(&s, &signal, &surface, render as *mut MpvRender)).ok()
+        std::thread::Builder::new().name("mpv-draw".into()).spawn(move || draw(&s, &signal, &surface, render as *mut MpvRender, live)).ok()
     };
 
     // This thread: events and the numbers the UI reads, until the player is closed.
@@ -653,8 +656,48 @@ fn read_tracks(h: H) -> Vec<Track> {
     out
 }
 
+/// Whether a picture is one flat colour, looked at 64x36 across: a channel can be "on" and send black, picture after picture.
+fn one_colour(bytes: &[u8], w: u32, h: u32) -> Option<bool> {
+    let (w, h) = (w as usize, h as usize);
+    if w < 64 || h < 36 || bytes.len() < w * h * 4 { return None; }
+    let (mut sum, mut squares) = (0.0, 0.0);
+    for y in 0..36 {
+        let row = &bytes[(2 * y + 1) * h / 72 * w * 4..];
+        for x in 0..64 {
+            let at = (2 * x + 1) * w / 128 * 4;
+            let (r, g, b) = (f64::from(row[at]), f64::from(row[at + 1]), f64::from(row[at + 2]));
+            let v = 0.299 * r + 0.587 * g + 0.114 * b;
+            sum += v;
+            squares += v * v;
+        }
+    }
+    let n = 64.0 * 36.0;
+    let mean = sum / n;
+    Some(squares / n - mean * mean < 4.0)
+}
+
+/// A live stream's first pictures are looked at, one a second: a picture settles it, five of one colour are black.
+#[derive(Default)]
+struct BlackWatch { next: Option<Instant>, seen: u8, missed: u8, settled: bool }
+
+impl BlackWatch {
+    /// Looks at a picture if one is due; true once the stream is known to be black.
+    fn look(&mut self, now: Instant, bytes: &[u8], w: u32, h: u32) -> bool {
+        if self.settled { return false; }
+        if self.next.is_some_and(|at| now < at) { return false; }
+        self.next = Some(now + Duration::from_secs(1));
+        match one_colour(bytes, w, h) {
+            Some(false) => self.settled = true,
+            Some(true) => { self.seen += 1; if self.seen >= 5 { self.settled = true; return true; } }
+            None => { self.missed += 1; if self.missed >= 5 { self.settled = true; } }
+        }
+        false
+    }
+}
+
 /// Draws each picture mpv has for us and gives it to Rune: at the video's own size, within 1920x1080.
-fn draw(s: &Shared, signal: &(Mutex<bool>, Condvar), surface: &NativeSurface, render: *mut MpvRender) {
+fn draw(s: &Shared, signal: &(Mutex<bool>, Condvar), surface: &NativeSurface, render: *mut MpvRender, live: bool) {
+    let mut watch = BlackWatch::default();
     let pool = Arc::new(Pool(Mutex::new(Vec::new())));
     let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: rune::image::ColorGamut::Srgb };
     let mut id = 0u64;
@@ -689,6 +732,10 @@ fn draw(s: &Shared, signal: &(Mutex<bool>, Condvar), surface: &NativeSurface, re
         ];
         // SAFETY: `buf` holds w*h*4 bytes, as the size, stride and format say.
         if unsafe { mpv_render_context_render(render, params.as_mut_ptr()) } < 0 { pool.0.lock().unwrap().push(buf); continue; }
+        if live && !s.black.load(Ordering::Relaxed) && watch.look(Instant::now(), &buf, w, h) {
+            s.black.store(true, Ordering::Relaxed);
+            s.wake();
+        }
         id += 1;
         let pushed = surface.push_bytes_with_recycler(ByteFrame::new(w, h, Format::Rgbx, color, [buf, Vec::new()]), id, pool.clone());
         match pushed {
@@ -709,6 +756,7 @@ impl Backend for Mac {
     fn open_timed_out(&self) -> bool { self.loading() && self.shared.opened.elapsed() > Duration::from_secs(120) }
     fn stalled(&self) -> bool { let s = self.shared.snap.lock().unwrap(); s.picture && s.waiting }
     fn ended(&self) -> bool { self.shared.snap.lock().unwrap().ended }
+    fn black(&self) -> bool { self.shared.black.load(Ordering::Relaxed) }
     fn playing(&self) -> bool { let s = self.shared.snap.lock().unwrap(); s.loaded && !s.paused && !s.ended }
     fn going(&self) -> bool { let s = self.shared.snap.lock().unwrap(); !s.paused && !s.ended && s.error.is_none() }
     fn time(&self) -> f64 { self.shared.snap.lock().unwrap().time }
@@ -1044,6 +1092,32 @@ mod tests {
         assert_eq!(applied.get("sub-border-size").map(String::as_str), Some("2.5"));
         let after_shadow = subtitle_props(&How { back: crate::subs::BOX, strength: 2, ..how });
         assert_eq!(prop(&after_shadow, "sub-shadow-offset"), Some("0"), "a box after a shadow has no offset");
+    }
+
+    #[test]
+    fn a_live_stream_that_only_shows_one_flat_colour_is_black() {
+        let (w, h) = (128u32, 72u32);
+        let black = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(one_colour(&black, w, h), Some(true), "black is one colour");
+        let mut varied = black.clone();
+        for (i, b) in varied.iter_mut().enumerate() { *b = (i % 251) as u8; }
+        assert_eq!(one_colour(&varied, w, h), Some(false), "a picture varies");
+        assert_eq!(one_colour(&black, 32, 18), None, "too small to look at");
+
+        let start = Instant::now();
+        let mut watch = BlackWatch::default();
+        assert!(!watch.look(start, &black, w, h), "the first picture is looked at");
+        for i in 1..5 { assert_eq!(watch.look(start + Duration::from_secs(i), &black, w, h), i == 4, "five flat pictures are black"); }
+
+        let mut watch = BlackWatch::default();
+        assert!(!watch.look(start, &varied, w, h));
+        assert!(!watch.look(start + Duration::from_secs(2), &black, w, h), "a picture with something in it settles it");
+        assert!(!watch.look(start + Duration::from_secs(3), &black, w, h));
+
+        let mac = silent_mac(1.0);
+        assert!(!mac.black());
+        mac.shared.black.store(true, Ordering::Relaxed);
+        assert!(mac.black(), "the backend reports what the draw thread found");
     }
 
     // One at a time on one lane, as in the app: the players share that lane's stream (`Lease`).
