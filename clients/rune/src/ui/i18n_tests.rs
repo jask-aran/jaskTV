@@ -55,6 +55,24 @@ fn every_language_reaches_the_settings_screens_in_its_own_words() {
     }
 }
 
+/// A live broadcast that has ended shows its translated line at once, not the internal English marker, on every
+/// layout.
+#[test]
+fn a_finished_live_broadcast_shows_its_translated_line() {
+    let _locale = lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _english = English::guard();
+    install(LanguagePref::De);
+    let rt = crate::ui::downloads::testkit::view(|s| {
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "News".into(), ..Default::default() }, vec![]);
+        let p = s.play.as_mut().expect("a channel was opened");
+        p.error = Some(crate::BROADCAST_ENDED.into());
+        p.retry_at = 1.0;
+    }, crate::ui::view);
+    assert!(says(&rt, "Die Live-Übertragung ist zu Ende."), "the player names the end in German");
+    assert!(!says(&rt, crate::BROADCAST_ENDED), "the marker does not reach the screen");
+}
+
 #[cfg(not(engine))]
 #[test]
 fn subtitle_timing_reaches_the_backend_and_shifts_the_cue_in_every_layout() {

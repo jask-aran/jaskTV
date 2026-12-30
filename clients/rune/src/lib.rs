@@ -8572,22 +8572,18 @@ fn too_busy(why: &str) -> bool { why.contains("5XX") || why.contains("429") }
 fn timed_out(why: &str) -> bool { why.contains(TIMEOUT_ERROR) || why.contains("timed out") }
 
 /// Why a live stream is given up that had a picture and never played, or had played and stopped.
-#[cfg(any(engine, test))]
 const NEVER_PLAYED: &str = "it never began";
-#[cfg(any(engine, test))]
 const STOPPED_COMING: &str = "it stopped coming";
 
-/// A failure reason as people read it: our own markers are translated, engine text stays as it came.
-#[cfg(any(engine, test))]
+/// A failure reason as people read it: our own markers are translated, engine text stays as it came without its
+/// language-free Android prefixes.
 fn why_words(why: &str) -> String {
-    if why == BROADCAST_ENDED {
-        crate::t!("The live broadcast ended.").to_owned()
-    } else if why == NEVER_PLAYED {
-        crate::t!("it never began").to_owned()
-    } else if why == STOPPED_COMING {
-        crate::t!("it stopped coming").to_owned()
-    } else {
-        why.to_owned()
+    let why = plain_why(why);
+    match why.as_str() {
+        BROADCAST_ENDED => crate::t!("The live broadcast ended.").to_owned(),
+        NEVER_PLAYED => crate::t!("it never began").to_owned(),
+        STOPPED_COMING => crate::t!("it stopped coming").to_owned(),
+        _ => why,
     }
 }
 

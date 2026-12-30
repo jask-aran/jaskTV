@@ -9921,7 +9921,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .gap(10.0)
                 .px(24.0)
                 .child(
-                    label(crate::plain_why(e), 15.0, 500.0, white(0.85))
+                    label(crate::why_words(e), 15.0, 500.0, white(0.85))
                         .wrap()
                         .align(Align::Center)
                         .max_w(640.0),
