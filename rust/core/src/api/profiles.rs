@@ -17,11 +17,11 @@ impl Api {
         all.sort_by_key(|(k, v)| (k != "main", v["at"].as_i64().unwrap_or(0), k.clone()));
         json!({ "profiles": all.iter().enumerate().map(|(n, (id, v))| {
             let name = v["name"].as_str().unwrap_or("").trim();
-            json!({ "id": id, "name": if id == "main" && name == UNNAMED { "" } else { name }, "colour": v["c"].as_i64().unwrap_or(n as i64), "active": *id == active })
+            json!({ "id": id, "name": if id == "main" && name == UNNAMED { "" } else { name }, "colour": v["c"].as_i64().unwrap_or(n as i64), "active": *id == active, "subtitles": v["st"] })
         }).collect::<Vec<_>>() })
     }
 
-    /// {use: id}, {remove: id}, or {id, name, colour} to change one; without an id it's a new one, which this device goes to.
+    /// {use: id}, {remove: id}, {id, subtitles} for how they want those to look, or {id, name, colour} to change one; without an id it's a new one, which this device goes to.
     pub(super) fn set_profile(&self, core: &Core, v: &Value) -> Result<Value, String> {
         let known = |id: &str| id == "main" || core.link.shared("pr", id).is_some();
         if let Some(id) = v["use"].as_str() {
@@ -32,6 +32,13 @@ impl Api {
             if core.link.profile() == id { core.link.set_profile("main"); }
             core.link.remove_and_share("pr", id, |_| {})?;
             core.link.forget_profile(id);
+        } else if v["subtitles"].is_object() {
+            // The id is said, not taken from what's active: that may have changed since it was chosen.
+            let id = v["id"].as_str().unwrap_or("main");
+            if !known(id) { return Err("That profile isn\u{2019}t there any more.".into()); }
+            let mut record = core.link.shared("pr", id).unwrap_or_else(|| json!({ "at": now_ms() }));
+            record["st"] = subtitle_look(&v["subtitles"]);
+            core.link.put_record("pr", id, record)?;
         } else {
             let name: String = v["name"].as_str().unwrap_or("").trim().chars().take(24).collect();
             if name.is_empty() { return Err("Give it a name.".into()); }
@@ -48,6 +55,12 @@ impl Api {
         }
         Ok(self.profiles(core))
     }
+}
+
+/// A look of subtitles (the app's `subs::Style`) with nothing else in it: the record goes to every device.
+fn subtitle_look(v: &Value) -> Value {
+    let n = |k: &str| v[k].as_u64().unwrap_or(0).min(9);
+    json!({ "ink": n("ink"), "back": n("back"), "strength": n("strength"), "weight": n("weight"), "own": v["own"] != false })
 }
 
 /// A watchlist record's key without its profile, when it is `profile`'s. The first profile's have none, as before there were
@@ -67,6 +80,13 @@ pub(crate) fn view_of(key: String, profile: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_of_subtitles_has_only_what_belongs_in_it() {
+        let look = json!({ "ink": 1, "back": 3, "strength": 2, "weight": 0, "own": false });
+        assert_eq!(subtitle_look(&look), look);
+        assert_eq!(subtitle_look(&json!({ "ink": -4, "back": "x", "strength": 400, "more": "y" })), json!({ "ink": 0, "back": 0, "strength": 9, "weight": 0, "own": true }));
+    }
 
     #[test]
     fn each_has_its_own_watchlist() {
