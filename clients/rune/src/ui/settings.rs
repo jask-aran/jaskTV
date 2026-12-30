@@ -618,7 +618,7 @@ fn server(s: &State) -> Vec<El> {
     if s.keeps_library() {
         #[allow(unused_mut)]
         let mut first = vec![manage::this_pc_line(s)];
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
         first.push(setting("Share with your TV and phone", Some(&format!("They play {}’s movies and shows, and use it as their server", this_computer(false))), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
         out.push(card(first));
         #[cfg(windows)]
@@ -699,5 +699,15 @@ mod tests {
     fn a_computer_that_keeps_a_library_calls_the_server_page_server() {
         assert_eq!(Page::Server.name(true), "Server");
         assert_eq!(Page::Server.name(false), "Home server", "a phone, TV or website is another device");
+    }
+
+    #[test]
+    fn sharing_with_the_tv_and_phone_can_be_turned_off_and_on_again() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, share: true, ..Default::default() }, None, true, true);
+        s.set_sharing(false);
+        assert!(!s.prefs.share);
+        s.set_sharing(true);
+        assert!(s.prefs.share);
     }
 }

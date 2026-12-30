@@ -4534,11 +4534,12 @@ impl State {
     }
 
     /// Lets the account's other devices use this computer as their server, or no longer.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", feature = "mpv", test))]
     pub fn set_sharing(&mut self, on: bool) {
         self.prefs.share = on;
         self.save_prefs_checked();
         jasktv_core::share(net::shares(on));
+        #[cfg(windows)]
         crate::tray::chose(&self.prefs);
     }
 
