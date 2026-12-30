@@ -76,12 +76,20 @@ mod native {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
 
-    fn agent(whole: std::time::Duration) -> ureq::Agent { ureq::Agent::config_builder().timeout_global(Some(whole)).timeout_connect(Some(std::time::Duration::from_secs(15))).user_agent("zedTV").build().into() }
+    fn agent(whole: std::time::Duration) -> ureq::Agent {
+        // Set already where the app runs its own core (net.rs); a second time does nothing.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        ureq::Agent::config_builder().timeout_global(Some(whole)).timeout_connect(Some(std::time::Duration::from_secs(15))).user_agent("zedTV").build().into()
+    }
 
     pub(super) fn ask(dev: bool) -> Result<Option<Newer>, String> {
+        Ok(pick(&releases()?, FILE.unwrap_or_default(), HERE, dev))
+    }
+
+    pub(super) fn releases() -> Result<serde_json::Value, String> {
         let mut r = agent(std::time::Duration::from_secs(30)).get(FROM).header("Accept", "application/vnd.github+json").call().map_err(|e| e.to_string())?;
         let t = r.body_mut().with_config().limit(8 << 20).read_to_string().map_err(|e| e.to_string())?;
-        Ok(pick(&serde_json::from_str(&t).map_err(|e| e.to_string())?, FILE.unwrap_or_default(), HERE, dev))
+        serde_json::from_str(&t).map_err(|e| e.to_string())
     }
 
     /// Fetches it to a file of the app's own, checked against what GitHub says it is.
@@ -91,7 +99,7 @@ mod native {
         let _ = std::fs::remove_dir_all(&dir);
         let bad = |e: std::io::Error| if e.kind() == std::io::ErrorKind::StorageFull { "There isn’t enough room for it.".to_string() } else { format!("It couldn’t be saved: {e}.") };
         std::fs::create_dir_all(&dir).map_err(bad)?;
-        let path = dir.join(FILE.unwrap_or_default());
+        let path = dir.join(n.url.rsplit('/').next().unwrap_or_default());
         let lost = "The download stopped. Try again.";
         let mut r = agent(std::time::Duration::from_secs(3600)).get(&n.url).call().map_err(|_| lost)?;
         let (mut from, mut to) = (r.body_mut().as_reader(), std::fs::File::create(&path).map_err(bad)?);
@@ -325,9 +333,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The real releases: cargo test … asks_github -- --ignored --nocapture
+    /// The real releases, one fetched and put in place of made-up files: cargo test … from_github -- --ignored --nocapture
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore]
-    fn asks_github() { println!("{:?}", native::ask(true)); }
+    fn from_github() {
+        let all: serde_json::Value = native::releases().unwrap();
+        for f in ["zedTV-android.apk", "zedTV-firetv.apk", "zedTV-mac.zip", "zedTV-windows.zip"] {
+            println!("{f}: release {:?}, dev {:?}", pick(&all, f, "0.0.1", false).map(|n| n.version), pick(&all, f, "0.0.1", true).map(|n| n.version));
+        }
+        let n = pick(&all, "zedTV-windows.zip", "0.0.1", true).unwrap();
+        let mut told = 0;
+        let zip = native::fetch(&n, |_| told += 1).unwrap();
+        println!("fetched {} bytes, told {told} times", std::fs::metadata(&zip).unwrap().len());
+        assert!(native::fetch(&Newer { sha256: "00".into(), ..n.clone() }, |_| {}).unwrap_err().contains("wasn’t used"));
+    }
 }

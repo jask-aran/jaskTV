@@ -41,7 +41,7 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 | Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
 | Windows app, cross-built here | Linux (nix, mingw) | `QUICK=1 tools/rune-win-linux.sh` | `.local/windows/jasktv-rune.exe` + `.dll` |
 | All four apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh 1.1.0-dev.1` (Dev channel) or `1.1.0` (everyone); ask first | a public release, which installed apps offer |
-| Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh`; to offer it on the site, copy the zip to `.local/site-get/` | `.local/mac-linux/zedTV-mac.zip` |
+| Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh` | `.local/mac-linux/zedTV-mac.zip` |
 | Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
 | Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |
 | Running, photographing or measuring the Windows app | **Windows** | `tools/dev/{looks,go,lay,relaunch}.sh` | |

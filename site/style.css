@@ -100,8 +100,8 @@ main > :not(.hero), footer { width: 100%; max-width: min(calc(var(--max) - 2 * v
 h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06; letter-spacing: -.035em; color: var(--soft); } h1 b { display: block; font-weight: inherit; color: var(--ink); }
 .words nav { display: flex; gap: 22px; } .words nav a { color: var(--soft); text-decoration: none; } .words nav a:hover { color: var(--ink); }
 .words .ways { margin-top: 28px; gap: 10px; } .words .button { font-size: clamp(17px, 5.200cqw, 21px); padding-inline: clamp(16px, 5.200cqw, 24px); } .words .button svg { width: 16px; height: 16px; margin: 0 9px -1px -4px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
-.runs { display: flex; align-items: center; gap: clamp(9px, 3.400cqw, 17px); margin-top: 26px; font-size: 15px; color: var(--soft); } .runs a { display: block; margin: -8px; padding: 8px; color: color-mix(in oklab, var(--ink) 82%, transparent); } .runs a:hover { color: var(--ink); } .runs svg { display: block; width: 23px; height: 23px; fill: currentColor; } .runs .wide { width: 34px; height: 19px; } .runs .soon .wide { width: 26px; } .runs .less { width: 18px; }
-.runs .soon a { color: color-mix(in oklab, var(--ink) 38%, transparent); } .runs .soon a:hover { color: var(--ink); } .runs .soon:last-child { margin-left: -5px; }
+.runs { --s: 22px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 26px; } .runs a { display: block; margin: -8px; padding: 8px; color: color-mix(in oklab, var(--ink) 82%, transparent); } .runs a:hover { color: var(--ink); } .runs svg, .apps svg { display: block; width: calc(var(--s) * var(--w)); height: calc(var(--s) * var(--h)); fill: currentColor; }
+p.soon { margin-top: 22px; font-size: 15px; color: var(--soft); } .runs.soon { --s: 19px; margin-top: 12px; } .runs.soon a { color: color-mix(in oklab, var(--ink) 48%, transparent); } .runs.soon a:hover { color: var(--ink); }
 /* What's going on, over the screen whose turn it is to say it, after the button that stops it all. */
 .say { position: absolute; z-index: 2; left: var(--edge); right: 24px; top: 37px; display: grid; grid-template-columns: auto 1fr; column-gap: 13px; font-size: calc(var(--text) * 1.12); line-height: 1.2; text-wrap: balance; white-space: pre-line; --in: .25s; } .say.on { --in: .6s; }
 /* The words, the button and the bar come and go as one. */
@@ -182,8 +182,8 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .get { padding: clamp(56px, 6vw, 110px) var(--inset) var(--inset); }
 .get h2 { margin-top: 38px; font-size: clamp(34px, 2.6vw, 48px); line-height: 1.06; letter-spacing: -.035em; } .get .ways { margin: 44px 0 40px; } .get .ways svg { width: 20px; height: 20px; margin: 0 10px -3px -4px; fill: currentColor; }
 /* What it runs on. The one that was asked for at the top is lit (`#get-…`). */
-.apps { display: grid; grid-template-columns: repeat(6, 1fr); gap: 40px 24px; margin-top: 48px; } .apps li { display: grid; justify-items: start; align-content: start; scroll-margin-top: 60vh; padding-top: 22px; border-top: 1px solid rgb(255 255 255 / .14); }
-.apps svg { width: 34px; height: 34px; margin-bottom: 20px; fill: currentColor; } .apps .wide { width: 58px; } .apps .soon .wide { width: 46px; } .apps .less { width: 28px; } .apps .button { margin-top: 18px; font-size: 17px; padding: 8px 18px 9px; } .apps .soon > :not(p) { opacity: .5; } .apps li:target { border-color: var(--ink); } .apps li:target > * { opacity: 1; }
+.apps { display: grid; --s: 32px; grid-template-columns: repeat(5, 1fr); gap: 40px 24px; margin-top: 48px; } .apps li { display: grid; justify-items: start; align-content: start; scroll-margin-top: 60vh; padding-top: 22px; border-top: 1px solid rgb(255 255 255 / .14); }
+.apps svg { margin: 0 0 20px; align-self: center; } .apps li { grid-template-rows: 40px; } .apps .button { margin-top: 18px; font-size: 17px; padding: 8px 18px 9px; } .apps .soon > :not(p) { opacity: .5; } .apps li:target { border-color: var(--ink); } .apps li:target > * { opacity: 1; }
 .get p { max-width: 62ch; font-size: 15px; line-height: 21px; color: var(--soft); } .get p + p { margin-top: 8px; }
 footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; color: var(--soft); max-width: 120ch; }
 

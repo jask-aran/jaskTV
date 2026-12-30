@@ -1,10 +1,10 @@
 # zedTV
 
+**[Try it in your browser at zedtv.jask-aran.com](https://zedtv.jask-aran.com)**
+
 Your movies, shows and live channels in one app, on your computer, phone and TV.
 
 ![zedTV on a TV, a laptop and a phone](.github/zedtv.webp)
-
-**[Try it in your browser, or download it, at zedtv.jask-aran.com](https://zedtv.jask-aran.com)**
 
 - **One library.** Your playlists, Stremio add-ons, Jellyfin and your own folders, side by side. One search finds it wherever it is.
 - **Live TV and sport.** A guide, your teams' games first, and the channels showing each one.
@@ -18,6 +18,23 @@ zedTV comes with no movies or channels of its own: you bring yours.
 **[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Android](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android.apk)** · **[Fire TV and Android TV](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk)** · [All versions](https://github.com/jask-aran/jaskTV/releases)
 
 On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
+
+## Where it runs
+
+| | zedTV | Tuvora | Nuvio | Stremio | Jellyfin | Plex |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Android phone** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Android / Google TV** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Fire TV (Fire OS)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Windows** | ✅ | ✅ | 🟡 Beta | ✅ | 🟡 Pre-release | ✅ |
+| **macOS** | ✅ | ✅ | 🟡 Beta | ✅ | 🟡 Pre-release | ✅ |
+| **iPhone / iPad** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | 🟡 Sideload | ✅ | ✅ |
+| **Apple TV** | 🟡 Soon | 🟡 TestFlight | ❌ | 🟡 Sideload | 🟡 Beta | ✅ |
+| **Linux** | 🟡 Soon | 🟡 Beta | 🟡 Beta | ✅ | ✅ | ✅ |
+| **Samsung / LG TVs** | 🟡 Soon | ❌ | 🟡 Installer | ✅ | ✅ | ✅ |
+| **Roku / consoles** | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+
+As of December 2026.
 
 ## Build it
 

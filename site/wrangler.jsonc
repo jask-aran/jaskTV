@@ -8,7 +8,7 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "main": "server/index.js",
-  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/get/*", "/site/demo/clips/*", "/site/app/app_bg.wasm"] },
+  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*", "/site/app/app_bg.wasm"] },
   "routes": [
     { "pattern": "zedtv.jask-aran.com/", "zone_name": "jask-aran.com" },
     { "pattern": "zedtv.jask-aran.com/app", "zone_name": "jask-aran.com" },

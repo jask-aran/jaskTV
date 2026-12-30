@@ -38,6 +38,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/jasktv.ico");
     // Windows' newer heap, for programs that ask: the older one keeps what was freed in the gaps between what wasn't.
     winresource::WindowsResource::new().set_icon("assets/jasktv.ico")
+        // What Task Manager, the list of what starts with Windows and its warnings call it.
+        .set("ProductName", "zedTV").set("FileDescription", "zedTV").set("InternalName", "zedTV").set("OriginalFilename", "zedTV.exe").set("CompanyName", "zedTV")
         .set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
