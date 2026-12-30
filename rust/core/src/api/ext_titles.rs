@@ -27,6 +27,23 @@ const FILE: &str = "ext-titles.json";
 /// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
 static REMEMBER: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    static XP_VALUE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_xp_clones(reset: bool) -> usize {
+    XP_VALUE_CLONES.with(|c| if reset { c.replace(0) } else { c.get() })
+}
+
+/// Copies one synced xp value when it is the answer; unrelated rows are checked in place, not cloned.
+fn xp_value(v: &Value) -> Value {
+    #[cfg(test)]
+    XP_VALUE_CLONES.with(|c| c.set(c.get() + 1));
+    v.clone()
+}
+
 /// The stable local id for one title: base plus the first 40 bits of SHA-256(`kind\0stremio-id`).
 pub(crate) fn local_id(show: bool, item: &str) -> i64 {
     let kind = kind_of(show);
@@ -142,28 +159,32 @@ impl ExtTitles {
     }
 
     fn from_xp(&self, show: bool, local: i64) -> Option<ExtTitle> {
+        self.from_xp_for(local, Some(show))
+    }
+
+    fn from_xp_for(&self, local: i64, show: Option<bool>) -> Option<ExtTitle> {
         if !is_local(local) { return None; }
         let mut best: Option<(i64, ExtTitle)> = None;
         for link in crate::link::alive_links() {
             let prefix = format!("p:{}|ext|", link.profile());
-            let rows: Vec<(String, Value)> = link.synced(|s| {
-                s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+            link.synced(|s| {
+                for ((c, key), v) in &s.shared {
+                    if c != "xp" { continue; }
+                    let Some(rest) = key.strip_prefix(prefix.as_str()) else { continue };
+                    let mut parts = rest.splitn(3, '|');
+                    let (Some(kind), Some(item), Some(se)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                    let Some(rec_show) = (match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None }) else { continue };
+                    if show.is_some_and(|want| want != rec_show) || check_item(item).is_err() || local_id(rec_show, item) != local { continue; }
+                    if !se.is_empty() && se.split_once(':').is_none_or(|(s, e)| s.parse::<i64>().is_err() || e.parse::<i64>().is_err()) { continue; }
+                    let stored = &v["meta"];
+                    if check_meta(stored).is_err() { continue; }
+                    let t = v["t"].as_i64().unwrap_or(0).max(0);
+                    if best.as_ref().is_some_and(|(bt, _)| *bt >= t) { continue; }
+                    let meta = xp_value(stored);
+                    let imdb = imdb_of(item, &meta);
+                    best = Some((t, ExtTitle { local, show: rec_show, item: item.to_string(), imdb, meta }));
+                }
             });
-            for (key, v) in rows {
-                let Some(rest) = key.strip_prefix(&prefix) else { continue };
-                let mut parts = rest.splitn(3, '|');
-                let (Some(kind), Some(item), Some(se)) = (parts.next(), parts.next(), parts.next()) else { continue };
-                let Some(rec_show) = (match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None }) else { continue };
-                if rec_show != show || check_item(item).is_err() || local_id(show, item) != local { continue; }
-                if !se.is_empty() && se.split_once(':').is_none_or(|(s, e)| s.parse::<i64>().is_err() || e.parse::<i64>().is_err()) { continue; }
-                let stored = &v["meta"];
-                if check_meta(stored).is_err() { continue; }
-                let t = v["t"].as_i64().unwrap_or(0).max(0);
-                if best.as_ref().is_some_and(|(bt, _)| *bt >= t) { continue; }
-                let meta = stored.clone();
-                let imdb = imdb_of(item, &meta);
-                best = Some((t, ExtTitle { local, show, item: item.to_string(), imdb, meta }));
-            }
         }
         best.map(|(_, t)| t)
     }
@@ -176,7 +197,7 @@ impl ExtTitles {
     /// A show's episodes from the stored metadata, each with its `season` and `episode`; empty when none are known.
     pub(crate) fn episodes(&self, local: i64) -> Vec<Value> {
         let t = self.get(false, local).or_else(|| self.get(true, local))
-            .or_else(|| self.from_xp(false, local)).or_else(|| self.from_xp(true, local));
+            .or_else(|| self.from_xp_for(local, None));
         t.map(|t| episodes_of(&t.meta)).unwrap_or_default()
     }
 
@@ -237,7 +258,7 @@ impl ExtTitles {
         let profile = link.profile();
         let prefix = format!("p:{profile}|ext|");
         let mut entries: Vec<(String, Value)> = link.synced(|s| {
-            s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+            s.shared.iter().filter(|((c, k), _)| c == "xp" && k.starts_with(&prefix)).map(|((_, k), v)| (k.clone(), xp_value(v))).collect()
         });
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         struct Sum { meta: Value, initialized: bool, p: i64, d: i64, t: i64, saved: bool, watched: bool, completed: bool, at: Option<(i64, i64)> }

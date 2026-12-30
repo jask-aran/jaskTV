@@ -178,3 +178,65 @@ fn each_title_is_saved_in_its_own_file_and_not_the_whole_registry() {
     assert_eq!(again.get(false, one).unwrap().meta["name"].as_str(), Some("One"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn xp_lookups_copy_only_the_matching_row_not_every_synced_one() {
+    let d = dir("xp-copies");
+    let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+    let item = "perf-film-42";
+    for i in 0..20 {
+        link.put_record("xp", &format!("p:other|ext|movie|tt-perf-{i}|"), json!({
+            "p": 1, "d": 2, "t": i, "saved": false, "watched": false,
+            "meta": { "id": format!("tt-perf-{i}"), "type": "movie", "name": format!("Other {i}") }
+        })).unwrap();
+        link.put_record("st", &format!("perf-setting-{i}"), json!({ "text": "unrelated" })).unwrap();
+    }
+    link.put_record("xp", &format!("p:main|ext|movie|{item}|"), json!({
+        "p": 1, "d": 2, "t": 5, "saved": false, "watched": false,
+        "meta": { "id": item, "type": "movie", "name": "Only Film" }
+    })).unwrap();
+    let tv = ExtTitles::at(&d.join("tv"));
+    let local = local_id(false, item);
+    let _ = count_xp_clones(true);
+    assert_eq!(tv.details(false, local).expect("details from the synced row")["title"], "Only Film");
+    assert_eq!(count_xp_clones(false), 1, "details copied only the matching title, not every unrelated synced row");
+    let _ = count_xp_clones(true);
+    assert_eq!(tv.stream_ref(false, local), Some((item.to_string(), None)));
+    assert_eq!(count_xp_clones(false), 1, "stream_ref copied only the matching title");
+    let series = "perf-show-42";
+    link.put_record("xp", &format!("p:main|ext|series|{series}|1:1"), json!({
+        "p": 0, "d": 0, "t": 3, "saved": false, "watched": false,
+        "meta": { "id": series, "type": "series", "name": "Only Show", "videos": [{ "season": 1, "episode": 1, "name": "One" }] }
+    })).unwrap();
+    let _ = count_xp_clones(true);
+    assert_eq!(tv.episodes(local_id(true, series)).len(), 1);
+    assert_eq!(count_xp_clones(false), 1, "episodes scanned once and copied only the matching title");
+    drop(link);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn imported_rows_copy_only_the_active_profiles_imported_rows() {
+    let d = dir("import-copies");
+    let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+    for i in 0..20 {
+        link.put_record("xp", &format!("p:other|ext|movie|tt-perf-other-{i}|"), json!({
+            "p": 1, "d": 2, "t": i, "saved": false, "watched": false,
+            "meta": { "id": format!("tt-perf-other-{i}"), "type": "movie", "name": format!("Other {i}") }
+        })).unwrap();
+        link.put_record("st", &format!("p:main|ext|movie|tt-perf-setting-{i}|"), json!({ "text": "unrelated" })).unwrap();
+    }
+    for (item, at) in [("perf-a", 10), ("perf-b", 20)] {
+        link.put_record("xp", &format!("p:main|ext|movie|{item}|"), json!({
+            "p": 1, "d": 2, "t": at, "saved": false, "watched": false,
+            "meta": { "id": item, "type": "movie", "name": item }
+        })).unwrap();
+    }
+    let titles = ExtTitles::at(&d.join("titles"));
+    let _ = count_xp_clones(true);
+    let rows = titles.imported_from(&link, false);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(count_xp_clones(false), 2, "imported() copied only the active profile's imported rows, not other profiles or settings");
+    drop(link);
+    let _ = std::fs::remove_dir_all(&d);
+}
