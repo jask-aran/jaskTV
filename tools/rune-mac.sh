@@ -30,7 +30,7 @@ sed -i.bak "s|path = \"../../rust/core\"|path = \"$repo/rust/core\"|" "$rune/exa
 grep -q '"examples/jasktv"' "$rune/Cargo.toml" || sed -i.bak 's|    "examples/hello",|    "examples/hello",\
     "examples/jasktv",|' "$rune/Cargo.toml"
 rm -f "$rune/Cargo.toml.bak"
-[ -f .local/rune.lock ] && cp .local/rune.lock "$rune/Cargo.lock"
+cp clients/rune/native/rune.lock "$rune/Cargo.lock"
 
 target=aarch64-apple-darwin
 rustup target list --installed 2>/dev/null | grep -qx "$target" || rustup target add "$target" || true
@@ -52,7 +52,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>zedTV</string>
   <key>CFBundleIconFile</key><string>zedTV</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$(sed -n 's/^version = "\(.*\)"/\1/p' clients/rune/Cargo.toml | head -1)</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>

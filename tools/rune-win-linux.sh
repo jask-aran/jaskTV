@@ -19,7 +19,7 @@ export FFMPEG_DIR=${FFMPEG_DIR:-$repo/.local/ffmpeg-win}
 want=$(cat clients/rune/native/*.patch | sha256sum | cut -d' ' -f1)
 if [ "$want" != "$(cat "$rune/.git/jasktv-patches" 2>/dev/null || true)" ]; then
   tools/dev/rune-src.sh "$rune"
-  [ -f .local/rune.lock ] && cp .local/rune.lock "$rune/Cargo.lock"
+  cp clients/rune/native/rune.lock "$rune/Cargo.lock"
   echo "$want" > "$rune/.git/jasktv-patches"
 fi
 rsync -a --delete --exclude target clients/rune/ "$rune/examples/jasktv/"

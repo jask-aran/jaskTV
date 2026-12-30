@@ -41,6 +41,7 @@ rune_rev=${RUNE_REV:-6e57ad774e94b3409cd24ba138678b43e7e9ff5a}
 if [ ! -d "$rune/.git" ]; then
   git clone https://github.com/anomalyco/rune "$rune"
   git -C "$rune" checkout "$rune_rev"
+  cp clients/rune/native/rune.lock "$rune/Cargo.lock"
 fi
 if [ "$(git -C "$rune" rev-parse HEAD)" != "$(git -C "$rune" rev-parse "$rune_rev")" ]; then
   echo "Rune checkout is not at $rune_rev; choose the matching checkout or explicitly set RUNE_REV" >&2

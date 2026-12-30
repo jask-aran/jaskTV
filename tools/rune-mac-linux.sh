@@ -39,7 +39,7 @@ if [ "$want" != "$(cat "$rune/.git/jasktv-patches" 2>/dev/null || true)" ]; then
   tools/dev/rune-src.sh "$rune"
   echo "$want" > "$rune/.git/jasktv-patches"
 fi
-[ -f .local/rune.lock ] && cp .local/rune.lock "$rune/Cargo.lock"
+cp clients/rune/native/rune.lock "$rune/Cargo.lock"
 rsync -a --delete --exclude target clients/rune/ "$rune/examples/jasktv/"
 sed -i "s|path = \"../../rust/core\"|path = \"$repo/rust/core\"|" "$rune/examples/jasktv/Cargo.toml"
 
@@ -89,7 +89,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>zedTV</string>
   <key>CFBundleIconFile</key><string>zedTV</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$(sed -n 's/^version = "\(.*\)"/\1/p' clients/rune/Cargo.toml | head -1)</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>$minos</string>
   <key>NSHighResolutionCapable</key><true/>
