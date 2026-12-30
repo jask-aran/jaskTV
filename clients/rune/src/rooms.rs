@@ -2226,6 +2226,8 @@ mod tests {
     struct TimedVideo { surface: rune::NativeSurface, at: std::sync::Arc<std::sync::atomic::AtomicU64> }
     #[cfg(engine)]
     impl crate::backend::Backend for TimedVideo {
+        fn duration(&self) -> f64 { 7200.0 }
+        fn speed(&self) -> f64 { 1.0 }
         fn surface(&self) -> &rune::NativeSurface { &self.surface }
         fn failed(&self) -> Option<String> { None }
         fn loading(&self) -> bool { false }
