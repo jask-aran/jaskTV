@@ -141,6 +141,16 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
 
 // ---- what they're set with ------------------------------------------------------------------------------------------
 
+/// Whether this engine is the mpv player (Mac, or Linux built with it), which can only draw bold or not, and has no
+/// box-strength control.
+fn mpv_engine() -> bool { !cfg!(windows) && cfg!(any(target_os = "macos", feature = "mpv")) }
+
+/// Which text-style choices the mpv engine can apply: its `sub-bold` cannot tell the three weights apart, and its
+/// opaque box colour cannot encode the three strengths, so those rows are left out there.
+fn mpv_style_choices(mpv: bool, back: u8) -> (bool, bool) {
+    (!mpv, back != subs::NO_BACK && !(mpv && back == subs::BOX))
+}
+
 /// What a timing is kept by: the copy, and which of OpenSubtitles' when one is on. Each has its own time.
 fn timed(p: &Play) -> String {
     #[cfg(test)]
@@ -302,18 +312,23 @@ pub(super) fn open_panel(s: &mut State, tx: &mut Tx) {
 }
 
 /// Settings, Playback: the look is the profile's, the size and the height this screen's.
-pub(super) fn settings(s: &State) -> El {
+pub(super) fn settings(s: &State) -> El { settings_with(s, mpv_engine()) }
+
+fn settings_with(s: &State, mpv: bool) -> El {
     let style = s.subtitle_style();
+    let (show_weight, show_strength) = mpv_style_choices(mpv, style.back);
     let mut rows = vec![
         sample(s, &style),
         setting_choice("Style", None, segmented("subtitle-preset", &subs::PRESET_NAMES, preset_on(&style), preset)),
         setting_choice("Size", Some("On this device"), segmented("subtitle-size", &subs::SIZES, size_on(s), |s, i, tx| { let by = i as i8 - size_on(s) as i8; s.size_subtitles(by, tx); })),
         setting_choice("Height", Some("On this device. Lowest is in the black bar, where a film leaves one"), segmented("subtitle-height", &subs::HEIGHTS, s.prefs.subtitle_height.min(2) as usize, |s, i, tx| s.raise_subtitles(i as u8, tx))),
         setting_choice("Colour", None, segmented("subtitle-ink", &subs::INK_NAMES, style.ink as usize, |s, i, tx| s.style_subtitles(|st| st.ink = i as u8, tx))),
-        setting_choice("Weight", None, segmented("subtitle-weight", &subs::WEIGHTS, style.weight as usize, |s, i, tx| s.style_subtitles(|st| st.weight = i as u8, tx))),
         setting_choice("Background", None, segmented("subtitle-back", &subs::BACKS, style.back as usize, |s, i, tx| s.style_subtitles(|st| st.back = i as u8, tx))),
     ];
-    if style.back != subs::NO_BACK {
+    if show_weight {
+        rows.push(setting_choice("Weight", None, segmented("subtitle-weight", &subs::WEIGHTS, style.weight as usize, |s, i, tx| s.style_subtitles(|st| st.weight = i as u8, tx))));
+    }
+    if show_strength {
         rows.push(setting_choice("Background strength", None, segmented("subtitle-strength", &subs::STRENGTHS, style.strength as usize, |s, i, tx| s.style_subtitles(|st| st.strength = i as u8, tx))));
     }
     rows.push(setting("Keep the file’s own look", Some("Colours, letters and places that some subtitles bring, as anime does"), toggle("subtitle-own", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));

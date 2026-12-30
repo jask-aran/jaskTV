@@ -737,6 +737,8 @@ for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
 // The last is the app itself, to use.
 if (small && hero) { $("#yours").className = "screen whole small"; Object.assign($("#app").dataset, { layout: "phone", w: 412 }); }
 if (hero) $("#open").onclick = async ({ target }) => {
+  releaseForSwitch(taken, $("#app"), release);
+  taken = null; release = null;
   target.disabled = true; target.textContent = "Starting…";
   try { await app(); watched = new Set($$(fields)); open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.textContent = "It didn’t start. Try again"; }
 };

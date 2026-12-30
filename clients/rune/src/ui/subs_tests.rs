@@ -93,6 +93,30 @@ fn the_panel_sets_the_time_and_the_size() {
     assert_eq!((engine.how.get().ink, engine.how.get().back, engine.how.get().strength, engine.how.get().weight, engine.how.get().own, engine.how.get().height), (1, subs::BOX, 2, 2, false, 2));
 }
 
+
+#[test]
+fn mpv_only_shows_subtitle_style_choices_it_can_apply() {
+    assert_eq!(super::mpv_style_choices(false, subs::BOX), (true, true));
+    assert_eq!(super::mpv_style_choices(true, subs::BOX), (false, false), "no three weights and no box strength on mpv");
+    assert_eq!(super::mpv_style_choices(true, subs::OUTLINE), (false, true), "outline strength is supported");
+    assert_eq!(super::mpv_style_choices(true, subs::NO_BACK), (false, false));
+}
+
+#[test]
+fn mpv_settings_leave_out_the_style_choices_it_cannot_apply() {
+    fn mpv_view(s: &State, _: &mut rune::Cx<State>) -> rune::El { super::settings_with(s, true) }
+    let app = rune::App::new(rune::AppSpec::without_init("t", (520.0, 900.0), mpv_view));
+    let style = subs::Style { back: subs::BOX, ..Default::default() };
+    let prefs = crate::prefs::Prefs { welcomed: true, subtitle_style: style, ..Default::default() };
+    let s = crate::first_state(app.handle(), prefs, None, true, true);
+    let mut rt = rune::Runtime::new(s, mpv_view, (520.0, 900.0), rune::Env::new(true, 1.0));
+    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+    assert!(has(&rt, "seg-subtitle-back-3") && !has(&rt, "seg-subtitle-weight") && !has(&rt, "seg-subtitle-strength-0"), "mpv has no weights and no box strength");
+    rt.update(|s, _| s.prefs.subtitle_style.back = subs::OUTLINE);
+    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+    assert!(!has(&rt, "seg-subtitle-weight") && has(&rt, "seg-subtitle-strength-0"), "outline strength is still shown");
+}
+
 /// Every control of it, with the arrows alone.
 #[test]
 fn a_remote_reaches_all_of_the_panel() {

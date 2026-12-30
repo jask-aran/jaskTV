@@ -321,15 +321,20 @@ fn a_finger_has_room() {
 }
 
 /// Every desktop can stop sharing its library as well as share it; core offers sharing on every system but Android.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
 #[test]
 fn every_desktop_can_stop_sharing() {
     let mut rt = runtime(|_| {});
+    rt.update(|s, _| s.set_sharing_with(true, Some(false)));
+    assert!(rt.state.prefs.share);
+    assert_eq!(net::last_share(), Some(false), "scratch override sends Off to core");
+    rt.update(|s, _| s.set_sharing_with(false, Some(true)));
+    assert!(!rt.state.prefs.share);
+    assert_eq!(net::last_share(), Some(false), "explicit Off stops sharing even with JASKTV_SHARE set");
+    rt.update(|s, _| s.set_sharing_with(true, Some(true)));
+    assert_eq!(net::last_share(), Some(true));
     rt.update(|s, _| s.set_sharing(false));
     assert!(!rt.state.prefs.share);
-    assert!(!net::shares(false), "an explicit Off stops sharing even with JASKTV_SHARE set");
-    rt.update(|s, _| s.set_sharing(true));
-    assert!(rt.state.prefs.share);
     // The switch and the value sent to core agree under both launch overrides.
     assert_eq!((net::shares_with(true, Some(true)), net::shares_with(false, Some(true)), net::shares_with(true, Some(false)), net::shares_with(true, None)), (true, false, false, true));
     // The switch's own state and explanation under each launch override.
@@ -338,6 +343,37 @@ fn every_desktop_can_stop_sharing() {
     assert_eq!(settings::share_state(true, Some(false), computer), (false, "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(), true));
     assert_eq!(settings::share_state(false, Some(true), computer), (false, "Off by your choice; JASKTV_SHARE is set".to_string(), false));
     assert_eq!(settings::share_state(true, None, computer), (true, format!("They play {computer}’s movies and shows, and use it as their server"), false));
+}
+
+/// The website's phone and TV settings don't show controls whose Android-only implementations are absent there.
+#[test]
+fn the_website_leaves_out_android_and_tv_settings_it_cannot_do() {
+    let mut rt = runtime(|_| {});
+    let phone = (cfg!(target_os = "android") || phone_layout()) && !on_tv();
+    // Native lists first.
+    rt.update(|s, tx| s.open_settings(settings::Page::Look, tx));
+    frames(&mut rt, 20);
+    assert_eq!(rt.presented("toggle-nav-sounds").is_some(), on_tv());
+    assert_eq!(rt.presented("seg-haptics").is_some(), phone);
+    rt.update(|s, tx| s.open_settings(settings::Page::Playback, tx));
+    frames(&mut rt, 20);
+    assert_eq!(rt.presented("seg-leaving").is_some(), phone);
+    // Same build pretending to be the website: those rows disappear.
+    settings::as_website(|| {
+        rt.update(|s, tx| s.open_settings(settings::Page::Look, tx));
+        frames(&mut rt, 20);
+    });
+    assert!(rt.presented("toggle-nav-sounds").is_none(), "website TV layout has no navigation sounds");
+    assert!(rt.presented("seg-haptics").is_none(), "website phone layout has no haptics");
+    settings::as_website(|| {
+        rt.update(|s, tx| s.open_settings(settings::Page::Playback, tx));
+        frames(&mut rt, 20);
+    });
+    assert!(rt.presented("seg-leaving").is_none(), "website phone layout has no leaving choice");
+    assert!(!settings::phone_settings_shown(true) && !settings::leaving_shown(true) && !settings::nav_sounds_shown(true));
+    assert_eq!(settings::phone_settings_shown(false), phone);
+    assert_eq!(settings::leaving_shown(false), phone);
+    assert_eq!(settings::nav_sounds_shown(false), on_tv());
 }
 
 /// About says how this kind of device is used, each its own way.

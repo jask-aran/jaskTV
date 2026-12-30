@@ -4638,10 +4638,13 @@ impl State {
 
     /// Lets the account's other devices use this computer as their server, or no longer.
     #[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
-    pub fn set_sharing(&mut self, on: bool) {
+    pub fn set_sharing(&mut self, on: bool) { self.set_sharing_with(on, net::share_override()); }
+
+    #[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
+    pub(crate) fn set_sharing_with(&mut self, on: bool, forced: Option<bool>) {
         self.prefs.share = on;
         self.save_prefs_checked();
-        jasktv_core::share(net::shares(on));
+        net::apply_share(on, forced);
         #[cfg(windows)]
         crate::tray::chose(&self.prefs);
     }
@@ -6033,6 +6036,7 @@ impl State {
 
     /// The search page, over whatever is there now.
     pub(crate) fn begin_search(&mut self) {
+        self.live.clear_preview();
         // From a title it found, back to what was found.
         if self.search_open { self.open.clear(); return; }
         self.search_open = true;
@@ -6434,6 +6438,7 @@ impl State {
     }
 
     pub fn open_card(&mut self, card: Card, tx: &mut Tx) {
+        self.live.clear_preview();
         // Remember where focus was (the pressed card) so `back` can land on it again.
         // Via `capture_focus_back`: from the context menu that's the originating card,
         // never the focused `ctx-*` action (see helper).
@@ -6488,6 +6493,7 @@ impl State {
 
     /// A person's page: their photo, the facts and biography TMDB has, and what they're known for.
     pub fn open_person(&mut self, p: &Person, tx: &mut Tx) {
+        self.live.clear_preview();
         let keyboard_route = ui::tv_layout() || tx.focus_visible();
         // Remember the originating cast/crew card: `back` from the person page lands on it
         // (the title underneath), not on an unmounted nav key. (Browse carousel indices are
@@ -6590,6 +6596,7 @@ impl State {
     }
 
     pub fn open_personal_collection(&mut self, collection: PersonalCollection, tx: &mut Tx) {
+        self.live.clear_preview();
         self.focus_back = self.capture_focus_back(tx);
         self.personal_collection = Some(collection);
         self.images.on_route_change();

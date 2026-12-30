@@ -229,6 +229,7 @@ impl Shared {
     }
     fn set_subtitles(&self, how: How) {
         let mut subtitle = self.subtitle.lock().unwrap();
+        if *subtitle == Some(how) { return; }
         *subtitle = Some(how);
         let mpv = self.mpv.lock().unwrap();
         if let Some(h) = *mpv { apply_subtitles(h, how); }
@@ -330,7 +331,7 @@ fn subtitle_props(how: &How) -> Vec<(&'static str, String)> {
         ("sub-pos", match how.height.min(2) { 0 => "100", 1 => "94", _ => "86" }.to_string()),
         ("sub-ass-override", if how.own { "no" } else { "force" }.to_string()),
         ("sub-color", format!("#{:06X}", crate::subs::INKS[how.ink.min(3) as usize].1)),
-        ("sub-bold", if how.weight >= 2 { "yes" } else { "no" }.to_string()),
+        ("sub-bold", if how.weight >= 1 { "yes" } else { "no" }.to_string()),
     ];
     match how.back.min(3) {
         crate::subs::NO_BACK => {
@@ -961,7 +962,7 @@ mod tests {
     fn a_volume_and_subtitles_set_before_mpv_opens_are_kept_for_it() {
         let mut prefs = crate::prefs::Prefs::default();
         prefs.volume = 0.0;
-        // Opening is held until after the handover sets the full volume, as a preview becoming Watch does.
+        // Opening is held until after the handover sets the volume and look, as a preview becoming Watch does.
         let mac = Mac::open_after("http://127.0.0.1:9/".into(), 0.0, None, prefs, Duration::from_millis(500));
         let shared = mac.shared.clone();
         mac.set_volume(0.4);
@@ -969,10 +970,27 @@ mod tests {
         let how = How { later_ms: 500, scale: 1.55, own: false, ink: 1, back: 3, strength: 2, weight: 2, height: 2, ..Default::default() };
         mac.set_subtitles(how);
         assert_eq!(*shared.subtitle.lock().unwrap(), Some(how));
+        let t = Instant::now();
+        let h = loop {
+            if let Some(h) = *shared.mpv.lock().unwrap() { break h; }
+            assert!(t.elapsed() < Duration::from_secs(40), "mpv was never published");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let t = Instant::now();
+        let mut seen = false;
+        while t.elapsed() < Duration::from_secs(5) {
+            if h.double("volume") == Some(40.0) && h.double("sub-scale") == Some(1.55) { seen = true; break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(seen, "published handle has volume {:?} sub-scale {:?}", h.double("volume"), h.double("sub-scale"));
         let props = subtitle_props(&how);
         assert!(props.contains(&("sub-delay", "0.500".to_string())) && props.contains(&("sub-scale", "1.55".to_string())));
         assert!(props.contains(&("sub-color", "#FFE45C".to_string())) && props.contains(&("sub-pos", "86".to_string())));
         assert!(props.contains(&("sub-border-style", "opaque-box".to_string())) && props.contains(&("sub-bold", "yes".to_string())));
+        for weight in 0..=2 {
+            let p = subtitle_props(&How { weight, ..how });
+            assert_eq!(p.contains(&("sub-bold", "yes".to_string())), weight >= 1, "weight {weight}");
+        }
         let outlined = How { own: true, ink: 0, back: crate::subs::OUTLINE, strength: 1, weight: 0, height: 0, ..how };
         let p = subtitle_props(&outlined);
         assert!(p.contains(&("sub-ass-override", "no".to_string())) && p.contains(&("sub-border-size", "2.5".to_string())) && p.contains(&("sub-pos", "100".to_string())));

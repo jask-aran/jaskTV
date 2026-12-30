@@ -89,8 +89,8 @@ impl Preview {
 
 /// Whether a preview is still on the card it was started from. The week's panel is only open in the week for a game
 /// with room for it; the game page has its own card.
-fn preview_visible(dest_live: bool, playing: bool, minimized: bool, view: &View, span: Span, chosen: Option<&str>, card_present: bool, in_place: bool, event: &str) -> bool {
-    if !dest_live || playing || minimized || !card_present { return false; }
+fn preview_visible(dest_live: bool, page_shown: bool, playing: bool, minimized: bool, view: &View, span: Span, chosen: Option<&str>, card_present: bool, in_place: bool, event: &str) -> bool {
+    if !dest_live || !page_shown || playing || minimized || !card_present { return false; }
     match view {
         View::Game(id) => id.as_str() == event,
         View::Sport => span == Span::Week && chosen == Some(event) && in_place,
@@ -102,10 +102,14 @@ fn shown_in(s: &State) -> bool {
     let Some(p) = &s.live.preview else { return false };
     let event = s.live.event(&p.event);
     let in_place = event.is_some_and(|e| s.live.is_open(s.live_width(), e));
-    preview_visible(s.dest.is_live_page(), s.play.is_some(), s.handle.is_minimized() == Some(true), &s.live.view, s.live.span, s.live.chosen.as_deref(), event.is_some(), in_place, &p.event)
+    let page_shown = s.open.is_empty() && !crate::ui::searching(s) && s.personal_collection.is_none() && !s.show_sign_in && !s.welcome_shown();
+    preview_visible(s.dest.is_live_page(), page_shown, s.play.is_some(), s.handle.is_minimized() == Some(true), &s.live.view, s.live.span, s.live.chosen.as_deref(), event.is_some(), in_place, &p.event)
 }
 
 impl Guide {
+    /// Ends the preview, and so its connection, when another page or search covers the Live page.
+    pub(crate) fn clear_preview(&mut self) { self.preview = None; }
+
     /// Ends the preview. Its player, when it's showing just what is about to play.
     #[cfg(engine)]
     pub(crate) fn take_preview(&mut self, media_key: &str) -> Option<Box<dyn crate::backend::Backend>> {
@@ -134,7 +138,7 @@ impl State {
         p.until = f64::MAX;
         p.retry_at = 0.0;
         let event = p.event.clone();
-        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&key)), move |s, r, tx| {
+        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&key)), move |s, r: Result<Idle, String>, tx| {
             // Closed, replaced by another game, or replaced by another try of this one.
             let accepted = s.live.preview.as_mut().is_some_and(|p| p.event == event && p.reply(id, &key, r.is_ok_and(|x| x.idle)));
             if !accepted { return; }
@@ -312,12 +316,38 @@ mod tests {
 
     #[test]
     fn a_preview_stops_when_its_panel_closes_or_the_span_changes() {
-        assert!(preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), true, true, "g"));
-        assert!(!preview_visible(true, false, false, &View::Sport, Span::Month, Some("g"), true, true, "g"), "month hides the week panel");
-        assert!(!preview_visible(true, false, false, &View::Sport, Span::Season, Some("g"), true, true, "g"));
-        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("other"), true, true, "g"));
-        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), false, true, "g"), "the game left the feed");
-        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), true, false, "g"), "no room for the panel");
-        assert!(preview_visible(true, false, false, &View::Game("g".into()), Span::Month, None, true, false, "g"));
+        assert!(preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("g"), true, true, "g"));
+        assert!(!preview_visible(true, false, false, false, &View::Sport, Span::Week, Some("g"), true, true, "g"), "search or a title page covers the live page");
+        assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Month, Some("g"), true, true, "g"), "month hides the week panel");
+        assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Season, Some("g"), true, true, "g"));
+        assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("other"), true, true, "g"));
+        assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("g"), false, true, "g"), "the game left the feed");
+        assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("g"), true, false, "g"), "no room for the panel");
+        assert!(preview_visible(true, true, false, false, &View::Game("g".into()), Span::Month, None, true, false, "g"));
+    }
+
+    #[test]
+    fn a_preview_ends_when_search_or_a_title_covers_the_live_page() {
+        use crate::ui::shortcuts::tests::runtime;
+        for cover in 0..3 {
+            let mut rt = runtime();
+            rt.update(|s, _| {
+                s.dest = crate::Dest::Live;
+                s.live.view = View::Game("g".into());
+                s.live.sport.events = vec![Event { id: "g".into(), ..Default::default() }];
+                s.live.preview = Some(Preview::new("g", vec!["p|1".into()]));
+            });
+            assert!(shown_in(&rt.state), "the game's page is up: {cover}");
+            rt.update(|s, tx| match cover {
+                0 => s.begin_search(),
+                1 => s.open_card(crate::Card { key: "c".into(), title: "C".into(), ..Default::default() }, tx),
+                _ => s.open_personal_collection(crate::PersonalCollection::Watching, tx),
+            });
+            assert!(rt.state.live.preview.is_none(), "opening search or a title ends the preview: {cover}");
+            assert!(!shown_in(&rt.state), "and it stays hidden while covered: {cover}");
+            // Even a preview left behind cannot show through search or a title page.
+            rt.update(|s, _| s.live.preview = Some(Preview::new("g", vec!["p|1".into()])));
+            assert!(!shown_in(&rt.state), "a covered live page never shows a preview: {cover}");
+        }
     }
 }

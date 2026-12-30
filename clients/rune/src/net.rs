@@ -225,6 +225,21 @@ pub fn shares(chosen: bool) -> bool { shares_with(chosen, share_override()) }
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn shares_with(chosen: bool, forced: Option<bool>) -> bool { chosen && forced.unwrap_or(true) }
 
+/// Sends the effective sharing choice (honouring an explicit Off and any launch override) to the embedded core.
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
+pub fn apply_share(chosen: bool, forced: Option<bool>) -> bool {
+    let on = shares_with(chosen, forced);
+    jasktv_core::share(on);
+    #[cfg(test)]
+    LAST_SHARE.with(|last| last.set(Some(on)));
+    on
+}
+
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+thread_local! { static LAST_SHARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+pub(crate) fn last_share() -> Option<bool> { LAST_SHARE.with(|last| last.get()) }
+
 /// The embedded core's data folder: `JASKTV_CORE_DIR` when non-empty (a scratch profile for the
 /// diagnostic stages; on Android also `debug.jasktv.coredir`), else %APPDATA%\jaskTV\core on
 /// desktop / the app's private files folder on Android. Minimal validation: trimmed, non-empty.

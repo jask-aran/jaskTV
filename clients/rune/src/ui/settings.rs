@@ -3,6 +3,17 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+thread_local! { static WEBSITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// Whether this build is the website's browser preview (or a native test pretending to be it).
+fn website() -> bool { cfg!(target_arch = "wasm32") || WEBSITE.with(|w| w.get()) }
+#[cfg(test)]
+pub(crate) fn as_website<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset { fn drop(&mut self) { WEBSITE.with(|w| w.set(self.0)); } }
+    let _reset = Reset(WEBSITE.with(|w| w.replace(true)));
+    f()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page { Account, Sources, Library, Playback, Look, Server, Parental, About, Notifications }
 
@@ -438,6 +449,16 @@ fn android_phone(android: bool, phone: bool, test: bool) -> bool { (android || t
 /// Whether navigation sounds play here: a TV on an app with an audio player, not the silent website.
 fn nav_sounds_here(wasm: bool, on_tv: bool) -> bool { on_tv && !wasm }
 
+/// Whether a phone platform's settings (haptics, and Leaving on a phone) exist here: Android or the phone test layout,
+/// never the website preview.
+pub(crate) fn phone_settings_shown(wasm: bool) -> bool { !wasm && android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) }
+
+/// Whether the phone/desktop "When you leave the app" row belongs here.
+pub(crate) fn leaving_shown(wasm: bool) -> bool { phone_settings_shown(wasm) && !on_tv() }
+
+/// Whether the TV navigation-sound switch belongs here.
+pub(crate) fn nav_sounds_shown(wasm: bool) -> bool { nav_sounds_here(wasm, on_tv()) }
+
 fn playback(s: &State) -> Vec<El> {
     let p = &s.prefs;
     #[allow(unused_mut)]
@@ -451,7 +472,7 @@ fn playback(s: &State) -> Vec<El> {
     if on_tv() {
         watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
     }
-    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) && !on_tv() {
+    if leaving_shown(website()) {
         use crate::outside::{Leaving, picture_allowed};
         let hint = match Leaving::of(p.leaving) {
             Leaving::Picture if !picture_allowed() => "Picture in picture is off for zedTV in Android’s settings, so what’s playing pauses",
@@ -558,12 +579,12 @@ fn look(s: &State) -> Vec<El> {
         setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
     ];
     // The new one is said as it's chosen, so it can be felt.
-    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) {
+    if phone_settings_shown(website()) {
         screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| {
             s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On);
         })));
     }
-    if nav_sounds_here(cfg!(target_arch = "wasm32"), on_tv()) {
+    if nav_sounds_shown(website()) {
         screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx))));
     }
     let mut posters = vec![
@@ -592,7 +613,7 @@ fn look(s: &State) -> Vec<El> {
 // ---- Home server -------------------------------------------------------------------------------------------------
 
 /// What the sharing row shows: whether sharing is effectively on, its explanation, and whether a launch override locks it.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
 pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) -> (bool, String, bool) {
     let on = net::shares_with(chosen, forced);
     let sub = match forced {
@@ -602,6 +623,12 @@ pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) ->
         None => format!("They play {computer}’s movies and shows, and use it as their server"),
     };
     (on, sub, forced == Some(false))
+}
+
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
+fn share_row(s: &State, forced: Option<bool>) -> El {
+    let (on, sub, locked) = share_state(s.prefs.share, forced, this_computer(false));
+    setting("Share with your TV and phone", Some(&sub), toggle("share", on, |s, _| s.set_sharing(!s.prefs.share)).disabled(locked))
 }
 
 fn server(s: &State) -> Vec<El> {
@@ -645,10 +672,7 @@ fn server(s: &State) -> Vec<El> {
         #[allow(unused_mut)]
         let mut first = vec![manage::this_pc_line(s)];
         #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
-        {
-            let (on, sub, locked) = share_state(s.prefs.share, net::share_override(), this_computer(false));
-            first.push(setting("Share with your TV and phone", Some(&sub), toggle("share", on, |s, _| s.set_sharing(!s.prefs.share)).disabled(locked)));
-        }
+        first.push(share_row(s, net::share_override()));
         out.push(card(first));
         #[cfg(windows)]
         out.push(when_closed(s));
@@ -753,5 +777,51 @@ mod tests {
         assert!(!s.prefs.share);
         s.set_sharing(true);
         assert!(s.prefs.share);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    thread_local! { static FORCED_IN_ROW: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None::<Option<bool>>) }; }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    fn share_row_view(s: &State, _: &mut rune::Cx<State>) -> rune::El {
+        share_row(s, FORCED_IN_ROW.with(|f| f.get().expect("a forced override for the rendered row")))
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    fn under_row(els: &[rune::ElementInfo], row_path: &str, fill: rune::Color) -> bool {
+        els.iter().any(|e| e.fill == fill && (e.path == row_path || e.path.strip_prefix(row_path).is_some_and(|rest| rest.starts_with('/'))))
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn the_sharing_row_renders_the_effective_choice_and_forces() {
+        for (chosen, forced) in [(true, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
+            FORCED_IN_ROW.with(|f| f.set(Some(forced)));
+            let app = rune::App::new(rune::AppSpec::without_init("t", (520.0, 420.0), crate::ui::view));
+            let prefs = crate::prefs::Prefs { welcomed: true, share: chosen, ..Default::default() };
+            let s = crate::first_state(app.handle(), prefs, None, true, true);
+            let mut rt = rune::Runtime::new(s, share_row_view, (520.0, 420.0), rune::Env::new(true, 1.0));
+            for _ in 0..20 { rt.frame(1.0 / 60.0); }
+            let (want_on, sub, locked) = share_state(chosen, forced, this_computer(false));
+            let els = rt.elements();
+            assert!(els.iter().any(|e| e.text.as_deref() == Some(sub.as_str())), "{sub}");
+            let row = els.iter().find(|e| e.key.as_deref() == Some("toggle-share")).expect("rendered toggle-share");
+            assert_eq!(row.disabled, locked, "disabled matches a forced Off: {chosen} {forced:?}");
+            assert!(under_row(&els, &row.path, white(if want_on { 0.9 } else { 0.14 })), "the switch shows {want_on}: {chosen} {forced:?}");
+            assert!(!under_row(&els, &row.path, white(if want_on { 0.14 } else { 0.9 })), "and not the opposite: {chosen} {forced:?}");
+            let [x, y, w, h] = rt.presented("toggle-share").expect("positioned toggle-share").0;
+            let (x, y) = (x + w / 2.0, y + h / 2.0);
+            let before = net::last_share();
+            rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);
+            if locked {
+                assert_eq!(rt.state.prefs.share, chosen, "a forced Off keeps the choice");
+                assert_eq!(net::last_share(), before, "and a disabled switch sends nothing to core");
+            } else {
+                let next = !chosen;
+                assert_eq!(rt.state.prefs.share, next, "an unlocked switch changes the choice");
+                assert_eq!(net::last_share(), Some(net::shares_with(next, forced)), "and sends the effective value to core");
+            }
+        }
+        FORCED_IN_ROW.with(|f| f.set(None));
     }
 }
