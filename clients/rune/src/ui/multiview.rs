@@ -63,7 +63,7 @@ fn reconcile_bounds(desired: &[(u8, [f32; 4])]) -> Vec<(u8, Option<[f32; 4]>)> {
 
 /// Gives each Android ExoHost the same fractional rectangle as its Rune tile, and resets lanes whose pane closed.
 #[cfg(any(target_os = "android", test))]
-fn sync_android_bounds(s: &State, m: &Multiview, rects: &[[f32; 4]], w: f32, h: f32) {
+fn sync_android_bounds(s: &State, m: &crate::multiview::Multiview, rects: &[[f32; 4]], w: f32, h: f32) {
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 { return; }
     let frac = fractional_bounds(rects, w, h);
     if !m.panes.is_empty() && frac.len() != m.panes.len() { return; }
