@@ -98,9 +98,20 @@ pub(crate) struct DoneRow {
 }
 
 /// The account's recording fleet (`Fleet`, recordings/run.rs:35).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Fleet { pub main: String, pub order: Vec<String>, pub low_bytes: u64 }
+
+#[cfg(test)]
+thread_local! { static FLEET_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl Clone for Fleet {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        FLEET_CLONES.with(|c| c.set(c.get() + 1));
+        Fleet { main: self.main.clone(), order: self.order.clone(), low_bytes: self.low_bytes }
+    }
+}
 
 impl Fleet {
     /// Core's threshold when the account has none (`LOW_BYTES`, run.rs:26).
@@ -285,7 +296,8 @@ impl Recordings {
     pub(crate) fn came(&mut self, snap: Snapshot, now: f64) {
         self.asked_at = Some(now);
         self.failed = false;
-        if snap == (Snapshot { fleet: self.fleet.clone(), upcoming: self.upcoming.clone(), now: self.now.clone(), done: self.done.clone(), devices: self.devices.clone(), server: self.server }) { return; }
+        if self.fleet == snap.fleet && self.upcoming == snap.upcoming && self.now == snap.now
+            && self.done == snap.done && self.devices == snap.devices && self.server == snap.server { return; }
         self.fleet = snap.fleet;
         self.upcoming = snap.upcoming;
         self.now = snap.now;
@@ -633,6 +645,21 @@ mod tests {
         assert_eq!(rec.tab_count(Tab::Now), 1);
         assert_eq!(rec.tab_count(Tab::Done), 1);
         assert_eq!([Tab::Upcoming.empty(), Tab::Now.empty(), Tab::Done.empty()], ["Nothing scheduled", "Nothing recording", "Nothing recorded"]);
+    }
+
+    /// The 5 s poll while playing often brings the same snapshot; comparing it must not copy every list on the UI thread.
+    #[test]
+    fn an_unchanged_snapshot_on_the_poll_path_copies_no_rows() {
+        let mut rec = Recordings::default();
+        rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        FLEET_CLONES.with(|c| c.set(0));
+        rec.came(serde_json::from_value(snap_json()).unwrap(), 2.0);
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "an unchanged snapshot copied its rows");
+        let mut changed = snap_json();
+        changed["fleet"]["lowBytes"] = serde_json::json!(9000);
+        rec.came(serde_json::from_value(changed).unwrap(), 3.0);
+        assert_eq!(rec.fleet.low_bytes, 9000);
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
     }
 
     #[test]
