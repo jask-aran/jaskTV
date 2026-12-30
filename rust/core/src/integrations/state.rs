@@ -14,6 +14,9 @@ const LEASE_MS: i64 = 5 * 60_000;
 static MUTATE: Mutex<()> = Mutex::new(());
 static RUNNING: Mutex<(BTreeSet<(Service, String)>, BTreeSet<(Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
 
+/// What a media key resolves to: show flag, TMDB id, season and episode for a show.
+pub(crate) type Target = (bool, i64, Option<i32>, Option<i32>);
+
 /// A profile's connection to one service.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,28 +91,49 @@ pub(crate) trait Store: Send + Sync {
     fn rank(&self) -> i64;
     fn account(&self) -> bool;
     fn profile_exists(&self, profile: &str) -> bool;
+    /// Read the account now so leases and shared state reflect writes from other devices. False when it can't be read.
+    fn catch_up(&self) -> bool;
+    /// Resolve an ordinary playlist or own-file media key to its TMDB identity, through the catalogue or owned files.
+    fn target(&self, _key: &str) -> Option<Target> {
+        None
+    }
+    /// Put confirmed removals back as unfinished positions, never older than a later local watch.
+    fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String>;
 }
 
 /// Core's link as the worker's store: "st" records for connections/state/cursors, "lease" for the owner, "wp" for
 /// the union. Reads never wait for the account; writes keep working offline through Link's pending records.
 pub(crate) struct LinkStore {
     link: Arc<Link>,
+    core: Option<Arc<Core>>,
 }
 
 impl LinkStore {
     pub(crate) fn new(core: &Arc<Core>) -> Self {
-        LinkStore { link: core.link.clone() }
+        LinkStore { link: core.link.clone(), core: Some(core.clone()) }
     }
 
     #[cfg(test)]
     fn from_link(link: Arc<Link>) -> Self {
-        LinkStore { link }
+        LinkStore { link, core: None }
+    }
+}
+
+fn slot_key(n: Option<i32>) -> String {
+    n.map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
+fn slot_value(part: &str) -> Option<Option<i32>> {
+    if part == "-" {
+        Some(None)
+    } else {
+        Some(Some(part.parse().ok()?))
     }
 }
 
 fn wp_key(play: &Play) -> String {
     if play.show {
-        format!("ep|tmdb|{}|{}|{}", play.tmdb, play.season.unwrap_or(0), play.episode.unwrap_or(0))
+        format!("ep|tmdb|{}|{}|{}", play.tmdb, slot_key(play.season), slot_key(play.episode))
     } else {
         format!("movie|tmdb|{}", play.tmdb)
     }
@@ -197,6 +221,34 @@ impl Store for LinkStore {
     fn profile_exists(&self, profile: &str) -> bool {
         profile == "main" || self.link.profile() == profile || self.link.shared("pr", profile).is_some()
     }
+
+    fn catch_up(&self) -> bool {
+        if !self.link.has_account() {
+            return true;
+        }
+        self.link.catch_up_now()
+    }
+
+    fn target(&self, key: &str) -> Option<Target> {
+        resolve_media(self.core.as_deref()?, key)
+    }
+
+    fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
+        let batch: Vec<(String, Value)> = plays.iter().filter_map(|play| {
+            let full = format!("{profile}|{}", wp_key(play));
+            let held = self.link.synced(|s| s.positions.get(&full).cloned())?;
+            if held["t"].as_i64().unwrap_or(0) > play.at_ms {
+                return None;
+            }
+            let d = held["d"].as_i64().filter(|d| *d > 0).unwrap_or(1);
+            Some((full, json!({ "p": 0, "d": d, "t": play.at_ms.saturating_add(1) })))
+        }).collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.link.put_positions(batch, |_| {});
+        Ok(())
+    }
 }
 
 fn finished(p: &Value) -> bool {
@@ -212,16 +264,16 @@ fn parse_play(part: &str, at_ms: i64) -> Option<Play> {
         _ => return None,
     };
     let tmdb: i64 = n.next()?.parse().ok()?;
-    let nums: Vec<i64> = n.map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let nums: Vec<Option<i32>> = n.map(slot_value).collect::<Option<_>>()?;
     let play = match (show, nums.as_slice()) {
         (false, []) => Play { tmdb, show: false, season: None, episode: None, at_ms },
-        (true, [s, e]) => Play { tmdb, show: true, season: Some(i32::try_from(*s).ok()?), episode: Some(i32::try_from(*e).ok()?), at_ms },
+        (true, [s, e]) => Play { tmdb, show: true, season: *s, episode: *e, at_ms },
         _ => return None,
     };
     (play.tmdb > 0 && play.at_ms >= 0).then_some(play)
 }
 
-fn wp_play(key: &str, value: &Value) -> Option<Play> {
+fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -> Option<Play> {
     if !finished(value) {
         return None;
     }
@@ -232,30 +284,171 @@ fn wp_play(key: &str, value: &Value) -> Option<Play> {
         ["ep", "tmdb", id, s, e] | ["show", "tmdb", id, s, e] => Some(Play {
             tmdb: id.parse().ok()?,
             show: true,
-            season: Some(s.parse().ok()?),
-            episode: Some(e.parse().ok()?),
+            season: slot_value(s)?,
+            episode: slot_value(e)?,
             at_ms,
         }),
-        _ => parts.iter().find_map(|p| {
-            let p = p.strip_prefix("add|").or_else(|| p.strip_prefix("tor|")).map_or(*p, |rest| rest);
-            if !p.starts_with("movie:") && !p.starts_with("show:") {
+        _ => {
+            if let Some(play) = parts.iter().find_map(|p| {
+                let p = p.strip_prefix("add|").or_else(|| p.strip_prefix("tor|")).map_or(*p, |rest| rest);
+                if !p.starts_with("movie:") && !p.starts_with("show:") {
+                    return None;
+                }
+                parse_play(p, at_ms)
+            }) {
+                return Some(play);
+            }
+            let playlist = matches!(parts.as_slice(), ["movie", _, _] | ["ep", _, _]);
+            if !key.starts_with("own:") && !playlist {
                 return None;
             }
-            parse_play(p, at_ms)
-        }),
+            let (show, tmdb, season, episode) = resolve(key)?;
+            (tmdb > 0).then_some(Play {
+                tmdb,
+                show,
+                season: if show { season } else { None },
+                episode: if show { episode } else { None },
+                at_ms,
+            })
+        }
     }
 }
 
 fn local_plays(store: &dyn Store, profile: &str, state: &State) -> Vec<Play> {
+    let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
     let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
+    let resolve = |key: &str| store.target(key);
     for (key, value) in store.wp_for(profile) {
-        let Some(play) = wp_play(&key, &value) else { continue };
-        if !removed.contains(play.identity().as_str()) {
+        let Some(play) = wp_play(&key, &value, &resolve) else { continue };
+        let hidden = removed.contains(play.identity().as_str())
+            || super::tombstone_at(&sent, &play.identity()).is_some_and(|t| play.at_ms <= t);
+        if !hidden {
             out.push(play);
         }
     }
+    // Pending plays covered by a tombstone are stale too.
+    out.retain(|play| {
+        !(super::tombstone_at(&sent, &play.identity()).is_some_and(|t| play.at_ms <= t))
+    });
     out
+}
+
+fn target_of_file(f: &crate::media::MediaFile) -> Option<Target> {
+    let tmdb = f.tmdb.filter(|t| *t > 0)?;
+    let show = f.kind == "episode";
+    Some((show, tmdb, if show { f.season } else { None }, if show { f.episode } else { None }))
+}
+
+/// A media-server file from the cached catalogue by its `own:<id>` key.
+fn target_of_cached_file(f: &Value, id: &str) -> Option<Target> {
+    if f["id"].as_str() != Some(id) {
+        return None;
+    }
+    let tmdb = f["tmdb"].as_i64().filter(|t| *t > 0)?;
+    let show = f["kind"].as_str() == Some("episode");
+    let season = f["season"].as_i64().and_then(|n| i32::try_from(n).ok());
+    let episode = f["episode"].as_i64().and_then(|n| i32::try_from(n).ok());
+    Some((show, tmdb, if show { season } else { None }, if show { episode } else { None }))
+}
+
+/// The season and episode number of provider episode [id] in a cached `get_series_info` answer.
+fn episode_in_answer(answer: &Value, id: &str) -> Option<(i32, i32)> {
+    let seasons: Vec<(i32, &Value)> = match &answer["episodes"] {
+        Value::Object(m) => m.iter().map(|(k, v)| (k.parse::<i32>().unwrap_or(0), v)).collect(),
+        Value::Array(a) => a.iter().enumerate().map(|(i, v)| (i as i32 + 1, v)).collect(),
+        _ => return None,
+    };
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+    for (season, list) in seasons {
+        for e in list.as_array().into_iter().flatten() {
+            let same = match &e["id"] {
+                Value::String(s) => s == id,
+                Value::Number(n) => n.to_string() == id,
+                _ => false,
+            };
+            if !same {
+                continue;
+            }
+            let s = e["season"].as_i64().filter(|n| *n > 0).or_else(|| number(&e["season"]).filter(|n| *n > 0)).unwrap_or(i64::from(season));
+            let n = number(&e["episode_num"])?;
+            return Some((i32::try_from(s).ok()?, i32::try_from(n).ok()?));
+        }
+    }
+    None
+}
+
+fn playlist_source(core: &Core, uid: &str) -> Option<String> {
+    let (kind, url, username) = core.link.synced(|s| {
+        let p = s.playlists.get(uid)?;
+        let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let kind = text("kind");
+        (!kind.is_empty()).then(|| (kind, text("url"), text("username")))
+    })?;
+    Some(crate::provider::source_key(&kind, &url, &username))
+}
+
+/// Resolve a finished position key the services can't read directly: an owned file or a playlist copy.
+fn resolve_media(core: &Core, key: &str) -> Option<Target> {
+    if let Some(id) = key.strip_prefix("own:") {
+        if let Some(media) = core.media.as_ref() {
+            let files = media.list_full();
+            if let Some(f) = files.iter().find(|f| f.id == id) {
+                return target_of_file(f);
+            }
+        }
+        let dir = crate::base_dir().join("cache").join("api");
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.ends_with(".json") && ["jellyfin-", "emby-", "silo-", "plex-"].iter().any(|p| name.starts_with(*p))) {
+                continue;
+            }
+            let Some(saved) = std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+            for f in saved["files"].as_array().into_iter().flatten() {
+                if let Some(target) = target_of_cached_file(f, id) {
+                    return Some(target);
+                }
+            }
+        }
+        return None;
+    }
+    let parts: Vec<&str> = key.split('|').collect();
+    match parts.as_slice() {
+        ["movie", uid, stream] => {
+            let source = playlist_source(core, *uid)?;
+            let tmdb = core.matcher.with_db(|db| {
+                db.query_row(
+                    "SELECT tmdbId FROM movie_identity_matches WHERE source = ? AND streamId = ? AND tmdbId IS NOT NULL AND confidence >= 0.95",
+                    [source.as_str(), *stream],
+                    |r| r.get::<_, i64>(0),
+                ).ok()
+            })?;
+            (tmdb > 0).then_some((false, tmdb, None, None))
+        }
+        ["ep", uid, rest] => {
+            let (series, episode_id) = rest.split_once('/')?;
+            let source = playlist_source(core, *uid)?;
+            let cached = side_file(&source, series)?;
+            let answer: Value = serde_json::from_slice(&std::fs::read(cached).ok()?).ok()?;
+            let (season, episode) = episode_in_answer(&answer, episode_id)?;
+            let file = core.provider.cached_file(&source, crate::provider::ACTIONS[1])?;
+            let rows = jasktv_engine::xtream::series_rows(std::fs::File::open(file).ok()?).ok()?;
+            let row = rows.into_iter().find(|r| r.series_id.as_str() == series)?;
+            let tmdb: i64 = row.tmdb_id?.trim().parse().ok()?;
+            let known = core.matcher.with_db(|db| {
+                db.query_row("SELECT 1 FROM canonical_shows WHERE tmdbId = ? AND validated = 1", [tmdb], |_| Ok(())).ok().is_some()
+            });
+            (tmdb > 0 && known).then_some((true, tmdb, Some(season), Some(episode)))
+        }
+        _ => None,
+    }
+}
+
+/// The API's cached provider series answer, if it is there.
+fn side_file(source: &str, series: &str) -> Option<std::path::PathBuf> {
+    let dir = crate::base_dir().join("cache").join("api").join("series");
+    let path = dir.join(format!("{}-{}.json", source.get(..16)?, series.replace(['/', '\\'], "")));
+    path.is_file().then_some(path)
 }
 
 fn read_connection(store: &dyn Store, service: Service, profile: &str) -> Option<Connection> {
@@ -298,10 +491,8 @@ fn error_text(error: &str) -> String {
 
 fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str) {
     let text = error_text(error);
-    let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = read_state(store, service, profile);
-    state.last_error = Some(text);
-    if let Err(e) = write_state(store, service, profile, &state) {
+    let result = update_state(store, service, profile, |state| state.last_error = Some(text.clone()), |_| true);
+    if let Err(e) = result {
         eprintln!("integrations: couldn't save sync error: {}", error_text(&e));
     }
 }
@@ -314,23 +505,21 @@ fn claim(store: &dyn Store, service: Service, profile: &str) -> bool {
     if me.is_empty() {
         return false;
     }
+    if !store.catch_up() {
+        return false;
+    }
     let now = store.now();
     let key = service.lease_key(profile);
     let held = store.shared("lease", &key);
     let holder = held.as_ref().and_then(|l| l["holder"].as_str());
     let until = held.as_ref().and_then(|l| l["until"].as_i64()).unwrap_or(0);
-    let their_rank = held.as_ref().and_then(|l| l["rank"].as_i64()).unwrap_or(0);
     let mine = store.rank();
     let ours = holder == Some(me.as_str()) && until >= now;
     let renew = ours && until - now < LEASE_MS - 90_000;
     if ours && !renew {
         return true;
     }
-    let take = holder.is_none()
-        || until < now
-        || (until < now + LEASE_MS / 2
-            && !ours
-            && (mine > their_rank || (mine == their_rank && holder.is_some_and(|h| me.as_str() < h))));
+    let take = holder.is_none() || until < now;
     if !(take || renew) {
         return false;
     }
@@ -346,6 +535,9 @@ fn claim(store: &dyn Store, service: Service, profile: &str) -> bool {
 fn lease_valid(store: &dyn Store, service: Service, profile: &str) -> bool {
     if !store.account() {
         return true;
+    }
+    if !store.catch_up() {
+        return false;
     }
     let me = store.device();
     let now = store.now();
@@ -408,6 +600,91 @@ fn prune_sent(sent: &mut BTreeMap<String, bool>) {
     sent.retain(|key, _| keep.contains(key));
 }
 
+fn sent_set(state: &State) -> BTreeSet<String> {
+    state.sent.keys().cloned().collect()
+}
+
+/// Union two copies of the sync state before writing: sent marks only grow. Old pending events are kept unless a
+/// newer sent mark or tombstone already covers them.
+fn merge_state(mut base: State, local: State) -> State {
+    for key in local.sent.keys() {
+        base.sent.insert(key.clone(), true);
+    }
+    prune_sent(&mut base.sent);
+    let sent = sent_set(&base);
+    let pending_base = std::mem::take(&mut base.pending);
+    let mut plays: Vec<Pending> = Vec::new();
+    let mut removes: Vec<Pending> = Vec::new();
+    for p in pending_base.into_iter().chain(local.pending.into_iter()) {
+        if p.remove {
+            if let Some(q) = removes.iter_mut().find(|q| q.id == p.id) {
+                let confirm = q.confirm || p.confirm;
+                if p.at_ms > q.at_ms {
+                    *q = p;
+                }
+                q.confirm = confirm;
+            } else {
+                removes.push(p);
+            }
+        } else if !plays.iter().any(|q| q.key() == p.key()) {
+            plays.push(p);
+        }
+    }
+    plays.retain(|p| {
+        if super::sent_watermark(&sent, &p.id).is_some_and(|t| p.at_ms <= t) {
+            return false;
+        }
+        !removes.iter().any(|r| r.id == p.id && r.at_ms >= p.at_ms)
+    });
+    removes.retain(|p| !super::tombstone_at(&sent, &p.id).is_some_and(|t| p.at_ms <= t));
+    base.pending = plays;
+    base.pending.extend(removes);
+    base.cursor = base.cursor.take().or(local.cursor);
+    base.last_error = base.last_error.take().or(local.last_error);
+    base.last_sync = base.last_sync.or(local.last_sync);
+    base
+}
+
+/// Read the account, merge it with this device's local copy, apply [mutate] and write. If another device wrote over
+/// the result, start again from the account's newer copy so neither device's pending events are lost.
+fn update_state(
+    store: &dyn Store,
+    service: Service,
+    profile: &str,
+    mutate: impl Fn(&mut State),
+    check: impl Fn(&State) -> bool,
+) -> Result<(), String> {
+    for _ in 0..4 {
+        let local = {
+            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            read_state(store, service, profile)
+        };
+        let account = store.account();
+        let fresh = !account || store.catch_up();
+        {
+            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            let base = read_state(store, service, profile);
+            let mut state = merge_state(base, local);
+            mutate(&mut state);
+            write_state(store, service, profile, &state)?;
+        }
+        if !account || !fresh {
+            return Ok(());
+        }
+        if !store.catch_up() {
+            return Ok(());
+        }
+        let after = {
+            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            read_state(store, service, profile)
+        };
+        if check(&after) {
+            return Ok(());
+        }
+    }
+    Err("another device kept changing the sync state".into())
+}
+
 fn commit(
     store: &dyn Store,
     service: Service,
@@ -416,34 +693,71 @@ fn commit(
     removed: &[Play],
     cursor: Option<Value>,
 ) -> Result<(), String> {
-    let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = read_state(store, service, profile);
-    for key in done {
-        state.sent.insert(key.clone(), true);
-    }
-    let removed_ids: BTreeSet<String> = removed.iter().map(Play::identity).collect();
-    for play in removed {
-        state.sent.insert(format!("{}|remove", play.key()), true);
-    }
-    prune_sent(&mut state.sent);
-    let held = state.sent.clone();
-    state.pending.retain(|p| {
-        if !p.remove {
-            let key = p.key();
-            return !done.contains(&key) && !held.contains_key(&key);
+    let done_c = done.clone();
+    let removed_c = removed.to_vec();
+    let cursor_c = cursor.clone();
+    let mutate = |state: &mut State| {
+        for key in &done_c {
+            state.sent.insert(key.clone(), true);
         }
-        !removed_ids.contains(&p.id)
-    });
-    if let Some(cursor) = cursor {
-        state.cursor = Some(cursor);
+        let removed_ids: BTreeSet<String> = removed_c.iter().map(Play::identity).collect();
+        for play in &removed_c {
+            state.sent.insert(format!("{}|remove", play.key()), true);
+        }
+        prune_sent(&mut state.sent);
+        let sent = sent_set(state);
+        state.pending.retain(|p| {
+            if !p.remove {
+                if done_c.contains(&p.key()) {
+                    return false;
+                }
+                return super::sent_watermark(&sent, &p.id).is_none_or(|t| p.at_ms > t);
+            }
+            if removed_ids.contains(&p.id) {
+                return false;
+            }
+            super::tombstone_at(&sent, &p.id).is_none_or(|t| p.at_ms > t)
+        });
+        if let Some(cursor) = &cursor_c {
+            state.cursor = Some(cursor.clone());
+        }
+        state.last_error = None;
+        state.last_sync = Some(store.now());
+    };
+    let check = |state: &State| {
+        let sent = sent_set(state);
+        for key in &done_c {
+            let Some((id, at)) = key.rsplit_once('|').and_then(|(id, at)| at.parse::<i64>().ok().map(|at| (id, at))) else {
+                if !sent.contains(key) {
+                    return false;
+                }
+                continue;
+            };
+            if super::sent_watermark(&sent, id).is_none_or(|t| t < at) {
+                return false;
+            }
+        }
+        for play in &removed_c {
+            if super::tombstone_at(&sent, &play.identity()).is_none_or(|t| t < play.at_ms) {
+                return false;
+            }
+        }
+        if let Some(cursor) = &cursor_c {
+            if state.cursor.as_ref() != Some(cursor) {
+                return false;
+            }
+        }
+        true
+    };
+    update_state(store, service, profile, mutate, check)?;
+    if !removed.is_empty() {
+        store.put_unwatched(profile, removed)?;
     }
-    state.last_error = None;
-    state.last_sync = Some(store.now());
-    write_state(store, service, profile, &state)
+    Ok(())
 }
 
 /// Pull, reconcile, write the union to this profile's positions, then push new local plays and confirmed removals.
-/// Both the service's pull/push and every state rewrite happen without holding a lock across network I/O.
+/// Both the service's pull/push and general state rewrites happen without holding a lock across network I/O.
 pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: &dyn HistoryService) -> Result<(), String> {
     if read_connection(store, service, profile).is_none() {
         return Ok(());
@@ -485,9 +799,18 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     for p in &state.pending {
         if p.remove && p.confirm {
             let play = p.play();
-            let already = sent.contains(&format!("{}|remove", play.key())) || remove.iter().any(|r| r.identity() == p.id);
-            if !already {
+            let covered = super::tombstone_at(&sent, &p.id).is_some_and(|t| t >= play.at_ms);
+            if !covered && !remove.iter().any(|r| r.identity() == p.id) {
                 remove.push(play);
+            }
+        }
+    }
+    let mut commit_removed = remove.clone();
+    for p in &state.pending {
+        if p.remove && p.confirm {
+            let play = p.play();
+            if !commit_removed.iter().any(|r| r.identity() == p.id && r.at_ms == play.at_ms) {
+                commit_removed.push(play);
             }
         }
     }
@@ -540,9 +863,10 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         .push
         .iter()
         .chain(pulled.plays.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
+        .chain(local.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .map(Play::key)
         .collect();
-    commit(store, service, profile, &done, &remove, cursor)
+    commit(store, service, profile, &done, &commit_removed, cursor)
 }
 
 /// Queue a local play (or a removal, confirmed only after the person said yes) without any network call except the
@@ -554,20 +878,32 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
     if read_connection(store, service, profile).is_none() {
         return Ok(());
     }
-    let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut state = read_state(store, service, profile);
     let id = play.identity();
-    if remove {
-        state.pending.retain(|p| p.id != id);
-        state.pending.push(Pending::of(play, true, confirm));
-    } else {
-        state.pending.retain(|p| p.id != id || !p.remove);
-        let token = play.key();
-        if !state.sent.contains_key(&token) && !state.pending.iter().any(|p| !p.remove && p.key() == token) {
-            state.pending.push(Pending::of(play, false, false));
+    let key = play.key();
+    let mutate = |state: &mut State| {
+        if remove {
+            state.pending.retain(|p| p.id != id);
+            state.pending.push(Pending::of(play, true, confirm));
+        } else {
+            state.pending.retain(|p| p.id != id || !p.remove);
+            let sent = sent_set(state);
+            let covered = super::sent_watermark(&sent, &id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
+            if !covered && !state.pending.iter().any(|p| !p.remove && p.key() == key) {
+                state.pending.push(Pending::of(play, false, false));
+            }
         }
-    }
-    write_state(store, service, profile, &state)
+    };
+    let check = |state: &State| {
+        let sent = sent_set(state);
+        if remove {
+            state.pending.iter().any(|p| p.remove && p.id == id)
+                || super::tombstone_at(&sent, &id).is_some_and(|t| t >= play.at_ms)
+        } else {
+            super::sent_watermark(&sent, &id).is_some_and(|t| t >= play.at_ms)
+                || state.pending.iter().any(|p| !p.remove && p.key() == key)
+        }
+    };
+    update_state(store, service, profile, mutate, check)
 }
 
 /// Forget a deleted profile's connections and sync states for both services.
@@ -678,6 +1014,7 @@ mod tests {
         account: bool,
         profiles: BTreeSet<String>,
         fail_state_puts: usize,
+        targets: BTreeMap<String, Target>,
     }
 
     #[derive(Clone)]
@@ -772,6 +1109,269 @@ mod tests {
 
         fn profile_exists(&self, profile: &str) -> bool {
             self.0.lock().unwrap().profiles.contains(profile)
+        }
+
+        fn catch_up(&self) -> bool {
+            true
+        }
+
+        fn target(&self, key: &str) -> Option<Target> {
+            self.0.lock().unwrap().targets.get(key).copied()
+        }
+
+        fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
+            let mut d = self.0.lock().unwrap();
+            for play in plays {
+                let key = format!("{profile}|{}", wp_key(play));
+                let Some(held) = d.positions.get(&key).cloned() else { continue };
+                if held["t"].as_i64().unwrap_or(0) > play.at_ms {
+                    continue;
+                }
+                let dur = held["d"].as_i64().filter(|d| *d > 0).unwrap_or(1);
+                d.positions.insert(key, json!({ "p": 0, "d": dur, "t": play.at_ms.saturating_add(1) }));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NetData {
+        settings: Mutex<BTreeMap<String, Value>>,
+        shared: Mutex<BTreeMap<(String, String), Value>>,
+        positions: Mutex<BTreeMap<String, Value>>,
+    }
+
+    /// Two devices sharing one account: each has its own cached copy until `catch_up` reads the account.
+    #[derive(Clone)]
+    struct Net(Arc<NetData>);
+
+    impl Net {
+        fn new() -> Self {
+            Net(Arc::new(NetData::default()))
+        }
+
+        fn device(&self, name: &str, account: bool) -> Device {
+            Device(Arc::new(DeviceData {
+                net: self.0.clone(),
+                name: name.into(),
+                rank: 3,
+                account,
+                now: 1_000_000,
+                local_settings: Mutex::new(BTreeMap::new()),
+                local_shared: Mutex::new(BTreeMap::new()),
+                local_positions: Mutex::new(BTreeMap::new()),
+                catch_up_ok: Mutex::new(true),
+                targets: Mutex::new(BTreeMap::new()),
+            }))
+        }
+
+        fn connect(&self, service: Service, profile: &str, token: &str) {
+            let c = json!({ "token": token, "refresh": "refresh", "expiresAt": 0, "user": "sam" });
+            self.0.settings.lock().unwrap().insert(service.connection_key(profile), c);
+        }
+
+        fn set_shared(&self, coll: &str, key: &str, value: Value) {
+            self.0.shared.lock().unwrap().insert((coll.into(), key.into()), value);
+        }
+
+        fn shared(&self, coll: &str, key: &str) -> Option<Value> {
+            self.0.shared.lock().unwrap().get(&(coll.into(), key.into())).cloned()
+        }
+
+        fn state(&self, service: Service, profile: &str) -> State {
+            self.0.settings.lock().unwrap().get(&service.state_key(profile))
+                .and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+        }
+    }
+
+    struct DeviceData {
+        net: Arc<NetData>,
+        name: String,
+        rank: i64,
+        account: bool,
+        now: i64,
+        local_settings: Mutex<BTreeMap<String, Value>>,
+        local_shared: Mutex<BTreeMap<(String, String), Value>>,
+        local_positions: Mutex<BTreeMap<String, Value>>,
+        catch_up_ok: Mutex<bool>,
+        targets: Mutex<BTreeMap<String, Target>>,
+    }
+
+    #[derive(Clone)]
+    struct Device(Arc<DeviceData>);
+
+    impl Device {
+        fn catch_up_ok(&self, ok: bool) {
+            *self.0.catch_up_ok.lock().unwrap() = ok;
+        }
+
+        fn state(&self, service: Service, profile: &str) -> State {
+            read_state(self, service, profile)
+        }
+    }
+
+    impl Store for Device {
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.0.local_settings.lock().unwrap().get(key).cloned()
+        }
+
+        fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)> {
+            self.0.local_settings.lock().unwrap().iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+
+        fn put_setting(&self, key: &str, value: Value) -> Result<(), String> {
+            self.0.local_settings.lock().unwrap().insert(key.into(), value.clone());
+            self.0.net.settings.lock().unwrap().insert(key.into(), value);
+            Ok(())
+        }
+
+        fn remove_setting(&self, key: &str) -> Result<(), String> {
+            self.0.local_settings.lock().unwrap().remove(key);
+            self.0.net.settings.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn shared(&self, coll: &str, key: &str) -> Option<Value> {
+            self.0.local_shared.lock().unwrap().get(&(coll.into(), key.into())).cloned()
+        }
+
+        fn put_shared(&self, coll: &str, key: &str, value: Value) -> Result<(), String> {
+            self.0.local_shared.lock().unwrap().insert((coll.into(), key.into()), value.clone());
+            self.0.net.shared.lock().unwrap().insert((coll.into(), key.into()), value);
+            Ok(())
+        }
+
+        fn wp_for(&self, profile: &str) -> Vec<(String, Value)> {
+            let prefix = format!("{profile}|");
+            self.0.local_positions.lock().unwrap().iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect()
+        }
+
+        fn put_watched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
+            let mut local = self.0.local_positions.lock().unwrap();
+            let mut remote = self.0.net.positions.lock().unwrap();
+            for play in plays {
+                let key = format!("{profile}|{}", wp_key(play));
+                for map in [&mut *local, &mut *remote] {
+                    if map.get(&key).and_then(|p| p["t"].as_i64()).unwrap_or(0) >= play.at_ms {
+                        continue;
+                    }
+                    map.insert(key.clone(), json!({ "p": 1, "d": 1, "t": play.at_ms }));
+                }
+            }
+            Ok(())
+        }
+
+        fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
+            let mut local = self.0.local_positions.lock().unwrap();
+            let mut remote = self.0.net.positions.lock().unwrap();
+            for play in plays {
+                let key = format!("{profile}|{}", wp_key(play));
+                for map in [&mut *local, &mut *remote] {
+                    let Some(held) = map.get(&key).cloned() else { continue };
+                    if held["t"].as_i64().unwrap_or(0) > play.at_ms {
+                        continue;
+                    }
+                    let dur = held["d"].as_i64().filter(|d| *d > 0).unwrap_or(1);
+                    map.insert(key.clone(), json!({ "p": 0, "d": dur, "t": play.at_ms.saturating_add(1) }));
+                }
+            }
+            Ok(())
+        }
+
+        fn now(&self) -> i64 {
+            self.0.now
+        }
+
+        fn device(&self) -> String {
+            self.0.name.clone()
+        }
+
+        fn rank(&self) -> i64 {
+            self.0.rank
+        }
+
+        fn account(&self) -> bool {
+            self.0.account
+        }
+
+        fn profile_exists(&self, profile: &str) -> bool {
+            profile == "main" || profile == "sam"
+        }
+
+        fn catch_up(&self) -> bool {
+            if !*self.0.catch_up_ok.lock().unwrap() {
+                return false;
+            }
+            *self.0.local_settings.lock().unwrap() = self.0.net.settings.lock().unwrap().clone();
+            *self.0.local_shared.lock().unwrap() = self.0.net.shared.lock().unwrap().clone();
+            *self.0.local_positions.lock().unwrap() = self.0.net.positions.lock().unwrap().clone();
+            true
+        }
+
+        fn target(&self, key: &str) -> Option<Target> {
+            self.0.targets.lock().unwrap().get(key).copied()
+        }
+    }
+
+    struct TestService {
+        pulls: Mutex<usize>,
+        pushes: Mutex<Vec<Vec<Play>>>,
+        removes: Mutex<Vec<Vec<Play>>>,
+        remote: Mutex<Vec<Play>>,
+        offline: Mutex<bool>,
+        on_pull: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl TestService {
+        fn new() -> Self {
+            TestService {
+                pulls: Mutex::new(0),
+                pushes: Mutex::new(Vec::new()),
+                removes: Mutex::new(Vec::new()),
+                remote: Mutex::new(Vec::new()),
+                offline: Mutex::new(false),
+                on_pull: Mutex::new(None),
+            }
+        }
+
+        fn pull_count(&self) -> usize {
+            *self.pulls.lock().unwrap()
+        }
+
+        fn push_count(&self) -> usize {
+            self.pushes.lock().unwrap().len()
+        }
+    }
+
+    impl HistoryService for TestService {
+        fn pull(&self, _profile: &str, _cursor: Option<&Value>) -> Result<Pull, String> {
+            if *self.offline.lock().unwrap() {
+                return Err("offline".into());
+            }
+            *self.pulls.lock().unwrap() += 1;
+            let hook = self.on_pull.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+            Ok(Pull { plays: self.remote.lock().unwrap().clone(), cursor: None })
+        }
+
+        fn push(&self, _profile: &str, plays: &[Play]) -> Result<Ack, String> {
+            if *self.offline.lock().unwrap() {
+                return Err("offline".into());
+            }
+            self.pushes.lock().unwrap().push(plays.to_vec());
+            self.remote.lock().unwrap().extend_from_slice(plays);
+            Ok(Ack::default())
+        }
+
+        fn remove(&self, _profile: &str, plays: &[Play]) -> Result<Ack, String> {
+            if *self.offline.lock().unwrap() {
+                return Err("offline".into());
+            }
+            self.removes.lock().unwrap().push(plays.to_vec());
+            self.remote.lock().unwrap().retain(|p| !plays.iter().any(|r| r.identity() == p.identity()));
+            Ok(Ack::default())
         }
     }
 
@@ -1064,5 +1664,188 @@ mod tests {
         forget_profile(&memory, "sam").unwrap();
         assert!(memory.setting(&Service::Trakt.connection_key("sam")).is_none());
         assert!(memory.setting(&Service::Trakt.state_key("sam")).is_none());
+    }
+
+    #[test]
+    fn an_old_local_copy_covered_by_a_newer_sent_mark_is_not_pushed_on_empty_deltas() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        memory.0.lock().unwrap().positions.insert("main|add|x|movie:5|pick".into(), json!({ "p": 1, "d": 1, "t": 100 }));
+        *fake.remote.lock().unwrap() = vec![film(5, 200)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the remote watch is newer and is imported");
+        assert!(memory.state(Service::Trakt, "main").sent.contains_key(&film(5, 200).key()));
+        *fake.remote.lock().unwrap() = Vec::new();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the second sync has an empty delta and must not push the old local copy");
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the third sync still sees the newer mark covering the old copy");
+    }
+
+    #[test]
+    fn a_pending_play_older_than_the_remote_watch_is_acknowledged_and_dropped() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(3, 200)];
+        queue(&memory, Service::Trakt, "main", &film(3, 100), false, false).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the older pending play is superseded by the remote watch");
+        assert!(memory.state(Service::Trakt, "main").pending.is_empty(), "the superseded pending play is acknowledged");
+        *fake.remote.lock().unwrap() = Vec::new();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "an empty delta later must not push the old pending play");
+    }
+
+    #[test]
+    fn a_stale_cache_does_not_take_a_lease_another_device_holds() {
+        let net = Net::new();
+        net.connect(Service::Trakt, "main", "secret");
+        let a = net.device("device-a", true);
+        a.catch_up();
+        let key = Service::Trakt.lease_key("main");
+        net.set_shared("lease", &key, json!({ "holder": "device-b", "rank": 3, "until": 1_000_000 + LEASE_MS }));
+        let svc = TestService::new();
+        sync_job(&a, Service::Trakt, "main", &svc).unwrap();
+        assert_eq!(svc.pull_count(), 0, "the valid lease in the account blocks the stale local cache");
+        assert_eq!(net.shared("lease", &key).unwrap()["holder"], "device-b");
+    }
+
+    #[test]
+    fn an_old_owner_whose_lease_was_replaced_cannot_push() {
+        let net = Net::new();
+        net.connect(Service::Trakt, "main", "secret");
+        let key = Service::Trakt.lease_key("main");
+        net.set_shared("lease", &key, json!({ "holder": "device-a", "rank": 3, "until": 1_000_000 + LEASE_MS }));
+        let a = net.device("device-a", true);
+        a.catch_up();
+        queue(&a, Service::Trakt, "main", &film(3, 300), false, false).unwrap();
+        let svc = TestService::new();
+        let net2 = net.clone();
+        let lease = key.clone();
+        *svc.on_pull.lock().unwrap() = Some(Box::new(move || {
+            net2.set_shared("lease", &lease, json!({ "holder": "device-b", "rank": 3, "until": 1_000_000 + LEASE_MS + 1000 }));
+        }));
+        assert!(sync_job(&a, Service::Trakt, "main", &svc).is_err(), "the replaced owner must be stopped");
+        assert_eq!(svc.push_count(), 0, "the old owner must not push after losing the lease in the account");
+        assert_eq!(a.state(Service::Trakt, "main").pending.len(), 1);
+    }
+
+    #[test]
+    fn ownership_is_not_assumed_when_the_account_cannot_be_read() {
+        let net = Net::new();
+        net.connect(Service::Trakt, "main", "secret");
+        let a = net.device("device-a", true);
+        a.catch_up();
+        a.catch_up_ok(false);
+        let svc = TestService::new();
+        sync_job(&a, Service::Trakt, "main", &svc).unwrap();
+        assert_eq!(svc.pull_count(), 0, "without a fresh account read no lease is taken");
+        assert!(net.shared("lease", &Service::Trakt.lease_key("main")).is_none());
+    }
+
+    #[test]
+    fn two_devices_queueing_on_the_same_account_keep_both_pending() {
+        let net = Net::new();
+        net.connect(Service::Trakt, "main", "secret");
+        let a = net.device("device-a", true);
+        let b = net.device("device-b", true);
+        a.catch_up();
+        b.catch_up();
+        queue(&a, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        queue(&b, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
+        let state = net.state(Service::Trakt, "main");
+        assert!(state.pending.iter().any(|p| p.key() == film(1, 100).key()), "the first device's queue survived the second write");
+        assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "the second device's queue was merged in");
+        a.catch_up();
+        assert_eq!(a.state(Service::Trakt, "main").pending.len(), 2);
+    }
+
+    #[test]
+    fn committing_a_sync_keeps_pending_queued_on_another_device() {
+        let net = Net::new();
+        net.connect(Service::Trakt, "main", "secret");
+        let a = net.device("device-a", true);
+        let b = net.device("device-b", true);
+        a.catch_up();
+        b.catch_up();
+        queue(&b, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
+        let done: BTreeSet<String> = [film(1, 100).key()].into();
+        commit(&a, Service::Trakt, "main", &done, &[], None).unwrap();
+        let state = net.state(Service::Trakt, "main");
+        assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "pending queued elsewhere must not be overwritten by commit");
+        assert!(state.sent.contains_key(&film(1, 100).key()), "the owner's acknowledged mark was saved");
+    }
+
+    #[test]
+    fn a_confirmed_removal_clears_the_watched_position_and_its_union() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(4, 400)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let none = |_: &str| -> Option<Target> { None };
+        assert!(memory.wp_for("main").iter().any(|(k, v)| wp_play(k, v, &none).is_some()), "the remote watch was imported");
+        queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.removes.lock().unwrap().len(), 1);
+        assert!(memory.state(Service::Trakt, "main").pending.is_empty());
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert!(memory.wp_for("main").iter().all(|(k, v)| wp_play(k, v, &none).is_none()), "the unwatched title is not finished locally any more");
+        let state = memory.state(Service::Trakt, "main");
+        let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
+        assert!(super::super::sent_watermark(&sent, "movie:4").is_some());
+        assert!(super::super::reconcile(&[film(4, 400)], &Pull::default(), &sent, &BTreeSet::new()).union.is_empty());
+    }
+
+    #[test]
+    fn a_show_play_without_season_or_episode_round_trips_through_positions() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        let play = Play { tmdb: 7, show: true, season: None, episode: None, at_ms: 100 };
+        *fake.remote.lock().unwrap() = vec![play.clone()];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let wp = memory.wp_for("main");
+        assert_eq!(wp.len(), 1);
+        assert_eq!(wp[0].0, "ep|tmdb|7|-|-", "absent season and episode are not encoded as S0E0");
+        let none = |_: &str| -> Option<Target> { None };
+        assert_eq!(wp_play(&wp[0].0, &wp[0].1, &none), Some(play.clone()));
+        *fake.remote.lock().unwrap() = Vec::new();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "the imported show-level watch must not be pushed back as S0E0");
+    }
+
+    #[test]
+    fn finished_playlist_and_own_positions_resolve_and_reach_push() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let file = crate::media::MediaFile { id: "f1".into(), kind: "movie".into(), tmdb: Some(43), ..Default::default() };
+        assert_eq!(target_of_file(&file), Some((false, 43, None, None)));
+        {
+            let mut d = memory.0.lock().unwrap();
+            d.positions.insert("main|movie|pl|123".into(), json!({ "p": 100, "d": 100, "t": 500 }));
+            d.targets.insert("movie|pl|123".into(), (false, 42, None, None));
+            d.positions.insert("main|own:f1".into(), json!({ "p": 100, "d": 100, "t": 600 }));
+            d.targets.insert("own:f1".into(), target_of_file(&file).unwrap());
+        }
+        let fake = Fake::new(memory.clone());
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let pushes = fake.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert!(pushes[0].contains(&film(42, 500)), "the playlist film reaches reconcile and push");
+        assert!(pushes[0].contains(&film(43, 600)), "the owned film reaches reconcile and push");
+    }
+
+    #[test]
+    fn a_cached_provider_series_answer_resolves_the_episode_number() {
+        let answer = json!({ "episodes": { "1": [{ "id": 7, "episode_num": "2" }, { "id": "8", "season": 2, "episode_num": 3 }] } });
+        assert_eq!(episode_in_answer(&answer, "7"), Some((1, 2)));
+        assert_eq!(episode_in_answer(&answer, "8"), Some((2, 3)));
+        assert_eq!(episode_in_answer(&answer, "9"), None);
+        let cached = json!({ "id": "emby-1", "kind": "episode", "tmdb": 9, "season": 1, "episode": 2 });
+        assert_eq!(target_of_cached_file(&cached, "emby-1"), Some((true, 9, Some(1), Some(2))));
+        assert_eq!(target_of_cached_file(&cached, "emby-2"), None);
     }
 }
