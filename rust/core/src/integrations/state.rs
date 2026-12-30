@@ -75,6 +75,13 @@ pub(crate) struct State {
     pub last_sync: Option<i64>,
 }
 
+/// Per-event settings to write and remove together; puts go first so an acknowledged play's mark lands before its
+/// pending record goes.
+pub(crate) struct SettingBatch {
+    pub puts: Vec<(String, Value)>,
+    pub removes: Vec<String>,
+}
+
 /// What the worker needs from core, apart from the service's own HTTP. A fake implementation drives the tests
 /// without a Core, account server or network.
 pub(crate) trait Store: Send + Sync {
@@ -82,6 +89,15 @@ pub(crate) trait Store: Send + Sync {
     fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)>;
     fn put_setting(&self, key: &str, value: Value) -> Result<(), String>;
     fn remove_setting(&self, key: &str) -> Result<(), String>;
+    fn change_settings(&self, batch: SettingBatch) -> Result<(), String> {
+        for (key, value) in batch.puts {
+            self.put_setting(&key, value)?;
+        }
+        for key in batch.removes {
+            self.remove_setting(&key)?;
+        }
+        Ok(())
+    }
     fn shared(&self, coll: &str, key: &str) -> Option<Value>;
     fn put_shared(&self, coll: &str, key: &str, value: Value) -> Result<(), String>;
     fn wp_for(&self, profile: &str) -> Vec<(String, Value)>;
@@ -181,6 +197,19 @@ impl Store for LinkStore {
 
     fn remove_setting(&self, key: &str) -> Result<(), String> {
         self.link.remove_and_share("st", key, |_| {})
+    }
+
+    fn change_settings(&self, batch: SettingBatch) -> Result<(), String> {
+        // Link::put_many seals and sends fifty per request, so a first sync doesn't make one account request per mark.
+        if !batch.puts.is_empty() {
+            let rows: Vec<(String, Option<Value>)> = batch.puts.into_iter().map(|(k, v)| (k, Some(v))).collect();
+            self.link.put_many("st", rows, |_| {})?;
+        }
+        if !batch.removes.is_empty() {
+            let rows: Vec<(String, Option<Value>)> = batch.removes.into_iter().map(|k| (k, None)).collect();
+            self.link.put_many("st", rows, |_| {})?;
+        }
+        Ok(())
     }
 
     fn shared(&self, coll: &str, key: &str) -> Option<Value> {
@@ -589,31 +618,33 @@ fn read_state(store: &dyn Store, service: Service, profile: &str) -> State {
     load_state(store, service, profile).state
 }
 
-/// Write only the meta record and the per-event pending/sent records that changed, so a concurrent queue on another
+/// Plan only the meta record and the per-event pending/sent records that changed, so a concurrent queue on another
 /// device keeps its own key. Additions go first: an acknowledged play is never removed before its mark is saved.
-fn write_state_changes(store: &dyn Store, service: Service, profile: &str, before: &Loaded, after: &State) -> Result<(), String> {
+fn write_state_changes(service: Service, profile: &str, before: &Loaded, after: &State) -> Result<SettingBatch, String> {
     let (pp, sp) = (pending_prefix(service, profile), sent_prefix(service, profile));
     let before_pending: BTreeMap<String, &Pending> = before.state.pending.iter().map(|p| (pending_record_key(p), p)).collect();
     let after_pending: BTreeMap<String, &Pending> = after.pending.iter().map(|p| (pending_record_key(p), p)).collect();
+    let mut puts = Vec::new();
+    let mut removes = Vec::new();
     for (mark, on) in &after.sent {
         if *on && (!before.sent_keys.contains(mark) || !before.state.sent.contains_key(mark)) {
-            store.put_setting(&format!("{sp}{mark}"), json!(true))?;
+            puts.push((format!("{sp}{mark}"), json!(true)));
         }
     }
     for (rk, p) in &after_pending {
         if !before.pending_keys.contains(rk) || before_pending.get(rk) != Some(p) {
             let value = serde_json::to_value(p).map_err(|e| e.to_string())?;
-            store.put_setting(&format!("{pp}{rk}"), value)?;
+            puts.push((format!("{pp}{rk}"), value));
         }
     }
     for rk in &before.pending_keys {
         if !after_pending.contains_key(rk) {
-            store.remove_setting(&format!("{pp}{rk}"))?;
+            removes.push(format!("{pp}{rk}"));
         }
     }
     for mark in &before.sent_keys {
         if after.sent.get(mark) != Some(&true) {
-            store.remove_setting(&format!("{sp}{mark}"))?;
+            removes.push(format!("{sp}{mark}"));
         }
     }
     let meta = State {
@@ -624,7 +655,8 @@ fn write_state_changes(store: &dyn Store, service: Service, profile: &str, befor
         last_sync: after.last_sync,
     };
     let value = serde_json::to_value(&meta).map_err(|e| e.to_string())?;
-    store.put_setting(&service.state_key(profile), value)
+    puts.push((service.state_key(profile), value));
+    Ok(SettingBatch { puts, removes })
 }
 
 fn error_text(error: &str) -> String {
@@ -813,13 +845,15 @@ fn update_state(
         };
         let account = store.account();
         let fresh = !account || store.catch_up();
-        {
+        let batch = {
             let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
             let loaded = load_state(store, service, profile);
             let mut state = merge_state(loaded.state.clone(), local);
             mutate(&mut state);
-            write_state_changes(store, service, profile, &loaded, &state)?;
-        }
+            write_state_changes(service, profile, &loaded, &state)?
+        };
+        // Account network writes happen after the lock is released: one profile's first sync must not block others.
+        store.change_settings(batch)?;
         if !account || !fresh {
             return Ok(());
         }
@@ -1037,53 +1071,46 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
     if store.account() {
         let _ = store.catch_up();
     }
-    let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = read_state(store, service, profile);
-    let marks = super::Marks::of(state.sent.keys());
-    if remove {
-        if marks.tombstone(&id).is_some_and(|t| t >= play.at_ms) {
-            return Ok(());
+    let batch = {
+        let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = read_state(store, service, profile);
+        let marks = super::Marks::of(state.sent.keys());
+        if remove {
+            if marks.tombstone(&id).is_some_and(|t| t >= play.at_ms) {
+                return Ok(());
+            }
+            if state.pending.iter().any(|p| p.remove && p.id.as_str() == id.as_str() && p.at_ms > play.at_ms) {
+                return Ok(());
+            }
+        } else {
+            let covered = marks.watermark(&id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
+            if covered || state.pending.iter().any(|p| !p.remove && p.key() == key) {
+                return Ok(());
+            }
         }
-        if state.pending.iter().any(|p| p.remove && p.id.as_str() == id.as_str() && p.at_ms > play.at_ms) {
-            return Ok(());
-        }
-    } else {
-        let covered = marks.watermark(&id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
-        if covered || state.pending.iter().any(|p| !p.remove && p.key() == key) {
-            return Ok(());
-        }
-    }
-    let stale: Vec<String> = state
-        .pending
-        .iter()
-        .filter(|p| if remove { p.id.as_str() == id.as_str() && pending_record_key(*p) != record } else { p.remove && p.id.as_str() == id.as_str() })
-        .map(|p| format!("{pp}{}", pending_record_key(p)))
-        .collect();
-    let value = serde_json::to_value(&pending).map_err(|e| e.to_string())?;
-    store.put_setting(&format!("{pp}{record}"), value)?;
-    for old in stale {
-        store.remove_setting(&old)?;
-    }
-    Ok(())
+        let stale: Vec<String> = state
+            .pending
+            .iter()
+            .filter(|p| if remove { p.id.as_str() == id.as_str() && pending_record_key(*p) != record } else { p.remove && p.id.as_str() == id.as_str() })
+            .map(|p| format!("{pp}{}", pending_record_key(p)))
+            .collect();
+        let value = serde_json::to_value(&pending).map_err(|e| e.to_string())?;
+        SettingBatch { puts: vec![(format!("{pp}{record}"), value)], removes: stale }
+    };
+    store.change_settings(batch)
 }
 
 /// Forget a deleted profile's connections and sync states for both services.
 pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), String> {
-    let mut first = Ok(());
+    let mut keys = Vec::new();
     for service in [Service::Trakt, Service::Simkl] {
-        let mut keys = vec![service.connection_key(profile), service.state_key(profile)];
+        keys.push(service.connection_key(profile));
+        keys.push(service.state_key(profile));
         for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
             keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
         }
-        for key in keys {
-            if let Err(e) = store.remove_setting(&key) {
-                if first.is_ok() {
-                    first = Err(e);
-                }
-            }
-        }
     }
-    first
+    store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
 }
 
 /// What `trigger` starts: scan only, no request. Each connected profile+service gets one one-shot thread, and a
@@ -1180,6 +1207,9 @@ mod tests {
         profiles: BTreeSet<String>,
         fail_state_puts: usize,
         targets: BTreeMap<String, Target>,
+        change_calls: usize,
+        change_rows: usize,
+        change_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
     #[derive(Clone)]
@@ -1227,6 +1257,26 @@ mod tests {
 
         fn remove_setting(&self, key: &str) -> Result<(), String> {
             self.0.lock().unwrap().settings.remove(key);
+            Ok(())
+        }
+
+        fn change_settings(&self, batch: SettingBatch) -> Result<(), String> {
+            let gate = {
+                let mut d = self.0.lock().unwrap();
+                d.change_calls += 1;
+                d.change_rows += batch.puts.len() + batch.removes.len();
+                d.change_gate.take()
+            };
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(std::time::Duration::from_secs(3));
+            }
+            for (key, value) in batch.puts {
+                self.put_setting(&key, value)?;
+            }
+            for key in batch.removes {
+                self.remove_setting(&key)?;
+            }
             Ok(())
         }
 
@@ -1861,12 +1911,143 @@ mod tests {
     }
 
     #[test]
+    fn sync_state_changes_go_in_one_batch_outside_the_mutation_lock() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        memory.connect(Service::Simkl, "other", "secret");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        memory.0.lock().unwrap().change_gate = Some((entered_tx, release_rx));
+        let writer = {
+            let memory = memory.clone();
+            std::thread::spawn(move || {
+                update_state(&memory, Service::Trakt, "main", |state| {
+                    for i in 1..=120i64 {
+                        state.sent.insert(film(i, 1_700_000_000_000).key(), true);
+                    }
+                }, |_| true)
+            })
+        };
+        entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("state batch write entered");
+        // Another profile can write while the first batch is out at the account.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let queuer = {
+            let memory = memory.clone();
+            std::thread::spawn(move || {
+                let r = queue(&memory, Service::Simkl, "other", &film(9, 900), false, false);
+                let _ = done_tx.send(r);
+            })
+        };
+        let second = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        let _ = release_tx.send(());
+        writer.join().unwrap().unwrap();
+        queuer.join().unwrap();
+        assert!(matches!(second, Ok(Ok(()))), "a second profile wrote while the first batch was waiting: {second:?}");
+        let d = memory.0.lock().unwrap();
+        assert_eq!(d.change_calls, 2, "one state write plus one queue record path used the batch op");
+        assert!(d.change_rows >= 122, "the 120 sent marks and meta went in one batch");
+        drop(d);
+        assert_eq!(memory.state(Service::Trakt, "main").sent.len(), 120);
+        assert_eq!(memory.state(Service::Simkl, "other").pending.len(), 1);
+    }
+
+    #[test]
+    fn link_store_batches_state_puts_and_removals_to_the_account() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let posts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let posts_server = posts.clone();
+        let server = std::thread::spawn(move || {
+            let mut seq = 0i64;
+            while !stop_server.load(std::sync::atomic::Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(x) => x,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() { continue; }
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" || line.is_empty() { break; }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() { continue; }
+                let is_post = first.starts_with("POST ");
+                let reply = if is_post {
+                    let sent: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let list = sent["records"].as_array().cloned().unwrap_or_default();
+                    posts_server.lock().unwrap().push(list.len());
+                    let accepted: Vec<Value> = list.iter().map(|r| {
+                        seq += 1;
+                        json!({ "id": r["id"], "seq": seq })
+                    }).collect();
+                    json!({ "seq": seq, "accepted": accepted, "stale": [], "rejected": [], "now": crate::link::now_ms() }).to_string()
+                } else {
+                    json!({ "seq": 0, "records": [], "more": false, "now": crate::link::now_ms() }).to_string()
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("jasktv-sync-batch-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = [7u8; 32];
+        let saved = json!({
+            "access_secret": "secret", "server": url.clone(), "token": "t", "device_id": "id",
+            "email": "e@example.invalid", "account_key": jasktv_engine::crypto::key_to_text(&key),
+            "record_rev": 0, "tag": "12345678", "paired_clients": [], "paired_mesh_key": null,
+            "pair_epoch": 0, "left": [], "ended_at": null
+        });
+        let path = dir.join("state.json");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let link = Link::load(path, &url, 7000, "full", vec![]);
+        let store = LinkStore::from_link(link);
+        update_state(&store, Service::Trakt, "main", |state| {
+            for i in 1..=120i64 { state.sent.insert(film(i, 1_700_000_000_000).key(), true); }
+        }, |_| true).unwrap();
+        {
+            let p = posts.lock().unwrap();
+            assert!(p.len() <= 4, "120 sent marks + meta went in {} account requests", p.len());
+            assert!(p.iter().all(|n| *n <= 50), "batches stay at fifty: {p:?}");
+            assert!(p.iter().sum::<usize>() >= 121);
+        }
+        posts.lock().unwrap().clear();
+        update_state(&store, Service::Trakt, "main", |state| {
+            for i in 1..=60i64 { state.sent.remove(&film(i, 1_700_000_000_000).key()); }
+        }, |_| true).unwrap();
+        {
+            let p = posts.lock().unwrap();
+            assert!(p.len() <= 4, "60 removals + meta went in {} account requests", p.len());
+            assert!(p.iter().all(|n| *n <= 50), "removal batches stay at fifty: {p:?}");
+            assert_eq!(p.iter().sum::<usize>(), 61);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_deleted_profiles_connections_and_state_are_removed() {
         let memory = Memory::new(true);
         memory.connect(Service::Trakt, "sam", "secret");
         queue(&memory, Service::Trakt, "sam", &film(6, 600), false, false).unwrap();
         assert_eq!(memory.state(Service::Trakt, "sam").pending.len(), 1);
+        memory.0.lock().unwrap().change_calls = 0;
         forget_profile(&memory, "sam").unwrap();
+        assert_eq!(memory.0.lock().unwrap().change_calls, 1, "forget removes all its records in one batch");
         assert!(memory.setting(&Service::Trakt.connection_key("sam")).is_none());
         assert!(memory.setting(&Service::Trakt.state_key("sam")).is_none());
         assert!(memory.state(Service::Trakt, "sam").pending.is_empty(), "per-event pending records are removed too");

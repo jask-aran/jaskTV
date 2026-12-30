@@ -2554,19 +2554,20 @@ impl Link {
     /// Writes many records of one collection: locally when signed out, or sealed in batches of 50 to the account.
     /// Accepted records are applied and shared; a refused record is reported while the rest stay. If the account can't
     /// be reached, a kept collection keeps its rows here and they can be sent again later.
-    pub fn put_many(
+    pub fn put_many<V: Into<Option<serde_json::Value>>>(
         &self,
         coll: &str,
-        rows: Vec<(String, serde_json::Value)>,
+        rows: Vec<(String, V)>,
         share: impl Fn(&records::WireRecord),
     ) -> Result<(), String> {
         if rows.is_empty() { return Ok(()); }
-        let rows: Vec<(String, serde_json::Value)> = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
+        let rows: Vec<(String, Option<serde_json::Value>)> = rows.into_iter().map(|(k, v)| (k, v.into())).collect();
+        let rows: Vec<(String, Option<serde_json::Value>)> = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
         if !self.has_account() {
             if KEPT.contains(&coll) {
                 {
                     let mut synced = self.synced.lock().unwrap();
-                    for (key, value) in rows { self.hold(&mut synced, coll, &key, Some(value)); }
+                    for (key, value) in rows { self.hold(&mut synced, coll, &key, value); }
                 }
                 self.save_synced();
                 crate::notices::look();
@@ -2586,7 +2587,7 @@ impl Link {
             // The account's write lock covers one request only: other writes and positions needn't wait for a big import.
             let clock_guard = self.clock.lock().unwrap();
             let clock = clock_guard.as_ref().ok_or("not signed in")?;
-            let mut sending: Vec<(String, serde_json::Value, String, records::WireRecord)> = Vec::with_capacity(end - at);
+            let mut sending: Vec<(String, Option<serde_json::Value>, String, records::WireRecord)> = Vec::with_capacity(end - at);
             {
                 let synced = self.synced.lock().unwrap();
                 for (row_key, value) in &rows[at..end] {
@@ -2595,7 +2596,7 @@ impl Link {
                     if held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
                         stamp = clock.next_after(held.as_deref().unwrap_or(""));
                     }
-                    let sealed = records::seal(&account_key, coll, row_key, &stamp, Some(value.clone()));
+                    let sealed = records::seal(&account_key, coll, row_key, &stamp, value.clone());
                     sending.push((row_key.clone(), value.clone(), stamp, sealed));
                 }
             }
@@ -2611,7 +2612,7 @@ impl Link {
                             let at = (coll.to_string(), row_key.clone());
                             if let Some(r) = result.rejected.iter().find(|r| r.id == sealed.id) {
                                 if let Some(w) = synced.pending.get_mut(&at) {
-                                    if w.value.as_ref() == Some(value) { w.refused = true; }
+                                    if w.value.as_ref() == value.as_ref() { w.refused = true; }
                                 }
                                 if refused.is_none() { refused = Some(r.reason.clone()); }
                                 continue;
@@ -2619,15 +2620,18 @@ impl Link {
                             let accepted = result.accepted.iter().any(|a| a.id == sealed.id);
                             let stale = result.stale.iter().any(|s| s.id == sealed.id);
                             if !accepted && !stale { continue; }
-                            let pending_other = synced.pending.get(&at).is_some_and(|w| w.value.as_ref() != Some(value));
+                            let pending_other = synced.pending.get(&at).is_some_and(|w| w.value.as_ref() != value.as_ref());
                             if accepted && !pending_other {
-                                if synced.pending.get(&at).is_some_and(|w| w.value.as_ref() == Some(value)) { synced.pending.remove(&at); }
+                                if synced.pending.get(&at).is_some_and(|w| w.value.as_ref() == value.as_ref()) { synced.pending.remove(&at); }
                                 if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st" | "xp") {
                                     if let Some(r) = records::open(&account_key, sealed) { Self::apply_client_record(Some(self), &mut synced, r); }
                                 } else {
                                     if synced.stamps.get(&at).is_none_or(|h| h < stamp) { synced.stamps.insert(at.clone(), stamp.clone()); }
                                     if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
-                                        synced.shared.insert(at.clone(), value.clone());
+                                        match value {
+                                            Some(v) => { synced.shared.insert(at.clone(), v.clone()); }
+                                            None => { synced.shared.remove(&at); }
+                                        }
                                     }
                                 }
                             }
@@ -2660,7 +2664,7 @@ impl Link {
                         {
                             let mut synced = self.synced.lock().unwrap();
                             for (row_key, value) in &rows[at..] {
-                                self.hold(&mut synced, coll, row_key, Some(value.clone()));
+                                self.hold(&mut synced, coll, row_key, value.clone());
                             }
                         }
                         self.save_synced();
