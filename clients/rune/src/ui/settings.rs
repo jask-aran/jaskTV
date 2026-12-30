@@ -427,8 +427,8 @@ fn servers(s: &State) -> Vec<El> {
             if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
                 rows.push(inset(small(format!("Open {url} and enter the code."))));
                 if on_tv() {
-                    let qr = qr_rows(url);
-                    if !qr.is_empty() { rows.push(inset(row().w_full().justify_center().child(qr_block_sized(&qr, 120.0)))); }
+                    let qr = qr_rows_cached(url);
+                    if !qr.is_empty() { rows.push(inset(row().w_full().justify_center().child(qr_block_sized(qr.as_slice(), 120.0)))); }
                 }
             }
         }
@@ -1181,10 +1181,10 @@ mod tests {
         assert_eq!(s.mdblist_note, None);
     }
 
-    /// A Silo Quick Connect code on a TV shows a QR code for its address, as a watch-history sign-in does.
+    /// A Silo Quick Connect code on a TV shows a QR code for its address, built once while it stays up.
     #[test]
     fn a_silo_quick_connect_code_has_a_qr_on_a_tv() {
-        let rt = settings_rt(Page::Sources, |s| {
+        let mut rt = settings_rt(Page::Sources, |s| {
             s.server_pending = Some((crate::model::ServerKind::Silo, serde_json::json!({
                 "code": "482913", "instructions": "Open https://silo.test/activate and enter the code.", "activate": "https://silo.test/activate"
             })));
@@ -1192,6 +1192,11 @@ mod tests {
         let all = keys(&rt);
         assert!(all.iter().any(|k| k == "silo-cancel"), "Cancel is beside the code");
         assert_eq!(all.iter().any(|k| k.starts_with("qr-")), crate::ui::on_tv(), "a TV shows a QR for the address to open on a phone");
+        if on_tv() {
+            crate::ui::QR_BUILDS.with(|c| c.set(0));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 0, "the held Silo QR is built once");
+        }
     }
 
     /// On a TV a watch-history sign-in shows its code beside a QR code, and on every layout Cancel is there.

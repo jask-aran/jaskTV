@@ -139,8 +139,8 @@ fn server(s: &State, z: &Sizes, kind: crate::model::ServerKind) -> Vec<El> {
         if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
             out.push(label(url.to_string(), 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide));
             if on_tv() {
-                let qr = qr_rows(url);
-                if !qr.is_empty() { out.push(qr_block_sized(&qr, 110.0)); }
+                let qr = qr_rows_cached(url);
+                if !qr.is_empty() { out.push(qr_block_sized(qr.as_slice(), 110.0)); }
             }
         }
         out.push(quiet_button("setup-cancel", "Cancel", z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-cancel"); }).tv_first());
@@ -550,6 +550,11 @@ mod tests {
         assert_eq!(there(&rt, &["server-code", "setup-cancel"]), [true, true]);
         let has_qr = rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("qr-")));
         assert_eq!(has_qr, on_tv(), "a TV shows a QR for the address to open on a phone");
+        if on_tv() {
+            crate::ui::QR_BUILDS.with(|c| c.set(0));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 0, "the held Silo QR is built once");
+        }
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "482913"), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("https://silo.test/activate")), "{texts:?}");
