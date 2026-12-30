@@ -426,6 +426,10 @@ fn servers(s: &State) -> Vec<El> {
                 button(format!("{}-cancel", kind.origin()), "Cancel", move |s, _| s.server_action(kind, "quick-cancel"))));
             if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
                 rows.push(inset(small(format!("Open {url} and enter the code."))));
+                if on_tv() {
+                    let qr = qr_rows(url);
+                    if !qr.is_empty() { rows.push(inset(row().w_full().justify_center().child(qr_block_sized(&qr, 120.0)))); }
+                }
             }
         }
     }
@@ -1177,6 +1181,19 @@ mod tests {
         // A later good answer clears the old note, so it isn't shown beside a list that now works.
         s.mdblist_reply(Ok(serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [], "rows": [], "error": null })));
         assert_eq!(s.mdblist_note, None);
+    }
+
+    /// A Silo Quick Connect code on a TV shows a QR code for its address, as a watch-history sign-in does.
+    #[test]
+    fn a_silo_quick_connect_code_has_a_qr_on_a_tv() {
+        let rt = settings_rt(Page::Sources, |s| {
+            s.server_pending = Some((crate::model::ServerKind::Silo, serde_json::json!({
+                "code": "482913", "instructions": "Open https://silo.test/activate and enter the code.", "activate": "https://silo.test/activate"
+            })));
+        });
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "silo-cancel"), "Cancel is beside the code");
+        assert_eq!(all.iter().any(|k| k.starts_with("qr-")), crate::ui::on_tv(), "a TV shows a QR for the address to open on a phone");
     }
 
     /// On a TV a watch-history sign-in shows its code beside a QR code, and on every layout Cancel is there.
