@@ -13,6 +13,7 @@ pub(crate) mod shortcuts;
 mod parity;
 pub(crate) mod anime;
 pub(crate) mod setup;
+pub(crate) mod import;
 mod sign_in;
 mod syncing;
 pub(crate) mod downloads;
@@ -1919,6 +1920,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     if s.account_open && (desktop_layout() || s.open.is_empty()) { root = root.child(account_menu(s)); }
     if let Some(p) = manage::files_panel(s, w) { root = root.child(p); }
     if let Some(n) = manage::notice(s, w) { root = root.child(n); }
+    if import::is_open(s) { root = root.child(import::panel(s, w, h)); }
     // The show-wide Sources overview sits under the per-episode sheet: shown only while that sheet
     // is closed, so picking an episode (or dismissing its sheet) moves between the two. The season
     // download picker is a mode of this same dialog (`show_season_download_open`), not a second one.
@@ -8086,6 +8088,12 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
 
 fn plural_versions(n: usize) -> String { format!("{n} version{}", if n == 1 { "" } else { "s" }) }
 
+/// "Instant · TorBox" for a cached torrent, else None; the service is shown in its own spelling.
+fn instant_pill(src: &Source) -> Option<String> {
+    let s = src.instant.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("Instant · {}", match s { "torbox" => "TorBox", "premiumize" => "Premiumize", "realdebrid" => "Real-Debrid", other => other }))
+}
+
 /// What an add-on's copies are listed under together: the add-on, how good they are, and whether they are ready. Empty for
 /// any other source, which has one copy.
 fn version_of(src: &Source) -> String {
@@ -8140,6 +8148,8 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     } else if is_default {
         name = name.child(marker("Default", true));
     }
+    if let Some(pill) = instant_pill(src) { name = name.child(marker(&pill, false)); }
+    else if src.origin == "torrent" { name = name.child(marker("Torrent", false)); }
     if src.pack { name = name.child(marker("Season pack", false)); }
     // The one technical line: codec, HDR, sound, size, duration, container and where it came from.
     // The probe says most of it where the server has read the file; else the file's (and version's)
@@ -12023,5 +12033,49 @@ mod computer_name_tests {
     fn this_computers_name_is_mac_pc_or_linux_computer_wherever_it_is_written() {
         assert_eq!([computer_name(true, false, false), computer_name(false, false, false), computer_name(false, true, false)], ["this Mac", "this PC", "this computer"]);
         assert_eq!([computer_name(true, false, true), computer_name(false, false, true), computer_name(false, true, true)], ["This Mac", "This PC", "This computer"]);
+    }
+}
+
+#[cfg(test)]
+mod sources_instant_tests {
+    use super::*;
+
+    fn size() -> (f32, f32) { if on_tv() { (960.0, 540.0) } else if forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) } }
+
+    /// Core sorts cached torrents first inside the torrent group; the sheet labels them and draws the order it was given.
+    #[test]
+    fn instant_pills_mark_cached_torrents_only_and_core_order_is_kept() {
+        let sources = vec![
+            Source { key: "tor|movie:1|normal".into(), origin: "torrent".into(), from: "Index".into(), version: "1080p".into(), ..Default::default() },
+            Source { key: "tor|movie:1|cached".into(), origin: "torrent".into(), from: "Index".into(), version: "1080p".into(),
+                instant: Some("torbox".into()), ..Default::default() },
+            Source { key: "tor|movie:1|premium".into(), origin: "torrent".into(), from: "Other".into(), version: "720p".into(),
+                instant: Some("premiumize".into()), ..Default::default() },
+            Source { key: "pl|movie:1|copy".into(), origin: "playlist".into(), from: "List".into(), version: "720p".into(), ..Default::default() },
+        ];
+        let size = size();
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.library = Some(Library::default());
+        let card = Card { key: "movie:1".into(), title: "A film".into(), tmdb: Some(1), ..Default::default() };
+        s.open.push(crate::Open { card: card.clone(), page: Some(TitlePage { card: card.clone(), ..Default::default() }), season: 1,
+            downloaded_only: false, guide: vec![], late: false, sources: Some(crate::SourcesSheet { episode: None, expanded: false }), person: None });
+        s.sources = Some(("movie|1|0".into(), Sources { sources, torrents: "done".into(), addons: "off".into(), ..Default::default() }));
+        let mut rt = rune::Runtime::new(s, view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        let els: Vec<rune::ElementInfo> = rt.elements();
+        let row = |key: &str| format!("source-{key}");
+        let has = |path_key: &str, text: &str| els.iter().any(|e| e.path.split('/').any(|k| k == path_key) && e.text.as_deref() == Some(text));
+        assert!(has(&row("tor|movie:1|cached"), "Instant · TorBox"), "a TorBox cached torrent gets its pill");
+        assert!(has(&row("tor|movie:1|premium"), "Instant · Premiumize"), "a Premiumize cached torrent gets its pill");
+        assert!(has(&row("tor|movie:1|normal"), "Torrent"), "a plain torrent is marked Torrent");
+        assert!(!els.iter().any(|e| e.path.split('/').any(|k| k == row("tor|movie:1|normal")) && e.text.as_deref().is_some_and(|t| t.contains("Instant"))),
+            "a plain torrent has no Instant pill");
+        assert!(!els.iter().any(|e| e.path.split('/').any(|k| k == row("tor|movie:1|cached")) && e.text.as_deref() == Some("Torrent")),
+            "an instant torrent is not also called plain Torrent");
+        assert!(!els.iter().any(|e| e.path.split('/').any(|k| k == row("pl|movie:1|copy"))
+            && e.text.as_deref().is_some_and(|t| t == "Torrent" || t.contains("Instant"))), "a playlist copy carries neither torrent pill");
+        let y = |key: &str| { let full = row(key); els.iter().find(|e| e.key.as_deref() == Some(full.as_str())).map(|e| e.rect[1]).unwrap_or_else(|| panic!("no row {key}")) };
+        assert!(y("tor|movie:1|normal") < y("tor|movie:1|cached"), "the sheet keeps the order core sent instead of sorting again");
     }
 }
