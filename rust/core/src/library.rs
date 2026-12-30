@@ -1113,17 +1113,57 @@ pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
     }
 }
 
+/// The free-space caches' clock. In tests a thread can move it forward without sleeping through a TTL.
+#[cfg(not(test))]
+fn free_now() -> Instant { Instant::now() }
+
+#[cfg(test)]
+fn free_now() -> Instant {
+    let ahead = FREE_AHEAD.with(|c| c.get());
+    Instant::now().checked_add(ahead).unwrap_or_else(Instant::now)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FREE_AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Moves this test thread's free-space caches `by` forward for the next read.
+#[cfg(test)]
+pub(crate) fn set_free_ahead(by: Duration) { FREE_AHEAD.with(|c| c.set(by)); }
+
 /// Free space where frequent wakes check it: read again only after [FREE_TTL], so a wake doesn't spawn `df`.
 pub(crate) fn free_bytes_kept(dir: &PathBuf) -> Option<u64> {
     static LAST: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Instant, Option<u64>)>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-    let now = Instant::now();
+    let now = free_now();
     let mut all = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, bytes)) = all.get(dir) {
         if now.saturating_duration_since(*at) < FREE_TTL { return *bytes; }
     }
     let bytes = free_bytes(dir);
     all.retain(|_, (at, _)| now.saturating_duration_since(*at) < FREE_TTL);
+    all.insert(dir.clone(), (now, bytes));
+    bytes
+}
+
+/// How long the free space in a device's presence is reused. Presence heartbeats arrive every few seconds; spawning
+/// `df` for each one costs a process on a TV and tells nobody anything new.
+const FREE_REPORT_TTL: Duration = Duration::from_secs(60);
+
+/// Free space as recorder presence reports it, kept longer than [free_bytes_kept] so heartbeats and playback ticks
+/// don't ask the disk every few seconds.
+pub(crate) fn free_bytes_presence(dir: &PathBuf) -> Option<u64> {
+    static LAST: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Instant, Option<u64>)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let now = free_now();
+    let mut all = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bytes)) = all.get(dir) {
+        if now.saturating_duration_since(*at) < FREE_REPORT_TTL { return *bytes; }
+    }
+    // On a miss, share the read with the short-lived cache so the roster and the recording runner agree.
+    let bytes = free_bytes_kept(dir);
+    all.retain(|_, (at, _)| now.saturating_duration_since(*at) < FREE_REPORT_TTL);
     all.insert(dir.clone(), (now, bytes));
     bytes
 }

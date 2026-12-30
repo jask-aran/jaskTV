@@ -1951,7 +1951,7 @@ fn kind_of(core: &crate::Core) -> Device {
 /// This device as the recorder sees it: its room and whether a TV has a folder chosen.
 fn local_recorder(core: &crate::Core) -> Recorder {
     let folder = folder_of(core);
-    let free = crate::library::free_bytes_kept(&folder).unwrap_or(0);
+    let free = crate::library::free_bytes_presence(&folder).unwrap_or(0);
     let kind = kind_of(core);
     let folder_ok = kind != Device::Tv || core.library.is_some();
     Recorder { id: me_of(core), kind, able: true, main: false, free, folder: folder_ok }
@@ -3234,6 +3234,28 @@ mod tests {
         assert_eq!(second, first, "the next wake reused the free space instead of asking the disk again");
         drop(machine);
         drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_presence_reuses_its_free_space_across_heartbeats() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-report-free-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core(&dir, &Rule::default());
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        let before = crate::library::free_reads(&folder);
+        crate::library::set_free_ahead(Duration::ZERO);
+        let first = recorder_fields(&core);
+        let after_first = crate::library::free_reads(&folder);
+        // Five seconds later is past `free_bytes_kept`'s 2 s cache, so a heartbeat would have spawned `df` again.
+        crate::library::set_free_ahead(Duration::from_secs(5));
+        let second = recorder_fields(&core);
+        let after_second = crate::library::free_reads(&folder);
+        crate::library::set_free_ahead(Duration::ZERO);
+        assert_eq!(after_first - before, 1, "the first report asks the disk once");
+        assert_eq!(after_second, after_first, "a later heartbeat reused the free space it reported");
+        assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
