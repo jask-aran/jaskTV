@@ -47,6 +47,7 @@ mod import;
 mod media_servers;
 mod introdb;
 mod mdblist;
+mod addon_catalog;
 mod live;
 mod live_look;
 mod live_made;
@@ -77,6 +78,7 @@ pub struct Api {
     phone_form: phone_form::PhoneForm,
     live: live::Guide,
     titles: ext_titles::ExtTitles,
+    debrid: debrid::Debrid,
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
     addons: addons::Addons,
@@ -909,6 +911,7 @@ impl Api {
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
             titles: ext_titles::ExtTitles::at(&dir),
+            debrid: debrid::Debrid::new(),
             addons: addons::Addons::at(&dir),
             subtitles: subtitles::Subtitles::at(&dir),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
