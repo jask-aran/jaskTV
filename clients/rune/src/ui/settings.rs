@@ -17,15 +17,15 @@ impl Page {
             .flat_map(move |p| [Some(p), tells.filter(|_| p == Page::Playback)]).flatten()
     }
 
-    fn name(self) -> &'static str {
+    fn name(self, keeps_library: bool) -> &'static str {
         match self {
             Page::Account => "Account & devices",
             Page::Sources => "Playlists & services",
             Page::Library => "Library",
             Page::Playback => "Playback",
             Page::Look => "Appearance",
-            // A computer is one itself.
-            Page::Server => if cfg!(windows) { "Server" } else { "Home server" },
+            // A computer that keeps a library is the server itself.
+            Page::Server => if keeps_library { "Server" } else { "Home server" },
             Page::Parental => "Parental controls",
             Page::About => "About",
             Page::Notifications => "Notifications",
@@ -80,7 +80,7 @@ pub(super) fn list(s: &State, header: f32, under_header: bool) -> El {
             .fill(white(if on { 0.16 } else { 0.0 })).hover_fill(white(if on { 0.16 } else { 0.08 }))
             .tv().on_press(move |s: &mut State, tx: &mut Tx| s.show_settings_page(Some(p), tx))
             .child(icon(p.icon(), if tv { 17.0 } else { 19.0 }).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-            .child(label(p.name(), if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).truncate().grow(1.0).shrink());
+            .child(label(p.name(s.keeps_library()), if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).truncate().grow(1.0).shrink());
         // A remote turns the pages by moving along the list; Right goes in. Coming back, the arrow lands on whichever
         // line is nearest, so it's put on the page that's open instead of turning to another.
         if tv {
@@ -110,11 +110,11 @@ pub(super) fn page(s: &State, w: f32) -> El {
     match s.settings_page {
         Some(p) => body.child(row().w_full().gap(12.0).items_center()
                 .child(glass_circle_in_page(&icons::BACK, "Settings", 40.0).key("settings-back").on_press(|s: &mut State, tx: &mut Tx| s.show_settings_page(None, tx)))
-                .child(label(p.name(), 22.0, 700.0, c(INK)).truncate().shrink()))
+                .child(label(p.name(s.keeps_library()), 22.0, 700.0, c(INK)).truncate().shrink()))
             .children(cards(s, p, width)),
         None => {
             let rows = Page::all().map(|p| {
-                let mut words = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name(), 15.0, 600.0, c(INK)).truncate());
+                let mut words = col().grow(1.0).shrink().min_w(0.0).gap(1.0).child(label(p.name(s.keeps_library()), 15.0, 600.0, c(INK)).truncate());
                 if let Some(now) = now_line(s, p) { words = words.child(label(now, 12.0, 400.0, white(0.55)).truncate()); }
                 row().key(p.key()).w_full().h(58.0).px(16.0).gap(14.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.06)).tv()
                     .on_press(move |s: &mut State, tx: &mut Tx| s.show_settings_page(Some(p), tx))
@@ -688,4 +688,15 @@ fn about(s: &State) -> Vec<El> {
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     rows.push(setting("Playlist titles matched to TMDB", matching.as_deref(), button("refresh-matching", if matching.is_some() { "Refresh" } else { "Show" }, |s, _| s.load_matching())));
     vec![card(rows)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_computer_that_keeps_a_library_calls_the_server_page_server() {
+        assert_eq!(Page::Server.name(true), "Server");
+        assert_eq!(Page::Server.name(false), "Home server", "a phone, TV or website is another device");
+    }
 }
