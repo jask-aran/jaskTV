@@ -15,8 +15,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) mod iptv;
 pub(super) mod nuvio;
@@ -29,6 +30,13 @@ const MOST_SAMPLES: usize = 12;
 const MOST_WARNINGS: usize = 20;
 const MOST_PROFILES: usize = 8;
 const MOST_WATCHED: usize = 20_000;
+/// How many series one preview looks up episode lists for, and how long all of those lookups may take together.
+const MOST_LOOKUPS: usize = 8;
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
+const LOOKUP_WORKERS: usize = 4;
+const VIDEOS_KEPT: Duration = Duration::from_secs(600);
+const VIDEOS_LEFT_ALONE: Duration = Duration::from_secs(20);
+const MOST_CACHED_VIDEOS: usize = 256;
 const STREMIO_SETTING: &str = "stremioAddons";
 static PLAYLIST_ADD: Mutex<()> = Mutex::new(());
 
@@ -296,7 +304,9 @@ fn preview_for(core: &Core, req: &Value) -> Result<Preview, String> {
                 return Err("Enter your Stremio email and password.".into());
             }
             let fetched = stremio::fetch(&email, &password);
-            stremio_preview(target, fetched, include_secrets)
+            stremio_preview_with(target, fetched, include_secrets, |id| {
+                lookup_series_videos(id, series_videos, |id| addon_series_videos(core, id))
+            })
         }
         "iptv" => {
             let draft = iptv::detect(core, req)?;
@@ -319,6 +329,15 @@ fn preview_for(core: &Core, req: &Value) -> Result<Preview, String> {
 }
 
 fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>, include_secrets: bool) -> Result<Preview, String> {
+    stremio_preview_with(target, fetched, include_secrets, |id| lookup_series_videos(id, series_videos, |_| None))
+}
+
+fn stremio_preview_with(
+    target: String,
+    fetched: Result<stremio::RawStremio, String>,
+    include_secrets: bool,
+    fetch: impl Fn(&str) -> Option<Vec<Value>> + Sync,
+) -> Result<Preview, String> {
     let (plan, preview) = match fetched {
         Err(why) => (
             Plan { source: Source::Stremio { addons: Vec::new(), items: Vec::new() }, include_secrets, target },
@@ -333,9 +352,12 @@ fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>,
         ),
         Ok(raw) => {
             let (plan_addons, valid_addons, mut skipped) = split_addons(&raw.addons);
-            let items = enrich_items(&raw.items, series_videos);
+            let (items, not_looked) = enrich_items_bounded(&raw.items, fetch, MOST_LOOKUPS, LOOKUP_DEADLINE);
             let (rows, mut warnings, item_skips) = map_items(&items);
             skipped += item_skips;
+            if not_looked > 0 && warnings.len() < MOST_WARNINGS {
+                warnings.push(format!("Skipped episode lookups for {not_looked} show(s); their watched history may be incomplete."));
+            }
             if skipped > 0 && warnings.len() < MOST_WARNINGS {
                 warnings.push(format!("Skipped {skipped} item(s) that can’t be imported."));
             }
@@ -566,51 +588,142 @@ fn watched_episodes(item: &Value, item_id: &str, anchor: &str, anchor_len: usize
     (watched, unresolved)
 }
 
-fn enrich_items(items: &[Value], fetch: impl Fn(&str) -> Option<Vec<Value>>) -> Vec<Value> {
-    items.iter().map(|item| {
-        let mut out = item.clone();
+type VideoCache = Mutex<HashMap<String, (Instant, Option<Vec<Value>>)>>;
+
+fn enrich_items(items: &[Value], fetch: impl Fn(&str) -> Option<Vec<Value>> + Sync) -> Vec<Value> {
+    enrich_items_bounded(items, fetch, MOST_LOOKUPS, LOOKUP_DEADLINE).0
+}
+
+/// Looks up the episode lists a series' watched bitfield needs, a bounded number concurrently, each id at most once.
+/// Returns how many series were left without a lookup because of the cap or the deadline.
+fn enrich_items_bounded(
+    items: &[Value],
+    fetch: impl Fn(&str) -> Option<Vec<Value>> + Sync,
+    limit: usize,
+    deadline: Duration,
+) -> (Vec<Value>, u32) {
+    let mut out = items.to_vec();
+    let mut order: Vec<String> = Vec::new();
+    let mut targets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, item) in out.iter().enumerate() {
         let watched = item["state"]["watched"].as_str().unwrap_or("").trim();
         let has_videos = item["videos"].is_array() || item["meta"]["videos"].is_array();
         if item["type"].as_str() == Some("series") && !watched.is_empty() && !has_videos {
             if let Some(id) = item["_id"].as_str().or_else(|| item["id"].as_str()).map(str::trim).filter(|id| !id.is_empty()) {
-                if let Some(videos) = fetch(id).filter(|v| !v.is_empty()) {
-                    out["videos"] = Value::Array(videos);
+                if !targets.contains_key(id) {
+                    order.push(id.to_string());
                 }
+                targets.entry(id.to_string()).or_default().push(i);
             }
         }
-        out
-    }).collect()
+    }
+    let mut skipped = order.len().saturating_sub(limit) as u32;
+    let wanted: Vec<String> = order.into_iter().take(limit).collect();
+    if wanted.is_empty() {
+        return (out, skipped);
+    }
+    let until = Instant::now() + deadline;
+    let slots: Vec<Mutex<Option<Option<Vec<Value>>>>> = wanted.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let workers = wanted.len().min(LOOKUP_WORKERS.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if Instant::now() >= until { break; }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(id) = wanted.get(i) else { break; };
+                let got = fetch(id);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+            });
+        }
+    });
+    for (id, slot) in wanted.iter().zip(slots) {
+        let got = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        match got {
+            Some(Some(videos)) if !videos.is_empty() => {
+                for i in targets.get(id).into_iter().flatten().copied() {
+                    out[i]["videos"] = Value::Array(videos.clone());
+                }
+            }
+            Some(_) => {}
+            None => skipped = skipped.saturating_add(1),
+        }
+    }
+    (out, skipped)
 }
 
-fn series_videos(id: &str) -> Option<Vec<Value>> {
-    #[cfg(test)]
+fn tt_id(id: &str) -> bool {
+    id.strip_prefix("tt").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Episode lists come from Cinemeta only for IMDb ids; any other id is asked of the enabled add-ons' meta resource.
+fn lookup_series_videos(
+    id: &str,
+    cinemeta: impl FnOnce(&str) -> Option<Vec<Value>>,
+    addons: impl FnOnce(&str) -> Option<Vec<Value>>,
+) -> Option<Vec<Value>> {
+    if tt_id(id) { cinemeta(id) } else { addons(id) }
+}
+
+/// One cached answer per id, with the fetch done outside the cache lock so one slow lookup can't block another preview.
+fn cached_videos(cache: &VideoCache, id: &str, fetch: impl FnOnce() -> Option<Vec<Value>>) -> Option<Vec<Value>> {
     {
-        let _ = id;
-        None
-    }
-    #[cfg(not(test))]
-    {
-        type Cached = HashMap<String, (Instant, Option<Vec<Value>>)>;
-        static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut held = cache.lock().unwrap();
-        held.retain(|_, (at, videos)| at.elapsed() < if videos.is_some() { Duration::from_secs(600) } else { Duration::from_secs(20) });
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|_, (at, videos)| at.elapsed() < if videos.is_some() { VIDEOS_KEPT } else { VIDEOS_LEFT_ALONE });
         if let Some((_, videos)) = held.get(id) {
             return videos.clone();
         }
-        let fetched = fetch_series_videos(id);
-        if held.len() >= 256 {
-            if let Some(oldest) = held.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
-                held.remove(&oldest);
-            }
-        }
-        held.insert(id.to_string(), (Instant::now(), fetched.clone()));
-        fetched
     }
+    let fetched = fetch();
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if held.len() >= MOST_CACHED_VIDEOS {
+        if let Some(oldest) = held.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+            held.remove(&oldest);
+        }
+    }
+    held.insert(id.to_string(), (Instant::now(), fetched.clone()));
+    fetched
+}
+
+fn normalise_videos(list: &[Value]) -> Vec<Value> {
+    list.iter().take(4000).filter_map(|v| {
+        let vid = v["id"].as_str()?;
+        let at = match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64()).or_else(|| v["number"].as_i64())) {
+            (Some(s), Some(e)) => (s, e),
+            _ => return None,
+        };
+        Some(json!({ "id": vid, "season": at.0, "episode": at.1 }))
+    }).collect()
+}
+
+fn declares_meta(m: &super::addons::Manifest, kind: &str, id: &str) -> bool {
+    let fits = |types: &[String], prefixes: &[String]| {
+        let types: &[String] = if types.is_empty() { &m.types } else { types };
+        let prefixes: &[String] = if prefixes.is_empty() { &m.prefixes } else { prefixes };
+        (types.is_empty() || types.iter().any(|t| t == kind)) && (prefixes.is_empty() || prefixes.iter().any(|p| id.starts_with(p)))
+    };
+    m.resources.iter().any(|r| match r {
+        super::addons::ManifestResource::Short(name) => name == "meta" && fits(&[], &[]),
+        super::addons::ManifestResource::Full { name, types, prefixes } => name == "meta" && fits(types, prefixes),
+    })
+}
+
+#[cfg(test)]
+fn series_videos(_id: &str) -> Option<Vec<Value>> {
+    None
+}
+
+#[cfg(not(test))]
+fn series_videos(id: &str) -> Option<Vec<Value>> {
+    if !tt_id(id) { return None; }
+    static CACHE: OnceLock<VideoCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_videos(cache, id, || fetch_series_videos(id))
 }
 
 #[cfg(not(test))]
 fn fetch_series_videos(id: &str) -> Option<Vec<Value>> {
+    if !tt_id(id) { return None; }
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = AGENT.get_or_init(|| {
         ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(4)).user_agent("jaskTV").build()
@@ -621,15 +734,29 @@ fn fetch_series_videos(id: &str) -> Option<Vec<Value>> {
     reply.into_reader().take(2 << 20).read_to_end(&mut body).ok()?;
     let answer: Value = serde_json::from_slice(&body).ok()?;
     let list = answer["meta"]["videos"].as_array()?;
-    let out: Vec<Value> = list.iter().take(4000).filter_map(|v| {
-        let vid = v["id"].as_str()?;
-        let at = match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64()).or_else(|| v["number"].as_i64())) {
-            (Some(s), Some(e)) => (s, e),
-            _ => return None,
-        };
-        Some(json!({ "id": vid, "season": at.0, "episode": at.1 }))
-    }).collect();
-    Some(out)
+    Some(normalise_videos(list))
+}
+
+#[cfg(test)]
+fn addon_series_videos(_core: &Core, _id: &str) -> Option<Vec<Value>> {
+    None
+}
+
+#[cfg(not(test))]
+fn addon_series_videos(core: &Core, id: &str) -> Option<Vec<Value>> {
+    if tt_id(id) { return None; }
+    static CACHE: OnceLock<VideoCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_videos(cache, id, || {
+        for (addon, manifest) in core.api.addons.manifests(core) {
+            if !declares_meta(&manifest, "series", id) { continue; }
+            let Ok(answer) = core.api.addons.resource_json(core, &addon, "meta", "series", id, &[]) else { continue; };
+            let Some(list) = answer["meta"]["videos"].as_array() else { continue; };
+            let videos = normalise_videos(list);
+            if !videos.is_empty() { return Some(videos); }
+        }
+        None
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -795,9 +922,15 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     let old_watched = old.is_some_and(|v| v["watched"].as_bool().unwrap_or(false));
     let old_meta = old.map(|v| v["meta"].clone()).unwrap_or(Value::Null);
     let newer = old.is_none() || row.t > old_t;
-    // A newer saved/watched flag alone is not a newer position: never erase an existing place with p=0.
-    let take_position = newer && (old.is_none() || row.p > 0);
-    let (p, d, t) = if take_position { (row.p, row.d, row.t) } else { (old_p, old_d, old_t) };
+    // A newer saved/watched flag alone is not a newer position: never erase an existing place with p=0. A newer
+    // completion (watched with Stremio's p=0) does clear the old place, keeping its duration only when none came.
+    let completion = newer && row.watched && row.p == 0 && old.is_some();
+    let take_position = newer && (old.is_none() || row.p > 0 || (row.watched && row.p == 0));
+    let (p, d, t) = if take_position {
+        (row.p, if row.d == 0 && completion { old_d } else { row.d }, row.t)
+    } else {
+        (old_p, old_d, old_t)
+    };
     let saved = old_saved || row.saved;
     let watched = old_watched || row.watched;
     let meta = if old.is_none() || old_meta.is_null() || newer { row.meta.clone() } else { old_meta };
@@ -806,7 +939,7 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     let progress_changed = if old.is_none() {
         row.p > 0
     } else {
-        row.t > old_t && row.p > 0 && (row.p != old_p || row.d != old_d || row.t != old_t)
+        newer && (row.p > 0 || (completion && old_p > 0)) && (row.p != old_p || d != old_d || row.t != old_t)
     };
     let changed = saved_changed || watched_changed || progress_changed || (old.is_none() && (row.saved || row.watched || row.p > 0));
     (json!({ "p": p, "d": d, "t": t, "saved": saved, "watched": watched, "meta": meta }),
@@ -871,7 +1004,7 @@ fn link_profile_for(link: &crate::link::Link, name: &str, share: impl Fn(&jasktv
         if id != "main" && !records.iter().any(|(k, _)| *k == id) { break id; }
     };
     let record = json!({ "at": crate::link::now_ms(), "name": name, "c": 0 });
-    link.put_and_share("pr", &id, record, share)?;
+    link.put_many("pr", vec![(id.clone(), record)], share)?;
     Ok(id)
 }
 
@@ -880,7 +1013,7 @@ fn link_remember(
     profile: &str,
     row: &PlannedRow,
     register: impl FnOnce() -> Result<(), String>,
-    share: impl FnOnce(&jasktv_engine::records::WireRecord),
+    share: impl Fn(&jasktv_engine::records::WireRecord),
 ) -> Result<XpChange, String> {
     if !link_profile_exists(link, profile) {
         return Err("That profile isn’t here any more.".into());
@@ -891,7 +1024,7 @@ fn link_remember(
         return Ok(change);
     }
     register()?;
-    link.put_and_share("xp", &key, value, share)?;
+    link.put_many("xp", vec![(key, value)], share)?;
     Ok(change)
 }
 
@@ -1784,6 +1917,127 @@ mod tests {
             let partial = rows.iter().find(|r| r.at == Some((2, 4))).unwrap();
             assert!(!partial.watched);
         }
+    }
+
+    #[test]
+    fn episode_lookups_run_concurrently_and_are_capped_with_a_deadline() {
+        let series = |i: usize| json!({
+            "_id": format!("tt{}", 100 + i), "type": "series", "name": "Show",
+            "state": { "watched": format!("tt{}:1:1:1:eJxjBAAAAgAC", 100 + i) }
+        });
+        let items: Vec<Value> = (0..4).map(series).collect();
+        let active = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let start = Instant::now();
+        let _ = enrich_items(&items, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let now = active.fetch_add(1, Ordering::Relaxed) + 1;
+            most.fetch_max(now, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            active.fetch_sub(1, Ordering::Relaxed);
+            None
+        });
+        assert!(most.load(Ordering::Relaxed) >= 2, "lookups overlap instead of running one after another");
+        assert!(start.elapsed() < Duration::from_millis(300), "four lookups take one wave, not four: {:?}", start.elapsed());
+
+        let many: Vec<Value> = (0..20).map(series).collect();
+        let looked = AtomicUsize::new(0);
+        let videos = vec![json!({ "id": "tt100:1:1", "season": 1, "episode": 1 })];
+        let (out, skipped) = enrich_items_bounded(&many, |_| {
+            looked.fetch_add(1, Ordering::Relaxed);
+            Some(videos.clone())
+        }, 3, Duration::from_secs(5));
+        assert_eq!(looked.load(Ordering::Relaxed), 3, "only the cap's worth of ids is looked up");
+        assert_eq!(skipped, 17, "the rest are reported so a warning can be shown");
+        assert!(out[0]["videos"].is_array() && out[2]["videos"].is_array() && !out[3]["videos"].is_array());
+
+        let five: Vec<Value> = (0..5).map(series).collect();
+        let (_, skipped) = enrich_items_bounded(&five, |_| panic!("deadline has already passed"), 5, Duration::ZERO);
+        assert_eq!(skipped, 5, "an expired deadline skips the remaining lookups");
+    }
+
+    #[test]
+    fn video_cache_fetches_outside_its_lock() {
+        use std::sync::mpsc;
+        let cache: VideoCache = Mutex::new(HashMap::new());
+        cache.lock().unwrap().insert("known".into(), (Instant::now(), Some(vec![json!({ "id": "tt1:1:1", "season": 1, "episode": 1 })])));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| cached_videos(&cache, "slow", || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(1));
+                None
+            }));
+            started_rx.recv_timeout(Duration::from_secs(1)).expect("the slow fetch started");
+            let at = Instant::now();
+            let hit = cached_videos(&cache, "known", || panic!("a cached id must not be fetched again"));
+            assert!(hit.is_some());
+            assert!(at.elapsed() < Duration::from_millis(500), "a cached read didn't wait for the slow fetch: {:?}", at.elapsed());
+            let _ = release_tx.send(());
+            waiter.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_non_tt_show_resolves_two_seasons_from_addon_meta_not_cinemeta() {
+        let meta = json!({ "meta": { "videos": [
+            { "id": "kitsu:7442:1:1", "season": 1, "episode": 1 }, { "id": "kitsu:7442:1:2", "season": 1, "episode": 2 },
+            { "id": "kitsu:7442:1:3", "season": 1, "episode": 3 }, { "id": "kitsu:7442:1:4", "season": 1, "episode": 4 },
+            { "id": "kitsu:7442:1:5", "season": 1, "episode": 5 }, { "id": "kitsu:7442:1:6", "season": 1, "episode": 6 },
+            { "id": "kitsu:7442:2:1", "season": 2, "episode": 1 }, { "id": "kitsu:7442:2:2", "season": 2, "episode": 2 },
+            { "id": "kitsu:7442:2:3", "season": 2, "episode": 3 }
+        ] } });
+        let videos = normalise_videos(meta["meta"]["videos"].as_array().unwrap());
+        let mut item = show_bitmap("kitsu:7442:2:3:9:eJz7zwgAAgEBAQ==", "kitsu:7442:2:4");
+        item["_id"] = json!("kitsu:7442");
+        let cinemeta = AtomicUsize::new(0);
+        let addons = AtomicUsize::new(0);
+        let enriched = enrich_items(&[item], |id| lookup_series_videos(id,
+            |_| { cinemeta.fetch_add(1, Ordering::Relaxed); None },
+            |got| { addons.fetch_add(1, Ordering::Relaxed); (got == "kitsu:7442").then(|| videos.clone()) }));
+        assert_eq!((cinemeta.load(Ordering::Relaxed), addons.load(Ordering::Relaxed)), (0, 1), "a custom id never goes to Cinemeta");
+        let (rows, warnings, skipped) = map_items(&enriched);
+        assert_eq!((skipped, warnings.len()), (0, 0), "{warnings:?}");
+        let watched: Vec<Option<(i64, i64)>> = rows.iter().filter(|r| r.watched).map(|r| r.at).collect();
+        let wanted: Vec<Option<(i64, i64)>> = (1..=6).map(|e| Some((1, e))).chain((1..=3).map(|e| Some((2, e)))).collect();
+        assert_eq!(watched, wanted, "both seasons are matched in order");
+        assert!(!rows.iter().find(|r| r.at == Some((2, 4))).unwrap().watched);
+
+        let manifest = super::super::addons::Manifest {
+            name: "Meta".into(), catalogs: vec![], types: vec![],
+            resources: vec![super::super::addons::ManifestResource::Full {
+                name: "meta".into(), types: vec!["series".into()], prefixes: vec!["kitsu:".into()],
+            }],
+        };
+        assert!(declares_meta(&manifest, "series", "kitsu:7442"));
+        assert!(!declares_meta(&manifest, "series", "tt7442") && !declares_meta(&manifest, "movie", "kitsu:7442"));
+        let mut tt_calls = 0;
+        assert!(lookup_series_videos("tt10", |_| { tt_calls += 1; Some(vec![]) }, |_| None).is_some());
+        assert_eq!(tt_calls, 1, "an IMDb id goes to Cinemeta");
+    }
+
+    #[test]
+    fn a_newer_stremio_completion_clears_the_old_resume_position() {
+        let target = FakeTarget::new();
+        let key = "p:main|ext|movie|tt777|0:0";
+        target.state.lock().unwrap().xp.insert(key.into(), json!({
+            "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": true, "watched": false,
+            "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
+        }));
+        let mut item = movie_item();
+        item["_id"] = json!("tt777");
+        item["state"]["timeOffset"] = json!(0);
+        item["state"]["duration"] = json!(7_200_000);
+        item["state"]["timeWatched"] = json!(7_200_000);
+        item["state"]["lastWatched"] = json!("2026-06-01T00:00:00Z");
+        let report = run_apply(&stremio_plan(vec![item], vec![]), &target, &FakeSink::new()).unwrap();
+        assert_eq!((report.added["watched"].as_u64(), report.added["progress"].as_u64()), (Some(1), Some(1)));
+        let s = target.state.lock().unwrap();
+        let v = s.xp.get(key).unwrap();
+        assert_eq!((v["p"].as_i64(), v["d"].as_i64(), v["watched"].as_bool()), (Some(0), Some(7_200_000), Some(true)));
+        assert_eq!(v["t"].as_i64(), stamp(&json!("2026-06-01T00:00:00Z")), "the newer timestamp replaces the old one");
     }
 
     #[test]
