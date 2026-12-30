@@ -624,7 +624,7 @@ fn beside_request(request: &tiny_http::Request) -> bool {
 /// Who is playing: the account device behind a carried away tunnel, or the address at home.
 fn player(request: &tiny_http::Request) -> Player {
     let Some(addr) = request.remote_addr() else { return Player::Near(None) };
-    match crate::away::carried_device(addr) {
+    match crate::away::carried_device(*addr) {
         Some(device) => Player::Away(device),
         None => Player::Near(Some(addr.ip())),
     }
@@ -1822,7 +1822,7 @@ impl Api {
             },
             ["season", id, n] => (200, season(core, id, n)),
             ["scores", imdb] => (200, scores(core, imdb)),
-            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)), None)) {
+            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)), Player::Near(None))) {
                 Some(v) => (200, v),
                 None => (404, json!({ "error": "can't open that" })),
             },
@@ -2692,7 +2692,7 @@ impl Api {
         let Some((input, agent)) = self.source(core, ix, key) else {
             return dead();
         };
-        let Some(probe) = self.probe(core, ix, key, Ask::Idle, None) else {
+        let Some(probe) = self.probe(core, ix, key, Ask::Idle, Player::Near(None)) else {
             return if crate::skips::idle_rests() { None } else { dead() };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);

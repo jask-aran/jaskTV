@@ -1878,7 +1878,7 @@ mod tests {
         }
         let key = format!("tor|movie:77|{}", "3".repeat(40));
         let ix = crate::api::catalogue::Made::new(vec![]).index();
-        assert!(core.api.read_probe(&core, &ix, &key, Ask::Play, None).is_none(), "ffprobe could not read the dead link");
+        assert!(core.api.read_probe(&core, &ix, &key, Ask::Play, crate::api::gate::Player::Near(None)).is_none(), "ffprobe could not read the dead link");
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = opens.clone();
         let next = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {

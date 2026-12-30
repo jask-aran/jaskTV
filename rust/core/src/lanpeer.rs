@@ -601,7 +601,7 @@ impl LanPeer {
                 let mut devices = self.devices.lock().unwrap();
                 if self.link.identity().is_some_and(|(id, _)| id == me) {
                     let list = v["devices"].as_array().cloned().unwrap_or_default();
-                    let ids = list
+                    let ids: Vec<String> = list
                         .iter()
                         .filter_map(|d| d["id"].as_str().map(str::to_string))
                         .collect();

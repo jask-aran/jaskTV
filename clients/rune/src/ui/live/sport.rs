@@ -1526,7 +1526,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     };
     body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)))
         .children(show_score(e).map(|b| row().child(b)));
-    if let Some(record) = record_controls(s, e) { body = body.children(record); }
+    if let Some(record) = record_controls(s, e) { body = body.child(record); }
     if e.live && !two {
         if let Some(b) = e.best() {
             let (offer, ask, words) = (offer_way(e, b), !b.stations.is_empty(), tf!("live.watchOn", "name" => &b.title));
