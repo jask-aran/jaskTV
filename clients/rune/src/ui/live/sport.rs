@@ -126,7 +126,8 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, "Getting the sports you follow…")) } else { nothing_followed(s, p) };
     }
     if let Some(at) = g.round.as_ref() { return super::season::round_page(s, p, at); }
-    let mut page = scroll_page(p, if p.phone() { 14.0 } else { 18.0 }).child(top(s, p));
+    let gap = if p.phone() { 14.0 } else { 18.0 };
+    let mut page = scroll_page(p, gap).children((g.span == Span::Week && !p.phone()).then(|| cover(p, gap))).child(top(s, p));
     // A month and a season are asked for by themselves, and don't wait for this week's games.
     if let Some(words) = waiting(g).filter(|_| g.span == Span::Week || !g.sport.loaded) { return page.child(blank(p, words)); }
     let only = g.only.as_deref();
@@ -1048,10 +1049,7 @@ fn now_tile(s: &State, e: Ev, w: f32) -> El {
 fn phone_page(s: &State, p: Page, h: f32) -> El {
     let g = &s.live;
     let (today, only) = (g.today(), g.only.as_deref());
-    // Nothing shows between the header and the strip held under it.
-    let above = live_page_top();
-    let cover = el().w(p.width).h(0.0).sticky_top(above).child(el().absolute(-p.inset, -above).size(p.width + 2.0 * p.inset, above).fill(Color::BLACK));
-    let mut page = scroll_page(p, 0.0).child(cover).child(top(s, p)).child(el().pt(12.0).child(phone_spans(s, p)));
+    let mut page = scroll_page(p, 0.0).child(cover(p, 0.0)).child(top(s, p)).child(el().pt(12.0).child(phone_spans(s, p)));
     // Seven empty days say nothing.
     if let Some(words) = idle(g) { return page.child(quiet_week(s, p, &words)); }
     page = page.child(day_strip(s, p));

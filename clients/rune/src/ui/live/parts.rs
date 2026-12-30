@@ -57,6 +57,13 @@ pub(super) fn scroll_page(p: Page, gap: f32) -> El {
         .pl(p.inset).pt(live_page_top() + 8.0).pb(48.0 + foot()).gap(gap)
 }
 
+/// Keeps what scrolls under a strip held at the top (the days, the times) from showing again above it, behind the bar. The first
+/// thing on its page; `gap` is the page's own.
+pub(super) fn cover(p: Page, gap: f32) -> El {
+    let above = live_page_top();
+    el().w(p.width).h(0.0).mb(-gap).sticky_top(above).child(el().absolute(-p.inset, -above).size(p.width + 2.0 * p.inset, above).fill(Color::BLACK))
+}
+
 /// A focus stop for the keyboard or the remote, as `Tv::tv`, with only the app's white ring: many here are white when
 /// chosen, and `tv`'s wash would take that away from under their black words.
 pub(super) trait Stop { fn stop(self) -> Self; }

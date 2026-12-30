@@ -166,7 +166,7 @@ fn wide_page(s: &State, p: Page) -> El {
         else { col().gap(14.0).child(row().w(p.width).items_center().children(switch(s)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
     // The times stay at the top while the channels under them scroll.
     const TIMES: f32 = 32.0;
-    let mut page = scroll_page(p, 16.0).scroll_margin(live_page_top() + if p.tv() { 16.0 } else { 8.0 } + TIMES).child(top);
+    let mut page = scroll_page(p, 16.0).scroll_margin(live_page_top() + if p.tv() { 16.0 } else { 8.0 } + TIMES).child(cover(p, 16.0)).child(top);
     let tops = (0..3).map(|i| format!("live-tab-{i}")).chain((0..KINDS.len()).map(|i| format!("tv-kind-{i}"))).chain(["tv-regions".to_string(), "tv-all".into()]).collect();
     sport::remote_row(s, "live-tabs-tv".into(), tops, Some("live-tab-1".into()), None);
     // Four and three quarter hours, from the half hour before last.
