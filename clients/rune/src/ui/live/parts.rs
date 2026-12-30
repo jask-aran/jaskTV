@@ -109,7 +109,7 @@ pub(crate) fn tabs(s: &State, size: f32, px: f32, h: f32) -> El {
         let e = el().key(format!("live-tab-{i}")).h(h).px(px).center().cursor(Cursor::Pointer).hover_group().child(if on_tv() { lit_ink(words) } else { words.group_color(c(INK)) })
             .children((on && !compact()).then(|| el().pin(Some(px), None, Some(px), Some(if on_tv() { 0.0 } else { 5.0 })).h(2.0).radius(1.0).fill(c(INK)).inert()));
         let e = if on_tv() { lit(e.radius(h / 2.0), false) } else { e.radius(10.0) };
-        e.stop().on_press(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
+        e.stop().on_choose(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
     }))
 }
 

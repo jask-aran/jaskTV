@@ -109,7 +109,7 @@ pub(super) fn page(s: &State, w: f32) -> El {
 }
 
 fn kinds(s: &State) -> Vec<El> {
-    KINDS.iter().enumerate().map(|(i, name)| pick(format!("tv-kind-{i}"), name, s.live.kind as usize == i).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
+    KINDS.iter().enumerate().map(|(i, name)| pick(format!("tv-kind-{i}"), name, s.live.kind as usize == i).stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
 }
 
 /// The rows the chosen kind asks for: (title, note, channels).

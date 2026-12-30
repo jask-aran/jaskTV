@@ -527,6 +527,8 @@ fn look(s: &State) -> Vec<El> {
             |s, i, tx| s.set_prefs(|p| { p.background = i as u8; p.background_chosen = true; }, tx))),
         setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
     ];
+    // The new one is said as it's chosen, so it can be felt.
+    if crate::notices::phone() { screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| { s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On); }))); }
     if on_tv() { screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx)))); }
     let mut posters = vec![
         setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),

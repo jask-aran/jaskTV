@@ -276,6 +276,7 @@ impl State {
                     p.in_use.holder = Some(h);
                     #[cfg(engine)]
                     { flush_tap(p); reset_tap(p); p.video = None; }
+                    if first && crate::haptics::waited() { crate::haptics::say(crate::haptics::Feel::Refused); }
                     if first { tx.focus_when_shown(button, true); }
                 }
                 // It has stopped there by itself.

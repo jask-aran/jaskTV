@@ -594,6 +594,7 @@ impl State {
         }
         let Some(c) = self.live.station(i) else { return };
         let body = serde_json::json!({"key":c.key,"favourite":!c.favourite});
+        haptics::switched(!c.favourite);
         self.live.saving = true;
         net::post_then(&self.handle, "/api/live/favourite", body.to_string(), move |s, r, tx| {
             s.live.saving = false;
@@ -678,7 +679,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
                     .stop()
                     // Inside its edge: the rows touch.
                     .focus_ring(2.0, -2.0, Color::WHITE)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                    .on_choose(move |s: &mut State, tx: &mut Tx| {
                         if group {
                             select_group(s, i, tx);
                         } else {
@@ -920,7 +921,7 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     for (arrow, delta) in [(Some((&icons::CHEVRON_LEFT, "Earlier")), -span), (None, 0), (Some((&icons::CHEVRON_RIGHT, "Later")), span)] {
         let key = format!("guide-{delta}");
         let button = match arrow { Some((arrow, help)) => pick_with(key, "", arrow).help(help), None => pick(key, "Now", false) };
-        controls = controls.child(button.stop().on_press(move |s: &mut State, tx: &mut Tx| {
+        controls = controls.child(button.stop().on_choose(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
             } else {
@@ -1223,6 +1224,11 @@ impl State {
 
     /// Plays the first of a channel's or game's streams that opens. `sub`: the channel it's on, or what the stream is.
     pub(super) fn watch_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
+        if !keys.is_empty() { haptics::say(Feel::Press); }
+        self.start_keys(title, sub, keys);
+    }
+
+    fn start_keys(&mut self, title: &str, sub: &str, keys: &[String]) {
         let Some((first, rest)) = keys.split_first() else { return };
         self.live.anew();
         self.live.spare = rest.iter().take(FIRST - 1).map(|k| (sub.to_string(), k.clone())).collect();
@@ -1249,7 +1255,8 @@ impl State {
     pub(crate) fn watch_key(&mut self, title: &str, key: &str) {
         let game = self.live.sport.events.iter().find(|e| e.title == title && e.ways.iter().any(|w| w.keys.iter().any(|k| k == key)));
         let offer = game.map_or_else(|| Offer::stream(key, title), sport::offer);
-        self.watch_keys(title, "", &[key.to_string()]);
+        // Another device may have asked for it, with no finger here.
+        self.start_keys(title, "", &[key.to_string()]);
         self.live.offer = Some(offer);
     }
 
@@ -1333,6 +1340,7 @@ impl State {
     /// Plays a programme that has been on, from its channel's catch-up.
     pub(crate) fn watch_past(&mut self, title: &str, channel: &str, key: &str, start: i64, end: i64) {
         self.live.return_to = None;
+        haptics::say(Feel::Press);
         self.play_past(title, channel, key, start, end, 0);
     }
 

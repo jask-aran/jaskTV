@@ -154,7 +154,7 @@ pub(super) fn button(s: &State, e: &Event) -> Option<El> {
     let pill = |name: &str, play: bool| lit(pill(name, play), false);
     let Some(p) = s.live.previews(e) else {
         let id = e.id.clone();
-        return Some(pill("Preview", true).on_press(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
+        return Some(pill("Preview", true).on_act(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
     };
     #[cfg(engine)]
     let playing = p.video.as_ref().is_some_and(|v| !v.loading());

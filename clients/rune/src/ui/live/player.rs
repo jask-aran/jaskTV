@@ -454,12 +454,14 @@ fn recorded_bar(s: &State, r: &Recorded, w: f32, k: f32) -> El {
         let wide = 260.0f32.min(w);
         el().pin(Some((x(t) - wide / 2.0).clamp(0.0, w - wide)), Some(-22.0), None, None).size(wide, 22.0).center().child(label(what, 12.5, 600.0, Color::WHITE).truncate())
     });
+    let marks: Vec<f32> = cuts.iter().map(|t| x(*t) / w).collect();
     let bar = bar.on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
             if let Some(p) = s.play.as_mut().filter(|_| e.w > 0.0) { p.hover_at = Some((e.x / e.w).clamp(0.0, 1.0)); }
         })
         .on_hover_change(|s: &mut State, on: bool, _: &mut Tx| if let Some(p) = s.play.as_mut().filter(|_| !on) { p.hover_at = None; })
         .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+            haptics::sought(d, 0.0, &marks);
             if d.w > 0.0 && d.phase == rune::Phase::Up { s.go_in_programme(from + (f64::from((d.x / d.w).clamp(0.0, 1.0)) * long as f64) as i64); }
         })
         .child(el().pin(Some((x(shown) - 6.0).clamp(0.0, (w - 12.0).max(0.0))), Some(6.0), None, None).size(12.0, 12.0).radius(6.0).fill(Color::WHITE).group_scale(1.2))
@@ -482,7 +484,7 @@ fn recorded_bar(s: &State, r: &Recorded, w: f32, k: f32) -> El {
 pub(crate) fn from_start(s: &State, size: f32, h: f32) -> Option<El> {
     let start = recording(s)?.on.last().filter(|x| x.1 > now())?.0;
     Some(row().key("player-start").h(h).px(12.0).radius(h / 2.0).items_center().fill(white(0.16)).hover_fill(white(0.28)).cursor(Cursor::Pointer).tv()
-        .on_press(move |s: &mut State| s.go_in_programme(start)).child(label("From the start", size, 600.0, white(0.95))))
+        .on_act(move |s: &mut State| s.go_in_programme(start)).child(label("From the start", size, 600.0, white(0.95))))
 }
 
 /// When, in the last `seconds`, a programme began on the channel that's playing: seconds ago.

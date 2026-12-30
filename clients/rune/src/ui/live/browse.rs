@@ -97,7 +97,7 @@ fn region_chips(s: &State, first: usize) -> Vec<El> {
         let k = r.code.clone();
         // Core names every group; the page's own short names ("UK") where it has one.
         let name = match country(&r.code) { short if short != r.code || r.code == "US" => short, _ => &r.name };
-        pick(format!("region-{}", r.code), name, r.code == now).stop().on_press(move |s: &mut State, tx: &mut Tx| s.choose_region(k.clone(), tx))
+        pick(format!("region-{}", r.code), name, r.code == now).stop().on_choose(move |s: &mut State, tx: &mut Tx| s.choose_region(k.clone(), tx))
     }).collect();
     if all.len() > most { list.push(pick("region-more".into(), "More countries", false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "regions", &next))); }
     list
@@ -134,7 +134,7 @@ pub(super) fn channels_page(s: &State, w: f32) -> El {
     let g = &s.live;
     let b = &g.browse;
     let kinds = || [None, Some("News"), Some("Movies"), Some("Kids"), Some("Documentary")].into_iter().map(|k| {
-        pick(format!("kind-{}", k.unwrap_or("all")), k.unwrap_or("Everything"), g.channel_kind == k).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = k; s.live.detail = None; s.show_first(); tx.instant(); })
+        pick(format!("kind-{}", k.unwrap_or("all")), k.unwrap_or("Everything"), g.channel_kind == k).stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = k; s.live.detail = None; s.show_first(); tx.instant(); })
     }).collect::<Vec<_>>();
     let mut page = scroll_page(p, 16.0);
     // On a TV too the kinds have a line of their own: beside the countries both wrapped.
@@ -270,11 +270,11 @@ pub(super) fn picker_page(s: &State, w: f32) -> El {
     let g = &s.live;
     let order = g.order.as_deref().unwrap_or_default();
     let kind = g.channel_kind.unwrap_or("Main channels");
-    let done = pick("picker-done".into(), "Done", true).stop().on_press(|s: &mut State, tx: &mut Tx| save_order(s, tx));
+    let done = pick("picker-done".into(), "Done", true).stop().on_act(|s: &mut State, tx: &mut Tx| save_order(s, tx));
     let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your channels", 30.0, 700.0, c(INK)).grow(1.0)).child(done))
         .children(g.error.map(|e| label(e, 14.0, 400.0, c(0xFF9A8A)).wrap()));
     let kinds: Vec<El> = KINDS.iter().filter(|(k, _)| *k == kind || !g.browse.of(k).is_empty()).map(|(k, _)| {
-        pick(format!("pick-kind-{k}"), k, *k == kind).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
+        pick(format!("pick-kind-{k}"), k, *k == kind).stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.channel_kind = Some(k); tx.instant(); })
     }).collect();
     page = if !p.wide() { page.child(chips(p, "pick-regions", region_chips(s, 3))).child(chips(p, "pick-kinds", kinds)) } else { page.child(row().w(p.width).gap(28.0).child(row().gap(8.0).children(region_chips(s, 3))).child(chips(p, "pick-kinds", kinds).grow(1.0))) };
     // Beside the grid on a wide page; above it, shorter, elsewhere.
@@ -306,7 +306,7 @@ fn pick_tile(s: &State, p: Page, i: usize, w: f32, h: f32) -> El {
     t = t.child(label(plural(cd.streams, "stream"), 12.0, 400.0, c(DIM)));
     if on { t = t.child(el().pin(None, Some(9.0), Some(9.0), None).child(tick())); }
     let m = m.clone();
-    grow(t).stop().on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|x| x.key == m.key) { o.remove(at); } else { o.push(m.clone()); } })
+    grow(t).stop().on_switch(on, move |s: &mut State| if let Some(o) = &mut s.live.order { if let Some(at) = o.iter().position(|x| x.key == m.key) { o.remove(at); } else { o.push(m.clone()); } })
 }
 
 /// My TV's order: drag a row, or move it with its arrows (the only way with a remote).
@@ -323,10 +323,11 @@ fn order_panel(s: &State, p: Page, order: &[Mark], w: f32) -> El {
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0));
         if has_mark(s, &m.logo) { r = r.child(row().w(46.0).child(mark(s, &m.logo, &m.name, 46.0, 30.0, 12.0))); }
         r = r.child(label(m.name.clone(), 15.0, 600.0, c(INK)).truncate().grow(1.0).shrink());
-        if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, "Move up").icon_turn().on_press(move |s: &mut State| move_to(s, &up, n - 1))); }
-        if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, "Move down").icon_turn().on_press(move |s: &mut State| move_to(s, &down, n + 1))); }
-        r = r.child(round(format!("off-{key}"), &icons::CLOSE, "Remove").on_press(move |s: &mut State| if let Some(o) = &mut s.live.order { o.retain(|x| x.key != off); }));
+        if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, "Move up").icon_turn().on_choose(move |s: &mut State| move_to(s, &up, n - 1))); }
+        if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, "Move down").icon_turn().on_choose(move |s: &mut State| move_to(s, &down, n + 1))); }
+        r = r.child(round(format!("off-{key}"), &icons::CLOSE, "Remove").on_switch(true, move |s: &mut State| if let Some(o) = &mut s.live.order { o.retain(|x| x.key != off); }));
         b = b.child(r.drag_payload(Moved(drag)).accepts_payload(|_: &State, x| x.is::<Moved>())
+            .on_payload_drag_start(|_: &mut State, _, _: &mut Tx| haptics::say(Feel::Hold))
             .on_payload_drop(move |s: &mut State, x, _, _: &mut Tx| if let Some(Moved(k)) = x.downcast_ref::<Moved>() { move_to(s, k, n); }));
     }
     b

@@ -302,7 +302,11 @@ pub(super) fn menu(e: El, make: impl Fn(&State) -> Option<TvFocusContext> + 'sta
             if on_tv() { tx.live_only(); }
         })
         .long_press_delay(Duration::from_millis(550))
-        .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| { let ctx = finger(&*s); open_menu(s, ctx, tx); })
+        .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
+            let ctx = finger(&*s);
+            if at.touch() && ctx.is_some() { haptics::say(Feel::Hold); }
+            open_menu(s, ctx, tx);
+        })
         .on_secondary_press(move |s: &mut State, _: rune::PointerPress, tx: &mut Tx| { let ctx = mouse(&*s); open_menu(s, ctx, tx); })
 }
 

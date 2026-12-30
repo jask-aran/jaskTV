@@ -37,6 +37,8 @@ pub struct Prefs {
     pub card_grow: Option<u8>,
     /// TV navigation sounds (focus ticks / select). Off silences the app's own ticks (device volume still applies).
     pub nav_sounds: bool,
+    /// A phone's haptics: off, light, full (haptics.rs).
+    pub haptics: u8,
     /// TV rotating carousels: keep focus at the start of a shelf and rotate the shelf underneath. Grids unchanged.
     pub rotate_carousels: bool,
     pub autoplay: bool,
@@ -339,6 +341,7 @@ impl Prefs {
     pub fn normalize(&mut self) {
         self.glass = self.glass.min(2);
         self.background = self.background.min(2);
+        self.haptics = self.haptics.min(crate::haptics::FULL);
         self.audio_language = self.audio_language.min(2);
         self.subtitles = self.subtitles.min(2);
         if self.leaving > 2 { self.leaving = 0; }
@@ -577,7 +580,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
 }
 
 #[cfg(test)]
