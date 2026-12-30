@@ -44,6 +44,7 @@ mod provider;
 mod far;
 pub mod faults;
 mod relay;
+mod rooms;
 mod reminders;
 mod search;
 pub use jasktv_engine::codes;
