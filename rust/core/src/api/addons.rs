@@ -1354,7 +1354,7 @@ impl Addons {
         // No IMDb id: nothing to ask with.
         let Some(imdb) = imdb() else { return found };
         let id = at.map_or(imdb.clone(), |(s, e)| format!("{imdb}:{s}:{e}"));
-        let jobs: Vec<(&Addon, &Option<Arc<Vec<Stream>>>)> = addons.iter().zip(&held).collect();
+        let jobs: Vec<(&Addon, &Option<Option<Arc<Vec<Stream>>>>)> = addons.iter().zip(&held).collect();
         let answers: Vec<Result<Arc<Vec<Stream>>, String>> = each_in_parallel(&jobs, |pair| {
             let (a, held) = *pair;
             if let Some(known) = held {
