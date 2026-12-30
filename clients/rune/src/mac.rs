@@ -1185,26 +1185,36 @@ mod tests {
             String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
-    // Opening a player must not call setlocale from its thread; multiview lanes can reach it at the same moment.
+    // Opening a player must not call setlocale from its thread; multiview lanes can reach it at the same moment. Run in a child so the
+    // non-C locale is never process-wide while other player tests run in the shared test binary.
     #[test]
     fn opening_a_player_never_changes_the_process_numeric_locale() {
-        let _serial = TEST_LANES.lock().unwrap();
-        let _restore = RestoreNumericLocale(numeric_locale());
-        let non_c = use_non_c_numeric_locale();
-        let v = Mac::open_after_lane(1, "http://127.0.0.1:9/never.m3u8".into(), 0.0, None, Default::default(), Duration::ZERO);
-        let start = Instant::now();
-        loop {
-            let started = v.shared.mpv.lock().unwrap().is_some() || v.failed().is_some();
-            if started { break; }
-            assert!(start.elapsed() < Duration::from_secs(15), "the player never started; locale {}", numeric_locale());
-            std::thread::sleep(Duration::from_millis(10));
+        if std::env::var_os("JASKTV_PLAYER_LOCALE_CHILD").is_some() {
+            let _restore = RestoreNumericLocale(numeric_locale());
+            let non_c = use_non_c_numeric_locale();
+            let v = Mac::open_after_lane(1, "http://127.0.0.1:9/never.m3u8".into(), 0.0, None, Default::default(), Duration::ZERO);
+            let start = Instant::now();
+            loop {
+                let started = v.shared.mpv.lock().unwrap().is_some() || v.failed().is_some();
+                if started { break; }
+                assert!(start.elapsed() < Duration::from_secs(15), "the player never started; locale {}", numeric_locale());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(numeric_locale(), non_c, "the player thread changed the process numeric locale");
+            drop(v);
+            let start = Instant::now();
+            while ACTIVE.lock().unwrap()[1] {
+                assert!(start.elapsed() < Duration::from_secs(15), "lane 1 was not let go");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
         }
-        assert_eq!(numeric_locale(), non_c, "the player thread changed the process numeric locale");
-        drop(v);
-        let start = Instant::now();
-        while ACTIVE.lock().unwrap()[1] {
-            assert!(start.elapsed() < Duration::from_secs(15), "lane 1 was not let go");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads", "1", "--nocapture", "opening_a_player_never_changes_the_process_numeric_locale"])
+            .env("JASKTV_PLAYER_LOCALE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "opening a player changed the numeric locale:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 }
