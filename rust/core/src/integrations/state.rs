@@ -315,22 +315,20 @@ fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -
 }
 
 fn local_plays(store: &dyn Store, profile: &str, state: &State) -> Vec<Play> {
-    let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
+    let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
     let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
     let resolve = |key: &str| store.target(key);
     for (key, value) in store.wp_for(profile) {
         let Some(play) = wp_play(&key, &value, &resolve) else { continue };
         let hidden = removed.contains(play.identity().as_str())
-            || super::tombstone_at(&sent, &play.identity()).is_some_and(|t| play.at_ms <= t);
+            || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
         if !hidden {
             out.push(play);
         }
     }
     // Pending plays covered by a tombstone are stale too.
-    out.retain(|play| {
-        !(super::tombstone_at(&sent, &play.identity()).is_some_and(|t| play.at_ms <= t))
-    });
+    out.retain(|play| !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t));
     out
 }
 
@@ -573,12 +571,7 @@ fn active_jobs(store: &dyn Store) -> Vec<(Service, String)> {
 }
 
 fn sent_mark(key: &str) -> Option<(String, i64, bool)> {
-    let (rest, remove) = match key.strip_suffix("|remove") {
-        Some(rest) => (rest, true),
-        None => (key, false),
-    };
-    let (id, at) = rest.rsplit_once('|')?;
-    Some((id.to_string(), at.parse().ok()?, remove))
+    super::mark_parts(key).map(|(id, at, remove)| (id.to_string(), at, remove))
 }
 
 /// Keep one newest mark per title (a tombstone wins a tie with a watch at the same time), so one st record doesn't
@@ -600,10 +593,6 @@ fn prune_sent(sent: &mut BTreeMap<String, bool>) {
     sent.retain(|key, _| keep.contains(key));
 }
 
-fn sent_set(state: &State) -> BTreeSet<String> {
-    state.sent.keys().cloned().collect()
-}
-
 /// Union two copies of the sync state before writing: sent marks only grow. Old pending events are kept unless a
 /// newer sent mark or tombstone already covers them.
 fn merge_state(mut base: State, local: State) -> State {
@@ -611,7 +600,7 @@ fn merge_state(mut base: State, local: State) -> State {
         base.sent.insert(key.clone(), true);
     }
     prune_sent(&mut base.sent);
-    let sent = sent_set(&base);
+    let marks = super::Marks::of(base.sent.keys());
     let pending_base = std::mem::take(&mut base.pending);
     let mut plays: Vec<Pending> = Vec::new();
     let mut removes: Vec<Pending> = Vec::new();
@@ -631,12 +620,12 @@ fn merge_state(mut base: State, local: State) -> State {
         }
     }
     plays.retain(|p| {
-        if super::sent_watermark(&sent, &p.id).is_some_and(|t| p.at_ms <= t) {
+        if marks.watermark(&p.id).is_some_and(|t| p.at_ms <= t) {
             return false;
         }
         !removes.iter().any(|r| r.id == p.id && r.at_ms >= p.at_ms)
     });
-    removes.retain(|p| !super::tombstone_at(&sent, &p.id).is_some_and(|t| p.at_ms <= t));
+    removes.retain(|p| !marks.tombstone(&p.id).is_some_and(|t| p.at_ms <= t));
     base.pending = plays;
     base.pending.extend(removes);
     base.cursor = base.cursor.take().or(local.cursor);
@@ -705,18 +694,18 @@ fn commit(
             state.sent.insert(format!("{}|remove", play.key()), true);
         }
         prune_sent(&mut state.sent);
-        let sent = sent_set(state);
+        let marks = super::Marks::of(state.sent.keys());
         state.pending.retain(|p| {
             if !p.remove {
                 if done_c.contains(&p.key()) {
                     return false;
                 }
-                return super::sent_watermark(&sent, &p.id).is_none_or(|t| p.at_ms > t);
+                return marks.watermark(&p.id).is_none_or(|t| p.at_ms > t);
             }
             if removed_ids.contains(&p.id) {
                 return false;
             }
-            super::tombstone_at(&sent, &p.id).is_none_or(|t| p.at_ms > t)
+            marks.tombstone(&p.id).is_none_or(|t| p.at_ms > t)
         });
         if let Some(cursor) = &cursor_c {
             state.cursor = Some(cursor.clone());
@@ -725,20 +714,20 @@ fn commit(
         state.last_sync = Some(store.now());
     };
     let check = |state: &State| {
-        let sent = sent_set(state);
+        let marks = super::Marks::of(state.sent.keys());
         for key in &done_c {
             let Some((id, at)) = key.rsplit_once('|').and_then(|(id, at)| at.parse::<i64>().ok().map(|at| (id, at))) else {
-                if !sent.contains(key) {
+                if !state.sent.contains_key(key) {
                     return false;
                 }
                 continue;
             };
-            if super::sent_watermark(&sent, id).is_none_or(|t| t < at) {
+            if marks.watermark(id).is_none_or(|t| t < at) {
                 return false;
             }
         }
         for play in &removed_c {
-            if super::tombstone_at(&sent, &play.identity()).is_none_or(|t| t < play.at_ms) {
+            if marks.tombstone(&play.identity()).is_none_or(|t| t < play.at_ms) {
                 return false;
             }
         }
@@ -788,6 +777,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     };
     let local = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
+    let marks = super::Marks::of(&sent);
     let mut confirmed: BTreeSet<String> = BTreeSet::new();
     for p in &state.pending {
         if p.remove && p.confirm {
@@ -799,7 +789,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     for p in &state.pending {
         if p.remove && p.confirm {
             let play = p.play();
-            let covered = super::tombstone_at(&sent, &p.id).is_some_and(|t| t >= play.at_ms);
+            let covered = marks.tombstone(&p.id).is_some_and(|t| t >= play.at_ms);
             if !covered && !remove.iter().any(|r| r.identity() == p.id) {
                 remove.push(play);
             }
@@ -886,20 +876,20 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
             state.pending.push(Pending::of(play, true, confirm));
         } else {
             state.pending.retain(|p| p.id != id || !p.remove);
-            let sent = sent_set(state);
-            let covered = super::sent_watermark(&sent, &id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
+            let marks = super::Marks::of(state.sent.keys());
+            let covered = marks.watermark(&id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
             if !covered && !state.pending.iter().any(|p| !p.remove && p.key() == key) {
                 state.pending.push(Pending::of(play, false, false));
             }
         }
     };
     let check = |state: &State| {
-        let sent = sent_set(state);
+        let marks = super::Marks::of(state.sent.keys());
         if remove {
             state.pending.iter().any(|p| p.remove && p.id == id)
-                || super::tombstone_at(&sent, &id).is_some_and(|t| t >= play.at_ms)
+                || marks.tombstone(&id).is_some_and(|t| t >= play.at_ms)
         } else {
-            super::sent_watermark(&sent, &id).is_some_and(|t| t >= play.at_ms)
+            marks.watermark(&id).is_some_and(|t| t >= play.at_ms)
                 || state.pending.iter().any(|p| !p.remove && p.key() == key)
         }
     };
@@ -1847,5 +1837,27 @@ mod tests {
         let cached = json!({ "id": "emby-1", "kind": "episode", "tmdb": 9, "season": 1, "episode": 2 });
         assert_eq!(target_of_cached_file(&cached, "emby-1"), Some((true, 9, Some(1), Some(2))));
         assert_eq!(target_of_cached_file(&cached, "emby-2"), None);
+    }
+
+    #[test]
+    fn merging_history_parses_each_sent_mark_once_not_once_for_every_pending_play() {
+        let mut base = State::default();
+        let mut local = State::default();
+        for i in 1..=200_i64 {
+            local.sent.insert(format!("movie:{}|{}", 1000 + i, i), true);
+        }
+        local.sent.insert("movie:500|50|remove".into(), true);
+        for i in 1..=40_i64 {
+            base.pending.push(Pending::of(&film(i, 99_999), false, false));
+            local.pending.push(Pending::of(&film(2000 + i, 99_999), false, false));
+        }
+        base.pending.push(Pending::of(&film(500, 50), true, true));
+        super::super::reset_mark_parses();
+        let merged = merge_state(base, local);
+        let parsed = super::super::mark_parses();
+        let sent = merged.sent.len();
+        assert_eq!(sent, 201, "every distinct sent mark is kept");
+        assert_eq!(merged.pending.len(), 80, "uncovered pending plays stay, a tombstoned removal is dropped");
+        assert!(parsed <= sent * 2, "merging parsed {parsed} marks for {sent} sent marks and 81 pending plays");
     }
 }

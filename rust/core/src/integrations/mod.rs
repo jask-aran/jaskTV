@@ -152,8 +152,19 @@ fn keep_newest(into: &mut BTreeMap<String, Play>, play: Play) {
     }
 }
 
+#[cfg(test)]
+thread_local! { static MARK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn reset_mark_parses() { MARK_PARSES.with(|c| c.set(0)); }
+
+#[cfg(test)]
+pub(crate) fn mark_parses() -> usize { MARK_PARSES.with(|c| c.get()) }
+
 /// A sent mark is `<identity>|<watched_at_ms>`, with `|remove` for a confirmed removal.
-fn mark_parts(key: &str) -> Option<(&str, i64, bool)> {
+pub(crate) fn mark_parts(key: &str) -> Option<(&str, i64, bool)> {
+    #[cfg(test)]
+    MARK_PARSES.with(|c| c.set(c.get() + 1));
     let (rest, remove) = match key.strip_suffix("|remove") {
         Some(rest) => (rest, true),
         None => (key, false),
@@ -162,31 +173,41 @@ fn mark_parts(key: &str) -> Option<(&str, i64, bool)> {
     Some((id, at.parse().ok()?, remove))
 }
 
-/// Confirmed removals in `sent` are tombstones: `<identity>|<watched_at_ms>|remove`. Only remote watches at or before
-/// that time are hidden; a later watch elsewhere is a new watch, not something to delete again.
-fn tombstone_map(sent: &BTreeSet<String>) -> BTreeMap<String, i64> {
-    let mut out = BTreeMap::new();
-    for key in sent {
-        let Some((id, at, true)) = mark_parts(key) else { continue };
-        out.entry(id.to_string()).and_modify(|t| if at > *t { *t = at }).or_insert(at);
+/// Newest watch or tombstone sent per title, parsed once per merge so each play is checked by lookup, not a scan.
+pub(crate) struct Marks {
+    newest: BTreeMap<String, i64>,
+    removed: BTreeMap<String, i64>,
+}
+
+impl Marks {
+    pub(crate) fn of<'a>(keys: impl IntoIterator<Item = &'a String>) -> Marks {
+        let (mut newest, mut removed) = (BTreeMap::new(), BTreeMap::new());
+        for key in keys {
+            let Some((id, at, remove)) = mark_parts(key) else { continue };
+            newest.entry(id.to_string()).and_modify(|t| if at > *t { *t = at }).or_insert(at);
+            if remove {
+                removed.entry(id.to_string()).and_modify(|t| if at > *t { *t = at }).or_insert(at);
+            }
+        }
+        Marks { newest, removed }
     }
-    out
+
+    /// Newest watch or tombstone sent for one title. A newer mark covers older local copies of the same play.
+    pub(crate) fn watermark(&self, id: &str) -> Option<i64> { self.newest.get(id).copied() }
+
+    /// Newest confirmed-removal tombstone for one title. Only remote watches at or before that time are hidden;
+    /// a later watch elsewhere is a new watch, not something to delete again.
+    pub(crate) fn tombstone(&self, id: &str) -> Option<i64> { self.removed.get(id).copied() }
 }
 
 /// Newest watch or tombstone sent for one title. A newer mark covers older local copies of the same play.
 pub(crate) fn sent_watermark(sent: &BTreeSet<String>, id: &str) -> Option<i64> {
-    sent.iter().filter_map(|key| {
-        let (mark_id, at, _) = mark_parts(key)?;
-        (mark_id == id).then_some(at)
-    }).max()
+    Marks::of(sent).watermark(id)
 }
 
 /// Newest confirmed-removal tombstone for one title.
 pub(crate) fn tombstone_at(sent: &BTreeSet<String>, id: &str) -> Option<i64> {
-    sent.iter().filter_map(|key| {
-        let (mark_id, at, remove) = mark_parts(key)?;
-        (remove && mark_id == id).then_some(at)
-    }).max()
+    Marks::of(sent).tombstone(id)
 }
 
 /// Union local and remote watched state, without deleting local watched because a service lacks it. Remote plays are
@@ -200,16 +221,10 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     for p in &remote_plays {
         keep_newest(&mut remote_latest, p.clone());
     }
-    let tombstones = tombstone_map(sent);
-    let mut marks: BTreeMap<String, i64> = BTreeMap::new();
-    for key in sent {
-        if let Some((id, at, _)) = mark_parts(key) {
-            marks.entry(id.to_string()).and_modify(|t| if at > *t { *t = at }).or_insert(at);
-        }
-    }
+    let marks = Marks::of(sent);
     let mut union: BTreeMap<String, Play> = BTreeMap::new();
     for p in &local {
-        if tombstones.get(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
+        if marks.tombstone(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
             continue;
         }
         keep_newest(&mut union, p.clone());
@@ -236,7 +251,7 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
         if sent.contains(&token) || !seen.insert(token.clone()) {
             continue;
         }
-        if marks.get(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
+        if marks.watermark(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
             continue;
         }
         let last = remote_latest.get(&p.identity()).map_or(-1, |r| r.at_ms);
