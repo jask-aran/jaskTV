@@ -1,7 +1,8 @@
 //! Titles that came from an add-on or an import rather than TMDB. They get ids in a reserved range of their own
 //! (`LOCAL_BASE`), made from the title's Stremio kind and id so the same title keeps the same id over restarts and
-//! devices. A collision is refused, never aliased. The metadata is kept in `ext-titles.json` in core's cache; a
-//! profile's imported progress and saved state is the synced "xp" collection, merged into Library and activity.
+//! devices. A collision is refused, never aliased. The metadata is kept one file per title under `ext-titles/` in
+//! core's cache (the older single `ext-titles.json` is still read); a profile's imported progress and saved state is
+//! the synced "xp" collection, merged into Library and activity, and stands in when this device has no cached file.
 //!
 //! Nothing here asks the network: a page is built from what was stored for it. A title with no metadata still has a
 //! minimal page (its id and external id), and its metadata can be stored again when an add-on answers.
@@ -14,11 +15,14 @@ use sha2::{Digest, Sha256};
 /// JavaScript keep them exact.
 pub(crate) const LOCAL_BASE: i64 = 2 << 44;
 const LOCAL_SPAN: i64 = 1 << 40;
-/// The most metadata kept for one title in `ext-titles.json`.
+/// The most metadata kept for one title in its file.
 const META_MOST: usize = 512 * 1024;
 /// The most metadata copied into a profile's imported record: an account record holds 64 KiB sealed
 /// (accounts/server/account.ts `RECORD_LIMITS`).
 const IMPORT_MOST: usize = 24 * 1024;
+/// One file per title: storing one never rewrites or fsyncs every other title.
+const FOLDER: &str = "ext-titles";
+/// The single file older cores wrote every title into; read once, never written again.
 const FILE: &str = "ext-titles.json";
 /// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
 static REMEMBER: Mutex<()> = Mutex::new(());
@@ -67,36 +71,43 @@ struct StoredTitle {
 }
 
 pub(crate) struct ExtTitles {
-    file: PathBuf,
+    folder: PathBuf,
     titles: Mutex<HashMap<i64, ExtTitle>>,
 }
 
-impl ExtTitles {
-    /// Loads `ext-titles.json` from `dir`. No network and no threads: a missing or damaged file is an empty registry.
-    pub(crate) fn at(dir: &Path) -> Self {
-        let file = dir.join(FILE);
-        let saved: HashMap<String, StoredTitle> = crate::link::read_kept(&file).unwrap_or_default();
-        let mut titles = HashMap::new();
-        for (key, s) in saved {
-            let Ok(local) = key.parse::<i64>() else { continue };
-            if !is_local(local) || check_item(&s.item).is_err() || check_meta(&s.meta).is_err() { continue; }
-            let imdb = s.imdb.filter(|i| imdb_id(i).is_some()).or_else(|| imdb_of(&s.item, &s.meta));
-            titles.insert(local, ExtTitle { local, show: s.show, item: s.item, imdb, meta: s.meta });
-        }
-        ExtTitles { file, titles: Mutex::new(titles) }
-    }
+fn stored_title(local: i64, s: StoredTitle) -> Option<(i64, ExtTitle)> {
+    if !is_local(local) || check_item(&s.item).is_err() || check_meta(&s.meta).is_err() { return None; }
+    let imdb = s.imdb.filter(|i| imdb_id(i).is_some()).or_else(|| imdb_of(&s.item, &s.meta));
+    Some((local, ExtTitle { local, show: s.show, item: s.item, imdb, meta: s.meta }))
+}
 
-    fn save(&self, titles: &HashMap<i64, ExtTitle>) -> Result<(), String> {
-        let out: std::collections::BTreeMap<String, StoredTitle> = titles.iter().map(|(local, t)| {
-            (local.to_string(), StoredTitle { show: t.show, item: t.item.clone(), imdb: t.imdb.clone(), meta: t.meta.clone() })
-        }).collect();
-        let text = serde_json::to_string(&out).map_err(|e| format!("The title's details can't be saved: {e}"))?;
-        if let Some(dir) = self.file.parent() { let _ = std::fs::create_dir_all(dir); }
-        crate::link::write_kept(&self.file, &text).map_err(|e| format!("The title's details can't be saved: {e}"))
+impl ExtTitles {
+    /// Loads the per-title files under `ext-titles/` and the older single `ext-titles.json` from `dir`. No network and
+    /// no threads: a missing or damaged file is skipped.
+    pub(crate) fn at(dir: &Path) -> Self {
+        let folder = dir.join(FOLDER);
+        let mut titles = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(local) = name.to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<i64>().ok()) else { continue };
+                if let Some(s) = crate::link::read_kept::<StoredTitle>(&entry.path()) {
+                    if let Some((local, t)) = stored_title(local, s) { titles.insert(local, t); }
+                }
+            }
+        }
+        let old: HashMap<String, StoredTitle> = crate::link::read_kept(&dir.join(FILE)).unwrap_or_default();
+        for (key, s) in old {
+            let Ok(local) = key.parse::<i64>() else { continue };
+            if !titles.contains_key(&local) {
+                if let Some((local, t)) = stored_title(local, s) { titles.insert(local, t); }
+            }
+        }
+        ExtTitles { folder, titles: Mutex::new(titles) }
     }
 
     /// Stores a title's metadata under its stable local id; the same title again updates it, a different title on
-    /// the same id is refused.
+    /// the same id is refused. Only this title's file is written.
     pub(crate) fn put(&self, show: bool, item: &str, meta: Value) -> Result<i64, String> {
         check_item(item)?;
         check_meta(&meta)?;
@@ -110,11 +121,12 @@ impl ExtTitles {
             }
             if old.meta == meta && old.imdb == imdb { return Ok(local); }
         }
-        let old = titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta });
-        if let Err(e) = self.save(&titles) {
-            match old { Some(o) => { titles.insert(local, o); }, None => { titles.remove(&local); } }
-            return Err(e);
-        }
+        let stored = StoredTitle { show, item: item.to_string(), imdb: imdb.clone(), meta: meta.clone() };
+        let text = serde_json::to_string(&stored).map_err(|e| format!("The title's details can't be saved: {e}"))?;
+        let file = self.folder.join(format!("{local}.json"));
+        std::fs::create_dir_all(&self.folder).and_then(|_| crate::link::write_kept(&file, &text))
+            .map_err(|e| format!("The title's details can't be saved: {e}"))?;
+        titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta });
         Ok(local)
     }
 
@@ -123,20 +135,54 @@ impl ExtTitles {
         self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).cloned()
     }
 
+    /// The registry's copy, or else the active profile's imported "xp" row: a title imported on another device (or
+    /// with its metadata cache cleared) still has its page and can still play.
+    fn found(&self, show: bool, local: i64) -> Option<ExtTitle> {
+        self.get(show, local).or_else(|| self.from_xp(show, local))
+    }
+
+    fn from_xp(&self, show: bool, local: i64) -> Option<ExtTitle> {
+        if !is_local(local) { return None; }
+        let mut best: Option<(i64, ExtTitle)> = None;
+        for link in crate::link::alive_links() {
+            let prefix = format!("p:{}|ext|", link.profile());
+            let rows: Vec<(String, Value)> = link.synced(|s| {
+                s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+            });
+            for (key, v) in rows {
+                let Some(rest) = key.strip_prefix(&prefix) else { continue };
+                let mut parts = rest.splitn(3, '|');
+                let (Some(kind), Some(item), Some(se)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                let Some(rec_show) = (match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None }) else { continue };
+                if rec_show != show || check_item(item).is_err() || local_id(show, item) != local { continue; }
+                if !se.is_empty() && se.split_once(':').is_none_or(|(s, e)| s.parse::<i64>().is_err() || e.parse::<i64>().is_err()) { continue; }
+                let stored = &v["meta"];
+                if check_meta(stored).is_err() { continue; }
+                let t = v["t"].as_i64().unwrap_or(0).max(0);
+                if best.as_ref().is_some_and(|(bt, _)| *bt >= t) { continue; }
+                let meta = stored.clone();
+                let imdb = imdb_of(item, &meta);
+                best = Some((t, ExtTitle { local, show, item: item.to_string(), imdb, meta }));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
     /// The title page's metadata in TMDB's shape, made from the stored Stremio metadata (no key or network).
     pub(crate) fn details(&self, show: bool, local: i64) -> Option<Value> {
-        self.get(show, local).map(|t| details_of(&t))
+        self.found(show, local).map(|t| details_of(&t))
     }
 
     /// A show's episodes from the stored metadata, each with its `season` and `episode`; empty when none are known.
     pub(crate) fn episodes(&self, local: i64) -> Vec<Value> {
-        let meta = { let titles = self.titles.lock().unwrap(); match titles.get(&local) { Some(t) => t.meta.clone(), None => return Vec::new() } };
-        episodes_of(&meta)
+        let t = self.get(false, local).or_else(|| self.get(true, local))
+            .or_else(|| self.from_xp(false, local)).or_else(|| self.from_xp(true, local));
+        t.map(|t| episodes_of(&t.meta)).unwrap_or_default()
     }
 
     /// What an add-on stream or subtitle request needs: the external id, and its IMDb id when known.
     pub(crate) fn stream_ref(&self, show: bool, local: i64) -> Option<(String, Option<String>)> {
-        let t = self.get(show, local)?;
+        let t = self.found(show, local)?;
         Some((t.item, t.imdb))
     }
 

@@ -66,6 +66,16 @@ const KEPT: [&str; 11] = ["pl", "st", "wp", "fv", "cw", "cm", "tv", "pr", "rm", 
 /// Settings that hold a whole list: what was put in one here joins what the account has in it.
 const LISTS: [&str; 5] = ["stremioAddons", "followedSports", "followedTeams", "liveRegions", "hiddenCategories"];
 
+/// Links alive in this process: a page opened without one (ext titles) reads imported "xp" rows from them.
+static LIVE_LINKS: Mutex<Vec<std::sync::Weak<Link>>> = Mutex::new(Vec::new());
+
+/// Every Link built here that is still alive. One in the app; a few side by side in tests.
+pub(crate) fn alive_links() -> Vec<Arc<Link>> {
+    let mut links = LIVE_LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    links.retain(|w| w.strong_count() > 0);
+    links.iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
 /// A record written here that the account hasn't got yet.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 #[serde(default)]
@@ -531,6 +541,7 @@ impl Link {
             link.save();
         }
         link.load_synced(matches!(status, Status::SignedIn { .. }));
+        LIVE_LINKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&link));
         link
     }
 
@@ -2125,6 +2136,18 @@ impl Link {
     fn keep_newer(&self, synced: &mut Synced) {
         let mut pending = std::mem::take(&mut synced.pending);
         for (at, w) in &mut pending {
+            // A signed-out xp write that reaches the account keeps the account's saved and watched marks too,
+            // as remember_with does for two writes here.
+            if w.seed && at.0 == "xp" {
+                if let (Some(h), Some(v)) = (Self::held(synced, at), w.value.as_mut()) {
+                    if v.is_object() {
+                        let saved = v["saved"] == true || h["saved"] == true;
+                        let watched = v["watched"] == true || h["watched"] == true;
+                        v["saved"] = json!(saved);
+                        v["watched"] = json!(watched);
+                    }
+                }
+            }
             if at.0 == "wp" && w.value.is_some() { continue; }
             if synced.stamps.get(at).is_none_or(|s| *s >= self.stamp_of(w)) { continue; }
             if w.seed {
@@ -2204,7 +2227,7 @@ impl Link {
             None => there.is_none_or(|s| *s < stamp).then_some(stamp),
             // This very one: the account has it if it was read from there.
             Some(h) if h == *v => there.is_none().then_some(stamp),
-            Some(h) => (matches!(at.0.as_str(), "wp" | "cw") && t(v) > t(&h)).then(|| self.time.next_after(there.map_or("", String::as_str))),
+            Some(h) => (matches!(at.0.as_str(), "wp" | "cw" | "xp") && t(v) > t(&h)).then(|| self.time.next_after(there.map_or("", String::as_str))),
         }
     }
 
@@ -2295,6 +2318,10 @@ impl Link {
             let mut s = self.synced.lock().unwrap();
             let mut gone: Vec<(String, String)> = s.positions.keys().filter(|k| of("wp", k)).map(|k| ("wp".to_string(), k.clone())).collect();
             gone.extend(s.shared.keys().filter(|(c, k)| c != "wp" && of(c, k)).cloned());
+            // A queued removal is in neither map any more, but the account still holds that key.
+            gone.extend(s.pending.iter().filter(|((c, k), w)| w.value.is_none() && of(c, k)).map(|((c, k), _)| (c.clone(), k.clone())));
+            gone.sort();
+            gone.dedup();
             s.positions.retain(|k, _| !of("wp", k));
             s.pending_positions.retain(|k, _| !of("wp", k));
             s.pending.retain(|(c, k), _| !of(c, k));
@@ -2444,27 +2471,27 @@ impl Link {
             let account_key: AccountKey = s.account_key.as_deref().and_then(crypto::key_from_text).ok_or("not signed in")?;
             (s.token.clone().ok_or("not signed in")?, account_key)
         };
-        let clock_guard = self.clock.lock().unwrap();
-        let clock = clock_guard.as_ref().ok_or("not signed in")?;
-        let mut sending: Vec<(String, serde_json::Value, String, records::WireRecord)> = Vec::with_capacity(rows.len());
-        {
-            let synced = self.synced.lock().unwrap();
-            for (row_key, value) in rows {
-                let held = synced.stamps.get(&(coll.to_string(), row_key.clone())).cloned();
-                let mut stamp = clock.next();
-                if held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
-                    stamp = clock.next_after(held.as_deref().unwrap_or(""));
-                }
-                let sealed = records::seal(&account_key, coll, &row_key, &stamp, Some(value.clone()));
-                sending.push((row_key, value, stamp, sealed));
-            }
-        }
         let mut refused: Option<String> = None;
         let mut at = 0;
-        while at < sending.len() {
-            let end = (at + 50).min(sending.len());
-            let chunk = &sending[at..end];
-            let list: Vec<_> = chunk.iter().map(|(.., sealed)| sealed.clone()).collect();
+        while at < rows.len() {
+            let end = (at + 50).min(rows.len());
+            // The account's write lock covers one request only: other writes and positions needn't wait for a big import.
+            let clock_guard = self.clock.lock().unwrap();
+            let clock = clock_guard.as_ref().ok_or("not signed in")?;
+            let mut sending: Vec<(String, serde_json::Value, String, records::WireRecord)> = Vec::with_capacity(end - at);
+            {
+                let synced = self.synced.lock().unwrap();
+                for (row_key, value) in &rows[at..end] {
+                    let held = synced.stamps.get(&(coll.to_string(), row_key.clone())).cloned();
+                    let mut stamp = clock.next();
+                    if held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
+                        stamp = clock.next_after(held.as_deref().unwrap_or(""));
+                    }
+                    let sealed = records::seal(&account_key, coll, row_key, &stamp, Some(value.clone()));
+                    sending.push((row_key.clone(), value.clone(), stamp, sealed));
+                }
+            }
+            let list: Vec<_> = sending.iter().map(|(_, _, _, sealed)| sealed.clone()).collect();
             match client.records_put(&token, &list) {
                 Ok(result) => {
                     clock.observe_server(result.now);
@@ -2472,7 +2499,7 @@ impl Link {
                         let mut synced = self.synced.lock().unwrap();
                         if !self.still(&token) { return Ok(()); }
                         Self::advance_own(&mut synced, &result);
-                        for (row_key, value, stamp, sealed) in chunk {
+                        for (row_key, value, stamp, sealed) in &sending {
                             let at = (coll.to_string(), row_key.clone());
                             if let Some(r) = result.rejected.iter().find(|r| r.id == sealed.id) {
                                 if let Some(w) = synced.pending.get_mut(&at) {
@@ -2512,17 +2539,19 @@ impl Link {
                             }
                         }
                     }
-                    for (_, _, _, sealed) in chunk {
+                    drop(clock_guard);
+                    for (_, _, _, sealed) in &sending {
                         if KEPT.contains(&coll) && result.accepted.iter().any(|a| a.id == sealed.id) { share(sealed); }
                     }
                     self.save_synced();
                 }
                 Err(e) => {
                     let fail = Fail::from(e);
+                    drop(clock_guard);
                     if KEPT.contains(&coll) && matches!(&fail, Fail::Later(_)) {
                         {
                             let mut synced = self.synced.lock().unwrap();
-                            for (row_key, value, ..) in &sending[at..] {
+                            for (row_key, value) in &rows[at..] {
                                 self.hold(&mut synced, coll, row_key, Some(value.clone()));
                             }
                         }
@@ -2899,7 +2928,7 @@ impl Link {
             };
             // Only what devices tell each other. The rest comes from the account, which knows who was taken off it: a
             // device that was still has the key.
-            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "xp" | "st" | "pl") {
+            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "xp") {
                 continue;
             }
             let mut synced = self.synced.lock().unwrap();
@@ -4507,6 +4536,106 @@ mod tests {
         let b = state.lock().unwrap().records.get(&records::id_of(&key, "xp", "b")).cloned().unwrap();
         let wire = records::WireRecord { id: records::id_of(&key, "xp", "b"), stamp: b.0, data: b.1, seq: 0 };
         assert_eq!(records::open(&key, &wire).and_then(|r| r.value), Some(json!(3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_may_send_imported_rows_but_not_playlists_or_settings() {
+        let (dir, link) = load_saved("lan-xp", complete_saved(), "https://example.invalid");
+        let key: AccountKey = [7u8; 32];
+        let wire = |coll: &str, k: &str, v: serde_json::Value| {
+            serde_json::to_value(records::seal(&key, coll, k, "9999999999999-0000-tagtag12", Some(v))).unwrap()
+        };
+        let xp_key = "p:main|ext|movie|tt9|";
+        let xp = json!({ "p": 1, "d": 2, "t": 3, "saved": true, "watched": false, "meta": { "id": "tt9", "type": "movie", "name": "Film" } });
+        link.receive_records(&key, &[
+            wire("st", "stremioAddons", json!([{ "manifestUrl": "http://addon.example/manifest.json" }])),
+            wire("pl", "uid1", json!({ "url": "http://provider.example" })),
+            wire("xp", xp_key, xp.clone()),
+        ]);
+        assert!(link.synced(|s| s.settings.get("stremioAddons").is_none()), "settings come only from the account");
+        assert!(link.synced(|s| s.playlists.get("uid1").is_none()), "playlists come only from the account");
+        assert_eq!(link.shared("xp", xp_key), Some(xp), "imported rows still travel directly between devices");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_big_import_frees_the_account_lock_after_each_batch() {
+        let (url, _sent) = account_server(2);
+        let (dir, link) = load_saved("put-many-lock", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let rows: Vec<(String, serde_json::Value)> = (0..60).map(|i| (format!("row{i}"), json!(i))).collect();
+        let importer = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let first = std::sync::atomic::AtomicBool::new(true);
+                link.put_many("xp", rows, |_| {
+                    if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                })
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("the first batch was accepted and is being shared");
+        let free = link.clock.try_lock().is_ok();
+        let _ = release_tx.send(());
+        let got = importer.join().unwrap();
+        assert!(free, "the account write lock is free once one batch is applied");
+        assert_eq!(got, Ok(()));
+        assert!(link.synced(|s| s.shared.contains_key(&("xp".into(), "row59".into()))), "both batches landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_rows_written_signed_out_win_on_their_time_and_keep_the_marks() {
+        let (url, sent) = account_server(1);
+        let (dir, link) = load_saved("xp-seed", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        let key = "p:main|ext|movie|tt5|";
+        let account_id: AccountKey = [7u8; 32];
+        let local = json!({ "p": 1800, "d": 2000, "t": 6000, "saved": false, "watched": true, "meta": { "id": "tt5", "type": "movie", "name": "Film" } });
+        let older = json!({ "p": 1000, "d": 2000, "t": 5000, "saved": true, "watched": false, "meta": { "id": "tt5", "type": "movie", "name": "Film" } });
+        {
+            let mut s = link.synced.lock().unwrap();
+            s.read = true;
+            s.pending.insert(("xp".into(), key.into()), Unsent { value: Some(local), at: now_ms(), seed: true, ..Default::default() });
+        }
+        let old_stamp = format!("{:013}-{:04x}-otherdev", now_ms() - 60_000, 1);
+        let wire = serde_json::to_value(records::seal(&account_id, "xp", key, &old_stamp, Some(older))).unwrap();
+        link.receive_records(&account_id, &[wire]);
+        assert_eq!(link.shared("xp", key).as_ref().and_then(|v| v["p"].as_i64()), Some(1000));
+        link.flush_pending();
+        let pushed = sent.recv_timeout(Duration::from_secs(2)).expect("the newer signed-out row is sent");
+        let wire: records::WireRecord = serde_json::from_value(pushed["records"][0].clone()).unwrap();
+        let opened = records::open(&account_id, &wire).expect("opened with the account key");
+        let value = opened.value.expect("a value, not a removal");
+        assert_eq!((value["p"].as_i64(), value["t"].as_i64()), (Some(1800), Some(6000)));
+        assert_eq!((value["saved"].as_bool(), value["watched"].as_bool()), (Some(true), Some(true)), "the account's saved mark and the local watched mark both stay");
+        assert!(link.synced(|s| s.pending.is_empty()), "nothing left to send");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_profile_still_removes_a_queued_removal_from_the_account() {
+        let (url, sent) = account_server(1);
+        let (dir, link) = load_saved("forget-pending", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        let key = "p:del|movie|tmdb|1";
+        let at = ("fv".to_string(), key.to_string());
+        {
+            let mut s = link.synced.lock().unwrap();
+            s.pending.insert(at.clone(), Unsent { value: None, at: now_ms(), ..Default::default() });
+        }
+        link.forget_profile("del");
+        let pushed = sent.recv_timeout(Duration::from_secs(2)).expect("the queued removal is sent to the account");
+        let wire: records::WireRecord = serde_json::from_value(pushed["records"][0].clone()).unwrap();
+        let account_id: AccountKey = [7u8; 32];
+        let opened = records::open(&account_id, &wire).expect("sealed with the account key");
+        assert_eq!((opened.coll.as_str(), opened.key.as_str(), opened.value.is_none()), ("fv", key, true));
+        for _ in 0..100 {
+            if link.synced(|s| s.stamps.contains_key(&at)) { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

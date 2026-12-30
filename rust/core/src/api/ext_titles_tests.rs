@@ -125,3 +125,56 @@ fn imported_state_is_kept_signed_out_and_removed_with_its_profile() {
     assert!(titles.imported_from(&link, false).is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_title_imported_elsewhere_opens_and_plays_from_its_synced_row() {
+    let d = dir("xp-fallback");
+    let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+    let meta = json!({ "id": "tt42", "type": "series", "name": "Far Show", "poster": "https://img.example/f.jpg" });
+    let row = ImportedRow { show: true, item: "tt42".into(), at: Some((1, 2)), p: 1000, d: 2000, t: 7000, saved: true, watched: false, meta };
+    ExtTitles::at(&d.join("phone")).remember_with(&link, row, |_| {}).unwrap();
+    let tv = ExtTitles::at(&d.join("tv"));
+    let local = local_id(true, "tt42");
+    assert!(tv.get(true, local).is_none(), "the TV has no cached metadata file");
+    let page = tv.details(true, local).expect("a minimal page from the synced row");
+    assert_eq!((page["tmdb"].as_i64(), page["title"].as_str(), page["poster"].as_str()), (Some(local), Some("Far Show"), Some("https://img.example/f.jpg")));
+    assert_eq!(tv.stream_ref(true, local), Some(("tt42".to_string(), Some("tt42".to_string()))));
+    assert!(tv.details(false, local).is_none(), "a show is not a film");
+    assert!(tv.episodes(local).is_empty(), "the compact imported row carries no episode list");
+    // Episodes arrive from the row's metadata too when it has any.
+    let show = "tt43";
+    link.put_record("xp", &format!("p:main|ext|series|{show}|1:1"), json!({
+        "p": 0, "d": 0, "t": 1, "saved": true, "watched": false,
+        "meta": { "id": show, "type": "series", "name": "Episodes", "videos": [{ "season": 1, "episode": 1, "name": "One" }] }
+    })).unwrap();
+    let tv2 = ExtTitles::at(&d.join("tv2"));
+    let eps = tv2.episodes(local_id(true, show));
+    assert_eq!((eps.len(), eps[0]["name"].as_str()), (1, Some("One")));
+    drop(link);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn each_title_is_saved_in_its_own_file_and_not_the_whole_registry() {
+    let d = dir("per-title");
+    let titles = ExtTitles::at(&d);
+    let one = titles.put(false, "tt1", json!({ "id": "tt1", "type": "movie", "name": "One" })).unwrap();
+    let two = titles.put(false, "tt2", json!({ "id": "tt2", "type": "movie", "name": "Two" })).unwrap();
+    let folder = d.join("ext-titles");
+    let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut want = vec![format!("{one}.json"), format!("{two}.json")];
+    want.sort();
+    assert_eq!(names, want, "one file per title");
+    let first = folder.join(format!("{one}.json"));
+    let before = std::fs::read(&first).unwrap();
+    let stamp = std::fs::metadata(&first).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    titles.put(false, "tt2", json!({ "id": "tt2", "type": "movie", "name": "Two again" })).unwrap();
+    assert_eq!(std::fs::read(&first).unwrap(), before, "updating another title leaves this one's file alone");
+    assert_eq!(std::fs::metadata(&first).unwrap().modified().unwrap(), stamp, "not rewritten or fsynced");
+    let again = ExtTitles::at(&d);
+    assert_eq!(again.get(false, two).unwrap().meta["name"].as_str(), Some("Two again"));
+    assert_eq!(again.get(false, one).unwrap().meta["name"].as_str(), Some("One"));
+    let _ = std::fs::remove_dir_all(&d);
+}
