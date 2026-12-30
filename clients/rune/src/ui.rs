@@ -1590,7 +1590,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         if s.small {
             // Nothing of Windows' over so small a picture: it has its own way back and out.
             cx.set_titlebar(rune::Titlebar::new(0.0).controls(false));
-            return small::player(s, p, w, h).children(rooms::room_layer(s, w, h));
+            return small::player(s, p, w, h).children(recordings::clash_card(s, w, h)).children(rooms::room_layer(s, w, h));
         }
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w))
             .children(recordings::clash_card(s, w, h))

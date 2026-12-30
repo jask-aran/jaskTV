@@ -767,4 +767,17 @@ mod tests {
             assert!(rt.presented("rec-tab-upcoming").is_none());
         });
     }
+
+    /// The Windows small player keeps the clash card and its answers over the picture.
+    #[test]
+    fn the_small_player_shows_and_answers_the_clash_card() {
+        if !crate::small::possible() { return; }
+        let mut rt = runtime("clash", |s| s.small = true);
+        assert!(rt.presented("rec-clash").is_some(), "the clash card is over the small player");
+        assert!(rt.presented("clash-keep").is_some() && rt.presented("clash-record").is_some());
+        press(&mut rt, "clash-record");
+        frames(&mut rt, 4);
+        assert!(rt.state.rec.ask.is_none() && rt.presented("rec-clash").is_none(), "the answer clears the card");
+        assert!(rt.state.rec.note.is_some(), "the answer is acknowledged");
+    }
 }
