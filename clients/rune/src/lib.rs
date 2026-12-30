@@ -2810,9 +2810,19 @@ impl Images {
             self.built_blank.borrow_mut().retain(|url| slots.contains_key(url));
         }
         let (budget, max_entries, min_keep) = prune_limits();
-        let visible_urls = self.visible_urls.borrow();
         let mut slots = self.slots.borrow_mut();
-        let mut entries = Vec::new();
+        // Common case: nothing to drop. Weigh the slots without cloning any URL or building entries.
+        let (mut total, mut count) = (0u64, 0usize);
+        for slot in slots.values() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if slot.image.is_none() && slot.retry_at.is_none() && slot.prev.is_none() { continue; }
+            total = total.saturating_add(slot_prune_weight(slot.image.as_ref(), slot.prev.as_ref(),
+                image_decoded_weight, |a: &Image, b: &Image| a.id() == b.id()));
+            count += 1;
+        }
+        if !prune_needed(total, count, budget, max_entries, min_keep) { return; }
+        let visible_urls = self.visible_urls.borrow();
+        let mut entries = Vec::with_capacity(count);
         for (url, slot) in slots.iter() {
             // Pending slots (never loaded, nothing to fall back to, retry not
             // scheduled) carry no decoded bytes and stay out of the prune set;
@@ -2825,6 +2835,8 @@ impl Images {
             let speculative = slot.priority < net::ImagePriority::Visible;
             #[cfg(target_arch = "wasm32")]
             let speculative = false;
+            #[cfg(test)]
+            PRUNE_ENTRIES_BUILT.with(|c| c.set(c.get() + 1));
             entries.push(PruneEntry {
                 url: url.clone(),
                 used: slot.used,
@@ -2901,6 +2913,14 @@ fn prune_visible_pin() -> bool {
         let raw = std::env::var("JASKTV_PRUNE_VISIBLE_PIN").ok();
         parse_prune_visible_pin(raw.as_deref())
     })
+}
+
+#[cfg(test)]
+thread_local! { static PRUNE_ENTRIES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Whether the prune set is over budget or the entry cap; `min_keep` is a hard floor either way.
+fn prune_needed(bytes: u64, count: usize, budget: u64, max_entries: usize, min_keep: usize) -> bool {
+    count > min_keep && (bytes > budget || count > max_entries)
 }
 
 /// The per-platform cache limits shared by `Images::prune` (budget, entry cap, floor).
@@ -3086,7 +3106,7 @@ fn prune_victims_with_pin(entries: &[PruneEntry], cur_gen: u64, cur_epoch: u64, 
     let mut count = entries.len();
     let mut victims = Vec::new();
     for entry in ordered {
-        if count <= min_keep || (bytes <= budget && count <= max_entries) { break; }
+        if !prune_needed(bytes, count, budget, max_entries, min_keep) { break; }
         victims.push(entry.url.clone());
         bytes = bytes.saturating_sub(entry.weight);
         count -= 1;
@@ -11875,6 +11895,31 @@ mod tests {
             prune_victims_with_pin(&entries, 5, 2, 20, 99, 2, true),
             prune_victims(&entries, 5, 2, 20, 99, 2),
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_under_budget_prune_builds_no_entries() {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.rgba(1, 1, vec![1u8; 4]);
+        img.wait().unwrap();
+        let mut images = Images::blank();
+        // More than min_keep on every platform, well under the byte budget and entry cap.
+        for i in 0..100u64 {
+            images.slots.borrow_mut().insert(format!("u{i}"), ImageSlot {
+                image: Some(img.clone()), prev: None, used: i, generation: 0, epoch: 0,
+                retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: i,
+            });
+        }
+        PRUNE_ENTRIES_BUILT.with(|c| c.set(0));
+        images.prune(100.0);
+        assert_eq!(PRUNE_ENTRIES_BUILT.with(|c| c.get()), 0, "no URL clones or entries under budget");
+        assert_eq!(images.slots.borrow().len(), 100);
+        // The same rule is what stops prune_victims_with_pin.
+        assert!(!prune_needed(100, 10, 100, 10, 5));
+        assert!(prune_needed(101, 10, 100, 10, 5));
+        assert!(prune_needed(100, 11, 100, 10, 5));
+        assert!(!prune_needed(u64::MAX, 5, 100, 10, 5));
     }
 
     #[test]
