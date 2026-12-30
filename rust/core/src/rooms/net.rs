@@ -2111,18 +2111,32 @@ mod tests {
         let h = host();
         let g = guest("g0000012", "Ada");
         g.fail_hello.store(true, Ordering::SeqCst);
-        g.set_join_hook(hook(|_: &str, _: &str| Err(Fail::not_found("That room has ended."))));
+        // Hold the rejoin knock so the guest stays reconnecting while the test checks what the failed hello left.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold = gate.clone();
+        g.set_join_hook(hook(move |_: &str, _: &str| {
+            let (lock, cv) = &*hold;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open { open = cv.wait(open).unwrap_or_else(|e| e.into_inner()); }
+            Err(Fail::not_found("That room has ended."))
+        }));
         knock(&h, &g, "ask-12", "Ada");
         let reply = reply_frame(&h, "ask-12");
         answer(&g, "ask-12", &reply, false);
-        wait_for(&g, "the guest fails and closes after the unsent hello", |s| {
-            s["state"] == "failed" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
-        });
+        wait_for(&g, "the guest is reconnecting after the unsent hello", |s| s["state"] == "reconnecting" && s["open"] == true);
         let stored = {
             let s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
             match &s.me { Me::Guest(gs) => gs.conn.is_some() || gs.tx.is_some(), _ => true }
         };
-        assert!(!stored, "a failed hello leaves no connection or sender behind");
+        assert!(!stored, "a failed hello leaves no connection or sender behind while reconnecting");
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        wait_for(&g, "the guest fails and closes after the rejoin is refused", |s| {
+            s["state"] == "failed" && s["open"] == false && s["view"].is_null() && s["sync"].is_null()
+        });
         wait_stopped(&g);
         g.set_join_hook(None);
         g.shutdown_for_test();
@@ -2183,6 +2197,11 @@ mod tests {
         assert_eq!(h.snapshot()["knocks"].as_array().unwrap().len(), 0, "an expired knock is not listed");
         let err = h.plan_answer("ask-old", true).err().unwrap();
         assert_eq!(err.status, 404, "an expired knock cannot be answered");
+        let still_pending = {
+            let s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match &s.me { Me::Host(host) => host.pending.contains_key("ask-old"), _ => true }
+        };
+        assert!(!still_pending, "the expired knock is removed from the pending list");
         g.shutdown_for_test();
         h.shutdown_for_test();
     }
