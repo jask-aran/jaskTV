@@ -21,5 +21,11 @@ rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --excl
 cp site/_headers "$out/"
 # The site as it was before 2026-12-30, at /legacy to compare with: a copy of what was live, kept out of the repository.
 if [ -d .local/site-legacy ]; then rsync -a --exclude index.html .local/site-legacy/ "$out/site/legacy/"; cp .local/site-legacy/index.html "$out/legacy.html"; fi
+# The apps to download from here, in pieces: Cloudflare takes no file over 25 MiB. They're kept in .local/site-get.
+for name in $(grep -oE '/site/get/[A-Za-z0-9_-]+\.zip' site/index.html | sort -u | xargs -n1 basename); do
+  from=.local/site-get/$name; [ -f "$from" ] || { echo "the page offers $name, which isn't in .local/site-get" >&2; exit 1; }
+  mkdir -p "$out/site/get"; split -b 20M -d -a 1 "$from" "$out/site/get/$name."
+  echo "{\"pieces\":$(ls "$out/site/get/$name".[0-9] | wc -l),\"size\":$(stat -c %s "$from")}" > "$out/site/get/$name.json"
+done
 big=$(find "$out" -size +25M); [ -z "$big" ] || { echo "over Cloudflare's 25 MiB a file: $big" >&2; exit 1; }
 cd site && exec npx --yes wrangler@4 deploy --config wrangler.jsonc

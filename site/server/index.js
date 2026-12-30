@@ -1,5 +1,5 @@
 // What the website needs a server for: clubs' badges at the size they're drawn, and the film in pieces.
-//   /site/live/badge/<picture>   /site/demo/clips/<film>   /site/app/app_bg.wasm
+//   /site/live/badge/<picture>   /site/demo/clips/<film>   /site/app/app_bg.wasm   /site/get/<an app to download>
 /** A badge, no larger than it's drawn, for a dark page where there's one. */
 async function badge(path) {
   for (const p of new Set([path, path.replace("/500-dark/", "/500/")])) {
@@ -33,9 +33,21 @@ async function packed(request, env) {
   return new Response(file.body, { status: file.status, headers, encodeBody: "manual" });
 }
 
+/** An app to download. It's larger than a file may be here, so it's kept in pieces (tools/site.sh) and handed over as one. */
+async function whole(request, env, url) {
+  const piece = (n) => env.ASSETS.fetch(new Request(`${url.origin}${url.pathname}.${n}`));
+  const about = await piece("json"); if (about.status !== 200) return new Response("", { status: 404 });
+  const { pieces, size } = await about.json(), headers = { "Content-Type": "application/zip", "Content-Length": String(size), "Content-Disposition": `attachment; filename="${url.pathname.split("/").pop()}"`, "Cache-Control": "no-cache" };
+  if (request.method === "HEAD") return new Response(null, { headers });
+  const { readable, writable } = new FixedLengthStream(size);
+  (async () => { try { for (let n = 0; n < pieces; n++) { const p = await piece(n); if (p.status !== 200) throw new Error(`piece ${n}: ${p.status}`); await p.body.pipeTo(writable, { preventClose: true }); } await writable.close(); } catch (e) { await writable.abort(e).catch(() => {}); } })();
+  return new Response(readable, { headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
+    if (/^\/site\/get\/[\w-]+\.zip$/.test(url.pathname)) return whole(request, env, url);
     if (/^\/site\/(legacy\/)?app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });

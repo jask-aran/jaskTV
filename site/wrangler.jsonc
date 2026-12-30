@@ -8,7 +8,7 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "main": "server/index.js",
-  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*", "/site/app/app_bg.wasm", "/site/legacy/app/app_bg.wasm"] },
+  "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/get/*", "/site/demo/clips/*", "/site/app/app_bg.wasm", "/site/legacy/app/app_bg.wasm"] },
   "routes": [
     // The name it has since 2026-12-30, all its own. Signing in stays at the old one: a passkey only works where it was made.
     { "pattern": "almanac.jask-aran.com", "custom_domain": true },
