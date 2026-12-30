@@ -496,7 +496,7 @@ struct Loaded {
 }
 
 fn load_state(store: &dyn Store, service: Service, profile: &str) -> Loaded {
-    let mut state = store.setting(&service.state_key(profile)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let mut state: State = store.setting(&service.state_key(profile)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let (pp, sp) = (pending_prefix(service, profile), sent_prefix(service, profile));
     let mut pending_keys = BTreeSet::new();
     for (key, value) in store.settings_with_prefix(&pp) {
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     fn state_in(settings: &BTreeMap<String, Value>, service: Service, profile: &str) -> State {
-        let mut state = settings.get(&service.state_key(profile)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let mut state: State = settings.get(&service.state_key(profile)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         let (pp, sp) = (pending_prefix(service, profile), sent_prefix(service, profile));
         for (key, value) in settings {
             if let Some(rk) = key.strip_prefix(&pp) {
