@@ -238,6 +238,15 @@ class ExoHost(
     }
 
     private var player: ExoPlayer? = null
+    // Audio focus is requested only while this host is the audible pane; changing the flag at
+    // runtime goes through setAudioAttributes (Media3 abandons focus when the flag turns false).
+    private val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.CONTENT_TYPE_MOVIE)
+        .build()
+    private var audible = true
+    private var focusHandled = false
+    private var volume = 1f
 
     // Main-thread confined below; the two strings are the cross-thread hand-off to Rust.
     private var currentGen = 0
@@ -424,6 +433,7 @@ class ExoHost(
         soundless = false
         manualText = false
         wantPlaying = true
+        audible = true
         firstFrame = false
         errorText = ""
         errorCode = 0
@@ -451,6 +461,9 @@ class ExoHost(
             startPublisher()
             return
         }
+        // A fresh item is audible until the multiview controller says otherwise; restore focus
+        // if a previous close or mute released it.
+        applyAudio(p, true)
         // Per-open preferences/state: push the freshly built selector parameters to the player
         // (this also drops any stale track overrides from the previous item) and reset speed.
         // Speed is reset here only, so error restarts in playRequest keep the user's speed.
@@ -475,9 +488,13 @@ class ExoHost(
         errorText = ""
         errorCode = 0
         // Drop any cue the player had up: nothing clears SubtitleView on stop(), so
-        // the last line would otherwise freeze over the next item/title screen.
-        showCues(emptyList(), 0L)
+        // the last line would otherwise freeze over the next item/title screen. A silent pane
+        // never drew subtitles, so it leaves Rune's shown line alone.
+        if (audible) { pictureCues = Subtitles.show(0, emptyList(), 0L); fitPictures() }
+        else { pictureCues = emptyList(); fitPictures() }
+        audible = false
         handler.removeCallbacks(restartRunnable)
+        player?.let { applyAudio(it, false) }
         player?.stop()
         player?.clearMediaItems()
         mediaTracks = Tracks.EMPTY
@@ -501,6 +518,15 @@ class ExoHost(
         player?.playWhenReady = false
         publishSnapshot()
     }
+
+    /** Restores the user's own play or pause after a hold (display switch or picture in picture). */
+    fun resumeAfterHold() {
+        player?.playWhenReady = wantPlaying
+        publishSnapshot()
+    }
+
+    /** Whether this slot currently has an item (open, playing or paused). */
+    fun hasItem(): Boolean = currentRequest != null
 
     fun seek(gen: Int, ms: Long) {
         val p = player ?: return
@@ -539,7 +565,30 @@ class ExoHost(
 
     fun setVolume(gen: Int, volume: Float) {
         if (gen != currentGen) return
-        player?.volume = volume.coerceIn(0f, 1f)
+        this.volume = volume.coerceIn(0f, 1f)
+        if (audible) player?.volume = this.volume
+    }
+
+    /** Sound only for the chosen pane: audible ones take audio focus and their volume; others mute and let focus go. */
+    fun setAudible(gen: Int, on: Boolean, volume: Float) {
+        if (gen != currentGen) return
+        this.volume = volume.coerceIn(0f, 1f)
+        applyAudio(player, on)
+    }
+
+    private fun applyAudio(p: ExoPlayer?, on: Boolean) {
+        audible = on
+        if (p == null) return
+        if (focusHandled != on) {
+            p.setAudioAttributes(audioAttributes, on)
+            focusHandled = on
+        }
+        p.volume = if (on) volume else 0f
+    }
+
+    /** Closes whatever item this slot has open, keeping the host attached and its player warm. */
+    fun closeCurrent() {
+        if (currentGen != 0) close(currentGen)
     }
 
     fun setFill(gen: Int, fill: Boolean) {
@@ -559,6 +608,11 @@ class ExoHost(
     }
 
     private fun showCues(cues: List<Cue>, atUs: Long) {
+        // Only the audible pane hands its text to Rune or draws its pictures; silent panes stay clean.
+        if (!audible) {
+            if (pictureCues.isNotEmpty()) { pictureCues = emptyList(); fitPictures() }
+            return
+        }
         pictureCues = Subtitles.show(currentGen, cues, atUs)
         fitPictures()
     }
@@ -611,8 +665,11 @@ class ExoHost(
         handler.removeCallbacksAndMessages(null)
         currentGen = 0
         currentRequest = null
+        player?.let { applyAudio(it, false) }
         player?.release()
         player = null
+        focusHandled = false
+        audible = false
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -657,13 +714,8 @@ class ExoHost(
             )
             .build()
         // Audio focus: duck/pause with other apps instead of talking over them.
-        p.setAudioAttributes(
-            androidx.media3.common.AudioAttributes.Builder()
-                .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.CONTENT_TYPE_MOVIE)
-                .build(),
-            true,
-        )
+        p.setAudioAttributes(audioAttributes, true)
+        focusHandled = true
         // Headphones pulled out: the room doesn't get to hear it. A TV's sound goes another way.
         if ((resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_TELEVISION) p.setHandleAudioBecomingNoisy(true)
         p.setVideoSurfaceView(surfaceView)

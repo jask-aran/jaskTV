@@ -27,6 +27,7 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.provider.Settings
 import android.view.Display
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -37,6 +38,7 @@ import dev.rune.RuneActivity
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.math.abs
 import kotlin.math.round
 
@@ -118,36 +120,94 @@ class JaskActivity : RuneActivity() {
     private var navSound = 0
     private var selectSound = 0
 
-    // Android player (ExoHost.kt): the wrapper frame installed in onCreate (bottom child slot
-    // reserved for the host) and the host itself, created soon after (readyPlayer). Main thread only.
+    // Android player (ExoHost.kt): the wrapper frame installed in onCreate (bottom children
+    // reserved for one host per multiview slot, created on first use; slot 0 is prewarmed).
+    // Main thread only; the statics below read the array from Rust threads.
     private var exoFrame: FrameLayout? = null
-    // @Volatile: exoSnapshot() reads it from arbitrary Rust threads (via the statics below).
-    @Volatile private var exoHost: ExoHost? = null
+    private val exoHosts = AtomicReferenceArray<ExoHost?>(EXO_SLOTS)
+    // Fractional pane bounds per slot (x, y, width, height of the frame); null until set, so a
+    // single item keeps filling the frame as before. Main thread only.
+    private val exoBounds = arrayOfNulls<FloatArray>(EXO_SLOTS)
+    // Whether entering picture in picture held the hosts (multiview only; one pane keeps playing).
+    private var heldForPicture = false
 
     /**
-     * The Exo host, created on the main thread under RuneView (index 0, so RuneView stays on
-     * top and keeps focus/touches). RuneView is translucent app-wide on Android
-     * (`App::transparent`, lib.rs) and z-ordered on top, so the SurfaceView shows through
-     * wherever the player root paints nothing; the host's [onOverlay] hook is currently a
-     * no-op retained for symmetry with show/hide. Returns null (caught) if construction fails;
-     * an Exo open then publishes an error snapshot instead of crashing startup.
+     * The Exo host for [slot], created on the main thread under RuneView (just below it, so
+     * RuneView stays on top and keeps focus/touches). RuneView is translucent app-wide on
+     * Android (`App::transparent`, lib.rs) and z-ordered on top, so the SurfaceView shows
+     * through wherever the player root paints nothing; the host's [onOverlay] hook is a no-op
+     * retained for symmetry with show/hide. Returns null (caught) if construction fails; an Exo
+     * open then publishes an error snapshot instead of crashing startup.
      */
-    private fun exoHostOrNull(): ExoHost? {
-        exoHost?.let { return it }
+    private fun exoHostOrNull(slot: Int): ExoHost? {
+        if (slot !in 0 until EXO_SLOTS) return null
+        exoHosts.get(slot)?.let { return it }
         val frame = exoFrame ?: return null
         return runCatching {
             ExoHost(this) { _ -> }.also { host ->
+                val at = frame.indexOfChild(runeView).coerceAtLeast(0)
                 frame.addView(
-                    host, 0,
+                    host, at,
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     ),
                 )
                 // Publish only once attached: a failed addView must not leave a live-looking host.
-                exoHost = host
+                exoHosts.set(slot, host)
+                applyBounds(slot)
             }
         }.getOrNull()
+    }
+
+    private fun activeHosts(): Int = (0 until EXO_SLOTS).count { exoHosts.get(it)?.hasItem() == true }
+
+    /** Stores fractional pane bounds for [slot] and applies them in pixels to the host, if made. */
+    private fun setBounds(slot: Int, x: Float, y: Float, w: Float, h: Float) {
+        if (slot !in 0 until EXO_SLOTS) return
+        fun unit(v: Float): Float = if (v.isNaN()) 0f else v.coerceIn(0f, 1f)
+        val bx = unit(x)
+        val by = unit(y)
+        val bw = unit(w).coerceAtMost(1f - bx)
+        val bh = unit(h).coerceAtMost(1f - by)
+        exoBounds[slot] = floatArrayOf(bx, by, bw, bh)
+        applyBounds(slot)
+    }
+
+    private fun applyBounds(slot: Int) {
+        val frame = exoFrame ?: return
+        val host = exoHosts.get(slot) ?: return
+        val b = exoBounds[slot] ?: return
+        val fw = frame.width
+        val fh = frame.height
+        if (fw <= 0 || fh <= 0) return
+        val left = round(b[0] * fw).toInt().coerceIn(0, fw)
+        val top = round(b[1] * fh).toInt().coerceIn(0, fh)
+        val right = round((b[0] + b[2]) * fw).toInt().coerceIn(left, fw)
+        val bottom = round((b[1] + b[3]) * fh).toInt().coerceIn(top, fh)
+        val lp = host.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(right - left, bottom - top)
+        lp.width = right - left
+        lp.height = bottom - top
+        lp.leftMargin = left
+        lp.topMargin = top
+        lp.gravity = Gravity.TOP or Gravity.START
+        host.layoutParams = lp
+        // A full-frame pane goes above the other hosts (still under the translucent RuneView)
+        // so full screen covers them; reordering siblings keeps their surfaces attached.
+        if (b[0] <= 0.0001f && b[1] <= 0.0001f && b[0] + b[2] >= 0.9999f && b[1] + b[3] >= 0.9999f) raiseHost(frame, host)
+    }
+
+    private fun applyAllBounds() {
+        for (slot in 0 until EXO_SLOTS) if (exoHosts.get(slot) != null) applyBounds(slot)
+    }
+
+    private fun raiseHost(frame: FrameLayout, host: ExoHost) {
+        val rune = frame.indexOfChild(runeView)
+        if (rune < 0 || frame.indexOfChild(host) == rune - 1) return
+        // Reorder siblings without detaching: a SurfaceView keeps its surface while attached.
+        frame.bringChildToFront(host)
+        frame.bringChildToFront(runeView)
     }
 
     /**
@@ -158,7 +218,7 @@ class JaskActivity : RuneActivity() {
      */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun readyPlayer() {
-        if (exoHost != null || isDestroyed) return
+        if (exoHosts.get(0) != null || isDestroyed) return
         val app = applicationContext
         Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
@@ -168,7 +228,7 @@ class JaskActivity : RuneActivity() {
                 Class.forName("androidx.media3.ui.SubtitleView")
                 Class.forName("app.jasktv.rune.ExoHost")
             }
-            main.post { if (!isDestroyed) exoHostOrNull() }
+            main.post { if (!isDestroyed) exoHostOrNull(0) }
         }, "player-ready").start()
     }
 
@@ -305,6 +365,9 @@ class JaskActivity : RuneActivity() {
             // Rune's own, as something is picked up, would come beside the app's and not know its setting.
             runeView.isHapticFeedbackEnabled = false
             setContentView(frame)
+            frame.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                if (r - l != oldR - oldL || b - t != oldB - oldT) applyAllBounds()
+            }
             runeView.requestFocus()
         }
         main.postDelayed({ readyPlayer() }, 3_000)
@@ -341,6 +404,8 @@ class JaskActivity : RuneActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         diagLine("onConfigurationChanged")
+        // The hosts stay attached across rotation; rebuild pixel bounds from the stored fractions.
+        exoFrame?.post { applyAllBounds() }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -356,8 +421,13 @@ class JaskActivity : RuneActivity() {
     override fun onDestroy() {
         diagLine("onDestroy changingConfigurations=$isChangingConfigurations")
         if (current.get() === this) current = WeakReference<JaskActivity>(null)
-        exoHost?.release()
-        exoHost = null
+        for (slot in 0 until EXO_SLOTS) {
+            exoHosts.get(slot)?.release()
+            exoHosts.set(slot, null)
+            exoBounds[slot] = null
+        }
+        exoErrors = List(EXO_SLOTS) { "" }
+        heldForPicture = false
         exoFrame = null
         soundEffectsObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         soundEffectsObserver = null
@@ -529,9 +599,20 @@ class JaskActivity : RuneActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (isInPictureInPictureMode) runeView.onResume()
-        else {
+        if (isInPictureInPictureMode) {
+            // Several panes don't play on in the little window; hold them all and keep the hosts
+            // and session for the return. One pane keeps playing as before.
+            if (activeHosts() > 1) {
+                heldForPicture = true
+                for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.holdForSwitch()
+            }
+            runeView.onResume()
+        } else {
             applySystemBars(hidden = playing)
+            if (heldForPicture) {
+                heldForPicture = false
+                for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.resumeAfterHold()
+            }
             if (started) leftPicture = true else PlayerService.gone(isTv(), closed = true)
         }
     }
@@ -746,7 +827,7 @@ class JaskActivity : RuneActivity() {
                     val id = runCatching { a.pickMode(fps) }.getOrNull()
                     if (id != null) {
                         // Only now: pausing before knowing whether a switch is needed made every film hitch as it began.
-                        runCatching { a.exoHost?.holdForSwitch() }
+                        for (slot in 0 until EXO_SLOTS) runCatching { a.exoHosts.get(slot)?.holdForSwitch() }
                         runCatching { a.preferMode(id) }
                         switching = true
                         waiting = true
@@ -771,113 +852,131 @@ class JaskActivity : RuneActivity() {
         }
 
         // ---------------------------------------------------------------------------------------------------
-        // Android player (resolved by android.rs `exo_*`; see ExoHost.kt). Control statics post
-        // to the main thread (ExoPlayer is main-thread only) and swallow failures: a missing
-        // Media3 class must fail only the exo open, never crash the app. Snapshot/tracks reads
-        // are volatile strings the host republishes, safe from any thread. Signatures are fixed
-        // by android.rs; keep the two sides in step.
+        // Android player (resolved by android.rs `exo_*`; see ExoHost.kt). Each multiview slot is
+        // one ExoHost with its own SurfaceView, ExoPlayer and generation fence. Control statics
+        // post to the main thread (ExoPlayer is main-thread only) and swallow failures: a
+        // missing Media3 class must fail only that slot's open, never crash the app. Snapshot/
+        // tracks reads are volatile strings the host republishes, safe from any thread.
+        // Signatures are fixed by android.rs; keep the two sides in step.
 
-        // Gen-tagged failure snapshot served when the host itself cannot be created (missing
-        // Media3 classes): exoSnapshot() returns it for that generation, so Rust reports the
-        // failure immediately instead of waiting out its 20 s open timeout. Cleared on the
-        // next successful open; stale generations are ignored by Rust's snapshot parser.
-        @Volatile private var exoErrorSnapshot = ""
+        private const val EXO_SLOTS = 4
+
+        // Per-slot failure snapshot when a host cannot be created or opened, so one bad pane fails
+        // only itself; read from Rust threads through exoSnapshot(slot). Cleared on a successful open.
+        @Volatile private var exoErrors: List<String> = List(EXO_SLOTS) { "" }
+
+        private fun setExoError(slot: Int, text: String) {
+            if (slot !in 0 until EXO_SLOTS) return
+            exoErrors = exoErrors.mapIndexed { i, old -> if (i == slot) text else old }
+        }
+
+        private fun exoError(slot: Int): String =
+            if (slot in 0 until EXO_SLOTS) exoErrors.getOrElse(slot) { "" } else ""
+
+        /** Runs [action] on the main thread against the host for [slot], if there is one. */
+        private fun withExoHost(slot: Int, what: String, action: (ExoHost) -> Unit) {
+            main.post {
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    if (slot !in 0 until EXO_SLOTS) return@runCatching
+                    a.exoHosts.get(slot)?.let(action)
+                }.onFailure { Log.e("jasktv-exo", "$what slot=$slot failed", it) }
+            }
+        }
 
         @JvmStatic
-        fun exoOpen(gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
+        fun exoOpen(slot: Int, gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
             main.post {
-                val host = runCatching { current.get()?.exoHostOrNull() }
-                    .onFailure { Log.e("jasktv-exo", "exo host create failed", it) }
-                    .getOrNull()
+                val host = if (slot in 0 until EXO_SLOTS) {
+                    runCatching { current.get()?.exoHostOrNull(slot) }
+                        .onFailure { Log.e("jasktv-exo", "exo host $slot create failed", it) }
+                        .getOrNull()
+                } else {
+                    Log.e("jasktv-exo", "exoOpen bad slot=$slot")
+                    null
+                }
                 val opened = host != null && runCatching {
                     host.open(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill)
-                }.onFailure { Log.e("jasktv-exo", "exoOpen failed", it) }.isSuccess
-                exoErrorSnapshot = if (opened) {
-                    ""
-                } else {
+                }.onFailure { Log.e("jasktv-exo", "exoOpen slot=$slot failed", it) }.isSuccess
+                if (slot in 0 until EXO_SLOTS) {
                     // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error
-                    // directly instead of spending its retries on it.
-                    "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||"
+                    // directly instead of spending its retries on it. Only this slot's snapshot.
+                    setExoError(slot, if (opened) "" else "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||")
                 }
             }
         }
 
         @JvmStatic
-        fun exoClose(gen: Int) {
+        fun exoClose(slot: Int, gen: Int) = withExoHost(slot, "exoClose") { it.close(gen) }
+
+        /** Closes every slot's current item, leaving the hosts attached and their players warm. */
+        @JvmStatic
+        fun exoCloseAll() {
             main.post {
-                runCatching { current.get()?.exoHost?.close(gen) }
-                    .onFailure { Log.e("jasktv-exo", "exoClose failed", it) }
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    for (slot in 0 until EXO_SLOTS) a.exoHosts.get(slot)?.closeCurrent()
+                    exoErrors = List(EXO_SLOTS) { "" }
+                }.onFailure { Log.e("jasktv-exo", "exoCloseAll failed", it) }
             }
         }
 
         @JvmStatic
-        fun exoSetPlaying(gen: Int, on: Boolean) {
+        fun exoSetPlaying(slot: Int, gen: Int, on: Boolean) = withExoHost(slot, "exoSetPlaying") { it.setPlaying(gen, on) }
+
+        @JvmStatic
+        fun exoSeek(slot: Int, gen: Int, ms: Long) = withExoHost(slot, "exoSeek") { it.seek(gen, ms) }
+
+        @JvmStatic
+        fun exoSetSpeed(slot: Int, gen: Int, speed: Float) = withExoHost(slot, "exoSetSpeed") { it.setSpeed(gen, speed) }
+
+        @JvmStatic
+        fun exoSetVolume(slot: Int, gen: Int, volume: Float) = withExoHost(slot, "exoSetVolume") { it.setVolume(gen, volume) }
+
+        @JvmStatic
+        fun exoSetFill(slot: Int, gen: Int, fill: Boolean) = withExoHost(slot, "exoSetFill") { it.setFill(gen, fill) }
+
+        @JvmStatic
+        fun exoSetSubtitles(slot: Int, gen: Int, laterMs: Int, scale: Float, lift: Float, clear: Float) =
+            withExoHost(slot, "exoSetSubtitles") { it.setSubtitles(gen, laterMs, scale, lift, clear) }
+
+        @JvmStatic
+        fun exoSelectTrack(slot: Int, gen: Int, kind: Int, groupIndex: Int, index: Int) =
+            withExoHost(slot, "exoSelectTrack") { it.selectTrack(gen, kind, groupIndex, index) }
+
+        /** Only the chosen pane is audible; the others mute and drop audio focus. */
+        @JvmStatic
+        fun exoSetAudible(slot: Int, gen: Int, on: Boolean, volume: Float) =
+            withExoHost(slot, "exoSetAudible") { it.setAudible(gen, on, volume) }
+
+        /** Fractional pane bounds (x, y, width, height of the frame), converted to pixels on the main thread. */
+        @JvmStatic
+        fun exoSetBounds(slot: Int, x: Float, y: Float, w: Float, h: Float) {
             main.post {
-                runCatching { current.get()?.exoHost?.setPlaying(gen, on) }
-                    .onFailure { Log.e("jasktv-exo", "exoSetPlaying failed", it) }
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    a.setBounds(slot, x, y, w, h)
+                }.onFailure { Log.e("jasktv-exo", "exoSetBounds slot=$slot failed", it) }
             }
         }
 
+        /** This slot's cached snapshot line ("" before its host exists, or the gen-tagged failure
+         *  line when its host could not be created); see src/exo.rs. */
         @JvmStatic
-        fun exoSeek(gen: Int, ms: Long) {
-            main.post {
-                runCatching { current.get()?.exoHost?.seek(gen, ms) }
-                    .onFailure { Log.e("jasktv-exo", "exoSeek failed", it) }
-            }
+        fun exoSnapshot(slot: Int): String {
+            if (slot !in 0 until EXO_SLOTS) return ""
+            return runCatching {
+                val error = exoError(slot)
+                if (error.isNotEmpty()) error
+                else current.get()?.exoHosts?.get(slot)?.snapshotText.orEmpty()
+            }.getOrDefault(exoError(slot))
         }
 
+        /** This slot's cached track list ("" for none); see android.rs `exo_tracks`. */
         @JvmStatic
-        fun exoSetSpeed(gen: Int, speed: Float) {
-            main.post {
-                runCatching { current.get()?.exoHost?.setSpeed(gen, speed) }
-                    .onFailure { Log.e("jasktv-exo", "exoSetSpeed failed", it) }
-            }
+        fun exoTracks(slot: Int): String {
+            if (slot !in 0 until EXO_SLOTS) return ""
+            return runCatching { current.get()?.exoHosts?.get(slot)?.tracksString ?: "" }.getOrDefault("")
         }
-
-        @JvmStatic
-        fun exoSetVolume(gen: Int, volume: Float) {
-            main.post {
-                runCatching { current.get()?.exoHost?.setVolume(gen, volume) }
-                    .onFailure { Log.e("jasktv-exo", "exoSetVolume failed", it) }
-            }
-        }
-
-        @JvmStatic
-        fun exoSetFill(gen: Int, fill: Boolean) {
-            main.post {
-                runCatching { current.get()?.exoHost?.setFill(gen, fill) }
-                    .onFailure { Log.e("jasktv-exo", "exoSetFill failed", it) }
-            }
-        }
-
-        @JvmStatic
-        fun exoSetSubtitles(gen: Int, laterMs: Int, scale: Float, lift: Float, clear: Float) {
-            main.post {
-                runCatching { current.get()?.exoHost?.setSubtitles(gen, laterMs, scale, lift, clear) }
-                    .onFailure { Log.e("jasktv-exo", "exoSetSubtitles failed", it) }
-            }
-        }
-
-        @JvmStatic
-        fun exoSelectTrack(gen: Int, kind: Int, groupIndex: Int, index: Int) {
-            main.post {
-                runCatching { current.get()?.exoHost?.selectTrack(gen, kind, groupIndex, index) }
-                    .onFailure { Log.e("jasktv-exo", "exoSelectTrack failed", it) }
-            }
-        }
-
-        /** The host's cached snapshot line ("" before the host exists, or the gen-tagged
-         *  failure line above when host creation failed); see src/exo.rs. */
-        @JvmStatic
-        fun exoSnapshot(): String =
-            runCatching {
-                if (exoErrorSnapshot.isNotEmpty()) exoErrorSnapshot
-                else current.get()?.exoHost?.snapshotText.orEmpty()
-            }.getOrDefault(exoErrorSnapshot)
-
-        /** The host's cached track list ("" for none); see android.rs `exo_tracks`. */
-        @JvmStatic
-        fun exoTracks(): String =
-            runCatching { current.get()?.exoHost?.tracksString ?: "" }.getOrDefault("")
     }
 }
