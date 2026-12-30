@@ -218,7 +218,8 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
 
 /// The kind whose form is on screen: a Settings form knows its own, setup keeps it in `server_kind`.
 fn server_kind_shown(s: &State) -> crate::model::ServerKind {
-    s.settings_form.and_then(crate::model::ServerKind::parse).unwrap_or(s.server_kind)
+    let settings = if s.dest == Dest::Settings { s.settings_form.and_then(crate::model::ServerKind::parse) } else { None };
+    settings.unwrap_or(s.server_kind)
 }
 
 /// The hint shown for a field the TV keyboard edits (the same hints the page fields carry).

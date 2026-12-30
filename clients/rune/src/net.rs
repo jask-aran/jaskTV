@@ -47,6 +47,15 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+thread_local! { static SKIPS_PATHS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// The `/api/skips` paths asked for since the last call, in order.
+#[cfg(test)]
+pub(crate) fn take_skips_paths() -> Vec<String> {
+    SKIPS_PATHS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 /// The server entered by hand answers, but turns the secret entered with it down.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refused {
@@ -1154,6 +1163,8 @@ pub(crate) fn test_get(path: &str, body: Result<String, String>) {
 /// GETs `path` from the server and hands the parsed answer to `apply` on the UI thread.
 pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path: &str,
     apply: impl FnOnce(&mut State, Result<T, String>, &mut Tx) + Send + 'static) {
+    #[cfg(test)]
+    if path.starts_with("/api/skips?") { SKIPS_PATHS.with(|p| p.borrow_mut().push(path.to_string())); }
     let target = url(path);
     let handle = handle.clone();
     note_api_request();

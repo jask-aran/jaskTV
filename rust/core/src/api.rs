@@ -7676,7 +7676,6 @@ mod position_tests {
     /// The device's IntroDB switch stops the lookup, and without it a missing intro is asked of IntroDB as before.
     #[test]
     fn introdb_is_not_asked_when_the_device_switch_is_off() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let _one = super::introdb::lock_tests();
         let dir = std::env::temp_dir().join(format!("jasktv-introdb-switch-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7690,12 +7689,19 @@ mod position_tests {
         *core.api.index.write().unwrap() = Some(Arc::new(made.index()));
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
-        let asked = Arc::new(AtomicUsize::new(0));
-        let seen = asked.clone();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked = seen.clone();
         std::thread::spawn(move || {
             for r in server.incoming_requests() {
-                seen.fetch_add(1, Ordering::SeqCst);
-                let _ = r.respond(tiny_http::Response::from_string(r#"{"intro":{"start_ms":1500,"end_ms":3000}}"#));
+                let url = r.url().to_string();
+                let good = url == "/segments?imdb_id=tt1234567&is_movie=true";
+                asked.lock().unwrap().push(url);
+                let reply = if good {
+                    tiny_http::Response::from_string(r#"{"intro":{"start_ms":1500,"end_ms":3000}}"#)
+                } else {
+                    tiny_http::Response::from_string("{}").with_status_code(404)
+                };
+                let _ = r.respond(reply);
             }
         });
         super::introdb::with_test_base(&base, || {
@@ -7703,12 +7709,12 @@ mod position_tests {
             let (code, v) = core.api.handle(&core, &["skips"], &q, None).unwrap();
             assert_eq!(code, 200);
             assert!(v["intro"].is_null(), "with IntroDB off it is not asked: {v}");
-            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            assert!(seen.lock().unwrap().is_empty(), "no lookup was sent");
             let q = HashMap::from([("k".to_string(), "movie|one|f".to_string())]);
             let (code, v) = core.api.handle(&core, &["skips"], &q, None).unwrap();
             assert_eq!(code, 200);
             assert_eq!(v["intro"], json!([1.5, 3.0]), "on by default: {v}");
-            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert_eq!(*seen.lock().unwrap(), vec!["/segments?imdb_id=tt1234567&is_movie=true".to_string()]);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

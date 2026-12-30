@@ -1101,17 +1101,15 @@ mod tests {
         }
     }
 
-    /// The IntroDB switch is saved for this device and changes what a play asks core for.
+    /// The IntroDB switch is saved for this device.
     #[test]
-    fn the_introdb_switch_is_saved_and_changes_the_skips_lookup() {
+    fn the_introdb_switch_is_saved_for_this_device() {
         let mut rt = settings_rt(Page::Playback, |_| {});
         let [x, y, w, h] = rt.presented("toggle-introdb").expect("the IntroDB switch").0;
         let (x, y) = (x + w / 2.0, y + h / 2.0);
         assert!(rt.state.prefs.introdb);
-        assert_eq!(crate::skips_path("movie|p|1", true), "/api/skips?k=movie%7Cp%7C1");
         rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);
         assert!(!rt.state.prefs.introdb, "the switch is off");
-        assert_eq!(crate::skips_path("movie|p|1", rt.state.prefs.introdb), "/api/skips?k=movie%7Cp%7C1&introdb=0");
         let back: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&rt.state.prefs).unwrap()).unwrap();
         assert!(!back.introdb, "off is kept across a restart on this device");
         rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);

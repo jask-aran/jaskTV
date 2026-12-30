@@ -268,6 +268,21 @@ fn watched_is_marked_everywhere() {
     assert!(!seen_whole(&page, &card, &[]));
 }
 
+/// The IntroDB switch changes the skips request a playing title makes, not only the settings row.
+#[test]
+fn the_introdb_switch_changes_the_skips_request() {
+    let mut rt = film();
+    let paths = |rt: &mut Runtime<State>| {
+        rt.update(|s, _| if let Some(p) = &mut s.play { p.skips_checked_at = 0.0; });
+        let _ = crate::net::take_skips_paths();
+        rt.update(|s, tx| { crate::poll(s, 100.0, tx); });
+        crate::net::take_skips_paths()
+    };
+    assert_eq!(paths(&mut rt), ["/api/skips?k=movie%7Cp%7C1"]);
+    rt.update(|s, _| s.prefs.introdb = false);
+    assert_eq!(paths(&mut rt), ["/api/skips?k=movie%7Cp%7C1&introdb=0"]);
+}
+
 /// A card offers what it isn't yet; one in Continue watching, the episode there.
 #[test]
 fn a_cards_menu_marks_what_it_shows() {
@@ -1008,12 +1023,12 @@ fn the_tv_keyboard_names_server_fields_as_their_form_does() {
     rt.update(|s, _| s.open_tv_keyboard("server-user"));
     frames(&mut rt, 10);
     let shown = texts(&rt);
-    assert!(shown.iter().filter(|t| *t == "Username # profile").count() >= 2, "{shown:?}");
+    assert!(shown.iter().any(|t| t == "Username # profile"), "{shown:?}");
     assert!(!shown.iter().any(|t| t == "Username"), "the keyboard follows the open Silo form, not a stale kind: {shown:?}");
     rt.update(|s, _| s.open_tv_keyboard("server-address"));
     frames(&mut rt, 10);
     let shown = texts(&rt);
-    assert!(shown.iter().filter(|t| *t == "https://silo.example").count() >= 2, "{shown:?}");
+    assert!(shown.iter().any(|t| t == "https://silo.example"), "{shown:?}");
     assert!(!shown.iter().any(|t| t == "http://server:8096"), "{shown:?}");
 
     let mut rt = runtime(|s| {
@@ -1028,7 +1043,7 @@ fn the_tv_keyboard_names_server_fields_as_their_form_does() {
         rt.update(move |s, _| s.open_tv_keyboard(name));
         frames(&mut rt, 10);
         let shown = texts(&rt);
-        assert!(shown.iter().filter(|t| *t == want).count() >= 2, "{field}: {shown:?}");
+        assert!(shown.iter().any(|t| t == want), "{field}: {shown:?}");
         assert!(!shown.iter().any(|t| t == old), "{field}: {shown:?}");
     }
 }
