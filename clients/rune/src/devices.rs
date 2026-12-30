@@ -97,6 +97,10 @@ pub(crate) fn linked() -> bool {
     { typing::testing() }
 }
 
+/// Makes [`linked`] true for the test that runs.
+#[cfg(test)]
+pub(crate) fn pretend() { typing::pretend(); }
+
 pub fn start(s: &mut State) {
     s.devices.news = true;
     // On the website a command goes straight to the screen it's for (demo.rs).

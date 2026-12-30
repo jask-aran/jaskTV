@@ -340,7 +340,7 @@ pub(super) fn find_keys(s: &State) -> El {
             .child(label(if text.is_empty() { "Search".to_string() } else { text.clone() }, 15.0, 500.0, if text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
     // One press up from the keys: another device to type on.
     #[cfg(linked)]
-    { keys = keys.children(crate::devices::typists_row(s, Some(wide)).map(|r| r.mb(3.0))); }
+    { keys = keys.children(crate::devices::typists_row(s, Some(wide)).map(|r| r.mb(1.0))); }
     for line in ["abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234", "567890"] {
         // Keyed: the row of devices comes and goes over them, and the focus is to stay on its key.
         keys = keys.child(row().key(format!("kb-row-{}", &line[..1])).gap(GAP).children(line.chars().map(|ch| {

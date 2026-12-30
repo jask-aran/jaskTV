@@ -332,6 +332,8 @@ pub(super) fn testing() -> bool { TESTING.get() }
 #[cfg(all(not(test), not(any(engine, target_arch = "wasm32"))))]
 pub(super) fn testing() -> bool { false }
 #[cfg(test)]
+pub(super) fn pretend() { TESTING.set(true); }
+#[cfg(test)]
 pub(super) fn note_sent(id: &str, command: &Value) { SENT.with_borrow_mut(|s| s.push((id.to_string(), command.clone()))); }
 
 #[cfg(test)]

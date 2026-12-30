@@ -174,7 +174,7 @@ pub(super) fn chip(text: &str, press: impl Fn(&mut State, &mut Tx) + 'static) ->
         // chips sit in tight rows on the device cards and pad, where an outside
         // ring would touch the neighbouring controls.
         .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(white(0.24)).tv_inner_ring()
-        .on_act(move |s: &mut State| press(s))
+        .on_act(press)
         .child(label(text, if tv { tv_metrics::CONTROL_LABEL } else if touch { 14.0 } else { 13.0 }, 600.0, Color::WHITE))
 }
 

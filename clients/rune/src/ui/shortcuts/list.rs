@@ -33,7 +33,7 @@ fn lines(all: &'static [Shortcut]) -> Vec<El> {
     }
     named.into_iter().enumerate().map(|(i, (name, _, keys))| {
         let cap = |t: String| el().h(21.0).min_w(21.0).px(6.0).radius(5.0).center().fill(white(0.12)).border(1.0, white(0.12)).child(label(t, 11.5, 600.0, c(0xE8E8E8)));
-        row().key(format!("shortcut-{i}")).w_full().h(26.0).gap(10.0).items_center().child(label(name, 13.5, 450.0, c(INK)).truncate().grow(1.0).shrink())
+        row().key(format!("shortcut-{i}")).w_full().h(24.0).gap(10.0).items_center().child(label(name, 13.5, 450.0, c(INK)).truncate().grow(1.0).shrink())
             .child(row().gap(4.0).shrink_by(0.0).children(keys.into_iter().map(cap)))
     }).collect()
 }

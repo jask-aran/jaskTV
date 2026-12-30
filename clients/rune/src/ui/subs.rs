@@ -232,17 +232,17 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
     let part = |name: &str, said: Option<String>, control: El| col().w_full().gap(if tv { 6.0 } else { 7.0 })
         .child(row().w_full().items_center().child(small(name).grow(1.0)).children(said.map(value))).child(control);
     let buttons = || row().w_full().gap(if tv { 8.0 } else { 6.0 }).flex_wrap();
-    let by = |key: &'static str, words: &str, help: &'static str, ms: i32| button(key, words, move |s: &mut State, tx: &mut Tx| s.time_subtitles(Some(ms), tx)).label(help).help(help);
+    let by = |key: &'static str, words: &str, help: &'static str, ms: i32| button(key, words, move |s: &mut State, tx: &mut Tx| s.time_subtitles(Some(ms), tx)).label(help).help(help).grow(1.0);
     let timing = buttons()
         .child(by("subtitles-earlier-more", "−1 s", "1 second earlier", -1000))
         .child(by("subtitles-earlier", "−0.1 s", "0.1 seconds earlier", -100))
         .child(by("subtitles-later", "+0.1 s", "0.1 seconds later", 100).autofocus())
         .child(by("subtitles-later-more", "+1 s", "1 second later", 1000))
         // It stays when there's nothing to put back, or a remote on it would be left nowhere.
-        .child(button("subtitles-in-time", "Reset", |s, tx| s.time_subtitles(None, tx)).opacity(if later == 0 { 0.5 } else { 1.0 }));
+        .child(button("subtitles-in-time", "Reset", |s, tx| s.time_subtitles(None, tx)).opacity(if later == 0 { 0.5 } else { 1.0 }).grow(1.0));
     let size = buttons()
-        .child(button("subtitles-smaller", "Smaller", |s, tx| s.size_subtitles(-1, tx)))
-        .child(button("subtitles-larger", "Larger", |s, tx| s.size_subtitles(1, tx)));
+        .child(button("subtitles-smaller", "Smaller", |s, tx| s.size_subtitles(-1, tx)).grow(1.0))
+        .child(button("subtitles-larger", "Larger", |s, tx| s.size_subtitles(1, tx)).grow(1.0));
     let height = if picture {
         segmented("subtitle-height", &subs::PICTURE_HEIGHTS, usize::from(s.prefs.subtitle_height >= 2), |s, i, tx| s.raise_subtitles(i as u8 + 1, tx))
     } else {

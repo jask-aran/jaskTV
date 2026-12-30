@@ -155,7 +155,8 @@ fn an_open_remote_has_the_box_the_moment_it_opens() {
     let (box_, ring) = (rt.presented("remote-text-input").unwrap().0, rt.presented("remote-key-19").unwrap().0);
     assert!(box_[1] < ring[1], "over the keys");
     // What is typed here isn't lost to the next look.
-    rt.update(|s, _| s.devices.typing.draft = rune::TextEdit::new("Dune"));
+    rt.ime(rune::Ime::Commit("e".into()));
+    frames(&mut rt, 2);
     show_rows(&mut rt, telly(entry("fix-name", "Dun")));
     assert_eq!(rt.state.devices.typing.draft.text, "Dune");
     press(&mut rt, Key::Enter);

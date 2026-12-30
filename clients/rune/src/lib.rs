@@ -10315,7 +10315,7 @@ fn fill(s: &mut State) {
             let who = serde_json::json!({ "id": "x", "name": "Mankaran", "colour": 3 });
             if what == "waits" {
                 s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
-                let ended = (whose == "ended").then(|| in_use::Ended { name: "DESKTOP".into(), here: false, seconds: 40.0, usual: Some(302.0) });
+                let ended = (whose == "ended").then(|| in_use::Ended { name: "DESKTOP".into(), here: false, seconds: 40.0, usual: Some(302.0), live: false, read: false });
                 let now = s.clock;
                 if let Some(p) = &mut s.play { p.waits = Some(in_use::Waiting::sample(whose, ended, now)); #[cfg(engine)] { p.video = None; } }
             } else if what == "taken" {

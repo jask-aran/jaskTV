@@ -20,6 +20,8 @@ fn going(i: usize, updated_at: i64) -> Watching {
 
 /// Movies, with three rows of films. What was watched last is second in Continue watching.
 pub(in crate::ui) fn runtime() -> Rt {
+    #[cfg(linked)]
+    crate::devices::pretend();
     let size = (1440.0, 900.0);
     let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
     let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);

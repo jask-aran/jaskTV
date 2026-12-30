@@ -69,6 +69,8 @@ fn a_tapped_notification_opens_its_page_and_plays_nothing() {
 #[test]
 fn a_phone_and_a_pc_have_a_notifications_page_and_the_bells_say_what_is_so() {
     let mut rt = runtime(Default::default());
+    // Which layout it is, is known from the first picture on.
+    rt.frame(0.0);
     rt.update(|s, tx| {
         assert_eq!(ui::settings::Page::has_notifications(), tells());
         assert_eq!(tells(), !ui::on_tv());

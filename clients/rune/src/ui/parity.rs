@@ -697,10 +697,10 @@ fn a_finger_is_told_one_thing() {
     });
     said();
 
-    tap(&mut rt, "reduce-motion", &mut time);
+    tap(&mut rt, "toggle-reduce-motion", &mut time);
     assert!(rt.state.prefs.reduce_motion);
     assert_eq!(said(), told(&[Feel::On]));
-    tap(&mut rt, "reduce-motion", &mut time);
+    tap(&mut rt, "toggle-reduce-motion", &mut time);
     assert_eq!(said(), told(&[Feel::Off]));
     let x = size().0 / 2.0;
     slide(&mut rt, (x, 700.0), (1..12).map(|n| (x, 700.0 - n as f32 * 30.0)), &mut time);
@@ -769,6 +769,7 @@ fn a_finger_along_the_seek_bar_is_told_its_steps_and_its_end() {
 #[cfg(linked)]
 #[test]
 fn every_key_of_the_remote_is_told_and_ok_is_firmer() {
+    crate::devices::pretend();
     let mut rt = runtime(|s| crate::devices::sample(s, false, false, Some("tv")));
     if rt.presented("remote-key-23").is_none() { assert!(!phone_layout()); return; }
     crate::haptics::said();
