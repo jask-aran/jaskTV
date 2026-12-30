@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Live TV, when the app's icon is held (AppIcon.kt). The glyph is the app's own (icons.rs), twice its size, inside what every launcher's shape leaves showing. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground>
+        <vector android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <group android:translateX="30" android:translateY="30" android:scaleX="2" android:scaleY="2">
+                <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.7" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M5,7h14a2,2 0 0 1 2,2v9a2,2 0 0 1 -2,2h-14a2,2 0 0 1 -2,-2v-9a2,2 0 0 1 2,-2z" />
+                <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.7" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M8,3l4,4 4,-4" />
+                <path android:fillColor="#FFFFFFFF" android:pathData="M10,11v5l4,-2.5z" />
+            </group>
+        </vector>
+    </foreground>
+</adaptive-icon>

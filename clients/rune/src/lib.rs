@@ -6,6 +6,7 @@ mod icons;
 mod model;
 mod nav_grid;
 mod notices;
+mod app_icon;
 mod held;
 mod in_use;
 mod net;
@@ -3587,6 +3588,7 @@ impl State {
         self.live = Default::default();
         (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
         self.watching.clear();
+        app_icon::tell(self);
         self.profiles.clear();
         let p = &mut self.prefs;
         p.pin.clear();
@@ -3649,6 +3651,7 @@ impl State {
         invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
         self.library = None;
         self.watching = vec![];
+        app_icon::tell(self);
         self.open.clear();
         self.live = Default::default();
         self.forget_reminders();
@@ -4332,6 +4335,7 @@ impl State {
                 }
                 s.account = Some(a);
             }
+            if was_in_account && !s.in_account() { app_icon::forget(s); }
             // Another account's channels and server. With no account at all both work, so only a change clears them.
             if identity_changed {
                 s.server_request += 1;
@@ -4692,6 +4696,7 @@ impl State {
     fn library_came(&mut self, lib: Library) {
         self.watching = lib.watching.clone();
         self.library = Some(lib);
+        app_icon::tell(self);
         self.refresh_title_lookups();
         self.bump_listing_rev();
     }
@@ -5054,6 +5059,7 @@ impl State {
                     s.library_request += 1;
                     s.watching = rows.clone();
                     if let Some(lib) = &mut s.library { lib.watching = rows; }
+                    app_icon::tell(s);
                     s.bump_listing_rev();
                 }
                 Err(e) => {
@@ -10184,7 +10190,7 @@ pub(crate) fn launch() {
                 _ => format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)),
             };
             // On a computer the arrows begin on the page instead (ui/shortcuts.rs).
-            if !s.welcome_shown() && !s.show_sign_in && !ui::desktop_layout() { tx.focus_when_shown(key, true); }
+            if !s.welcome_shown() && !s.show_sign_in && !s.search_open && !ui::desktop_layout() { tx.focus_when_shown(key, true); }
         })
     });
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]

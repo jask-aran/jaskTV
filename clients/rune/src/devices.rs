@@ -41,6 +41,8 @@ pub(crate) struct Devices {
     refresh: f64,
     fetching: bool,
     remote: Option<String>,
+    /// Until when the remote opens by itself, for the only TV that's near (`remote_for_tv`).
+    for_tv: f64,
     // A title-page choice, or None to take the current player's position at send time.
     choice: Option<Choice>,
     note: Option<String>,
@@ -159,6 +161,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                 if s.devices.open && !s.devices.screens["page"].is_string() { look_for_screens(s); }
                 match result {
                     Ok(rows) => {
+                        if s.devices.open && s.clock < s.devices.for_tv {
+                            if s.devices.remote.is_none() { s.devices.remote = only_tv(&rows); }
+                            // Once: back from it is the list.
+                            if s.devices.remote.is_some() { s.devices.for_tv = 0.0; }
+                        }
                         s.devices.rows = Some(rows);
                         // Clear only the sticky fetch error: other notes (Text sent, Connection
                         // lost) describe the LAN command path, which a successful list poll
@@ -266,6 +273,18 @@ pub(crate) fn type_for(s: &mut State, id: &str, tx: &mut Tx) {
     tx.focus_when_shown("remote-text-input", true);
 }
 
+/// From the app's icon: the TV's remote, once the TV is found. Where there are several, or none is near, the list stays.
+pub(crate) fn remote_for_tv(s: &mut State) {
+    show(s, None);
+    // An app that has only just started takes a moment to find it. Later than this, someone is reading the list.
+    s.devices.for_tv = s.clock + 6.0;
+}
+
+fn only_tv(rows: &[Value]) -> Option<String> {
+    let mut tvs = rows.iter().filter(|d| d["kind"] == "tv" && d["near"] == true && d["receiver"] != true);
+    tvs.next().filter(|_| tvs.next().is_none())?["id"].as_str().map(str::to_owned)
+}
+
 /// The poster of what plays here, by its name in the film database: the others show it.
 pub fn playing_art(s: &State) -> Option<String> {
     let p = s.play.as_ref()?;
@@ -291,6 +310,7 @@ pub fn close(s: &mut State) {
     d.open = false;
     d.choice = None;
     d.remote = None;
+    d.for_tv = 0.0;
     (d.sure, d.over_button) = (None, false);
     d.pending = false;
     d.note = None;
