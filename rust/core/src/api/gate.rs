@@ -175,6 +175,13 @@ impl Drop for Stop {
     }
 }
 
+/// Who is playing: a player on this network, by its source address, or an account device through Away From Home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Player {
+    Near(Option<IpAddr>),
+    Away(String),
+}
+
 struct Holder {
     id: u64,
     kind: Kind,
@@ -202,7 +209,7 @@ pub(crate) struct Held {
 struct Play {
     id: u64,
     key: String,
-    by: Option<IpAddr>,
+    by: Player,
     at: Instant,
     /// When it last said where it is.
     heard: Instant,
@@ -223,7 +230,7 @@ struct Running {
     id: u64,
     login: Option<String>,
     key: String,
-    by: Option<IpAddr>,
+    by: Player,
     stop: Arc<Stop>,
     since: Instant,
 }
@@ -253,20 +260,21 @@ impl State {
         self.logins.get(login).into_iter().flat_map(|l| l.play.iter()).filter(|p| p.heard.elapsed() < HEARD)
     }
 
-    /// Makes room on a login for the player at `by`: ends the background work core runs there and that player's own
-    /// earlier stream, then the oldest others while there would be more than `allowed`.
-    fn clear(&mut self, login: &str, by: Option<IpAddr>, allowed: usize, wanted: bool) {
+    /// Makes room on a login for `key` at `by`: ends the background work core runs there and that pane's own earlier
+    /// stream (all of the player's without `beside`), then the oldest others while there would be more than `allowed`.
+    fn clear(&mut self, login: &str, key: &str, by: &Player, allowed: usize, wanted: bool, beside: bool) {
         if let Some(h) = self.logins.get(login).and_then(|l| l.holder.as_ref()) {
             h.stop.end();
         }
         let theirs = usize::from(self.elsewhere(login, by, wanted));
         let here = |s: &Running| s.login.as_deref() == Some(login);
-        let others = self.streams.iter().filter(|s| here(s) && s.by != by).count();
+        let own = |s: &Running| &s.by == by && (!beside || s.key == key);
+        let others = self.streams.iter().filter(|s| here(s) && !own(s)).count();
         let mut over = (others + theirs + 1).saturating_sub(allowed.max(1));
         self.streams.retain(|s| {
-            let ends = here(s) && (s.by == by || over > 0);
+            let ends = own(s) || (here(s) && !own(s) && over > 0);
             if ends {
-                over -= usize::from(s.by != by);
+                if !own(s) { over -= 1; }
                 s.stop.end();
             }
             !ends
@@ -286,8 +294,8 @@ impl State {
     }
 
     /// Whether a player at another address may still be on this login: its stream isn't ours to look past.
-    fn elsewhere(&self, login: &str, by: Option<IpAddr>, wanted: bool) -> bool {
-        wanted && self.at_play(login).any(|p| p.by != by)
+    fn elsewhere(&self, login: &str, by: &Player, wanted: bool) -> bool {
+        wanted && self.at_play(login).any(|p| &p.by != by)
     }
 }
 
@@ -434,12 +442,12 @@ impl Gate {
     /// replaces its own. False: the login may be streaming already (this title, or a player somewhere else), so core
     /// mustn't connect to it to see where the address leads. Ask before `note_playback`, which makes everything look
     /// like it is playing.
-    pub fn play(&self, login: &str, key: &str, by: Option<IpAddr>, allowed: usize, beside: bool) -> bool {
+    pub fn play(&self, login: &str, key: &str, by: Player, allowed: usize, beside: bool) -> bool {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
-        state.clear(login, by, allowed, wanted);
+        state.clear(login, key, &by, allowed, wanted, beside);
         let mut state = self.closed(login, state);
-        let elsewhere = state.elsewhere(login, by, wanted) || state.streaming(login) || state.away(Some(login));
+        let elsewhere = state.elsewhere(login, &by, wanted) || state.streaming(login) || state.away(Some(login));
         let before = wanted && state.at_play(login).any(|p| p.key == key);
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
@@ -455,14 +463,14 @@ impl Gate {
     /// new play or a seek replaces it), and others' when the account allows no more than `allowed`. None: too many run
     /// already. `login` None: a source without a limit. A player asking for a core stream gave up the address of
     /// `key`; `beside`: keep its other pane rows, otherwise clear every row of its `by`.
-    pub fn stream(&'static self, login: Option<&str>, key: &str, by: Option<IpAddr>, allowed: usize, beside: bool) -> Option<Streaming> {
+    pub fn stream(&'static self, login: Option<&str>, key: &str, by: Player, allowed: usize, beside: bool) -> Option<Streaming> {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
         let mut look = true;
         if let Some(login) = login {
-            state.clear(login, by, allowed, wanted);
+            state.clear(login, key, &by, allowed, wanted, beside);
             state = self.closed(login, state);
-            look = !state.elsewhere(login, by, wanted) && !state.streaming(login) && !state.away(Some(login));
+            look = !state.elsewhere(login, &by, wanted) && !state.streaming(login) && !state.away(Some(login));
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             if beside {
@@ -832,8 +840,8 @@ mod windows_tests {
 mod tests {
     use super::*;
 
-    const HERE: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    const THERE: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 9)));
+    const HERE: Player = Player::Near(Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+    const THERE: Player = Player::Near(Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 9))));
     const NOW: Duration = Duration::ZERO;
 
     fn quiet() -> &'static Gate {
@@ -962,7 +970,7 @@ mod tests {
         assert!(!film.stop.stopped() && !other.look, "someone else's film goes on, and isn't risked for a look");
         let sought = g.stream(Some("a"), "movie|2", THERE, 2, false).unwrap();
         assert!(!film.stop.stopped() && other.stop.stopped(), "a seek replaces only one's own");
-        let third = g.stream(Some("a"), "movie|3", None, 2, false).unwrap();
+        let third = g.stream(Some("a"), "movie|3", Player::Near(None), 2, false).unwrap();
         assert!(film.stop.stopped() && !sought.stop.stopped() && !third.stop.stopped(), "past the limit the oldest ends");
         assert!(!g.play("a", "movie|1", HERE, 3, false) && !sought.stop.stopped());
         g.play("a", "movie|1", HERE, 1, false);
@@ -1273,4 +1281,34 @@ mod tests {
         assert_eq!(stop.printed(&mut sh("echo hi; exit 1"), Duration::from_secs(5)).as_deref(), Some(&b"hi\n"[..]));
         assert!(stop.printed(&mut sh("echo hi; exec sleep 30"), Duration::from_millis(200)).is_none());
     }
+    /// Two away devices arriving through loopback tunnels are two players, not one.
+    #[test]
+    fn two_away_devices_on_one_login_keep_both_streams() {
+        let g = quiet();
+        let phone = Player::Away("phone".into());
+        let laptop = Player::Away("laptop".into());
+        let one = g.stream(Some("a"), "movie|1", phone.clone(), 2, false).unwrap();
+        let two = g.stream(Some("a"), "movie|2", laptop.clone(), 2, false).unwrap();
+        assert!(!one.stop.stopped() && !two.stop.stopped(), "capacity for two keeps both away streams");
+        let again = g.stream(Some("a"), "movie|1", phone.clone(), 2, false).unwrap();
+        assert!(one.stop.stopped() && !two.stop.stopped() && !again.stop.stopped(), "only that away device's own is replaced");
+        let g = playing();
+        g.play("a", "movie|1", phone, 2, false);
+        g.play("a", "movie|2", laptop, 2, false);
+        assert_eq!(g.held().len(), 2, "two away devices are two players");
+    }
+
+    /// Panes of one player keep their own streams beside each other; a seek replaces only its pane.
+    #[test]
+    fn two_panes_on_one_player_keep_their_streams_beside() {
+        let g = quiet();
+        let one = g.stream(Some("a"), "movie|1", HERE, 2, true).unwrap();
+        let two = g.stream(Some("a"), "movie|2", HERE, 2, true).unwrap();
+        assert!(!one.stop.stopped() && !two.stop.stopped(), "a second pane beside keeps the first");
+        let again = g.stream(Some("a"), "movie|2", HERE, 2, true).unwrap();
+        assert!(!one.stop.stopped() && two.stop.stopped() && !again.stop.stopped(), "a seek replaces only its own pane");
+        let third = g.stream(Some("a"), "movie|3", HERE, 2, false).unwrap();
+        assert!(one.stop.stopped() && again.stop.stopped() && !third.stop.stopped(), "without beside the player's panes go");
+    }
+
 }

@@ -66,7 +66,7 @@ mod subtitles;
 mod phone_form;
 pub(crate) mod profiles;
 mod torrent_health;
-use gate::{Kind, Lease, Leave, GATE};
+use gate::{Kind, Lease, Leave, Player, GATE};
 use source_policy::SourcePolicy;
 use catalogue::{Entry, Index, Keeper, List, Wanted};
 mod warm;
@@ -619,6 +619,15 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 /// Whether a player's request asks for a pane beside the others it has (`beside=1`).
 fn beside_request(request: &tiny_http::Request) -> bool {
     request.url().split_once('?').is_some_and(|(_, q)| crate::parse_query(q).get("beside").is_some_and(|v| v == "1"))
+}
+
+/// Who is playing: the account device behind a carried away tunnel, or the address at home.
+fn player(request: &tiny_http::Request) -> Player {
+    let Some(addr) = request.remote_addr() else { return Player::Near(None) };
+    match crate::away::carried_device(addr) {
+        Some(device) => Player::Away(device),
+        None => Player::Near(Some(addr.ip())),
+    }
 }
 
 pub(crate) fn no_window(cmd: &mut std::process::Command) {
@@ -3653,7 +3662,7 @@ impl Api {
     /// GET /api/probe?k=[&play=1], answered from a thread of its own: a page asks for a dozen files at once, and a
     /// playlist's are read one at a time.
     pub fn probe_reply(&self, request: tiny_http::Request, query: &HashMap<String, String>) {
-        let by = request.remote_addr().map(|a| a.ip());
+        let by = player(&request);
         let key = query.get("k").cloned().unwrap_or_default();
         // Less than the clients wait themselves (30 s).
         let ask = Ask::of(query, Duration::from_secs(20));
@@ -3661,7 +3670,7 @@ impl Api {
         // Most of these wait for their turn: they never use up the places films go out from.
         static ASKING: crate::library::Room = crate::library::Room::new(48);
         crate::library::in_room(&ASKING, request, move |request| {
-            let found = core.and_then(|core| {
+            let found = core.and_then(move |core| {
                 let ix = core.api.index()?;
                 core.api.probe(&core, &ix, &key, ask, by)
             });
@@ -3706,7 +3715,7 @@ impl Api {
 
     /// A media key's length and codecs, from ffprobe (once per key). A playlist's file is only opened when `ask` may
     /// have the login (gate.rs): None while it is in use, unless it was read before.
-    fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
+    fn probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Player) -> Option<Value> {
         let known = || {
             let mut v = self.file_known(key)?;
             self.overlay_skips(core, key, &mut v);
@@ -3742,7 +3751,7 @@ impl Api {
                 self.overlay_skips(core, key, &mut v);
                 return Some(v);
             }
-            self.read_probe(core, ix, key, Ask::Look(wait), None)
+            self.read_probe(core, ix, key, Ask::Look(wait), Player::Near(None))
         })
     }
 
@@ -3754,7 +3763,7 @@ impl Api {
         self.probe_here(core, &*self.index()?, key, Duration::from_secs(15))
     }
 
-    fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
+    fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Player) -> Option<Value> {
         // The player's play probe goes through the active debrid service first, as playing the torrent does.
         let torrent = key.starts_with("tor|") && matches!(ask, Ask::Play);
         let (input, agent) = if torrent {
@@ -3770,7 +3779,7 @@ impl Api {
         read
     }
 
-    fn probe_file(&self, core: &Core, key: &str, input: &str, agent: Option<&str>, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
+    fn probe_file(&self, core: &Core, key: &str, input: &str, agent: Option<&str>, ask: Ask, by: Player) -> Option<Value> {
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
         c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language:chapter=start_time,end_time:chapter_tags=title", "-of", "json"]);
@@ -3917,7 +3926,7 @@ impl Api {
             let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
             return;
         }
-        let by = request.remote_addr().map(|a| a.ip());
+        let by = player(&request);
         // What core itself runs on this login ends here, before the player is told where to go.
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login), beside_request(&request)));
         crate::skips::note_playback();
@@ -4042,7 +4051,7 @@ impl Api {
                 .respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
             return;
         };
-        let by = request.remote_addr().map(|a| a.ip());
+        let by = player(&request);
         let login = login_of(core, key);
         let allowed = login.as_deref().map_or(1, |l| core.provider.streams_allowed(l));
         let playing = GATE.stream(login.as_deref(), key, by, allowed, beside_request(&request));
@@ -4751,7 +4760,7 @@ impl Api {
     /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
     pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
         let ix = self.index()?;
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, None, core.provider.streams_allowed(&login), false));
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, Player::Near(None), core.provider.streams_allowed(&login), false));
         crate::skips::note_playback();
         let (url, agent) = if key.starts_with("tor|") {
             (self.play_torrent(core, key, "127.0.0.1", &self.debrid)?, None)

@@ -354,7 +354,9 @@ impl LanPeer {
         let this = self.clone();
         std::thread::spawn(move || {
             // A panic in an answer must not use up its place.
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.answer.get()?(&path, body.as_ref()))).ok().flatten();
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::away::asking(&device, || this.answer.get()?(&path, body.as_ref()))
+            })).ok().flatten();
             this.answering.fetch_sub(1, Ordering::SeqCst);
             let Some((text, got)) = got.filter(|g| !far || g.body.len() <= crate::far::LONGEST).and_then(|g| Some((String::from_utf8(g.body.clone()).ok()?, g))) else {
                 this.send_to(&device, json!({ "answer": n }));
@@ -605,7 +607,18 @@ impl LanPeer {
                         .collect();
                     devices.1 = list;
                     drop(devices);
-                    if self.roster.lock().unwrap().update(&me, ids) && self.link.serves() {
+                    let (gone, removed, switched) = {
+                        let mut roster = self.roster.lock().unwrap();
+                        let before = roster.me.clone();
+                        let old = roster.ids.clone();
+                        let gone = roster.update(&me, ids.clone());
+                        let switched = !before.is_empty() && before != me;
+                        let removed: Vec<String> = if switched { Vec::new() } else { old.into_iter().filter(|id| !ids.contains(id)).collect() };
+                        (gone, removed, switched)
+                    };
+                    if switched { crate::away::account_changed(); }
+                    if !removed.is_empty() { crate::away::revoked(&removed); }
+                    if gone && self.link.serves() {
                         // It knew this server's secret from the account: the devices still on it read the new one there.
                         eprintln!("jasktv-core: a device left the account; new access secret");
                         self.link.new_secret();
@@ -634,8 +647,14 @@ impl LanPeer {
                 }
             });
         }
+        let mut seen = self.link.mesh_identity();
         loop {
-            if let Some((me, key)) = self.link.mesh_identity() {
+            let now = self.link.mesh_identity();
+            if now != seen {
+                crate::away::account_changed();
+                seen = now.clone();
+            }
+            if let Some((me, key)) = now {
                 self.listen(&me, &key);
                 for (_, (out, _)) in self.writers.lock().unwrap().drain() {
                     let _ = out.lock().unwrap().shutdown(std::net::Shutdown::Both);

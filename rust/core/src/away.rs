@@ -12,7 +12,9 @@
 use crate::Core;
 use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
+use jasktv_engine::crypto::AccountKey;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +32,8 @@ const STILL: Duration = Duration::from_secs(90);
 const KNOWN: Duration = Duration::from_secs(900);
 /// Without a word from the other end for so long, it's gone.
 const GONE: Duration = Duration::from_secs(9);
+/// A transfer with no byte either way for this long is stalled and closed.
+const STALL: Duration = Duration::from_secs(60);
 /// So many requests of one device are served at once.
 const AT_ONCE: usize = 24;
 /// A sustained figure is of the last five minutes.
@@ -81,11 +85,24 @@ fn prune_rates(rates: &mut HashMap<String, Arc<Mutex<Figure>>>, live: impl Fn(&s
 
 /// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
 /// blocked write, the first byte after a request, and idle time are all left out.
-#[derive(Default)]
-struct Activity { sent: AtomicU64 }
+struct Activity { sent: AtomicU64, last: Mutex<Instant>, line: Option<Arc<Activity>> }
+
+impl Default for Activity {
+    fn default() -> Self { Self { sent: AtomicU64::new(0), last: Mutex::new(Instant::now()), line: None } }
+}
 
 impl Activity {
-    fn sent(&self) { self.sent.fetch_add(1, Ordering::SeqCst); }
+    /// One request's activity, also keeping its line's last movement current.
+    fn on(line: Arc<Activity>) -> Self { Self { line: Some(line), ..Default::default() } }
+    fn sent(&self) {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+    }
+    fn touch(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        if let Some(l) = &self.line { *l.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now(); }
+    }
+    fn idle(&self) -> Duration { self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() }
     fn changed(&self, seen: &mut u64) -> bool {
         let now = self.sent.load(Ordering::SeqCst);
         if now == *seen { false } else { *seen = now; true }
@@ -187,16 +204,48 @@ where A: Future<Output = std::io::Result<u64>>, B: Future<Output = std::io::Resu
     tokio::try_join!(a, b)
 }
 
+/// The account device and sign-in generation that own an introduction or a live tunnel.
+type Owner = (String, AccountKey);
+
+struct Line {
+    id: u64,
+    conn: Connection,
+    /// Requests in flight on this line.
+    active: usize,
+    /// Last byte either way on this line.
+    activity: Arc<Activity>,
+}
+
+struct Known {
+    /// The account device that asked to be let in.
+    device: String,
+    /// This core's account identity when it was introduced.
+    owner: Owner,
+    at: Instant,
+}
+
+struct Carried {
+    id: u64,
+    endpoint: EndpointId,
+    conn: Connection,
+    device: String,
+    owner: Owner,
+}
+
 #[derive(Default)]
 struct State {
     end: Option<Endpoint>,
     /// Doors to other devices, by device: their ports.
     doors: HashMap<String, u16>,
-    lines: HashMap<String, (Connection, Instant)>,
+    lines: HashMap<String, Line>,
     /// The last five minutes' sustained figures, by device.
     rates: HashMap<String, Arc<Mutex<Figure>>>,
-    /// The keys that were introduced, and when each was last of use.
-    known: HashMap<EndpointId, Instant>,
+    /// The keys that were introduced, and their account device and sign-in generation.
+    known: HashMap<EndpointId, Known>,
+    /// Connections let in through those introductions, to close when one is revoked.
+    carried: Vec<Carried>,
+    /// The account device behind each local HTTP connection carried in.
+    players: HashMap<std::net::SocketAddr, String>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -258,32 +307,72 @@ pub(crate) fn offer(device: &str) {
 async fn through(core: &Arc<Core>, device: &str, mut tcp: TcpStream) -> Result<(), String> {
     let _ = tcp.set_nodelay(true);
     let line = tokio::time::timeout(WITHIN, line(core, device)).await.map_err(|_| "home doesn't answer")??;
-    let (mut send, mut recv) = line.open_bi().await.map_err(|e| e.to_string())?;
+    let (send, recv) = line.conn.open_bi().await.map_err(|e| e.to_string())?;
     let figure = with(|s| s.rates.entry(device.to_string()).or_default().clone());
-    let activity = Arc::new(Activity::default());
-    let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
-    let (up, down) = (pump(&mut tcp_r, &mut send, READ, None, Some(activity.clone())),
-        pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure, Some(activity))), None));
-    let _ = both(up, down).await;
-    with(|s| if let Some(l) = s.lines.get_mut(device) { l.1 = Instant::now(); });
+    let _ = exchange(send, recv, tcp, figure, line.activity.clone(), STALL).await;
     Ok(())
 }
 
+/// Copies both ways on one opened stream, closing it when neither way moves for `limit`.
+async fn exchange<S, R>(send: S, recv: R, tcp: TcpStream, figure: Arc<Mutex<Figure>>, line: Arc<Activity>, limit: Duration) -> std::io::Result<(u64, u64)>
+where S: AsyncWrite + Unpin, R: AsyncRead + Unpin {
+    let activity = Arc::new(Activity::on(line));
+    let (mut send, mut recv) = (send, recv);
+    let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
+    let (up, down) = (pump(&mut tcp_r, &mut send, READ, None, Some(activity.clone())),
+        pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure, Some(activity.clone()))), None));
+    tokio::select! {
+        r = both(up, down) => r,
+        _ = stalled(&activity, limit) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled")),
+    }
+}
+
+/// Waits until `activity` has seen no byte for `limit`.
+async fn stalled(activity: &Activity, limit: Duration) {
+    let step = (limit / 4).max(Duration::from_millis(1));
+    loop {
+        tokio::time::sleep(step).await;
+        if activity.idle() >= limit { return; }
+    }
+}
+
+/// A line in use by one request, and its count kept until that request ends.
+struct OnLine { device: String, id: u64, conn: Connection, activity: Arc<Activity> }
+
+impl Drop for OnLine {
+    fn drop(&mut self) {
+        self.activity.touch();
+        with(|s| if let Some(l) = s.lines.get_mut(&self.device).filter(|l| l.id == self.id) {
+            l.active = l.active.saturating_sub(1);
+        });
+    }
+}
+
 /// The connection to `device`: the one there is, or a new one.
-async fn line(core: &Arc<Core>, device: &str) -> Result<Connection, String> {
+async fn line(core: &Arc<Core>, device: &str) -> Result<OnLine, String> {
     // One at a time, or the first page would make as many as it has pictures.
     static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = MAKING.lock().await;
-    if let Some(c) = with(|s| s.lines.get(device).filter(|(c, _)| c.close_reason().is_none()).map(|(c, _)| c.clone())) { return Ok(c); }
+    if let Some((id, conn, activity)) = with(|s| s.lines.get_mut(device).filter(|l| l.conn.close_reason().is_none()).map(|l| {
+        l.active += 1;
+        (l.id, l.conn.clone(), l.activity.clone())
+    })) {
+        return Ok(OnLine { device: device.to_string(), id, conn, activity });
+    }
     let end = endpoint(core).await?;
     let mine = json!({ "addr": end.addr() });
     let (c, d) = (core.clone(), device.to_string());
     let got = tokio::task::spawn_blocking(move || c.lan.ask_with(&d, "/away", Some(&mine), WITHIN)).await.ok().flatten().ok_or("home isn't linked")?;
     let addr: EndpointAddr = serde_json::from_slice::<Value>(&got.body).ok().and_then(|v| serde_json::from_value(v["addr"].clone()).ok()).ok_or("home doesn't know this way")?;
     let new = end.connect(addr, WEB).await.map_err(|e| format!("no way home: {e}"))?;
-    with(|s| s.lines.insert(device.to_string(), (new.clone(), Instant::now())));
-    Ok(new)
+    let id = NEXT_LINE.fetch_add(1, Ordering::SeqCst);
+    let activity = Arc::new(Activity::default());
+    with(|s| s.lines.insert(device.to_string(), Line { id, conn: new.clone(), active: 1, activity: activity.clone() }));
+    Ok(OnLine { device: device.to_string(), id, conn: new, activity })
 }
+
+static NEXT_LINE: AtomicU64 = AtomicU64::new(1);
+static NEXT_CARRIED: AtomicU64 = AtomicU64::new(1);
 
 /// This device as others reach it, made when the first needs it.
 async fn endpoint(core: &Arc<Core>) -> Result<Endpoint, String> {
@@ -308,62 +397,178 @@ async fn endpoint(core: &Arc<Core>) -> Result<Endpoint, String> {
     Ok(end)
 }
 
+/// Retires lines that are not carrying a request or moving bytes, and old introductions. True when nothing is left.
+fn sweep(s: &mut State, now: Instant) -> bool {
+    s.lines.retain(|_, l| {
+        let busy = l.conn.close_reason().is_none() && (l.active > 0 || l.activity.idle() < STILL);
+        if !busy && l.conn.close_reason().is_none() { l.conn.close(0u8.into(), b"still"); }
+        busy
+    });
+    let carried: Vec<EndpointId> = s.carried.iter().map(|c| c.endpoint).collect();
+    s.known.retain(|id, k| now.saturating_duration_since(k.at) < KNOWN || carried.contains(id));
+    let live: Vec<String> = s.lines.keys().cloned().collect();
+    prune_rates(&mut s.rates, |d| live.iter().any(|l| l == d), now);
+    s.lines.is_empty() && s.known.is_empty()
+}
+
 /// Ends connections nobody used for a while, and with the last of them the rest.
 async fn rest(end: Endpoint) {
     loop {
         tokio::time::sleep(STILL / 4).await;
         let over = with(|s| {
-            let now = Instant::now();
-            s.lines.retain(|_, (c, at)| c.close_reason().is_none() && { let busy = now.saturating_duration_since(*at) < STILL; if !busy { c.close(0u8.into(), b"still"); } busy });
-            s.known.retain(|_, at| now.saturating_duration_since(*at) < KNOWN);
-            let live: Vec<String> = s.lines.keys().cloned().collect();
-            prune_rates(&mut s.rates, |d| live.iter().any(|l| l == d), now);
-            (s.lines.is_empty() && s.known.is_empty()).then(|| s.end = None).is_some()
+            let over = sweep(s, Instant::now());
+            if over { s.end = None; }
+            over
         });
         if over { return end.close().await; }
     }
 }
+
+/// This core's account identity now, which owns every introduction it accepts.
+fn owner_of(core: &Core) -> Option<Owner> { core.link.mesh_identity() }
+
+/// Whether an introduction still belongs to `owner` and a device on the roster.
+fn admitted(id: EndpointId, owner: Option<&Owner>, allowed: impl Fn(&str) -> bool) -> Option<(String, Owner)> {
+    let (device, kowner) = with(|s| s.known.get(&id).map(|k| (k.device.clone(), k.owner.clone())))?;
+    let ok = owner == Some(&kowner) && allowed(&device);
+    if !ok { with(|s| { s.known.remove(&id); }); }
+    ok.then_some((device, kowner))
+}
+
+/// Whether the connection's far end is still introduced to this account; if not, it's closed.
+fn introduced(c: &Connection, owner: Option<&Owner>, allowed: impl Fn(&str) -> bool) -> Option<(String, Owner)> {
+    let got = admitted(c.remote_id(), owner, allowed);
+    if got.is_none() { c.close(1u8.into(), b"not introduced"); }
+    got
+}
+
+fn close_carried(state: &mut State, mut matches: impl FnMut(&Carried) -> bool) {
+    let mut closed = Vec::new();
+    state.carried.retain(|c| {
+        if matches(c) {
+            c.conn.close(1u8.into(), b"revoked");
+            closed.push(c.device.clone());
+            false
+        } else { true }
+    });
+    if closed.is_empty() { return; }
+    let still: Vec<String> = state.carried.iter().map(|c| c.device.clone()).collect();
+    state.players.retain(|_, d| !closed.contains(&*d) || still.contains(&*d));
+}
+
+fn revoke(s: &mut State, devices: &[String]) {
+    s.known.retain(|_, k| !devices.contains(&k.device));
+    close_carried(s, |c| devices.contains(&c.device));
+    s.lines.retain(|device, l| {
+        if devices.contains(device) { l.conn.close(1u8.into(), b"revoked"); false } else { true }
+    });
+    s.rates.retain(|d, _| !devices.contains(d));
+    s.doors.retain(|d, _| !devices.contains(d));
+}
+
+/// Devices taken off the account: their introductions and live tunnels end, and their lines close.
+pub(crate) fn revoked(devices: &[String]) {
+    if devices.is_empty() { return; }
+    with(|s| revoke(s, devices));
+}
+
+fn clear_account(s: &mut State) {
+    s.known.clear();
+    close_carried(s, |_| true);
+    for (_, l) in s.lines.drain() { l.conn.close(1u8.into(), b"account changed"); }
+    s.rates.clear();
+    s.doors.clear();
+}
+
+/// This core's account changed (signed out, or in again): nothing introduced or carried before counts.
+pub(crate) fn account_changed() { with(clear_account); }
 
 /// A device comes in: one that was introduced gets this server's own HTTP, which asks for the secret as it does at home.
 async fn taken(core: Arc<Core>, incoming: iroh::endpoint::Incoming) {
     let Ok(Ok(c)) = tokio::time::timeout(WITHIN, async { incoming.await }).await else { return };
     let port = match core.link.share_port() { 0 if !core.link.in_app() => core.listen.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(0), p => p };
     let id = c.remote_id();
-    if !introduced(&c) || port == 0 { return; }
-    carry(c, port, move || with(|s| if let Some(k) = s.known.get_mut(&id) { *k = Instant::now(); })).await;
+    let owner = owner_of(&core);
+    let Some((device, owner)) = introduced(&c, owner.as_ref(), |d| core.lan.allowed(d)) else { return };
+    if port == 0 { c.close(1u8.into(), b"no port"); return; }
+    let conn_id = NEXT_CARRIED.fetch_add(1, Ordering::SeqCst);
+    with(|s| s.carried.push(Carried { id: conn_id, endpoint: id, conn: c.clone(), device: device.clone(), owner: owner.clone() }));
+    let (check_core, check_device, check_owner) = (core.clone(), device.clone(), owner);
+    let check = move || {
+        owner_of(&check_core).as_ref() == Some(&check_owner)
+            && check_core.lan.allowed(&check_device)
+            && with(|s| match s.known.get_mut(&id) {
+                Some(k) if k.device == check_device && k.owner == check_owner => { k.at = Instant::now(); true }
+                _ => false,
+            })
+    };
+    if !check() {
+        c.close(1u8.into(), b"revoked");
+        with(|s| s.carried.retain(|x| x.id != conn_id));
+        return;
+    }
+    carry(c, port, device, check).await;
+    with(|s| s.carried.retain(|x| x.id != conn_id));
 }
 
-/// Whether whoever is at the other end was introduced; if not, it's closed.
-fn introduced(c: &Connection) -> bool {
-    let known = with(|s| s.known.contains_key(&c.remote_id()));
-    if !known { c.close(1u8.into(), b"not introduced"); }
-    known
-}
-
-/// Each stream of `c` is a request to the server on this device's `port`. `used`: called with every one.
-async fn carry(c: Connection, port: u16, used: impl Fn()) {
+/// Each stream of `c` is a request to the server on this device's `port`. `check`: whether it is still wanted; called
+/// with every one.
+async fn carry(c: Connection, port: u16, device: String, check: impl Fn() -> bool + Send + Sync + Clone + 'static) {
     let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     while let Ok((mut send, mut recv)) = c.accept_bi().await {
-        used();
-        let room = room.clone();
+        if !check() {
+            c.close(1u8.into(), b"revoked");
+            break;
+        }
+        let (room, device, check) = (room.clone(), device.clone(), check.clone());
         tokio::spawn(async move {
             let Ok(_seat) = room.acquire_owned().await else { return };
+            if !check() { return; }
             let Ok(mut web) = TcpStream::connect(("127.0.0.1", port)).await else { return };
             let _ = web.set_nodelay(true);
+            let local = web.local_addr().ok();
+            if let Some(a) = local { with(|s| { s.players.insert(a, device.clone()); }); }
             let (mut web_r, mut web_w) = tokio::io::split(web);
             let (up, down) = (pump(&mut recv, &mut web_w, READ, None, None), pump(&mut web_r, &mut send, CHUNK, None, None));
             let _ = both(up, down).await;
+            if let Some(a) = local { with(|s| if s.players.get(&a).is_some_and(|d| d == &device) { s.players.remove(&a); }); }
         });
     }
 }
 
-/// A linked device of this account asks to be let in, and says which key it goes by.
+/// The account device behind a local HTTP connection carried in, if it is one of ours.
+pub(crate) fn carried_device(addr: std::net::SocketAddr) -> Option<String> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.players.get(&addr).cloned()
+}
+
+thread_local! { static ASKING: RefCell<Option<String>> = const { RefCell::new(None) }; }
+
+/// The account device whose ask is being answered on this thread (lanpeer.rs).
+pub(crate) fn asking<T>(device: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore { fn drop(&mut self) { ASKING.with(|a| *a.borrow_mut() = self.0.take()); } }
+    let old = ASKING.with(|a| a.borrow_mut().replace(device.to_string()));
+    let _restore = Restore(old);
+    f()
+}
+
+fn asker() -> Option<String> { ASKING.with(|a| a.borrow().clone()) }
+
+/// A linked device of this account asks to be let in, and says which key it goes by. The asker is the account
+/// device that sent the request (lanpeer.rs); its introduction is bound to that device and this core's sign-in.
 pub(crate) fn asked(body: Option<&Value>) -> Option<Value> {
     let core = CORE.lock().unwrap().upgrade()?;
     if !core.link.serves() { return None; }
+    let device = asker()?;
+    if !core.lan.allowed(&device) { return None; }
+    let owner = owner_of(&core)?;
     let addr: EndpointAddr = serde_json::from_value(body?["addr"].clone()).ok()?;
     let end = runtime()?.block_on(endpoint(&core)).inspect_err(|e| eprintln!("away: {e}")).ok()?;
-    with(|s| s.known.insert(addr.id, Instant::now()));
+    with(|s| {
+        let changed = s.known.insert(addr.id, Known { device: device.clone(), owner: owner.clone(), at: Instant::now() })
+            .is_some_and(|old| old.device != device || old.owner != owner);
+        if changed { close_carried(s, |c| c.endpoint == addr.id); }
+    });
     Some(json!({ "addr": end.addr() }))
 }
 
@@ -396,7 +601,7 @@ pub(crate) fn fastest_bps() -> Option<u64> {
     let now = Instant::now();
     rates
         .iter_mut()
-        .filter(|(device, _)| lines.get((*device).as_str()).is_some_and(|(c, _)| c.close_reason().is_none()))
+        .filter(|(device, _)| lines.get((*device).as_str()).is_some_and(|l| l.conn.close_reason().is_none()))
         .filter_map(|(_, f)| f.lock().unwrap_or_else(|e| e.into_inner()).bps(now))
         .max()
 }
@@ -406,7 +611,7 @@ pub(crate) fn state() -> Value {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = guard.as_mut() else { return json!([]) };
     let now = Instant::now();
-    let lines: Vec<(String, Connection)> = s.lines.iter().map(|(d, (c, _))| (d.clone(), c.clone())).collect();
+    let lines: Vec<(String, Connection)> = s.lines.iter().map(|(d, l)| (d.clone(), l.conn.clone())).collect();
     let rows: Vec<Value> = lines.into_iter().filter(|(_, c)| c.close_reason().is_none()).map(|(d, c)| {
         let p = c.paths();
         let on = p.iter().find(|p| p.is_selected());
@@ -432,7 +637,7 @@ pub(crate) fn with_line_for_test<R>(device: &str, bps: Option<u64>, f: impl FnOn
         });
         let c = out.connect(addr, WEB).await.unwrap();
         with(|s| {
-            s.lines.insert(device.to_string(), (c, Instant::now()));
+            s.lines.insert(device.to_string(), Line { id: NEXT_LINE.fetch_add(1, Ordering::SeqCst), conn: c, active: 0, activity: Arc::new(Activity::default()) });
             if let Some(bps) = bps {
                 let mut f = Figure::default();
                 f.samples.push_back(Sample { at: Instant::now(), bps });
@@ -470,7 +675,7 @@ mod tests {
         rt.block_on(async {
             let (home, out, port) = (here().await, here().await, web());
             let addr = home.addr();
-            tokio::spawn(async move { let c = home.accept().await.unwrap().await.unwrap(); carry(c, port, || {}).await; });
+            tokio::spawn(async move { let c = home.accept().await.unwrap().await.unwrap(); carry(c, port, "test".into(), || true).await; });
             let c = out.connect(addr, WEB).await.unwrap();
             let one = |n: usize| { let c = c.clone(); async move { let (mut s, mut r) = c.open_bi().await.unwrap(); s.write_all(n.to_string().as_bytes()).await.unwrap(); s.finish().unwrap(); r.read_to_end(64 << 20).await.unwrap().len() } };
             assert_eq!(tokio::join!(one(5 << 20), one(3), one(0)), (5 << 20, 3, 0));
@@ -483,15 +688,16 @@ mod tests {
         rt.block_on(async {
             let (home, friend, stranger) = (here().await, here().await, here().await);
             let (addr, home2) = (home.addr(), home.clone());
-            with(|s| s.known.insert(friend.id(), Instant::now()));
-            let ids = tokio::spawn(async move { let mut let_in = vec![]; for _ in 0..2 { let c = home.accept().await.unwrap().await.unwrap(); let known = introduced(&c); let_in.push(known); if known { c.closed().await; } } let_in });
+            let owner: Owner = ("me".into(), [7; 32]);
+            with(|s| s.known.insert(friend.id(), Known { device: "friend".into(), owner: owner.clone(), at: Instant::now() }));
+            let ids = tokio::spawn(async move { let mut let_in = vec![]; for _ in 0..2 { let c = home.accept().await.unwrap().await.unwrap(); let known = introduced(&c, Some(&owner), |_| true).is_some(); let_in.push(known); if known { c.closed().await; } } let_in });
             let c = friend.connect(addr.clone(), WEB).await.unwrap(); c.close(0u8.into(), b"");
             let c = stranger.connect(addr, WEB).await.unwrap();
             let why = c.closed().await;
             assert!(matches!(&why, iroh::endpoint::ConnectionError::ApplicationClosed(e) if e.reason.as_ref() == b"not introduced"), "{why}");
             assert_eq!(ids.await.unwrap(), [true, false]);
             drop(home2);
-            with(|s| s.known.clear());
+            with(|s| s.known.remove(&friend.id()));
         });
     }
 
@@ -789,6 +995,168 @@ mod tests {
         let mut rates = HashMap::from([("live-stale".to_string(), stale)]);
         prune_rates(&mut rates, |_| true, now + FIGURE);
         assert!(rates.is_empty(), "a stale figure goes even on a live line");
+    }
+
+    /// A line with a request in flight, or bytes still moving, stays; an idle old one is closed.
+    #[test]
+    fn a_line_in_use_or_moving_is_not_retired() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (home, out) = (here().await, here().await);
+            let addr = home.addr();
+            let keep = tokio::spawn(async move { if let Some(i) = home.accept().await { if let Ok(c) = i.await { let _ = c.closed().await; } } });
+            let c = out.connect(addr, WEB).await.unwrap();
+            let activity = Arc::new(Activity::default());
+            *activity.last.lock().unwrap() = Instant::now() - STILL * 2;
+            let mut state = State::default();
+            state.lines.insert("busy".into(), Line { id: 1, conn: c.clone(), active: 1, activity: activity.clone() });
+            assert!(!sweep(&mut state, Instant::now()) && state.lines.contains_key("busy"), "a request in flight keeps the line");
+            state.lines.get_mut("busy").unwrap().active = 0;
+            activity.touch();
+            assert!(!sweep(&mut state, Instant::now()) && state.lines.contains_key("busy"), "recent bytes keep the line");
+            *activity.last.lock().unwrap() = Instant::now() - STILL * 2;
+            assert!(sweep(&mut state, Instant::now()) && state.lines.is_empty(), "an idle old line goes");
+            assert!(c.close_reason().is_some(), "and is closed");
+            keep.abort();
+        });
+    }
+
+    /// One request's bytes over a TCP connection and a pair of in-memory stream ends.
+    async fn exchange_over(limit: Duration, chunks: usize, gap: Duration) -> std::io::Result<(u64, u64)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _server = listener.accept().await.unwrap();
+        let (send, mut sent) = tokio::io::duplex(64 << 10);
+        let (mut feed, recv) = tokio::io::duplex(64 << 10);
+        let feeder = tokio::spawn(async move {
+            for _ in 0..chunks { tokio::time::sleep(gap).await; if feed.write_all(&[b'x'; 1024]).await.is_err() { return; } }
+            let _ = feed.shutdown().await;
+        });
+        let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while sent.read(&mut b).await.unwrap_or(0) > 0 {} });
+        let _ = client.shutdown().await;
+        let out = exchange(send, recv, client, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), limit).await;
+        feeder.abort();
+        drain.abort();
+        out
+    }
+
+    /// A transfer that stops moving is ended at the stall limit; a slow one with bytes arriving keeps going.
+    #[test]
+    fn a_stalled_transfer_ends_but_a_slow_healthy_one_does_not() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let started = Instant::now();
+            let stalled = exchange_over(Duration::from_millis(80), 1, Duration::from_millis(400)).await;
+            assert!(matches!(stalled, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut), "{stalled:?}");
+            assert!(started.elapsed() < Duration::from_millis(300), "ended at the stall limit, not the late byte: {:?}", started.elapsed());
+            let healthy = exchange_over(Duration::from_millis(100), 8, Duration::from_millis(20)).await;
+            assert_eq!(healthy.unwrap().1, 8 * 1024, "bytes every 20 ms keep the transfer going past the limit");
+        });
+    }
+
+    /// An introduction belongs to the account device and sign-in that made it, not just to an endpoint id.
+    #[test]
+    fn an_introduction_belongs_to_the_device_and_sign_in_that_made_it() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let end = here().await;
+            let id = end.id();
+            let owner: Owner = ("me".into(), [7; 32]);
+            let other: Owner = ("other".into(), [8; 32]);
+            with(|s| s.known.insert(id, Known { device: "phone".into(), owner: owner.clone(), at: Instant::now() }));
+            assert!(admitted(id, Some(&owner), |d| d == "phone").is_some(), "the device and sign-in it was given to");
+            with(|s| s.known.insert(id, Known { device: "phone".into(), owner: owner.clone(), at: Instant::now() }));
+            assert!(admitted(id, Some(&other), |_| true).is_none(), "another sign-in doesn't inherit it");
+            assert!(!with(|s| s.known.contains_key(&id)), "and the stale introduction is dropped");
+            with(|s| s.known.insert(id, Known { device: "phone".into(), owner: owner.clone(), at: Instant::now() }));
+            assert!(admitted(id, Some(&owner), |d| d != "phone").is_none(), "a device off the roster is refused");
+            with(|s| s.known.remove(&id));
+        });
+    }
+
+    /// Removing a device closes its live tunnel and forgets its introduction.
+    #[test]
+    fn removing_a_device_revokes_its_introduction_and_ends_its_tunnel() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (home, out) = (here().await, here().await);
+            let addr = home.addr();
+            let id = out.id();
+            let accept = tokio::spawn(async move { home.accept().await.unwrap().await.unwrap() });
+            let c_out = out.connect(addr, WEB).await.unwrap();
+            let c_home = accept.await.unwrap();
+            let owner: Owner = ("me".into(), [7; 32]);
+            let device = "away-revoke-phone";
+            let conn_id = NEXT_CARRIED.fetch_add(1, Ordering::SeqCst);
+            with(|s| {
+                s.known.insert(id, Known { device: device.into(), owner: owner.clone(), at: Instant::now() });
+                s.carried.push(Carried { id: conn_id, endpoint: id, conn: c_home.clone(), device: device.into(), owner });
+            });
+            revoked(&[device.to_string()]);
+            assert!(!with(|s| s.known.contains_key(&id)), "the introduction is gone");
+            assert!(!with(|s| s.carried.iter().any(|c| c.id == conn_id)), "the live tunnel is gone");
+            assert!(c_home.close_reason().is_some(), "the tunnel is closed");
+            let _ = tokio::time::timeout(Duration::from_secs(2), c_home.closed()).await;
+            c_out.close(0u8.into(), b"");
+        });
+    }
+
+    /// A new sign-in clears old introductions, carried connections and outgoing lines.
+    #[test]
+    fn a_new_sign_in_clears_old_introductions_tunnels_and_lines() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (home, out) = (here().await, here().await);
+            let addr = home.addr();
+            let id = out.id();
+            let accept = tokio::spawn(async move { home.accept().await.unwrap().await.unwrap() });
+            let c_out = out.connect(addr, WEB).await.unwrap();
+            let c_home = accept.await.unwrap();
+            let owner: Owner = ("me".into(), [7; 32]);
+            let mut state = State::default();
+            state.known.insert(id, Known { device: "phone".into(), owner: owner.clone(), at: Instant::now() });
+            state.carried.push(Carried { id: 1, endpoint: id, conn: c_home.clone(), device: "phone".into(), owner });
+            state.lines.insert("home".into(), Line { id: 1, conn: c_out.clone(), active: 0, activity: Arc::new(Activity::default()) });
+            state.doors.insert("home".into(), 23456);
+            clear_account(&mut state);
+            assert!(state.known.is_empty() && state.carried.is_empty() && state.lines.is_empty() && state.doors.is_empty());
+            assert!(c_home.close_reason().is_some() && c_out.close_reason().is_some(), "both tunnels are closed");
+        });
+    }
+
+    /// A request carried in reaches local HTTP with its account device identity, and forgets it afterwards.
+    #[test]
+    fn a_carried_request_carries_its_account_device() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (home, out) = (here().await, here().await);
+            let addr = home.addr();
+            let device = "away-carried-device";
+            tokio::spawn(async move { let c = home.accept().await.unwrap().await.unwrap(); carry(c, port, "away-carried-device".into(), || true).await; });
+            let server = tokio::spawn(async move {
+                let (mut s, from) = listener.accept().await.unwrap();
+                let mut b = [0u8; 4];
+                let n = s.read(&mut b).await.unwrap();
+                let who = carried_device(from);
+                let _ = s.write_all(&b[..n]).await;
+                who
+            });
+            let c = out.connect(addr, WEB).await.unwrap();
+            let (mut s, mut r) = c.open_bi().await.unwrap();
+            s.write_all(b"ping").await.unwrap();
+            s.finish().unwrap();
+            assert_eq!(r.read_to_end(4).await.unwrap().as_slice(), b"ping");
+            assert_eq!(server.await.unwrap().as_deref(), Some(device), "the local HTTP connection knows its account device");
+            for _ in 0..50 {
+                if !with(|s| s.players.values().any(|d| d.as_str() == device)) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!with(|s| s.players.values().any(|d| d.as_str() == device)), "the identity goes when the transfer does");
+            c.close(0u8.into(), b"");
+        });
     }
 
 }
