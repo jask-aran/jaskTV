@@ -772,8 +772,12 @@ mod tests {
         frames(&mut rt, 6);
         assert!(rt.state.rec.rules.contains("game|p|s|100"));
         assert!(text(&rt, "Recording set"), "the pressed button becomes its set badge");
+        assert!(text(&rt, "Record every game"), "the team button is still unset");
         crate::recordings::clear_mark_calls();
+        // Set another button so the counted frames must rebuild the view and redraw the set badges.
+        rt.update(|s, _| { s.rec.rules.insert("team|arsenal".into()); });
         frames(&mut rt, 6);
+        assert!(!text(&rt, "Record every game") && text(&rt, "Recording set"), "the set buttons were redrawn");
         assert_eq!(crate::recordings::mark_calls(), 0, "drawing a set record button formatted its mark");
     }
 
