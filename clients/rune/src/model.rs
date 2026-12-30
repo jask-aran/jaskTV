@@ -385,7 +385,7 @@ pub struct Copy {
 #[serde(default)]
 pub struct Source {
     pub key: String,
-    /// "server", "jellyfin", "playlist", "addon" or "torrent".
+    /// "server", "jellyfin", "emby", "silo", "plex", "playlist", "addon" or "torrent".
     pub origin: String,
     /// "Your server", the playlist's name, or the torrent's indexer.
     pub from: String,
@@ -426,7 +426,7 @@ pub struct Source {
     /// A file of your own: the device it is on, and whether that is this one.
     pub on: Option<String>,
     pub here: bool,
-    /// Only reachable through the home server (own files, Jellyfin, torrents), so an away line must carry it.
+    /// Only reachable through the home server (own files, media servers, torrents), so an away line must carry it.
     pub home: bool,
     /// Why core chose this copy over the first, when the line to home is too slow for it.
     pub reason: Option<String>,
@@ -531,7 +531,7 @@ pub struct ShowSources {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ShowSourceGroup {
-    /// "server", "jellyfin", or "pl:{uid}:{series}" — the id the per-season picker asks sizes for.
+    /// "server", "jellyfin", "emby", "silo", "plex", or "pl:{uid}:{series}" — the id the per-season picker asks sizes for.
     pub id: String,
     pub origin: String,
     pub from: String,
@@ -589,6 +589,9 @@ pub struct ShowDefaultSource {
 pub struct ShowOriginCounts {
     pub server: usize,
     pub jellyfin: usize,
+    pub emby: usize,
+    pub silo: usize,
+    pub plex: usize,
     pub playlist: usize,
 }
 
@@ -690,6 +693,30 @@ pub struct TitlePage {
     pub torrents: bool,
     /// What core didn't have at hand, which a second answer brings: "details" (TMDB's), "files" (all that can be played).
     pub coming: Vec<String>,
+}
+
+/// The media servers zedTV can connect to, matching core's `Kind` (`rust/core/src/api/media_servers.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ServerKind { #[default] Jellyfin, Emby, Silo, Plex }
+impl ServerKind {
+    pub(crate) const ALL: [ServerKind; 4] = [ServerKind::Jellyfin, ServerKind::Emby, ServerKind::Silo, ServerKind::Plex];
+    pub(crate) fn origin(self) -> &'static str {
+        match self { ServerKind::Jellyfin => "jellyfin", ServerKind::Emby => "emby", ServerKind::Silo => "silo", ServerKind::Plex => "plex" }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self { ServerKind::Jellyfin => "Jellyfin", ServerKind::Emby => "Emby", ServerKind::Silo => "Silo", ServerKind::Plex => "Plex" }
+    }
+    pub(crate) fn prefix(self) -> &'static str {
+        match self { ServerKind::Jellyfin => "jf-", ServerKind::Emby => "emby-", ServerKind::Silo => "silo-", ServerKind::Plex => "plex-" }
+    }
+    pub(crate) fn parse(origin: &str) -> Option<ServerKind> { ServerKind::ALL.into_iter().find(|k| k.origin() == origin) }
+    /// Jellyfin and Silo approve a six-digit code; Emby and Plex sign in by password or token.
+    pub(crate) fn quick_connect(self) -> bool { matches!(self, ServerKind::Jellyfin | ServerKind::Silo) }
+    pub(crate) fn plex(self) -> bool { self == ServerKind::Plex }
+    /// The old Jellyfin element keys stay for Jellyfin; the other kinds share their own.
+    pub(crate) fn address_key(self) -> &'static str { if self == ServerKind::Jellyfin { "jellyfin-address" } else { "server-address" } }
+    pub(crate) fn user_key(self) -> &'static str { if self == ServerKind::Jellyfin { "jellyfin-user" } else { "server-user" } }
+    pub(crate) fn password_key(self) -> &'static str { if self == ServerKind::Jellyfin { "jellyfin-password" } else { "server-password" } }
 }
 
 /// Someone who watches here (/api/profiles). The first one has no name until it's given.

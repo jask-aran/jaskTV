@@ -5603,9 +5603,24 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     body
 }
 
+/// The name of a source's origin, for filters, groups and facts.
+pub(crate) fn origin_label(origin: &str) -> String {
+    match origin {
+        "server" => "Your server".into(),
+        "jellyfin" => "Jellyfin".into(),
+        "emby" => "Emby".into(),
+        "silo" => "Silo".into(),
+        "plex" => "Plex".into(),
+        "playlist" => "Playlists".into(),
+        "addon" => "Add-ons".into(),
+        "torrent" => "Torrents".into(),
+        other => other.to_string(),
+    }
+}
+
 /// Whether some of a title's files are the library's own, which can be looked after here (Jellyfin's can't).
 fn of_this_library(page: &TitlePage) -> bool {
-    page.own.iter().any(|e| e.media_key.starts_with("own:") && !e.media_key.starts_with("own:jf-"))
+    page.own.iter().any(|e| e.media_key.strip_prefix("own:").is_some_and(|r| !model::ServerKind::ALL.iter().any(|k| r.starts_with(k.prefix()))))
 }
 
 /// Whether a phone's facts, with the genres after them, fit on one line at `width`. Rune measures text as it draws it,
@@ -6626,7 +6641,8 @@ fn source_details(
     if let Some(c) = container { facts.push(("Container", c)); }
 
     let mut origin = match src.origin.as_str() {
-        "server" => src.on.as_ref().map_or_else(|| "Your server".to_string(), |on| format!("Your file, on {}", if src.here { "this device" } else { on.as_str() })), "jellyfin" => "Jellyfin".to_string(),
+        "server" => src.on.as_ref().map_or_else(|| "Your server".to_string(), |on| format!("Your file, on {}", if src.here { "this device" } else { on.as_str() })),
+        "jellyfin" | "emby" | "silo" | "plex" => origin_label(&src.origin),
         "playlist" => "From your playlists".to_string(), "addon" => "Stremio add-on".to_string(), "torrent" => "Torrent".to_string(),
         other => other.to_string(),
     };
@@ -6982,12 +6998,15 @@ fn sources_sheet(
         ("All", all.len(), "all"),
         ("Your server", count("server"), "server"),
         ("Jellyfin", count("jellyfin"), "jellyfin"),
+        ("Emby", count("emby"), "emby"),
+        ("Silo", count("silo"), "silo"),
+        ("Plex", count("plex"), "plex"),
         ("Playlists", count("playlist"), "playlist"),
         ("Add-ons", count("addon"), "addon"),
         ("Torrents", count("torrent"), "torrent"),
     ];
     let asking = list.is_some_and(|l| l.addons == "not asked");
-    const TORRENTS: usize = 5;
+    const TORRENTS: usize = 8;
     // The filter row only earns its height when it offers a real choice: with a single origin
     // besides All there is nothing to filter between, so the sheet stays compact.
     let visible_filters: Vec<usize> = filters.iter().enumerate()
@@ -7125,11 +7144,11 @@ fn sources_sheet(
                 if src.origin != last && want == "all" {
                     last = &src.origin;
                     let group = match last {
-                        "server" => "On your server",
-                        "jellyfin" => "On Jellyfin",
-                        "playlist" => "From your playlists",
-                        "addon" => "From your add-ons",
-                        _ => "Torrents · through your server",
+                        "server" => "On your server".to_string(),
+                        "jellyfin" | "emby" | "silo" | "plex" => format!("On {}", origin_label(last)),
+                        "playlist" => "From your playlists".to_string(),
+                        "addon" => "From your add-ons".to_string(),
+                        _ => "Torrents · through your server".to_string(),
                     };
                     body = body.child(
                         label(group.to_uppercase(), 11.0, 700.0, c(0x8E8E8E))
@@ -7334,15 +7353,6 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                 let episodes: usize = data.seasons.iter().map(|season| season.episodes.len()).sum();
                 format!("Show sources · {} · {}", plural(data.seasons.len(), "season", "seasons"), plural(episodes, "episode", "episodes"))
             }
-        }
-    };
-    let origin_label = |origin: &str| -> String {
-        match origin {
-            "server" => "Your server".to_string(),
-            "jellyfin" => "Jellyfin".to_string(),
-            "playlist" => "Playlists".to_string(),
-            "torrent" => "Torrents".to_string(),
-            other => other.to_string(),
         }
     };
 
@@ -7584,6 +7594,9 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                         let mut origins: Vec<String> = Vec::new();
                         if ep.origins.server > 0 { origins.push(format!("Server {}", ep.origins.server)); }
                         if ep.origins.jellyfin > 0 { origins.push(format!("Jellyfin {}", ep.origins.jellyfin)); }
+                        if ep.origins.emby > 0 { origins.push(format!("Emby {}", ep.origins.emby)); }
+                        if ep.origins.silo > 0 { origins.push(format!("Silo {}", ep.origins.silo)); }
+                        if ep.origins.plex > 0 { origins.push(format!("Plex {}", ep.origins.plex)); }
                         if ep.origins.playlist > 0 { origins.push(format!("Playlists {}", ep.origins.playlist)); }
                         if !origins.is_empty() { pill_help.push_str(&format!(" · {}", origins.join(" · "))); }
                         actions = actions.child(
@@ -7818,15 +7831,6 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
     let short = h < if on_tv() { tv_metrics::SHEET_SHORT_H } else { 560.0 } || compact();
     let data = s.show_season_sources.as_ref();
     let plural = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
-    let origin_label = |origin: &str| -> String {
-        match origin {
-            "server" => "Your server".to_string(),
-            "jellyfin" => "Jellyfin".to_string(),
-            "playlist" => "Playlists".to_string(),
-            "torrent" => "Torrents".to_string(),
-            other => other.to_string(),
-        }
-    };
     // A phone panel is only ~330pt wide: the narrower side column gives the episode
     // title the width instead of truncating it to a sliver beside the file name.
     let side_w = if compact() { 108.0 } else if short { 130.0 } else { 190.0 };
@@ -11920,7 +11924,8 @@ fn segmented(
         }))
 }
 
-fn toggle(key: &'static str, name: &'static str, on: bool, flip: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+fn toggle(key: impl Into<String>, name: &'static str, on: bool, flip: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let key = key.into();
     if on_tv() {
         // The ring goes on the track (a visual child of the focused outer hit box), not on
         // the 48x41 outer box: the outer box has 5.5pt of air around the track horizontally
@@ -11956,7 +11961,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
     if on_tv() {
         // TV text entry: a focusable field button opens the in-app TV keyboard modal, which also
         // offers the inline/system text field. No raw inline field focus trap on the page.
-        let secure = matches!(key, "tmdb-key" | "omdb-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "opensubtitles-password");
+        let secure = matches!(key, "tmdb-key" | "omdb-key" | "mdblist-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "server-password" | "plex-token" | "opensubtitles-password");
         let shown = if edit.text.is_empty() {
             hint.to_string()
         } else if secure {
@@ -12013,6 +12018,125 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
                     .wrap().max_w(280.0).align(Align::Center))
                 .child(button("qr-cancel", "Cancel", |s, _tx| s.stop_qr_scan()))
                 .child(el().h(24.0))))
+}
+
+/// A QR code (byte mode, ECC L, versions 1-6, up to 134 bytes) as module rows for `qr_block_sized`.
+/// Used where core has no QR to hand back, as for a watch-history sign-in's verification address.
+pub(crate) fn qr_rows(text: &str) -> Vec<String> {
+    let bits_len = 4 + 8 + text.len() * 8;
+    const DATA: [usize; 7] = [0, 19, 34, 55, 80, 108, 136];
+    let Some(version) = (1..=6).find(|v| bits_len <= DATA[*v] * 8) else { return Vec::new() };
+    let data_cw = DATA[version];
+    let ec_cw = [0, 7, 10, 15, 20, 26, 18][version];
+    let blocks = if version == 6 { 2 } else { 1 };
+    // Bit stream: mode 4, byte count, bytes, terminator and pad codewords.
+    let mut bits: Vec<bool> = Vec::with_capacity(data_cw * 8);
+    let mut push = |val: u32, n: usize| { for i in (0..n).rev() { bits.push((val >> i) & 1 == 1); } };
+    push(0b0100, 4);
+    push(text.len() as u32, 8);
+    for &b in text.as_bytes() { push(b as u32, 8); }
+    let cap = data_cw * 8;
+    let term = (cap - bits.len()).min(4);
+    push(0, term);
+    while bits.len() % 8 != 0 { bits.push(false); }
+    let mut data: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect();
+    let (mut pad, mut flip) = (0xECu8, true);
+    while data.len() < data_cw { data.push(pad); pad = if flip { 0x11 } else { 0xEC }; flip = !flip; }
+    // Reed-Solomon over GF(256), primitive 0x11D.
+    fn mul(x: u8, y: u8) -> u8 {
+        let (mut a, mut b, mut r) = (x as u16, y as u16, 0u16);
+        for _ in 0..8 { if b & 1 != 0 { r ^= a; } let hi = a & 0x80 != 0; a = (a << 1) & 0xFF; if hi { a ^= 0x11D; } b >>= 1; }
+        r as u8
+    }
+    let ecc = |msg: &[u8]| -> Vec<u8> {
+        let mut gen = vec![1u8];
+        let mut pow = 1u8;
+        for _ in 0..ec_cw {
+            let mut next = vec![0u8; gen.len() + 1];
+            for (i, &coef) in gen.iter().enumerate() { next[i] ^= coef; next[i + 1] ^= mul(coef, pow); }
+            gen = next;
+            pow = mul(pow, 2);
+        }
+        let mut rem = vec![0u8; msg.len() + ec_cw];
+        rem[..msg.len()].copy_from_slice(msg);
+        for i in 0..msg.len() {
+            let coef = rem[i];
+            if coef != 0 { for j in 0..gen.len() { rem[i + j] ^= mul(gen[j], coef); } }
+        }
+        rem[msg.len()..].to_vec()
+    };
+    let per = data_cw / blocks;
+    let parts: Vec<Vec<u8>> = (0..blocks).map(|b| data[b * per..(b + 1) * per].to_vec()).collect();
+    let eccs: Vec<Vec<u8>> = parts.iter().map(|p| ecc(p)).collect();
+    let mut codewords = Vec::with_capacity(data_cw + ec_cw * blocks);
+    for i in 0..per { for part in &parts { codewords.push(part[i]); } }
+    for i in 0..ec_cw { for e in &eccs { codewords.push(e[i]); } }
+    // Function modules: finders, alignment, timing, format areas and the dark module.
+    let size = 17 + 4 * version;
+    let (mut grid, mut func) = (vec![vec![false; size]; size], vec![vec![false; size]; size]);
+    let mut set = |r: isize, c: isize, dark: bool| {
+        if r >= 0 && c >= 0 && (r as usize) < size && (c as usize) < size {
+            let (r, c) = (r as usize, c as usize);
+            grid[r][c] = dark; func[r][c] = true;
+        }
+    };
+    for (or, oc) in [(0isize, 0isize), (0, size as isize - 7), (size as isize - 7, 0)] {
+        for r in -1..=7 { for c in -1..=7 {
+            let dark = (0..7).contains(&r) && (0..7).contains(&c)
+                && (r == 0 || r == 6 || c == 0 || c == 6 || ((2..=4).contains(&r) && (2..=4).contains(&c)));
+            set(or + r, oc + c, dark);
+        } }
+    }
+    let align: &[isize] = match version { 1 => &[], 2 => &[6, 18], 3 => &[6, 22], 4 => &[6, 26], 5 => &[6, 30], _ => &[6, 34] };
+    for &r in align { for &c in align {
+        if (r == 6 && c == 6) || (r == 6 && c == size as isize - 7) || (r == size as isize - 7 && c == 6) { continue; }
+        for dr in -2isize..=2 { for dc in -2isize..=2 {
+            let d = dr.abs().max(dc.abs());
+            set(r + dr, c + dc, d != 1);
+        } }
+    } }
+    for i in 8..size - 8 { let dark = i % 2 == 0; set(6, i as isize, dark); set(i as isize, 6, dark); }
+    let mut mark = |r: usize, c: usize| { func[r][c] = true; };
+    for i in 0..=5 { mark(i, 8); }
+    mark(7, 8); mark(8, 8); mark(8, 7);
+    for i in 9..15 { mark(8, 14 - i); }
+    for i in 0..8 { mark(8, size - 1 - i); }
+    for i in 8..15 { mark(size - 15 + i, 8); }
+    mark(size - 8, 8);
+    // Data zigzag, mask 0 ((row + col) even inverts).
+    let total = codewords.len() * 8;
+    let mut bit = 0usize;
+    let mut right = size as isize - 1;
+    while right >= 1 {
+        if right == 6 { right = 5; }
+        for vert in 0..size {
+            for j in 0..2 {
+                let x = (right - j) as usize;
+                let upward = ((right + 1) & 2) == 0;
+                let y = if upward { size - 1 - vert } else { vert };
+                if !func[y][x] {
+                    let mut dark = if bit < total { (codewords[bit >> 3] >> (7 - (bit & 7))) & 1 != 0 } else { false };
+                    if bit < total { bit += 1; }
+                    if (x + y) % 2 == 0 { dark = !dark; }
+                    grid[y][x] = dark;
+                }
+            }
+        }
+        right -= 2;
+    }
+    // Format bits for ECC L (01) and mask 0 (000), BCH(15, 5), XOR 0x5412.
+    let data_bits: u32 = 0b01000;
+    let mut rem = data_bits;
+    for _ in 0..10 { rem = (rem << 1) ^ ((rem >> 9) * 0x537); }
+    let fmt = ((data_bits << 10) | rem) ^ 0x5412;
+    let get = |i: usize| (fmt >> i) & 1 != 0;
+    for i in 0..=5 { grid[i][8] = get(i); }
+    grid[7][8] = get(6); grid[8][8] = get(7); grid[8][7] = get(8);
+    for i in 9..15 { grid[8][14 - i] = get(i); }
+    for i in 0..8 { grid[8][size - 1 - i] = get(i); }
+    for i in 8..15 { grid[size - 15 + i][8] = get(i); }
+    grid[size - 8][8] = true;
+    grid.into_iter().map(|row| row.into_iter().map(|d| if d { '1' } else { '0' }).collect()).collect()
 }
 
 /// A QR code from module rows ('1' dark), on white with a quiet margin.

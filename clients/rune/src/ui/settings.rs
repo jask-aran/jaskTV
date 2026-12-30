@@ -307,8 +307,9 @@ fn devices(s: &State) -> Option<El> {
 // ---- Playlists & services ----------------------------------------------------------------------------------------
 
 fn sources(s: &State) -> Vec<El> {
-    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)),
-        section("Debrid", super::addons::debrid(s)), section("Movie and show details", keys(s)), section("Bring things over", super::addons::bring_over(s))]
+    vec![section("Playlists", playlists(s)), section("Media servers", servers(s)), section("Watch history", watch_history(s)),
+        section("Stremio add-ons", addons(s)), section("Debrid", super::addons::debrid(s)), section("Movie and show details", keys(s)),
+        section("Bring things over", super::addons::bring_over(s))]
 }
 
 fn playlists(s: &State) -> Vec<El> {
@@ -396,39 +397,138 @@ fn addons(s: &State) -> Vec<El> {
     rows
 }
 
-fn jellyfin(s: &State) -> Vec<El> {
+fn servers(s: &State) -> Vec<El> {
     let mut rows = Vec::new();
-    let known = s.jellyfin_status.as_ref().and_then(|v| v["servers"].as_array()).map_or(&[][..], |l| l.as_slice());
+    let known = s.servers.as_ref().and_then(|v| v["servers"].as_array()).map_or(&[][..], |l| l.as_slice());
     for server in known {
         let Some(key) = server["key"].as_str().map(str::to_string) else { continue };
+        let kind = server["kind"].as_str().and_then(crate::model::ServerKind::parse).unwrap_or(crate::model::ServerKind::Jellyfin);
         let state = server["catalogError"].as_str().map_or_else(|| if server["refreshed"].is_null() { "Loading its library…".to_string() }
             else { format!("{} files", server["count"].as_u64().unwrap_or(0)) }, str::to_string);
-        rows.push(setting(server["address"].as_str().unwrap_or("Jellyfin"), Some(&state),
-            button(format!("disconnect-{key}"), "Disconnect", move |s, _| s.jellyfin_action_for("disconnect", Some(key.clone())))));
+        let name = server["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(kind.label());
+        rows.push(setting(name, Some(&format!("{} · {state}", kind.label())),
+            button(format!("disconnect-{key}"), "Disconnect", move |s, _| s.server_action_for(kind, "disconnect", Some(key.clone())))));
     }
-    let open = s.settings_form == Some("jellyfin");
-    let mut add = row().gap(8.0);
-    if !known.is_empty() && !open { add = add.child(button("jellyfin-refresh", "Refresh", |s, _| s.jellyfin_action("refresh"))); }
-    rows.push(setting(if known.is_empty() { "Your Jellyfin server" } else { "Another server" }, Some("Its movies and shows join your library"), add.child(opener("jellyfin", s, "Connect"))));
-    if let Some(code) = s.jellyfin_status.as_ref().and_then(|v| v["code"].as_str()) {
-        rows.push(setting(&format!("Quick Connect code: {code}"), Some("Enter it in Jellyfin, where you’re signed in"), button("jellyfin-cancel", "Cancel", |s, _| s.jellyfin_action("quick-cancel"))));
+    if let Some((kind, v)) = &s.server_pending {
+        if let Some(code) = v["code"].as_str() {
+            let sub = v["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+                .unwrap_or_else(|| format!("Enter it in {}, where you’re signed in", kind.label()));
+            let kind = *kind;
+            rows.push(setting(&format!("{} Quick Connect code: {code}", kind.label()), Some(&sub),
+                button(format!("{}-cancel", kind.origin()), "Cancel", move |s, _| s.server_action(kind, "quick-cancel"))));
+            if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
+                rows.push(inset(small(format!("Open {url} and enter the code."))));
+            }
+        }
     }
-    if open {
-        rows.push(setting("Look on this network", None, button("jellyfin-discover", "Find servers", |s, _| s.discover_jellyfin())));
-        for (i, found) in s.jellyfin_found.iter().enumerate() {
+    for kind in crate::model::ServerKind::ALL {
+        let origin = kind.origin();
+        let count = known.iter().filter(|x| x["kind"].as_str() == Some(origin)).count();
+        let open = s.settings_form == Some(origin);
+        let mut add = row().gap(8.0);
+        if count > 0 && !open {
+            add = add.child(button(format!("{origin}-refresh"), "Refresh", move |s, _| s.server_action(kind, "refresh")));
+        }
+        let title = if count == 0 { format!("Your {} server", kind.label()) } else { format!("Another {} server", kind.label()) };
+        rows.push(setting(&title, Some("Its movies and shows join your library"), add.child(opener(origin, s, "Connect"))));
+        if open { rows.extend(server_form(s, kind)); }
+    }
+    if let Some(note) = &s.server_note { rows.push(inset(small(note.clone()))); }
+    rows
+}
+
+fn server_form(s: &State, kind: crate::model::ServerKind) -> Vec<El> {
+    let origin = kind.origin();
+    let mut rows = Vec::new();
+    if kind == crate::model::ServerKind::Jellyfin {
+        rows.push(setting("Look on this network", None, button("jellyfin-discover", "Find servers", |s, _| s.discover_servers())));
+        for (i, found) in s.server_found.iter().enumerate() {
             let address = found["address"].as_str().unwrap_or("").to_string();
             let pick = address.clone();
-            rows.push(setting(found["name"].as_str().unwrap_or("Jellyfin"), Some(&address), button(format!("jellyfin-found-{i}"), "Choose", move |s, _| s.jellyfin_address = rune::TextEdit::new(pick.clone()))));
+            rows.push(setting(found["name"].as_str().unwrap_or("Jellyfin"), Some(&address),
+                button(format!("jellyfin-found-{i}"), "Choose", move |s, _| s.server_address = rune::TextEdit::new(pick.clone()))));
         }
-        let line = |f: El| row().w_full().child(f);
-        rows.push(inset(col().w_full().gap(8.0)
-            .child(line(text_field(&s.jellyfin_address, "jellyfin-address", "http://server:8096", |s| &mut s.jellyfin_address)))
-            .child(line(text_field(&s.jellyfin_user, "jellyfin-user", "Jellyfin username", |s| &mut s.jellyfin_user)))
-            .child(line(text_field(&s.jellyfin_password, "jellyfin-password", "Jellyfin password", |s| &mut s.jellyfin_password)))
-            .child(row().gap(10.0).pt(2.0).child(main_button("jellyfin-password-signin", "Sign in", |s, _| s.jellyfin_action("password")))
-                .child(button("jellyfin-quick", "Quick Connect", |s, _| s.jellyfin_action("quick-start"))))));
     }
-    if let Some(note) = &s.jellyfin_note { rows.push(inset(small(note.clone()))); }
+    let line = |f: El| row().w_full().child(f);
+    let hint = match kind {
+        crate::model::ServerKind::Jellyfin | crate::model::ServerKind::Emby => "http://server:8096",
+        crate::model::ServerKind::Silo => "https://silo.example",
+        crate::model::ServerKind::Plex => "http://server:32400",
+    };
+    let mut fields = col().w_full().gap(8.0).child(line(text_field(&s.server_address, kind.address_key(), hint, |s| &mut s.server_address)));
+    if kind.plex() {
+        fields = fields.child(line(text_field(&s.server_token, "plex-token", "Plex token", |s| &mut s.server_token)));
+    } else {
+        fields = fields
+            .child(line(text_field(&s.server_user, kind.user_key(), if kind == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" }, |s| &mut s.server_user)))
+            .child(line(text_field(&s.server_password, kind.password_key(), if kind == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" }, |s| &mut s.server_password)));
+    }
+    let mut go = row().gap(10.0).pt(2.0);
+    if kind.plex() {
+        go = go.child(main_button(format!("{origin}-password-signin"), "Connect", move |s, _| s.server_action(crate::model::ServerKind::Plex, "connect")));
+    } else {
+        go = go.child(main_button(format!("{origin}-password-signin"), "Sign in", move |s, _| s.server_action(kind, "password")));
+        if kind.quick_connect() {
+            go = go.child(button(format!("{origin}-quick"), "Quick Connect", move |s, _| s.server_action(kind, "quick-start")));
+        }
+    }
+    rows.push(inset(fields.child(go)));
+    rows
+}
+
+/// Trakt and Simkl for the profile this device is on: connect, wait for a code, sync or disconnect.
+fn watch_history(s: &State) -> Vec<El> {
+    let active = s.integrations.as_ref().and_then(|v| v["profile"].as_str()).unwrap_or("");
+    let who = s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()).map(str::to_string)
+        .or_else(|| (!active.is_empty()).then(|| active.to_string()));
+    let who = who.as_deref().unwrap_or("this profile");
+    let services = s.integrations.as_ref().and_then(|v| v["services"].as_array()).cloned().unwrap_or_default();
+    let mut rows = Vec::new();
+    for name in ["trakt", "simkl"] {
+        let label = crate::service_name(name);
+        let svc = services.iter().find(|v| v["name"].as_str() == Some(name));
+        let connected = svc.is_some_and(|v| v["connected"] == true);
+        let pending = s.integration_pending.as_ref().filter(|p| p["service"].as_str() == Some(name));
+        let code = pending.and_then(|p| p["code"].as_str()).or_else(|| svc.and_then(|v| v["code"].as_str())).filter(|c| !c.is_empty());
+        let url = pending.and_then(|p| p["url"].as_str()).filter(|u| !u.is_empty());
+        if let Some(code) = code {
+            let mut words = col().grow(1.0).shrink().min_w(0.0).gap(6.0)
+                .child(label(format!("Connect {label} · {who}"), if on_tv() { 15.0 } else { 14.0 }, 600.0, c(INK)).wrap())
+                .child(label(code.to_string(), if on_tv() { 28.0 } else { 22.0 }, 700.0, c(INK)).key(format!("{name}-code")));
+            if let Some(url) = url {
+                words = words.child(small(format!("Go to {url} and enter the code")));
+            } else if !connected {
+                words = words.child(small("Approve the code where you’re signed in"));
+            }
+            let mut line = row().w_full().gap(20.0).items_center();
+            if on_tv() {
+                if let Some(url) = url {
+                    let qr = qr_rows(url);
+                    if !qr.is_empty() { line = line.child(qr_block_sized(&qr, 120.0)); }
+                }
+            }
+            rows.push(inset(line.child(words)
+                .child(button(format!("{name}-cancel"), "Cancel", move |s, _| s.integration_action(name, "cancel")))));
+            continue;
+        }
+        let errors = svc.and_then(|v| v["lastError"].as_str()).filter(|e| !e.trim().is_empty());
+        let pending_count = svc.and_then(|v| v["pending"].as_u64()).unwrap_or(0);
+        let sub = if connected {
+            let user = svc.and_then(|v| v["user"].as_str()).filter(|u| !u.trim().is_empty()).unwrap_or("Connected");
+            match errors { Some(e) => format!("{user} · {e}"), None if pending_count > 0 => format!("{user} · {pending_count} waiting"), None => user.to_string() }
+        } else { errors.unwrap_or("Watched on every device").to_string() };
+        let title = format!("{label} · {who}");
+        let control = if connected {
+            let (sync_name, gone_name) = (name, name);
+            row().gap(8.0).items_center()
+                .child(button(format!("{name}-sync"), "Sync now", move |s, _| s.integration_action(sync_name, "sync")))
+                .child(button(format!("{name}-disconnect"), "Disconnect", move |s, _| s.integration_action(gone_name, "disconnect")))
+        } else {
+            button(format!("{name}-connect"), "Connect", move |s, _| s.integration_action(name, "start"))
+        };
+        rows.push(setting(&title, Some(&sub), control));
+    }
+    if let Some(note) = &s.integration_note { rows.push(inset(small(note.clone()))); }
     rows
 }
 
@@ -443,6 +543,37 @@ fn keys(s: &State) -> Vec<El> {
         opener("omdb", s, if s.omdb_hint.is_some() { "Change" } else { "Add" })));
     if s.settings_form == Some("omdb") {
         rows.push(entry(text_field(&s.omdb_key_edit, "omdb-key", "Paste your OMDb key", |s| &mut s.omdb_key_edit), main_button("save-omdb", if s.omdb_key_edit.text.trim().is_empty() && s.omdb_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_omdb_key())));
+    }
+    let mdblist_sub = match &s.mdblist_hint {
+        Some(h) => format!("Ratings and your lists on Home · {h}"),
+        None => "Adds ratings and your lists on Home. Free at mdblist.com".to_string(),
+    };
+    rows.push(setting("MDBList key", Some(&mdblist_sub), opener("mdblist", s, if s.mdblist_hint.is_some() { "Change" } else { "Add" })));
+    if s.settings_form == Some("mdblist") {
+        rows.push(entry(text_field(&s.mdblist_key_edit, "mdblist-key", "Paste your MDBList key", |s| &mut s.mdblist_key_edit),
+            main_button("save-mdblist", if s.mdblist_key_edit.text.trim().is_empty() && s.mdblist_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_mdblist_key())));
+        if on_tv() {
+            if let Some(qr) = s.phone_form.as_ref().filter(|_| s.dest == Dest::Settings && s.settings_form == Some("mdblist"))
+                .and_then(|v| v["qr"].as_array()).map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect::<Vec<_>>()).filter(|q| !q.is_empty()) {
+                rows.push(inset(row().w_full().justify_center().child(qr_block_sized(&qr, 140.0))));
+            }
+        }
+    }
+    if let Some(note) = &s.mdblist_note { rows.push(inset(small(note.clone()))); }
+    if let Some(v) = &s.mdblist {
+        if let Some(err) = v["error"].as_str().filter(|e| !e.trim().is_empty()) { rows.push(inset(small(err.to_string()))); }
+        if s.mdblist_hint.is_some() {
+            let lists = v["lists"].as_array().map_or(&[][..], |l| l.as_slice());
+            if lists.is_empty() { rows.push(inset(small("No lists yet."))); }
+            for l in lists {
+                let Some(id) = l["id"].as_i64() else { continue };
+                let name = l["name"].as_str().unwrap_or("List");
+                let items = l["items"].as_u64().unwrap_or(0);
+                let on = l["on"] == true;
+                let sub = format!("{items} items · Show on Home");
+                rows.push(setting(name, Some(&sub), toggle(format!("mdblist-list-{id}"), "Show on Home", on, move |s, _| s.set_mdblist_row(id, !on))));
+            }
+        }
     }
     rows
 }
@@ -473,6 +604,8 @@ fn playback(s: &State) -> Vec<El> {
             [0, 1, 720, 1080, 1440, 2160].iter().position(|h| *h == p.source_height).unwrap_or(0), |s, i, tx| s.set_source_height([0, 1, 720, 1080, 1440, 2160][i], tx))),
         #[cfg(engine)]
         setting("Play the next episode by itself", None, toggle("autoplay", "Play the next episode by itself", p.autoplay, |s, tx| s.set_prefs(|p| p.autoplay = !p.autoplay, tx))),
+        setting("Look up missing intros on IntroDB", Some("When a title has no intro marker of its own, check IntroDB. This device only"),
+            toggle("introdb", "Look up missing intros on IntroDB", s.introdb_on, |s, _| s.introdb_on = !s.introdb_on)),
     ];
     #[cfg(target_os = "android")]
     if on_tv() {
@@ -873,5 +1006,130 @@ mod tests {
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("away-line-home").is_some() && says(&rt, "Straight to your home"));
         assert!(!says(&rt, "Through a relay"));
+    }
+
+    fn settings_rt(page: Page, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        let size = if crate::ui::on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 1400.0) } else { (1440.0, 900.0) };
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.library = Some(Default::default());
+        fill(&mut s);
+        s.dest = Dest::Settings;
+        s.settings_page = Some(page);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+    fn keys(rt: &rune::Runtime<State>) -> Vec<String> { rt.elements().iter().filter_map(|e| e.key.clone()).collect() }
+    fn texts(rt: &rune::Runtime<State>) -> Vec<String> { rt.elements().into_iter().filter_map(|e| e.text).collect() }
+
+    /// Every media server has its row and form, both watch-history services have their rows, and the MDBList key and lists are there.
+    #[test]
+    fn media_servers_watch_history_and_mdblist_have_their_rows_and_forms() {
+        let servers = serde_json::json!({ "servers": [
+            { "kind": "jellyfin", "key": "jf-a", "address": "http://a.test", "user": "u", "name": "Home", "count": 2, "refreshed": 1, "catalogError": null },
+            { "kind": "emby", "key": "emby-b", "address": "http://b.test", "user": "u", "name": "Room", "count": 1, "refreshed": null, "catalogError": null },
+            { "kind": "silo", "key": "silo-c", "address": "http://c.test", "user": "u", "name": "Silo", "count": 0, "refreshed": 1, "catalogError": "It is away" },
+            { "kind": "plex", "key": "plex-d", "address": "http://d.test", "user": "u", "name": "Plex", "count": 3, "refreshed": 1, "catalogError": null }
+        ] });
+        let integrations = serde_json::json!({ "profile": "main", "services": [
+            { "name": "trakt", "connected": true, "user": "sam", "code": null, "lastSync": 1, "lastError": null, "pending": 0 },
+            { "name": "simkl", "connected": false, "user": "", "code": null, "lastSync": null, "lastError": null, "pending": 0 }
+        ] });
+        let mdblist = serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [{ "id": 5, "name": "Favourites", "items": 3, "on": false }], "rows": [], "error": null });
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.servers = Some(servers);
+            s.integrations = Some(integrations);
+            s.mdblist = Some(mdblist);
+            s.mdblist_hint = Some("••••1234".into());
+            s.profiles = vec![crate::model::Profile { id: "main".into(), name: "Jask".into(), active: true, ..Default::default() }];
+        });
+        let all = keys(&rt);
+        for want in ["disconnect-jf-a", "disconnect-emby-b", "disconnect-silo-c", "disconnect-plex-d", "open-jellyfin", "open-emby", "open-silo",
+            "open-plex", "trakt-sync", "trakt-disconnect", "simkl-connect", "toggle-mdblist-list-5"] {
+            assert!(all.iter().any(|k| k == want), "{want} missing");
+        }
+        assert!(texts(&rt).iter().any(|t| t == "Trakt · Jask"), "the active profile names the watch-history row");
+        for (kind, field, go, quick) in [
+            ("jellyfin", "jellyfin-address", "jellyfin-password-signin", "jellyfin-quick"),
+            ("emby", "server-address", "emby-password-signin", ""),
+            ("silo", "server-address", "silo-password-signin", "silo-quick"),
+            ("plex", "server-address", "plex-password-signin", ""),
+        ] {
+            rt.update(|s, _| s.settings_form = Some(kind));
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            let all = keys(&rt);
+            assert!(all.iter().any(|k| k == field), "{kind}: {field}");
+            assert!(all.iter().any(|k| k == go), "{kind}: {go}");
+            assert_eq!(all.iter().any(|k| k == "plex-token"), kind == "plex", "{kind}");
+            assert_eq!(all.iter().any(|k| k == quick), !quick.is_empty(), "{kind}");
+            if kind == "jellyfin" { assert!(all.iter().any(|k| k == "jellyfin-discover"), "Jellyfin finds servers"); }
+            if kind == "silo" { assert!(!all.iter().any(|k| k == "jellyfin-discover"), "Silo has no network search"); }
+        }
+        rt.update(|s, _| s.settings_form = Some("mdblist"));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "mdblist-key") && all.iter().any(|k| k == "save-mdblist"));
+        let mut rt = settings_rt(Page::Playback, |_| {});
+        assert!(keys(&rt).iter().any(|k| k == "toggle-introdb"), "IntroDB has its switch on Playback");
+    }
+
+    /// A secret typed into a server or MDBList field is never drawn in words.
+    #[test]
+    fn a_secret_is_never_echoed_in_settings() {
+        for form in ["plex", "mdblist"] {
+            let rt = settings_rt(Page::Sources, |s| {
+                s.settings_form = Some(form);
+                s.server_token = rune::TextEdit::new("plex-secret-77").secure();
+                s.server_password = rune::TextEdit::new("pw-secret-88").secure();
+                s.mdblist_key_edit = rune::TextEdit::new("mdb-secret-99").secure();
+            });
+            for e in rt.elements() {
+                for text in [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref(), e.help.as_deref()].into_iter().flatten() {
+                    assert!(!text.contains("plex-secret-77") && !text.contains("pw-secret-88") && !text.contains("mdb-secret-99"), "{form}: {text:?}");
+                }
+            }
+        }
+    }
+
+    /// Switching a list on stores the answer and asks Home for both kinds again; a refusal changes neither.
+    #[test]
+    fn a_list_toggle_updates_home() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.clock = 12.0;
+        s.mdblist = Some(serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [{ "id": 5, "name": "Favourites", "items": 3, "on": false }], "rows": [], "error": null }));
+        let before = s.home_requests;
+        let answer = serde_json::json!({ "key": { "set": true, "last4": "1234" },
+            "lists": [{ "id": 5, "name": "Favourites", "items": 3, "on": true }],
+            "rows": [{ "id": "mdblist-5", "title": "Favourites", "style": "posters", "items": [] }], "error": null });
+        s.mdblist_reply(Ok(answer));
+        assert_eq!(s.mdblist.as_ref().unwrap()["lists"][0]["on"], true);
+        assert_eq!(s.home_requests, [before[0] + 1, before[1] + 1], "both Homes are asked again after the toggle");
+        let kept = s.mdblist.clone();
+        let after = s.home_requests;
+        s.mdblist_reply(Err("MDBList is busy; try later".into()));
+        assert_eq!(s.mdblist, kept, "a failure keeps what was shown");
+        assert_eq!(s.home_requests, after, "and asks Home for nothing");
+        assert!(s.mdblist_note.as_deref().is_some_and(|n| n.contains("MDBList")));
+        // A later good answer clears the old note, so it isn't shown beside a list that now works.
+        s.mdblist_reply(Ok(serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [], "rows": [], "error": null })));
+        assert_eq!(s.mdblist_note, None);
+    }
+
+    /// On a TV a watch-history sign-in shows its code beside a QR code, and on every layout Cancel is there.
+    #[test]
+    fn a_watch_history_code_has_a_qr_on_a_tv() {
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.integrations = Some(serde_json::json!({ "profile": "main", "services": [] }));
+            s.integration_pending = Some(serde_json::json!({
+                "service": "trakt", "code": "ABCD-1234", "url": "https://trakt.tv/activate", "interval": 5
+            }));
+        });
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "trakt-code"), "the code is shown");
+        assert!(all.iter().any(|k| k == "trakt-cancel"), "and Cancel is beside it");
+        assert_eq!(all.iter().any(|k| k.starts_with("qr-")), crate::ui::on_tv(), "only a TV draws the QR code");
+        assert!(texts(&rt).iter().any(|t| t.contains("https://trakt.tv/activate")), "the address is shown on every layout");
     }
 }

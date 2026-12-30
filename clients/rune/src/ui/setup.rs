@@ -8,13 +8,13 @@ pub(crate) enum Step {
     Choose,
     Playlist,
     Addon,
-    Jellyfin,
+    Server(crate::model::ServerKind),
     /// What was added, by its step, and what has come of it.
     Added(Added),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Added { Playlist, Addon, Jellyfin }
+pub(crate) enum Added { Playlist, Addon, Server(crate::model::ServerKind) }
 
 struct Sizes { k: f32, phone: bool, short: bool, wide: f32, gap: f32 }
 
@@ -30,14 +30,14 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         None | Some(Step::Choose) => choose(s, &z),
         Some(Step::Playlist) => playlist(s, &z),
         Some(Step::Addon) => addon(s, &z),
-        Some(Step::Jellyfin) => jellyfin(s, &z),
+        Some(Step::Server(kind)) => server(s, &z, kind),
         Some(Step::Added(what)) => added(s, &z, what),
     };
     let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
         .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 }).tv().on_press(|s: &mut State, tx: &mut Tx| { s.setup_back(tx); }));
     el().key("welcome").w_full().h_full().fill(c(CANVAS))
         .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
-            .child(match matches!(s.setup, Some(Step::Playlist | Step::Addon | Step::Jellyfin)).then(|| by_phone(s, &z)).flatten() {
+            .child(match matches!(s.setup, Some(Step::Playlist | Step::Addon | Step::Server(_))).then(|| by_phone(s, &z)).flatten() {
                 Some(phone) => row().w_full().min_h(h).py(24.0).items_center().justify_center().gap(40.0).child(col().items_center().gap(z.gap).children(inside)).child(phone),
                 None => col().w_full().min_h(h).py(24.0).items_center().justify_center().gap(z.gap).children(inside),
             }))
@@ -75,7 +75,10 @@ fn choose(s: &State, z: &Sizes) -> Vec<El> {
     let sources = [
         { let p = source("welcome-playlist", "IPTV", &icons::LIVE, |s, tx| s.set_up(Step::Playlist, tx)); if only_sources { p.tv_first() } else { p } },
         source("welcome-addon", "Stremio", &icons::PLUS, |s, tx| s.set_up(Step::Addon, tx)),
-        source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| s.set_up(Step::Jellyfin, tx)),
+        source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Jellyfin), tx)),
+        source("welcome-emby", "Emby", &icons::LIBRARY, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Emby), tx)),
+        source("welcome-silo", "Silo", &icons::LIBRARY, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Silo), tx)),
+        source("welcome-plex", "Plex", &icons::SERVER, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Plex), tx)),
         // On a computer, its own films and shows. Elsewhere those are on a server.
         if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Library, tx); }) }
         else { source("welcome-server", "zedTV server", &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
@@ -126,23 +129,50 @@ fn addon(s: &State, z: &Sizes) -> Vec<El> {
         wide_button("setup-add", "Add", z, |s, _| { let address = s.addon_edit.text.trim().to_string(); s.addon_action("add", serde_json::json!({ "address": address })); })]
 }
 
-fn jellyfin(s: &State, z: &Sizes) -> Vec<El> {
-    let code = s.jellyfin_status.as_ref().and_then(|v| v["code"].as_str());
-    if let Some(code) = code {
-        return vec![heading("Quick Connect", z), label(code.to_string(), 40.0 * z.k, 700.0, c(INK)),
-            label("Enter it in Jellyfin, where you’re signed in", 14.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide),
-            quiet_button("setup-cancel", "Cancel", z, |s, _| s.jellyfin_action("quick-cancel")).tv_first()];
+fn server(s: &State, z: &Sizes, kind: crate::model::ServerKind) -> Vec<El> {
+    if let Some((_, v)) = s.server_pending.as_ref().filter(|(k, _)| *k == kind) {
+        let code = v["code"].as_str().unwrap_or("");
+        let instructions = v["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+            .unwrap_or_else(|| format!("Enter the code where you’re signed in to {}", kind.label()));
+        let mut out = vec![heading("Quick Connect", z), label(code.to_string(), 40.0 * z.k, 700.0, c(INK)).key("server-code"),
+            label(instructions, 14.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide)];
+        if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
+            out.push(label(url.to_string(), 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide));
+        }
+        out.push(quiet_button("setup-cancel", "Cancel", z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-cancel"); }).tv_first());
+        return out;
     }
-    let found = s.jellyfin_found.iter().enumerate().filter_map(|(i, f)| {
-        let address = f["address"].as_str()?.to_string();
-        Some(button(format!("jellyfin-found-{i}"), f["name"].as_str().unwrap_or("Jellyfin"), move |s, _| s.jellyfin_address = rune::TextEdit::new(address.clone())))
-    });
-    vec![heading("Connect Jellyfin", z),
-        row().w(z.wide.min(440.0)).gap(8.0).flex_wrap().justify_center().child(button("jellyfin-discover", "Find servers here", |s, _| s.discover_jellyfin())).children(found),
-        fields(z, vec![text_field(&s.jellyfin_address, "jellyfin-address", "http://server:8096", |s| &mut s.jellyfin_address),
-            text_field(&s.jellyfin_user, "jellyfin-user", "Username", |s| &mut s.jellyfin_user), text_field(&s.jellyfin_password, "jellyfin-password", "Password", |s| &mut s.jellyfin_password)]),
-        said(s.jellyfin_note.as_ref(), s.jellyfin_busy, z),
-        wide_button("setup-add", "Sign in", z, |s, _| s.jellyfin_action("password")), quiet_button("jellyfin-quick", "Use Quick Connect", z, |s, _| s.jellyfin_action("quick-start"))]
+    let mut all = vec![text_field(&s.server_address, kind.address_key(), match kind {
+        crate::model::ServerKind::Jellyfin | crate::model::ServerKind::Emby => "http://server:8096",
+        crate::model::ServerKind::Silo => "https://silo.example",
+        crate::model::ServerKind::Plex => "http://server:32400",
+    }, |s| &mut s.server_address)];
+    if kind.plex() {
+        all.push(text_field(&s.server_token, "plex-token", "Plex token", |s| &mut s.server_token));
+    } else {
+        all.push(text_field(&s.server_user, kind.user_key(), if kind == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" }, |s| &mut s.server_user));
+        all.push(text_field(&s.server_password, kind.password_key(), if kind == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" }, |s| &mut s.server_password));
+    }
+    let mut out = vec![heading(&format!("Connect {}", kind.label()), z)];
+    if kind == crate::model::ServerKind::Jellyfin {
+        let found = s.server_found.iter().enumerate().filter_map(|(i, f)| {
+            let address = f["address"].as_str()?.to_string();
+            Some(button(format!("jellyfin-found-{i}"), f["name"].as_str().unwrap_or("Jellyfin"), move |s, _| s.server_address = rune::TextEdit::new(address.clone())))
+        });
+        out.push(row().w(z.wide.min(440.0)).gap(8.0).flex_wrap().justify_center().child(button("jellyfin-discover", "Find servers here", |s, _| s.discover_servers())).children(found));
+    }
+    out.push(fields(z, all));
+    out.push(said(s.server_note.as_ref(), s.server_busy, z));
+    if kind.plex() {
+        out.push(wide_button("setup-add", "Connect", z, |s, _| s.server_action(crate::model::ServerKind::Plex, "connect")));
+    } else {
+        out.push(wide_button("setup-add", "Sign in", z, |s, _| { let k = s.server_kind; s.server_action(k, "password"); }));
+        if kind.quick_connect() {
+            let key = if kind == crate::model::ServerKind::Jellyfin { "jellyfin-quick" } else { "server-quick" };
+            out.push(quiet_button(key, "Use Quick Connect", z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-start"); }));
+        }
+    }
+    out
 }
 
 /// "4,200"
@@ -180,7 +210,7 @@ fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
             }
         }
         Added::Addon => out.push(heading("Your add-on is added", z)),
-        Added::Jellyfin => out.push(heading("Jellyfin is connected", z)),
+        Added::Server(kind) => out.push(heading(&format!("{} is connected", kind.label()), z)),
     }
     out.push(lines);
     if let Some(why) = problem { out.push(label(format!("It didn’t all come: {why}. zedTV keeps trying."), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
@@ -202,9 +232,20 @@ fn by_phone(s: &State, z: &Sizes) -> Option<El> {
 }
 
 impl State {
+    /// Which phone page the open TV form needs, or "close" when there is none.
+    pub(crate) fn phone_form_name(&self) -> &'static str {
+        match self.setup {
+            Some(Step::Playlist) => "xtream",
+            Some(Step::Addon) => "addon",
+            Some(Step::Server(kind)) => kind.origin(),
+            None if self.dest == Dest::Settings && self.settings_form == Some("mdblist") => "mdblist",
+            _ => "close",
+        }
+    }
+
     /// Keeps core's page for a phone open for as long as a TV's form is, and goes on when it was filled in there.
     pub(crate) fn follow_phone_form(&mut self, now: f64, tx: &mut Tx) {
-        let form = match self.setup { Some(Step::Playlist) => "xtream", Some(Step::Addon) => "addon", Some(Step::Jellyfin) => "jellyfin", _ => "close" };
+        let form = self.phone_form_name();
         let form = if on_tv() && !self.show_sign_in { form } else { "close" };
         if form == "close" {
             if self.phone_form.take().is_some() { crate::net::post_then(&self.handle, "/api/phone-form/close", "{}".into(), |_: &mut State, _, _| {}); }
@@ -220,27 +261,50 @@ impl State {
     }
 
     fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
-        if !matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Jellyfin)) { return; }
-        let what = match v["added"]["what"].as_str() { Some("playlist") => Added::Playlist, Some("addon") => Added::Addon, Some("jellyfin") => Added::Jellyfin, _ => { self.phone_form = Some(v); return } };
+        if let Some("mdblist") = v["added"]["what"].as_str() {
+            self.phone_form = Some(v);
+            if self.settings_form == Some("mdblist") { self.settings_form = None; }
+            self.account_note = Some("MDBList key saved.".into());
+            self.load_settings_keys();
+            self.load_mdblist();
+            self.load_home(0, tx.clock()); self.load_home(1, tx.clock());
+            return;
+        }
+        let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
+        let from_settings = self.dest == Dest::Settings && self.settings_form.and_then(crate::model::ServerKind::parse).is_some();
+        if !in_setup && !from_settings { return; }
+        let what = match v["added"]["what"].as_str() {
+            Some("playlist") => Added::Playlist,
+            Some("addon") => Added::Addon,
+            Some(name) => match crate::model::ServerKind::parse(name) { Some(kind) => Added::Server(kind), None => { self.phone_form = Some(v); return } },
+            None => { self.phone_form = Some(v); return }
+        };
         if what == Added::Playlist { self.playlist_added = v["added"]["uid"].as_str().map(str::to_owned); }
         self.phone_form = Some(v);
         // It may have been open on the field the phone filled in.
         if self.tv_keys { self.close_tv_keyboard(); }
+        self.server_pending = None;
+        if let Added::Server(kind) = what {
+            if self.settings_form == Some(kind.origin()) { self.settings_form = None; }
+            self.server_note = Some(format!("{} connected.", kind.label()));
+        } else { self.server_note = None; }
         self.mark_welcomed();
         self.load_playlists();
         self.load_addons();
-        self.load_jellyfin();
+        self.load_servers();
         self.load_free();
-        self.set_up(Step::Added(what), tx);
+        if in_setup { self.set_up(Step::Added(what), tx); } else { self.stir(tx); }
+        self.load_owned(); self.load_library(); self.load_home(0, tx.clock()); self.load_home(1, tx.clock());
     }
 
     /// Opens a step of adding a source.
     pub(crate) fn set_up(&mut self, step: Step, tx: &mut Tx) {
-        (self.playlist_note, self.addon_note, self.jellyfin_note) = (None, None, None);
+        (self.playlist_note, self.addon_note, self.server_note) = (None, None, None);
+        if let Step::Server(kind) = step { self.server_kind = kind; self.load_servers(); }
         self.setup = Some(step);
         self.stir(tx);
         tx.scroll_to_y("welcome-scroll", 0.0);
-        let first = match step { Step::Choose => "welcome-playlist", Step::Playlist => "pl-url", Step::Addon => "addon-address", Step::Jellyfin => "jellyfin-address", Step::Added(_) => "setup-start" };
+        let first = match step { Step::Choose => "welcome-playlist", Step::Playlist => "pl-url", Step::Addon => "addon-address", Step::Server(k) => k.address_key(), Step::Added(_) => "setup-start" };
         // A phone's keyboard would cover the form before it's read.
         if !phone_layout() { tx.focus_when_shown(first, on_tv()); }
     }
@@ -249,7 +313,7 @@ impl State {
     pub(crate) fn set_up_added(&mut self, what: Added, tx: &mut Tx) {
         haptics::say(Feel::Done);
         self.mark_welcomed();
-        let from = match what { Added::Playlist => Step::Playlist, Added::Addon => Step::Addon, Added::Jellyfin => Step::Jellyfin };
+        let from = match what { Added::Playlist => Step::Playlist, Added::Addon => Step::Addon, Added::Server(k) => Step::Server(k) };
         if self.setup == Some(from) { self.set_up(Step::Added(what), tx); }
     }
 
@@ -437,5 +501,92 @@ mod tests {
             s.forget_account();
             assert_eq!((s.prefs.size, s.prefs.source_height), (130, 1080));
         });
+    }
+
+    /// Each media server has a tile and its own form: Jellyfin and Silo offer Quick Connect, Plex takes a token, and Emby a password.
+    #[test]
+    fn every_media_server_has_a_tile_and_its_form() {
+        use crate::model::ServerKind;
+        let mut rt = runtime(false, |_| {});
+        for (tile, kind, field, quick) in [
+            ("welcome-jellyfin", ServerKind::Jellyfin, "jellyfin-address", "jellyfin-quick"),
+            ("welcome-emby", ServerKind::Emby, "server-address", ""),
+            ("welcome-silo", ServerKind::Silo, "server-address", "server-quick"),
+            ("welcome-plex", ServerKind::Plex, "server-address", ""),
+        ] {
+            press(&mut rt, tile);
+            assert_eq!(rt.state.setup, Some(Step::Server(kind)), "{tile}");
+            assert_eq!(there(&rt, &[field, "setup-add", "setup-back"]), [true, true, true], "{tile}");
+            assert_eq!(there(&rt, &["server-quick", "jellyfin-quick"]), [!quick.is_empty() && kind != ServerKind::Jellyfin, quick == "jellyfin-quick"], "{tile}");
+            if kind.plex() {
+                assert_eq!(there(&rt, &["plex-token", "server-password"]), [true, false], "{tile}");
+            } else {
+                assert_eq!(there(&rt, &["plex-token", "server-password", "jellyfin-password"]), [false, kind != ServerKind::Jellyfin, kind == ServerKind::Jellyfin], "{tile}");
+            }
+            back(&mut rt);
+        }
+    }
+
+    /// Silo's Quick Connect shows its six-digit code and where to enter it, and Cancel ends the wait.
+    #[test]
+    fn a_silo_quick_connect_code_is_shown_where_it_is_entered() {
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(crate::model::ServerKind::Silo));
+            s.server_kind = crate::model::ServerKind::Silo;
+            s.server_pending = Some((crate::model::ServerKind::Silo, serde_json::json!({
+                "code": "482913", "instructions": "Open https://silo.test/activate and enter the code.", "activate": "https://silo.test/activate"
+            })));
+        });
+        assert_eq!(there(&rt, &["server-code", "setup-cancel"]), [true, true]);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "482913"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("https://silo.test/activate")), "{texts:?}");
+        press(&mut rt, "setup-cancel");
+        assert_eq!(rt.state.server_pending.as_ref().map(|(_, v)| v["code"].as_str()), Some(Some("482913")), "Cancel asks core; core's answer clears it");
+    }
+
+    /// No server token or password is drawn in words: a field set as a secret is masked or hidden.
+    #[test]
+    fn a_server_secret_is_never_echoed() {
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(crate::model::ServerKind::Plex));
+            s.server_kind = crate::model::ServerKind::Plex;
+            s.server_address = rune::TextEdit::new("http://plex.test:32400");
+            s.server_token = rune::TextEdit::new("plex-secret-token-9").secure();
+        });
+        for e in rt.elements() {
+            for text in [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref(), e.help.as_deref()].into_iter().flatten() {
+                assert!(!text.contains("plex-secret-token-9"), "echoed in {text:?}");
+            }
+        }
+    }
+
+    /// The phone form covers every media server and the MDBList key, and what came back advances the right form.
+    #[test]
+    fn a_phone_fills_in_a_server_or_the_mdblist_key() {
+        use crate::model::ServerKind;
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(ServerKind::Silo));
+            s.server_kind = ServerKind::Silo;
+        });
+        assert_eq!(rt.state.phone_form_name(), "silo");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "silo" } }), tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.setup, Some(Step::Added(Added::Server(ServerKind::Silo))));
+        rt.update(|s, tx| {
+            s.setup = None;
+            s.dest = Dest::Settings;
+            s.settings_form = Some("mdblist");
+            s.phone_form_at = 1e9;
+            assert_eq!(s.phone_form_name(), "mdblist");
+            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist" } }), tx);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_form, None, "the key form closes when the phone filled it in");
+        assert_eq!(rt.state.account_note.as_deref(), Some("MDBList key saved."));
+        for kind in ServerKind::ALL {
+            rt.update(|s, _| { s.setup = Some(Step::Server(kind)); s.server_kind = kind; });
+            assert_eq!(rt.state.phone_form_name(), kind.origin());
+        }
     }
 }

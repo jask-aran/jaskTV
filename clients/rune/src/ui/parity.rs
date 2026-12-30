@@ -1110,4 +1110,13 @@ fn watch_alongside_is_offered_only_where_it_can_open() {
     frames(&mut rt, 5);
     let in_sheet = keys(&rt).iter().any(|k| k == "player-alongside" || k == "more-alongside");
     assert_eq!(in_sheet, cfg!(engine), "the More sheet offers Watch alongside only with an engine");
+
+/// Every source origin core can send has its own plain label, and the show source counts read all of them.
+#[test]
+fn every_origin_has_its_own_label() {
+    let got: Vec<String> = ["server", "jellyfin", "emby", "silo", "plex", "playlist", "addon", "torrent", "elsewhere"].iter().map(|o| origin_label(o)).collect();
+    assert_eq!(got, ["Your server", "Jellyfin", "Emby", "Silo", "Plex", "Playlists", "Add-ons", "Torrents", "elsewhere"]);
+    let c: ShowOriginCounts = serde_json::from_value(serde_json::json!({ "server": 1, "jellyfin": 2, "emby": 3, "silo": 4, "plex": 5, "playlist": 6 })).unwrap();
+    assert_eq!((c.server, c.jellyfin, c.emby, c.silo, c.plex, c.playlist), (1, 2, 3, 4, 5, 6));
+}
 }

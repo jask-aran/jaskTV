@@ -1465,14 +1465,32 @@ pub struct State {
     pub addon_edit: TextEdit,
     pub addon_note: Option<String>,
     pub addon_busy: bool,
-    pub jellyfin_address: TextEdit,
-    pub jellyfin_user: TextEdit,
-    pub jellyfin_password: TextEdit,
-    pub jellyfin_status: Option<serde_json::Value>,
-    pub jellyfin_found: Vec<serde_json::Value>,
-    pub jellyfin_note: Option<String>,
-    pub jellyfin_busy: bool,
-    jellyfin_check_at: f64,
+    /// Media servers connected to this account (/api/media-servers), the kind whose form is open, and its pending Quick Connect.
+    pub servers: Option<serde_json::Value>,
+    pub(crate) server_kind: model::ServerKind,
+    pub server_address: TextEdit,
+    pub server_user: TextEdit,
+    pub server_password: TextEdit,
+    pub server_token: TextEdit,
+    pub(crate) server_pending: Option<(model::ServerKind, serde_json::Value)>,
+    pub server_found: Vec<serde_json::Value>,
+    pub server_note: Option<String>,
+    pub server_busy: bool,
+    server_check_at: f64,
+    /// Trakt and Simkl for this profile (/api/integrations), and the device sign-in waiting for approval.
+    pub integrations: Option<serde_json::Value>,
+    pub integration_pending: Option<serde_json::Value>,
+    pub integration_note: Option<String>,
+    pub integration_busy: bool,
+    integration_poll_at: f64,
+    /// MDBList's key hint, chosen lists and Home shelves (/api/mdblist).
+    pub mdblist: Option<serde_json::Value>,
+    pub mdblist_key_edit: TextEdit,
+    pub mdblist_hint: Option<String>,
+    pub mdblist_busy: bool,
+    pub mdblist_note: Option<String>,
+    /// Look up missing intros on IntroDB when a non-own title plays on this device.
+    pub introdb_on: bool,
     pub account_note: Option<String>,
     /// The Settings page that's open: None is a phone's list, and the first page where the list is beside it.
     pub(crate) settings_page: Option<ui::settings::Page>,
@@ -3757,6 +3775,11 @@ fn compute_watching(items: &[Watching], kind: u8, sort: u8) -> Vec<u32> {
     idx
 }
 
+/// A watch-history service's name as people write it.
+pub(crate) fn service_name(service: &str) -> &'static str {
+    match service { "trakt" => "Trakt", "simkl" => "Simkl", _ => "Watch history" }
+}
+
 impl State {
     /// Says whose turn it is, where the app is on a page several times over (the website's scenes, demo.rs), each with a
     /// device's layout of its own. Called wherever something reaches the app: drawing, polling, keys and answers.
@@ -3994,7 +4017,7 @@ impl State {
             s.load_owned();
             s.load_profiles();
             s.load_addons();
-            s.load_jellyfin();
+            s.load_servers();
             s.load_reminders();
             // On TV, sign-out goes straight to re-authentication: the sign-in page (QR +
             // 8-digit pairing code), focused on its Back button. Phone/desktop keep the
@@ -4011,7 +4034,12 @@ impl State {
         self.someone_left();
         self.live = Default::default();
         self.ext = Default::default();
-        (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
+        (self.library, self.playlists, self.addons, self.servers, self.integrations, self.mdblist) = (None, None, None, None, None, None);
+        self.server_pending = None;
+        self.integration_pending = None;
+        (self.server_note, self.integration_note, self.mdblist_note) = (None, None, None);
+        self.server_password = TextEdit::new("").secure();
+        self.server_token = TextEdit::new("").secure();
         self.watching.clear();
         app_icon::tell(self);
         self.profiles.clear();
@@ -4143,63 +4171,180 @@ impl State {
         });
     }
 
-    pub fn load_jellyfin(&mut self) {
-        net::get(&self.handle, "/api/jellyfin", |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            if let Ok(v) = r { s.jellyfin_status = Some(v); }
+    pub fn load_servers(&mut self) {
+        net::get(&self.handle, "/api/media-servers", |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if let Ok(v) = r { s.servers = Some(v); }
         });
     }
 
-    pub fn discover_jellyfin(&mut self) {
-        if self.jellyfin_busy { return; }
-        self.jellyfin_busy = true;
-        self.jellyfin_note = Some("Looking for Jellyfin servers…".into());
+    pub fn discover_servers(&mut self) {
+        if self.server_busy { return; }
+        self.server_busy = true;
+        self.server_kind = model::ServerKind::Jellyfin;
+        self.server_note = Some("Looking for Jellyfin servers…".into());
         net::get(&self.handle, "/api/jellyfin/discover", |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            s.jellyfin_busy = false;
+            s.server_busy = false;
             match r {
                 Ok(v) => {
-                    s.jellyfin_found = v["servers"].as_array().cloned().unwrap_or_default();
-                    s.jellyfin_note = Some(if s.jellyfin_found.is_empty() { "No servers found. Enter an address below." } else { "Choose a server below." }.into());
+                    s.server_found = v["servers"].as_array().cloned().unwrap_or_default();
+                    s.server_note = Some(if s.server_found.is_empty() { "No servers found. Enter an address below." } else { "Choose a server below." }.into());
                 }
-                Err(_) => s.jellyfin_note = Some("Couldn't search the network. Enter an address below.".into()),
+                Err(_) => s.server_note = Some("Couldn't search the network. Enter an address below.".into()),
             }
         });
     }
 
-    pub fn jellyfin_action(&mut self, action: &'static str) {
-        self.jellyfin_action_for(action, None);
+    pub fn server_action(&mut self, kind: model::ServerKind, action: &'static str) {
+        self.server_action_for(kind, action, None);
     }
 
-    pub fn jellyfin_action_for(&mut self, action: &'static str, key: Option<String>) {
-        if self.jellyfin_busy { return; }
-        self.jellyfin_busy = true;
-        self.jellyfin_check_at = self.clock + 4.0;
-        let body = if action == "password" { serde_json::json!({"address":self.jellyfin_address.text.trim(), "username":self.jellyfin_user.text.trim(), "password":self.jellyfin_password.text}) }
-            else { serde_json::json!({"address":self.jellyfin_address.text.trim(),"key":key}) }.to_string();
-        net::post_then(&self.handle, &format!("/api/jellyfin/{action}"), body, move |s: &mut State, r, tx| {
-            s.jellyfin_busy = false;
-            // Asking whether the code was approved goes on by itself.
+    /// One media-server action, on the active form's fields. A server's own error is shown, never the token, password or address.
+    pub fn server_action_for(&mut self, kind: model::ServerKind, action: &'static str, key: Option<String>) {
+        if self.server_busy { return; }
+        self.server_busy = true;
+        self.server_kind = kind;
+        self.server_check_at = self.clock + 4.0;
+        let body = match action {
+            "password" => serde_json::json!({"address": self.server_address.text.trim(), "username": self.server_user.text.trim(), "password": self.server_password.text}),
+            "connect" => serde_json::json!({"address": self.server_address.text.trim(), "token": self.server_token.text}),
+            _ => serde_json::json!({"address": self.server_address.text.trim(), "key": key}),
+        }.to_string();
+        let path = format!("/api/servers/{}/{action}", kind.origin());
+        net::post_then(&self.handle, &path, body, move |s: &mut State, r, tx| {
+            s.server_busy = false;
+            // Asking whether a code was approved goes on by itself.
             if action != "quick-check" && !r.as_ref().is_ok_and(|v| v["error"].is_null()) { haptics::say(Feel::Refused); }
             match r {
                 Ok(v) if v["error"].is_null() => {
-                    let connected = v["connected"] == true;
+                    let label = kind.label();
                     let waiting = v["code"].is_string();
+                    let connected = v["connected"] == true;
                     let catalog_error = v["catalogError"].as_str().map(str::to_string);
-                    s.jellyfin_status = Some(v);
-                    if action == "quick-cancel" { s.jellyfin_note = None; }
-                    else if waiting { s.jellyfin_note = Some("Approve the code in Jellyfin.".into()); }
-                    else if action == "disconnect" {
-                        s.jellyfin_note = Some("Jellyfin disconnected.".into());
+                    if action == "quick-cancel" || action == "disconnect" {
+                        if s.server_pending.as_ref().is_some_and(|(k, _)| *k == kind) { s.server_pending = None; }
+                    }
+                    if action == "quick-cancel" { s.server_note = None; }
+                    else if waiting {
+                        // A poll's status has no instructions; keep those from the start of this sign-in.
+                        let held = match s.server_pending.take() {
+                            Some((k, mut old)) if k == kind && action == "quick-check" => { if let Some(code) = v["code"].as_str() { old["code"] = serde_json::json!(code); } old }
+                            _ => v,
+                        };
+                        s.server_note = Some(held["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
+                            .unwrap_or_else(|| format!("Approve the code in {label}.")));
+                        s.server_pending = Some((kind, held));
+                    } else if action == "disconnect" {
+                        s.server_note = Some(format!("{label} disconnected."));
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     } else if connected {
-                        s.jellyfin_password = TextEdit::new("").secure();
-                        if matches!(action, "password" | "quick-check") { s.settings_form = None; }
-                        s.jellyfin_note = Some(catalog_error.unwrap_or_else(|| "Jellyfin connected.".into()));
-                        if matches!(action, "password" | "quick-check") { s.set_up_added(ui::setup::Added::Jellyfin, tx); }
+                        s.server_password = TextEdit::new("").secure();
+                        s.server_token = TextEdit::new("").secure();
+                        s.server_pending = None;
+                        if matches!(action, "password" | "quick-check" | "connect") { s.settings_form = None; }
+                        s.server_note = Some(catalog_error.unwrap_or_else(|| format!("{label} connected.")));
+                        if matches!(action, "password" | "quick-check" | "connect") { s.set_up_added(ui::setup::Added::Server(kind), tx); }
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     }
+                    s.load_servers();
+                    if action == "refresh" { s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock()); }
                 }
-                Ok(v) => s.jellyfin_note = Some(v["error"].as_str().unwrap_or("Couldn't connect to Jellyfin.").to_string()),
-                Err(_) => s.jellyfin_note = Some("Couldn't connect to Jellyfin. Check the address and try again.".into()),
+                Ok(v) => s.server_note = Some(v["error"].as_str().unwrap_or("Couldn't connect.").to_string()),
+                Err(_) => s.server_note = Some(format!("Couldn't connect to {}. Check the address and try again.", kind.label())),
+            }
+        });
+    }
+
+    pub fn load_integrations(&mut self) {
+        net::get(&self.handle, "/api/integrations", |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if let Ok(v) = r { s.integrations = Some(v); }
+        });
+    }
+
+    /// One Trakt or Simkl action on the active profile; sign-in codes wait in `integration_pending` until approved.
+    pub fn integration_action(&mut self, service: &'static str, action: &'static str) {
+        if self.integration_busy { return; }
+        self.integration_busy = true;
+        net::post_then(&self.handle, &format!("/api/integrations/{service}/{action}"), "{}".into(), move |s: &mut State, r, _| {
+            s.integration_busy = false;
+            match r {
+                Ok(v) if v["error"].is_null() => match action {
+                    "start" => {
+                        let interval = v["interval"].as_f64().filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(5.0).clamp(1.0, 60.0);
+                        s.integration_poll_at = s.clock + interval;
+                        let mut held = v.clone();
+                        held["service"] = serde_json::json!(service);
+                        s.integration_pending = Some(held);
+                        s.integration_note = None;
+                    }
+                    "poll" if v["state"] == "connected" => {
+                        s.integration_pending = None;
+                        s.integration_note = Some(format!("{} connected.", service_name(service)));
+                        s.load_integrations();
+                    }
+                    "poll" => {
+                        if let (Some(held), Some(code)) = (s.integration_pending.as_mut(), v["code"].as_str()) { held["code"] = serde_json::json!(code); }
+                        let interval = s.integration_pending.as_ref().and_then(|p| p["interval"].as_f64()).unwrap_or(5.0).clamp(1.0, 60.0);
+                        s.integration_poll_at = s.clock + interval;
+                    }
+                    "cancel" => { s.integration_pending = None; s.integration_note = None; }
+                    "disconnect" => {
+                        if s.integration_pending.as_ref().and_then(|p| p["service"].as_str()) == Some(service) { s.integration_pending = None; }
+                        s.integration_note = Some(format!("{} disconnected.", service_name(service)));
+                        s.load_integrations();
+                    }
+                    "sync" => { s.integration_note = Some("Syncing watch history…".into()); s.load_integrations(); }
+                    _ => {}
+                },
+                Ok(v) => s.integration_note = Some(v["error"].as_str().unwrap_or("That didn’t work. Try again.").to_string()),
+                Err(_) => s.integration_note = Some("Couldn’t reach watch history. Try again.".into()),
+            }
+        });
+    }
+
+    pub fn load_mdblist(&mut self) {
+        net::get(&self.handle, "/api/mdblist", |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if let Ok(v) = r { s.mdblist = Some(v); }
+        });
+    }
+
+    /// A list switched on or off on Home: core keeps the choice and the shelves, and Home is asked again.
+    pub fn set_mdblist_row(&mut self, id: i64, on: bool) {
+        if self.mdblist_busy { return; }
+        self.mdblist_busy = true;
+        self.mdblist_note = None;
+        net::post_then(&self.handle, "/api/mdblist/lists", serde_json::json!({"id": id, "on": on}).to_string(), |s, r, _| {
+            s.mdblist_busy = false;
+            s.mdblist_reply(r);
+        });
+    }
+
+    pub fn mdblist_reply(&mut self, r: Result<serde_json::Value, String>) {
+        match r {
+            Ok(v) if v["error"].is_null() => {
+                self.mdblist = Some(v);
+                self.mdblist_note = None;
+                self.load_home(0, self.clock);
+                self.load_home(1, self.clock);
+            }
+            Ok(v) => self.mdblist_note = Some(v["error"].as_str().unwrap_or("MDBList didn’t accept that.").to_string()),
+            Err(_) => self.mdblist_note = Some("MDBList didn’t accept that. Try again.".into()),
+        }
+    }
+
+    pub fn save_mdblist_key(&mut self) {
+        let key = self.mdblist_key_edit.text.trim().to_string();
+        let body = serde_json::json!({ "mdblistKey": &key }).to_string();
+        net::post_then(&self.handle, "/api/settings", body, move |s: &mut State, r, tx| {
+            match r {
+                Ok(_) => {
+                    s.mdblist_key_edit = TextEdit::new("").secure();
+                    s.settings_form = None;
+                    s.account_note = Some(if key.is_empty() { "MDBList key removed." } else { "MDBList key saved." }.into());
+                    s.load_settings_keys();
+                    s.load_mdblist();
+                    s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
+                }
+                Err(e) => s.account_note = Some(format!("Couldn’t save the key ({e})")),
             }
         });
     }
@@ -4215,6 +4360,8 @@ impl State {
                     .then(|| format!("••••{}", v["tmdbKey"]["last4"].as_str().unwrap_or("")));
                 s.omdb_hint = (v["omdbKey"]["set"] == true)
                     .then(|| format!("••••{}", v["omdbKey"]["last4"].as_str().unwrap_or("")));
+                s.mdblist_hint = (v["mdblistKey"]["set"] == true)
+                    .then(|| format!("••••{}", v["mdblistKey"]["last4"].as_str().unwrap_or("")));
                 // Transfer keys this device holds to a connected core that has none (the
                 // accountless hand-off: a key entered for the embedded core reaches your
                 // standalone server). Signed-in cores receive keys as synced records instead,
@@ -5693,7 +5840,8 @@ impl State {
                 self.settings_page = None; self.settings_form = None; self.settings_remove = None;
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
-                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_catalogs(); self.load_debrid(); self.load_found_service(); }
+                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered();
+                self.load_servers(); self.load_integrations(); self.load_mdblist(); self.load_catalogs(); self.load_debrid(); self.load_found_service(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -6384,9 +6532,11 @@ impl State {
     fn tv_edit_for(&mut self, key: &str) -> Option<&mut TextEdit> {
         Some(match key {
             "search" => &mut self.query,
-            "jellyfin-address" => &mut self.jellyfin_address,
-            "jellyfin-user" => &mut self.jellyfin_user,
-            "jellyfin-password" => &mut self.jellyfin_password,
+            "jellyfin-address" | "server-address" => &mut self.server_address,
+            "jellyfin-user" | "server-user" => &mut self.server_user,
+            "jellyfin-password" | "server-password" => &mut self.server_password,
+            "plex-token" => &mut self.server_token,
+            "mdblist-key" => &mut self.mdblist_key_edit,
             "opensubtitles-user" => &mut self.found_service.user,
             "opensubtitles-password" => &mut self.found_service.password,
             "addon-address" => &mut self.addon_edit,
@@ -6412,9 +6562,11 @@ impl State {
     pub fn tv_field_text(&self, key: &str) -> &str {
         match key {
             "search" => &self.query.text,
-            "jellyfin-address" => &self.jellyfin_address.text,
-            "jellyfin-user" => &self.jellyfin_user.text,
-            "jellyfin-password" => &self.jellyfin_password.text,
+            "jellyfin-address" | "server-address" => &self.server_address.text,
+            "jellyfin-user" | "server-user" => &self.server_user.text,
+            "jellyfin-password" | "server-password" => &self.server_password.text,
+            "plex-token" => &self.server_token.text,
+            "mdblist-key" => &self.mdblist_key_edit.text,
             "opensubtitles-user" => &self.found_service.user.text,
             "opensubtitles-password" => &self.found_service.password.text,
             "addon-address" => &self.addon_edit.text,
@@ -7350,7 +7502,7 @@ impl State {
                         let mut eps: Vec<i64> = x.files.iter().filter(|f| f.downloadable).map(|f| f.episode).collect();
                         eps.sort_unstable();
                         eps.dedup();
-                        let rank = if x.origin == "playlist" || x.id.starts_with("pl:") { 3 } else { match x.origin.as_str() { "server" => 2, "jellyfin" => 1, _ => 0 } };
+                        let rank = if x.origin == "playlist" || x.id.starts_with("pl:") { 3 } else { match x.origin.as_str() { "server" => 2, "jellyfin" | "emby" | "silo" | "plex" => 1, _ => 0 } };
                         let key = (eps.len(), x.resolution, rank);
                         if best.as_ref().map_or(true, |(_, k)| key > *k) { best = Some((x, key)); }
                     }
@@ -10010,12 +10162,26 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.focus_when_shown("pause", true);
         }
     }
-    if s.dest == Dest::Settings && !s.jellyfin_busy && now >= s.jellyfin_check_at
-        && s.jellyfin_status.as_ref().is_some_and(|v| v["code"].is_string()) {
-        s.jellyfin_action("quick-check");
+    // A Quick Connect code is asked about while its form is open; a watch-history code on its interval, never faster.
+    let mut quick = None;
+    if let Some((kind, v)) = s.server_pending.as_ref() {
+        let waiting = v["code"].is_string();
+        let shown = s.dest == Dest::Settings || matches!(s.setup, Some(ui::setup::Step::Server(k2)) if k2 == *kind);
+        if waiting && shown { quick = Some(*kind); }
     }
-    if s.dest == Dest::Settings && s.jellyfin_status.as_ref().is_some_and(|v| v["code"].is_string()) {
+    if !s.server_busy && now >= s.server_check_at {
+        if let Some(kind) = quick { s.server_action_for(kind, "quick-check", None); }
+    }
+    if s.dest == Dest::Settings && s.server_pending.as_ref().is_some_and(|(_, v)| v["code"].is_string()) {
         tx.wake_after(std::time::Duration::from_secs(4));
+    }
+    let pending_service = s.dest == Dest::Settings && !s.integration_busy && s.integration_pending.as_ref().is_some_and(|p| p["code"].is_string());
+    if pending_service {
+        if now >= s.integration_poll_at {
+            let service = if s.integration_pending.as_ref().and_then(|p| p["service"].as_str()) == Some("simkl") { "simkl" } else { "trakt" };
+            s.integration_action(service, "poll");
+        }
+        tx.wake_after(std::time::Duration::from_secs_f64((s.integration_poll_at - now).max(1.0).min(60.0)));
     }
     s.images.prune(now);
     s.images.reconcile_visible(&s.handle);
@@ -12142,8 +12308,11 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
         addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false, ext: Default::default(),
-        jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
-        jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
+        servers: None, server_kind: model::ServerKind::Jellyfin, server_address: TextEdit::new(""), server_user: TextEdit::new(""),
+        server_password: TextEdit::new("").secure(), server_token: TextEdit::new("").secure(), server_pending: None,
+        server_found: Vec::new(), server_note: None, server_busy: false, server_check_at: 0.0,
+        integrations: None, integration_pending: None, integration_note: None, integration_busy: false, integration_poll_at: 0.0,
+        mdblist: None, mdblist_key_edit: TextEdit::new("").secure(), mdblist_hint: None, mdblist_busy: false, mdblist_note: None, introdb_on: true,
         account_note: None, found_service: found_subs::Service::new(), manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
         search_due: None, search_waits: 0,

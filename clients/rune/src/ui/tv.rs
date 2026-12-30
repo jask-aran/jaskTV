@@ -223,6 +223,15 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
         "jellyfin-address" => "http://server:8096",
         "jellyfin-user" => "Jellyfin username",
         "jellyfin-password" => "Jellyfin password",
+        "server-address" => match s.server_kind {
+            crate::model::ServerKind::Silo => "https://silo.example",
+            crate::model::ServerKind::Plex => "http://server:32400",
+            _ => "http://server:8096",
+        },
+        "server-user" => if s.server_kind == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" },
+        "server-password" => if s.server_kind == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" },
+        "plex-token" => "Plex token",
+        "mdblist-key" => "Paste your MDBList key",
         "opensubtitles-user" => "OpenSubtitles username",
         "opensubtitles-password" => "OpenSubtitles password",
         "addon-address" => "https://…/manifest.json",
@@ -251,7 +260,8 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
 
 /// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
 pub(super) fn secure_field(key: &str) -> bool {
-    matches!(key, "jellyfin-password" | "opensubtitles-password" | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
+    matches!(key, "jellyfin-password" | "server-password" | "plex-token" | "mdblist-key" | "opensubtitles-password"
+        | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code")
 }
 
 /// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`
@@ -297,9 +307,11 @@ fn key_button(id: String, caption: &str, wide: f32, size: f32, prominent: bool) 
 fn system_field(s: &State, hint: &str) -> El {
     let (edit, pick): (&rune::TextEdit, fn(&mut State) -> &mut rune::TextEdit) = match s.tv_field_key {
         "profile-name" => (s.profile_edit.as_ref().map_or(&s.query, |e| &e.name), |s: &mut State| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query }),
-        "jellyfin-address" => (&s.jellyfin_address, |s: &mut State| &mut s.jellyfin_address),
-        "jellyfin-user" => (&s.jellyfin_user, |s: &mut State| &mut s.jellyfin_user),
-        "jellyfin-password" => (&s.jellyfin_password, |s: &mut State| &mut s.jellyfin_password),
+        "jellyfin-address" | "server-address" => (&s.server_address, |s: &mut State| &mut s.server_address),
+        "jellyfin-user" | "server-user" => (&s.server_user, |s: &mut State| &mut s.server_user),
+        "jellyfin-password" | "server-password" => (&s.server_password, |s: &mut State| &mut s.server_password),
+        "plex-token" => (&s.server_token, |s: &mut State| &mut s.server_token),
+        "mdblist-key" => (&s.mdblist_key_edit, |s: &mut State| &mut s.mdblist_key_edit),
         "opensubtitles-user" => (&s.found_service.user, |s: &mut State| &mut s.found_service.user),
         "opensubtitles-password" => (&s.found_service.password, |s: &mut State| &mut s.found_service.password),
         "addon-address" => (&s.addon_edit, |s: &mut State| &mut s.addon_edit),
