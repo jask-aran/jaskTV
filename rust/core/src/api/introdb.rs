@@ -19,11 +19,13 @@ const MOST: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 1500 });
 const CONNECT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
 /// How long a failed lookup is remembered in memory, so a playing title isn't asked again on every poll.
-const HOLD: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(180) };
+const HOLD: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(180) };
 /// 404 means IntroDB has nothing for this title; held longer than a passing failure, still only in memory.
-const MISSING: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(6 * 3600) };
+const MISSING: Duration = if cfg!(test) { Duration::from_millis(900) } else { Duration::from_secs(6 * 3600) };
 /// The longest Retry-After we'll honour, in seconds (a day).
 const RETRY_MOST: u64 = 86_400;
+/// Active failure holds kept in memory at once.
+const HOLDS_MOST: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -83,12 +85,32 @@ fn held(path: &Path) -> bool {
     }
 }
 
+fn keep_hold(map: &mut HashMap<PathBuf, Instant>, path: &Path, until: Instant, now: Instant) {
+    if map.len() >= HOLDS_MOST { map.retain(|_, until| *until > now); }
+    while map.len() >= HOLDS_MOST {
+        let Some(oldest) = map.iter().min_by_key(|(_, until)| **until).map(|(path, _)| path.to_path_buf()) else { break };
+        map.remove(&oldest);
+    }
+    map.insert(path.to_path_buf(), until);
+}
+
 fn hold(path: &Path, wait: Duration) {
     let now = Instant::now();
     let until = now.checked_add(wait).unwrap_or(now);
     let mut map = holds().lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 256 { map.retain(|_, until| *until > now); }
-    map.insert(path.to_path_buf(), until);
+    keep_hold(&mut map, path, until, now);
+}
+
+/// The running request for a path, or a new one when none is running and no hold landed after the caller's first check.
+fn join(path: &Path) -> Option<(Arc<Running>, bool)> {
+    let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = map.get(path) {
+        return Some((f.clone(), false));
+    }
+    if held(path) { return None; }
+    let f = Arc::new(Running { started: Instant::now(), done: Mutex::new(None), ready: Condvar::new() });
+    map.insert(path.to_path_buf(), f.clone());
+    Some((f, true))
 }
 
 /// IntroDB's `/segments` `intro` in milliseconds, returned as seconds for players. None for a missing, backwards or
@@ -174,6 +196,7 @@ fn fetch(http: &ureq::Agent, base: &str, imdb: &str, show: bool, season: Option<
 }
 
 fn run_lookup(http: ureq::Agent, path: PathBuf, imdb: String, base: String, show: bool, season: Option<i64>, episode: Option<i64>) -> Option<[f64; 2]> {
+    if held(&path) { return None; }
     if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
     match fetch(&http, &base, &imdb, show, season, episode) {
         Fetched::Answer(answer) => {
@@ -215,16 +238,7 @@ impl Api {
         let path = self.cache_path(imdb, season, episode);
         if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
         if held(&path) { return None; }
-        let (flight, leader) = {
-            let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(f) = map.get(&path) {
-                (f.clone(), false)
-            } else {
-                let f = Arc::new(Running { started: Instant::now(), done: Mutex::new(None), ready: Condvar::new() });
-                map.insert(path.clone(), f.clone());
-                (f, true)
-            }
-        };
+        let Some((flight, leader)) = join(&path) else { return None };
         if leader {
             let (worker_path, worker_flight, worker_imdb, worker_base) = (path.clone(), flight.clone(), imdb.to_string(), base.to_string());
             let spawned = std::thread::Builder::new().name("jasktv-introdb".into()).spawn(move || {
@@ -280,7 +294,7 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -424,22 +438,25 @@ mod tests {
             (500, r#"{"error":"boom"}"#),
             (200, r#"{"intro":null,"recap":null,"outro":null,"post_credits":null}"#),
         ], Duration::ZERO);
-        // 404: held in memory, then tried again after the longer missing hold; never on disk.
+        // 404: held past the short failure hold, retried only after the longer missing hold; never on disk.
         assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
         assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 1, "a 404 is held, not asked again at once");
         assert!(!api.cache_path("tt1111111", 0, 0).exists(), "a failure is not kept on disk");
-        std::thread::sleep(MISSING + Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 1, "a 404 outlasts the short failure hold");
+        std::thread::sleep(Duration::from_millis(750));
         assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 2, "after the 404 hold it is tried again");
         assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 2, "and held again after the second 404");
-        // 500: held for the shorter failure time, then tried again; never on disk.
+        // 500: held for the short failure time, then tried again; never on disk.
         assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
         assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 3, "a 500 is held, not asked again at once");
         assert!(!api.cache_path("tt2222222", 0, 0).exists(), "a failure is not kept on disk");
-        std::thread::sleep(HOLD + Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(400));
         assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 4, "after the failure hold it is tried again");
         assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
@@ -467,7 +484,10 @@ mod tests {
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
         assert_eq!(count(&asked), 1, "Retry-After is honoured");
         assert!(!api.cache_path("tt1234567", 1, 2).exists(), "a rate limit is not kept on disk");
-        std::thread::sleep(Duration::from_millis(1100));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
+        assert_eq!(count(&asked), 1, "still held past the short failure hold, until Retry-After");
+        std::thread::sleep(Duration::from_millis(800));
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
         assert_eq!(count(&asked), 2, "after Retry-After it asks again");
         drop(api);
@@ -490,11 +510,11 @@ mod tests {
         assert_eq!(count(&asked), 1, "a nonsense answer is not kept as good");
         assert!(!api.cache_path("tt1234567", 1, 2).exists());
         // The failure hold is only for a short time; after it, the next answer is read.
-        std::thread::sleep(HOLD + Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(400));
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
         assert_eq!(count(&asked), 2, "an oversized answer is not kept as good");
         assert!(!api.cache_path("tt1234567", 1, 2).exists());
-        std::thread::sleep(HOLD + Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(400));
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
         assert_eq!(count(&asked), 3);
         drop(api);
@@ -610,6 +630,42 @@ mod tests {
         assert!(!api.cache_path("tt1234567", 1, 2).exists());
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hold_recorded_between_the_first_check_and_the_lock_stops_the_next_request() {
+        let (api, dir) = looker("hold-race");
+        let (base, asked) = pretend(&[(200, payload())], Duration::ZERO);
+        let path = api.cache_path("tt1234567", 1, 2);
+        // A worker has just recorded its hold and removed its flight; B passed its first `held` check before that.
+        hold(&path, Duration::from_secs(60));
+        assert!(join(&path).is_none(), "the locked recheck sees the hold and reserves nothing");
+        assert!(!running().lock().unwrap().contains_key(&path));
+        let http = ureq::Agent::clone(agent());
+        assert_eq!(run_lookup(http, path.clone(), "tt1234567".to_string(), base, true, Some(1), Some(2)), None);
+        assert_eq!(count(&asked), 0, "a worker entering after the hold checks it before fetching");
+        holds().lock().unwrap().remove(&path);
+        drop(api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn holds_keep_at_most_256_entries_and_evict_the_earliest() {
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..256u64 {
+            let path = PathBuf::from(format!("/holds/{i}"));
+            let until = now.checked_add(Duration::from_secs(100 + i)).unwrap();
+            keep_hold(&mut map, &path, until, now);
+        }
+        assert_eq!(map.len(), 256);
+        let earliest = map.iter().min_by_key(|(_, until)| **until).map(|(path, _)| path.to_path_buf()).unwrap();
+        let newest = PathBuf::from("/holds/257");
+        let until = now.checked_add(Duration::from_secs(500)).unwrap();
+        keep_hold(&mut map, &newest, until, now);
+        assert_eq!(map.len(), 256, "the 257th hold replaces one instead of growing the map");
+        assert!(map.contains_key(&newest));
+        assert!(!map.contains_key(&earliest), "the earliest expiry was evicted");
     }
 
     #[test]
