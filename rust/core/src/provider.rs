@@ -266,6 +266,11 @@ impl Provider {
     }
 
     #[cfg(test)]
+    pub(crate) fn vod_checks(&self) -> usize {
+        self.vod_checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn put_list_for_test(&self, key: &str, fetched_at: i64, bytes: u64, items: usize) {
         self.state.lock().unwrap().insert(
             key.into(),
@@ -2112,19 +2117,20 @@ mod tests {
         let p = Provider::new(dir.join("provider"), link, true);
         let seen = p.vod_version();
         let at = Instant::now();
-        assert_eq!(p.wait_vod(seen, Duration::from_millis(300)), seen);
-        assert!(at.elapsed() >= Duration::from_millis(250), "the wait ended early");
-        assert_eq!(p.vod_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet wait checked more than once");
+        assert_eq!(p.wait_vod(seen, Duration::from_millis(1200)), seen);
+        assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
+        assert_eq!(p.vod_checks(), 1, "a quiet wait checked more than once");
         let other = p.clone();
-        let stopper = std::thread::spawn(move || {
+        let mover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             other.vod_moved();
         });
         let at = Instant::now();
         let now = p.wait_vod(seen, Duration::from_secs(5));
+        let elapsed = at.elapsed();
+        mover.join().unwrap();
         assert_eq!(now, seen + 1, "the wait woke on the change");
-        assert!(at.elapsed() < Duration::from_secs(1), "the move took too long to wake the wait");
-        stopper.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "the move took {elapsed:?} to wake the wait");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

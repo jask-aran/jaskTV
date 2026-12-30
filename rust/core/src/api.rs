@@ -868,6 +868,18 @@ enum IdleShow {
     Busy,
 }
 
+/// Rests the catalogue loop until the VOD lists move past `seen` or `wait` ends, returning the version then.
+fn wait_for_vod(provider: &crate::provider::Provider, seen: u64, wait: Duration) -> u64 {
+    let end = Instant::now() + wait;
+    let mut now = seen;
+    while now == seen {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() { break; }
+        now = provider.wait_vod(now, left);
+    }
+    now
+}
+
 impl Api {
     pub fn new(dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
@@ -1027,13 +1039,7 @@ impl Api {
             }
             // Films that have just come are what someone waits for: a first playlist's most of all. Sleep until
             // the lists move (or ten seconds pass) rather than looking twice a second.
-            let end = Instant::now() + Duration::from_secs(10);
-            let mut now = seen;
-            while now == seen {
-                let left = end.saturating_duration_since(Instant::now());
-                if left.is_zero() { break; }
-                now = core.provider.wait_vod(now, left);
-            }
+            let _ = wait_for_vod(&core.provider, seen, Duration::from_secs(10));
         }
     }
 
@@ -6819,6 +6825,38 @@ mod playback_tests {
         let started = Instant::now();
         assert_eq!(api.redirected(&format!("{address}?again"), None), format!("{address}?again"));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod catalogue_wait_tests {
+    use super::*;
+
+    #[test]
+    fn the_catalogue_loop_rests_until_the_vod_lists_move() {
+        let dir = std::env::temp_dir().join(format!("jasktv-catalogue-wait-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let p = crate::provider::Provider::new(dir.join("provider"), link, true);
+        let seen = p.vod_version();
+        let at = Instant::now();
+        assert_eq!(wait_for_vod(&p, seen, Duration::from_millis(1200)), seen);
+        assert!(at.elapsed() >= Duration::from_millis(1100), "the loop's wait ended early");
+        let checks = p.vod_checks();
+        assert_eq!(checks, 1, "the loop's quiet wait checked {checks} times, not once");
+        let other = p.clone();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            other.vod_moved_for_test();
+        });
+        let at = Instant::now();
+        let now = wait_for_vod(&p, seen, Duration::from_secs(10));
+        let elapsed = at.elapsed();
+        mover.join().unwrap();
+        assert_eq!(now, seen + 1, "the loop's wait woke on the moved lists");
+        assert!(elapsed < Duration::from_millis(200), "the move took {elapsed:?} to wake the catalogue loop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
