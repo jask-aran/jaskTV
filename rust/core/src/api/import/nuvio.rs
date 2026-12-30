@@ -280,7 +280,7 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
                 Slot::New(name.clone())
             } else if here.len() + made.len() < MOST_PROFILES {
                 made.push((key.clone(), name.clone()));
-                Slot::New(name)
+                Slot::New(name.clone())
             } else {
                 Slot::Full
             })
