@@ -4,10 +4,11 @@
 //! no AHB hand-off and no per-frame Rune present (the `overlay()` mode in backend.rs). It is the
 //! sole Android decoder on phones and TVs; there is no engine switch or fallback.
 //!
-//! Plumbing: this struct is the `Backend` the screens already talk to. Opening posts to the
-//! Android main thread (ExoPlayer is main-thread only) through the JNI statics in android.rs;
-//! state comes back as a cached pipe-separated snapshot line the host republishes from its
-//! player listener (see `Snapshot`), so UI-thread reads are cheap volatile-string parses.
+//! Plumbing: this struct is the `Backend` the screens already talk to. Each pane slot (0..4) has
+//! its own Kotlin ExoHost and generation; opening posts to the Android main thread (ExoPlayer is
+//! main-thread only) through the JNI statics in android.rs; state comes back as a cached
+//! pipe-separated snapshot line the host republishes from its player listener (see `Snapshot`),
+//! so UI-thread reads are cheap volatile-string parses.
 //! Pictures never enter Rune: `surface()` returns a dummy `NativeSurface` that is never pushed
 //! to, and the player screen skips its `native_surface` quad in overlay mode (ui.rs), keeping
 //! its root transparent so the SurfaceView shows through. Subtitles are drawn by
@@ -29,7 +30,7 @@
 //!   retry detection works unchanged.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rune::{NativeSurface, Waker};
@@ -41,28 +42,90 @@ use crate::subs::{self, Cue, How, Subtitles};
 /// the server's /api/direct redirect target accepts the default).
 use crate::remote::USER_AGENT;
 
-/// One open at a time process-wide, generation-fenced: every `open_after` takes the next
-/// generation and the Kotlin host ignores close/play commands from older ones. This makes the
-/// poll recovery path (`p.video = Some(backend::open(..))`, whose right-hand side runs before
-/// the old backend drops) safe: the new open lands first, the stale close is then ignored.
+/// Pane slots on Android: one Kotlin ExoHost per lane, matching `JaskActivity.EXO_SLOTS`.
+const SLOTS: usize = backend::LANES as usize;
+
+/// One generation counter for every slot: a generation is never reused, so a snapshot or subtitle line
+/// from another slot (or an older opener on the same slot) can never match. Each `Exo` carries its slot.
 static NEXT_GEN: AtomicI32 = AtomicI32::new(1);
-/// The generation currently open, for `pause_now` (app stopped). 0 = exo never opened.
-static CURRENT_GEN: AtomicI32 = AtomicI32::new(0);
-/// The item the app stopped under, which frame-rate matching must then not start.
-static STOPPED_GEN: AtomicI32 = AtomicI32::new(0);
+/// The item the app stopped under, per slot, which frame-rate matching must then not start.
+static STOPPED_GENS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
 /// Frame rates found so far, by address, so opening one again changes the display at once.
 static KNOWN_RATES: Mutex<Vec<(String, f32)>> = Mutex::new(Vec::new());
 
-/// Pauses whatever exo is playing (the app stopped: home, screen off, PiP closed). No-op when
-/// exo was never opened. Called from outside.rs `gone`.
+/// Per-slot opener and subtitle state. `generation` is the slot's latest open (0 = none), so a snapshot or subtitle
+/// line from a closed or superseded opener is ignored and the text belongs to one pane only. `redraw` wakes that
+/// pane's app.
+struct SlotSubs {
+    generation: i32,
+    script: Option<Arc<subs::Script>>,
+    cues: Vec<Cue>,
+    redraw: Option<Waker>,
+}
+
+impl SlotSubs {
+    const EMPTY: SlotSubs = SlotSubs { generation: 0, script: None, cues: Vec::new(), redraw: None };
+}
+
+static SUBS: Mutex<[SlotSubs; SLOTS]> = Mutex::new([const { SlotSubs::EMPTY }; SLOTS]);
+
+fn lock_subs() -> MutexGuard<'static, [SlotSubs; SLOTS]> { SUBS.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Registers `generation` as the slot's latest opener and its waker, dropping any old opener's subtitle state. Returns
+/// whether the slot was free and whether no other slot was open, checked under one lock so two first opens cannot
+/// both look fresh.
+fn open_slot(slot: u8, generation: i32, redraw: Option<Waker>) -> (bool, bool) {
+    let mut subs = lock_subs();
+    let Some(s) = subs.get_mut(usize::from(slot)) else { return (false, false); };
+    let fresh = s.generation == 0;
+    let sole = subs.iter().enumerate().all(|(i, s)| i == usize::from(slot) || s.generation == 0);
+    *s = SlotSubs { generation, script: None, cues: Vec::new(), redraw };
+    (fresh, sole)
+}
+
+/// Clears the slot when `generation` is still its latest opener; returns whether no slot has an opener left, calling
+/// `on_last` while the state is still locked so a new pane cannot open between the check and the host being told.
+fn release_slot(slot: u8, generation: i32, on_last: impl FnOnce()) -> Option<bool> {
+    let mut subs = lock_subs();
+    let s = subs.get_mut(usize::from(slot))?;
+    if s.generation != generation { return None; }
+    *s = SlotSubs::EMPTY;
+    let none = subs.iter().all(|s| s.generation == 0);
+    if none { on_last(); }
+    Some(none)
+}
+
+/// Whether `slot` is the only slot with an open generation: display rate matching only runs then.
+fn sole_open(slot: u8) -> bool {
+    let subs = lock_subs();
+    subs.iter().enumerate().all(|(i, s)| i == usize::from(slot) || s.generation == 0)
+}
+
+/// A snapshot line read from `slot`, parsed only while `slot`'s opener is still `generation`: a line from another
+/// slot or another opener reads as the waiting default.
+fn snapshot_for(slot: u8, generation: i32, line: &str) -> Snapshot {
+    let current = {
+        let subs = lock_subs();
+        generation != 0 && subs.get(usize::from(slot)).is_some_and(|s| s.generation == generation)
+    };
+    if !current { return Snapshot::default(); }
+    Snapshot::parse(line, generation)
+}
+
+/// Pauses every slot's open pane (the app stopped: home, screen off, PiP closed). No-op when no slot has an opener.
+/// Called from outside.rs `gone`.
 pub(crate) fn pause_now() {
-    let generation = CURRENT_GEN.load(Ordering::Acquire);
-    if generation != 0 {
-        STOPPED_GEN.store(generation, Ordering::Release);
-        crate::android::exo_set_playing(generation, false);
-        // It may be ended from here on, so keep what it has of the film now.
-        std::thread::spawn(crate::film::keep_all);
+    let gens: Vec<(u8, i32)> = {
+        let subs = lock_subs();
+        subs.iter().enumerate().filter_map(|(i, s)| (s.generation != 0).then_some((i as u8, s.generation))).collect()
+    };
+    if gens.is_empty() { return; }
+    for (slot, generation) in gens {
+        STOPPED_GENS[usize::from(slot)].store(generation, Ordering::Release);
+        crate::android::exo_set_playing_slot(slot, generation, false);
     }
+    // It may be ended from here on, so keep what it has of the film now.
+    std::thread::spawn(crate::film::keep_all);
 }
 
 /// A seek target clamped for the checkpoint and the host seek (seconds): finite, never negative.
@@ -236,7 +299,7 @@ impl Snapshot {
     fn fps(&self) -> f64 { self.fps_milli as f64 / 1000.0 }
 }
 
-/// One row of the host's track list (wire format in android.rs `exo_tracks`): Media3 group and
+/// One row of the host's track list (wire format in android.rs `exo_tracks_slot`): Media3 group and
 /// in-group indices plus the UI row. Opacity to the screens: the flat position in the full list
 /// is the `Track.index` they hand back to `select_audio`/`select_subtitle` (same convention as
 /// mpv's track-list ids).
@@ -302,9 +365,6 @@ fn taken(status: i32) -> bool { u16::try_from(status).is_ok_and(jasktv_core::cod
 
 /// The styles of the ASS tracks met lately, by their numbers in Subtitles.kt.
 static SCRIPTS: Mutex<Vec<(i32, Arc<subs::Script>)>> = Mutex::new(Vec::new());
-/// The text subtitles that are up, of which opener, and what draws them when they change.
-static SHOWN: Mutex<(i32, Option<Arc<subs::Script>>, Vec<Cue>)> = Mutex::new((0, None, Vec::new()));
-static REDRAW: Mutex<Option<Waker>> = Mutex::new(None);
 
 pub(crate) fn subtitle_script(id: i32, head: &str) {
     let mut all = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,19 +382,36 @@ pub(crate) fn subtitles_shown(generation: i32, at: f64, lines: &str) {
         if id != 0 && script.is_none() { script = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == id).map(|s| s.1.clone()); }
         cues.push(Cue { from: at, to: f64::INFINITY, event: event.to_string() });
     }
-    {
-        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        // The same line may come again with a later time. It is the same line.
-        if shown.0 == generation && shown.1 == script && shown.2.iter().map(|c| &c.event).eq(cues.iter().map(|c: &Cue| &c.event)) { return; }
-        *shown = (generation, script, cues);
+    if generation == 0 {
+        // Muting the chosen pane clears the text everywhere; each open pane is woken to repaint. The open generations
+        // stay, so snapshots keep coming while no subtitle is up.
+        let wake: Vec<Waker> = {
+            let mut subs = lock_subs();
+            for s in subs.iter_mut() { s.script = None; s.cues.clear(); }
+            subs.iter().filter_map(|s| s.redraw.clone()).collect()
+        };
+        for w in wake { w(); }
+        return;
     }
-    let redraw = REDRAW.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(w) = redraw { w(); }
+    let wake = {
+        let mut subs = lock_subs();
+        // Only the slot whose current opener is `generation` may show text; a stale pane's line is ignored.
+        let Some(slot) = subs.iter().position(|s| s.generation == generation) else { return; };
+        let up = &mut subs[slot];
+        // The same line may come again with a later time. It is the same line.
+        if up.script == script && up.cues.iter().map(|c| &c.event).eq(cues.iter().map(|c: &Cue| &c.event)) { return; }
+        up.script = script;
+        up.cues = cues;
+        up.redraw.clone()
+    };
+    if let Some(w) = wake { w(); }
 }
 
 pub struct Exo {
     /// Never pushed to (the picture lives in the host's SurfaceView); kept for the trait.
     surface: NativeSurface,
+    /// Pane slot (0..`backend::LANES`): the Kotlin ExoHost, SurfaceView and subtitle state this player owns.
+    slot: u8,
     generation: i32,
     start: f64,
     opened_at: Instant,
@@ -343,8 +420,9 @@ pub struct Exo {
     came: Mutex<(i64, Instant)>,
     closed: Arc<AtomicBool>,
     want_playing: Arc<AtomicBool>,
-    #[allow(dead_code)] // kept in step with mpv's volume atomic (the host applies it at open)
+    /// This pane's volume, and whether it is the chosen (audible) pane. Only the chosen pane asks for audio focus.
     volume: Arc<AtomicU32>,
+    audible: Arc<AtomicBool>,
     /// The display is being matched to the file: black with the loading ring, nothing playing that can be seen or heard.
     matching: Arc<AtomicBool>,
     /// Where playback starts once it is (`f64` bits): the opening position, or wherever was sought to meanwhile.
@@ -370,16 +448,19 @@ pub struct Exo {
 }
 
 impl Exo {
-    /// Android plays one at a time so far: every lane is the first.
-    pub fn open_after_lane(_lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
-        Exo::open_after(url, start, waker, prefs, delay)
-    }
-
-    pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
+    /// Opens in pane slot `lane` (0..`backend::LANES`): each slot has its own Kotlin ExoHost, SurfaceView and
+    /// generation fence. Generations never repeat across slots, so snapshots and subtitles cannot cross panes.
+    pub fn open_after_lane(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Exo {
+        let lane = lane.min(backend::LANES - 1);
         let generation = NEXT_GEN.fetch_add(1, Ordering::AcqRel);
-        CURRENT_GEN.store(generation, Ordering::Release);
+        let (fresh, sole) = open_slot(lane, generation, waker.clone());
+        // A plain single open starts filling the frame again; a retry or a pane joining others keeps the bounds it had.
+        if lane == 0 && fresh && sole { crate::android::exo_reset_bounds(lane); }
+        // Lane 0 is the single player or the first pane, so it starts audible; extra lanes wait for `set_audible`.
+        let sound = Arc::new(AtomicBool::new(lane == 0));
         let me = Exo {
             surface: NativeSurface::new(),
+            slot: lane,
             generation,
             start,
             opened_at: Instant::now() + delay,
@@ -388,8 +469,9 @@ impl Exo {
             closed: Arc::new(AtomicBool::new(false)),
             want_playing: Arc::new(AtomicBool::new(true)),
             volume: Arc::new(AtomicU32::new(prefs.volume.to_bits())),
-            // Only a TV changes its display's rate (JaskActivity.matchFrameRate).
-            matching: Arc::new(AtomicBool::new(prefs.match_frame_rate && crate::ui::tv_layout())),
+            audible: sound.clone(),
+            // Only a TV with one pane changes its display's rate (JaskActivity.matchFrameRate).
+            matching: Arc::new(AtomicBool::new(prefs.match_frame_rate && crate::ui::tv_layout() && sole)),
             begin_at: Arc::new(AtomicU64::new(start.to_bits())),
             early: Arc::default(),
             snap_cache: Mutex::new((Instant::now() - Duration::from_secs(1), Arc::new(Snapshot::default()))),
@@ -403,10 +485,9 @@ impl Exo {
             begin_with: AtomicI32::new(i32::from(prefs.subtitles)),
             memory: (prefs.film_memory(false), prefs.film_memory(true)),
         };
-        *REDRAW.lock().unwrap_or_else(|e| e.into_inner()) = waker.clone();
         let (film, memory, live) = (me.film.clone(), me.memory, me.live.clone());
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
-        let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
+        let (volume, audible, matching, begin_at) = (me.volume.clone(), me.audible.clone(), me.matching.clone(), me.begin_at.clone());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
         let subs_mode = i32::from(prefs.subtitles);
         let fill = prefs.fill;
@@ -446,26 +527,32 @@ impl Exo {
                 if !ready && store.unanswered() { return give_up("5XX: open timed out".into()); }
                 if ready { pieces = Some(Arc::downgrade(&store)); }
             }
-            let opened = crate::android::exo_open(
-                generation, &address, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
-                is_live, audio_lang, subs_mode, "", fill,
+            let opened = crate::android::exo_open_slot(
+                lane, generation, &address, USER_AGENT, (start.max(0.0) * 1000.0) as i64,
+                is_live, audio_lang, subs_mode, "", fill, audible.load(Ordering::Acquire),
+                f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0),
             );
             match opened {
                 Ok(()) => {
-                    crate::android::exo_set_volume(generation, f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
+                    crate::android::exo_set_audible(lane, generation, audible.load(Ordering::Acquire), f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
                     // A pause issued while the probe/open was in flight (UI toggle, `pause_now`
                     // on backgrounding) predates the host's playWhenReady=true: replay the stored
                     // intent (true on a fresh open) so it is honored rather than discarded.
                     // While the display is matched it only loads.
                     let held = matching.load(Ordering::Acquire);
                     // Nor when the app was left meanwhile: the host dropped that pause, not knowing this stream yet.
-                    let left = STOPPED_GEN.load(Ordering::Acquire) == generation;
-                    crate::android::exo_set_playing(generation, want.load(Ordering::Acquire) && !held && !left);
+                    let left = STOPPED_GENS[usize::from(lane)].load(Ordering::Acquire) == generation;
+                    crate::android::exo_set_playing_slot(lane, generation, want.load(Ordering::Acquire) && !held && !left);
                     if held {
-                        match_frame_rate(&Matching { generation, url: &url, live: is_live, pieces, closed: &closed, want: &want, volume: &volume, begin_at: &begin_at });
+                        if sole_open(lane) {
+                            match_frame_rate(&Matching { slot: lane, generation, url: &url, live: is_live, pieces, closed: &closed, want: &want, volume: &volume, audible: &audible, begin_at: &begin_at });
+                        }
                         matching.store(false, Ordering::Release);
-                        if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) && STOPPED_GEN.load(Ordering::Acquire) != generation {
-                            crate::android::exo_set_playing(generation, true);
+                        if !closed.load(Ordering::Acquire) && want.load(Ordering::Acquire) && STOPPED_GENS[usize::from(lane)].load(Ordering::Acquire) != generation {
+                            crate::android::exo_set_playing_slot(lane, generation, true);
+                        }
+                        if !closed.load(Ordering::Acquire) {
+                            crate::android::exo_set_audible(lane, generation, audible.load(Ordering::Acquire), f32::from_bits(volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
                         }
                     }
                 }
@@ -504,7 +591,8 @@ impl Exo {
             let (at, s) = &*self.snap_cache.lock().unwrap();
             if at.elapsed() < Duration::from_millis(100) { return s.clone(); }
         }
-        let s = Snapshot::parse(&crate::android::exo_snapshot(), self.generation);
+        let line = crate::android::exo_snapshot_slot(self.slot);
+        let s = snapshot_for(self.slot, self.generation, &line);
         {
             let mut came = self.came.lock().unwrap();
             let now = if s.live { s.bytes_loaded } else { -1 };
@@ -542,7 +630,7 @@ impl Exo {
             let (at, rows) = &*self.tracks_cache.lock().unwrap();
             if at.elapsed() < Duration::from_secs(1) { return rows.clone(); }
         }
-        let rows: Arc<[TrackRow]> = Arc::from(parse_tracks(&crate::android::exo_tracks()));
+        let rows: Arc<[TrackRow]> = Arc::from(parse_tracks(&crate::android::exo_tracks_slot(self.slot)));
         *self.tracks_cache.lock().unwrap() = (Instant::now(), rows.clone());
         rows
     }
@@ -573,20 +661,23 @@ impl Exo {
 impl Drop for Exo {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
-        // Generation-fenced in the host: a newer open that already landed wins over this close.
-        crate::android::exo_close(self.generation);
+        // Generation- and slot-fenced in the host: a newer open that already landed wins over this close.
+        crate::android::exo_close_slot(self.slot, self.generation);
         self.film.lock().unwrap().0 = None;
         *self.live.lock().unwrap() = None;
+        let _ = STOPPED_GENS[usize::from(self.slot)].compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
+        // Only the slot's latest opener clears its subtitles and, when the last pane goes, every pane's bounds.
+        let _ = release_slot(self.slot, self.generation, crate::android::exo_close_all);
         crate::android::drop_films();
     }
 }
 
 /// What `match_frame_rate` needs of the item being opened.
 struct Matching<'a> {
-    generation: i32, url: &'a str, live: bool,
+    slot: u8, generation: i32, url: &'a str, live: bool,
     /// A live stream's own pieces, as they come.
     pieces: Option<std::sync::Weak<crate::live_store::LiveStore>>,
-    closed: &'a AtomicBool, want: &'a AtomicBool, volume: &'a AtomicU32, begin_at: &'a AtomicU64,
+    closed: &'a AtomicBool, want: &'a AtomicBool, volume: &'a AtomicU32, audible: &'a AtomicBool, begin_at: &'a AtomicU64,
 }
 
 /// Frame-rate matching on a TV ("Match frame rate"): gives the display a rate that suits the file before any of it is
@@ -602,9 +693,10 @@ fn match_frame_rate(m: &Matching) {
     let fps = known.or_else(|| {
         let mut ready = 0;
         loop {
-            if m.closed.load(Ordering::Acquire) { return None; }
+            if m.closed.load(Ordering::Acquire) || !sole_open(m.slot) { return None; }
             if let Some(fps) = m.pieces.as_ref().and_then(|p| p.upgrade()).and_then(|p| p.frame_rate()) { return Some(fps); }
-            match rate_step(&Snapshot::parse(&crate::android::exo_snapshot(), m.generation), ready, m.live) {
+            let line = crate::android::exo_snapshot_slot(m.slot);
+            match rate_step(&snapshot_for(m.slot, m.generation, &line), ready, m.live) {
                 RateStep::Known(fps) => return Some(fps),
                 RateStep::GiveUp => return None,
                 RateStep::Loading => ready = 0,
@@ -612,10 +704,10 @@ fn match_frame_rate(m: &Matching) {
                     ready += 1;
                     if play && !measuring {
                         // Paused by the user, or the app has stopped: nothing to measure, and nothing to hide.
-                        if !m.want.load(Ordering::Acquire) || STOPPED_GEN.load(Ordering::Acquire) == m.generation { return None; }
+                        if !m.want.load(Ordering::Acquire) || STOPPED_GENS[usize::from(m.slot)].load(Ordering::Acquire) == m.generation { return None; }
                         measuring = true;
-                        crate::android::exo_set_volume(m.generation, 0.0);
-                        crate::android::exo_set_playing(m.generation, true);
+                        crate::android::exo_set_volume_slot(m.slot, m.generation, 0.0);
+                        crate::android::exo_set_playing_slot(m.slot, m.generation, true);
                     }
                 }
             }
@@ -635,8 +727,8 @@ fn match_frame_rate(m: &Matching) {
         if switching { std::thread::sleep(Duration::from_millis(1500)); }
     }
     if measuring && !m.closed.load(Ordering::Acquire) {
-        if !m.live { crate::android::exo_seek_ms(m.generation, (f64::from_bits(m.begin_at.load(Ordering::Relaxed)).max(0.0) * 1000.0) as i64); }
-        crate::android::exo_set_volume(m.generation, f32::from_bits(m.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
+        if !m.live { crate::android::exo_seek_ms_slot(m.slot, m.generation, (f64::from_bits(m.begin_at.load(Ordering::Relaxed)).max(0.0) * 1000.0) as i64); }
+        crate::android::exo_set_audible(m.slot, m.generation, m.audible.load(Ordering::Acquire), f32::from_bits(m.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0));
     }
 }
 
@@ -670,6 +762,18 @@ fn rate_step(s: &Snapshot, ready: u32, live: bool) -> RateStep {
     // Sound alone, or four seconds of playing with nothing to go on: leave the display as it is.
     if (s.video_w == 0 && s.video_codec.is_empty()) || ready >= 90 { return RateStep::GiveUp; }
     RateStep::Ready { play: ready >= 10 }
+}
+
+impl Exo {
+    /// One sound in Multiview: only the chosen pane asks for audio focus and plays at `volume`; the rest stay
+    /// silent at zero. The volume is kept while silent so later changes reach the chosen pane only.
+    pub fn set_audible(&self, on: bool, volume: f32) {
+        self.audible.store(on, Ordering::Release);
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+        if !self.matching.load(Ordering::Acquire) {
+            crate::android::exo_set_audible(self.slot, self.generation, on, volume.clamp(0.0, 1.0));
+        }
+    }
 }
 
 impl Backend for Exo {
@@ -728,7 +832,7 @@ impl Backend for Exo {
     fn going(&self) -> bool {
         let s = self.snap();
         // Ready and still not playing though it was asked to: a phone call or the like has the sound for now.
-        s.is_playing || (s.error_text.is_empty() && STOPPED_GEN.load(Ordering::Acquire) != self.generation
+        s.is_playing || (s.error_text.is_empty() && STOPPED_GENS[usize::from(self.slot)].load(Ordering::Acquire) != self.generation
             && if s.state == 2 { s.play_when_ready } else { s.state < 2 && self.want_playing.load(Ordering::Acquire) })
     }
 
@@ -759,9 +863,9 @@ impl Backend for Exo {
 
     fn set_playing(&self, play: bool) {
         self.want_playing.store(play, Ordering::Release);
-        if play { let _ = STOPPED_GEN.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed); }
+        if play { let _ = STOPPED_GENS[usize::from(self.slot)].compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Relaxed); }
         // While the display is matched the open thread holds the file, and goes by `want_playing` after.
-        if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_playing(self.generation, play); }
+        if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_playing_slot(self.slot, self.generation, play); }
     }
 
     fn seek(&self, to: f64) {
@@ -771,11 +875,11 @@ impl Backend for Exo {
         self.begin_at.store(to.to_bits(), Ordering::Relaxed);
         self.checkpoint_bits.store(to.to_bits(), Ordering::Relaxed);
         *self.pending_seek.lock().unwrap() = Some(((to * 1000.0) as i64, Instant::now()));
-        crate::android::exo_seek_ms(self.generation, (to * 1000.0) as i64);
+        crate::android::exo_seek_ms_slot(self.slot, self.generation, (to * 1000.0) as i64);
     }
 
     fn set_speed(&self, speed: f64) {
-        if speed > 0.0 { crate::android::exo_set_speed(self.generation, speed as f32); }
+        if speed > 0.0 { crate::android::exo_set_speed_slot(self.slot, self.generation, speed as f32); }
     }
 
     fn picture_aspect(&self) -> Option<f32> {
@@ -784,7 +888,7 @@ impl Backend for Exo {
     }
 
     fn set_fill(&self, fill: bool) {
-        crate::android::exo_set_fill(self.generation, fill);
+        crate::android::exo_set_fill_slot(self.slot, self.generation, fill);
     }
 
     fn volume_max(&self) -> f32 { 1.0 }
@@ -792,8 +896,13 @@ impl Backend for Exo {
     fn set_volume(&self, volume: f32) {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
         // ExoPlayer's ceiling is 1.0; the 0..2 boost range above it is Windows-FFmpeg-only (see module doc).
-        if !self.matching.load(Ordering::Acquire) { crate::android::exo_set_volume(self.generation, volume.clamp(0.0, 1.0)); }
+        // A silent pane keeps the value for later but must not be heard until it is chosen.
+        if self.audible.load(Ordering::Acquire) && !self.matching.load(Ordering::Acquire) {
+            crate::android::exo_set_volume_slot(self.slot, self.generation, volume.clamp(0.0, 1.0));
+        }
     }
+
+    fn set_audible(&self, on: bool, volume: f32) { Exo::set_audible(self, on, volume); }
 
     fn tracks(&self) -> Arc<[Track]> {
         self.rows().iter().enumerate().map(|(index, r)| {
@@ -821,7 +930,7 @@ impl Backend for Exo {
     fn select_audio(&self, index: i32) {
         if index < 0 { return; }
         if let Some(r) = self.rows().get(index as usize).filter(|r| r.kind == 1) {
-            crate::android::exo_select_track(self.generation, 1, r.group, r.index);
+            crate::android::exo_select_track_slot(self.slot, self.generation, 1, r.group, r.index);
         }
     }
 
@@ -832,20 +941,22 @@ impl Backend for Exo {
     fn select_subtitle(&self, index: i32) {
         self.begin_with.store(-1, Ordering::Relaxed);
         if index < 0 {
-            crate::android::exo_select_track(self.generation, 2, -1, -1);
+            crate::android::exo_select_track_slot(self.slot, self.generation, 2, -1, -1);
             return;
         }
         if let Some(r) = self.rows().get(index as usize).filter(|r| r.kind == 2) {
-            crate::android::exo_select_track(self.generation, 2, r.group, r.index);
+            crate::android::exo_select_track_slot(self.slot, self.generation, 2, r.group, r.index);
         }
     }
 
     fn subtitles(&self, _at: f64) -> Subtitles {
         let track = self.subtitle_track();
         if track < 0 { return Default::default(); }
-        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        if shown.0 != self.generation { return Default::default(); }
-        Subtitles { language: self.rows().get(track as usize).map(|r| r.lang.clone()).unwrap_or_default(), script: shown.1.clone(), cues: shown.2.clone(), picture: None }
+        let language = self.rows().get(track as usize).map(|r| r.lang.clone()).unwrap_or_default();
+        let subs = lock_subs();
+        let Some(up) = subs.get(usize::from(self.slot)) else { return Default::default(); };
+        if up.generation != self.generation { return Default::default(); }
+        Subtitles { language, script: up.script.clone(), cues: up.cues.clone(), picture: None }
     }
 
     fn set_subtitles(&self, how: How) {
@@ -854,7 +965,7 @@ impl Backend for Exo {
         self.begin();
         let mut told = self.how.lock().unwrap();
         if *told == Some(how) { return; }
-        crate::android::exo_set_subtitles(self.generation, how);
+        crate::android::exo_set_subtitles_slot(self.slot, self.generation, how);
         *told = Some(how);
     }
 
@@ -921,6 +1032,10 @@ impl Backend for Exo {
 #[cfg(test)]
 mod tests {
     use super::{RateStep, Snapshot, rate_step, taken, too_slow, audio_only_loaded, clamp_seek, parse_tracks, pretty_codec, reading_fps, seek_resolved, url_is_live};
+    use super::{NEXT_GEN, lock_subs, open_slot, release_slot, snapshot_for, subtitles_shown};
+
+    /// Serialises tests that use the process-wide open-slot and subtitle state.
+    static SLOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn the_rate_is_found_before_anything_shows() {
@@ -1080,5 +1195,72 @@ mod tests {
         assert_eq!(pretty_codec("ac-3"), "AC-3");
         assert_eq!(pretty_codec("opus"), "Opus");
         assert_eq!(pretty_codec("vp09.00.10.08"), "VP09.00.10.08");
+    }
+
+    #[test]
+    fn a_snapshot_from_another_slot_or_older_opener_is_never_live() {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let a = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let b = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(open_slot(0, a, None), (true, true));
+        assert_eq!(open_slot(1, b, None), (true, false));
+        let line = |g: i32, pos: i64| format!("{g}|{pos}|0|0|3|1|1|1|1920|1080|0|10|0|25000|25000|1000|0|0|0|0||h264|aac");
+        let (la, lb) = (line(a, 1000), line(b, 2000));
+        assert!(snapshot_for(0, a, &la).live && snapshot_for(0, a, &la).pos_ms == 1000);
+        assert!(snapshot_for(1, b, &lb).live && snapshot_for(1, b, &lb).pos_ms == 2000);
+        // Another slot's line, or its generation on this slot, reads as the waiting default.
+        assert!(!snapshot_for(0, a, &lb).live);
+        assert_eq!(snapshot_for(0, a, &lb).pos_ms, 0);
+        assert!(!snapshot_for(1, b, &la).live);
+        assert!(!snapshot_for(0, b, &lb).live);
+        assert!(!snapshot_for(1, a, &la).live);
+        // A decoder failure (4001) published for one slot's pane never reaches another pane's reading.
+        let bad_b = format!("{b}|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|no decoder||");
+        assert_eq!(snapshot_for(1, b, &bad_b).error_code, 4001);
+        assert!(!snapshot_for(0, a, &bad_b).live);
+        assert_eq!(snapshot_for(0, a, &bad_b).error_code, 0);
+        // A newer opener on one slot fences only that slot's older opener; the slot still open is not fresh.
+        let c = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(open_slot(1, c, None), (false, false));
+        assert!(!snapshot_for(1, b, &lb).live);
+        assert!(snapshot_for(0, a, &la).live);
+        // The last pane to close is the one that tells the host to forget the panes; a stale close does nothing.
+        let mut forgotten = false;
+        assert_eq!(release_slot(1, c, || panic!("not the last pane")), Some(false));
+        assert_eq!(release_slot(1, b, || panic!("stale generation")), None);
+        assert_eq!(release_slot(0, a, || forgotten = true), Some(true));
+        assert!(forgotten);
+        assert_eq!(release_slot(0, a, || panic!("already closed")), None);
+        assert!(!snapshot_for(0, a, &la).live);
+        // After a close the slot is fresh again, so the next single open there may fill the frame anew.
+        let d = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(open_slot(0, d, None), (true, true));
+        let _ = release_slot(0, d, || {});
+    }
+
+    #[test]
+    fn subtitles_belong_to_one_slot_and_clearing_keeps_its_open_generation() {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let a = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let b = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        open_slot(0, a, None);
+        open_slot(1, b, None);
+        let line = |g: i32| format!("{g}|0|0|0|3|1|1|1|1920|1080|0|1|0|25000|25000|1000|0|0|0|0||h264|aac");
+        let events = |slot: usize| -> Vec<String> { lock_subs()[slot].cues.iter().map(|c| c.event.clone()).collect() };
+        subtitles_shown(a, 1.0, "0\tfirst");
+        subtitles_shown(b, 2.0, "0\tsecond");
+        assert_eq!(events(0), vec!["first".to_string()]);
+        assert_eq!(events(1), vec!["second".to_string()]);
+        // A line from a closed or superseded generation changes neither slot.
+        let stale = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        subtitles_shown(stale, 3.0, "0\tstale");
+        assert_eq!(events(0), vec!["first".to_string()]);
+        assert_eq!(events(1), vec!["second".to_string()]);
+        // Muting clears the text but keeps each slot's open generation, so snapshots still read as live.
+        subtitles_shown(0, 0.0, "");
+        assert!(events(0).is_empty() && events(1).is_empty());
+        assert!(snapshot_for(0, a, &line(a)).live && snapshot_for(1, b, &line(b)).live);
+        let _ = release_slot(1, b, || {});
+        let _ = release_slot(0, a, || {});
     }
 }

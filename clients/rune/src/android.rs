@@ -3,8 +3,9 @@
 //! the other zedTV devices on the network; Android drops multicast without one) and the local time of day.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -814,7 +815,7 @@ pub unsafe extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStorages
 
 // The film in memory (film.rs) for ExoPlayer: Provider.kt reads it through these.
 
-/// The films being played, by the number Provider.kt knows them by: normally one.
+/// The films being played, by the number Provider.kt knows them by: one per film pane.
 struct Played { id: i64, url: String, film: std::sync::Weak<crate::film::Film>, memory: (u32, u32), mobile: bool }
 
 static FILMS: Mutex<Vec<Played>> = Mutex::new(Vec::new());
@@ -827,12 +828,13 @@ pub(crate) fn play_film(url: &str, film: &std::sync::Arc<crate::film::Film>, mem
     films.push(Played { id, url: url.to_string(), film: std::sync::Arc::downgrade(film), memory, mobile: false });
 }
 
-/// The live stream being played, as ExoPlayer reads it: a list and its pieces, at addresses of our own.
-struct Living { id: u64, store: std::sync::Weak<crate::live_store::LiveStore>, memory: (u32, u32), mobile: bool }
-static LIVE: Mutex<Option<Living>> = Mutex::new(None);
+/// A live stream being played, as ExoPlayer reads it: a list and its pieces, at addresses of our own. Keyed by
+/// its own number so several live panes can be kept at once.
+struct Living { store: std::sync::Weak<crate::live_store::LiveStore>, memory: (u32, u32), mobile: bool }
+static LIVE: LazyLock<Mutex<HashMap<u64, Living>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const LIVE_HOST: &str = "http://live.jasktv.invalid/";
 
-/// What ExoPlayer has open of it, by number: a list as it was then, or a piece.
+/// What ExoPlayer has open of one, by number: a list as it was then, or a piece.
 enum Part { List(Vec<u8>), Piece(std::sync::Weak<crate::live_store::LiveStore>, u64) }
 static PARTS: Mutex<std::collections::VecDeque<(i64, std::sync::Arc<Part>)>> = Mutex::new(std::collections::VecDeque::new());
 /// Films count from 1.
@@ -842,35 +844,43 @@ const FIRST_PART: i64 = 1 << 40;
 pub(crate) fn play_live(store: &std::sync::Arc<crate::live_store::LiveStore>, memory: (u32, u32)) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Living { id, store: std::sync::Arc::downgrade(store), memory, mobile: false });
+    let _ = LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Living { store: std::sync::Arc::downgrade(store), memory, mobile: false });
     format!("{LIVE_HOST}{id}/live.m3u8")
 }
 
 fn open_part(rest: &str) -> i64 {
     static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(FIRST_PART);
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((id, name)) = rest.split_once('/') else { return 0 };
-    let Some(store) = live.as_ref().filter(|l| l.id.to_string() == id).and_then(|l| l.store.upgrade()) else { return 0 };
+    let Ok(id) = id.parse::<u64>() else { return 0 };
+    let store = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = live.get(&id).and_then(|l| l.store.upgrade()) else { return 0 };
+        store
+    };
     let part = match name.strip_suffix(".ts").and_then(|n| n.parse().ok()) {
         Some(n) => Part::Piece(std::sync::Arc::downgrade(&store), n),
         None => Part::List(store.list().into_bytes()),
     };
     let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
-    // It has a list and a piece or two open at once; nothing says when it's done with one.
-    if parts.len() >= 16 { parts.pop_front(); }
+    // Each live pane has a list and a piece or two open at once; nothing says when it's done with one.
+    if parts.len() >= 16 * usize::from(crate::backend::LANES) { parts.pop_front(); }
     parts.push_back((number, std::sync::Arc::new(part)));
     number
 }
 
 fn part(id: i64) -> Option<std::sync::Arc<Part>> { PARTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == id).map(|p| p.1.clone()) }
 
-/// Forgets those no longer played.
+/// Forgets those no longer played; once no live store is left, the parts ExoPlayer may still name go too.
 pub(crate) fn drop_films() {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if live.as_ref().is_some_and(|l| l.store.strong_count() == 0) { *live = None; }
-    drop(live);
- FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0); }
+    let no_live = {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|_, l| l.store.strong_count() > 0);
+        live.is_empty()
+    };
+    if no_live { PARTS.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+    FILMS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.film.strong_count() > 0);
+}
 
 fn film(id: i64) -> Option<std::sync::Arc<crate::film::Film>> {
     FILMS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.id == id).and_then(|f| f.film.upgrade())
@@ -972,10 +982,14 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerRead(env: Env, _c
 /// Where playback is, up to where ExoPlayer has read, and how long the film is (ms), and whether this is mobile data.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _class: *mut c_void, position: i64, read_to: i64, duration: i64, mobile: u8) {
-    if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|l| (mobile != 0) != l.mobile) {
-        if let Some(store) = l.store.upgrade() {
+    {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        for l in live.values_mut() {
+            if (mobile != 0) == l.mobile { continue; }
+            let Some(store) = l.store.upgrade() else { continue; };
             l.mobile = mobile != 0;
-            store.set_limit(crate::backend::film_share(if l.mobile { l.memory.1 } else { l.memory.0 }));
+            let mb = if l.mobile { l.memory.1 } else { l.memory.0 };
+            store.set_limit(crate::backend::film_share(mb));
         }
     }
     let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,7 +1009,8 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerTrim(_env: Env, _class: *mut c_void) {
     crate::film::stop_growing();
-    if let Some(s) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.store.upgrade()) { s.stop_growing(); }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for s in live.values().filter_map(|l| l.store.upgrade()) { s.stop_growing(); }
 }
 
 unsafe fn vm_slot<T>(vm: Vm, slot: usize) -> T {
@@ -1166,16 +1181,23 @@ fn with_activity_env<R>(f: impl FnOnce(&Jni, ActivityMethods) -> Result<R, Strin
 // error, never a fallback engine). Control calls are fire-and-forget posts to the Android main
 // thread inside Kotlin (ExoPlayer is main-thread only); snapshot/tracks reads return @Volatile
 // cached strings the host republishes, so they are safe and cheap from the UI thread. Every
-// mutating call carries the opener's generation: close with a stale generation is ignored in
-// Kotlin, which makes `p.video = Some(backend::open(..))` (new open evaluated before the old
-// backend drops) safe.
+// mutating call carries its pane slot and the opener's generation: close with a stale generation
+// is ignored in Kotlin, which makes `p.video = Some(backend::open(..))` (new open evaluated
+// before the old backend drops) safe, and one slot's close never touches another slot.
 
 #[derive(Clone, Copy)]
-struct ExoMethods { class: usize, exo_open: usize, exo_close: usize, exo_set_playing: usize,
+struct ExoMethods { class: usize, exo_open: usize, exo_close: usize, exo_close_all: usize, exo_set_playing: usize,
     exo_seek: usize, exo_set_speed: usize, exo_set_volume: usize, exo_set_fill: usize,
-    exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize, exo_set_subtitles: usize }
+    exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize, exo_set_subtitles: usize,
+    exo_set_audible: usize, exo_set_bounds: usize, exo_reset_bounds: usize }
 
 static EXO_METHODS: Mutex<Option<ExoMethods>> = Mutex::new(None);
+
+/// Whether the Kotlin host has this slot (its `EXO_SLOTS`, matching `backend::LANES`).
+fn known_slot(slot: u8) -> bool { usize::from(slot) < usize::from(crate::backend::LANES) }
+
+#[cfg(test)]
+static EXO_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The cached `ExoMethods`, resolving them through the app class loader on first use; a failed
 /// resolution is not cached, so a missing host is reported as an open failure.
@@ -1184,19 +1206,23 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
     // SAFETY: callers pass a `Jni` wrapping this thread's attached `Env` (from `thread_env`).
     unsafe {
         let class = load_activity_class(j)?;
-        let ids: Result<[usize; 11], String> = (|| {
+        let ids: Result<[usize; 15], String> = (|| {
             Ok([
-                j.static_method(class, c"exoOpen", c"(ILjava/lang/String;Ljava/lang/String;JZLjava/lang/String;ILjava/lang/String;Z)V")? as usize,
-                j.static_method(class, c"exoClose", c"(I)V")? as usize,
-                j.static_method(class, c"exoSetPlaying", c"(IZ)V")? as usize,
-                j.static_method(class, c"exoSeek", c"(IJ)V")? as usize,
-                j.static_method(class, c"exoSetSpeed", c"(IF)V")? as usize,
-                j.static_method(class, c"exoSetVolume", c"(IF)V")? as usize,
-                j.static_method(class, c"exoSetFill", c"(IZ)V")? as usize,
-                j.static_method(class, c"exoSelectTrack", c"(IIII)V")? as usize,
-                j.static_method(class, c"exoSnapshot", c"()Ljava/lang/String;")? as usize,
-                j.static_method(class, c"exoTracks", c"()Ljava/lang/String;")? as usize,
-                j.static_method(class, c"exoSetSubtitles", c"(IIFFF)V")? as usize,
+                j.static_method(class, c"exoOpen", c"(IILjava/lang/String;Ljava/lang/String;JZLjava/lang/String;ILjava/lang/String;ZZF)V")? as usize,
+                j.static_method(class, c"exoClose", c"(II)V")? as usize,
+                j.static_method(class, c"exoCloseAll", c"()V")? as usize,
+                j.static_method(class, c"exoSetPlaying", c"(IIZ)V")? as usize,
+                j.static_method(class, c"exoSeek", c"(IIJ)V")? as usize,
+                j.static_method(class, c"exoSetSpeed", c"(IIF)V")? as usize,
+                j.static_method(class, c"exoSetVolume", c"(IIF)V")? as usize,
+                j.static_method(class, c"exoSetFill", c"(IIZ)V")? as usize,
+                j.static_method(class, c"exoSelectTrack", c"(IIIII)V")? as usize,
+                j.static_method(class, c"exoSnapshot", c"(I)Ljava/lang/String;")? as usize,
+                j.static_method(class, c"exoTracks", c"(I)Ljava/lang/String;")? as usize,
+                j.static_method(class, c"exoSetSubtitles", c"(IIIFFF)V")? as usize,
+                j.static_method(class, c"exoSetAudible", c"(IIZF)V")? as usize,
+                j.static_method(class, c"exoSetBounds", c"(IFFFF)V")? as usize,
+                j.static_method(class, c"exoResetBounds", c"(I)V")? as usize,
             ])
         })();
         let ids = match ids {
@@ -1209,9 +1235,10 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
         j.drop_local(class);
         checked?;
         if global.is_null() { return Err("NewGlobalRef gave nothing".into()); }
-        let m = ExoMethods { class: global as usize, exo_open: ids[0], exo_close: ids[1], exo_set_playing: ids[2],
-            exo_seek: ids[3], exo_set_speed: ids[4], exo_set_volume: ids[5], exo_set_fill: ids[6],
-            exo_select_track: ids[7], exo_snapshot: ids[8], exo_tracks: ids[9], exo_set_subtitles: ids[10] };
+        let m = ExoMethods { class: global as usize, exo_open: ids[0], exo_close: ids[1], exo_close_all: ids[2], exo_set_playing: ids[3],
+            exo_seek: ids[4], exo_set_speed: ids[5], exo_set_volume: ids[6], exo_set_fill: ids[7],
+            exo_select_track: ids[8], exo_snapshot: ids[9], exo_tracks: ids[10], exo_set_subtitles: ids[11],
+            exo_set_audible: ids[12], exo_set_bounds: ids[13], exo_reset_bounds: ids[14] };
         let mut guard = EXO_METHODS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = *guard {
             drop(guard);
@@ -1225,6 +1252,8 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
 
 /// Runs `f` with this thread's `JNIEnv` and the cached Exo method IDs (see `with_activity_env`).
 fn with_exo_env<R>(f: impl FnOnce(&Jni, ExoMethods) -> Result<R, String>) -> Result<R, String> {
+    #[cfg(test)]
+    EXO_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let env = thread_env()?;
     let j = Jni(env);
     // SAFETY: `env` is this thread's attached JNIEnv, kept alive by `THREAD_ENV` for the thread's life.
@@ -1232,94 +1261,134 @@ fn with_exo_env<R>(f: impl FnOnce(&Jni, ExoMethods) -> Result<R, String>) -> Res
     f(&j, m)
 }
 
-/// Opens `url` in the Exo host under generation `generation` (see the section note). `audio_lang` is a
-/// BCP-47-ish language ("en") or "" for the file default; `subs_mode` is the Settings subtitles
-/// choice (0 off, 1 English, 2 English when the audio is not English); `headers` is `k=v` lines
-/// ("" for none — no caller sets custom headers today); `fill` is the
-/// Settings fill preference (true = crop-to-fill ZOOM, false = FIT letterbox).
-pub(crate) fn exo_open(generation: i32, url: &str, user_agent: &str, start_ms: i64, is_live: bool,
-    audio_lang: &str, subs_mode: i32, headers: &str, fill: bool) -> Result<(), String> {
+/// Opens `url` in the Exo host for pane slot `slot` under generation `generation` (see the section note). `audio_lang`
+/// is a BCP-47-ish language ("en") or "" for the file default; `subs_mode` is the Settings subtitles choice (0 off,
+/// 1 English, 2 English when the audio is not English); `headers` is `k=v` lines ("" for none); `fill` is the Settings
+/// fill preference (true = crop-to-fill ZOOM, false = FIT letterbox); `audible`/`volume` are the pane's sound state.
+pub(crate) fn exo_open_slot(slot: u8, generation: i32, url: &str, user_agent: &str, start_ms: i64, is_live: bool,
+    audio_lang: &str, subs_mode: i32, headers: &str, fill: bool, audible: bool, volume: f32) -> Result<(), String> {
+    if !known_slot(slot) { return Err("bad slot".into()); }
     with_exo_env(|j, m| unsafe {
         let (u, ua, al, hd) = (CString::new(url).map_err(|_| "bad url")?, CString::new(user_agent).map_err(|_| "bad ua")?,
             CString::new(audio_lang).map_err(|_| "bad lang")?, CString::new(headers).map_err(|_| "bad headers")?);
         let (su, sua, sal, shd) = (j.string(&u), j.string(&ua), j.string(&al), j.string(&hd));
         let r = j.call_static_void_id(m.class as Obj, m.exo_open as *mut c_void, c"exoOpen", &[
-            JValue { i: generation }, JValue { l: su }, JValue { l: sua }, JValue { j: start_ms },
+            JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { l: su }, JValue { l: sua }, JValue { j: start_ms },
             JValue { z: is_live as u8 }, JValue { l: sal }, JValue { i: subs_mode }, JValue { l: shd },
-            JValue { z: fill as u8 }]);
+            JValue { z: fill as u8 }, JValue { z: audible as u8 }, JValue { f: volume }]);
         for o in [su, sua, sal, shd] { j.drop_local(o); }
         r
     })
 }
 
-/// Closes the Exo host's current item, but only when `generation` is still the current generation
+/// Closes slot `slot`'s current item, but only when `generation` is still its current generation
 /// (a newer open has already replaced it otherwise, and this close is stale).
-pub(crate) fn exo_close(generation: i32) {
+pub(crate) fn exo_close_slot(slot: u8, generation: i32) {
     let r = with_exo_env(|j, m| unsafe {
-        j.call_static_void_id(m.class as Obj, m.exo_close as *mut c_void, c"exoClose", &[JValue { i: generation }])
+        j.call_static_void_id(m.class as Obj, m.exo_close as *mut c_void, c"exoClose",
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo close not delivered ({e})"); }
 }
 
-/// All mutating commands carry the caller's generation first: the Kotlin host ignores any whose
-/// generation is not the currently open one, so a stale opener (recovery/reopen overlap) can
-/// never play/seek/reconfigure the item a newer opener replaced.
-pub(crate) fn exo_set_playing(generation: i32, on: bool) {
+/// Closes every slot's current item, keeping the hosts attached and their players warm, and forgets every slot's bounds.
+pub(crate) fn exo_close_all() {
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_close_all as *mut c_void, c"exoCloseAll", &[])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo close all not delivered ({e})"); }
+}
+
+/// All mutating commands carry the pane slot and the caller's generation first: the Kotlin host ignores any whose
+/// generation is not that slot's currently open one, so a stale opener (recovery/reopen overlap) can never
+/// play/seek/reconfigure the item a newer opener replaced.
+pub(crate) fn exo_set_playing_slot(slot: u8, generation: i32, on: bool) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_set_playing as *mut c_void, c"exoSetPlaying",
-            &[JValue { i: generation }, JValue { z: on as u8 }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { z: on as u8 }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo play/pause not delivered ({e})"); }
 }
 
-pub(crate) fn exo_seek_ms(generation: i32, ms: i64) {
+pub(crate) fn exo_seek_ms_slot(slot: u8, generation: i32, ms: i64) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_seek as *mut c_void, c"exoSeek",
-            &[JValue { i: generation }, JValue { j: ms }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { j: ms }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo seek not delivered ({e})"); }
 }
 
-pub(crate) fn exo_set_speed(generation: i32, speed: f32) {
+pub(crate) fn exo_set_speed_slot(slot: u8, generation: i32, speed: f32) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_set_speed as *mut c_void, c"exoSetSpeed",
-            &[JValue { i: generation }, JValue { f: speed }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { f: speed }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo speed not delivered ({e})"); }
 }
 
-pub(crate) fn exo_set_volume(generation: i32, volume: f32) {
+pub(crate) fn exo_set_volume_slot(slot: u8, generation: i32, volume: f32) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_set_volume as *mut c_void, c"exoSetVolume",
-            &[JValue { i: generation }, JValue { f: volume }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { f: volume }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo volume not delivered ({e})"); }
 }
 
+/// Only the chosen pane is audible: it takes audio focus and its volume; others mute and let focus go.
+pub(crate) fn exo_set_audible(slot: u8, generation: i32, on: bool, volume: f32) {
+    if !known_slot(slot) { return; }
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_audible as *mut c_void, c"exoSetAudible",
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { z: on as u8 }, JValue { f: volume }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo sound not delivered ({e})"); }
+}
+
+/// Sets one pane host's fractional frame rectangle `[x, y, w, h]` for Multiview; JaskActivity turns it into pixels
+/// under RuneView. An unknown slot is ignored.
+#[allow(dead_code)] // called by the Multiview UI when its panes are laid out
+pub(crate) fn exo_set_bounds(slot: u8, x: f32, y: f32, w: f32, h: f32) {
+    if !known_slot(slot) { return; }
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_bounds as *mut c_void, c"exoSetBounds",
+            &[JValue { i: i32::from(slot) }, JValue { f: x }, JValue { f: y }, JValue { f: w }, JValue { f: h }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo bounds not delivered ({e})"); }
+}
+
+/// Forgets one slot's bounds so its host fills the frame again (a fresh open, not a retry); an unknown slot is ignored.
+pub(crate) fn exo_reset_bounds(slot: u8) {
+    if !known_slot(slot) { return; }
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_reset_bounds as *mut c_void, c"exoResetBounds", &[JValue { i: i32::from(slot) }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo bounds reset not delivered ({e})"); }
+}
+
 /// The Settings fill preference: true crops to fill (ZOOM), false letterboxes (FIT).
-pub(crate) fn exo_set_fill(generation: i32, fill: bool) {
+pub(crate) fn exo_set_fill_slot(slot: u8, generation: i32, fill: bool) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_set_fill as *mut c_void, c"exoSetFill",
-            &[JValue { i: generation }, JValue { z: fill as u8 }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { z: fill as u8 }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo fill not delivered ({e})"); }
 }
 
 /// Selects a track: `kind` 1 audio / 2 text (the Rust track rows' kinds), `group`/`index` the
 /// Media3 group and in-group indices; `group < 0` disables that kind (subtitles off).
-pub(crate) fn exo_select_track(generation: i32, kind: i32, group: i32, index: i32) {
+pub(crate) fn exo_select_track_slot(slot: u8, generation: i32, kind: i32, group: i32, index: i32) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_select_track as *mut c_void, c"exoSelectTrack",
-            &[JValue { i: generation }, JValue { i: kind }, JValue { i: group }, JValue { i: index }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { i: kind }, JValue { i: group }, JValue { i: index }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo track select not delivered ({e})"); }
 }
 
 /// How much later subtitles are, and what becomes of pictures (`subs::How`; `SubtitleSettings` in Subtitles.kt).
-pub(crate) fn exo_set_subtitles(generation: i32, how: crate::subs::How) {
+pub(crate) fn exo_set_subtitles_slot(slot: u8, generation: i32, how: crate::subs::How) {
     let r = with_exo_env(|j, m| unsafe {
         j.call_static_void_id(m.class as Obj, m.exo_set_subtitles as *mut c_void, c"exoSetSubtitles",
-            &[JValue { i: generation }, JValue { i: how.later_ms }, JValue { f: how.scale }, JValue { f: how.lift }, JValue { f: how.clear }])
+            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { i: how.later_ms }, JValue { f: how.scale }, JValue { f: how.lift }, JValue { f: how.clear }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo subtitles not delivered ({e})"); }
 }
@@ -1352,24 +1421,26 @@ pub extern "system" fn Java_app_jasktv_rune_SubtitlesKt_subtitlesShown(env: Env,
     crate::exo::subtitles_shown(generation, f64::from(at_ms) / 1000.0, &passed(env, lines));
 }
 
-/// The host's cached snapshot line ("" when unavailable). Format (pipe-separated, see
+/// Slot `slot`'s cached snapshot line ("" when unavailable or the slot is unknown). Format (pipe-separated, see
 /// src/exo.rs `Snapshot::parse`): generation|posMs|durMs|bufMs|state|isPlaying|playWhenReady|firstFrame|
 /// videoW|videoH|hdr|rendered|dropped|fpsMilli|declaredFpsMilli|speedMilli|bytesLoaded|vBitrate|aBitrate|
 /// errorCode|errorText|videoCodec|audioCodec
-pub(crate) fn exo_snapshot() -> String {
+pub(crate) fn exo_snapshot_slot(slot: u8) -> String {
+    if !known_slot(slot) { return String::new(); }
     with_exo_env(|j, m| unsafe {
-        let o = j.call_static_object_id(m.class as Obj, m.exo_snapshot as *mut c_void, c"exoSnapshot", &[])?;
+        let o = j.call_static_object_id(m.class as Obj, m.exo_snapshot as *mut c_void, c"exoSnapshot", &[JValue { i: i32::from(slot) }])?;
         j.string_value(o)
     }).unwrap_or_default()
 }
 
-/// The host's cached track list ("" for none): one line per track,
+/// Slot `slot`'s cached track list ("" for none, or an unknown slot): one line per track,
 /// `kind|group|index|selected|supported|lang|label|selectionFlags|picture` (label has `|`/`\n`
 /// sanitised by Kotlin, and is the file's own title of a subtitle track; selectionFlags is Media3
 /// `Format.selectionFlags`, field 8; picture is 1 for subtitles that are pictures).
-pub(crate) fn exo_tracks() -> String {
+pub(crate) fn exo_tracks_slot(slot: u8) -> String {
+    if !known_slot(slot) { return String::new(); }
     with_exo_env(|j, m| unsafe {
-        let o = j.call_static_object_id(m.class as Obj, m.exo_tracks as *mut c_void, c"exoTracks", &[])?;
+        let o = j.call_static_object_id(m.class as Obj, m.exo_tracks as *mut c_void, c"exoTracks", &[JValue { i: i32::from(slot) }])?;
         j.string_value(o)
     }).unwrap_or_default()
 }
@@ -1418,7 +1489,63 @@ pub fn wall_time(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{allow01, allow_count};
+    use super::{allow01, allow_count, FIRST_PART, LIVE, LIVE_HOST, Part, drop_films, open_part, part, play_live};
+    use std::sync::Arc;
+
+    #[test]
+    fn two_live_stores_keep_their_own_lists_and_pieces() {
+        let s1 = Arc::new(crate::live_store::LiveStore::open("http://127.0.0.1:9/a.m3u8", "t", 64 << 20));
+        let s2 = Arc::new(crate::live_store::LiveStore::open("http://127.0.0.1:9/b.m3u8", "t", 64 << 20));
+        let id_of = |u: &str| u.strip_prefix(LIVE_HOST).and_then(|r| r.split_once('/')).and_then(|(id, _)| id.parse::<u64>().ok()).unwrap();
+        let id1 = id_of(&play_live(&s1, (1, 1)));
+        let id2 = id_of(&play_live(&s2, (1, 1)));
+        assert_ne!(id1, id2);
+        let l1 = open_part(&format!("{id1}/live.m3u8"));
+        let p1 = open_part(&format!("{id1}/3.ts"));
+        let l2 = open_part(&format!("{id2}/live.m3u8"));
+        let p2 = open_part(&format!("{id2}/4.ts"));
+        assert!(l1 >= FIRST_PART && l2 >= FIRST_PART && l1 != l2);
+        assert!(matches!(part(l1).as_deref(), Some(Part::List(text)) if text.starts_with(b"#EXTM3U")));
+        assert!(matches!(part(l2).as_deref(), Some(Part::List(text)) if text.starts_with(b"#EXTM3U")));
+        match part(p1).as_deref() {
+            Some(Part::Piece(weak, n)) => { assert_eq!(*n, 3); assert!(weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &s1))); }
+            _ => panic!("no piece for the first live store"),
+        }
+        match part(p2).as_deref() {
+            Some(Part::Piece(weak, n)) => { assert_eq!(*n, 4); assert!(weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &s2))); }
+            _ => panic!("no piece for the second live store"),
+        }
+        assert_eq!(open_part("999999999/live.m3u8"), 0);
+        assert_eq!(open_part("not-a-number/live.m3u8"), 0);
+        // Dropping one pane's store and tidying keeps the other pane's live store open.
+        drop(s1);
+        drop_films();
+        assert_eq!(open_part(&format!("{id1}/live.m3u8")), 0);
+        assert!(open_part(&format!("{id2}/live.m3u8")) >= FIRST_PART);
+        {
+            let live = LIVE.lock().unwrap();
+            assert!(!live.contains_key(&id1) && live.contains_key(&id2));
+        }
+        drop(s2);
+        drop_films();
+        assert!(LIVE.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_slot_never_reaches_the_host() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = super::EXO_CALLS.load(Relaxed);
+        assert_eq!(super::exo_tracks_slot(4), "");
+        assert_eq!(super::exo_snapshot_slot(255), "");
+        assert!(super::exo_open_slot(4, 1, "", "", 0, false, "", 0, "", false, false, 0.0).is_err());
+        super::exo_set_audible(4, 1, true, 0.5);
+        super::exo_set_bounds(9, 0.0, 0.0, 1.0, 1.0);
+        super::exo_reset_bounds(4);
+        assert_eq!(super::EXO_CALLS.load(Relaxed), before, "an unknown slot asked the host");
+        // A known slot does go to the host, even with no JavaVM in a host test (the answer is then empty).
+        assert_eq!(super::exo_tracks_slot(0), "");
+        assert!(super::EXO_CALLS.load(Relaxed) > before);
+    }
 
     #[test]
     fn allow01_accepts_only_explicit_0_or_1() {
