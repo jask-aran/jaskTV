@@ -1156,7 +1156,7 @@ pub(crate) fn leave_room(s: &mut State, tx: &mut Tx) {
         close_panel(s);
         return;
     }
-    let ended = snapshot(s).ended;
+    let ended = ui(|u| u.snapshot.ended);
     ui(|u| u.notice = None);
     if ended {
         invalidate_poll();
@@ -1170,9 +1170,12 @@ pub(crate) fn leave_room(s: &mut State, tx: &mut Tx) {
     close_sheet(s, tx);
 }
 
+fn denied_control(s: &State) -> Option<String> {
+    ui(|u| (!may_control(&u.snapshot)).then(|| u.snapshot.view.as_ref().map_or_else(|| "the host".into(), host_name)))
+}
+
 fn control(s: &mut State, path: &'static str, body: Value) {
-    if !may_control(&snapshot(s)) {
-        let name = snapshot(s).view.as_ref().map(host_name).unwrap_or_else(|| "the host".into());
+    if let Some(name) = denied_control(s) {
         fault(s, format!("Only {name} can control"));
         return;
     }
@@ -1181,12 +1184,11 @@ fn control(s: &mut State, path: &'static str, body: Value) {
 }
 
 pub(crate) fn toggle_play(s: &mut State, on: bool, tx: &mut Tx) {
-    if !may_control(&snapshot(s)) {
-        let name = snapshot(s).view.as_ref().map(host_name).unwrap_or_else(|| "the host".into());
+    if let Some(name) = denied_control(s) {
         fault(s, format!("Only {name} can control"));
         return;
     }
-    if ui(|u| u.made_up) { ui(|u| { u.notice = None; }); return; }
+    if ui(|u| { if u.made_up { u.notice = None; } u.made_up }) { return; }
     post(s, "/api/room/play", json!({ "playing": on }), apply_reply);
     let _ = tx;
 }
@@ -1197,7 +1199,7 @@ pub(crate) fn jump_to(s: &mut State, at_ms: i64, tx: &mut Tx) {
 }
 
 pub(crate) fn set_host_only(s: &mut State, on: bool) {
-    if snapshot(s).role != "host" { return; }
+    if ui(|u| u.snapshot.role != "host") { return; }
     if ui(|u| u.made_up) { ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { v.host_only = on; } }); return; }
     post(s, "/api/room/host-only", json!({ "on": on }), apply_reply);
 }
@@ -1206,7 +1208,7 @@ pub(crate) fn ask_share(s: &State) { ui(|u| u.confirm_share = true); }
 pub(crate) fn cancel_share(s: &State) { ui(|u| u.confirm_share = false); }
 
 pub(crate) fn set_sharing(s: &mut State, on: bool) {
-    if snapshot(s).role != "host" { return; }
+    if ui(|u| u.snapshot.role != "host") { return; }
     ui(|u| u.confirm_share = false);
     if ui(|u| u.made_up) {
         ui(|u| { if let Some(v) = u.snapshot.view.as_mut() { if on { v.sharing.on = true; } else { v.sharing = Sharing::default(); } } });
@@ -1220,10 +1222,10 @@ pub(crate) fn send_chat(s: &mut State, text: &str) {
     let text = text.chars().take(500).collect::<String>();
     if text.trim().is_empty() { return; }
     if ui(|u| u.made_up) {
-        let me = ui(|u| u.snapshot.you.clone());
-        let name = snapshot(s).view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == me).map(|m| m.name.clone())).unwrap_or_else(|| "You".into());
         let at = s.clock as i64;
         ui(|u| {
+            let me = u.snapshot.you.clone();
+            let name = u.snapshot.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == me).map(|m| m.name.clone())).unwrap_or_else(|| "You".into());
             if u.snapshot.chat.len() >= 100 { u.snapshot.chat.remove(0); }
             u.snapshot.chat.push(Line { from: me, name, text: text.trim().to_string(), at });
         });
@@ -1242,10 +1244,11 @@ pub(crate) fn send_chat_field(s: &mut State) {
 pub(crate) fn react(s: &mut State, what: &str) {
     if !REACTIONS.contains(&what) { return; }
     if ui(|u| u.made_up) {
-        let me = ui(|u| u.snapshot.you.clone());
-        let name = snapshot(s).view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == me).map(|m| m.name.clone())).unwrap_or_else(|| "You".into());
+        let at = s.clock as i64;
         ui(|u| {
-            u.snapshot.reaction = Some(Reaction { from: me, name, what: what.into(), at: s.clock as i64 });
+            let me = u.snapshot.you.clone();
+            let name = u.snapshot.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == me).map(|m| m.name.clone())).unwrap_or_else(|| "You".into());
+            u.snapshot.reaction = Some(Reaction { from: me, name, what: what.into(), at });
             u.reaction = u.snapshot.reaction.clone();
             u.reaction_at = Some(s.clock);
         });
@@ -1256,7 +1259,7 @@ pub(crate) fn react(s: &mut State, what: &str) {
 
 /// The host sends what the room is watching live (a game or channel), so every guest switches to their own copy.
 pub(crate) fn share_live(s: &mut State, tx: &mut Tx) {
-    if snapshot(s).role != "host" { return; }
+    if ui(|u| u.snapshot.role != "host") { return; }
     let Some(play) = &s.play else { fault(s, "Nothing is playing."); return; };
     let media = media_of(&play.item, play.duration);
     if media.kind != "live" { fault(s, "Play a live channel or game first."); return; }
@@ -1869,23 +1872,28 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// the host's timeline hears it at once instead of on the next poll. The host's own player is reported by poll's
 /// report_host, one at a time; a guest's stays where they put it until the host answers.
 pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut Tx) {
-    // Only a joined guest's move is sent here; check that before copying the snapshot the room may not have.
-    let tells = ui(|u| !u.made_up && !u.following && u.snapshot.open && u.snapshot.state == "joined" && u.snapshot.role == "guest");
-    if !tells { return; }
-    let snap = snapshot(s);
-    // A live player is only kept in step when the host sends their stream.
-    if s.play.as_ref().is_some_and(|p| item_live(&p.item)) && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return; }
-    if may_control(&snap) {
-        let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
-        ui(|u| u.guest_hold = Some((seq, snap.refusal.clone())));
-        if snap.view.as_ref().is_some_and(|v| v.playback.playing != playing) {
-            post(s, "/api/room/play", json!({ "playing": playing }), apply_reply);
-        } else {
-            post(s, "/api/room/jump", json!({ "atMs": at_ms.max(0) }), apply_reply);
+    let live = s.play.as_ref().is_some_and(|p| item_live(&p.item));
+    let act = ui(|u| -> Option<Result<bool, String>> {
+        if u.made_up || u.following { return None; }
+        let snap = &u.snapshot;
+        // A live player is only kept in step when the host sends their stream.
+        if live && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return None; }
+        if !(snap.open && snap.state == "joined" && snap.role == "guest") { return None; }
+        if !may_control(snap) {
+            let name = snap.view.as_ref().map_or_else(|| "the host".into(), host_name);
+            return Some(Err(name));
         }
-    } else {
-        let name = snap.view.as_ref().map(host_name).unwrap_or_else(|| "the host".into());
-        fault(s, format!("Only {name} can control"));
+        let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
+        let switch = snap.view.as_ref().is_some_and(|v| v.playback.playing != playing);
+        let refusal = snap.refusal.clone();
+        u.guest_hold = Some((seq, refusal));
+        Some(Ok(switch))
+    });
+    match act {
+        Some(Ok(true)) => post(s, "/api/room/play", json!({ "playing": playing }), apply_reply),
+        Some(Ok(false)) => post(s, "/api/room/jump", json!({ "atMs": at_ms.max(0) }), apply_reply),
+        Some(Err(name)) => fault(s, format!("Only {name} can control")),
+        None => {}
     }
     let _ = tx;
 }
@@ -1912,7 +1920,7 @@ pub(crate) fn player_moved(s: &mut State) {
 
 /// The player or the app is closing: end or leave any open room so no connection, seat or panel outlives it.
 pub(crate) fn close_for_exit(s: &mut State, tx: &mut Tx) {
-    if snapshot(s).open || ui(|u| u.made_up && u.open) { leave_room(s, tx); }
+    if ui(|u| u.snapshot.open || (u.made_up && u.open)) { leave_room(s, tx); }
 }
 
 /// The code in a room link (`https://zedtv.jask-aran.com/r/CODE`), or None for any other address.
@@ -1929,7 +1937,7 @@ pub(crate) fn link_code(url: &str) -> Option<String> {
 pub(crate) fn accept_link(s: &mut State, code: &str, tx: &mut Tx) {
     let clean = join_code_clean(code);
     if clean.len() < 6 { return; }
-    let in_room = snapshot(s).open && !made_up(s);
+    let in_room = ui(|u| u.snapshot.open && !u.made_up);
     if made_up(s) { reset(); }
     open(s);
     show_join(s, tx);
@@ -2568,6 +2576,34 @@ mod tests {
             let _ = chrome(&s);
             assert_eq!(media_builds(), 0, "{role}: a quiet poll, situation or chrome built a media copy");
         }
+    }
+
+    /// Acting in an open room reads what the room says in place instead of copying its snapshot and chat.
+    #[test]
+    fn room_actions_do_not_copy_the_snapshot() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let mut snap = Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+            view: Some(View { playback: Playback { media: Some(media), playing: false, at_ms: 0, host_ms: 0, seq: 1, by: "h".into(), what: "played".into() }, ..view_of(Media::default()) }),
+            sync: Some(Sync { playing: false, at_ms: 0 }), ..Default::default()
+        };
+        snap.chat = (0..100).map(|i| Line { from: "h".into(), name: "Sam".into(), text: format!("line {i}"), at: i }).collect();
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        clear_sent();
+        clear_snapshot_clones();
+        let mut tx = Tx::default();
+        player_action(&mut s, true, 1_000, &mut tx);
+        toggle_play(&mut s, false, &mut tx);
+        jump_to(&mut s, 5_000, &mut tx);
+        leave_room(&mut s, &mut tx);
+        assert_eq!(sent_log().iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["/api/room/play", "/api/room/play", "/api/room/jump", "/api/room/leave"], "the room actions reached core");
+        assert_eq!(snapshot_clones(), 0, "acting in a room copied its snapshot");
     }
 
     /// A quiet poll and the player's status read the room's media in place: no copy and no debug signature every frame.
