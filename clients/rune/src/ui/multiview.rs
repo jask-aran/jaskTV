@@ -266,43 +266,44 @@ fn library_cards(lib: &crate::model::Library) -> (std::collections::HashSet<&str
     (keys, ids)
 }
 
+fn push_choice(out: &mut Vec<Choice>, seen: &mut std::collections::HashSet<String>, key: String, pick: Pick, title: String, detail: String, selected: bool) {
+    if key.is_empty() || !seen.insert(key) { return; }
+    out.push(Choice { pick, title, detail, selected });
+}
+
 /// What the chooser can toggle: this session's panes, then on-now games, cached TV channels, watch history, free
 /// channels and every cached title page's copies and own files. Nothing starts or asks anyone here; each row only
 /// calls the claim that `alongside_add` or `alongside_close` sends.
 fn choices(s: &State) -> Vec<Choice> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut push = |key: String, pick: Pick, title: String, detail: String, selected: bool| {
-        if key.is_empty() || !seen.insert(key) { return; }
-        out.push(Choice { pick, title, detail, selected });
-    };
     if let Some(m) = &s.multiview {
         for pane in &m.panes {
-            push(pane.item.media_key.clone(), Pick::Pane(pane.id.clone()), pane.item.title.clone(),
+            push_choice(&mut out, &mut seen, pane.item.media_key.clone(), Pick::Pane(pane.id.clone()), pane.item.title.clone(),
                 pane.item.subtitle.clone().unwrap_or_else(|| "In this session".into()), true);
         }
     }
     for p in &s.mv_pending {
-        push(p.item.media_key.clone(), Pick::Pending, p.item.title.clone(), "Adding…".into(), true);
+        push_choice(&mut out, &mut seen, p.item.media_key.clone(), Pick::Pending, p.item.title.clone(), "Adding…".into(), true);
     }
     for row in s.live.multiview_games() {
-        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
+        push_choice(&mut out, &mut seen, row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
     }
     for row in s.live.multiview_channels() {
-        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
+        push_choice(&mut out, &mut seen, row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
     }
     for w in &s.watching {
         let Some(play) = &w.play else { continue };
         let title = if play.title.is_empty() { w.name.clone() } else { play.title.clone() };
         let detail = play.subtitle.clone().or_else(|| w.detail.clone()).unwrap_or_default();
-        push(play.media_key.clone(), Pick::Item(play.clone()), title, detail, false);
+        push_choice(&mut out, &mut seen, play.media_key.clone(), Pick::Item(play.clone()), title, detail, false);
     }
     if let Some(f) = &s.free {
         for c in &f.channels {
             if !c.key.starts_with("live|") { continue; }
             let detail = s.free_now.now.get(&c.key).cloned().filter(|t| !t.is_empty()).unwrap_or_else(|| c.what.clone());
             let play = Playing { title: c.name.clone(), subtitle: Some(detail.clone()).filter(|t| !t.is_empty()), media_key: c.key.clone(), ..Default::default() };
-            push(c.key.clone(), Pick::Item(play), c.name.clone(), detail, false);
+            push_choice(&mut out, &mut seen, c.key.clone(), Pick::Item(play), c.name.clone(), detail, false);
         }
     }
     // Every cached title page offers its copies and own files: `s.open` keeps the pages behind the current one and
@@ -319,17 +320,17 @@ fn choices(s: &State) -> Vec<Choice> {
             if copy.media_key.is_empty() { continue; }
             let detail = if copy.version.is_empty() { copy.provider.clone() } else { copy.version.clone() };
             let play = Playing { title: page.card.title.clone(), subtitle: Some(copy.label.clone()).filter(|t| !t.is_empty()), media_key: copy.media_key.clone(), ..Default::default() };
-            push(copy.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, copy.label), detail, false);
+            push_choice(&mut out, &mut seen, copy.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, copy.label), detail, false);
         }
         for ep in &page.own {
             if ep.media_key.is_empty() { continue; }
             let play = Playing { title: page.card.title.clone(), subtitle: Some(ep.label.clone()), media_key: ep.media_key.clone(), ..Default::default() };
-            push(ep.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, ep.label), ep.name.clone().unwrap_or_default(), false);
+            push_choice(&mut out, &mut seen, ep.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, ep.label), ep.name.clone().unwrap_or_default(), false);
         }
     }
     // Remembered page streams outlive `s.titles`, which polling clears while anything plays.
-    for row in crate::ui::live::multiview_title_streams() {
-        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
+    for row in crate::ui::live::multiview_title_streams(&seen) {
+        push_choice(&mut out, &mut seen, row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
     }
     out
 }
@@ -1052,6 +1053,47 @@ mod tests {
         assert!(rows.iter().any(|c| c.title == "Own Film · My File" && matches!(&c.pick, Pick::Item(p) if p.media_key == "own:file1")),
             "the remembered own file is still offered after polling");
         assert!(says(&rt, "Own Film · My File"), "the remembered own-file row is drawn in the chooser");
+    }
+
+    #[test]
+    fn remembered_title_rows_are_built_once_not_on_every_chooser_frame() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let probe = Probe::new(false);
+        let p = probe.clone();
+        let page = TitlePage {
+            card: ModelCard { key: "own-film".into(), title: "Own Film".into(), owned: true, ..Default::default() },
+            copies: vec![crate::model::Copy { label: "HD".into(), media_key: "movie|u|1".into(), provider: "A".into(), ..Default::default() }],
+            own: vec![Episode { label: "My File".into(), media_key: "own:file1".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut rt = runtime(size(), move |s| {
+            crate::ui::live::remember_title_page(&page);
+            assert_eq!(crate::ui::live::take_title_rows_built(), 2, "a title page builds its chooser rows once when remembered");
+            s.multiview = Some(Multiview::new_for("s-title-cost".into(), phone));
+            s.mv_max = max;
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+            let id = "p0".to_string();
+            let item = Playing { title: "Playing".into(), media_key: "live|u|a".into(), ..Default::default() };
+            crate::test_backend(Box::new(PaneProbe(p.clone())));
+            s.open_claimed_pane(&Proposed::new(id.clone(), item), &Accepted { id, k: "live|u|a".into(), source: "login".into() });
+            s.titles.clear();
+        });
+        assert_eq!(crate::ui::live::take_title_rows_built(), 0, "drawing the chooser does not rebuild remembered rows");
+        for _ in 0..5 {
+            let rows = choices(&rt.state);
+            assert!(rows.iter().any(|c| c.title == "Own Film · My File"), "the remembered own file is still offered");
+            assert!(rows.iter().any(|c| c.title == "Own Film · HD"), "the remembered copy is still offered");
+        }
+        assert_eq!(crate::ui::live::take_title_rows_built(), 0, "five chooser frames do not rebuild rows");
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        settle(&mut rt);
+        assert!(rt.state.titles.is_empty(), "polling cleared the title-page cache while something played");
+        assert!(choices(&rt.state).iter().any(|c| c.title == "Own Film · My File"));
+        assert_eq!(crate::ui::live::take_title_rows_built(), 0, "polling does not rebuild remembered rows either");
+        crate::ui::live::forget_title_streams();
     }
 
     #[test]

@@ -15832,7 +15832,7 @@ mod tests {
                 copies: vec![crate::model::Copy { label: "HD".into(), media_key: "movie|u|9".into(), provider: "A".into(), ..Default::default() }],
                 ..Default::default()
             };
-            let has = |key: &str| crate::ui::live::cached_title_streams().iter().any(|t| t.copies.iter().any(|c| c.media_key.as_str() == key));
+            let has = |key: &str| crate::ui::live::cached_title_streams().iter().any(|t| t.rows.iter().any(|r| r.item.media_key.as_str() == key));
             // The answer to a title page ask.
             crate::ui::live::forget_title_streams();
             s.titles.push_back((1.0, Open { card: card.clone(), page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None }));

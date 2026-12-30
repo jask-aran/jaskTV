@@ -1466,11 +1466,13 @@ impl State {
 }
 
 /// One cached stream the Multiview chooser offers: the row's words and the item core will be asked to claim.
+#[derive(Clone)]
 pub(crate) struct CachedRow { pub title: String, pub detail: String, pub item: Playing }
 
-/// What one title page had that the Multiview chooser can offer: its copies and own files, without the rest of the page.
+/// What one title page had that the Multiview chooser can offer: its identity and prebuilt rows, without the rest of
+/// the page, so drawing the chooser only clones them.
 #[derive(Clone)]
-pub(crate) struct TitleStreams { pub card: crate::Card, pub copies: Vec<crate::model::Copy>, pub own: Vec<crate::model::Episode> }
+pub(crate) struct TitleStreams { key: String, tmdb: Option<i64>, show: bool, pub rows: Vec<CachedRow> }
 
 /// The most title pages whose streams are remembered.
 const TITLE_STREAMS_KEEP: usize = 24;
@@ -1480,7 +1482,14 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
-fn same_title(a: &crate::Card, b: &crate::Card) -> bool {
+#[cfg(test)]
+thread_local! { static TITLE_ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Test count of chooser rows built from title pages since the last call.
+#[cfg(test)]
+pub(crate) fn take_title_rows_built() -> usize { TITLE_ROWS_BUILT.with(|c| c.replace(0)) }
+
+fn same_title(a: &TitleStreams, b: &crate::Card) -> bool {
     (!a.key.is_empty() && a.key == b.key) || (a.tmdb.is_some() && a.tmdb == b.tmdb && a.show == b.show)
 }
 
@@ -1488,17 +1497,27 @@ fn same_title(a: &crate::Card, b: &crate::Card) -> bool {
 /// something plays, and pages expire after two minutes, so only the playable parts are kept, bounded and newest
 /// first, without the URLs and artwork of the page.
 pub(crate) fn remember_title_page(page: &crate::TitlePage) {
-    let copies: Vec<crate::model::Copy> = page.copies.iter().filter(|c| !c.media_key.is_empty())
-        .map(|c| crate::model::Copy { label: c.label.clone(), media_key: c.media_key.clone(), version: c.version.clone(), provider: c.provider.clone(), ..Default::default() })
-        .collect();
-    let own: Vec<crate::model::Episode> = page.own.iter().filter(|e| !e.media_key.is_empty())
-        .map(|e| crate::model::Episode { label: e.label.clone(), name: e.name.clone(), media_key: e.media_key.clone(), ..Default::default() })
-        .collect();
-    if copies.is_empty() && own.is_empty() { return; }
-    let entry = TitleStreams { card: page.card.clone(), copies, own };
+    let mut rows = Vec::new();
+    for copy in &page.copies {
+        if copy.media_key.is_empty() { continue; }
+        #[cfg(test)]
+        TITLE_ROWS_BUILT.with(|c| c.set(c.get() + 1));
+        let detail = if copy.version.is_empty() { copy.provider.clone() } else { copy.version.clone() };
+        let play = Playing { title: page.card.title.clone(), subtitle: Some(copy.label.clone()).filter(|l| !l.is_empty()), media_key: copy.media_key.clone(), ..Default::default() };
+        rows.push(CachedRow { title: format!("{} · {}", page.card.title, copy.label), detail, item: play });
+    }
+    for ep in &page.own {
+        if ep.media_key.is_empty() { continue; }
+        #[cfg(test)]
+        TITLE_ROWS_BUILT.with(|c| c.set(c.get() + 1));
+        let play = Playing { title: page.card.title.clone(), subtitle: Some(ep.label.clone()), media_key: ep.media_key.clone(), ..Default::default() };
+        rows.push(CachedRow { title: format!("{} · {}", page.card.title, ep.label), detail: ep.name.clone().unwrap_or_default(), item: play });
+    }
+    if rows.is_empty() { return; }
+    let entry = TitleStreams { key: page.card.key.clone(), tmdb: page.card.tmdb, show: page.card.show, rows };
     TITLE_STREAMS.with(|c| {
         let mut all = c.borrow_mut();
-        all.retain(|t| !same_title(&t.card, &page.card));
+        all.retain(|t| !same_title(t, &page.card));
         all.push_front(entry);
         while all.len() > TITLE_STREAMS_KEEP { all.pop_back(); }
     });
@@ -1512,21 +1531,15 @@ pub(crate) fn cached_title_streams() -> Vec<TitleStreams> { TITLE_STREAMS.with(|
 pub(crate) fn forget_title_streams() { TITLE_STREAMS.with(|c| c.borrow_mut().clear()); }
 
 /// Every remembered title's copies and own files as chooser rows; the same shape as the games and channels rows.
-pub(crate) fn multiview_title_streams() -> Vec<CachedRow> {
+/// Rows already in `seen` are skipped before cloning.
+pub(crate) fn multiview_title_streams(seen: &std::collections::HashSet<String>) -> Vec<CachedRow> {
     TITLE_STREAMS.with(|c| {
         let mut out = Vec::new();
         let all = c.borrow();
         for t in all.iter() {
-            for copy in &t.copies {
-                if copy.media_key.is_empty() { continue; }
-                let detail = if copy.version.is_empty() { copy.provider.clone() } else { copy.version.clone() };
-                let play = Playing { title: t.card.title.clone(), subtitle: Some(copy.label.clone()).filter(|l| !l.is_empty()), media_key: copy.media_key.clone(), ..Default::default() };
-                out.push(CachedRow { title: format!("{} · {}", t.card.title, copy.label), detail, item: play });
-            }
-            for ep in &t.own {
-                if ep.media_key.is_empty() { continue; }
-                let play = Playing { title: t.card.title.clone(), subtitle: Some(ep.label.clone()), media_key: ep.media_key.clone(), ..Default::default() };
-                out.push(CachedRow { title: format!("{} · {}", t.card.title, ep.label), detail: ep.name.clone().unwrap_or_default(), item: play });
+            for row in &t.rows {
+                if seen.contains(row.item.media_key.as_str()) { continue; }
+                out.push(row.clone());
             }
         }
         out
