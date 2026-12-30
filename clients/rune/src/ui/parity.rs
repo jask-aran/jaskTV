@@ -1567,7 +1567,9 @@ fn a_tv_types_the_debrid_key_and_masks_it() {
     assert_eq!(rt.state.query.text, "", "search is left alone");
 }
 
-fn guest_room_state(s: &mut State) {
+fn guest_room_state(s: &mut State) { guest_room_state_playing(s, true); }
+
+fn guest_room_state_playing(s: &mut State, room_playing: bool) {
     s.clock = 1.0;
     s.play(crate::Playing { media_key: "movie|tmdb|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() }, vec![]);
     if let Some(p) = &mut s.play { p.duration = 6000.0; p.shown_until = 10.0; }
@@ -1578,7 +1580,7 @@ fn guest_room_state(s: &mut State) {
                 { "id": "h", "name": "Sam", "host": true, "here": true, "has": "own", "device": "pc" },
                 { "id": "g", "name": "Ada", "host": false, "here": true, "has": "own", "device": "phone" }
             ],
-            "playback": { "media": { "kind": "movie", "title": "Dune" }, "playing": true, "atMs": 0, "hostMs": 0, "seq": 2, "by": "h", "what": "played" },
+            "playback": { "media": { "kind": "movie", "title": "Dune" }, "playing": room_playing, "atMs": 0, "hostMs": 0, "seq": 2, "by": "h", "what": "played" },
             "hostOnly": false, "sharing": { "on": false, "upBps": 0, "fits": true }, "seq": 2 }
     })).unwrap();
     crate::rooms::adopt(s, snap);
@@ -1688,6 +1690,58 @@ fn a_media_pause_tells_the_room_paused_when_the_engine_snapshot_lags() {
     assert_eq!(plays.len(), 1, "the media pause tells the room it paused: {log:?}");
     let body: serde_json::Value = serde_json::from_str(&plays[0].1).expect("the room play body is JSON");
     assert_eq!(body["playing"], serde_json::Value::Bool(false), "the room is told the phone paused: {body}");
+}
+
+/// A media play tells a paused room `playing:true` even while the engine is still opening and its playing reads false.
+#[cfg(engine)]
+#[test]
+fn a_media_play_tells_the_room_playing_while_the_engine_is_still_opening() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::backend::{self, Backend};
+    use rune::NativeSurface;
+
+    /// Stands in for Exo while a film opens: no current-generation snapshot is live yet, so playing() stays false.
+    struct Opening { surface: NativeSurface, asked: Arc<AtomicBool> }
+    impl Backend for Opening {
+        fn surface(&self) -> &NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { true }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { false }
+        fn time(&self) -> f64 { 42.0 }
+        fn duration(&self) -> f64 { 6000.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, play: bool) { self.asked.store(play, Ordering::Relaxed); }
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> Arc<[backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    let asked = Arc::new(AtomicBool::new(false));
+    let engine_asked = asked.clone();
+    let mut rt = runtime(move |s| {
+        crate::test_backend(Box::new(Opening { surface: NativeSurface::new(), asked: engine_asked }));
+        guest_room_state_playing(s, false);
+    });
+    crate::rooms::clear_sent();
+    rt.update(|s, tx| crate::outside::media_button(s, tx, 0, 0));
+    assert!(asked.load(Ordering::Relaxed), "the media play asked the engine to play");
+    let log = crate::rooms::sent_log();
+    let plays: Vec<_> = log.iter().filter(|(p, _)| p == "/api/room/play").collect();
+    assert_eq!(plays.len(), 1, "the media play tells the paused room it is playing: {log:?}");
+    let body: serde_json::Value = serde_json::from_str(&plays[0].1).expect("the room play body is JSON");
+    assert_eq!(body["playing"], serde_json::Value::Bool(true), "the room is told the phone is playing: {body}");
 }
 
 /// Without an engine the media pause goes through the browser's player, which tells the room itself; the button must
