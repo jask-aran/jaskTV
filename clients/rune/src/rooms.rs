@@ -29,6 +29,15 @@ pub(crate) fn snapshot_clones() -> usize { SNAPSHOT_CLONES.with(|c| c.get()) }
 #[cfg(test)]
 pub(crate) fn clear_snapshot_clones() { SNAPSHOT_CLONES.with(|c| c.set(0)); }
 
+#[cfg(test)]
+thread_local! { static MEDIA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn media_builds() -> usize { MEDIA_BUILDS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_media_builds() { MEDIA_BUILDS.with(|c| c.set(0)); }
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -573,10 +582,43 @@ pub(crate) fn actor_line(v: &View) -> String {
     }
 }
 
+fn item_live(item: &Playing) -> bool {
+    item.media_key.starts_with("live|") || item.media_key.starts_with("live:")
+}
+
+fn item_kind(item: &Playing) -> &'static str {
+    if item_live(item) { "live" } else if item.show { "episode" } else { "movie" }
+}
+
+fn item_runtime_ms(item: &Playing, duration: f64) -> i64 {
+    if item_live(item) { 0 } else { (duration.max(0.0) * 1000.0) as i64 }
+}
+
+/// Whether `text` is `n` as [`i64::to_string`] writes it, without making the String.
+fn int_is(n: i64, text: &str) -> bool {
+    let mut buf = [0u8; 20];
+    let negative = n < 0;
+    let mut left = n.unsigned_abs();
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 { break; }
+    }
+    if negative {
+        if at == 0 { return false; }
+        at -= 1;
+        buf[at] = b'-';
+    }
+    &buf[at..] == text.as_bytes()
+}
+
 /// Turns the app's playing item into the small description core shares. No URL or path crosses here.
 pub(crate) fn media_of(item: &Playing, duration: f64) -> Media {
-    let live = item.media_key.starts_with("live|") || item.media_key.starts_with("live:");
-    let kind = if live { "live" } else if item.show { "episode" } else { "movie" };
+    #[cfg(test)]
+    MEDIA_BUILDS.with(|c| c.set(c.get() + 1));
+    let live = item_live(item);
     let mut ids = Vec::new();
     if let Some(tmdb) = item.tmdb {
         ids.push(("tmdb".into(), tmdb.to_string()));
@@ -584,38 +626,62 @@ pub(crate) fn media_of(item: &Playing, duration: f64) -> Media {
         ids.push(("key".into(), item.media_key.clone()));
     }
     Media {
-        kind: kind.into(),
+        kind: item_kind(item).into(),
         ids,
         title: item.title.clone(),
         year: None,
         season: item.season.map(|v| v as i32),
         episode: item.episode.map(|v| v as i32),
-        runtime_ms: if live { 0 } else { (duration.max(0.0) * 1000.0) as i64 },
+        runtime_ms: item_runtime_ms(item, duration),
         channel: live.then(|| item.media_key.clone()),
     }
 }
 
-fn same_ids(a: &Media, b: &Media) -> bool {
-    a.ids.iter().any(|(k, v)| b.ids.iter().any(|(k2, v2)| k == k2 && v == v2 && !v.is_empty()))
+/// Whether the item's one id is among the room's, read from the item rather than its `media_of` copy.
+fn item_has_room_id(item: &Playing, room: &Media) -> bool {
+    match item.tmdb {
+        Some(tmdb) => room.ids.iter().any(|(k, v)| k.as_str() == "tmdb" && int_is(tmdb, v)),
+        None if !item.media_key.is_empty() => room.ids.iter().any(|(k, v)| k.as_str() == "key" && v.as_str() == item.media_key.as_str()),
+        None => false,
+    }
 }
 
 /// Whether this device's item is the same work the room watches: live by channel, episodes by season and episode,
-/// and films or episodes by shared id or title.
-fn same_media(own: &Media, room: &Media) -> bool {
-    if own.kind != room.kind { return false; }
-    match room.kind.as_str() {
-        "live" => own.channel.is_some() && own.channel == room.channel,
-        "episode" => own.season == room.season && own.episode == room.episode
-            && (same_ids(own, room) || !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title)),
-        _ => same_ids(own, room) || !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title),
+/// and films or episodes by shared id or title, without building a `Media` to compare.
+fn same_playing(item: &Playing, duration: f64, room: &Media) -> bool {
+    let kind = item_kind(item);
+    if kind != room.kind.as_str() { return false; }
+    match kind {
+        "live" => room.channel.as_deref() == Some(item.media_key.as_str()),
+        "episode" => room.season == item.season.map(|v| v as i32) && room.episode == item.episode.map(|v| v as i32)
+            && (item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title)),
+        _ => item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title),
     }
 }
 
 /// Whether a title-only match is another cut of the same film or the same episode, not another episode or channel.
-fn same_cut(own: &Media, room: &Media) -> bool {
-    if own.kind != room.kind || own.kind == "live" { return false; }
-    if own.kind == "episode" { return own.season == room.season && own.episode == room.episode; }
+fn same_cut_playing(item: &Playing, room: &Media) -> bool {
+    let kind = item_kind(item);
+    if kind != room.kind.as_str() || kind == "live" { return false; }
+    if kind == "episode" { return room.season == item.season.map(|v| v as i32) && room.episode == item.episode.map(|v| v as i32); }
     true
+}
+
+/// Whether `media_of(item, duration)` would equal `m`, read without building the copy.
+fn media_matches(item: &Playing, duration: f64, m: &Media) -> bool {
+    let ids_ok = match item.tmdb {
+        Some(tmdb) => m.ids.len() == 1 && m.ids[0].0 == "tmdb" && !m.ids[0].1.is_empty() && int_is(tmdb, &m.ids[0].1),
+        None if !item.media_key.is_empty() => m.ids.len() == 1 && m.ids[0].0 == "key" && m.ids[0].1 == item.media_key,
+        None => m.ids.is_empty(),
+    };
+    ids_ok
+        && m.kind == item_kind(item)
+        && m.title == item.title
+        && m.year.is_none()
+        && m.season == item.season.map(|v| v as i32)
+        && m.episode == item.episode.map(|v| v as i32)
+        && m.runtime_ms == item_runtime_ms(item, duration)
+        && m.channel.as_deref() == item_live(item).then_some(item.media_key.as_str())
 }
 
 pub(crate) fn version_nudge(own_runtime_ms: i64, room_runtime_ms: i64) -> Option<String> {
@@ -652,15 +718,15 @@ fn situation_in(u: &Ui, s: &State) -> Own {
     let Some(play) = &s.play else {
         return if u.made_up { Own::Missing } else { Own::Looking };
     };
-    let own = media_of(&play.item, play.duration);
-    if same_media(&own, room) {
-        if let Some(words) = version_nudge(own.runtime_ms, room.runtime_ms) {
+    let runtime_ms = item_runtime_ms(&play.item, play.duration);
+    if same_playing(&play.item, play.duration, room) {
+        if let Some(words) = version_nudge(runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
         }
         return Own::Own;
     }
-    if same_cut(&own, room) && !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title) {
-        if let Some(words) = version_nudge(own.runtime_ms, room.runtime_ms) {
+    if same_cut_playing(&play.item, room) && !play.item.title.is_empty() && play.item.title.eq_ignore_ascii_case(&room.title) {
+        if let Some(words) = version_nudge(runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
         }
         return Own::OtherVersion("Different version. Time is nudged to match.".into());
@@ -921,8 +987,7 @@ pub(crate) fn follow_host(s: &mut State, now: f64) -> bool {
         u.host_seen = p.seq;
         let play = s.play.as_ref()?;
         if play.error.is_some() { return None; }
-        let own = media_of(&play.item, play.duration);
-        if !same_media(&own, room) { return None; }
+        if !same_playing(&play.item, play.duration, room) { return None; }
         let room_ms = match u.anchor {
             Some(a) if a.seq == p.seq => a.expected(now),
             _ => p.at_ms,
@@ -966,8 +1031,7 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
         if u.guest_hold.is_some() { u.guest_hold = None; }
         let p = s.play.as_ref()?;
         if p.error.is_some() { return None; }
-        let own = media_of(&p.item, p.duration);
-        if !same_media(&own, room) { return None; }
+        if !same_playing(&p.item, p.duration, room) { return None; }
         let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
         let target = sync_target_ms(sync.at_ms, room.runtime_ms, own_dur);
         let now_ms = (p.time() * 1000.0) as i64;
@@ -1019,19 +1083,19 @@ fn report_host(s: &mut State, now: f64) {
         let v = snap.view.as_ref()?;
         let p = s.play.as_ref()?;
         if u.report_in_flight { return None; }
-        let media = media_of(&p.item, p.duration);
         let playing = p.playing();
         let at = (p.time() * 1000.0).max(0.0) as i64;
         let old = &v.playback;
-        let new_title = old.media.as_ref() != Some(&media);
+        let new_title = old.media.as_ref().is_none_or(|m| !media_matches(&p.item, p.duration, m));
         let toggled = old.media.is_some() && old.playing != playing;
         let anchor = u.anchor;
         let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
-        let jumped = old.media.is_some() && media.kind != "live" && (at - expected).abs() > JUMP_MS;
+        let jumped = old.media.is_some() && !item_live(&p.item) && (at - expected).abs() > JUMP_MS;
         if !(new_title || toggled || jumped) { return None; }
         let seq = old.seq;
         u.report_in_flight = true;
         u.anchor = Some(Anchor { seq, at_ms: at, playing, at: now });
+        let media = media_of(&p.item, p.duration);
         if new_title || toggled {
             Some(("/api/room/play", json!({ "media": media, "playing": playing, "atMs": at })))
         } else {
@@ -1729,6 +1793,32 @@ mod tests {
         adopt(&mut s, snap);
         s.stop(&mut tx);
         assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room/leave"));
+    }
+
+    #[test]
+    fn a_quiet_poll_and_player_chrome_build_no_media_copies() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let playing = s.play.as_ref().unwrap().playing();
+        for role in ["guest", "host"] {
+            let snap = Snapshot {
+                open: true, role: role.into(), you: if role == "guest" { "g".into() } else { "h".into() }, state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+                view: Some(View { playback: Playback { media: Some(media.clone()), playing, at_ms: 0, host_ms: 0, seq: 1, by: "h".into(), what: "played".into() }, ..view_of(media.clone()) }),
+                sync: Some(Sync { playing, at_ms: 0 }), ..Default::default()
+            };
+            s.clock = 1.0;
+            adopt(&mut s, snap);
+            ui(|u| { u.next_poll = 100.0; u.report_in_flight = false; });
+            clear_media_builds();
+            let mut tx = Tx::default();
+            for i in 0..20 { crate::poll(&mut s, 1.0 + i as f64 * 0.01, &mut tx); }
+            let _ = situation(&s);
+            let _ = chrome(&s);
+            assert_eq!(media_builds(), 0, "{role}: a quiet poll, situation or chrome built a media copy");
+        }
     }
 
 }
