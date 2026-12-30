@@ -68,7 +68,7 @@ internal object AppIcon {
         val file = File(context.filesDir, "icon-title")
         val bytes = file.readBytes()
         file.delete()
-        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
         val whole = Bitmap.createBitmap(324, 324, Bitmap.Config.ARGB_8888)
         Canvas(whole).apply {
             drawColor(Color.BLACK)
