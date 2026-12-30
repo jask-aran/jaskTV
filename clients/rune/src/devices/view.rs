@@ -73,12 +73,9 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
     let remote = { let id = id.clone(); move |s: &mut State| { s.devices.typing.close_box(); s.devices.remote = Some(id.clone()); } };
     let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
     let Some(on) = On::of(&x["presence"]) else {
-        let mut about = if let Some(why) = x["problem"].as_str() { why.to_string() }
+        let about = if let Some(why) = x["problem"].as_str() { why.to_string() }
             else if from_here { format!("Playing from {}", crate::ui::this_computer(false)) }
             else if serves && near { "Your server".into() } else { idle_words(x) };
-        if serves {
-            if let Some(l) = crate::ui::downloads::away_for(s, Some(&id)) { about = format!("{about} · {}", crate::ui::downloads::away_words(l)); }
-        }
         let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near))
             .children(serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten());
         return Some(if sends.is_some() { pressed(one.child(act(format!("play-on-{key}"), &icons::PLAY, "Play", false, None)), move |s, _| sending(s)) }

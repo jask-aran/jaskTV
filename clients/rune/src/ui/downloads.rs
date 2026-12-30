@@ -383,8 +383,9 @@ pub(crate) fn away_icon(line: &AwayLine) -> &'static rune::Icon {
     if line.straight { &icons::HOME } else { &icons::SERVER }
 }
 
-/// The line to the home server, or to `device` where it is named.
+/// The line to the home server, or to `device` where it is named. Gone as soon as the server isn't away any more.
 pub(crate) fn away_for(s: &State, device: Option<&str>) -> Option<&AwayLine> {
+    if !away_possible(s) { return None; }
     match device {
         Some(d) => s.dl.away.iter().find(|l| l.device == d),
         None => s.dl.away.first(),
@@ -600,6 +601,7 @@ fn head(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
 
 /// The panel under the header's Downloads button, on every device.
 pub(super) fn panel(s: &State, width: f32, height: f32) -> El {
+    watch_away(s);
     let z = sizes();
     let phone = compact() && !on_tv();
     let wide = width - if phone { 28.0 } else { 24.0 };
@@ -753,27 +755,44 @@ mod tests {
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("downloads-popover").is_none() && rt.state.dl.open.is_none());
     }
-    /// The home server's line is on screen whenever the panel is, on every layout.
-    #[test]
-    fn the_line_to_home_is_shown_the_same_way() {
-        let mut rt = runtime(|s| {
-            sample(s);
-            s.dl.away = vec![AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: Some(2_000_000.0) }];
-        });
-        assert!(rt.presented("away-line-home").is_some());
-        assert_eq!(away_words(&rt.state.dl.away[0]), "Through a relay");
-        rt.update(|s, _| s.dl.away[0].straight = true);
-        for _ in 0..10 { rt.frame(1.0 / 60.0); }
-        assert!(rt.presented("away-line-home").is_some());
-        assert_eq!(away_words(&rt.state.dl.away[0]), "Straight to your home");
+    fn away_state(s: &mut State, straight: bool) {
+        s.prefs.server_base = "http://home.invalid".into();
+        s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+        s.dl.away = vec![AwayLine { device: "home".into(), straight, ms: Some(42.0), bps: Some(2_000_000.0) }];
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(std::time::Instant::now()); }
     }
 
-    /// With no home server away, /api/away is not asked for.
+    fn says(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
+
+    /// The line is drawn on the home server's Devices row and in the Downloads panel's subtitle, on every layout.
+    #[test]
+    fn the_line_to_home_is_shown_the_same_way() {
+        let mut rt = runtime(|s| { away_state(s, false); s.devices.open = true; });
+        assert!(rt.presented("away-line-home").is_some(), "the home server's row carries the line");
+        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Through a relay")).count(), 1, "said once on the row");
+        rt.update(|s, _| s.dl.away[0].straight = true);
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("away-line-home").is_some() && says(&rt, "Straight to your home"));
+        assert!(!says(&rt, "Through a relay"));
+
+        let rt = runtime(|s| { sample(s); away_state(s, false); });
+        assert!(rt.presented("downloads-popover").is_some());
+        assert!(says(&rt, "Through a relay"), "the Downloads panel's home-server place says how home is reached");
+    }
+
+    /// With no home server away, /api/away is not asked for, and a line from before is no longer shown.
     #[test]
     fn no_home_server_away_asks_nothing_of_the_line() {
-        let rt = runtime(sample);
+        let mut rt = runtime(sample);
         assert!(!away_possible(&rt.state));
         assert!(!watch_away(&rt.state));
+        rt.update(|s, _| {
+            away_state(s, false);
+            s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(false), ..Default::default() });
+        });
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert!(away_for(&rt.state, None).is_none(), "coming home hides the line");
+        assert!(!says(&rt, "Through a relay"));
     }
 
 }

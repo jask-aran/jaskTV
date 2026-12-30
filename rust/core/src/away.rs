@@ -14,6 +14,8 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,6 +36,14 @@ const AT_ONCE: usize = 24;
 const FIGURE: Duration = Duration::from_secs(300);
 /// So much waiting on the line makes a rate worth keeping.
 const LEAST: Duration = Duration::from_millis(250);
+/// And so many bytes: a small answer or a few bytes after an idle gap is no line.
+const FEW: u64 = 512 << 10;
+/// A read quicker than this was already buffered, not waiting on the line.
+const BUFFERED: Duration = Duration::from_millis(1);
+/// A write held this long means the reader is full, not that the line is slow.
+const HELD: Duration = Duration::from_millis(20);
+/// A wait this long is an idle connection or a server thinking, not a transfer in progress.
+const IDLE: Duration = Duration::from_secs(2);
 /// A chunk either way.
 const CHUNK: usize = 64 << 10;
 const READ: usize = 16 << 10;
@@ -60,25 +70,66 @@ impl Figure {
     }
 }
 
-/// Counts the bytes that reached the reader while it waited for them. A full player blocks the write, not the read,
-/// so its slow consumption is left out.
-struct Meter { bytes: u64, waited: Duration, figure: Arc<Mutex<Figure>> }
+/// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
+/// blocked write, the first byte after a request, and idle time are all left out.
+#[derive(Default)]
+struct Activity { sent: AtomicU64 }
 
-impl Meter {
-    fn new(figure: Arc<Mutex<Figure>>) -> Self { Self { bytes: 0, waited: Duration::ZERO, figure } }
-
-    fn add(&mut self, bytes: u64, wait: Duration) {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.waited = self.waited.saturating_add(wait);
-        if self.waited >= LEAST {
-            self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
-            (self.bytes, self.waited) = (0, Duration::ZERO);
-        }
+impl Activity {
+    fn sent(&self) { self.sent.fetch_add(1, Ordering::SeqCst); }
+    fn changed(&self, seen: &mut u64) -> bool {
+        let now = self.sent.load(Ordering::SeqCst);
+        if now == *seen { false } else { *seen = now; true }
     }
 }
 
-/// Copies one way, timing only the wait for more from `from`, not the wait for the reader to take it.
-async fn pump<R, W>(mut from: R, mut to: W, cap: usize, mut meter: Option<Meter>) -> std::io::Result<u64>
+struct Meter {
+    bytes: u64,
+    waited: Duration,
+    figure: Arc<Mutex<Figure>>,
+    activity: Option<Arc<Activity>>,
+    seen: u64,
+    underway: bool,
+}
+
+impl Meter {
+    fn new(figure: Arc<Mutex<Figure>>, activity: Option<Arc<Activity>>) -> Self {
+        Self { bytes: 0, waited: Duration::ZERO, figure, activity, seen: 0, underway: false }
+    }
+
+    fn reset(&mut self) { (self.bytes, self.waited) = (0, Duration::ZERO); }
+
+    /// A read returned `bytes` after waiting `wait`.
+    fn read(&mut self, bytes: u64, wait: Duration) {
+        let asked = match &self.activity { Some(a) => a.changed(&mut self.seen), None => false };
+        if asked || !self.underway {
+            self.underway = true;
+            self.reset();
+            return;
+        }
+        if wait >= IDLE {
+            self.underway = false;
+            self.reset();
+            return;
+        }
+        if wait < BUFFERED || bytes == 0 {
+            self.reset();
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.waited = self.waited.saturating_add(wait);
+        if self.bytes >= FEW && self.waited >= LEAST {
+            self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
+            self.reset();
+        }
+    }
+
+    /// A blocked write means the reader is full: its buffered data says nothing about the line.
+    fn wrote(&mut self, took: Duration) { if took >= HELD { self.reset(); } }
+}
+
+/// Copies one way. `meter` times only the wait for more from `from`, and only while a transfer is moving.
+async fn pump<R, W>(mut from: R, mut to: W, cap: usize, mut meter: Option<Meter>, activity: Option<Arc<Activity>>) -> std::io::Result<u64>
 where R: AsyncRead + Unpin, W: AsyncWrite + Unpin {
     let mut buf = vec![0u8; cap];
     let mut total = 0u64;
@@ -87,10 +138,22 @@ where R: AsyncRead + Unpin, W: AsyncWrite + Unpin {
         let n = from.read(&mut buf).await?;
         let wait = at.elapsed();
         if n == 0 { let _ = to.shutdown().await; return Ok(total); }
+        if let Some(a) = &activity { a.sent(); }
+        let wrote = Instant::now();
         to.write_all(&buf[..n]).await?;
+        let took = wrote.elapsed();
         total += n as u64;
-        if let Some(m) = meter.as_mut() { m.add(n as u64, wait); }
+        if let Some(m) = meter.as_mut() {
+            m.read(n as u64, wait);
+            m.wrote(took);
+        }
     }
+}
+
+/// Both ways at once, either one's failure ending the other, while a clean end still closes only its own half.
+async fn both<A, B>(a: A, b: B) -> std::io::Result<(u64, u64)>
+where A: Future<Output = std::io::Result<u64>>, B: Future<Output = std::io::Result<u64>> {
+    tokio::try_join!(a, b)
 }
 
 #[derive(Default)]
@@ -166,8 +229,11 @@ async fn through(core: &Arc<Core>, device: &str, mut tcp: TcpStream) -> Result<(
     let line = tokio::time::timeout(WITHIN, line(core, device)).await.map_err(|_| "home doesn't answer")??;
     let (mut send, mut recv) = line.open_bi().await.map_err(|e| e.to_string())?;
     let figure = with(|s| s.rates.entry(device.to_string()).or_default().clone());
+    let activity = Arc::new(Activity::default());
     let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
-    let (_up, down) = tokio::join!(pump(&mut tcp_r, &mut send, READ, None), pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure))));
+    let (up, down) = (pump(&mut tcp_r, &mut send, READ, None, Some(activity.clone())),
+        pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure, Some(activity))), None));
+    let _ = both(up, down).await;
     with(|s| if let Some(l) = s.lines.get_mut(device) { l.1 = Instant::now(); });
     Ok(())
 }
@@ -252,8 +318,11 @@ async fn carry(c: Connection, port: u16, used: impl Fn()) {
             let Ok(mut web) = TcpStream::connect(("127.0.0.1", port)).await else { return };
             let _ = web.set_nodelay(true);
             let figure = with(|s| s.rates.entry(key).or_default().clone());
+            let activity = Arc::new(Activity::default());
             let (mut web_r, mut web_w) = tokio::io::split(web);
-            let _ = tokio::join!(pump(&mut web_r, &mut send, CHUNK, Some(Meter::new(figure))), pump(&mut recv, &mut web_w, READ, None));
+            let (up, down) = (pump(&mut recv, &mut web_w, READ, None, Some(activity.clone())),
+                pump(&mut web_r, &mut send, CHUNK, Some(Meter::new(figure, Some(activity))), None));
+            let _ = both(up, down).await;
         });
     }
 }
@@ -291,8 +360,12 @@ pub(crate) fn choice(rows: &[Value], bps: Option<u64>, seconds: Option<f64>) -> 
 
 /// The best sustained figure kept for `device`, while it is fresh.
 pub(crate) fn bps(device: &str) -> Option<u64> {
-    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_mut()?.rates.get_mut(device)?.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now())
+    let figure = {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut()?.rates.get_mut(device)?.clone()
+    };
+    let got = figure.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now());
+    got
 }
 
 /// Devices reached this way now: whether straight or by a relay, and how fast it has been.
@@ -370,7 +443,7 @@ mod tests {
         assert!(is_door("http://127.0.0.1:23456/s/x") && !crate::api::at_home("http://127.0.0.1:23456") && crate::api::at_home("http://127.0.0.1:7000"));
         with(|s| s.doors.remove("home"));
     }
-    /// A slow line makes the reader wait; a full player blocks the write, which is no slow line.
+    /// A slow line makes the reader wait; a full player's buffered burst does not look fast.
     #[test]
     fn a_full_player_is_not_taken_for_a_slow_line() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -379,23 +452,75 @@ mod tests {
             let (mut src, from) = tokio::io::duplex(64 << 10);
             let (to, mut keep) = tokio::io::duplex(64 << 10);
             let feed = tokio::spawn(async move {
-                for _ in 0..12 { src.write_all(&[b'x'; 4096]).await.unwrap(); tokio::time::sleep(Duration::from_millis(30)).await; }
+                for _ in 0..40 { src.write_all(&[b'x'; 16 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(8)).await; }
                 src.shutdown().await.unwrap();
             });
-            let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while keep.read(&mut b).await.unwrap() > 0 {} });
-            pump(from, to, READ, Some(Meter::new(slow.clone()))).await.unwrap();
+            let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(slow.clone(), None)), None).await.unwrap();
             feed.await.unwrap(); drain.await.unwrap();
             let got = slow.lock().unwrap().bps(Instant::now()).expect("a sustained rate on a slow line");
-            assert!((500_000..5_000_000).contains(&got), "{got}");
+            assert!(got > 1_000_000 && got < 100_000_000, "{got}");
 
+            // A megabyte already buffered behind a slow reader, then a trickle that waits.
             let full = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(2 << 20);
+            let (to, mut drained) = tokio::io::duplex(16 << 10);
+            let writer = tokio::spawn(async move {
+                src.write_all(&vec![b'x'; 1 << 20]).await.unwrap();
+                for _ in 0..12 { src.write_all(&[b'y'; 8 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(30)).await; }
+                src.shutdown().await.unwrap();
+            });
+            let reader = tokio::spawn(async move {
+                let mut b = [0u8; 16 << 10];
+                let mut seen = 0usize;
+                while let Ok(n) = drained.read(&mut b).await {
+                    if n == 0 { break; }
+                    seen += n;
+                    if seen % (64 << 10) == 0 { tokio::time::sleep(Duration::from_millis(2)).await; }
+                }
+            });
+            pump(from, to, CHUNK, Some(Meter::new(full.clone(), None)), None).await.unwrap();
+            writer.await.unwrap(); reader.await.unwrap();
+            let got = full.lock().unwrap().bps(Instant::now());
+            assert!(got.is_none_or(|b| b < 5_000_000), "a full player's buffered burst is not a fast line: {got:?}");
+        });
+    }
+
+    /// A small answer or a burst after the server thought is not a line rate.
+    #[test]
+    fn an_answer_or_a_thought_is_not_a_line_rate() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let answer = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(64 << 10);
+            let (to, mut keep) = tokio::io::duplex(64 << 10);
+            let feed = tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(500)).await; src.write_all(&[b'a'; 2048]).await.unwrap(); src.shutdown().await.unwrap(); });
+            let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(answer.clone(), None)), None).await.unwrap();
+            feed.await.unwrap(); drain.await.unwrap();
+            assert_eq!(answer.lock().unwrap().bps(Instant::now()), None, "a 2 KB answer after half a second is no slow line");
+
+            let thought = Arc::new(Mutex::new(Figure::default()));
             let (mut src, from) = tokio::io::duplex(1 << 20);
-            let (to, mut drained) = tokio::io::duplex(1024);
-            let writer = tokio::spawn(async move { src.write_all(&vec![b'x'; 1 << 20]).await.unwrap(); src.shutdown().await.unwrap(); });
-            let reader = tokio::spawn(async move { let mut b = [0u8; 512]; while drained.read(&mut b).await.unwrap() > 0 { tokio::time::sleep(Duration::from_millis(20)).await; } });
-            let _ = tokio::time::timeout(Duration::from_millis(450), pump(from, to, CHUNK, Some(Meter::new(full.clone())))).await;
-            writer.abort(); reader.abort();
-            assert_eq!(full.lock().unwrap().bps(Instant::now()), None, "a player that reads slowly is not a slow line");
+            let (to, mut keep) = tokio::io::duplex(64 << 10);
+            let feed = tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(300)).await; src.write_all(&vec![b'b'; 700 << 10]).await.unwrap(); src.shutdown().await.unwrap(); });
+            let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            pump(from, to, READ, Some(Meter::new(thought.clone(), None)), None).await.unwrap();
+            feed.await.unwrap(); drain.await.unwrap();
+            assert_eq!(thought.lock().unwrap().bps(Instant::now()), None, "the wait before the first byte is not the line");
+        });
+    }
+
+    /// A failure one way ends both ways at once; a clean end does not.
+    #[test]
+    fn either_way_failing_ends_both() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let failed = both(std::future::pending::<std::io::Result<u64>>(), async { Err(std::io::Error::new(std::io::ErrorKind::Other, "gone")) });
+            let got = tokio::time::timeout(Duration::from_millis(200), failed).await.expect("the other way was left hanging");
+            assert!(got.is_err());
+            let clean = both(async { Ok(5) }, async { Ok(3) });
+            assert_eq!(clean.await.unwrap(), (5, 3));
         });
     }
 
@@ -416,7 +541,8 @@ mod tests {
     fn a_slow_line_picks_a_copy_that_fits() {
         let rows = vec![json!({ "key": "big", "size": 8_000_000_000u64 }), json!({ "key": "small", "size": 1_000_000_000u64 })];
         let hour = Some(3600.0);
-        assert_eq!(choice(&rows, Some(2_000_000), hour), Some(1), "8 GB over an hour needs 17.8 Mbit/s");
+        assert_eq!(choice(&rows, Some(5_000_000), hour), Some(1), "8 GB over an hour needs 17.8 Mbit/s, 1 GB needs 2.3");
+        assert_eq!(choice(&rows, Some(1_000_000), hour), None, "nothing fits: the first stays");
         assert_eq!(choice(&rows, Some(50_000_000), hour), None, "a fast line keeps the first");
         assert_eq!(choice(&rows, None, hour), None, "an unknown line changes nothing");
         assert!(fits(20_000_000, 8_000_000_000, 3600.0) && !fits(10_000_000, 8_000_000_000, 3600.0));
