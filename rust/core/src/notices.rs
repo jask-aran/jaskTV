@@ -1,6 +1,7 @@
 //! What a phone tells its owner about with the app closed: games and programmes they asked for, and new episodes. Core writes
 //! what is to come into one small file, `notices.json`, whenever something it goes by changes; the phone's own side
-//! (Notices.kt) sets its alarm from that file alone, so nothing of core has to run for a notification.
+//! (Notices.kt) sets its alarm from that file alone, so nothing of core has to run for a notification. A Windows PC goes by the
+//! same plan, with core running by the clock ([`plan`]).
 //!
 //! A game can be moved. A few times a day the phone has [`refresh`] read the schedules again, which needs no core either: it
 //! asks the sports sources for the teams and games in the file, and never the playlist's provider.
@@ -59,7 +60,7 @@ static WANTS: Mutex<Wants> = Mutex::new(Wants { games: false, programmes: false,
 static TOLD: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static LOOK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// `tell` hears that the file has changed. Only a phone asks: nothing of this runs where nobody does.
+/// `tell` hears that the file has changed. Only a phone and a Windows PC ask: nothing of this runs where nobody does.
 pub fn on_plan(tell: impl Fn() + Send + Sync + 'static) {
     let _ = TOLD.set(Box::new(tell));
 }
@@ -93,6 +94,18 @@ fn file(base: &Path) -> PathBuf { base.join("notices.json") }
 pub(crate) fn read(base: &Path) -> Plan {
     std::fs::read(file(base)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
+
+/// The plan, for an app that runs: none while it's still that of a profile the device has left.
+pub fn plan() -> Option<Plan> {
+    let plan = read(&crate::base_dir());
+    (on_profile()? == plan.profile).then_some(plan)
+}
+
+/// A new secret, for an app whose notifications come back as links.
+pub fn key() -> String { jasktv_engine::crypto::random_secret(24) }
+
+/// The profile this device is on.
+pub fn on_profile() -> Option<String> { crate::share::core().map(|c| c.link.profile()) }
 
 fn write(base: &Path, plan: &Plan) -> bool {
     if read(base) == *plan && file(base).exists() { return false; }

@@ -102,6 +102,9 @@ pub(crate) fn known(core: &Arc<Core>) {
     let _ = CORE.set(Arc::downgrade(core));
 }
 
+/// The core that runs in this app.
+pub(crate) fn core() -> Option<Arc<Core>> { CORE.get()?.upgrade() }
+
 /// How things stand, for the app's icon by the clock: read from memory, as it's asked for all day.
 pub fn glance() -> Option<Value> {
     let core = CORE.get()?.upgrade()?;

@@ -292,7 +292,8 @@ pub fn start() {
                 eprintln!("jasktv: stage {st} diagnostic embedded launch (core stage {})", jasktv_core::stage());
             }
             #[cfg(windows)]
-            { jasktv_core::set_sound_maker(crate::tv_sound::Library); jasktv_core::offer_screens(); }
+            { jasktv_core::set_sound_maker(crate::tv_sound::Library); jasktv_core::offer_screens();
+              crate::tray::listen(crate::prefs::Prefs::load().notify); }
             #[cfg(target_os = "android")]
             { jasktv_core::set_sound_maker(crate::tv_sound::Codecs); jasktv_core::on_feeding(crate::android::feeding);
               crate::notices::listen(crate::prefs::Prefs::load().notify); }
