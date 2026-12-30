@@ -673,6 +673,8 @@ struct Node {
     #[cfg(test)]
     rejoin_waits: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    dial_wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     live_source: Mutex<Option<Arc<dyn Fn() -> io::Result<super::share::Upstream> + Send + Sync>>>,
 }
 
@@ -742,6 +744,8 @@ impl Node {
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            dial_wake_hook: Mutex::new(None),
+            #[cfg(test)]
             live_source: Mutex::new(None),
         });
         node.start_accept();
@@ -792,6 +796,8 @@ impl Node {
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            dial_wake_hook: Mutex::new(None),
+            #[cfg(test)]
             live_source: Mutex::new(None),
         })
     }
@@ -822,6 +828,11 @@ impl Node {
     #[cfg(test)]
     fn set_join_hook(&self, hook: Option<Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>>) {
         *self.join_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn set_dial_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.dial_wake_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// Drops a room that was replaced or cleared: a guest stops reconnecting and its endpoint closes.
@@ -1793,6 +1804,11 @@ fn rejoin(node: Arc<Node>) {
                 guest_dial_with(n2, addr, String::new(), String::new(), Some(resume)).await;
                 dialed.store(true, Ordering::SeqCst);
                 wake.wake_waiters();
+                #[cfg(test)]
+                {
+                    let hook = wake.dial_wake_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(hook) = hook { hook(); }
+                }
             });
             loop {
                 let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -4365,6 +4381,95 @@ mod tests {
         g.begin_rejoin();
         wait_for(&g, "the guest retries its resume and joins", |s| s["state"] == "joined");
         assert_eq!(tries.load(Ordering::SeqCst), 2, "the first resume died before an answer; the second still presented the credential");
+        g.shutdown_for_test();
+        fake.stop_join();
+    }
+
+    #[test]
+    fn a_wake_before_the_resume_task_finishes_still_retries_at_once() {
+        use std::sync::atomic::AtomicUsize;
+        let fake = Net::start(RelayMode::Disabled, false).unwrap();
+        let addr = fake.end.addr();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let count = tries.clone();
+        let fake_end = fake.end.clone();
+        fake.handle.spawn(async move {
+            for _ in 0..2 {
+                let Some(incoming) = fake_end.accept().await else { break; };
+                let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(2), async { incoming.await }).await else { break; };
+                let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await else { break; };
+                let Ok(Ok(Some(bytes))) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv, HELLO_MOST)).await else { break; };
+                let Ok(auth) = serde_json::from_slice::<Auth>(&bytes) else { break; };
+                if auth.resume.as_deref() != Some("resume-token-for-wake") { break; }
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = conn.close(1u8.into(), b"drop");
+                    continue;
+                }
+                let yes = frame_bytes(&Ack { ok: true, seat: "g-seat".into(), resume: "r-new".into() });
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), write_frame(&mut send, &yes)).await, Ok(Ok(()))) { break; }
+                let hello = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv, MOST)).await;
+                if !matches!(hello, Ok(Ok(Some(_)))) { break; }
+                let view = frame_bytes(&Down::View(view_with_playback()));
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), write_frame(&mut send, &view)).await, Ok(Ok(()))) { break; }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let g = guest("g0000203", "Dee");
+        let woke = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let woke = woke.clone();
+            let release = release.clone();
+            g.set_dial_wake_hook(Some(Arc::new(move || {
+                woke.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*release;
+                let mut go = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*go { go = cv.wait(go).unwrap_or_else(|e| e.into_inner()); }
+            }) as Arc<dyn Fn() + Send + Sync>));
+        }
+        {
+            let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(gs) = &mut s.me else { panic!("expected guest") };
+            gs.status = GuestStatus::Reconnecting;
+            gs.resume = Some("resume-token-for-wake".into());
+            gs.host_addr = Some(addr);
+        }
+        g.begin_rejoin();
+        // Hold the first attempt unfinished after its wake until the rejoin thread has re-rested. Without the
+        // done flag the thread is now parked until the deadline with no later wake to free it.
+        let setup = Instant::now() + Duration::from_secs(2);
+        while !(woke.load(Ordering::SeqCst) && g.rejoin_waits.load(Ordering::SeqCst) >= 2) {
+            if Instant::now() >= setup {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+                g.leave_guest();
+                g.shutdown_for_test();
+                fake.stop_join();
+                panic!("the first attempt never woke the rejoin thread and came to rest");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if g.snapshot()["state"] == "joined" { break; }
+            if Instant::now() >= until {
+                let state = g.snapshot()["state"].clone();
+                g.leave_guest();
+                g.shutdown_for_test();
+                fake.stop_join();
+                panic!("the retry waited for the deadline after the task's wake instead of retrying; state {state}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tries.load(Ordering::SeqCst), 2, "the retry presented the credential after the first attempt closed");
+        g.leave_guest();
         g.shutdown_for_test();
         fake.stop_join();
     }
