@@ -71,6 +71,11 @@ impl Shortcut {
     const fn shown(self, shown: &'static str) -> Self { Self { shown, ..self } }
 }
 
+/// The list's words in the active language, looked up from the English text in [`GROUPS`].
+pub(super) fn word(name: &'static str) -> &'static str {
+    crate::i18n::text(crate::i18n::Key::named(crate::i18n::KEYS, name))
+}
+
 const PAGE: &[Place] = &[Place::Page];
 const FILM: &[Place] = &[Place::Film];
 const LIVE: &[Place] = &[Place::Live];
@@ -268,7 +273,7 @@ fn close(s: &mut State, what: Do, tx: &mut Tx) {
     tx.instant();
 }
 
-fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+pub(super) fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let clock = s.clock;
     // The small player has no room for any of these: they open in the full window.
     if s.small && matches!(what, Do::List | Do::Devices | Do::Tracks | Do::Info | Do::Episodes | Do::Copies | Do::OnNow | Do::Streams) { s.set_small(false, tx); }
@@ -347,7 +352,7 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
             let tenth = if nth > 9 { 0 } else { nth };
             if tenth == 0 || long > 0.0 { s.seek_to(long * tenth as f64 / 10.0); }
         }
-        Do::Subtitles => subtitles(s),
+        Do::Subtitles => subtitles(s, tx),
         Do::Pause => s.play.as_mut()?.toggle(),
         Do::Volume(by) => s.play.as_mut()?.adjust_volume(Some(by as f32 * 0.05)),
         Do::Mute => s.play.as_mut()?.adjust_volume(None),
@@ -356,18 +361,10 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
             let p = s.play.as_mut()?;
             let v = video(p)?;
             // A live stream's list is of subtitles alone.
-            if p.is_live() && !v.tracks().iter().any(|t| t.kind == 2 && t.readable) { p.note = Some(("It has no subtitles".into(), clock + 1.5)); } else { p.player_menu = Some(PlayerMenu::Tracks); }
+            if p.is_live() && !v.tracks().iter().any(|t| t.kind == 2 && t.readable) { p.note = Some((crate::t!("It has no subtitles").into(), clock + 1.5)); } else { p.player_menu = Some(PlayerMenu::Tracks); }
         }
         Do::Timing | Do::Letters => {
-            let up = nth == 1;
-            let on = s.play.as_ref().and_then(video).is_some_and(|v| v.subtitle_track() >= 0) || s.play.as_ref().is_some_and(|p| p.found.on.is_some());
-            let said = if !on { "Subtitles are off".to_string() } else if what == Do::Timing {
-                s.time_subtitles(Some(if up { 100 } else { -100 }), tx);
-                format!("Subtitles: {}", crate::subs::timing_words(s.subtitle_timing(s.play.as_ref()?)).to_lowercase())
-            } else {
-                s.size_subtitles(if up { 1 } else { -1 }, tx);
-                format!("Subtitles: {}", crate::subs::SIZES[s.prefs.subtitle_size as usize].to_lowercase())
-            };
+            let said = subtitle_shift(what, nth == 1, s, tx);
             s.play.as_mut()?.note = Some((said, clock + 1.5));
             tx.wake_after(std::time::Duration::from_millis(1600));
         }
@@ -377,7 +374,7 @@ fn act(s: &mut State, what: Do, nth: usize, ev: &KeyEvent, tx: &mut Tx) -> Optio
             let v = video(p)?;
             let rate = next_speed(v.speed(), by);
             v.set_speed(rate);
-            p.note = Some((if rate == 1.0 { "Normal speed".to_string() } else { format!("Speed {rate}×") }, clock + 1.5));
+            p.note = Some((if rate == 1.0 { crate::t!("Normal speed").to_string() } else { crate::tf!("sub.speed", "rate" => rate) }, clock + 1.5));
             tx.wake_after(std::time::Duration::from_millis(1600));
         }
     }
@@ -567,9 +564,30 @@ fn subtitle_to_show(tracks: &[Track], last: Option<i32>) -> Option<&Track> {
     all().find(|t| Some(t.index) == last).or_else(|| all().find(|t| t.english && !t.forced)).or_else(|| all().find(|t| !t.forced)).or_else(|| all().next())
 }
 
-fn subtitles(s: &mut State) {
+/// Subtitles earlier or later, or smaller or larger, by the shortcut's amount. Says what happened, for the note and
+/// for a reader.
+fn subtitle_shift(what: Do, up: bool, s: &mut State, tx: &mut Tx) -> String {
+    let on = s.play.as_ref().and_then(video).is_some_and(|v| v.subtitle_track() >= 0) || s.play.as_ref().is_some_and(|p| p.found.on.is_some());
+    let said = if !on {
+        crate::t!("Subtitles are off").to_string()
+    } else if what == Do::Timing {
+        s.time_subtitles(Some(if up { 100 } else { -100 }), tx);
+        let ms = s.play.as_ref().map(|p| s.subtitle_timing(p)).unwrap_or(0);
+        crate::tf!("sub.said.with", "what" => crate::subs::timing_words(ms).to_lowercase())
+    } else {
+        s.size_subtitles(if up { 1 } else { -1 }, tx);
+        let sizes = crate::subs::size_names();
+        let size = sizes[(s.prefs.subtitle_size as usize).min(sizes.len() - 1)].to_lowercase();
+        crate::tf!("sub.said.with", "what" => size)
+    };
+    tx.announce(said.clone(), rune::LiveRegion::Polite);
+    said
+}
+
+fn subtitles(s: &mut State, tx: &mut Tx) {
     let clock = s.clock;
     if let Some(note) = s.flip_found_subtitles() {
+        tx.announce(note.clone(), rune::LiveRegion::Polite);
         if let Some(p) = &mut s.play { p.note = Some((note, clock + 1.5)); }
         return;
     }
@@ -579,13 +597,17 @@ fn subtitles(s: &mut State) {
     let note = if now >= 0 {
         v.select_subtitle(-1);
         s.keys.subtitle = Some((of, now));
-        "Subtitles off".to_string()
+        crate::t!("Subtitles off").to_string()
     } else {
         let last = s.keys.subtitle.as_ref().filter(|(x, _)| *x == of).map(|x| x.1);
         match subtitle_to_show(&v.tracks(), last) {
-            Some(t) => { v.select_subtitle(t.index); if t.label.is_empty() { "Subtitles on".to_string() } else { format!("Subtitles: {}", t.label) } }
-            None => "It has no subtitles".to_string(),
+            Some(t) => {
+                v.select_subtitle(t.index);
+                if t.label.is_empty() { crate::t!("Subtitles on").to_string() } else { crate::tf!("sub.said.with", "what" => t.label.clone()) }
+            }
+            None => crate::t!("It has no subtitles").to_string(),
         }
     };
+    tx.announce(note.clone(), rune::LiveRegion::Polite);
     p.note = Some((note, clock + 1.5));
 }

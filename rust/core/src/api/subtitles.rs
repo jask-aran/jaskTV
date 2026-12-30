@@ -6,7 +6,7 @@
 //!  - POST /api/subtitles/get {"k", "file", "language", "name", ...}: one of them, which counts towards the day's downloads
 //!    unless it is here already.
 //!  - POST /api/subtitles/choose {"k", "file"}: which of those here is on for a copy; null for none.
-//!  - POST /api/subtitles/set {"on", "languages"}, /sign-in {"username", "password"}, /sign-out {}.
+//!  - POST /api/subtitles/set {"on", "languages", "prefer"}, /sign-in {"username", "password"}, /sign-out {}.
 //!
 //! Their rules (opensubtitles.stoplight.io, "Terms of use for integrators", 13 October 2026) are why it is as it is:
 //! one key for the app and none asked of a person; 5 downloads a day for an address, then the person's own login; a fetched
@@ -17,7 +17,7 @@
 //! Nothing here opens a stream of a playlist or an add-on: a file is only looked at to see which subtitles were made for
 //! it when it is on this device or its home server.
 //!
-//! The setting "openSubtitles" ({on, languages, username, password}) is the account's, like a playlist's login.
+//! The setting "openSubtitles" ({on, languages, prefer, username, password}) is the account's, like a playlist's login.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -105,6 +105,8 @@ struct Account {
     username: String,
     password: String,
     languages: Vec<String>,
+    /// The person's own language code, looked for before `languages`; empty when none.
+    prefer: String,
 }
 
 impl Account {
@@ -113,13 +115,29 @@ impl Account {
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let mut languages = languages(&v["languages"]);
         if languages.is_empty() { languages.push("en".into()); }
-        Account { on: v["on"] == true, username: text("username"), password: text("password"), languages }
+        let prefer = language_code(&v["prefer"]).unwrap_or_default();
+        Account { on: v["on"] == true, username: text("username"), password: text("password"), languages, prefer }
     }
     fn setting(&self) -> Value {
-        json!({ "on": self.on, "username": self.username, "password": self.password, "languages": self.languages })
+        json!({ "on": self.on, "username": self.username, "password": self.password, "languages": self.languages, "prefer": self.prefer })
+    }
+    /// What is searched, in order: the person's own language first, then the saved list, without repeats, five at most.
+    fn search_languages(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.prefer.is_empty() { out.push(self.prefer.clone()); }
+        for l in &self.languages { if !out.contains(l) { out.push(l.clone()); } }
+        out.truncate(LANGUAGES);
+        out
     }
     fn signed(&self) -> bool {
         !self.username.is_empty() && !self.password.is_empty()
+    }
+    /// Changes what `v` names, leaving fields it doesn't name as they are.
+    fn apply(&mut self, v: &Value) {
+        if let Some(on) = v["on"].as_bool() { self.on = on; }
+        let asked = languages(&v["languages"]);
+        if !asked.is_empty() { self.languages = asked; }
+        if let Some(prefer) = v.get("prefer") { self.prefer = language_code(prefer).unwrap_or_default(); }
     }
     /// Which login it is, without saying it.
     fn mark(&self) -> String {
@@ -127,11 +145,17 @@ impl Account {
     }
 }
 
+/// One of their codes as stored: lower case, two to five letters and hyphens ("en", "pt-br").
+fn language_code(v: &Value) -> Option<String> {
+    let l = v.as_str()?.to_ascii_lowercase();
+    ((2..=5).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')).then_some(l)
+}
+
 /// Their codes: "en", "pt-br".
 fn languages(v: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for l in v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase) {
-        if (2..=5).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') && !out.contains(&l) { out.push(l); }
+    for l in v.as_array().into_iter().flatten().filter_map(language_code) {
+        if !out.contains(&l) { out.push(l); }
     }
     out.truncate(LANGUAGES);
     out
@@ -324,7 +348,8 @@ impl Subtitles {
         if self.key.is_empty() { return Err(Fail::NoKey); }
         if !account.on { return Err(Fail::Off); }
         let (mut out, mut failed, until) = (Vec::new(), None, Instant::now() + Duration::from_secs(18));
-        for language in &account.languages {
+        let order = account.search_languages();
+        for language in &order {
             if Instant::now() > until { break; }
             match self.search(title, language, hash) {
                 Ok(rows) => out.extend(rows.iter().cloned()),
@@ -460,7 +485,7 @@ impl Subtitles {
 
     fn status(&self, account: &Account) -> Value {
         let left = self.left.lock().unwrap().as_ref().filter(|(of, _)| *of == account.mark()).map(|l| l.1);
-        json!({ "available": !self.key.is_empty(), "on": account.on, "username": account.username, "languages": account.languages, "left": left,
+        json!({ "available": !self.key.is_empty(), "on": account.on, "username": account.username, "languages": account.languages, "prefer": account.prefer, "left": left,
             "refused": account.signed() && self.refused.lock().unwrap().as_deref() == Some(&account.mark()) })
     }
 
@@ -525,9 +550,7 @@ impl Subtitles {
             "choose" => self.choose(k, v["file"].as_i64()),
             "set" => {
                 let mut to = account;
-                if let Some(on) = v["on"].as_bool() { to.on = on; }
-                let asked = languages(&v["languages"]);
-                if !asked.is_empty() { to.languages = asked; }
+                to.apply(&v);
                 keep(to)
             }
             "sign-in" => {
@@ -620,3 +643,80 @@ impl Api {
 
 #[cfg(test)]
 mod tests;
+
+/// The preferred language is searched first, once, without rewriting the saved list or passing five searches.
+#[cfg(test)]
+mod prefer_tests {
+    use super::*;
+
+    /// A pretend OpenSubtitles that records the questions and answers with no rows.
+    fn serve() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut r in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = r.as_reader().read_to_string(&mut body);
+                log.lock().unwrap().push(r.url().to_string());
+                let _ = r.respond(tiny_http::Response::from_data(br#"{"data":[]}"#).with_status_code(200));
+            }
+        });
+        (base, asked)
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-subtitles-prefer-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn languages_asked(asked: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        asked.lock().unwrap().iter().filter_map(|u| u.split("languages=").nth(1)?.split('&').next().map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn a_preferred_language_is_searched_first_and_the_saved_list_stays_as_it_was() {
+        let (base, asked) = serve();
+        let dir = folder("order");
+        let s = Subtitles::with(&dir, &base, "app");
+        let account = Account { on: true, prefer: "es".into(), languages: vec!["en".into(), "fr".into()], ..Default::default() };
+        let title = Title { tmdb: Some(603), ..Default::default() };
+        s.find(&account, &title, None).unwrap();
+        assert_eq!(languages_asked(&asked), ["es", "en", "fr"]);
+        assert_eq!(account.languages, ["en", "fr"], "the saved list is not rewritten");
+        // One already in the list is searched once, where the preferred language puts it.
+        asked.lock().unwrap().clear();
+        let both = Account { prefer: "fr".into(), ..account };
+        s.find(&both, &title, None).unwrap();
+        assert_eq!(languages_asked(&asked), ["fr", "en"]);
+        // A preferred language takes one of the five places, never a sixth.
+        asked.lock().unwrap().clear();
+        let full = Account { prefer: "de".into(), languages: vec!["en".into(), "fr".into(), "it".into(), "pt".into(), "ru".into()], ..Default::default() };
+        s.find(&full, &title, None).unwrap();
+        assert_eq!(languages_asked(&asked), ["de", "en", "fr", "it", "pt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_preferred_language_lives_in_the_account_setting_and_status() {
+        let (base, _) = serve();
+        let dir = folder("setting");
+        let s = Subtitles::with(&dir, &base, "app");
+        let a = Account::of(Some(&json!({ "on": true, "languages": ["en", "fr"], "prefer": "PT-BR" })));
+        assert_eq!((a.prefer.as_str(), a.languages.clone()), ("pt-br", vec!["en".to_string(), "fr".to_string()]));
+        assert_eq!(a.setting()["prefer"], "pt-br");
+        assert_eq!(Account::of(Some(&a.setting())), a, "the setting round trips");
+        let st = s.status(&a);
+        assert_eq!((st["prefer"].as_str(), st["languages"].clone()), (Some("pt-br"), json!(["en", "fr"])));
+        assert_eq!(Account::of(Some(&json!({}))).prefer, "");
+        assert_eq!(Account::of(Some(&json!({ "prefer": "not a code!" }))).prefer, "");
+        // A partial body that says nothing of prefer keeps what is there; an empty one clears it.
+        let mut kept = a.clone();
+        kept.apply(&json!({ "on": false }));
+        assert_eq!((kept.on, kept.prefer.as_str(), kept.languages.clone()), (false, "pt-br", vec!["en".to_string(), "fr".to_string()]));
+        kept.apply(&json!({ "prefer": "" }));
+        assert_eq!(kept.prefer, "");
+    }
+}

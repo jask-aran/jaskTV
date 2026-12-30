@@ -166,3 +166,54 @@ fn the_plain_english_ones_come_first() {
     assert_eq!(to_begin_with(&all[..1], 2, true), -1);
     assert!(!for_the_deaf("Success") && for_the_deaf("English CC"));
 }
+
+struct English;
+
+impl English {
+    fn new() -> Self { crate::i18n::install(crate::i18n::LanguagePref::En); English }
+}
+
+impl Drop for English {
+    fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); }
+}
+
+#[test]
+fn timing_words_follow_the_active_language_even_for_long_ones() {
+    let _lock = crate::i18n::lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _en = English::new();
+    use crate::i18n::{install, LanguagePref};
+    for (pref, file, earlier, later) in [
+        (LanguagePref::En, "As in the file", "1.2 s earlier", "0.3 s later"),
+        (LanguagePref::Es, "Igual que el archivo", "1.2 s antes", "0.3 s más tarde"),
+        (LanguagePref::Fr, "Comme dans le fichier", "1.2 s plus tôt", "0.3 s plus tard"),
+        (LanguagePref::De, "Wie in der Datei", "1.2 s früher", "0.3 s später"),
+        (LanguagePref::PtBr, "Como no arquivo", "1.2 s mais cedo", "0.3 s mais tarde"),
+    ] {
+        install(pref);
+        assert_eq!((timing_words(0), timing_words(-1200).as_str(), timing_words(300).as_str()), (file, earlier, later));
+    }
+    install(LanguagePref::Es);
+    assert_eq!(track_name("", "", false), "Idioma desconocido");
+    assert_eq!(track_name("xyz", "", true), "xyz · Forzados");
+}
+
+#[test]
+fn the_choice_lists_speak_the_language_in_use() {
+    let _lock = crate::i18n::lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _en = English::new();
+    use crate::i18n::{install, LanguagePref};
+    assert_eq!(size_names(), &SIZES[..]);
+    assert_eq!(ink_names(), &INK_NAMES[..]);
+    assert_eq!(preset_names(), &PRESET_NAMES[..]);
+    install(LanguagePref::De);
+    assert_eq!(size_names(), &["Klein", "Mittel", "Groß", "Größer", "Am größten"][..]);
+    assert_eq!(height_names(), &["Ganz unten", "Auf dem Bild", "Höher"][..]);
+    assert_eq!(preset_names(), &["Kontur", "Kino", "Kasten"][..]);
+    install(LanguagePref::Es);
+    assert_eq!(back_names(), &["Ninguno", "Sombra", "Contorno", "Recuadro"][..]);
+    assert_eq!(weight_names(), &["Normal", "Medio", "Seminegrita"][..]);
+    install(LanguagePref::En);
+    assert_eq!(size_names(), &SIZES[..], "English comes back to its own list");
+}

@@ -30,11 +30,11 @@ impl Meta {
     /// What there is to know before choosing it, the most telling first.
     pub fn marks(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.exact { out.push("Made for this file"); }
-        match self.made.as_str() { "ai" => out.push("Translated by AI"), "machine" => out.push("Machine translated"), _ => {} }
-        if self.hearing { out.push("For the hard of hearing"); }
-        if self.forced { out.push("Foreign speech only"); }
-        if self.here { out.push("On this device"); }
+        if self.exact { out.push(crate::t!("Made for this file")); }
+        match self.made.as_str() { "ai" => out.push(crate::t!("Translated by AI")), "machine" => out.push(crate::t!("Machine translated")), _ => {} }
+        if self.hearing { out.push(crate::t!("For the hard of hearing")); }
+        if self.forced { out.push(crate::t!("Foreign speech only")); }
+        if self.here { out.push(crate::t!("On this device")); }
         out
     }
 }
@@ -50,6 +50,8 @@ pub struct Status {
     /// The login was refused since.
     pub refused: bool,
     pub languages: Vec<String>,
+    /// The person's own language code, looked for before `languages`; absent from older cores.
+    pub prefer: String,
     /// Downloads left today, once known.
     pub left: Option<i64>,
 }
@@ -145,6 +147,10 @@ pub const LANGUAGES: &[&str] = &[
     "mk", "ms", "ml", "no", "fa", "pl", "pt-br", "pt-pt", "ro", "ru", "sr", "sk", "sl", "es", "sv", "tl", "ta", "te", "th", "tr", "uk", "ur", "vi",
 ];
 
+/// The OpenSubtitles code for an app tag (`pt-BR` -> `pt-br`), as `/api/subtitles/set` takes its `prefer`.
+#[allow(dead_code)]
+pub fn prefer_code(tag: &str) -> String { tag.trim().to_ascii_lowercase() }
+
 pub fn language(code: &str) -> String {
     let code = code.to_ascii_lowercase();
     let name = match code.as_str() {
@@ -194,5 +200,14 @@ mod tests {
     fn a_row_says_what_it_is() {
         assert_eq!(Meta { exact: true, hearing: true, made: "machine".into(), ..Default::default() }.marks(), ["Made for this file", "Machine translated", "For the hard of hearing"]);
         assert!(Meta::default().marks().is_empty());
+    }
+
+    #[test]
+    fn a_preferred_language_is_carried_the_way_opensubtitles_names_it() {
+        assert_eq!((prefer_code("en"), prefer_code("pt-BR"), prefer_code("es")), ("en".to_string(), "pt-br".to_string(), "es".to_string()));
+        let newer: Status = serde_json::from_value(serde_json::json!({ "on": true, "languages": ["en"], "prefer": "de" })).unwrap();
+        assert_eq!((newer.on, newer.languages, newer.prefer.as_str()), (true, vec!["en".to_string()], "de"));
+        let older: Status = serde_json::from_value(serde_json::json!({ "on": true, "languages": ["en"] })).unwrap();
+        assert!(older.prefer.is_empty(), "an older core sends no preferred language");
     }
 }

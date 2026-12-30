@@ -5,8 +5,9 @@
 //! (PGS, DVB, VobSub) have no text: they're only moved and scaled ([`fitted`]).
 #![cfg_attr(not(engine), allow(dead_code))]
 
+use crate::i18n::{self, Key};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// One subtitle as the engine read it: "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text".
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +63,40 @@ pub const SIZES: [&str; 5] = ["Small", "Medium", "Large", "Larger", "Largest"];
 pub const HEIGHTS: [&str; 3] = ["Lowest", "On the picture", "Higher"];
 /// Pictures stay where they were made to be, or go up.
 pub const PICTURE_HEIGHTS: [&str; 2] = ["As made", "Higher"];
+/// Symbolic keys for the subtitle choices: the same English word ("Medium", "Box") means different things in the
+/// different lists, and translators may need different words for each.
+const INK_KEYS: [&str; 4] = ["sub.ink.white", "sub.ink.yellow", "sub.ink.grey", "sub.ink.blue"];
+const BACK_KEYS: [&str; 4] = ["sub.back.none", "sub.back.shadow", "sub.back.outline", "sub.back.box"];
+const STRENGTH_KEYS: [&str; 3] = ["sub.strength.light", "sub.strength.medium", "sub.strength.strong"];
+const WEIGHT_KEYS: [&str; 3] = ["sub.weight.regular", "sub.weight.medium", "sub.weight.semibold"];
+const SIZE_KEYS: [&str; 5] = ["sub.size.small", "sub.size.medium", "sub.size.large", "sub.size.larger", "sub.size.largest"];
+const HEIGHT_KEYS: [&str; 3] = ["sub.height.lowest", "sub.height.on_picture", "sub.height.higher"];
+const PICTURE_HEIGHT_KEYS: [&str; 2] = ["sub.picture_height.as_made", "sub.picture_height.higher"];
+const PRESET_KEYS: [&str; 3] = ["sub.preset.outline", "sub.preset.cinema", "sub.preset.box"];
+
+/// The words of a list of choices in the active language. `segmented` wants a slice that outlives the view; there
+/// are only five languages and eight lists, so each translated list is kept and handed out again.
+fn choice_words(name: &'static str, keys: &'static [&'static str], english: &'static [&'static str]) -> &'static [&'static str] {
+    static KEPT: OnceLock<Mutex<Vec<(&'static str, &'static str, &'static [&'static str])>>> = OnceLock::new();
+    let tag = i18n::tag();
+    let kept = KEPT.get_or_init(|| Mutex::new(Vec::new()));
+    let mut all = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, words)) = all.iter().find(|(n, t, _)| *n == name && *t == tag) { return words; }
+    let words: &'static [&'static str] = Box::leak(keys.iter().copied().map(|k| i18n::text(Key::named(i18n::KEYS, k))).collect::<Vec<_>>().into_boxed_slice());
+    debug_assert_eq!(words.len(), english.len(), "a translated choice list keeps the length of its English one");
+    all.push((name, tag, words));
+    words
+}
+
+pub fn ink_names() -> &'static [&'static str] { choice_words("ink", &INK_KEYS, &INK_NAMES) }
+pub fn back_names() -> &'static [&'static str] { choice_words("back", &BACK_KEYS, &BACKS) }
+pub fn strength_names() -> &'static [&'static str] { choice_words("strength", &STRENGTH_KEYS, &STRENGTHS) }
+pub fn weight_names() -> &'static [&'static str] { choice_words("weight", &WEIGHT_KEYS, &WEIGHTS) }
+pub fn size_names() -> &'static [&'static str] { choice_words("size", &SIZE_KEYS, &SIZES) }
+pub fn height_names() -> &'static [&'static str] { choice_words("height", &HEIGHT_KEYS, &HEIGHTS) }
+pub fn picture_height_names() -> &'static [&'static str] { choice_words("picture_height", &PICTURE_HEIGHT_KEYS, &PICTURE_HEIGHTS) }
+pub fn preset_names() -> &'static [&'static str] { choice_words("preset", &PRESET_KEYS, &PRESET_NAMES) }
+
 pub const NO_BACK: u8 = 0;
 pub const SHADOW: u8 = 1;
 pub const OUTLINE: u8 = 2;
@@ -127,8 +162,9 @@ pub fn set_timing(all: &mut Vec<Timing>, key: &str, ms: i32) {
 }
 
 pub fn timing_words(ms: i32) -> String {
-    if ms == 0 { return "As in the file".into(); }
-    format!("{:.1} s {}", ms.abs() as f64 / 1000.0, if ms > 0 { "later" } else { "earlier" })
+    if ms == 0 { return crate::t!("sub.timing.file").into(); }
+    let secs = format!("{:.1}", ms.abs() as f64 / 1000.0);
+    if ms > 0 { crate::tf!("sub.timing.later", "secs" => secs) } else { crate::tf!("sub.timing.earlier", "secs" => secs) }
 }
 
 /// Where in the subtitles to look at `at` seconds of the film: with them 2 s later, what the file has 2 s before it.
@@ -492,11 +528,11 @@ pub fn track_name(code: &str, title: &str, forced: bool) -> String {
         (Some(l), "") => l.to_string(),
         (Some(l), t) if t.to_lowercase().contains(&l.to_lowercase()) => t.to_string(),
         (Some(l), t) => format!("{l} · {t}"),
-        (None, "") if code.is_empty() || code.eq_ignore_ascii_case("und") => "Unknown language".to_string(),
+        (None, "") if code.is_empty() || code.eq_ignore_ascii_case("und") => crate::t!("sub.track.unknown").to_string(),
         (None, "") => code.to_string(),
         (None, t) => t.to_string(),
     };
-    if forced && !name.to_lowercase().contains("forced") { name.push_str(" · Forced"); }
+    if forced && !name.to_lowercase().contains("forced") { name = crate::tf!("sub.track.forced", "name" => name); }
     name
 }
 

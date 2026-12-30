@@ -8,6 +8,7 @@ fn said(words: &str) -> Subtitles { Subtitles { cues: vec![Cue { from: 0.0, to: 
 
 /// The box of the text that says `words`: x, y, w, h.
 fn rect(rt: &Rt, words: &str) -> Option<[f32; 4]> { rt.elements().iter().find(|e| e.text.as_deref() == Some(words)).map(|e| e.rect) }
+fn says(rt: &Rt, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
 fn has(rt: &Rt, key: &str) -> bool { rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key)) }
 fn open(rt: &mut Rt) { rt.update(|s, tx| open_panel(s, tx)); frames(rt, 12); rt.update(|_, tx| tx.focus("subtitles-later", true)); frames(rt, 5); }
 
@@ -193,4 +194,88 @@ fn settings_show_a_line_as_it_will_be() {
     rt.update(|s, tx| s.style_subtitles(|st| st.back = subs::NO_BACK, tx));
     frames(rt, 10);
     assert!(!has(rt, "seg-subtitle-strength-0"), "there's nothing for it to be the strength of");
+}
+
+#[test]
+fn timing_controls_shift_by_a_tenth_and_a_second_and_reset_for_text_and_picture_subtitles() {
+    for picture in [false, true] {
+        let engine = engine();
+        engine.subtitle.set(if picture { 5 } else { 4 });
+        let mut rt = runtime();
+        let rt = &mut rt;
+        film(rt);
+        open(rt);
+        let tap = |rt: &mut Rt, key: &'static str| {
+            rt.update(move |_, tx| tx.focus(key, true));
+            frames(rt, 4);
+            assert_eq!(focused(rt), key);
+            press(rt, "enter");
+        };
+        tap(rt, "subtitles-later");
+        assert_eq!(engine.how.get().later_ms, 100);
+        tap(rt, "subtitles-later-more");
+        assert_eq!(engine.how.get().later_ms, 1100);
+        tap(rt, "subtitles-earlier");
+        assert_eq!(engine.how.get().later_ms, 1000);
+        tap(rt, "subtitles-earlier-more");
+        assert_eq!(engine.how.get().later_ms, 0);
+        tap(rt, "subtitles-earlier-more");
+        assert_eq!(engine.how.get().later_ms, -1000);
+        tap(rt, "subtitles-later-more");
+        assert_eq!(engine.how.get().later_ms, 0);
+        tap(rt, "subtitles-later");
+        tap(rt, "subtitles-later-more");
+        assert_eq!(engine.how.get().later_ms, 1100);
+        tap(rt, "subtitles-in-time");
+        assert_eq!(engine.how.get().later_ms, 0);
+        assert_eq!(rt.state.prefs.subtitle_timing.len(), 0, "reset leaves nothing to put back");
+    }
+}
+
+struct RestoreEnglish;
+
+impl RestoreEnglish {
+    fn new() -> Self { crate::i18n::install(crate::i18n::LanguagePref::En); RestoreEnglish }
+}
+
+impl Drop for RestoreEnglish {
+    fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); }
+}
+
+#[test]
+fn subtitles_speak_each_language_while_the_cue_text_stays_as_it_was() {
+    let _lock = crate::i18n::lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _en = RestoreEnglish::new();
+    use crate::i18n::{install, LanguagePref};
+    let cue = Cue { from: 0.0, to: 9.0, event: "0,0,Default,,0,0,0,,{\\i1}Who is there?".into() };
+    let cases = [
+        (LanguagePref::En, "Timing", "Medium", "Reset", "As in the file", "Subtitles are off", "1.2 s earlier", "Subtitles: 0.1 s earlier", "Made for this file"),
+        (LanguagePref::Es, "Sincronización", "Mediano", "Restablecer", "Igual que el archivo", "Los subtítulos están desactivados", "1.2 s antes", "Subtítulos: 0.1 s antes", "Hecho para este archivo"),
+        (LanguagePref::Fr, "Synchronisation", "Moyen", "Réinitialiser", "Comme dans le fichier", "Les sous-titres sont désactivés", "1.2 s plus tôt", "Sous-titres : 0.1 s plus tôt", "Fait pour ce fichier"),
+        (LanguagePref::De, "Zeitversatz", "Mittel", "Zurücksetzen", "Wie in der Datei", "Untertitel sind aus", "1.2 s früher", "Untertitel: 0.1 s früher", "Für diese Datei gemacht"),
+        (LanguagePref::PtBr, "Sincronia", "Médio", "Redefinir", "Como no arquivo", "As legendas estão desligadas", "1.2 s mais cedo", "Legendas: 0.1 s mais cedo", "Feita para este arquivo"),
+    ];
+    let ev = rune::KeyEvent { key: rune::Key::Down, mods: Default::default() };
+    for (pref, timing, size, reset, file, off, earlier, earlier_note, mark) in cases {
+        install(pref);
+        let lines = subs::lines(&Subtitles { language: "eng".into(), cues: vec![cue.clone()], ..Default::default() }, true);
+        assert_eq!((lines.len(), lines[0].words.as_str(), lines[0].second.is_none()), (1, "Who is there?", true), "cue text is never translated");
+        assert_eq!(subs::timing_words(-1200), earlier);
+        assert_eq!(crate::found_subs::Meta { exact: true, ..Default::default() }.marks(), vec![mark]);
+        let engine = engine();
+        engine.subtitle.set(-1);
+        let mut rt = runtime();
+        film(&mut rt);
+        rt.update(|s, tx| { super::super::shortcuts::act(s, super::super::shortcuts::Do::Timing, 0, &ev, tx); });
+        assert_eq!(rt.state.play.as_ref().unwrap().note.as_ref().map(|n| n.0.as_str()), Some(off), "the shortcut says it is off in this language");
+        engine.subtitle.set(4);
+        rt.update(|s, tx| { super::super::shortcuts::act(s, super::super::shortcuts::Do::Timing, 0, &ev, tx); });
+        assert_eq!(rt.state.play.as_ref().unwrap().note.as_ref().map(|n| n.0.as_str()), Some(earlier_note));
+        assert_eq!(engine.how.get().later_ms, -100);
+        let mut rt = runtime();
+        film(&mut rt);
+        open(&mut rt);
+        assert!(says(&rt, timing) && says(&rt, size) && says(&rt, reset) && says(&rt, file), "panel words are {timing}, {size}, {reset}, {file}");
+    }
 }

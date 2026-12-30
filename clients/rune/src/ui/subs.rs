@@ -134,7 +134,7 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
     }
     let style = s.subtitle_style();
     let mut lines = subs::lines(&now, style.own);
-    if lines.is_empty() && setting && !v.tracks().iter().any(|t| t.index == track && t.picture) { lines.push(plain("Subtitles look like this")); }
+    if lines.is_empty() && setting && !v.tracks().iter().any(|t| t.index == track && t.picture) { lines.push(plain(crate::t!("Subtitles look like this"))); }
     if lines.is_empty() { return None; }
     Some(draw(&lines, &style, subs::text_size(screen(), s.prefs.subtitle_size, w, h), s.prefs.subtitle_height, &f))
 }
@@ -253,6 +253,7 @@ fn preset(s: &mut State, i: usize, tx: &mut Tx) { s.style_subtitles(|st| *st = S
 /// No preset is lit once something of it was changed.
 fn preset_on(style: &Style) -> usize { style.preset().unwrap_or(usize::MAX) }
 fn size_on(s: &State) -> usize { (s.prefs.subtitle_size as usize).min(subs::SIZES.len() - 1) }
+fn size_word(s: &State) -> &'static str { subs::size_names()[size_on(s)] }
 
 /// The player's Subtitles panel. At the top, so what it changes can be seen at the foot. `picture`: the subtitles are
 /// pictures, which have a time, a size and a height, and no look to change.
@@ -266,36 +267,48 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
     let part = |name: &str, said: Option<String>, control: El| col().w_full().gap(if tv { 6.0 } else { 7.0 })
         .child(row().w_full().items_center().child(small(name).grow(1.0)).children(said.map(value))).child(control);
     let buttons = || row().w_full().gap(if tv { 8.0 } else { 6.0 }).flex_wrap();
-    let by = |key: &'static str, words: &str, help: &'static str, ms: i32| button(key, words, move |s: &mut State, tx: &mut Tx| s.time_subtitles(Some(ms), tx)).label(help).help(help).grow(1.0);
+    let by = |key: &'static str, words: &'static str, help: String, ms: i32| {
+        let label_help = help.clone();
+        button(key, words, move |s: &mut State, tx: &mut Tx| {
+            s.time_subtitles(Some(ms), tx);
+            let when = s.play.as_ref().map(|p| subs::timing_words(s.subtitle_timing(p))).unwrap_or_default();
+            tx.announce(crate::tf!("sub.said.with", "what" => when), rune::LiveRegion::Polite);
+        }).label(help).help(label_help).grow(1.0)
+    };
     let timing = buttons()
-        .child(by("subtitles-earlier-more", "−1 s", "1 second earlier", -1000))
-        .child(by("subtitles-earlier", "−0.1 s", "0.1 seconds earlier", -100))
-        .child(by("subtitles-later", "+0.1 s", "0.1 seconds later", 100).autofocus())
-        .child(by("subtitles-later-more", "+1 s", "1 second later", 1000))
+        .child(by("subtitles-earlier-more", "−1 s", crate::t!("1 second earlier").to_string(), -1000))
+        .child(by("subtitles-earlier", "−0.1 s", crate::t!("0.1 seconds earlier").to_string(), -100))
+        .child(by("subtitles-later", "+0.1 s", crate::t!("0.1 seconds later").to_string(), 100).autofocus())
+        .child(by("subtitles-later-more", "+1 s", crate::t!("1 second later").to_string(), 1000))
         // It stays when there's nothing to put back, or a remote on it would be left nowhere.
-        .child(button("subtitles-in-time", "Reset", |s, tx| s.time_subtitles(None, tx)).opacity(if later == 0 { 0.5 } else { 1.0 }).grow(1.0));
-    let size = buttons()
-        .child(button("subtitles-smaller", "Smaller", |s, tx| s.size_subtitles(-1, tx)).grow(1.0))
-        .child(button("subtitles-larger", "Larger", |s, tx| s.size_subtitles(1, tx)).grow(1.0));
+        .child(button("subtitles-in-time", crate::t!("Reset"), |s, tx| {
+            s.time_subtitles(None, tx);
+            tx.announce(crate::tf!("sub.said.with", "what" => crate::t!("sub.timing.file")), rune::LiveRegion::Polite);
+        }).opacity(if later == 0 { 0.5 } else { 1.0 }).grow(1.0));
+    let resize = |key: &'static str, words: &'static str, by: i8| button(key, words, move |s: &mut State, tx: &mut Tx| {
+        s.size_subtitles(by, tx);
+        tx.announce(crate::tf!("sub.said.with", "what" => size_word(s).to_lowercase()), rune::LiveRegion::Polite);
+    });
+    let size = buttons().child(resize("subtitles-smaller", crate::t!("Smaller"), -1).grow(1.0)).child(resize("subtitles-larger", crate::t!("Larger"), 1).grow(1.0));
     let height = if picture {
-        segmented("subtitle-height", &subs::PICTURE_HEIGHTS, usize::from(s.prefs.subtitle_height >= 2), |s, i, tx| s.raise_subtitles(i as u8 + 1, tx))
+        segmented("subtitle-height", subs::picture_height_names(), usize::from(s.prefs.subtitle_height >= 2), |s, i, tx| s.raise_subtitles(i as u8 + 1, tx))
     } else {
-        segmented("subtitle-height", &subs::HEIGHTS, s.prefs.subtitle_height.min(2) as usize, |s, i, tx| s.raise_subtitles(i as u8, tx))
+        segmented("subtitle-height", subs::height_names(), s.prefs.subtitle_height.min(2) as usize, |s, i, tx| s.raise_subtitles(i as u8, tx))
     };
     let mut body = col().w_full().gap(if tv { 13.0 } else { 16.0 })
-        .child(part("Timing", Some(subs::timing_words(later)), timing))
-        .child(part("Size", Some(subs::SIZES[size_on(s)].into()), size))
-        .child(part("Height", None, height));
+        .child(part(crate::t!("Timing"), Some(subs::timing_words(later)), timing))
+        .child(part(crate::t!("Size"), Some(size_word(s).to_string()), size))
+        .child(part(crate::t!("Height"), None, height));
     if !picture {
         let style = s.subtitle_style();
-        body = body.child(part("Style", None, segmented("subtitle-preset", &subs::PRESET_NAMES, preset_on(&style), preset)))
-            .child(row().w_full().gap(12.0).items_center().child(value("Keep the file’s own look".into()).wrap().grow(1.0).shrink()).child(toggle("subtitle-own", "Keep the file’s own look", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
+        body = body.child(part(crate::t!("Style"), None, segmented("subtitle-preset", subs::preset_names(), preset_on(&style), preset)))
+            .child(row().w_full().gap(12.0).items_center().child(value(crate::t!("Keep the file’s own look").into()).wrap().grow(1.0).shrink()).child(toggle("subtitle-own", crate::t!("Keep the file’s own look"), style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
     }
     let wide = (w - pad_l - pad_r).min(if tv { 330.0 } else { 372.0 });
     let top = pad_t + if tv { 20.0 } else { 14.0 };
     Some(player_panel(col().key("subtitles-panel").w(wide).radius(if tv { 15.0 } else { 18.0 }))
         .pin(None, Some(top), Some(pad_r), None)
-        .role("dialog").label("Subtitles")
+        .role("dialog").label(crate::t!("Subtitles")).lang(crate::i18n::tag())
         .modal(true, |s: &mut State| if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; })
         .directional_focus()
         .child(col().key("subtitles-panel-list").w_full().min_h(0.0).max_h((h - top - 24.0).max(120.0)).scroll(ScrollSpec::default()).scroll_margin(12.0).px(16.0).py(14.0).child(body)))
@@ -319,20 +332,20 @@ fn settings_with(s: &State, mpv: bool) -> El {
     let (show_weight, show_strength) = mpv_style_choices(mpv, style.back);
     let mut rows = vec![
         sample(s, &style),
-        setting_choice("Style", None, segmented("subtitle-preset", &subs::PRESET_NAMES, preset_on(&style), preset)),
-        setting_choice("Size", Some("On this device"), segmented("subtitle-size", &subs::SIZES, size_on(s), |s, i, tx| { let by = i as i8 - size_on(s) as i8; s.size_subtitles(by, tx); })),
-        setting_choice("Height", Some("On this device. Lowest is in the black bar, where a film leaves one"), segmented("subtitle-height", &subs::HEIGHTS, s.prefs.subtitle_height.min(2) as usize, |s, i, tx| s.raise_subtitles(i as u8, tx))),
-        setting_choice("Colour", None, segmented("subtitle-ink", &subs::INK_NAMES, style.ink as usize, |s, i, tx| s.style_subtitles(|st| st.ink = i as u8, tx))),
-        setting_choice("Background", None, segmented("subtitle-back", &subs::BACKS, style.back as usize, |s, i, tx| s.style_subtitles(|st| st.back = i as u8, tx))),
+        setting_choice(crate::t!("Style"), None, segmented("subtitle-preset", subs::preset_names(), preset_on(&style), preset)),
+        setting_choice(crate::t!("Size"), Some(crate::t!("On this device")), segmented("subtitle-size", subs::size_names(), size_on(s), |s, i, tx| { let by = i as i8 - size_on(s) as i8; s.size_subtitles(by, tx); })),
+        setting_choice(crate::t!("Height"), Some(crate::t!("On this device. Lowest is in the black bar, where a film leaves one")), segmented("subtitle-height", subs::height_names(), s.prefs.subtitle_height.min(2) as usize, |s, i, tx| s.raise_subtitles(i as u8, tx))),
+        setting_choice(crate::t!("Colour"), None, segmented("subtitle-ink", subs::ink_names(), style.ink as usize, |s, i, tx| s.style_subtitles(|st| st.ink = i as u8, tx))),
+        setting_choice(crate::t!("Background"), None, segmented("subtitle-back", subs::back_names(), style.back as usize, |s, i, tx| s.style_subtitles(|st| st.back = i as u8, tx))),
     ];
     if show_weight {
-        rows.push(setting_choice("Weight", None, segmented("subtitle-weight", &subs::WEIGHTS, style.weight as usize, |s, i, tx| s.style_subtitles(|st| st.weight = i as u8, tx))));
+        rows.push(setting_choice(crate::t!("Weight"), None, segmented("subtitle-weight", subs::weight_names(), style.weight as usize, |s, i, tx| s.style_subtitles(|st| st.weight = i as u8, tx))));
     }
     if show_strength {
-        rows.push(setting_choice("Background strength", None, segmented("subtitle-strength", &subs::STRENGTHS, style.strength as usize, |s, i, tx| s.style_subtitles(|st| st.strength = i as u8, tx))));
+        rows.push(setting_choice(crate::t!("Background strength"), None, segmented("subtitle-strength", subs::strength_names(), style.strength as usize, |s, i, tx| s.style_subtitles(|st| st.strength = i as u8, tx))));
     }
-    rows.push(setting("Keep the file’s own look", Some("Colours, letters and places that some subtitles bring, as anime does"), toggle("subtitle-own", "Keep the file’s own look", style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
-    section("Subtitle style", rows)
+    rows.push(setting(crate::t!("Keep the file’s own look"), Some(crate::t!("Colours, letters and places that some subtitles bring, as anime does")), toggle("subtitle-own", crate::t!("Keep the file’s own look"), style.own, |s, tx| s.style_subtitles(|st| st.own = !st.own, tx))));
+    section(crate::t!("Subtitle style"), rows)
 }
 
 /// A wide film with bars above and under it, and a line as it will be drawn. Its size goes by the step alone: the true
@@ -341,7 +354,7 @@ fn sample(s: &State, style: &Style) -> El {
     const TALL: f32 = 176.0;
     const BAR: f32 = 26.0;
     let f = Frame { w: 340.0, h: TALL, picture: [0.0, BAR, 340.0, TALL - 2.0 * BAR], head: 0.0, foot: 0.0 };
-    let mut line = plain("I said not now.\nYou’ll see.");
+    let mut line = plain(crate::t!("sub.sample"));
     line.marks = vec![subs::Mark { from: line.words.find('\n').map_or(0, |n| n + 1), to: line.words.len(), italic: true, ..Default::default() }];
     el().key("subtitle-sample").w_full().h(TALL).clip_rounded(16.0).fill(Color::BLACK)
         .child(el().pin(Some(0.0), Some(BAR), Some(0.0), Some(BAR)).gradient(c(0x9FB6C8), c(0x4A3F38)))
