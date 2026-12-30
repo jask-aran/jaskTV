@@ -2,6 +2,7 @@
 //! last night's programmes (`/api/live/tv`), and the clock words they're written with. The channels themselves are
 //! `Window`'s.
 use super::*;
+use crate::{t, tf, tp};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -117,7 +118,7 @@ impl Listing {
         let Some(f) = self.event else { return Event { title: self.title, league: sport.label.clone(), ..base } };
         let sides: Vec<Club> = f.sides.into_iter().map(Team::club).collect();
         let title = match sides.as_slice() {
-            [a, b] => format!("{} {} {}", a.short, if sport.away_first { "at" } else { "v" }, b.short),
+            [a, b] => if sport.away_first { tf!("live.matchAway", "a" => &a.short, "b" => &b.short) } else { tf!("live.matchHome", "a" => &a.short, "b" => &b.short) },
             _ => f.session.as_ref().and_then(|s| self.title.strip_suffix(&format!(" · {s}"))).unwrap_or(&self.title).to_string(),
         };
         let session = f.session.map(|s| s.split(" · Day ").next().unwrap_or("").to_string()).filter(|s| !s.is_empty() && !s.starts_with("Day "));
@@ -125,7 +126,8 @@ impl Listing {
         let stage = f.stage.and_then(|t| match t.strip_prefix("Final") { Some("") => None, Some(how) => Some(how.trim_start_matches('/').to_string()), None => Some(t) });
         // "4th, 2:41" has room to be "4th quarter, 2:41" where it stands alone.
         let long = stage.as_deref().and_then(|d| d.split_once(", ")).filter(|(n, clock)| ["1st", "2nd", "3rd", "4th"].contains(n) && clock.contains(':') && matches!(sport.key.as_str(), "nba" | "nfl" | "ncaaf" | "afl"));
-        let detail_long = long.map(|(n, clock)| format!("{n} quarter, {clock}")).or_else(|| stage.clone());
+        let ordinal = |n: &str| match n { "1st" => t!("1st"), "2nd" => t!("2nd"), "3rd" => t!("3rd"), _ => t!("4th") };
+        let detail_long = long.map(|(n, clock)| tf!("live.quarter", "n" => ordinal(n), "clock" => clock)).or_else(|| stage.clone());
         Event { title, league: series(&f.league), sides, session, close: f.close && self.on, detail: stage, detail_long, meeting: f.meeting, first_day: f.first_day, days: f.days.max(1), leaders: f.leaders, all_day: f.all_day, photo: f.photo, ..base }
     }
 }
@@ -188,7 +190,7 @@ pub(super) fn month_first(today: i64, ahead: i64) -> i64 {
     first
 }
 /// "January 2027", and "2027-01" as core takes it.
-pub(super) fn month_name(first: i64) -> (String, String) { let (y, m, _) = civil(first); (format!("{} {y}", MONTHS[m - 1]), format!("{y}-{m:02}")) }
+pub(super) fn month_name(first: i64) -> (String, String) { let (y, m, _) = civil(first); (tf!("live.monthYear", "month" => month_label(m), "year" => y), format!("{y}-{m:02}")) }
 
 /// What the player offers to go to (`/api/live/now`): games on now, as the Sport page has them, and the viewer's channels
 /// with what's on. `saved`: they are channels the viewer chose.
@@ -462,8 +464,8 @@ impl Event {
         let n = self.streams();
         let channel = self.ways.iter().find(|w| w.from != Evidence::Slot && !w.replay);
         let channels = self.ways.iter().filter(|w| w.from != Evidence::Slot && !w.replay).count();
-        let streams = (n > 0).then(|| plural(n, "stream"));
-        let on = channel.map(|w| if channels > 2 { plural(channels, "channel") } else { w.title.clone() });
+        let streams = (n > 0).then(|| plural(n, Count::Stream));
+        let on = channel.map(|w| if channels > 2 { plural(channels, Count::Channel) } else { w.title.clone() });
         match (streams, on) { (Some(a), Some(b)) => Some(format!("{a}, {b}")), (a, b) => a.or(b) }
     }
     /// Its ways to show: not those found to have nothing on, while there's another. They stay among all its streams.
@@ -476,7 +478,18 @@ impl Event {
     pub fn best(&self) -> Option<&Way> { self.ways.iter().find(|w| !w.replay && !w.keys.is_empty()) }
 }
 
-pub(super) fn plural(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+#[derive(Clone, Copy)]
+pub(super) enum Count { Channel, Stream, Game, Event, Race, Session, Day, Result, LocalStation }
+
+pub(super) fn plural(n: usize, what: Count) -> String {
+    match what {
+        Count::Channel => tp!("live.channel", n), Count::Stream => tp!("live.stream", n),
+        Count::Game => tp!("live.game", n), Count::Event => tp!("live.event", n),
+        Count::Race => tp!("live.race", n), Count::Session => tp!("live.session", n),
+        Count::Day => tp!("live.day", n), Count::Result => tp!("live.result", n),
+        Count::LocalStation => tp!("live.localStation", n),
+    }
+}
 
 // ---- clock and calendar --------------------------------------------------------------------------------------------
 
@@ -499,17 +512,26 @@ fn civil(days: i64) -> (i64, usize, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m as usize, doy - (153 * mp + 2) / 5 + 1)
 }
 
-const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-
-pub(super) fn weekday(day: i64) -> &'static str { WEEKDAYS[(day + 3).rem_euclid(7) as usize] }
+pub(super) fn weekday(day: i64) -> &'static str {
+    match (day + 3).rem_euclid(7) { 0 => t!("live.weekday.0"), 1 => t!("live.weekday.1"), 2 => t!("live.weekday.2"), 3 => t!("live.weekday.3"), 4 => t!("live.weekday.4"), 5 => t!("live.weekday.5"), _ => t!("live.weekday.6") }
+}
+pub(super) fn weekday_short(day: i64) -> &'static str {
+    match (day + 3).rem_euclid(7) { 0 => t!("live.weekdayShort.0"), 1 => t!("live.weekdayShort.1"), 2 => t!("live.weekdayShort.2"), 3 => t!("live.weekdayShort.3"), 4 => t!("live.weekdayShort.4"), 5 => t!("live.weekdayShort.5"), _ => t!("live.weekdayShort.6") }
+}
+fn month_label(m: usize) -> &'static str {
+    match m { 1 => t!("live.month.1"), 2 => t!("live.month.2"), 3 => t!("live.month.3"), 4 => t!("live.month.4"), 5 => t!("live.month.5"), 6 => t!("live.month.6"), 7 => t!("live.month.7"), 8 => t!("live.month.8"), 9 => t!("live.month.9"), 10 => t!("live.month.10"), 11 => t!("live.month.11"), _ => t!("live.month.12") }
+}
+fn month_short_label(m: usize) -> &'static str {
+    match m { 1 => t!("live.monthShort.1"), 2 => t!("live.monthShort.2"), 3 => t!("live.monthShort.3"), 4 => t!("live.monthShort.4"), 5 => t!("live.monthShort.5"), 6 => t!("live.monthShort.6"), 7 => t!("live.monthShort.7"), 8 => t!("live.monthShort.8"), 9 => t!("live.monthShort.9"), 10 => t!("live.monthShort.10"), 11 => t!("live.monthShort.11"), _ => t!("live.monthShort.12") }
+}
+pub(super) fn month_short(first: i64) -> &'static str { month_short_label(civil(first).1) }
 pub(super) fn date_number(day: i64) -> i64 { civil(day).2 }
 /// "26 Dec"
-pub(super) fn date_short(day: i64) -> String { let (_, m, d) = civil(day); format!("{d} {}", &MONTHS[m - 1][..3]) }
+pub(super) fn date_short(day: i64) -> String { let (_, m, d) = civil(day); tf!("live.dateShort", "day" => d, "month" => month_short_label(m)) }
 /// "17 January"
-pub(super) fn date_long(day: i64) -> String { let (_, m, d) = civil(day); format!("{d} {}", MONTHS[m - 1]) }
+pub(super) fn date_long(day: i64) -> String { let (_, m, d) = civil(day); tf!("live.dateLong", "day" => d, "month" => month_label(m)) }
 /// "Yesterday", "Today", "Tomorrow", else the weekday.
-pub(super) fn day_name(day: i64, today: i64) -> &'static str { match day - today { -1 => "Yesterday", 0 => "Today", 1 => "Tomorrow", _ => weekday(day) } }
+pub(super) fn day_name(day: i64, today: i64) -> &'static str { match day - today { -1 => t!("Yesterday"), 0 => t!("Today"), 1 => t!("Tomorrow"), _ => weekday(day) } }
 /// The year at `t`, for a season whose dates aren't out.
 pub(super) fn year_after(t: i64) -> i64 { civil(day_of(t) + 7).0 }
 
@@ -519,31 +541,32 @@ pub(crate) fn clock(t: i64) -> String { let (a, b) = clock_parts(t); format!("{a
 pub(super) fn clock_parts(t: i64) -> (String, &'static str) {
     let m = local(t);
     let h = m / 60;
-    (format!("{}:{:02}", if h % 12 == 0 { 12 } else { h % 12 }, m % 60), if h < 12 { "am" } else { "pm" })
+    (format!("{}:{:02}", if h % 12 == 0 { 12 } else { h % 12 }, m % 60), if h < 12 { t!("am") } else { t!("pm") })
 }
 /// "11:00 to 11:30 am", "11:30 am to 12:30 pm"
 pub(super) fn between(a: i64, b: i64) -> String {
     let (from, to) = (clock_parts(a), clock_parts(b));
-    if from.1 == to.1 { format!("{} to {} {}", from.0, to.0, to.1) } else { format!("{} {} to {} {}", from.0, from.1, to.0, to.1) }
+    if from.1 == to.1 { tf!("live.betweenSame", "from" => from.0, "to" => to.0, "am" => to.1) }
+    else { tf!("live.between", "from" => from.0, "fromAm" => from.1, "to" => to.0, "toAm" => to.1) }
 }
 /// "1 h 40 min"
 pub(super) fn length(ms: i64) -> String {
     let m = (ms.max(0) + MIN - 1) / MIN;
-    match (m / 60, m % 60) { (0, m) => format!("{m} min"), (h, 0) => format!("{h} h"), (h, m) => format!("{h} h {m} min") }
+    match (m / 60, m % 60) { (0, m) => tf!("live.length.min", "m" => m), (h, 0) => tf!("live.length.hours", "h" => h), (h, m) => tf!("live.length.hoursMin", "h" => h, "m" => m) }
 }
 
 /// A country as a chip names it ("UK").
-pub(super) fn country(code: &str) -> &str { match code { "GB" => "UK", "US" => "US", c => region_name(c) } }
+pub(super) fn country(code: &str) -> String { match code { "GB" => t!("UK").to_owned(), "US" => t!("US").to_owned(), c => region_name(c) } }
 /// "UK", "Australian": a country before "TV" or "channels".
-pub(super) fn of_country(code: &str) -> &str { match code { "AU" => "Australian", "CA" => "Canadian", "IE" => "Irish", "IN" => "Indian", c => country(c) } }
+pub(super) fn of_country(code: &str) -> String { match code { "AU" => t!("Australian").to_owned(), "CA" => t!("Canadian").to_owned(), "IE" => t!("Irish").to_owned(), "IN" => t!("Indian").to_owned(), c => country(c) } }
 /// The same after "on": "the UK and the US".
 pub(super) fn countries(codes: &[String], most: usize) -> String {
-    let named: Vec<&str> = codes.iter().take(most).map(|c| country(c)).collect();
+    let named: Vec<String> = codes.iter().take(most).map(|c| country(c)).collect();
     let more = codes.len() > most;
     match named.as_slice() {
         [] => String::new(),
-        [a] => if more { format!("{a} and others") } else { a.to_string() },
-        [rest @ .., last] => if more { format!("{} and others", named.join(", ")) } else { format!("{} and {last}", rest.join(", ")) },
+        [a] => if more { tf!("live.andOthers", "names" => a) } else { a.clone() },
+        [rest @ .., last] => if more { tf!("live.andOthers", "names" => named.join(", ")) } else { tf!("live.and", "rest" => rest.join(", "), "last" => last) },
     }
 }
 

@@ -2,6 +2,7 @@
 //! `/api/search/all`. Neither needs a Live TV page to have been open.
 use super::parts::*;
 use super::*;
+use crate::{t, tf};
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -25,11 +26,11 @@ fn card(key: String, w: f32) -> El {
 
 /// "Live", "Ended", or when it starts.
 fn when(g: &FoundGame) -> String {
-    let Some(start) = g.start.filter(|_| !g.live && !g.over) else { return if g.over { "Ended".into() } else { "Live".into() } };
+    let Some(start) = g.start.filter(|_| !g.live && !g.over) else { return if g.over { t!("Ended").into() } else { t!("Live").into() } };
     let (day, today) = (day_of(start), day_of(now()));
     // Within the week the day's name says which; after it, the date.
     let day = if (0..7).contains(&(day - today)) { day_name(day, today).to_string() } else { date_short(day) };
-    if g.all_day { day } else { format!("{day}, {}", clock(start)) }
+    if g.all_day { day } else { tf!("live.dayTime", "day" => day, "time" => clock(start)) }
 }
 
 /// A game: its sides, when it is and whether there is anywhere to watch it. Pressed, its page.
@@ -42,8 +43,9 @@ pub(crate) fn found_game(s: &State, g: &FoundGame, key: String, w: f32) -> El {
     } else { b = b.child(label(g.title.clone(), 15.0, 600.0, c(INK)).wrap().max_lines(2).h(54.0)); }
     let facts = [Some(when(g)), g.league.clone().filter(|l| !l.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let id = g.id.clone();
+    b = b.role("button").label(g.title.clone());
     b.child(el().grow(1.0)).child(row().w_full().gap(7.0).items_center().children((g.live && !g.over).then(|| dot(0xC9323A, 7.0)))
-            .child(label(facts, 12.0, 400.0, c(DIM)).truncate().grow(1.0).shrink()).children((g.ways > 0 && !g.over).then(|| dot(GREEN, 7.0).help("You have a stream"))))
+            .child(label(facts, 12.0, 400.0, c(DIM)).truncate().grow(1.0).shrink()).children((g.ways > 0 && !g.over).then(|| dot(GREEN, 7.0).help(t!("You have a stream")))))
         .stop().on_press(move |s: &mut State, tx: &mut Tx| s.open_found_game(&id, tx))
 }
 
@@ -52,7 +54,7 @@ pub(crate) fn found_channel(s: &State, x: &FoundChannel, key: String, w: f32) ->
     let on = x.on.as_ref().filter(|p| p.1 > now());
     let words = on.map(|p| p.2.clone()).or_else(|| x.country.clone()).unwrap_or_default();
     let (me, offer) = (key.clone(), Offer::channel(&x.key, &x.name, &x.keys));
-    let mut b = card(key, w)
+    let mut b = card(key, w).role("button").label(x.name.clone())
         .child(row().w_full().h(40.0).gap(11.0).items_center()
             .children(whatson::has_mark(s, &x.logo).then(|| el().size(52.0, 36.0).center().child(whatson::mark(s, &x.logo, &x.name, 52.0, 36.0, 13.0))))
             .child(col().grow(1.0).shrink().gap(1.0).child(label(x.name.clone(), 15.0, 600.0, c(INK)).truncate())

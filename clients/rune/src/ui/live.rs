@@ -2,6 +2,7 @@
 //! one horizontal offset for the ruler and the rows and a frozen station column. This file holds the guide and what
 //! the pages share; the other pages are in `live/`.
 use super::*;
+use crate::{t, tf};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ mod whatson;
 use feed::*;
 
 /// "Sunday 26 Dec, 12:00 pm", here.
-pub(crate) fn when(t: i64) -> String { let day = day_of(t); format!("{} {}, {}", weekday(day), date_short(day), clock(t)) }
+pub(crate) fn when(t: i64) -> String { let day = day_of(t); tf!("live.when", "weekday" => weekday(day), "date" => date_short(day), "time" => clock(t)) }
 pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, FoundGame};
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
@@ -116,15 +117,15 @@ impl Window {
 }
 
 impl Group {
-    fn title(&self) -> &str {
+    fn title(&self) -> String {
         match self {
-            Self::All => "All channels",
-            Self::MyTv => "My TV",
-            Self::Favourites => "Favourites",
-            Self::Sports => "Sports & events",
-            Self::Genre(genre) => genre.label(),
+            Self::All => t!("All channels").to_owned(),
+            Self::MyTv => t!("My TV").to_owned(),
+            Self::Favourites => t!("Favourites").to_owned(),
+            Self::Sports => t!("Sports & events").to_owned(),
+            Self::Genre(genre) => genre.label().to_owned(),
             Self::Region(region) => region_name(region),
-            Self::Category(name) => name,
+            Self::Category(name) => name.clone(),
         }
     }
 }
@@ -285,6 +286,8 @@ pub(crate) struct Guide {
     loaded: bool,
     /// A game's page was opened from a search: what was searched for, and on which page.
     pub(super) searched_from: Option<(String, Dest)>,
+    /// The catalogue tag the feeds' composed titles were made in; a change refetches them.
+    lang_tag: Option<&'static str>,
 }
 
 /// A stream that wouldn't play: the name of its way, its key, and whether it was found to have nothing on it.
@@ -332,12 +335,11 @@ fn local(t: i64) -> i64 {
     }
 }
 
-fn day(n: i64) -> &'static str {
+fn day(n: i64) -> String {
     match n {
-        0 => "Today",
-        1 => "Tomorrow",
-        2 => "In 2 days",
-        _ => "In 3 days",
+        0 => t!("Today").to_owned(),
+        1 => t!("Tomorrow").to_owned(),
+        n => tf!("live.inDays", "n" => n),
     }
 }
 
@@ -362,25 +364,25 @@ impl Genre {
         Self::Religious, Self::Loops, Self::Other];
     fn label(self) -> &'static str {
         match self {
-            Self::News => "News", Self::Sports => "Sports", Self::Entertainment => "Entertainment",
-            Self::Movies => "Movies", Self::Kids => "Kids", Self::Documentary => "Documentary",
-            Self::Music => "Music", Self::Lifestyle => "Lifestyle", Self::Local => "Local stations",
-            Self::Religious => "Religious", Self::Loops => "24/7 shows", Self::Other => "More channels",
+            Self::News => t!("News"), Self::Sports => t!("Sports"), Self::Entertainment => t!("Entertainment"),
+            Self::Movies => t!("Movies"), Self::Kids => t!("Kids"), Self::Documentary => t!("Documentary"),
+            Self::Music => t!("Music"), Self::Lifestyle => t!("Lifestyle"), Self::Local => t!("Local stations"),
+            Self::Religious => t!("Religious"), Self::Loops => t!("24/7 shows"), Self::Other => t!("More channels"),
         }
     }
 }
 
-fn region_name(code: &str) -> &str {
+fn region_name(code: &str) -> String {
     match code {
-        "AU" => "Australia", "US" => "United States", "GB" => "United Kingdom",
-        "IN" => "India", "CA" => "Canada", "NZ" => "New Zealand",
-        "IE" => "Ireland", "PK" => "Pakistan", "BD" => "Bangladesh",
-        "FR" => "France", "DE" => "Germany", "ES" => "Spain", "IT" => "Italy",
-        "SE" => "Sweden", "DK" => "Denmark", "NO" => "Norway", "FI" => "Finland", "NL" => "Netherlands", "BE" => "Belgium",
-        "PT" => "Portugal", "PL" => "Poland", "GR" => "Greece", "TR" => "Turkey", "RO" => "Romania", "CH" => "Switzerland", "AT" => "Austria",
-        "BR" => "Brazil", "MX" => "Mexico", "AR" => "Arabic", "ZA" => "South Africa", "LK" => "Sri Lanka", "NP" => "Nepal",
+        "AU" => t!("Australia"), "US" => t!("United States"), "GB" => t!("United Kingdom"),
+        "IN" => t!("India"), "CA" => t!("Canada"), "NZ" => t!("New Zealand"),
+        "IE" => t!("Ireland"), "PK" => t!("Pakistan"), "BD" => t!("Bangladesh"),
+        "FR" => t!("France"), "DE" => t!("Germany"), "ES" => t!("Spain"), "IT" => t!("Italy"),
+        "SE" => t!("Sweden"), "DK" => t!("Denmark"), "NO" => t!("Norway"), "FI" => t!("Finland"), "NL" => t!("Netherlands"), "BE" => t!("Belgium"),
+        "PT" => t!("Portugal"), "PL" => t!("Poland"), "GR" => t!("Greece"), "TR" => t!("Turkey"), "RO" => t!("Romania"), "CH" => t!("Switzerland"), "AT" => t!("Austria"),
+        "BR" => t!("Brazil"), "MX" => t!("Mexico"), "AR" => t!("Arabic"), "ZA" => t!("South Africa"), "LK" => t!("Sri Lanka"), "NP" => t!("Nepal"),
         _ => code,
-    }
+    }.to_owned()
 }
 
 /// Desktop's header fades as the page under it scrolls.
@@ -552,6 +554,14 @@ impl State {
             self.live.set_groups();
             self.live.filter();
         }
+        let tag = crate::i18n::tag();
+        if self.live.lang_tag.is_some_and(|old| old != tag) {
+            // Titles and notes core and the feed compose are already in words; read them again in the new language.
+            self.live.error = None;
+            self.live.banner = None;
+            (self.live.sport_at, self.live.tv_at, self.live.browse_at, self.live.refresh, self.live.now_at) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        self.live.lang_tag = Some(tag);
         let g = &mut self.live;
         let t = now();
         let changed = g.now / MIN != t / MIN;
@@ -583,7 +593,10 @@ impl State {
                         Ok(data) => apply_window(g, s.clock, data, tx),
                         Err(_) => {
                             // Keep the last good window visible; retry quietly instead of flashing an error.
-                            if !g.loaded { g.error = Some("Couldn’t refresh the guide. Retrying…"); }
+                            if !g.loaded {
+                                g.error = Some(t!("Couldn’t refresh the guide. Retrying…"));
+                                tx.announce(t!("Couldn’t refresh the guide. Retrying…"), rune::LiveRegion::Polite);
+                            }
                             tx.instant();
                         }
                     }
@@ -619,7 +632,8 @@ impl State {
                 s.live.tv_at = 0.0;
                 s.live.error = None;
             } else {
-                s.live.error = Some("Couldn’t save favourite. Check your connection.");
+                s.live.error = Some(t!("Couldn’t save favourite. Check your connection."));
+                tx.announce(t!("Couldn’t save favourite. Check your connection."), rune::LiveRegion::Assertive);
             }
             tx.instant();
         });
@@ -666,13 +680,13 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
             move |_: &State, i| Cow::Owned(format!("choice-{group}-{i}")),
             move |s: &State, i| {
                 let name = if group {
-                    s.live.groups.get(i).map(Group::title).unwrap_or("")
+                    s.live.groups.get(i).map(Group::title).unwrap_or_default()
                 } else {
                     day(i as i64)
                 };
                 // The group shown, or the day the guide is scrolled to.
                 let on = if group { s.live.groups.get(i) == Some(&s.live.group) } else { i as i64 == s.live.day_shown() };
-                let choice = row().w_full()
+                let choice = row().role("button").label(name.clone()).checked(on).w_full()
                     .h(tall(38.0))
                     .px(12.0)
                     .gap(10.0)
@@ -700,7 +714,7 @@ fn picker(g: &Guide, p: Page, h: f32) -> El {
             },
         );
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(el().w_full().h_full().on_press(|s: &mut State| {
+        .child(el().w_full().h_full().on_background_press(|s: &mut State| {
             s.live.close_picker();
         }))
         .child({
@@ -730,8 +744,8 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
     let mut details = ch.name.clone();
     if let Some(list) = schedule {
         for (start, stop, title) in list.iter().filter(|p| p.1 > g.now).take(2) {
-            let when = if *start <= g.now { "Now".to_owned() } else { clock(*start) };
-            details.push_str(&format!("\n{when}: {title}, until {}", clock(*stop)));
+            let when = if *start <= g.now { t!("Now").to_owned() } else { clock(*start) };
+            details.push_str(&tf!("live.stationDetail", "when" => when, "title" => title, "until" => clock(*stop)));
         }
     }
     let mut station = row()
@@ -742,6 +756,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         .gap(if small { 6.0 } else { 8.0 })
         .pl(10.0)
         .cursor(Cursor::Pointer)
+        .role("button").label(details.clone())
         .help(details)
         // Inside its edge: it and the star touch.
         .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i));
@@ -762,7 +777,9 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
         .size(if small { 28.0 } else { 34.0 }, ROW - 6.0)
         .center()
         .cursor(Cursor::Pointer)
-        .help("Toggle favourite")
+        .role("button")
+        .label(t!("Toggle favourite"))
+        .help(t!("Toggle favourite"))
         .child(label(
             if ch.favourite { "★" } else { "☆" },
             if small { 17.0 } else { 19.0 },
@@ -798,7 +815,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
             filled = true;
             let current = *start <= g.now && *stop > g.now;
             let info = if current {
-                format!("{} left", length(stop - g.now))
+                tf!("live.left", "time" => length(stop - g.now))
             } else {
                 between(*start, *stop)
             };
@@ -808,7 +825,8 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .size((w - 5.0).max(1.0), ROW - 6.0)
                 .radius(10.0)
                 .fill(c(if current { 0x2C2C2C } else { 0x181818 }))
-                .help(&format!("{title}, {info}"));
+                .role("button").label(tf!("live.programmeInfo", "title" => title, "info" => info))
+                .help(tf!("live.programmeInfo", "title" => title, "info" => info));
             let ahead = *start > g.now;
             let set = ahead && !s.asked.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
             if w > 60.0 {
@@ -845,9 +863,9 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
     }
     if !filled {
         let status = if g.data.guide_loading || left < g.data.from || end > g.data.until {
-            "Loading guide…"
+            t!("Loading guide…")
         } else {
-            "No guide for this channel"
+            t!("No guide for this channel")
         };
         line = line.child(holds(
             row()
@@ -861,7 +879,7 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .items_center()
                 .px(12.0)
                 .cursor(Cursor::Pointer)
-                .help("Watch live")
+                .help(t!("Watch live"))
                 .stop().focus_ring(2.0, -2.0, Color::WHITE).on_press(move |s: &mut State| s.tune(i))
                 .child(label(status, 13.0, 400.0, c(DIM)).truncate().shrink()),
             &format!("now-{}", ch.key), Offer::stream(&ch.key, &ch.name),
@@ -923,11 +941,14 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
                 .stop()
                 .on_press(|s: &mut State, tx: &mut Tx| { s.live.picker = Some(Picker::Group); tx.instant(); }),
         )
-        .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), "channel"), 14.0, 400.0, c(DIM)).shrink().truncate()))
+        .children((!p.phone() && !g.rows.is_empty()).then(|| label(plural(g.rows.len(), Count::Channel), 14.0, 400.0, c(DIM)).shrink().truncate()))
         .child(el().grow(1.0));
-    for (arrow, delta) in [(Some((&icons::CHEVRON_LEFT, "Earlier")), -span), (None, 0), (Some((&icons::CHEVRON_RIGHT, "Later")), span)] {
+    for (arrow, delta) in [(Some((&icons::CHEVRON_LEFT, t!("Earlier"))), -span), (None, 0), (Some((&icons::CHEVRON_RIGHT, t!("Later"))), span)] {
         let key = format!("guide-{delta}");
-        let button = match arrow { Some((arrow, help)) => pick_with(key, "", arrow).help(help), None => pick(key, "Now", false) };
+        let button = match arrow {
+            Some((arrow, help)) => pick_with(key, "", arrow).role("button").label(help).help(help),
+            None => pick(key, t!("Now"), false).label(t!("Now")),
+        };
         controls = controls.child(button.stop().on_choose(move |s: &mut State, tx: &mut Tx| {
             let x = if delta == 0 {
                 px((now() - s.live.origin).div_euclid(30 * MIN) * 30 * MIN)
@@ -969,15 +990,15 @@ fn guide_page(s: &State, w: f32, h: f32) -> El {
     if let Some(e) = trouble { root = root.child(label(e, 13.0, 500.0, white(0.8)).h(24.0)); }
     if g.rows.is_empty() {
         root = root.child(blank(p, if g.error.is_some() {
-            "Couldn’t load channels. Retrying…"
+            t!("Couldn’t load channels. Retrying…")
         } else if !g.loaded {
-            "Loading channels…"
+            t!("Loading channels…")
         } else if matches!(g.group, Group::Favourites | Group::MyTv) {
-            "Star a channel to add it here."
+            t!("Star a channel to add it here.")
         } else if g.group == Group::Sports {
-            "No sports channels in the guide right now."
+            t!("No sports channels in the guide right now.")
         } else {
-            "No channels yet. Check your playlists in Settings."
+            t!("No channels yet. Check your playlists in Settings.")
         }));
     } else {
         let rows = col()
@@ -1404,7 +1425,9 @@ impl State {
         if !self.telling.window_tells(&r.id, r.at, t) { return false; }
         // Its streams as they are now: they're often named only on the day.
         let offer = self.live.event(&r.id).and_then(sport::best_offer).unwrap_or_else(|| Offer { title: r.title.clone(), ways: if r.keys.is_empty() { vec![] } else { vec![(r.title.clone(), r.keys.clone())] }, channel: r.keys.first().map(|k| format!("stream={}", crate::enc(k))), ..Default::default() });
-        self.live.banner = Some(Banner { title: r.title, note: "Starting now".into(), offer, until: self.clock + 45.0 });
+        let note = t!("Starting now").to_owned();
+        tx.announce(tf!("live.starting", "title" => &r.title, "note" => &note), rune::LiveRegion::Assertive);
+        self.live.banner = Some(Banner { title: r.title, note, offer, until: self.clock + 45.0 });
         tx.animated();
         true
     }
@@ -1417,7 +1440,7 @@ impl State {
         let on = self.playing_game().map(|e| e.id.clone());
         let found = self.live.sport.events.iter().find(|e| e.live && e.close && on.as_ref() != Some(&e.id) && !self.live.reminded.contains(&id(e)) && e.sides.iter().any(|x| self.asked.teams.contains(&x.id)));
         let Some((told, banner)) = found.map(|e| (id(e), Banner {
-            title: e.title.clone(), note: ["Close game".to_string()].into_iter().chain(e.score()).chain(e.detail.clone()).collect::<Vec<_>>().join(", "),
+            title: e.title.clone(), note: [t!("Close game").to_string()].into_iter().chain(e.score()).chain(e.detail.clone()).collect::<Vec<_>>().join(", "),
             offer: sport::best_offer(e).unwrap_or_default(), until: self.clock + 30.0,
         })) else { return false };
         self.live.reminded.insert(told);
@@ -1445,9 +1468,9 @@ pub(super) fn banner(s: &State, w: f32) -> Option<El> {
     let mut r = glass(row().key("live-banner").w(wide).min_h(60.0).py(10.0).pl(18.0).pr(10.0).gap(12.0).radius(18.0).items_center(), 32.0, 0.8).border(1.0, white(0.18))
         .child(col().grow(1.0).shrink().gap(2.0).child(label(b.title.clone(), 15.0, 600.0, c(INK)).truncate()).child(label(b.note.clone(), 13.0, 400.0, c(DIM)).truncate()));
     if offer.count() > 0 {
-        r = r.child(pick("banner-watch".into(), "Watch", true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.switching(|s| s.watch_offer(&offer)); }));
+        r = r.child(pick("banner-watch".into(), t!("Watch"), true).stop().on_press(move |s: &mut State| { s.live.banner = None; s.switching(|s| s.watch_offer(&offer)); }));
     }
-    r = r.child(el().key("banner-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help("Dismiss")
+    r = r.child(el().key("banner-close").role("button").label(t!("Dismiss")).size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer).help(t!("Dismiss"))
         .child(icon(&icons::CLOSE, 16.0).color(white(0.8))).press_fill(white(0.24)).stop().on_press(|s: &mut State| s.live.banner = None));
     Some(el().key("live-banner-at").pin(Some(((w - wide) / 2.0).max(16.0)), Some(status_bar() + 18.0), None, None).child(r))
 }
@@ -2817,3 +2840,6 @@ mod tests {
         assert_eq!(rt.core().focused_key().as_deref(), Some(key), "Back returns to the round's marker");
     }
 }
+
+#[cfg(test)]
+mod words_tests;

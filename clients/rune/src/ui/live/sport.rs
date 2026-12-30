@@ -1,6 +1,7 @@
 //! Live TV's Sport tab: the week's games for the sports the account follows, which of its streams show each, a game's
 //! own page, a race weekend, and choosing the sports, teams and countries.
 use super::*;
+use crate::{t, tf, tp};
 use crate::prefs::Reminder;
 
 type Ev<'a> = &'a Event;
@@ -85,9 +86,9 @@ fn about(s: &State, e: Ev) -> String {
     let mut parts = vec![sport];
     if e.sport == "cricket" {
         parts.push(match (&e.session, e.days > 1) { (Some(x), true) => x.clone(), _ => e.league.clone() });
-        if g.live_on(e, g.shown_day()) && e.days > 1 { parts.push(format!("day {}", day_of(e.start) - e.day() + 1)); }
+        if g.live_on(e, g.shown_day()) && e.days > 1 { parts.push(tf!("live.dayNumber", "n" => day_of(e.start) - e.day() + 1)); }
     } else if let Some(x) = e.session.as_ref().filter(|_| g.is_meeting(&e.sport) || e.sport == "ufc") { parts.push(x.clone()); }
-    if e.live && e.days <= 1 && e.sides.len() == 2 && !e.untimed { parts.push(format!("started {}", at_time(e))); }
+    if e.live && e.days <= 1 && e.sides.len() == 2 && !e.untimed { parts.push(tf!("live.startedAt", "time" => at_time(e))); }
     parts.join(", ")
 }
 
@@ -125,7 +126,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
     let g = &s.live;
     if g.sport.loaded && g.sport.followed.is_empty() {
         // Not to be chosen again on a new device: they're in the account, which is on its way.
-        return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, "Getting the sports you follow…")) } else { nothing_followed(s, p) };
+        return if s.syncing.settling && !s.syncing.late { scroll_page(p, 18.0).child(blank(p, t!("Getting the sports you follow…"))) } else { nothing_followed(s, p) };
     }
     if let Some(at) = g.round.as_ref() { return super::season::round_page(s, p, at); }
     let gap = if p.phone() { 14.0 } else { 18.0 };
@@ -152,7 +153,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         let first = g.week_first();
         let note = g.week_months().iter().find_map(|m| super::month::load_note(g.months.get(m)));
         let empty = (first..first + 7).all(|d| g.on(d, only).is_empty());
-        let words = note.map(str::to_string).or_else(|| empty.then(|| format!("Nothing on from {} to {}.", date_short(first), date_short(first + 6))));
+        let words = note.map(str::to_string).or_else(|| empty.then(|| tf!("live.nothingFromTo", "from" => date_short(first), "to" => date_short(first + 6))));
         return match words { Some(w) if empty => page.child(blank(p, &w).h(150.0)), _ => page.child(col().w(p.width).child(week_grid(s, p))) };
     }
     if let Some(words) = idle(g) { return page.child(blank(p, &words).h(150.0)).children(after_that(s, p)); }
@@ -162,13 +163,15 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 }
 
 /// What the week's green dots say.
-fn key_to_dots() -> El { row().gap(7.0).items_center().child(dot(GREEN, 8.0)).child(label("You have a stream", 13.0, 400.0, c(DIM))) }
+fn key_to_dots() -> El { row().gap(7.0).items_center().child(dot(GREEN, 8.0)).child(label(t!("You have a stream"), 13.0, 400.0, c(DIM))) }
 
 /// A sport chosen that has nothing on in the days shown: said once, in place of the empty days.
 fn idle(g: &Guide) -> Option<String> {
     let key = g.only.as_deref().filter(|k| !g.busy(k))?;
-    Some(format!("{} has nothing on this week.", g.sport_info(key)?.label))
+    Some(tf!("live.sportIdle", "sport" => &g.sport_info(key)?.label))
 }
+
+fn span_label(span: Span) -> &'static str { match span { Span::Week => t!("Week"), Span::Month => t!("Month"), Span::Season => t!("Season") } }
 
 /// Week, Month and Season, as one small switch; Week, from another one, is this week again.
 fn spans(s: &State) -> El { switch_spans(s, &[("Week", Span::Week), ("Month", Span::Month), ("Season", Span::Season)]) }
@@ -177,7 +180,7 @@ fn spans(s: &State) -> El { switch_spans(s, &[("Week", Span::Week), ("Month", Sp
 pub(super) fn phone_spans(s: &State, p: Page) -> El {
     row().w(p.width).h(40.0).padding(3.0).radius(12.0).items_center().fill(white(0.08)).children([("Week", Span::Week), ("Month", Span::Month), ("Season", Span::Season)].map(|(name, to)| {
         let on = s.live.span == to;
-        el().key(format!("sport-span-{name}")).h_full().grow(1.0).flex_basis(0.0).radius(9.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).press_fill(white(0.28)).child(label(name, 14.0, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))
+        el().key(format!("sport-span-{name}")).role("tab").label(span_label(to)).checked(on).h_full().grow(1.0).flex_basis(0.0).radius(9.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).press_fill(white(0.28)).child(label(span_label(to), 14.0, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))
             .stop().on_choose(move |s: &mut State, tx: &mut Tx| go_span(s, to, tx))
     }))
 }
@@ -195,7 +198,7 @@ fn quiet_week(s: &State, p: Page, words: &str) -> El {
     let g = &s.live;
     let info = g.only.as_deref().and_then(|k| g.sport_info(k));
     let next = info.and_then(|i| Some((i, g.next_round(&i.key)?)));
-    let season = info.filter(|i| i.season).map(|i| row().child(pick("see-season".into(), &format!("See the {} season", i.label), false).stop().on_press(|s: &mut State, tx: &mut Tx| go_span(s, Span::Season, tx))));
+    let season = info.filter(|i| i.season).map(|i| row().child(pick("see-season".into(), &tf!("live.seeSeason", "sport" => &i.label), false).stop().on_press(|s: &mut State, tx: &mut Tx| go_span(s, Span::Season, tx))));
     let page = col().w(p.width).pt(18.0).gap(14.0).child(label(words, 14.5, 400.0, c(DIM)).wrap());
     match next {
         Some((info, (n, r))) => page.child(super::season::next_round(s, p, info, r, (0, n))).children(season),
@@ -206,8 +209,8 @@ fn quiet_week(s: &State, p: Page, words: &str) -> El {
 fn switch_spans(s: &State, names: &[(&'static str, Span)]) -> El {
     row().h(36.0).padding(3.0).radius(11.0).items_center().fill(white(0.08)).children(names.iter().copied().map(|(name, to)| {
         let on = s.live.span == to;
-        lit(el().key(format!("sport-span-{name}")).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
-            .child(lit_ink(label(name, 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
+        lit(el().key(format!("sport-span-{name}")).role("tab").label(span_label(to)).checked(on).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
+            .child(lit_ink(label(span_label(to), 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
             .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.span = to; s.live.preview = None; (s.live.week, s.live.month_day) = (0, None); tx.instant(); })
     }))
 }
@@ -217,9 +220,9 @@ pub(super) const WEEKS: std::ops::RangeInclusive<i64> = -52..=51;
 
 /// The week before and the week after.
 fn turns(s: &State) -> El {
-    row().gap(6.0).children(to_today(s, tall(36.0))).children([("week-back", -1, &icons::CHEVRON_LEFT, "The week before"), ("week-on", 1, &icons::CHEVRON_RIGHT, "The week after")].map(|(key, by, face, name)| {
+    row().gap(6.0).children(to_today(s, tall(36.0))).children([("week-back", -1, &icons::CHEVRON_LEFT, t!("The week before")), ("week-on", 1, &icons::CHEVRON_RIGHT, t!("The week after"))].map(|(key, by, face, name)| {
         let can = WEEKS.contains(&(s.live.week + by));
-        el().key(key).size(tall(36.0), tall(36.0)).radius(tall(36.0) / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
+        el().key(key).role("button").size(tall(36.0), tall(36.0)).radius(tall(36.0) / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).help(if on_tv() { "" } else { name })
             .child(icon(face, 16.0).color(Color::WHITE)).stop().on_choose(move |s: &mut State, tx: &mut Tx| {
                 if !can { return; }
                 s.live.week += by;
@@ -265,21 +268,21 @@ fn remote_top(s: &State, on_now: bool) {
 /// What stands in for the week while it loads, or when it can't.
 fn waiting(g: &Guide) -> Option<&'static str> {
     if g.sport.loaded && !(g.sport.events.is_empty() && g.sport.loading) { return None; }
-    Some(if g.sport_at > 0.0 && !g.sport.loaded { "Couldn’t load the games. Retrying…" } else { "Loading this week’s games…" })
+    Some(if g.sport_at > 0.0 && !g.sport.loaded { t!("Couldn’t load the games. Retrying…") } else { t!("Loading this week’s games…") })
 }
 
 /// The line over the games: the sports, by their marks, the way to change them, and how much time to show.
 fn top(s: &State, p: Page) -> El {
     let g = &s.live;
     let (h, mark) = if p.phone() { (44.0, 27.0) } else if p.tv() { (36.0, 24.0) } else { (38.0, 25.0) };
-    let mut list = vec![quiet_pick("sport-all".into(), g.only.is_none(), h, 12.0, vec![lit_ink(label("All", 14.0, 600.0, c(INK)))]).stop().on_choose(|s: &mut State, tx: &mut Tx| { s.live.only = None; tx.instant(); })];
+    let mut list = vec![quiet_pick("sport-all".into(), g.only.is_none(), h, 12.0, vec![lit_ink(label(t!("All"), 14.0, 600.0, c(INK)))]).label(t!("All")).stop().on_choose(|s: &mut State, tx: &mut Tx| { s.live.only = None; tx.instant(); })];
     for (info, busy) in g.sports_shown() {
         let (k, on) = (info.key.clone(), g.only.as_ref() == Some(&info.key));
         // The one chosen, pressed again, is all of them again.
         list.push(pick_sport(s, info, on, busy, h, mark).stop()
             .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.only = (!on).then(|| k.clone()); s.live.chosen = None; s.live.preview = None; tx.instant(); }));
     }
-    list.push(quiet_pick("sport-choose".into(), false, h, 0.0, vec![lit_ink(icon(&icons::PLUS, 18.0).color(c(DIM)))]).label("Choose sports").help(if on_tv() || compact() { "" } else { "Choose sports" })
+    list.push(quiet_pick("sport-choose".into(), false, h, 0.0, vec![lit_ink(icon(&icons::PLUS, 18.0).color(c(DIM)))]).label(t!("Choose sports")).help(if on_tv() || compact() { "" } else { t!("Choose sports") })
         .stop().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
     // Edge to edge: marks swiped away leave at the screen's edge.
     if p.phone() { return row().key("sport-chips").w(p.width + 2.0 * p.inset).ml(-p.inset).scroll_x().gap(2.0).px(p.inset - 2.0).children(list); }
@@ -290,11 +293,11 @@ fn top(s: &State, p: Page) -> El {
 }
 
 fn nothing_followed(s: &State, p: Page) -> El {
-    let first = pick("sport-choose".into(), "Choose sports", true);
+    let first = pick("sport-choose".into(), t!("Choose sports"), true);
     let first = if p.tv() { first.stop().autofocus() } else { first.stop() };
     scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(col().w(p.width).pt(70.0).gap(12.0).items_center()
-        .child(label("Pick the sports you follow", 24.0, 700.0, c(INK)))
-        .child(label("Their games show here through the week, with your streams for each.", 15.0, 400.0, c(DIM)).wrap().align(Align::Center).max_w(420.0))
+        .child(label(t!("Pick the sports you follow"), 24.0, 700.0, c(INK)).wrap().align(Align::Center))
+        .child(label(t!("Their games show here through the week, with your streams for each."), 15.0, 400.0, c(DIM)).wrap().align(Align::Center).max_w(420.0))
         .child(first.on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx))))
 }
 
@@ -315,10 +318,10 @@ fn day_heads(s: &State, p: Page) -> El {
     let slim = day_w < 110.0;
     let head = row().w_full().h(DAY_HEADS - 1.0).child(el().w(lead(p))).children((first..first + 7).map(|d| {
         let on = d == today;
-        let name = if (day_w < 150.0 && (d - today).abs() > 1) || (slim && !on) { &weekday(d)[..3] } else { day_name(d, today) };
+        let name = if (day_w < 150.0 && (d - today).abs() > 1) || (slim && !on) { weekday_short(d) } else { day_name(d, today) };
         let date = if slim { date_number(d).to_string() } else { date_short(d) };
         row().w(day_w).h_full().px(10.0).gap(6.0).items_center().fill(white(if on { TODAY_SHADE } else { 0.0 }))
-            .child(label(name, 14.0, 700.0, c(if on { INK } else { 0xB0ACA7 }))).child(label(date, 12.0, 400.0, c(DIM)).truncate().shrink())
+            .child(label(name, 14.0, 700.0, c(if on { INK } else { 0xB0ACA7 }))).child(label(date, 12.0, 400.0, c(DIM)).shrink())
             .children(on.then(|| el().pin(Some(10.0), None, Some(10.0), Some(0.0)).h(2.0).radius(1.0).fill(c(INK))))
     }));
     held_strip(col().key("day-heads").w_full()).sticky_top(live_page_top()).child(head).child(el().w_full().h(1.0).fill(white(0.12)))
@@ -455,7 +458,7 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
         out.push(row().w_full().pb(8.0).children(games.iter().enumerate().map(|(n, d)| {
             let day = today + n as i64;
             let (k, next) = (more.clone(), d.get(most).map(|e| format!("cell-{}", e.id)).unwrap_or_default());
-            el().w(day_w).px(4.0).children((d.len() > most).then(|| el().key(format!("cell-more-{sport}-{day}")).w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(format!("{} more", d.len() - most), 12.0, 600.0, c(DIM)))
+            el().w(day_w).px(4.0).children((d.len() > most).then(|| el().key(format!("cell-more-{sport}-{day}")).role("button").w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(tf!("live.moreCount", "n" => d.len() - most), 12.0, 600.0, c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &k, &next))))
         })));
     }
@@ -473,17 +476,18 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     let g = &s.live;
     let note = if e.live || e.untimed || e.done { about(s, e) } else {
         let day = day_of(e.start);
-        format!("{}, {} {}", about(s, e), match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => weekday(day).to_string() }, at_time(e))
+        let when = match day - g.today() { 0 => t!("live.todayLower").to_owned(), 1 => t!("live.tomorrowLower").to_owned(), _ => weekday(day).to_owned() };
+        tf!("live.gameWhen", "about" => about(s, e), "when" => when, "time" => at_time(e), "starts" => "")
     };
     let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
     let full = table && s.prefs.game_detail;
     remote_panel(s, e, w - 32.0, full);
-    let head = row().w_full().h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).truncate().shrink())
-        .children(if e.live { Some(tag("Live", 0xC9323A, Color::WHITE)) } else if e.done { Some(tag("Ended", 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).truncate().shrink()).child(el().grow(1.0))
-        .children(table.then(|| lit(row().key("week-panel-more").h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
-            .child(lit_ink(label(if full { "Less" } else { "More detail" }, 13.0, 600.0, c(INK)))).child(lit_ink(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK)))), false).stop().on_press(flip_detail)))
+    let head = row().w_full().min_h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).wrap().min_w(0.0).shrink())
+        .children(if e.live { Some(tag(t!("Live"), 0xC9323A, Color::WHITE)) } else if e.done { Some(tag(t!("Ended"), 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).wrap().min_w(0.0).shrink()).child(el().grow(1.0))
+        .children(table.then(|| lit(row().key("week-panel-more").role("button").label(if full { t!("Less") } else { t!("More detail") }).h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
+            .child(lit_ink(label(if full { t!("Less") } else { t!("More detail") }, 13.0, 600.0, c(INK)))).child(lit_ink(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK)))), false).stop().on_press(flip_detail)))
         // A remote has Back, and OK on the game.
-        .children((!on_tv()).then(|| el().key("week-panel-close").size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help("Close").child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
+        .children((!on_tv()).then(|| el().key("week-panel-close").role("button").label(t!("Close")).size(36.0, 36.0).radius(18.0).center().hover_fill(white(0.14)).press_fill(white(0.24)).cursor(Cursor::Pointer).help(t!("Close")).child(icon(&icons::CLOSE, 16.0).color(white(0.8)))
             .stop().on_press(|s: &mut State| s.live.chosen = None)));
     let inside = w - 32.0;
     let (left_w, table_w) = if w > 1250.0 { (340.0, 330.0) } else { (280.0, 264.0) };
@@ -492,7 +496,7 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     if !full {
         let (left_w, room) = (slim_left(inside), slim_room(inside));
         let mut card = score_card(s, e, left_w, false);
-        if table && !on_tv() { card = card.key("week-panel-score").cursor(Cursor::Pointer).stop().on_press(flip_detail); }
+        if table && !on_tv() { card = card.key("week-panel-score").role("button").label(e.title.clone()).cursor(Cursor::Pointer).stop().on_press(flip_detail); }
         let lines = e.sides.iter().any(|x| !x.lines.is_empty());
         let mut side = col().w(room).gap(10.0);
         // One that's over has how it went; any other, how each side has been going; then where to watch.
@@ -538,7 +542,7 @@ fn flip_detail(s: &mut State, tx: &mut Tx) {
 fn show_score(e: Ev) -> Option<El> {
     e.secret.as_ref()?;
     let id = e.id.clone();
-    Some(pick("show-score".into(), "Show score", false).h(32.0).stop().on_press(move |s: &mut State, tx: &mut Tx| {
+    Some(pick("show-score".into(), t!("Show score"), false).h(32.0).stop().on_press(move |s: &mut State, tx: &mut Tx| {
         s.live.revealed.insert(id.clone());
         s.conceal_scores();
         // The button goes with the press.
@@ -596,21 +600,22 @@ fn where_to(s: &State, e: Ev, w: f32, slim: bool) -> El {
     let list: Vec<&Way> = best.into_iter().chain(e.shown().into_iter().filter(|w| best.is_none_or(|b| !std::ptr::eq(b, *w)))).collect();
     let (across, most) = ways_across(s, e, w, slim);
     let dead: Vec<String> = e.ways.iter().filter(|w| w.checked == Some(false) && !list.iter().any(|x| std::ptr::eq(*x, *w))).map(way_name).collect();
-    let notes = [("Nothing on", if e.done { vec![] } else { dead }), ("Not in your playlist", if e.done { vec![] } else { e.elsewhere.clone() })];
-    let notes: Vec<String> = notes.into_iter().filter(|x| !x.1.is_empty()).map(|(what, names)| format!("{what}: {}", names.join(", "))).collect();
+    let notes = [(t!("Nothing on"), if e.done { vec![] } else { dead }), (t!("Not in your playlist"), if e.done { vec![] } else { e.elsewhere.clone() })];
+    let notes: Vec<String> = notes.into_iter().filter(|x| !x.1.is_empty()).map(|(what, names)| tf!("live.noteLine", "what" => what, "names" => names.join(", "))).collect();
     let missing = (!notes.is_empty()).then(|| label(notes.join("  ·  "), 12.0, 400.0, c(DIM)));
     let mut out = col().w(w).gap(7.0);
     out = if list.is_empty() || best.is_none() && !e.done { out.child(label(nowhere(e), 13.0, 400.0, c(DIM)).wrap()).children(missing.map(|m| m.wrap().max_lines(2))) } else {
         let all = choices(e).map(|n| {
+            let words = tf!("live.allStreams", "n" => n);
             let id = e.id.clone();
-            lit(el().key("ways-streams").h(22.0).px(10.0).radius(11.0).center().cursor(Cursor::Pointer).fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)), false)
-                .child(lit_ink(label(format!("All {n} streams"), 11.5, 600.0, c(INK)))).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
+            lit(el().key("ways-streams").role("button").label(words.clone()).h(22.0).px(10.0).radius(11.0).center().cursor(Cursor::Pointer).fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)), false)
+                .child(lit_ink(label(words, 11.5, 600.0, c(INK)))).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
         });
-        out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { "Replays" } else { "Where to watch" }, 13.0, 700.0, c(INK))).children(all).children(missing.map(|m| m.truncate().shrink())))
+        out.child(row().w(w).gap(14.0).items_center().child(label(if e.done { t!("Replays") } else { t!("Where to watch") }, 13.0, 700.0, c(INK)).wrap().min_w(0.0)).children(all).children(missing.map(|m| m.wrap().min_w(0.0).shrink())))
     };
     let mut tiles: Vec<El> = list[..most].iter().enumerate().map(|(n, x)| way_tile(s, e, x, n == 0 && best.is_some(), n, WAY_W)).collect();
     if most < list.len() {
-        tiles.push(lit(row().key("ways-more").w(WAY_W).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(lit_ink(label(format!("{} more", list.len() - most), 12.5, 600.0, c(INK)))), false)
+        tiles.push(lit(row().key("ways-more").role("button").label(tf!("live.moreCount", "n" => list.len() - most)).w(WAY_W).h(36.0).radius(8.0).center().cursor(Cursor::Pointer).fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).child(lit_ink(label(tf!("live.moreCount", "n" => list.len() - most), 12.5, 600.0, c(INK)))), false)
             .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, OPEN_WAYS, &format!("way-{most}"))));
     }
     let mut tiles = tiles.into_iter().peekable();
@@ -685,14 +690,14 @@ fn way_tile(s: &State, e: Ev, w: &Way, first: bool, n: usize, each: f32) -> El {
     let off = w.checked == Some(false) && w.stations.is_empty();
     let on_now = on_now && !off;
     let mark = if off { 0x8A8A8A } else { mark };
-    let count = if off { "Nothing on right now".into() } else if w.stations.is_empty() { plural(w.count.max(1), "stream") } else { "Choose city".into() };
+    let count = if off { t!("Nothing on right now").to_owned() } else if w.stations.is_empty() { plural(w.count.max(1), Count::Stream) } else { t!("Choose city").to_owned() };
     let sharpest = super::super::quality(w.quality);
     let more: Vec<String> = [Some(way_name(w)), Some(way_sub(w)).filter(|x| !x.is_empty())].into_iter().flatten().collect();
-    let tile = lit(row().key(format!("way-{n}")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
+    let tile = lit(row().key(format!("way-{n}")).role("button").label(more.join(", ")).w(each).h(36.0).pl(5.0).pr(9.0).gap(8.0).radius(8.0).items_center().cursor(Cursor::Pointer).help(more.join(", "))
         .fill(if first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if first { Color::WHITE } else { c(0x303030) }).press_fill(if first { c(0xD9D6D1) } else { c(0x3A3A3A) })
         .child(way_plate(s, e, w, 38.0, 26.0))
-        .child(col().grow(1.0).shrink().gap(1.0).child(row().w_full().gap(5.0).items_center().child(lit_ink(label(way_name(w), 12.5, 600.0, ink).truncate().grow(1.0).shrink())).children(sharpest.map(|q| lit_ink(label(q, 10.5, 700.0, dim)))))
-            .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label("Live", 10.5, 700.0, c(red)))).child(lit_ink(label(count, 10.5, 500.0, dim).truncate())))), false)
+        .child(col().grow(1.0).shrink().gap(1.0).child(row().w_full().gap(5.0).items_center().child(lit_ink(label(way_name(w), 12.5, 600.0, ink).wrap().min_w(0.0).grow(1.0).shrink())).children(sharpest.map(|q| lit_ink(label(q, 10.5, 700.0, dim)))))
+            .child(row().gap(5.0).items_center().child(dot(if on_now { red } else { mark }, 6.0)).children(on_now.then(|| label(t!("Live"), 10.5, 700.0, c(red)))).child(lit_ink(label(count, 10.5, 500.0, dim).wrap().min_w(0.0))))), false)
         .stop();
     holds(presses(tile, offer.clone(), !w.stations.is_empty()), &key, offer)
 }
@@ -705,23 +710,23 @@ fn outlook(s: &State, e: Ev, w: f32) -> Option<El> {
         Some((_, Some(d))) => Some(d),
         Some((at, None)) if *at > 0.0 => None,
         // The room it will need, so the card doesn't move when it comes.
-        _ => return Some(col().key("outlook").w(w).h(84.0).child(label("Loading the game…", 13.0, 400.0, c(DIM)))),
+        _ => return Some(col().key("outlook").w(w).h(84.0).child(label(t!("Loading the game…"), 13.0, 400.0, c(DIM)))),
     };
     let each = ((w - 24.0) / 2.0).floor();
     let sides: Vec<El> = e.sides.iter().map(|club| {
-        let mut out = col().w(each).gap(7.0).child(row().w_full().h(20.0).gap(7.0).items_center().child(crest(s, club, 20.0, 18.0)).child(label(club.short.clone(), 13.0, 700.0, c(INK)).truncate())
+        let mut out = col().w(each).gap(7.0).child(row().w_full().min_h(20.0).gap(7.0).items_center().child(crest(s, club, 20.0, 18.0)).child(label(club.short.clone(), 13.0, 700.0, c(INK)).wrap().min_w(0.0))
             .children(placing(s, e, club).map(|p| label(p, 12.0, 400.0, c(DIM)).truncate().shrink())));
         let Some(d) = d.and_then(|d| d.sides.iter().find(|x| x.id == club.id)) else { return out };
         if !d.form.is_empty() {
             let cell = (each / 5.0).floor();
             out = out.child(row().w_full().children(d.form.iter().take(5).map(|g| {
                 let fill = match g.result.as_str() { "W" => 0x1F6B45, "L" => 0x6B2529, _ => 0x4A4A4A };
-                col().w(cell).gap(3.0).help(format!("{} {} {}", g.score, if g.away { "at" } else { "v" }, g.opponent))
+                col().w(cell).gap(3.0).help(if g.away { tf!("live.pastAway", "score" => &g.score, "opponent" => &g.opponent) } else { tf!("live.pastHome", "score" => &g.score, "opponent" => &g.opponent) })
                     .child(row().gap(5.0).items_center().child(el().size(18.0, 18.0).radius(5.0).center().fill(c(fill)).child(label(g.result.clone(), 10.5, 700.0, Color::WHITE))).child(image(s, g.logo.as_deref(), 18.0, 18.0)))
                     .children((cell >= 56.0).then(|| label(g.score.split(' ').next().unwrap_or("").to_string(), 11.0, 500.0, white(0.7))))
             })));
         }
-        for (what, ink, list) in [("Out", c(RED_TEXT), d.out.iter().filter(|x| x[1] == "Out").collect::<Vec<_>>()), ("Doubtful", c(DIM), d.out.iter().filter(|x| x[1] != "Out").collect())] {
+        for (what, ink, list) in [(t!("Out"), c(RED_TEXT), d.out.iter().filter(|x| x[1] == "Out").collect::<Vec<_>>()), (t!("Doubtful"), c(DIM), d.out.iter().filter(|x| x[1] != "Out").collect())] {
             if list.is_empty() { continue; }
             let names = list.iter().map(|x| x[0].as_str()).collect::<Vec<_>>().join(", ");
             out = out.child(row().w_full().gap(6.0).items_center().child(label(what, 11.5, 600.0, ink)).child(label(names, 12.0, 400.0, white(0.8)).truncate().grow(1.0).shrink()));
@@ -735,10 +740,10 @@ fn outlook(s: &State, e: Ev, w: f32) -> Option<El> {
 /// "Against each other this season: Grizzlies 115–97 on 26 Nov", or that they haven't met yet.
 fn met(e: Ev, d: &GameDetail) -> Option<String> {
     if d.meetings < 2 { return None; }
-    if d.met.is_empty() { return Some(format!("Their first of {} games against each other this season", d.meetings)); }
+    if d.met.is_empty() { return Some(tf!("live.firstMeeting", "n" => d.meetings)); }
     let name = |id: &str| e.sides.iter().find(|x| x.id == id).map(|x| x.short.clone());
-    let all: Vec<String> = d.met.iter().take(3).filter_map(|m| { let [a, b] = &m.scores[..] else { return None }; Some(format!("{} {}–{} on {}", name(&a.0)?, a.1, b.1, date_short(day_of(m.at)))) }).collect();
-    (!all.is_empty()).then(|| format!("Against each other this season: {}", all.join(", ")))
+    let all: Vec<String> = d.met.iter().take(3).filter_map(|m| { let [a, b] = &m.scores[..] else { return None }; Some(tf!("live.metScore", "name" => name(&a.0)?, "a" => &a.1, "b" => &b.1, "date" => date_short(day_of(m.at)))) }).collect();
+    (!all.is_empty()).then(|| tf!("live.metList", "list" => all.join(", ")))
 }
 
 /// A side's record and where it stands: "17-13, 8th in West".
@@ -746,11 +751,11 @@ fn placing(s: &State, e: Ev, club: &Club) -> Option<String> {
     let tables = s.live.tables.get(&e.sport)?.1.as_ref()?;
     let (t, n) = tables.iter().find_map(|t| Some((t, t.teams.iter().position(|r| r.0.id == club.id)?)))?;
     let n = n + 1;
-    let end = match (n % 10, n % 100) { (_, 11..=13) => "th", (1, _) => "st", (2, _) => "nd", (3, _) => "rd", _ => "th" };
+    let ordinal = crate::i18n::format_args(crate::i18n::Key::named(crate::i18n::KEYS, "live.ordinal"), &[("n", crate::i18n::Arg::Int(n as i64))]);
     let values = &t.teams[n - 1].1;
     let record = (t.columns.len() > 1 && t.columns[0] == "W" && t.columns[1] == "L" && values.len() > 1).then(|| format!("{}-{}, ", values[0], values[1])).unwrap_or_default();
-    let group = if tables.len() > 1 { let name = t.name.strip_suffix(" Conference").unwrap_or(&t.name); format!(" in {}", name.strip_suffix("ern").unwrap_or(name)) } else { String::new() };
-    Some(format!("{record}{n}{end}{group}"))
+    let place = if tables.len() > 1 { let name = t.name.strip_suffix(" Conference").unwrap_or(&t.name); tf!("live.placeIn", "rank" => ordinal, "group" => name.strip_suffix("ern").unwrap_or(name)) } else { ordinal };
+    Some(tf!("live.placing", "record" => record, "place" => place))
 }
 
 /// The numbers behind a game, a side to each half: the players' box score, or before it starts how each has been going
@@ -762,7 +767,7 @@ fn facts(s: &State, e: Ev, w: f32) -> Option<El> {
         Some((_, Some(d))) => d,
         Some((at, None)) if *at > 0.0 => return None,
         _ if !s.live.sport_info(&e.sport).is_some_and(|i| i.teams) => return None,
-        _ => return Some(label("Loading the game…", 13.0, 400.0, c(DIM))),
+        _ => return Some(label(t!("Loading the game…"), 13.0, 400.0, c(DIM))),
     };
     let sides: Vec<&GameSide> = e.sides.iter().filter_map(|x| d.sides.iter().find(|y| y.id == x.id)).collect();
     let [a, b] = sides[..] else { return None };
@@ -805,15 +810,15 @@ fn half(s: &State, e: Ev, club: &Club, d: &GameSide, w: f32) -> El {
             .children(values[..fit.min(values.len())].iter().enumerate().map(|(i, x)| row().w(wide(&g.columns[i])).justify_end().child(label(x.clone(), 12.5, if i == 0 { 700.0 } else { 500.0 }, if i == 0 { c(INK) } else { white(0.72) }))))));
     }
     if d.players.is_empty() {
-        out = out.child(row().w_full().h(24.0).items_center().child(name()).children((!d.form.is_empty()).then(|| small("Last games", c(DIM)))));
+        out = out.child(row().w_full().h(24.0).items_center().child(name()).children((!d.form.is_empty()).then(|| small(t!("Last games"), c(DIM)))));
         out = out.children(d.form.iter().map(|g| {
             let (fill, ink) = match g.result.as_str() { "W" => (0x1F6B45, Color::WHITE), "L" => (0x6B2529, Color::WHITE), _ => (0x4A4A4A, Color::WHITE) };
             row().w_full().h(26.0).gap(8.0).items_center().child(el().size(20.0, 20.0).radius(5.0).center().fill(c(fill)).child(label(g.result.clone(), 11.0, 700.0, ink)))
-                .child(small(if g.away { "at" } else { "v" }, c(DIM)).w(13.0)).child(image(s, g.logo.as_deref(), 20.0, 18.0)).child(label(g.opponent.clone(), 12.5, 500.0, white(0.85)).truncate().grow(1.0).shrink()).child(label(g.score.clone(), 12.5, 600.0, c(INK)))
+                .child(small(if g.away { t!("live.atShort") } else { t!("live.vShort") }, c(DIM)).w(13.0)).child(image(s, g.logo.as_deref(), 20.0, 18.0)).child(label(g.opponent.clone(), 12.5, 500.0, white(0.85)).truncate().grow(1.0).shrink()).child(label(g.score.clone(), 12.5, 600.0, c(INK)))
         }));
     }
     if !e.done && !d.out.is_empty() {
-        out = out.child(row().w_full().h(24.0).pt(4.0).items_center().child(small("Out or doubtful", c(DIM))));
+        out = out.child(row().w_full().h(24.0).pt(4.0).items_center().child(small(t!("Out or doubtful"), c(DIM))));
         out = out.children(d.out.iter().take(if d.players.is_empty() { 6 } else { 3 }).map(|[who, how]| row().w_full().h(21.0).gap(8.0).items_center().child(label(who.clone(), 12.5, 500.0, white(0.85)).truncate().grow(1.0).shrink()).child(small(how, if how == "Out" { c(RED_TEXT) } else { c(DIM) }))));
     }
     out
@@ -828,7 +833,7 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
     let holder = || col().key("game-standings").w(w);
     let Some((_, Some(tables))) = s.live.tables.get(&key) else {
         let failed = s.live.tables.get(&key).is_some_and(|t| t.1.is_none() && t.0 > 0.0);
-        return holder().h(80.0).child(label(if failed { "The table isn’t available right now." } else { "Loading the table…" }, 13.0, 400.0, c(DIM)))
+        return holder().h(80.0).child(label(if failed { t!("The table isn’t available right now.") } else { t!("Loading the table…") }, 13.0, 400.0, c(DIM)))
             .on_visible(move |s: &mut State, on: bool, _: &mut Tx| if on { s.load_table(&key); });
     };
     let of = |i: usize| e.sides.get(i).and_then(|x| tables.iter().position(|t| t.teams.iter().any(|r| r.0.id == x.id)));
@@ -841,7 +846,7 @@ fn standings(s: &State, e: Ev, w: f32) -> El {
         row().grow(1.0).gap(4.0).children([one, two].into_iter().flatten().enumerate().map(|(n, i)| {
             let on = other == (n == 1);
             let name = tables[i].name.split(' ').next().unwrap_or("").to_string();
-            lit(row().key(format!("standings-{n}")).h(24.0).px(8.0).gap(5.0).radius(12.0).items_center().cursor(Cursor::Pointer).fill(white(if on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).help(tables[i].name.clone())
+            lit(row().key(format!("standings-{n}")).role("button").label(tables[i].name.clone()).h(24.0).px(8.0).gap(5.0).radius(12.0).items_center().cursor(Cursor::Pointer).fill(white(if on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).help(tables[i].name.clone())
                 .child(crest(s, &e.sides[n], 16.0, 16.0)).children((w > 300.0).then(|| lit_ink(label(name, 11.0, 600.0, if on { c(INK) } else { c(DIM) })))), on)
                 .stop().on_choose(move |s: &mut State| if n == 1 { s.live.more.insert(OTHER_TABLE.into()); } else { s.live.more.remove(OTHER_TABLE); })
         }))
@@ -872,14 +877,14 @@ fn went(e: Ev) -> Option<String> {
 }
 
 fn nowhere(e: Ev) -> &'static str {
-    if e.done { "This has finished, and none of your channels has a replay." } else if e.live { "None of your channels has this." } else { "None of your channels has it yet. Streams are often named on the day." }
+    if e.done { t!("This has finished, and none of your channels has a replay.") } else if e.live { t!("None of your channels has this.") } else { t!("None of your channels has it yet. Streams are often named on the day.") }
 }
 
 /// The networks showing a game that the account hasn't got.
 fn elsewhere(e: Ev) -> Option<El> {
     if e.elsewhere.is_empty() || e.done { return None; }
     let size = 13.0;
-    Some(row().w_full().gap(6.0).items_center().flex_wrap().child(label("Not in your playlist", size, 400.0, c(DIM)))
+    Some(row().w_full().gap(6.0).items_center().flex_wrap().child(label(t!("Not in your playlist"), size, 400.0, c(DIM)))
         .children(e.elsewhere.iter().map(|n| el().px(9.0).py(4.0).radius(7.0).border(1.0, white(0.16)).child(label(n.clone(), size - 1.0, 500.0, c(DIM))))))
 }
 
@@ -907,7 +912,7 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool, timed: bool) -> El {
     let (a, b) = clock_parts(e.start);
     // In a week gone back to, how each went is what there is to see.
     let (back, again) = (e.done && s.live.week != 0, e.again());
-    let words = if e.done { went(e).unwrap_or_else(|| "Ended".into()) } else if e.live { e.score().unwrap_or_else(|| "Live".into()) } else { format!("{a}{b}") };
+    let words = if e.done { went(e).unwrap_or_else(|| t!("Ended").into()) } else if e.live { e.score().unwrap_or_else(|| t!("Live").into()) } else { format!("{a}{b}") };
     let ink = if e.live { c(RED_TEXT) } else if have || back { c(INK) } else { c(DIM) };
     let size = 26.0f32.min((w - 14.0) / 2.0);
     let mut badges = row().gap(7.0).justify_center();
@@ -916,12 +921,12 @@ fn game_cell(s: &State, e: Ev, w: f32, open: bool, timed: bool) -> El {
     let named = e.sides.len() != 2 || unknown;
     let name = e.session.as_deref().filter(|_| unknown).map_or(e.title.as_str(), |n| n.split_once(' ').map_or(n, |x| x.1));
     if !named { for (i, x) in e.sides.iter().enumerate() { badges = badges.child(crest(s, x, size, 26.0).opacity(if back && lost(e, i) { 0.4 } else { 1.0 })); } }
-    else { badges = badges.h(26.0).items_center().child(label(name.to_string(), if unknown { 11.0 } else { 12.0 }, 600.0, c(INK)).truncate().max_w(w - 4.0)); }
+    else { badges = badges.min_h(26.0).items_center().child(label(name.to_string(), if unknown { 11.0 } else { 12.0 }, 600.0, c(INK)).wrap().min_w(0.0).max_w(w - 4.0)); }
     if e.done && !back { badges = badges.opacity(0.45); }
     let (id, day) = (e.id.clone(), e.day());
     // "128–121" in a narrow one.
     let small = if words.chars().count() > 6 && w < 70.0 { 11.0 } else { 12.0 };
-    let mut cell = col().key(format!("cell-{}", e.id)).w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone()).label(format!("{}, {words}", e.title))
+    let mut cell = col().key(format!("cell-{}", e.id)).role("button").w(w).radius(9.0).gap(4.0).justify_center().cursor(Cursor::Pointer).help(e.title.clone()).label(format!("{}, {words}", e.title))
         .child(badges)
         .children((!timed && have).then(|| el().absolute(w - 13.0, 1.0).size(11.0, 11.0).radius(5.5).center().fill(c(if open { OPEN_FILL } else { 0x202020 })).child(dot(GREEN, 6.0))))
         .children(timed.then(|| row().h(15.0).gap(5.0).justify_center().items_center().children((have && !e.live).then(|| dot(GREEN, 6.0))).children((again && w >= 70.0).then(|| icon(&icons::PLAY, 10.0).color(c(GREEN)))).child(label(words, small, if have || back || e.live { 600.0 } else { 500.0 }, ink).truncate().max_w(w - 10.0))));
@@ -941,7 +946,7 @@ fn place(title: &str) -> &str {
 /// A Test or a race weekend across its days.
 fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     let have = e.best().is_some();
-    let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).w(w).h(if open { 50.0 } else { 46.0 }).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
+    let mut r = row().key(format!("span-{}", e.meeting.as_deref().unwrap_or(&e.id))).role("button").label(e.title.clone()).w(w).min_h(if open { 50.0 } else { 46.0 }).px(14.0).gap(12.0).radius(10.0).items_center().cursor(Cursor::Pointer);
     r = if open { r.corners([10.0, 10.0, 0.0, 0.0]).fill(c(OPEN_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)) } else if e.live { r.fill(c(RED_FILL)).hover_fill(c(0x381B1D)).press_fill(c(0x452124)).border(2.0, c(RED)) } else { r.fill(c(0x202020)).hover_fill(c(0x2C2C2C)).press_fill(c(0x363636)) };
     for x in e.sides.iter().filter(|x| x.logo.is_some()) { r = r.child(crest(s, x, 30.0, 30.0)); }
     // A narrow bar keeps the names and the score, and leaves out which Test and which day.
@@ -951,16 +956,16 @@ fn span_bar(s: &State, e: Ev, info: &SportInfo, w: f32, open: bool) -> El {
     let title = match (&e.session, info.meeting || slim) { (Some(x), false) => format!("{}, {x}", e.title), _ => e.title.clone() };
     // With no room for both on one line, the note goes under the name, which is the place's or the two sides'.
     let stacked = !tiny && w < 420.0;
-    let title = if !stacked { title } else if info.meeting { place(&e.title).to_string() } else if let [a, b] = e.sides.as_slice() { format!("{} v {}", a.short, b.short) } else { title };
+    let title = if !stacked { title } else if info.meeting { place(&e.title).to_string() } else if let [a, b] = e.sides.as_slice() { tf!("live.versus", "a" => &a.short, "b" => &b.short) } else { title };
     if stacked { r = r.gap(10.0).px(12.0); }
-    let (note, ink) = if info.meeting { (if e.live { format!("{} now", e.session.clone().unwrap_or_default()) } else { format!("{}, {} {}", e.session.clone().unwrap_or_default(), &weekday(day_of(e.start))[..3], at_time(e)) }, if e.live { RED_TEXT } else { DIM }) }
+    let (note, ink) = if info.meeting { (if e.live { tf!("live.sessionNow", "session" => e.session.clone().unwrap_or_default()) } else { tf!("live.sessionStart", "session" => e.session.clone().unwrap_or_default(), "day" => weekday_short(day_of(e.start)), "time" => at_time(e)) }, if e.live { RED_TEXT } else { DIM }) }
         else if e.live { ([e.detail.clone().filter(|_| !slim).map(|d| d.split(',').next().unwrap_or("").to_string()), e.sides.iter().find(|x| x.score.is_some()).and_then(|x| Some(format!("{} {}", x.short, x.score.clone()?)))].into_iter().flatten().collect::<Vec<_>>().join(", "), RED_TEXT) }
         else { (e.detail.clone().unwrap_or_default(), DIM) };
     r = if tiny { r.help(e.title.clone()).child(el().grow(1.0)) }
-        else if stacked { r.child(col().grow(1.0).shrink().gap(1.0).child(label(title, 13.5, 600.0, c(INK)).truncate()).children((!note.is_empty()).then(|| label(note, 11.5, 500.0, c(ink)).truncate()))) }
-        else { r.child(label(title, 14.0, 600.0, c(INK)).truncate().shrink()).child({ let note = label(note, 14.0, 600.0, c(ink)); if info.meeting { note } else { note.truncate() } }).child(el().grow(1.0)) };
+        else if stacked { r.child(col().grow(1.0).shrink().gap(1.0).child(label(title, 13.5, 600.0, c(INK)).wrap().min_w(0.0)).children((!note.is_empty()).then(|| label(note, 11.5, 500.0, c(ink)).wrap().min_w(0.0)))) }
+        else { r.child(label(title, 14.0, 600.0, c(INK)).wrap().min_w(0.0).shrink()).child({ let note = label(note, 14.0, 600.0, c(ink)); note.wrap().min_w(0.0) }).child(el().grow(1.0)) };
     if have { r = r.child(dot(GREEN, 7.0)); }
-    if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(format!("{a}{b} each day"), 13.0, 400.0, c(DIM))); }
+    if !info.meeting && !e.all_day && w > 520.0 { let (a, b) = clock_parts(e.first_day.unwrap_or(e.start)); r = r.child(label(tf!("live.eachDay", "time" => format!("{a}{b}")), 13.0, 400.0, c(DIM))); }
     let (id, sport) = (e.id.clone(), e.sport.clone());
     let meeting = info.meeting;
     r.stop().on_press(move |s: &mut State, tx: &mut Tx| {
@@ -978,8 +983,8 @@ fn after_that(s: &State, p: Page) -> Option<El> {
     if later.is_empty() { return None; }
     // One under another on a phone, the names in line.
     let phone = p.phone();
-    let mut r = if phone { col().w(p.width).pt(8.0).gap(12.0).child(label("After that", 17.0, 700.0, c(INK))) }
-        else { row().w(p.width).min_h(56.0).py(8.0).gap(34.0).items_center().flex_wrap().child(label("After that", 14.0, 600.0, c(INK)).w(72.0)) };
+    let mut r = if phone { col().w(p.width).pt(8.0).gap(12.0).child(label(t!("After that"), 17.0, 700.0, c(INK)).wrap()) }
+        else { row().w(p.width).min_h(56.0).py(8.0).gap(34.0).items_center().flex_wrap().child(label(t!("After that"), 14.0, 600.0, c(INK)).w(72.0).wrap()) };
     let mut undated: Vec<String> = Vec::new();
     // A season's rounds are out before the days the schedule goes to.
     let mut later: Vec<(&Later, Option<i64>, Option<String>)> = later.into_iter().map(|l| match (l.start, g.next_round(&l.sport)) {
@@ -998,8 +1003,8 @@ fn after_that(s: &State, p: Page) -> Option<El> {
             .child(label(title.unwrap_or_else(|| info.label.clone()), 14.0, 600.0, c(INK))).child(label(date_long(day_of(start)), 14.0, 400.0, c(DIM))));
     }
     if !undated.is_empty() {
-        let names = match undated.as_slice() { [a] => a.clone(), [rest @ .., last] => format!("{} and {last}", rest.join(", ")), [] => String::new() };
-        r = r.child(row().gap(12.0).items_center().child(label(names, 14.0, 600.0, c(INK))).child(label(format!("{} dates not out yet", year_after(g.now)), 14.0, 400.0, c(DIM))));
+        let names = match undated.as_slice() { [a] => a.clone(), [rest @ .., last] => tf!("live.and", "rest" => rest.join(", "), "last" => last), [] => String::new() };
+        r = r.child(row().gap(12.0).items_center().child(label(names, 14.0, 600.0, c(INK)).wrap()).child(label(tf!("live.datesNotOut", "year" => year_after(g.now)), 14.0, 400.0, c(DIM)).wrap()));
     }
     Some(r)
 }
@@ -1007,10 +1012,10 @@ fn after_that(s: &State, p: Page) -> Option<El> {
 // ---- a day's list ----------------------------------------------------------------------------------------------------------
 
 /// "7:00 pm", or that it's on all day.
-fn at_time(e: Ev) -> String { if e.all_day { "all day".into() } else { clock(e.start) } }
+fn at_time(e: Ev) -> String { if e.all_day { t!("all day").into() } else { clock(e.start) } }
 
 fn when(e: Ev, on: bool) -> (String, u32) {
-    if on { ("Live".into(), RED_TEXT) } else if e.done { ("Ended".into(), DIM) } else if e.untimed { ("No time".into(), DIM) } else { (at_time(e), INK) }
+    if on { (t!("Live").into(), RED_TEXT) } else if e.done { (t!("Ended").into(), DIM) } else if e.untimed { (t!("No time").into(), DIM) } else { (at_time(e), INK) }
 }
 
 // ---- a phone ----------------------------------------------------------------------------------------------------------------
@@ -1024,7 +1029,7 @@ fn now_strip(s: &State, p: Page) -> Option<El> {
     const W: f32 = 352.0;
     // Room for the remote's ring, which the row would cut off.
     let ring = if p.tv() { 5.0 } else { 0.0 };
-    Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(row().w_full().items_center().child(label("On now", 14.0, 700.0, c(INK))).child(el().grow(1.0)).child(key_to_dots()))
+    Some(col().key("now-strip").w(p.width).pb(12.0).gap(8.0).child(row().w_full().items_center().child(label(t!("On now"), 14.0, 700.0, c(INK))).child(el().grow(1.0)).child(key_to_dots()))
         .child(super::whatson::cards_row(s, "sport-now", ring, keys, W, ring, move |s, n| s.live.event(&live[n]).map_or(el().w(W), |e| now_tile(s, e, W))).ml(-ring).w(p.width + 2.0 * ring)))
 }
 
@@ -1034,15 +1039,15 @@ fn now_tile(s: &State, e: Ev, w: f32) -> El {
     let in_week = !e.untimed && !s.live.is_meeting(&e.sport);
     let faces = if let [a, b] = e.sides.as_slice() { row().gap(5.0).child(crest(s, a, 30.0, 30.0)).child(crest(s, b, 30.0, 30.0)) }
         else { row().children(s.live.sport_info(&e.sport).and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 44.0, 28.0))) };
-    let title = if let [a, b] = e.sides.as_slice() { format!("{} v {}", a.short, b.short) } else { e.title.clone() };
+    let title = if let [a, b] = e.sides.as_slice() { tf!("live.versus", "a" => &a.short, "b" => &b.short) } else { e.title.clone() };
     let stage = [e.score(), e.detail.clone().or_else(|| e.session.clone())].into_iter().flatten().collect::<Vec<_>>().join("  ");
-    let words = col().grow(1.0).shrink().gap(3.0).child(label(title, 13.5, 700.0, c(INK)).truncate())
-        .child(row().gap(6.0).items_center().child(dot(0xFF5A62, 7.0)).child(label("Live", 11.5, 700.0, c(RED_TEXT))).child(label(stage, 12.0, 600.0, white(0.8)).truncate().shrink()));
-    let mut out = row().key(format!("now-{}", e.id)).w(w).h(58.0).px(12.0).gap(11.0).radius(12.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer).child(faces).child(words);
+    let words = col().grow(1.0).shrink().gap(3.0).child(label(title.clone(), 13.5, 700.0, c(INK)).truncate())
+        .child(row().gap(6.0).items_center().child(dot(0xFF5A62, 7.0)).child(label(t!("Live"), 11.5, 700.0, c(RED_TEXT))).child(label(stage, 12.0, 600.0, white(0.8)).truncate().shrink()));
+    let mut out = row().key(format!("now-{}", e.id)).role("button").label(title).w(w).h(58.0).px(12.0).gap(11.0).radius(12.0).items_center().fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer).child(faces).child(words);
     if let Some(b) = e.best() {
         let (offer, ask, key) = (offer_way(e, b), !b.stations.is_empty(), format!("now-play-{}", e.id));
         let tv = on_tv();
-        out = out.child(holds(presses(lit(el().key(format!("now-play-{}", e.id)).size(34.0, 34.0).radius(17.0).center().fill(if tv { white(0.16) } else { c(PAPER) }).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(format!("Watch on {}", way_name(b)))
+        out = out.child(holds(presses(lit(el().key(format!("now-play-{}", e.id)).role("button").label(tf!("live.watchOn", "name" => way_name(b))).size(34.0, 34.0).radius(17.0).center().fill(if tv { white(0.16) } else { c(PAPER) }).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).cursor(Cursor::Pointer).help(tf!("live.watchOn", "name" => way_name(b)))
             .child(lit_ink(icon(&icons::PLAY, 13.0).color(if tv { Color::WHITE } else { Color::BLACK }))), false).stop(), offer.clone(), ask), &key, offer));
     }
     out.stop().on_press(move |s: &mut State, tx: &mut Tx| if in_week { open_in_week(s, &id, p, tx) } else { choose(s, &id, p, tx) })
@@ -1063,13 +1068,13 @@ fn phone_page(s: &State, p: Page, h: f32) -> El {
         // The next card shows at the edge, so there's something to swipe to.
         let w = if live.len() > 1 { p.width - 34.0 } else { p.width };
         let keys = live.iter().map(|id| format!("now-{id}")).collect();
-        page = page.child(row().w(p.width).pt(18.0).pb(10.0).child(heading("On now", None)))
+        page = page.child(row().w(p.width).pt(18.0).pb(10.0).child(heading(t!("On now"), None)))
             .child(super::whatson::cards_row(s, "sport-now", p.inset, keys, w, 0.0, move |s, n| s.live.event(&live[n]).map_or(el().w(w), |e| now_card(s, e, w))).w(p.width + 2.0 * p.inset).ml(-p.inset));
     }
     let done: Vec<Ev> = list.iter().copied().filter(|e| e.done && !g.live_on(e, today)).collect();
     if !done.is_empty() {
         let open = g.more.contains("results");
-        page = page.child(row().pt(14.0).child(pick("results".into(), &if open { "Hide results".to_string() } else { plural(done.len(), "result") }, false).h(32.0).stop().on_press(|s: &mut State, tx: &mut Tx| { flip_more(s, "results"); tx.instant(); })));
+        page = page.child(row().pt(14.0).child(pick("results".into(), &if open { t!("Hide results").to_string() } else { plural(done.len(), Count::Result) }, false).h(32.0).stop().on_press(|s: &mut State, tx: &mut Tx| { flip_more(s, "results"); tx.instant(); })));
         if open { page = page.child(el().pt(10.0).child(tiles(s, p, &done, p.width))); }
     }
     for day in today..today + 7 { page = page.child(phone_day(s, p, day, h)); }
@@ -1092,8 +1097,8 @@ fn day_strip(s: &State, p: Page) -> El {
         let (ink, dim) = if on { (Color::BLACK, black(0.6)) } else { (c(INK), c(DIM)) };
         let have = g.on(d, g.only.as_deref()).iter().filter(|e| e.best().is_some()).count().min(3);
         el().key(format!("strip-{d}")).w(each).h_full().center().cursor(Cursor::Pointer).child(col().w((each - 3.0).min(54.0)).h(58.0).radius(13.0).center().gap(2.0).fill(if on { c(PAPER) } else { white(0.0) })
-            .child(label(&weekday(d)[..3], 12.0, 500.0, dim)).child(label(date_number(d).to_string(), 17.0, 700.0, ink)).child(row().h(5.0).gap(3.0).children((0..have).map(|_| dot(if on { 0x1E8F5E } else { GREEN }, 5.0)))))
-            .stop().on_choose(move |s: &mut State, tx: &mut Tx| {
+            .child(label(weekday_short(d), 12.0, 500.0, dim)).child(label(date_number(d).to_string(), 17.0, 700.0, ink)).child(row().h(5.0).gap(3.0).children((0..have).map(|_| dot(if on { 0x1E8F5E } else { GREEN }, 5.0)))))
+            .role("tab").label(format!("{}, {}", weekday(d), date_number(d))).stop().on_choose(move |s: &mut State, tx: &mut Tx| {
                 (s.live.day, s.live.day_pressed) = (Some(d), s.clock);
                 if d == s.live.today() { tx.scroll_to_y("page", 0.0); } else { tx.scroll_key_to(format!("day-{d}"), live_page_top() + STRIP); }
                 tx.instant();
@@ -1117,7 +1122,7 @@ fn week_bars(s: &State, p: Page) -> Option<El> {
         if last < first || all.iter().all(|x| x.done) { continue; }
         let live = all.iter().any(|x| x.live);
         let w = (last - first + 1) as f32 * each - 4.0;
-        let mut b = row().key(format!("week-bar-{}", e.id)).w(w).h(30.0).radius(9.0).clip_rounded(9.0).px(9.0).gap(7.0).items_center().fill(c(0x212121)).press_fill(c(0x363636)).cursor(Cursor::Pointer).press_scale(0.98);
+        let mut b = row().key(format!("week-bar-{}", e.id)).role("button").label(e.title.clone()).w(w).h(30.0).radius(9.0).clip_rounded(9.0).px(9.0).gap(7.0).items_center().fill(c(0x212121)).press_fill(c(0x363636)).cursor(Cursor::Pointer).press_scale(0.98);
         if live { b = b.border(1.5, c(RED)); }
         if w > 130.0 { b = b.children(e.sides.iter().filter(|x| x.logo.is_some()).map(|x| crest(s, x, 20.0, 20.0))); }
         b = b.child(label(e.title.clone(), 12.0, 600.0, Color::WHITE).truncate().shrink());
@@ -1137,21 +1142,21 @@ fn now_card(s: &State, e: Ev, w: f32) -> El {
     let long = score.as_ref().map_or(0, |x| x.chars().count());
     let size = match long { 0..=7 => 34.0, 8..=10 => 25.0, _ => 19.0 };
     let badge = if long > 7 { 62.0 } else { 76.0 };
-    let mid = col().center().gap(5.0).shrink().child(label(score.unwrap_or_else(|| "Live".into()), size, 800.0, Color::WHITE))
+    let mid = col().center().gap(5.0).shrink().child(label(score.unwrap_or_else(|| t!("Live").into()), size, 800.0, Color::WHITE))
         .children(e.detail_long.clone().or_else(|| e.detail.clone()).or_else(|| e.session.clone()).map(|d| label(d, 13.0, 600.0, white(0.92)).wrap().max_lines(2).align(Align::Center).max_w(130.0)));
     let mut faces = row().w_full().h(128.0).px(22.0).items_center().justify_between();
     faces = if let [a, b] = e.sides.as_slice() { faces.gap(8.0).child(crest(s, a, badge, badge)).child(mid).child(crest(s, b, badge, badge)) }
         else { faces.justify_center().gap(18.0).children(s.live.sport_info(&e.sport).and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 80.0, 50.0))).child(mid) };
     let mut words = col().grow(1.0).shrink().gap(3.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).wrap().max_lines(2))
-        .child(label(e.having().unwrap_or_else(|| not_there(s).into()), 13.0, 500.0, white(0.75)).truncate());
+        .child(label(e.having().unwrap_or_else(|| not_there(s).into()), 13.0, 500.0, white(0.75)).wrap().min_w(0.0));
     if e.close { words = words.child(row().child(close_tag())); }
     let mut foot = row().w_full().px(16.0).pb(14.0).gap(12.0).items_end().grow(1.0).child(words);
     if let Some(b) = e.best() {
         let (offer, ask, key) = (offer_way(e, b), !b.stations.is_empty(), format!("watch-{}", e.id));
-        foot = foot.child(holds(presses(row().key(format!("watch-{}", e.id)).h(42.0).px(17.0).gap(8.0).radius(21.0).items_center().fill(Color::WHITE).press_fill(white(0.8)).cursor(Cursor::Pointer)
-            .child(icon(&icons::PLAY, 15.0).color(Color::BLACK)).child(label("Watch", 15.0, 700.0, Color::BLACK)).stop(), offer.clone(), ask), &key, offer));
+        foot = foot.child(holds(presses(row().key(format!("watch-{}", e.id)).role("button").label(t!("Watch")).h(42.0).px(17.0).gap(8.0).radius(21.0).items_center().fill(Color::WHITE).press_fill(white(0.8)).cursor(Cursor::Pointer)
+            .child(icon(&icons::PLAY, 15.0).color(Color::BLACK)).child(label(t!("Watch"), 15.0, 700.0, Color::BLACK)).stop(), offer.clone(), ask), &key, offer));
     }
-    backing(s, col().key(format!("now-{}", e.id)).w(w).h(202.0).radius(18.0).clip_rounded(18.0), e).cursor(Cursor::Pointer).press_scale(0.98)
+    backing(s, col().key(format!("now-{}", e.id)).role("button").label(e.title.clone()).w(w).h(202.0).radius(18.0).clip_rounded(18.0), e).cursor(Cursor::Pointer).press_scale(0.98)
         .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(100.0).gradient(black(0.0), black(0.5)).inert()).child(faces).child(foot)
         .stop().on_press(move |s: &mut State, tx: &mut Tx| choose(s, &id, p, tx))
 }
@@ -1171,7 +1176,7 @@ fn phone_day(s: &State, p: Page, day: i64, h: f32) -> El {
             s.live.day = Some(day);
             tx.instant();
         })
-        .child(row().w_full().gap(9.0).items_end().pb(12.0).child(label(day_name(day, today), 19.0, 700.0, c(INK))).child(label(if day - today < 2 { format!("{} {}", weekday(day), date_long(day)) } else { date_long(day) }, 13.0, 400.0, c(DIM)).pb(2.0)));
+        .child(row().w_full().gap(9.0).items_end().pb(12.0).child(label(day_name(day, today), 19.0, 700.0, c(INK)).wrap()).child(label(if day - today < 2 { tf!("live.dayDate", "day" => weekday(day), "date" => date_long(day)) } else { date_long(day) }, 13.0, 400.0, c(DIM)).wrap().pb(2.0)));
     if day == today {
         let (a, b) = clock_parts(g.now);
         out = out.child(row().w_full().h(22.0).mb(10.0).items_center().child(el().h(22.0).px(9.0).radius(11.0).center().fill(c(0xD0393F)).child(label(format!("{a} {b}"), 12.0, 700.0, Color::WHITE))).child(el().grow(1.0).h(1.5).fill(c(0xD0393F))));
@@ -1192,7 +1197,7 @@ fn phone_day(s: &State, p: Page, day: i64, h: f32) -> El {
     slots.sort_by_key(|x| x.0);
     let rail = |rgb: Option<Color>| el().w(RAIL).child(el().pin(Some(3.0), Some(0.0), None, Some(0.0)).w(1.5).fill(white(0.16))).children(rgb.map(|x| el().absolute(-0.5, 15.0).size(8.5, 8.5).radius(4.25).fill(x)));
     for (at, games) in &slots {
-        let time = if *at == i64::MAX { ("No time".to_string(), "") } else if *at == i64::MAX - 1 { ("All day".to_string(), "") } else { clock_parts(at * MIN) };
+        let time = if *at == i64::MAX { (t!("No time").to_string(), "") } else if *at == i64::MAX - 1 { (t!("All day").to_string(), "") } else { clock_parts(at * MIN) };
         let (races, games): (Vec<Ev>, Vec<Ev>) = games.iter().partition(|e| g.is_meeting(&e.sport));
         let mut cards = col().w(room).gap(8.0).pb(12.0).children(races.iter().map(|e| weekend_card(s, e, room)));
         // Many at once: three, and the way to the rest.
@@ -1200,20 +1205,20 @@ fn phone_day(s: &State, p: Page, day: i64, h: f32) -> El {
         let few = games.len() > 4 && !g.more.contains(&key);
         if !games.is_empty() { cards = cards.child(tiles(s, p, &games[..if few { 4 } else { games.len() }], room)); }
         if few {
-            let name = format!("{} more at {}", games.len() - 4, time.0);
+            let name = tf!("live.moreAt", "n" => games.len() - 4, "time" => time.0);
             cards = cards.child(quiet_line(key.clone(), &name).on_press(move |s: &mut State, tx: &mut Tx| { flip_more(s, &key); tx.instant(); }));
         }
         out = out.child(row().w_full().items_stretch().child(col().w(TIME).pt(11.0).child(label(time.0, 13.0, 700.0, c(INK))).child(label(time.1, 11.0, 500.0, c(DIM)))).child(rail(Some(c(0x8D8985)))).child(cards));
     }
-    let words = if !rest.is_empty() { Some(format!("{} not on your channels", if shown.is_empty() { plural(rest.len(), "game") } else { format!("{} more", rest.len()) })) } else if g.more.contains(&all) { Some("Only what’s on your channels".into()) } else { None };
+    let words = if !rest.is_empty() { Some(if shown.is_empty() { tp!("live.gamesNotOnChannels", rest.len()) } else { tf!("live.moreNotOnChannels", "n" => rest.len()) }) } else if g.more.contains(&all) { Some(t!("Only what’s on your channels").into()) } else { None };
     if let Some(words) = words {
         out = out.child(row().w_full().items_stretch().child(el().w(TIME)).child(rail(None)).child(row().child(quiet_line(format!("{all}-line"), &words).on_press(move |s: &mut State, tx: &mut Tx| { flip_more(s, &all); tx.instant(); }))));
-    } else if shown.is_empty() { out = out.child(label(if day == today { "Nothing else today." } else { "No games." }, 14.0, 400.0, c(DIM)).pl(TIME + RAIL)); }
+    } else if shown.is_empty() { out = out.child(label(if day == today { t!("Nothing else today.") } else { t!("No games.") }, 14.0, 400.0, c(DIM)).pl(TIME + RAIL)); }
     out
 }
 
 fn quiet_line(key: String, words: &str) -> El {
-    el().key(key).h(36.0).px(12.0).ml(-4.0).radius(18.0).center().press_fill(white(0.14)).hover_fill(white(0.08)).cursor(Cursor::Pointer).child(label(words, 13.0, 600.0, c(DIM))).stop()
+    el().key(key).role("button").label(words).h(36.0).px(12.0).ml(-4.0).radius(18.0).center().press_fill(white(0.14)).hover_fill(white(0.08)).cursor(Cursor::Pointer).child(label(words, 13.0, 600.0, c(DIM))).stop()
 }
 
 fn next_session<'a>(g: &'a Guide, e: Ev) -> Option<Ev<'a>> { g.sport.events.iter().filter(|x| x.sport == e.sport && x.meeting == e.meeting && !x.done).min_by_key(|x| (!x.live, x.start)) }
@@ -1232,7 +1237,7 @@ pub(super) fn game_tile(s: &State, p: Page, e: Ev, w: f32, wide: bool) -> El {
     let mut sides = col().w_full().gap(5.0);
     if e.sides.len() == 2 {
         for x in &e.sides {
-            sides = sides.child(row().w_full().h(26.0).gap(if wide { 11.0 } else { 8.0 }).items_center().child(crest(s, x, 26.0, 26.0)).child(label(x.short.clone(), if wide { 16.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().grow(1.0).shrink())
+            sides = sides.child(row().w_full().min_h(26.0).gap(if wide { 11.0 } else { 8.0 }).items_center().child(crest(s, x, 26.0, 26.0)).child(label(x.short.clone(), if wide { 16.0 } else { 14.0 }, 600.0, Color::WHITE).wrap().min_w(0.0).grow(1.0).shrink())
                 .children(x.score.clone().filter(|_| e.done).map(|n| label(n, 15.0, 700.0, Color::WHITE))));
         }
     } else { sides = sides.child(row().w_full().h(57.0).gap(10.0).items_center().children(info.and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 38.0, 26.0))).child(label(e.title.clone(), if wide { 16.0 } else { 14.0 }, 600.0, Color::WHITE).wrap().max_lines(2).shrink())); }
@@ -1242,17 +1247,17 @@ pub(super) fn game_tile(s: &State, p: Page, e: Ev, w: f32, wide: bool) -> El {
         // No timeline beside it there, and too early for streams.
         _ if month && !e.done && !e.live => row().w_full().gap(6.0).items_center().children(have.is_some().then(|| dot(GREEN, 6.0))).child(label(at_time(e), 12.0, 600.0, white(0.9)).truncate()),
         (Some(x), _) => row().w_full().gap(6.0).items_center().children(mark()).child(dot(GREEN, 6.0)).child(label(x.clone(), 12.0, 600.0, white(0.9)).truncate().shrink()),
-        (None, true) => row().w_full().gap(6.0).items_center().children(mark()).child(label(e.detail.clone().unwrap_or_else(|| "Ended".into()), 12.0, 400.0, white(0.7)).truncate()),
+        (None, true) => row().w_full().gap(6.0).items_center().children(mark()).child(label(e.detail.clone().unwrap_or_else(|| t!("Ended").into()), 12.0, 400.0, white(0.7)).truncate()),
         (None, false) => row().w_full().gap(6.0).items_center().children(mark()).child(label(not_there(s), 12.0, 400.0, white(0.6)).truncate()),
     };
     let mut body = col().grow(1.0).shrink().gap(8.0).child(sides).child(foot);
     // Cricket is many things: which match this is.
     if wide && e.sport == "cricket" { body = body.child(label(about(s, e), 12.0, 400.0, white(0.6)).truncate()); }
     let id = e.id.clone();
-    let mut b = backing(s, row().key(format!("game-{}", e.id)).w(w).px(if wide { 14.0 } else { 11.0 }).py(12.0).gap(10.0).items_center().radius(14.0).clip_rounded(14.0), e).cursor(Cursor::Pointer).press_scale(0.98).child(body);
+    let mut b = backing(s, row().key(format!("game-{}", e.id)).role("button").label(e.title.clone()).w(w).px(if wide { 14.0 } else { 11.0 }).py(12.0).gap(10.0).items_center().radius(14.0).clip_rounded(14.0), e).cursor(Cursor::Pointer).press_scale(0.98).child(body);
     if wide && !e.done && !e.untimed && !e.all_day {
         let (on, r) = (s.reminded(&e.id), reminder(e));
-        b = b.child(el().key(format!("bell-{}", e.id)).size(42.0, 42.0).radius(21.0).center().fill(if on { c(PAPER) } else { black(0.3) }).press_fill(if on { white(0.8) } else { white(0.2) }).cursor(Cursor::Pointer).help("Remind me")
+        b = b.child(el().key(format!("bell-{}", e.id)).role("button").label(t!("Remind me")).size(42.0, 42.0).radius(21.0).center().fill(if on { c(PAPER) } else { black(0.3) }).press_fill(if on { white(0.8) } else { white(0.2) }).cursor(Cursor::Pointer).help(t!("Remind me"))
             .child(icon(&icons::BELL, 19.0).color(if on { Color::BLACK } else { Color::WHITE })).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     }
     if have.is_none() && !e.done && !month { b = b.opacity(0.6); }
@@ -1266,15 +1271,15 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
     let mut all: Vec<Ev> = g.sport.events.iter().filter(|x| x.sport == e.sport && x.meeting == e.meeting).collect();
     all.sort_by_key(|x| x.start);
     let sport = e.sport.clone();
-    let head = row().key(format!("weekend-{}", e.id)).w_full().px(13.0).py(11.0).gap(11.0).items_center().cursor(Cursor::Pointer).press_fill(white(0.1))
+    let head = row().key(format!("weekend-{}", e.id)).role("button").label(e.title.clone()).w_full().px(13.0).py(11.0).gap(11.0).items_center().cursor(Cursor::Pointer).press_fill(white(0.1))
         .children(info.and_then(|i| i.logo.as_deref()).map(|l| image(s, Some(l), 46.0, 28.0)))
         .child(col().grow(1.0).shrink().gap(2.0).child(label(e.title.clone(), 16.0, 700.0, Color::WHITE).truncate()).child(label(e.having().unwrap_or_else(|| not_there(s).into()), 12.0, 500.0, white(0.75)).truncate()))
         .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = Some(sport.clone()); tx.instant(); });
     let rows = all.into_iter().map(|x| {
         let (id, next) = (x.id.clone(), x.id == e.id);
-        let when = if x.live { "Live".to_string() } else if x.done { "Ended".into() } else { format!("{} {}", &weekday(day_of(x.start))[..3], clock(x.start)) };
+        let when = if x.live { t!("Live").to_string() } else if x.done { t!("Ended").into() } else { tf!("live.dayTime", "day" => weekday_short(day_of(x.start)), "time" => clock(x.start)) };
         let ink = white(if x.done { 0.5 } else { 1.0 });
-        row().key(format!("session-{}", x.id)).w_full().h(36.0).px(11.0).gap(8.0).radius(9.0).items_center().fill(if x.live { c(RED) } else { black(if next { 0.45 } else { 0.25 }) }).press_fill(white(0.15)).cursor(Cursor::Pointer)
+        row().key(format!("session-{}", x.id)).role("button").label(x.session.clone().unwrap_or_else(|| x.title.clone())).w_full().h(36.0).px(11.0).gap(8.0).radius(9.0).items_center().fill(if x.live { c(RED) } else { black(if next { 0.45 } else { 0.25 }) }).press_fill(white(0.15)).cursor(Cursor::Pointer)
             .child(label(x.session.clone().unwrap_or_else(|| x.title.clone()), 13.0, 600.0, ink).truncate().grow(1.0).shrink()).child(label(when, 12.0, 500.0, ink))
             .stop().on_press(move |s: &mut State, tx: &mut Tx| choose(s, &id, p, tx))
     });
@@ -1285,10 +1290,10 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
 
 /// "4K, 3 streams": the sharpest of them, and how many.
 fn way_note(w: &Way) -> Option<String> {
-    if !w.stations.is_empty() { return Some("Choose city".into()); }
+    if !w.stations.is_empty() { return Some(t!("Choose city").into()); }
     // Looked at a moment ago: worth more than what its name promises.
-    match w.checked { Some(false) => return Some("Nothing on right now".into()), Some(true) => return Some([Some("Working".to_string()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(", ")), None => {} }
-    let all = [super::super::quality(w.quality).map(str::to_string), (w.count > 1).then(|| plural(w.count, "stream"))];
+    match w.checked { Some(false) => return Some(t!("Nothing on right now").into()), Some(true) => return Some([Some(t!("Working").to_string()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(", ")), None => {} }
+    let all = [super::super::quality(w.quality).map(str::to_string), (w.count > 1).then(|| plural(w.count, Count::Stream))];
     Some(all.into_iter().flatten().collect::<Vec<_>>().join(", ")).filter(|n| !n.is_empty())
 }
 
@@ -1330,11 +1335,11 @@ fn choose_from(s: &mut State, id: &str, tx: &mut Tx) {
     if let Some(offer) = s.live.event(id).map(offer) { s.choose_stream(offer, tx); }
 }
 
-fn way_name(w: &Way) -> String { if w.title == "Event stream" { "Other streams".into() } else { w.title.clone() } }
+fn way_name(w: &Way) -> String { if w.title == "Event stream" { t!("Other streams").into() } else { w.title.clone() } }
 
 fn way_sub(w: &Way) -> String {
     let from = countries(&w.regions, 3);
-    let what = if w.replay { "Replay".to_string() } else if !w.stations.is_empty() { plural(w.stations.len(), "local station") } else { String::new() };
+    let what = if w.replay { t!("Replay").to_string() } else if !w.stations.is_empty() { plural(w.stations.len(), Count::LocalStation) } else { String::new() };
     if from.is_empty() || what.is_empty() { from + &what } else { format!("{from}, {what}") }
 }
 
@@ -1359,11 +1364,11 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
     if let Some(b) = best { out.push(way_line(s, e, b, true, 0)); }
     let all = || choices(e).map(|n| {
         let id = e.id.clone();
-        line(Line { key: "ways-all".into(), title: format!("All {n} streams"), sub: String::new(), note: None, first: false, play: false }).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
+        line(Line { key: "ways-all".into(), title: tf!("live.allStreams", "n" => n), sub: String::new(), note: None, first: false, play: false }).stop().on_press(move |s: &mut State, tx: &mut Tx| choose_from(s, &id, tx))
     });
     if best.is_some() { out.extend(all()); }
     let rest: Vec<(usize, &Way)> = e.ways.iter().enumerate().filter(|(_, w)| best.is_none_or(|b| !std::ptr::eq(b, *w))).collect();
-    let groups = [(if best.is_some() { "More channels" } else { "Channels" }, false), ("Replays", true)];
+    let groups = [(if best.is_some() { t!("More channels") } else { t!("Channels") }, false), (t!("Replays"), true)];
     for (title, replay) in groups {
         let list: Vec<_> = rest.iter().filter(|(_, w)| w.replay == replay).collect();
         if list.is_empty() { continue; }
@@ -1375,7 +1380,7 @@ fn ways(s: &State, e: Ev, lead: bool) -> Vec<El> {
             let next = format!("way-{}", list[most].0 + 1);
             let mut from: Vec<String> = Vec::new();
             for r in list[most..].iter().flat_map(|(_, w)| &w.regions) { if !from.contains(r) { from.push(r.clone()); } }
-            out.push(line(Line { key: format!("{key}-more"), title: format!("{} more", list.len() - most), sub: countries(&from, 4), note: None, first: false, play: false })
+            out.push(line(Line { key: format!("{key}-more"), title: tf!("live.moreCount", "n" => list.len() - most), sub: countries(&from, 4), note: None, first: false, play: false })
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &key, &next)));
         }
     }
@@ -1406,12 +1411,12 @@ fn remind_line(s: &State, e: Ev, bells: bool) -> El {
     let (r, on) = (reminder(e), s.reminded(&e.id));
     let ink = if on && !on_tv() { Color::BLACK } else { Color::WHITE };
     let mut line = row().w_full().gap(6.0).items_center()
-        .child(look(row().key("remind").px(12.0).gap(7.0), on).help(told_sentence(s)).child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink).group_color(if on_tv() { Color::BLACK } else { ink })).child(lit_ink(label("Remind me", 13.0, 600.0, ink)))
+        .child(look(row().key("remind").role("button").label(t!("Remind me")).px(12.0).gap(7.0), on).help(told_sentence(s)).child(icon(if on { &icons::CHECK } else { &icons::BELL }, 15.0).color(ink).group_color(if on_tv() { Color::BLACK } else { ink })).child(lit_ink(label(t!("Remind me"), 13.0, 600.0, ink)))
             .stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     let teams = s.live.sport_info(&e.sport).is_some_and(|i| i.teams);
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let (id, on) = (side.id.clone(), s.asked.teams.contains(&side.id));
-        line = line.child(look(row().key(format!("remind-{id}")).px(8.0).gap(4.0), on).help(format!("Remind me of every {} game", side.short))
+        line = line.child(look(row().key(format!("remind-{id}")).role("button").label(tf!("live.remindTeamGame", "name" => &side.short)).px(8.0).gap(4.0), on).help(tf!("live.remindTeamGame", "name" => &side.short))
             .children((on || bells).then(|| icon(if on { &icons::CHECK } else { &icons::BELL }, 12.0).color(if on && !on_tv() { Color::BLACK } else { white(0.75) }).group_color(if on_tv() || on { Color::BLACK } else { white(0.75) }))).child(crest(s, side, 19.0, 19.0))
             .stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
@@ -1421,17 +1426,17 @@ fn remind_line(s: &State, e: Ev, bells: bool) -> El {
 /// The same as small pills: this game, and every game of either side.
 fn remind_pills(s: &State, e: Ev, teams: bool) -> El {
     let ink = |on: bool| if on && !on_tv() { Color::BLACK } else { c(INK) };
-    let pill = |key: String, face: El, name: String, on: bool| lit(row().key(key).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
+    let pill = |key: String, face: El, name: String, on: bool| lit(row().key(key).role("button").label(name.clone()).h(32.0).pl(9.0).pr(13.0).gap(7.0).radius(16.0).items_center().cursor(Cursor::Pointer)
         .fill(if on { c(PAPER) } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.8) } else { white(0.26) })
         .child(if on { lit_ink(icon(&icons::CHECK, 15.0).color(ink(true))) } else { face }).child(lit_ink(label(name, 13.0, 600.0, ink(on)))), on);
     let r = reminder(e);
     let mut pills = row().w_full().gap(6.0).flex_wrap()
-        .child(pill("remind".into(), lit_ink(icon(&icons::BELL, 15.0).color(Color::WHITE)), "This game".into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
+        .child(pill("remind".into(), lit_ink(icon(&icons::BELL, 15.0).color(Color::WHITE)), t!("This game").into(), s.reminded(&e.id)).stop().on_press(move |s: &mut State| s.toggle_reminder(r.clone())));
     for side in e.sides.iter().filter(|x| teams && !x.id.is_empty()) {
         let id = side.id.clone();
-        pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), format!("All {} games", side.short), s.asked.teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
+        pills = pills.child(pill(format!("remind-{id}"), crest(s, side, 18.0, 18.0), tf!("live.allTeamGames", "name" => &side.short), s.asked.teams.contains(&side.id)).stop().on_press(move |s: &mut State| s.toggle_team_reminder(id.clone())));
     }
-    col().w_full().gap(8.0).child(label(format!("Remind me, {}", crate::notices::told_where(s, false)), 12.0, 400.0, c(DIM)).wrap()).child(pills)
+    col().w_full().gap(8.0).child(label(tf!("live.remindMeWhere", "where" => crate::notices::told_where(s, false)), 12.0, 400.0, c(DIM)).wrap()).child(pills)
 }
 
 /// The two badges on their teams' colours, with the score between them.
@@ -1458,7 +1463,7 @@ fn poster(s: &State, e: Ev, w: f32, h: f32, scale: f32, radius: f32) -> El {
 pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
-    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(blank(p, waiting(g).unwrap_or("This game isn’t in the schedule any more."))) };
+    let Some(e) = g.event(id) else { return scroll_page(p, 14.0).child(row().child(back_button(false))).child(blank(p, waiting(g).unwrap_or(t!("This game isn’t in the schedule any more.")))) };
     // With room beside it, the ways to watch stand in a panel at the right.
     let two = p.wide();
     let wide = if two { p.width - p.panel - 28.0 } else { p.width.min(760.0) };
@@ -1466,7 +1471,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     // A phone's picture has Back in its corner, so the badges sit under that.
     let art = if p.phone() { poster(s, e, w, 150.0, 1.0, 0.0).h(200.0).pt(50.0) } else { poster(s, e, wide, 210.0, scale, 12.0) };
     let head = el().w(if p.phone() { w } else { wide }).child(art)
-        .children(e.live.then(|| el().pin(None, Some(14.0), Some(14.0), None).child(tag("Live", 0xC9323A, Color::WHITE))));
+        .children(e.live.then(|| el().pin(None, Some(14.0), Some(14.0), None).child(tag(t!("Live"), 0xC9323A, Color::WHITE))));
     // A phone's picture runs edge to edge under the bar, with Back over it.
     let (mut page, mut body) = if p.phone() {
         (scroll_page(p, 14.0).pl(0.0).child(head.child(el().pin(Some(12.0), Some(12.0), None, None).child(back_button(true)))), col().w(wide).gap(12.0))
@@ -1476,11 +1481,12 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
         (scroll_page(p, 14.0).children(back), col().w(wide).gap(12.0).child(head))
     };
     if p.phone() { body = body.ml(p.inset); }
-    let when = if e.live || e.untimed { about(s, e) } else if e.done { format!("{}, ended", about(s, e)) } else {
+    let when = if e.live || e.untimed { about(s, e) } else if e.done { tf!("live.aboutEnded", "about" => about(s, e)) } else {
         let day = day_of(e.start);
         let left = e.starts_in(g.now);
-        let on = match day - g.today() { 0 => "today".to_string(), 1 => "tomorrow".into(), _ => format!("{} {}", weekday(day), date_short(day)) };
-        format!("{}, {on} {}{}", about(s, e), at_time(e), if (1..24 * HOUR).contains(&left) { format!(". Starts in {}", length(left)) } else { String::new() })
+        let on = match day - g.today() { 0 => t!("live.todayLower").to_owned(), 1 => t!("live.tomorrowLower").to_owned(), _ => tf!("live.dayDate", "day" => weekday(day), "date" => date_short(day)) };
+        let starts = if (1..24 * HOUR).contains(&left) { tf!("live.startsIn", "time" => length(left)) } else { String::new() };
+        tf!("live.gameWhen", "about" => about(s, e), "when" => on, "time" => at_time(e), "starts" => starts)
     };
     body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)))
         .children(show_score(e).map(|b| row().child(b)));
@@ -1488,7 +1494,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
         if let Some(b) = e.best() {
             let (offer, ask) = (offer_way(e, b), !b.stations.is_empty());
             let button = row().key("game-watch").w_full().h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
-                .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(format!("Watch on {}", b.title), 16.0, 600.0, Color::BLACK).truncate().shrink());
+                .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(tf!("live.watchOn", "name" => &b.title), 16.0, 600.0, Color::BLACK).wrap().min_w(0.0).shrink());
             body = body.child(holds(presses(button.stop(), offer.clone(), ask), "game-watch", offer));
         }
     }
@@ -1496,7 +1502,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
     let none = || label(nowhere(e), 14.0, 400.0, c(DIM)).wrap();
     if two {
-        let mut side = panel(p).child(label(if e.live || e.done { "Watch" } else { "Where it will be" }, 18.0, 700.0, c(INK)));
+        let mut side = panel(p).child(label(if e.live || e.done { t!("Watch") } else { t!("Where it will be") }, 18.0, 700.0, c(INK)).wrap());
         let list = ways(s, e, true);
         if e.best().is_none() { side = side.child(none()); }
         side = side.children(list);
@@ -1508,24 +1514,24 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     }
     if !e.live && !e.done && !lines {
         body = body.children(reminders(s, e));
-        body = body.child(subheading("Where it will be"));
+        body = body.child(subheading(t!("Where it will be")));
         let list = ways(s, e, false);
         if e.best().is_none() { body = body.child(none()); }
         body = body.children(list).children(facts(s, e, wide));
         if table { body = body.child(table_view(s, e, wide)); }
         return page.child(body);
     }
-    let mut tabs: Vec<(&str, u8)> = Vec::new();
-    if lines || !e.leaders.is_empty() { tabs.push(("Score", 0)); }
-    tabs.push(("Streams", 1));
-    if table { tabs.push(("Table", 2)); }
+    let mut tabs: Vec<(String, u8)> = Vec::new();
+    if lines || !e.leaders.is_empty() { tabs.push((t!("Score").to_owned(), 0)); }
+    tabs.push((t!("Streams").to_owned(), 1));
+    if table { tabs.push((t!("Table").to_owned(), 2)); }
     let on = if tabs.iter().any(|t| t.1 == g.game_tab) { g.game_tab } else { tabs[0].1 };
     body = body.child(col().w_full().child(row().gap(24.0).children(tabs.into_iter().map(|(name, i)| {
-        col().key(format!("game-tab-{i}")).h(tall(42.0)).justify_center().cursor(Cursor::Pointer).child(label(name, 15.0, 600.0, if i == on { c(INK) } else { c(DIM) }))
+        col().key(format!("game-tab-{i}")).role("tab").label(name.clone()).checked(i == on).h(tall(42.0)).justify_center().cursor(Cursor::Pointer).child(label(name, 15.0, 600.0, if i == on { c(INK) } else { c(DIM) }))
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).fill(white(if i == on { 1.0 } else { 0.0 })))
             .stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.game_tab = i; tx.instant(); })
     }))).child(el().w_full().h(1.0).fill(white(0.14))));
-    body = match on { 0 => body.child(score_view(e, wide)).children(facts(s, e, wide)), 1 => { let list = ways(s, e, true); if list.is_empty() { body.child(label(if s.live.sport.streams_loading { "Checking your streams…" } else { "None of your streams or channels has it." }, 14.0, 400.0, c(DIM))) } else { body.children(list) } } _ => body.child(table_view(s, e, wide)) };
+    body = match on { 0 => body.child(score_view(e, wide)).children(facts(s, e, wide)), 1 => { let list = ways(s, e, true); if list.is_empty() { body.child(label(if s.live.sport.streams_loading { t!("Checking your streams…") } else { t!("None of your streams or channels has it.") }, 14.0, 400.0, c(DIM)).wrap()) } else { body.children(list) } } _ => body.child(table_view(s, e, wide)) };
     page = page.child(body);
     page
 }
@@ -1590,7 +1596,7 @@ fn table_view(s: &State, e: Ev, w: f32) -> El {
     let holder = || col().key("game-table").w_full().gap(4.0);
     let Some((_, Some(tables))) = s.live.tables.get(&key) else {
         let failed = s.live.tables.get(&key).is_some_and(|t| t.1.is_none() && t.0 > 0.0);
-        return holder().h(80.0).child(label(if failed { "The table isn’t available right now." } else { "Loading the table…" }, 14.0, 400.0, c(DIM)))
+        return holder().h(80.0).child(label(if failed { t!("The table isn’t available right now.") } else { t!("Loading the table…") }, 14.0, 400.0, c(DIM)).wrap())
             .on_visible(move |s: &mut State, on: bool, _: &mut Tx| if on { s.load_table(&key); });
     };
     let (size, high) = (14.0, 40.0);
@@ -1687,7 +1693,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     let mut list = all.to_vec();
     list.sort_by_key(|e| e.start);
     let (first, last) = (day_of(list[0].start), day_of(list[list.len() - 1].start));
-    let dates = if first == last { format!("{} {}", weekday(first), date_long(first)) } else { format!("{} {} to {} {}", weekday(first), date_number(first), weekday(last), date_long(last)) };
+    let dates = if first == last { tf!("live.dayDate", "day" => weekday(first), "date" => date_long(first)) } else { tf!("live.dateRange", "day1" => weekday(first), "date1" => date_number(first), "day2" => weekday(last), "date2" => date_long(last)) };
     let base = colour(info.map(|i| i.colour.as_str())).unwrap_or(c(0x3A3A3A));
     let hero = col().w_full().px(24.0).py(20.0).gap(7.0).radius(16.0).fill(c(0x140808)).linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, base), (1.0, base.alpha(0.18))])
         .children(info.and_then(|i| i.logo.as_deref()).map(|l| row().child(image(s, Some(l), 44.0, 44.0))))
@@ -1698,15 +1704,15 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     let mut rows = col().w(p.main()).gap(10.0).child(hero);
     for e in &list {
         let on = p.beside() && focus.is_some_and(|f| f.id == e.id);
-        let (tag, ink) = if e.done { ("Done", DIM) } else if e.live { ("Live", RED_TEXT) } else if next.as_deref() == Some(&e.id) { ("Next", INK) } else { ("", DIM) };
+        let (tag, ink) = if e.done { (t!("Done"), DIM) } else if e.live { (t!("Live"), RED_TEXT) } else if next.as_deref() == Some(&e.id) { (t!("Next"), INK) } else { ("", DIM) };
         let day = day_of(e.start);
         remote_row(s, format!("session-{}", e.id), vec![format!("session-{}", e.id)], None, None);
-        let mut r = ring(row().key(format!("session-{}", e.id)).w_full().h(if p.phone() { 66.0 } else { 74.0 }).px(20.0).radius(14.0).items_center().cursor(Cursor::Pointer), on)
+        let mut r = ring(row().key(format!("session-{}", e.id)).role("button").label(e.session.clone().unwrap_or_else(|| e.title.clone())).w_full().h(if p.phone() { 66.0 } else { 74.0 }).px(20.0).radius(14.0).items_center().cursor(Cursor::Pointer), on)
             .child(label(tag, 14.0, 600.0, c(ink)).w(if p.phone() { 52.0 } else { 70.0 }))
-            .child(col().grow(1.0).shrink().gap(3.0).child(label(e.session.clone().unwrap_or_else(|| "Race".into()), 17.0, 600.0, c(INK)).truncate()).child(label(format!("{} {}", &weekday(day)[..3], at_time(e)), 13.0, 400.0, c(DIM))));
-        let have = if e.done { Some(("Ended".to_string(), DIM)) } else {
+            .child(col().grow(1.0).shrink().gap(3.0).child(label(e.session.clone().unwrap_or_else(|| t!("Race").into()), 17.0, 600.0, c(INK)).wrap().min_w(0.0)).child(label(tf!("live.dayTime", "day" => weekday_short(day), "time" => at_time(e)), 13.0, 400.0, c(DIM))));
+        let have = if e.done { Some((t!("Ended").to_string(), DIM)) } else {
             let (n, channels) = (e.streams(), e.ways.iter().filter(|w| w.from != Evidence::Slot && !w.replay).count());
-            match (n, channels) { (0, 0) => None, (0, x) => Some(plural(x, "channel")), (x, 0) => Some(plural(x, "stream")), (a, b) => Some(format!("{}, {}", plural(a, "stream"), plural(b, "channel"))) }.map(|t| (t, GREEN))
+            match (n, channels) { (0, 0) => None, (0, x) => Some(plural(x, Count::Channel)), (x, 0) => Some(plural(x, Count::Stream)), (a, b) => Some(format!("{}, {}", plural(a, Count::Stream), plural(b, Count::Channel))) }.map(|t| (t, GREEN))
         };
         r = r.children(have.map(|(t, ink)| row().gap(8.0).items_center().child(dot(ink, 7.0)).child(label(t, 14.0, 600.0, c(ink)))));
         let id = e.id.clone();
@@ -1719,7 +1725,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
             let (t, k) = (format!("{name}, {title}"), key.clone());
             pick(format!("driver-{name}"), name, false).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", std::slice::from_ref(&k)))
         });
-        rows = rows.child(subheading("Driver cameras")).child(row().gap(8.0).flex_wrap().children(on));
+        rows = rows.child(subheading(t!("Driver cameras"))).child(row().gap(8.0).flex_wrap().children(on));
     }
     if let Some(x) = extras.filter(|_| p.tv()) {
         remote_row(s, "drivers".into(), x.drivers.iter().map(|(name, _)| format!("driver-{name}")).collect(), None, None);
@@ -1727,7 +1733,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     }
     let track = |mut b: El| {
         if let Some(x) = extras.filter(|x| !x.feeds.is_empty()) {
-            b = b.child(subheading("More from the track"));
+            b = b.child(subheading(t!("More from the track")));
             for (n, (name, key)) in x.feeds.iter().enumerate() {
                 let (t, k) = (format!("{name}, {title}"), key.clone());
                 b = b.child(line(Line { key: format!("feed-{n}"), title: name.clone(), sub: String::new(), note: None, first: false, play: true }).stop().on_press(move |s: &mut State| s.watch_keys(&t, "", std::slice::from_ref(&k))));
@@ -1740,7 +1746,7 @@ fn weekend_page(s: &State, p: Page, all: &[Ev]) -> El {
     if let Some(e) = focus {
         side = side.child(label(e.session.clone().unwrap_or_default(), 22.0, 700.0, c(INK)));
         let list = ways(s, e, true);
-        if e.best().is_none() { side = side.child(label(if e.done { "This session has finished." } else { "None of your channels carries it." }, 14.0, 400.0, c(DIM)).wrap()); }
+        if e.best().is_none() { side = side.child(label(if e.done { t!("This session has finished.") } else { t!("None of your channels carries it.") }, 14.0, 400.0, c(DIM)).wrap()); }
         side = side.children(list).children(reminders(s, e));
     }
     row().w(p.width).items_start().gap(28.0).child(rows).child(track(side))
@@ -1773,7 +1779,8 @@ fn save_choice(s: &mut State, tx: &mut Tx) {
                 s.live.draft = Some(kept);
                 s.live_view(View::Choose, tx);
             }
-            s.live.error = r.is_err().then_some("Couldn’t save your sports. Check your connection.");
+            s.live.error = r.is_err().then_some(t!("Couldn’t save your sports. Check your connection."));
+            if r.is_err() { tx.announce(t!("Couldn’t save your sports. Check your connection."), rune::LiveRegion::Assertive); }
             s.live.sport_at = 0.0;
             s.live.tv_at = 0.0;
         });
@@ -1787,8 +1794,8 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let g = &s.live;
     let d = g.draft.clone().unwrap_or_default();
     let title = 30.0;
-    let done = pick("choose-done".into(), "Done", true).stop().on_act(|s: &mut State, tx: &mut Tx| save_choice(s, tx));
-    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label("Your sports", title, 700.0, c(INK)).grow(1.0)).child(done))
+    let done = pick("choose-done".into(), t!("Done"), true).stop().on_act(|s: &mut State, tx: &mut Tx| save_choice(s, tx));
+    let mut page = scroll_page(p, 16.0).child(row().w(p.width).items_center().child(label(t!("Your sports"), title, 700.0, c(INK)).wrap().grow(1.0).min_w(0.0)).child(done))
         .children(g.error.map(|e| label(e, 14.0, 400.0, c(0xFF9A8A)).wrap()));
     let (cols, tile) = match p.fit { Fit::Phone => p.columns(p.width, 104.0, 10.0), _ => p.columns(p.width, 170.0, 12.0) };
     let (gap, h) = if p.phone() { (10.0, 92.0) } else { (12.0, 112.0) };
@@ -1808,15 +1815,15 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
             if i.logo.is_some() { t = t.child(image(s, i.logo.as_deref(), tile * 0.6, h * 0.4)); }
             t = t.child(name);
             if on { t = t.child(el().pin(None, Some(10.0), Some(10.0), None).child(tick())); }
-            grow(t).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.sports, &k); })
+            grow(t.role("button").label(i.label.clone())).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.sports, &k); })
         })));
     }
     page = page.child(tiles);
     for i in g.sport.sports.iter().filter(|i| i.teams && d.sports.contains(&i.key)) {
         let key = i.key.clone();
-        page = page.child(heading(&format!("{} teams", i.label), Some("Their games come first".into())).pt(10.0).key(format!("teams-head-{key}"))
+        page = page.child(heading(&tf!("live.sportTeams", "sport" => &i.label), Some(t!("Their games come first").into())).pt(10.0).key(format!("teams-head-{key}"))
             .on_visible({ let key = key.clone(); move |s: &mut State, on: bool, _: &mut Tx| if on { s.load_teams(&key); } }));
-        let Some(Some(teams)) = g.teams.get(&key) else { page = page.child(label("Loading teams…", 14.0, 400.0, c(DIM))); continue };
+        let Some(Some(teams)) = g.teams.get(&key) else { page = page.child(label(t!("Loading teams…"), 14.0, 400.0, c(DIM))); continue };
         let (cols, tile) = p.columns(p.width, 74.0, 10.0);
         let h = 62.0;
         let mut tiles = col().w(p.width).gap(10.0);
@@ -1825,7 +1832,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
             let at = |t: Option<&Club>| format!("pick-team-{}", t.map_or("", |t| t.id.as_str()));
             tiles = tiles.child(ends(row().gap(10.0), at(chunk.first()), at(chunk.last())).children(chunk.iter().map(|t| {
                 let id = t.id.clone();
-                grow(ring(el().key(format!("pick-team-{}", t.id)).w(tile).h(h).radius(11.0).center().cursor(Cursor::Pointer).help(t.name.clone()), d.teams.contains(&t.id)))
+                grow(ring(el().key(format!("pick-team-{}", t.id)).role("button").label(t.name.clone()).w(tile).h(h).radius(11.0).center().cursor(Cursor::Pointer).help(t.name.clone()), d.teams.contains(&t.id)))
                     .child(if t.logo.is_some() { image(s, t.logo.as_deref(), tile * 0.7, h * 0.7) } else { label(t.short.clone(), 11.0, 600.0, c(INK)).truncate() })
                     .stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.teams, &id); })
             })));
@@ -1846,23 +1853,23 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
         pick(format!("pick-region-{r}"), region_name(&r), on).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.regions, &k); })
     }).collect();
     let next = others.first().map_or(String::new(), |r| format!("pick-region-{r}"));
-    if !all && !others.is_empty() { list.push(pick("more-countries".into(), "More countries", false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "countries", &next))); }
+    if !all && !others.is_empty() { list.push(pick("more-countries".into(), t!("More countries"), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "countries", &next))); }
     let hide = s.prefs.hide_scores;
     remote_row(s, "choose-scores".into(), vec!["choose-scores".into()], None, None);
-    let scores = pick("choose-scores".into(), "Hide scores", hide).stop().on_switch(hide, |s: &mut State, tx: &mut Tx| {
+    let scores = pick("choose-scores".into(), t!("Hide scores"), hide).stop().on_switch(hide, |s: &mut State, tx: &mut Tx| {
         s.prefs.hide_scores = !s.prefs.hide_scores;
         s.prefs.save();
         s.live.revealed.clear();
         s.conceal_scores();
         tx.instant();
     });
-    page.child(heading("Countries", Some("Their channels and streams come first".into())).pt(10.0)).child(row().w(p.width).gap(10.0).flex_wrap().children(list))
-        .child(heading("Scores", Some("On this device".into())).pt(10.0)).child(row().child(scores))
+    page.child(heading(t!("Countries"), Some(t!("Their channels and streams come first").into())).pt(10.0)).child(row().w(p.width).gap(10.0).flex_wrap().children(list))
+        .child(heading(t!("Scores"), Some(t!("On this device").into())).pt(10.0)).child(row().child(scores))
 }
 
 /// What a game with no stream or channel says: nothing final while the channel lists are still on their way.
 fn not_there(s: &State) -> &'static str {
-    if s.live.sport.streams_loading { "Checking your streams…" } else { "Not on your channels" }
+    if s.live.sport.streams_loading { t!("Checking your streams…") } else { t!("Not on your channels") }
 }
 
 #[cfg(test)]

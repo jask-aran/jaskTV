@@ -1,6 +1,7 @@
 //! Live TV's TV tab: your channels on one short timeline, good films elsewhere, last night's programmes to catch up on
 //! and the channels that run one show all day. Pictures are the user's own catalogue's, matched by title.
 use super::*;
+use crate::{t, tf, tp};
 use crate::{prefs::Reminder, TvContextAction, TvFocusContext};
 use std::rc::Rc;
 
@@ -8,8 +9,8 @@ const KINDS: [&str; 6] = ["Everything", "Movies", "Shows", "News", "Documentary"
 
 /// "1 h 40 min left, movie", "11:05 am, movie".
 fn note(g: &Guide, x: &Prog, about: &About) -> String {
-    let t = if x.1 <= g.now { return "Ended".into() } else if x.0 <= g.now { format!("{} left", length(x.1 - g.now)) } else { clock(x.0) };
-    if about.film { format!("{t}, movie") } else { t }
+    let when = if x.1 <= g.now { return t!("Ended").to_owned() } else if x.0 <= g.now { tf!("live.left", "time" => length(x.1 - g.now)) } else { clock(x.0) };
+    if about.film { tf!("live.movieAt", "time" => when) } else { when }
 }
 
 fn backdrop(a: &About) -> Option<String> { a.art.as_ref().and_then(|a| a.backdrop.clone().or(a.poster.clone())) }
@@ -53,7 +54,7 @@ impl Guide {
     fn good_films(&self) -> Vec<usize> { self.tv.films.iter().copied().filter(|&i| self.showing(i).is_some_and(|x| self.about(x).film)).collect() }
 
     /// "Australian": the country whose main channels are shown.
-    fn home(&self) -> &str { self.tv.regions.first().map_or("", |r| of_country(r)) }
+    fn home(&self) -> String { self.tv.regions.first().map_or_else(String::new, |r| of_country(r)) }
 }
 
 fn watch_card(s: &mut State, card: usize) {
@@ -67,7 +68,7 @@ fn catch_up(g: &Guide, card: usize, start: i64) -> Option<String> {
 
 fn film_reminder(g: &Guide, card: usize, x: &Prog) -> Reminder {
     let cd = &g.tv.cards[card];
-    Reminder { id: format!("{}|{}", cd.key, x.0), title: format!("{} on {}", x.2, cd.name), at: x.0, keys: cd.keys.clone() }
+    Reminder { id: format!("{}|{}", cd.key, x.0), title: tf!("live.titleOnChannel", "title" => &x.2, "channel" => &cd.name), at: x.0, keys: cd.keys.clone() }
 }
 
 /// A programme the viewer has as a film or a show of their own.
@@ -102,36 +103,40 @@ pub(super) fn page(s: &State, w: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
     if g.tv.cards.is_empty() {
-        let words = if g.tv.failed { "Couldn’t load channels. Retrying…" } else if g.tv.loaded && !g.tv.loading { "No channels yet. Check your playlists in Settings." } else { "Loading channels…" };
+        let words = if g.tv.failed { t!("Couldn’t load channels. Retrying…") } else if g.tv.loaded && !g.tv.loading { t!("No channels yet. Check your playlists in Settings.") } else { t!("Loading channels…") };
         // No channels at all: the way to some is here, not in Settings.
         let bare = g.tv.loaded && !g.tv.loading && s.playlists.as_ref().is_some_and(|l| l.is_empty());
-        let words = if bare { "No channels yet." } else { words };
-        let add = bare.then(|| { let b = pick("tv-add-source".into(), "Add a source", true).stop(); if p.tv() { b.autofocus() } else { b } }
+        let words = if bare { t!("No channels yet.") } else { words };
+        let add = bare.then(|| { let b = pick("tv-add-source".into(), t!("Add a source"), true).stop(); if p.tv() { b.autofocus() } else { b } }
             .on_press(|s: &mut State, tx: &mut Tx| s.set_up(crate::ui::setup::Step::Choose, tx)));
         return scroll_page(p, 14.0).children(switch(s).map(|t| row().child(t))).child(blank(p, words)).children(add.map(|b| row().w(p.width).justify_center().child(b)));
     }
     match p.fit { Fit::Phone => phone_page(s, p), _ => wide_page(s, p) }
 }
 
+fn kind_name(i: usize) -> &'static str {
+    match i { 0 => t!("Everything"), 1 => t!("Movies"), 2 => t!("Shows"), 3 => t!("News"), 4 => t!("Documentary"), _ => t!("Kids") }
+}
+
 fn kinds(s: &State) -> Vec<El> {
-    KINDS.iter().enumerate().map(|(i, name)| pick(format!("tv-kind-{i}"), name, s.live.kind as usize == i).stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
+    KINDS.iter().enumerate().map(|(i, _)| pick(format!("tv-kind-{i}"), kind_name(i), s.live.kind as usize == i).stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.kind = i as u8; tx.instant(); })).collect()
 }
 
 /// The rows the chosen kind asks for: (title, note, channels).
 fn sections(g: &Guide) -> Vec<(String, Option<String>, Vec<usize>, bool)> {
     let (lead, mine) = (&g.tv.lead, g.tv.mine);
-    let title = if mine { "Your channels".to_string() } else { format!("Main {} channels", g.home()) };
-    let main = |list: Vec<usize>| (format!("Main {} channels", g.home()), None, list, false);
+    let title = if mine { t!("Your channels").to_owned() } else { tf!("live.mainChannels", "country" => g.home()) };
+    let main = |list: Vec<usize>| (tf!("live.mainChannels", "country" => g.home()), None, list, false);
     let mut out = match g.kind {
         1 => {
             let film = |i: &usize| g.programmes(*i).iter().any(|x| x.1 > g.now && x.0 < g.now + 3 * HOUR && g.about(x).film);
-            vec![(title, None, lead.iter().copied().filter(film).collect(), mine), ("Good movies on other channels".into(), Some("Rated 7 or higher".into()), g.good_films(), false)]
+            vec![(title, None, lead.iter().copied().filter(film).collect(), mine), (t!("Good movies on other channels").to_owned(), Some(t!("Rated 7 or higher").to_owned()), g.good_films(), false)]
         }
         2 => vec![(title, None, lead.iter().copied().filter(|&i| g.programmes(i).iter().any(|x| x.1 > g.now && !g.about(x).film)).collect(), mine)],
-        3 => vec![("News".into(), None, g.tv.news.clone(), false)],
-        4 => vec![("Documentary".into(), None, g.tv.documentary.clone(), false)],
-        5 => vec![("Kids".into(), None, g.tv.kids.clone(), false)],
-        _ => vec![(title, None, lead.clone(), mine), main(g.tv.main.clone()), ("Good movies on other channels".into(), Some("Rated 7 or higher".into()), g.good_films().into_iter().take(2).collect(), false)],
+        3 => vec![(t!("News").to_owned(), None, g.tv.news.clone(), false)],
+        4 => vec![(t!("Documentary").to_owned(), None, g.tv.documentary.clone(), false)],
+        5 => vec![(t!("Kids").to_owned(), None, g.tv.kids.clone(), false)],
+        _ => vec![(title, None, lead.clone(), mine), main(g.tv.main.clone()), (t!("Good movies on other channels").to_owned(), Some(t!("Rated 7 or higher").to_owned()), g.good_films().into_iter().take(2).collect(), false)],
     };
     // The first stays even when it's empty: it's where channels are chosen.
     let mut n = 0;
@@ -151,7 +156,7 @@ fn open_picker(s: &mut State, tx: &mut Tx) {
 /// Whose channels are shown, and the way to choose others.
 fn whose(g: &Guide) -> El {
     let names = g.tv.regions.iter().map(|r| country(r)).collect::<Vec<_>>().join(", ");
-    pick("tv-regions".into(), if names.is_empty() { "Countries" } else { &names }, false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx))
+    pick("tv-regions".into(), if names.is_empty() { t!("Countries") } else { &names }, false).stop().on_press(|s: &mut State, tx: &mut Tx| sport::open_choose(s, tx))
 }
 
 // ---- wide ------------------------------------------------------------------------------------------------------------------
@@ -161,7 +166,7 @@ const LEAD: f32 = 74.0;
 fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let end = row().gap(10.0).child(whose(g))
-        .child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
+        .child(pick("tv-all".into(), t!("All channels"), false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx)));
     let top = if p.wide() || tabs_above() { ends(row().w(p.width).gap(24.0).items_center().children(switch(s)).child(chips(p, "tv-kinds", kinds(s)).grow(1.0)).child(end), "live-tab-0".into(), "tv-all".into()) }
         else { col().gap(14.0).child(row().w(p.width).items_center().children(switch(s)).child(el().grow(1.0)).child(end)).child(chips(p, "tv-kinds", kinds(s))) };
     // The times stay at the top while the channels under them scroll.
@@ -189,7 +194,7 @@ fn wide_page(s: &State, p: Page) -> El {
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if g.kind == 0 { 5 } else { 8 };
         let mut head = heading(&title, sub).key(format!("tv-head-{n}")).h(38.0);
-        if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).h(30.0).fill(c(0x1D1D1D)).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        if g.kind == 0 && n == 0 { head = head.child(pick("tv-edit".into(), if mine { t!("Edit") } else { t!("Choose yours") }, false).h(30.0).fill(c(0x1D1D1D)).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         if list.len() > most {
             let (k, cd) = (key.clone(), &g.tv.cards[list[most]].key);
             let next = g.showing(list[most]).map_or(format!("prog-none-{cd}"), |x| format!("prog-{cd}-{}", x.0));
@@ -198,7 +203,7 @@ fn wide_page(s: &State, p: Page) -> El {
         let buttons = [(g.kind == 0 && n == 0).then(|| "tv-edit".to_string()), (list.len() > most).then(|| format!("{key}-all"))].into_iter().flatten().collect();
         sport::remote_row(s, format!("head-{key}"), buttons, None, (n == 0).then_some("live-tab-1"));
         board = board.child(head);
-        if list.is_empty() { board = board.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM))); }
+        if list.is_empty() { board = board.child(label(t!("Nothing on your channels right now."), 14.0, 400.0, c(DIM)).wrap()); }
         // Now runs behind the rows, and stops short of the headings' words.
         let now = el().w(1.5).pin(Some(LEAD + at - 0.75), Some(0.0), None, Some(0.0)).fill(c(0xD0393F));
         board = board.child(col().w_full().gap(8.0).child(now).children(list.iter().take(most).map(|&card| channel_row(s, p, card, from, scale, focus.filter(|_| !p.tv()).map(|(c, x)| (c, x.0))))));
@@ -240,13 +245,13 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         let about = g.about(x);
         let on = focus == Some((card, start));
         let mut sub = note(g, x, &about);
-        if same > 1 { sub = format!("{sub}, {same} episodes"); }
+        if same > 1 { sub = tp!("live.episodes", same, "sub" => &sub); }
         let me = format!("prog-{}-{start}", cd.key);
-        let mut tile = row().key(me.clone()).absolute(a, 0.0).size(w, H).radius(10.0).clip_rounded(10.0).cursor(Cursor::Pointer).help(format!("{title}, {} to {}", clock(start), clock(stop)));
+        let mut tile = row().key(me.clone()).absolute(a, 0.0).size(w, H).radius(10.0).clip_rounded(10.0).cursor(Cursor::Pointer).role("button").label(format!("{title}, {sub}")).help(tf!("live.programmeTimes", "title" => &title, "start" => clock(start), "stop" => clock(stop)));
         tile = tile.fill(c(if live { 0x2C2C2C } else { 0x181818 })).hover_fill(c(if live { 0x363636 } else { 0x222222 })).press_fill(c(if live { 0x404040 } else { 0x2C2C2C }));
         if stop <= g.now { tile = tile.opacity(0.6); }
         if let Some(src) = backdrop(&about).filter(|_| w > 250.0) { tile = tile.child(art(s, Some(&src), "w300", el().w(108.0).h(H))); }
-        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(lit_ink(label(title.clone(), 15.0, 600.0, c(INK)).truncate())).child(lit_ink(label(sub, 13.0, 400.0, c(DIM)).truncate()))); }
+        if w > 70.0 { tile = tile.child(col().grow(1.0).shrink().px(14.0).justify_center().h_full().gap(4.0).child(lit_ink(label(title.clone(), 15.0, 600.0, c(INK)).wrap().min_w(0.0))).child(lit_ink(label(sub, 13.0, 400.0, c(DIM)).wrap().min_w(0.0)))); }
         if on { tile = tile.border(2.0, c(PAPER)); }
         // On a TV the panel is further down than the screen shows: a press plays it, or sets its reminder.
         let (wide, key) = (p.beside(), cd.key.clone());
@@ -269,11 +274,11 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         let me = format!("prog-none-{}", cd.key);
         stops.push((me.clone(), 0.0));
         line = line.child(holds(row().key(me.clone()).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
-            .child(label(if g.tv.guide_loading { "Loading guide…".to_string() } else { format!("Watch {}", cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
+            .child(label(if g.tv.guide_loading { t!("Loading guide…").to_owned() } else { tf!("live.watchName", "name" => &cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
     }
     sport::remote_line(s, format!("tvrow-{}", cd.key), stops, None);
     let name = |e: El| if p.tv() { e } else { e.stop() };
-    let name = name(col().key("chan").w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(format!("Watch {}", cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5))).on_press(move |s: &mut State| watch_card(s, card));
+    let name = name(col().key("chan").role("button").label(tf!("live.watchName", "name" => &cd.name)).w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(tf!("live.watchName", "name" => &cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5))).on_press(move |s: &mut State| watch_card(s, card));
     row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
 }
 
@@ -287,48 +292,52 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
     let mut b = panel(p);
     if let Some(src) = backdrop(&about) { b = b.child(frame(s, Some(&src), wide, (wide * 0.5625).floor(), 10.0)); }
     let year = about.art.as_ref().and_then(|a| a.year).filter(|_| about.film);
-    let kind = match (about.film, year) { (true, Some(y)) => format!("Movie, {y}. "), (true, None) => "Movie. ".into(), _ => String::new() };
-    let on = if live { format!("{kind}On {} until {}", cd.name, clock(x.1)) } else { format!("{kind}On {} at {}", cd.name, clock(x.0)) };
+    let kinds = match (about.film, year) { (true, Some(y)) => Some(tf!("live.movieYear", "year" => y)), (true, None) => Some(t!("Movie").to_owned()), _ => None };
+    let on = if live {
+        match &kinds { Some(kind) => tf!("live.movieOnUntil", "kind" => kind, "channel" => &cd.name, "time" => clock(x.1)), None => tf!("live.onUntil", "channel" => &cd.name, "time" => clock(x.1)) }
+    } else {
+        match &kinds { Some(kind) => tf!("live.movieOnAt", "kind" => kind, "channel" => &cd.name, "time" => clock(x.0)), None => tf!("live.onAt", "channel" => &cd.name, "time" => clock(x.0)) }
+    };
     b = b.child(row().w_full().gap(12.0).items_center().child(label(x.2.clone(), 25.0, 700.0, c(INK)).wrap().max_lines(3).grow(1.0).shrink()).children(cd.logo.is_some().then(|| mark(s, &cd.logo, &cd.name, 48.0, 42.0, 13.0))))
         .child(label(on, 14.0, 400.0, c(DIM)).wrap());
     if live { b = b.child(el().w_full().py(4.0).child(bar(done_bar(g.now, x), 4.0))); }
     let mut first = true;
     let mut add = |b: El, key: &str, title: String, sub: String, f: Box<dyn Fn(&mut State, &mut Tx)>| {
-        let l = line(Line { key: key.to_string(), title, sub, note: None, first, play: true });
+        let l = line(Line { key: key.to_string(), title: title.clone(), sub, note: None, first, play: true }).role("button").label(title);
         first = false;
         b.child(l.stop().on_press(move |s: &mut State, tx: &mut Tx| f(s, tx)))
     };
     if live {
         if let Some(key) = catch_up(g, card, x.0) {
             let (t, ch, start, end) = (x.2.clone(), cd.name.clone(), x.0, x.1);
-            b = add(b, "prog-start", "Start from the beginning".into(), format!("{} catch-up", cd.name), Box::new(move |s, _| s.watch_past(&t, &ch, &key, start, end)));
+            b = add(b, "prog-start", t!("Start from the beginning").into(), tf!("live.catchUp", "channel" => &cd.name), Box::new(move |s, _| s.watch_past(&t, &ch, &key, start, end)));
         }
-        b = add(b, "prog-live", "Watch live".into(), format!("{} left", length(x.1 - g.now)), Box::new(move |s, _| watch_card(s, card)));
+        b = add(b, "prog-live", t!("Watch live").into(), tf!("live.left", "time" => length(x.1 - g.now)), Box::new(move |s, _| watch_card(s, card)));
         if cd.keys.len() > 1 {
             let offer = Offer::channel(&cd.key, &cd.name, &cd.keys);
-            b = add(b, "prog-streams", "Choose a stream".into(), String::new(), Box::new(move |s, tx| s.choose_stream(offer.clone(), tx)));
+            b = add(b, "prog-streams", t!("Choose a stream").into(), String::new(), Box::new(move |s, tx| s.choose_stream(offer.clone(), tx)));
         }
     } else {
         let r = film_reminder(g, card, x);
         let set = s.reminded(&r.id);
-        b = add(b, "prog-remind", if set { "Reminder set".into() } else { "Remind me".into() }, format!("At {}, {}", clock(x.0), crate::notices::told_where(s, true)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
+        b = add(b, "prog-remind", if set { t!("Reminder set").into() } else { t!("Remind me").into() }, tf!("live.atWhere", "time" => clock(x.0), "where" => crate::notices::told_where(s, true)), Box::new(move |s, tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
     if let Some(open) = own_title(&about) {
-        let (title, sub) = if about.film { ("Play from Movies", "You have this movie") } else { ("Open in Shows", "You have this show") };
+        let (title, sub) = if about.film { (t!("Play from Movies"), t!("You have this movie")) } else { (t!("Open in Shows"), t!("You have this show")) };
         b = add(b, "prog-have", title.into(), sub.into(), Box::new(move |s, tx| s.open_card(open.clone(), tx)));
     }
     if let Some(n) = g.programmes(card).iter().find(|n| n.0 >= x.1 - MIN) {
         let r = film_reminder(g, card, n);
         let set = s.reminded(&r.id);
-        b = b.child(subheading(&format!("Next on {}", cd.name))).child(line(Line { key: "prog-next".into(), title: n.2.clone(), sub: clock(n.0), note: Some(if set { "Reminder set".into() } else { "Remind me".into() }), first: false, play: false })
+        b = b.child(subheading(&tf!("live.nextOn", "name" => &cd.name))).child(line(Line { key: "prog-next".into(), title: n.2.clone(), sub: clock(n.0), note: Some(if set { t!("Reminder set").into() } else { t!("Remind me").into() }), first: false, play: false })
             .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.toggle_reminder(r.clone()); tx.instant(); }));
     }
     let also: Vec<(usize, &Prog)> = shown.iter().filter(|&&i| i != card).filter_map(|&i| g.showing(i).map(|x| (i, x))).filter(|(_, y)| g.about(y).film == about.film && y.2 != x.2).take(2).collect();
     if !also.is_empty() {
-        b = b.child(subheading("Also showing"));
+        b = b.child(subheading(t!("Also showing")));
         for (i, y) in also {
             let (start, key) = (y.0, g.tv.cards[i].key.clone());
-            b = b.child(line(Line { key: format!("also-{i}"), title: y.2.clone(), sub: format!("{}, {} left", g.tv.cards[i].name, length(y.1 - g.now)), note: None, first: false, play: true })
+            b = b.child(line(Line { key: format!("also-{i}"), title: y.2.clone(), sub: tf!("live.programmeLeft", "title" => &g.tv.cards[i].name, "time" => length(y.1 - g.now)), note: None, first: false, play: true })
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.programme = Some((key.clone(), start)); tx.instant(); }));
         }
     }
@@ -348,10 +357,10 @@ impl Shelf {
     fn key(self) -> &'static str { if self == Shelf::Night { "night" } else { "loops" } }
     fn count(self, g: &Guide) -> usize { if self == Shelf::Night { g.tv.past.as_ref().map_or(0, |p| p.items.len()) } else { g.tv.loops.len() } }
     fn title(self, g: &Guide) -> String {
-        match &g.tv.past { Some(p) if self == Shelf::Night => format!("Last night on {} TV", of_country(p.region.as_deref().unwrap_or(""))), _ => "Always on".into() }
+        match &g.tv.past { Some(p) if self == Shelf::Night => tf!("live.lastNight", "country" => of_country(p.region.as_deref().unwrap_or(""))), _ => t!("Always on").into() }
     }
     fn sub(self, g: &Guide) -> String {
-        match &g.tv.past { Some(p) if self == Shelf::Night => format!("Catch up for {}", plural(p.days.max(1) as usize, "day")), _ => "One show, all day".into() }
+        match &g.tv.past { Some(p) if self == Shelf::Night => tf!("live.catchUpFor", "days" => plural(p.days.max(1) as usize, Count::Day)), _ => t!("One show, all day").into() }
     }
     fn pic(self, g: &Guide, n: usize) -> Option<Pic<'_>> {
         Some(if self == Shelf::Night {
@@ -370,7 +379,7 @@ impl Shelf {
     }
     fn card(self, s: &State, n: usize, w: f32, h: f32, small: bool) -> El {
         let Some(x) = self.pic(&s.live, n) else { return el().w(w) };
-        poster_card(s, format!("{}-{n}", self.key()), w, h, &x, small).stop().on_press(move |s: &mut State| self.play(s, n))
+        poster_card(s, format!("{}-{n}", self.key()), w, h, &x, small).role("button").label(x.title.to_string()).stop().on_press(move |s: &mut State| self.play(s, n))
     }
 }
 
@@ -389,8 +398,8 @@ fn poster_card(s: &State, key: String, w: f32, h: f32, x: &Pic, small: bool) -> 
         let size = if small { 13.0 } else { 16.0 };
         face = stand_in(s, face, x.logo, x.channel, w * 0.6, h * 0.5, size);
     }
-    let mut b = grows(col().key(key).w(w).gap(if small { 3.0 } else { 4.0 }).cursor(Cursor::Pointer)).child(grow_face(face, if small { 9.0 } else { 11.0 })).child(label(title.to_string(), if small { 12.0 } else { 15.0 }, 600.0, c(INK)).truncate().pt(if small { 7.0 } else { 5.0 }));
-    if !sub.is_empty() { b = b.child(label(sub.to_string(), if small { 11.0 } else { 13.0 }, 400.0, c(DIM)).truncate()); }
+    let mut b = grows(col().key(key).w(w).gap(if small { 3.0 } else { 4.0 }).cursor(Cursor::Pointer)).child(grow_face(face, if small { 9.0 } else { 11.0 })).child(label(title.to_string(), if small { 12.0 } else { 15.0 }, 600.0, c(INK)).wrap().min_w(0.0).pt(if small { 7.0 } else { 5.0 }));
+    if !sub.is_empty() { b = b.child(label(sub.to_string(), if small { 11.0 } else { 13.0 }, 400.0, c(DIM)).wrap().min_w(0.0)); }
     b
 }
 
@@ -423,8 +432,8 @@ fn news(s: &State, p: Page, w: f32) -> Vec<El> {
     if list.is_empty() { return vec![]; }
     let (cols, each) = p.columns(w, 170.0, 12.0);
     sport::remote_line(s, "live-news".into(), list.iter().take(cols).enumerate().map(|(n, i)| (format!("news-{i}"), n as f32 * (each + 12.0) + each / 2.0 - LEAD)).collect(), None);
-    vec![heading("News", None).h(38.0), row().gap(12.0).children(list.iter().take(cols).map(|&i| {
-        grow(el().key(format!("news-{i}")).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).press_fill(c(0x2B2B2B)).cursor(Cursor::Pointer).help(s.live.tv.cards[i].name.clone()))
+    vec![heading(t!("News"), None).h(38.0), row().gap(12.0).children(list.iter().take(cols).map(|&i| {
+        grow(el().key(format!("news-{i}")).role("button").label(s.live.tv.cards[i].name.clone()).w(each).h(84.0).radius(12.0).center().fill(c(TILE_FILL)).hover_fill(c(0x222222)).press_fill(c(0x2B2B2B)).cursor(Cursor::Pointer).help(s.live.tv.cards[i].name.clone()))
             .child({ let cd = &s.live.tv.cards[i]; mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { each * 0.5 } else { each - 28.0 }, 44.0, 15.0).align(Align::Center) })
             .stop().on_press(move |s: &mut State| watch_card(s, i))
     }))]
@@ -439,10 +448,10 @@ fn phone_page(s: &State, p: Page) -> El {
         if list.is_empty() && n > 0 { continue; }
         let key = format!("tv-rows-{title}");
         let most = if g.more.contains(&key) { usize::MAX } else if n == 0 { 6 } else { 4 };
-        let mut head = heading(if mine { "On your channels" } else { &title }, sub).key(format!("tv-head-{n}")).w(p.width).child(el().grow(1.0));
-        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { "Edit" } else { "Choose yours" }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
+        let mut head = heading(if mine { t!("On your channels") } else { &title }, sub).key(format!("tv-head-{n}")).w(p.width).child(el().grow(1.0));
+        if n == 0 && g.kind == 0 { head = head.child(pick("tv-edit".into(), if mine { t!("Edit") } else { t!("Choose yours") }, false).stop().on_press(|s: &mut State, tx: &mut Tx| open_picker(s, tx))); }
         page = page.child(head);
-        if list.is_empty() { page = page.child(label("Nothing on your channels right now.", 14.0, 400.0, c(DIM)).wrap()); }
+        if list.is_empty() { page = page.child(label(t!("Nothing on your channels right now."), 14.0, 400.0, c(DIM)).wrap()); }
         for &card in list.iter().take(most) {
             let cd = &g.tv.cards[card];
             let now = g.showing(card);
@@ -450,18 +459,18 @@ fn phone_page(s: &State, p: Page) -> El {
             let src = backdrop(&about);
             let mut face = frame(s, src.as_deref(), 132.0, 75.0, 10.0);
             if src.is_none() { face = stand_in(s, face, &cd.logo, &cd.name, 84.0, 46.0, 13.0); }
-            let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).truncate());
-            words = words.child(label(now.map(|x| format!("{}, {} left", cd.name, length(x.1 - g.now))).unwrap_or_else(|| "Watch live".into()), 13.0, 400.0, c(DIM)).truncate());
+            let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).wrap().min_w(0.0));
+            words = words.child(label(now.map(|x| tf!("live.programmeLeft", "title" => &cd.name, "time" => length(x.1 - g.now))).unwrap_or_else(|| t!("Watch live").to_owned()), 13.0, 400.0, c(DIM)).wrap().min_w(0.0));
             if let Some(x) = now { words = words.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, x), 4.0))); }
             let (me, start) = (format!("phone-{}", cd.key), now.map(|x| x.0));
             let options = { let (key, me) = (cd.key.clone(), me.clone()); move |s: &State| programme_menu(s, &key, start, &me) };
             let held = options.clone();
             // The same menu for a tap: nothing else says a hold has one.
-            let more = el().key(format!("phone-more-{}", cd.key)).size(TOUCH, TOUCH).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help("Options").child(icon(&icons::MENU, 17.0).color(c(DIM)))
+            let more = el().key(format!("phone-more-{}", cd.key)).role("button").label(t!("Options")).size(TOUCH, TOUCH).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help(t!("Options")).child(icon(&icons::MENU, 17.0).color(c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| { let ctx = options(&*s); open_menu(s, ctx, tx); });
-            page = page.child(menu(row().key(me.clone()).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
+            page = page.child(menu(row().key(me.clone()).role("button").label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone())).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
         }
-        if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &format!("See all {}", list.len()), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
+        if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &tf!("live.seeAll", "n" => list.len()), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
     }
     for x in [Shelf::Night, Shelf::Loops] {
         let n = x.count(g);
@@ -471,5 +480,5 @@ fn phone_page(s: &State, p: Page) -> El {
         page = page.child(heading(&x.title(g), None).pt(6.0)).child(cards_row(s, &format!("shelf-{}", x.key()), p.inset, keys, 168.0, 0.0, move |s, n| x.card(s, n, 168.0, 95.0, false)).w(p.width + 2.0 * p.inset).ml(-p.inset));
     }
     // Whose channels these are, and the rest of them: over the timeline on a wide page.
-    page.child(row().pt(6.0).gap(10.0).flex_wrap().child(whose(g)).child(pick("tv-all".into(), "All channels", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
+    page.child(row().pt(6.0).gap(10.0).flex_wrap().child(whose(g)).child(pick("tv-all".into(), t!("All channels"), false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
 }

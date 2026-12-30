@@ -2,6 +2,7 @@
 //! minute: an account often has one connection, and whoever is watching on another device needs it. Only where the
 //! player draws into the page; Android's plays behind the whole app.
 use super::*;
+use crate::t;
 
 /// How long one runs, in seconds.
 const LASTS: f64 = 45.0;
@@ -193,7 +194,7 @@ impl State {
             Next::Ask(key) => return self.ask_preview(key),
             Next::Open(key) => key,
             Next::GiveUp => {
-                (p.note, p.until) = (Some(if p.in_use { "Your stream is in use, or one has only just closed" } else { "No picture from this channel right now" }), clock + 6.0);
+                (p.note, p.until) = (Some(if p.in_use { t!("Your stream is in use, or one has only just closed") } else { t!("No picture from this channel right now") }), clock + 6.0);
                 return;
             }
         };
@@ -259,18 +260,18 @@ pub(super) fn offered(e: &Event) -> bool { can_preview() && e.live && e.best().i
 
 pub(super) fn button(s: &State, e: &Event) -> Option<El> {
     if !offered(e) { return None; }
-    let pill = |name: &str, play: bool| row().key("preview").h(30.0).px(12.0).gap(7.0).radius(15.0).items_center().cursor(Cursor::Pointer).fill(black(0.55)).hover_fill(black(0.75)).press_fill(black(0.9)).border(1.0, white(0.22))
+    let pill = |name: &str, play: bool| row().key("preview").role("button").label(name.to_owned()).h(30.0).px(12.0).gap(7.0).radius(15.0).items_center().cursor(Cursor::Pointer).fill(black(0.55)).hover_fill(black(0.75)).press_fill(black(0.9)).border(1.0, white(0.22))
         .children(play.then(|| lit_ink(icon(&icons::PLAY, 11.0).color(Color::WHITE)))).child(lit_ink(label(name, 12.0, 600.0, Color::WHITE))).stop();
     let pill = |name: &str, play: bool| lit(pill(name, play), false);
     let Some(p) = s.live.previews(e) else {
         let id = e.id.clone();
-        return Some(pill("Preview", true).on_act(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
+        return Some(pill(t!("Preview"), true).on_act(move |s: &mut State, _: &mut Tx| s.start_preview(&id)));
     };
     #[cfg(engine)]
     let playing = p.video.as_ref().is_some_and(|v| !v.loading());
     #[cfg(not(engine))]
     let playing = false;
-    Some(pill(p.note.unwrap_or(if playing { "Stop preview" } else { "Opening…" }), false).on_press(|s: &mut State, _: &mut Tx| s.live.preview = None))
+    Some(pill(p.note.unwrap_or(if playing { t!("Stop preview") } else { t!("Opening…") }), false).on_press(|s: &mut State, _: &mut Tx| s.live.preview = None))
 }
 
 /// The preview's picture, once there is one.

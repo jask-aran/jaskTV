@@ -2,6 +2,7 @@
 //! goes with the schedule; and On now, the other games and channels to go to without leaving.
 use super::whatson::mark;
 use super::*;
+use crate::{t, tf};
 
 /// How old a playing channel's programmes get before they're asked for again.
 const PROGRAMMES: f64 = 1800.0;
@@ -11,7 +12,7 @@ const BEEN: usize = 6;
 
 /// What a card of On now says of what's on, and of what was before it.
 pub(super) const PLAYING: &str = "Playing";
-const LAST: &str = "Last watched";
+pub(super) const LAST: &str = "Last watched";
 
 /// Where a row of On now goes. `Back`: to what was watched before this.
 #[derive(Clone)]
@@ -194,7 +195,7 @@ impl State {
         let mut channels: Vec<Choice> = cards.into_iter().map(|card| {
             let on = around(&card.on, g.now).0;
             Choice {
-                title: on.map_or_else(|| card.name.clone(), |x| x.2.clone()), sub: on.map(|x| format!("{}, {} left", card.name, length(x.1 - g.now))).unwrap_or_default(),
+                title: on.map_or_else(|| card.name.clone(), |x| x.2.clone()), sub: on.map(|x| tf!("live.programmeLeft", "title" => &card.name, "time" => length(x.1 - g.now))).unwrap_or_default(),
                 note: note(game.is_none() && key.is_some_and(|k| card.keys.iter().any(|x| x == k))), go: Some(Go::Channel(card.key.clone())), ..Default::default()
             }
         }).collect();
@@ -258,13 +259,13 @@ pub(super) fn on_now_over(s: &State, sheet: &Sheet, w: f32) -> El {
             .children(list.iter().map(|&i| on_now_card(s, &sheet.rows[i], i, k)));
         col().w(w).gap(8.0 * k - ring.min(8.0 * k)).child(label(name.to_string(), 14.0 * k, 700.0, Color::WHITE).pl(inset)).child(ends(cards, at(list.first()), at(list.last())))
     });
-    let games = line("Games on now", "on-now-games", &games);
-    let channels = line(if s.live.now_feed.as_ref().map_or(s.live.tv.mine, |x| x.saved) { "Your channels" } else { "On TV" }, "on-now-channels", &channels);
+    let games = line(t!("Games on now"), "on-now-games", &games);
+    let channels = line(if s.live.now_feed.as_ref().map_or(s.live.tv.mine, |x| x.saved) { t!("Your channels") } else { t!("On TV") }, "on-now-channels", &channels);
     let mut body = col().key("on-now").pin(Some(0.0), None, Some(0.0), Some(0.0)).pt(70.0 * k).pb(if tv { 27.0 } else { 22.0 }).gap(14.0 * k).gradient(black(0.0), black(0.88)).children(games).children(channels);
     // Before the first answer, or with nothing else on.
-    if sheet.rows.is_empty() { body = body.child(label(if s.live.now_pending { "Loading…" } else { "Nothing else is on." }, 15.0 * k, 500.0, white(0.85)).pl(inset).pb(10.0)); }
-    el().key("on-now-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))
-        .child(body.role("dialog").label("On now").on_press(|_: &mut State| {}).modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_streams(tx)).tv_scope())
+    if sheet.rows.is_empty() { body = body.child(label(if s.live.now_pending { t!("Loading…") } else { t!("Nothing else is on.") }, 15.0 * k, 500.0, white(0.85)).pl(inset).pb(10.0)); }
+    el().key("on-now-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_background_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))
+        .child(body.role("dialog").label(t!("On now")).on_background_press(|_: &mut State| {}).modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_streams(tx)).tv_scope())
 }
 
 /// A score as short as a card needs: of a cricket side's two innings, "217 & 143/5", the one it's in.
@@ -274,11 +275,11 @@ fn brief(score: &str) -> &str { score.rsplit(" & ").next().unwrap_or(score).trim
 /// far through that is.
 fn on_now_card(s: &State, x: &Choice, i: usize, k: f32) -> El {
     let playing = x.note == PLAYING;
-    let note = |ink: Color| label(x.note, 11.5 * k, 700.0, ink);
+    let note = |ink: Color| label(super::streams::note_text(x.note), 11.5 * k, 700.0, ink);
     let ink = if playing { c(GREEN) } else { white(0.95) };
     let logo = |logo: &Option<String>, name: &str| el().w(56.0 * k).h(38.0 * k).center().child(mark(s, logo, name, 56.0 * k, 38.0 * k, 11.0 * k));
     let game = match &x.go { Some(Go::Game(id)) => s.live.event(id), _ => None };
-    let card = row().key(format!("sheet-row-{i}")).w(292.0 * k).h(74.0 * k).px(13.0 * k).gap(12.0 * k).radius(12.0 * k).items_center().cursor(Cursor::Pointer)
+    let card = row().key(format!("sheet-row-{i}")).role("button").label(x.title.clone()).w(292.0 * k).h(74.0 * k).px(13.0 * k).gap(12.0 * k).radius(12.0 * k).items_center().cursor(Cursor::Pointer)
         .fill(if playing { c(0x1C2B24).alpha(0.95) } else { c(0x1D1D1D).alpha(0.92) }).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).border(1.5, if playing { c(GREEN) } else { white(0.1) })
         .stop().focus_fill(c(0x424242)).on_press(move |s: &mut State, tx: &mut Tx| s.pick_stream(i, tx));
     if let Some(e) = game.filter(|e| e.sides.len() == 2) {
@@ -286,7 +287,7 @@ fn on_now_card(s: &State, x: &Choice, i: usize, k: f32) -> El {
             row().w_full().gap(9.0 * k).items_center().child(crest(s, side, 24.0 * k, 24.0 * k)).child(label(side.short.clone(), 14.0 * k, 600.0, c(INK)).truncate().grow(1.0).shrink())
                 .children(side.score.as_deref().map(brief).filter(|x| !x.is_empty()).map(|x| label(x, 17.0 * k, 700.0, Color::WHITE)))
         }));
-        let state = if !x.note.is_empty() { note(ink) } else if e.live { label("Live", 11.5 * k, 700.0, c(RED_TEXT)) } else { label("", 11.5 * k, 700.0, c(DIM)) };
+        let state = if !x.note.is_empty() { note(ink) } else if e.live { label(t!("Live"), 11.5 * k, 700.0, c(RED_TEXT)) } else { label("", 11.5 * k, 700.0, c(DIM)) };
         let how = col().w(76.0 * k).gap(4.0 * k).child(state)
             .children(e.detail.clone().or_else(|| e.session.clone()).filter(|x| !x.is_empty()).map(|x| label(x, 12.0 * k, 500.0, white(0.8)).truncate()));
         return card.child(sides).child(el().w(1.0).h(40.0 * k).fill(white(0.14))).child(how);
@@ -330,7 +331,7 @@ pub(crate) fn opening(s: &State, p: &crate::Play, ring: f32, k: f32) -> Option<E
         .or_else(|| s.live.now_feed.iter().flat_map(|x| &x.cards).chain(&s.live.tv.cards).find(|x| x.keys.iter().any(|x| x == key))?.logo.clone());
     let name = p.item.subtitle.clone().unwrap_or_else(|| p.item.title.clone());
     let n = s.live.given_up.len() + 1;
-    let again = (n > 1).then(|| label(format!("Trying another stream, {n} of {}", n + s.live.spare.len()), 13.0 * k, 400.0, white(0.7)));
+    let again = (n > 1).then(|| label(tf!("live.tryingStream", "n" => n, "total" => n + s.live.spare.len()), 13.0 * k, 400.0, white(0.7)));
     let words = col().items_center().gap(8.0 * k).children(logo.is_some().then(|| mark(s, &logo, &name, 96.0 * k, 44.0 * k, 14.0 * k)))
         .child(label(name, 15.0 * k, 600.0, white(0.9)).truncate().max_w(420.0)).children(again);
     // As far under the middle as the ring reaches, whatever the words' height: they hang from there.
@@ -345,31 +346,34 @@ pub(super) fn last_words(s: &State) -> String {
     if why == crate::BROADCAST_ENDED { return why.into(); }
     if !g.given_up.iter().all(|x| x.dead) {
         let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
-        return if tried > 1 { format!("None of the {tried} streams tried would play.") }
-            else if says(&["401", "403", "405"]) { "Your provider refused this stream.".into() }
-            else if says(&["reach", "timed out"]) { "This stream couldn’t be reached.".into() }
-            else if says(&["on this device"]) { "This device can’t play this stream.".into() }
-            else { "This stream won’t play.".into() };
+        return if tried > 1 { tf!("live.nonePlay", "tried" => tried) }
+            else if says(&["401", "403", "405"]) { t!("Your provider refused this stream.").into() }
+            else if says(&["reach", "timed out"]) { t!("This stream couldn’t be reached.").into() }
+            else if says(&["on this device"]) { t!("This device can’t play this stream.").into() }
+            else { t!("This stream won’t play.").into() };
     }
-    if tried == 1 && s.play.as_ref().is_some_and(|p| p.nothing == "gone") { return "This stream is no longer in your playlist.".into(); }
-    let several = |what: &str| format!("None of the {tried} streams tried has {what} on right now.");
+    if tried == 1 && s.play.as_ref().is_some_and(|p| p.nothing == "gone") { return t!("This stream is no longer in your playlist.").into(); }
+    let several = |what: &str| tf!("live.noneHas", "tried" => tried, "what" => what);
     let Some(e) = s.playing_game() else {
         let channel = g.offer.as_ref().is_some_and(|o| o.channel.is_some());
         return match (tried > 1, channel) {
-            (true, _) => several("anything"),
-            (_, true) => "This channel has nothing on right now.".into(),
-            _ => "Nothing is on this stream right now.".into(),
+            (true, _) => several(t!("anything")),
+            (_, true) => t!("This channel has nothing on right now.").into(),
+            _ => t!("Nothing is on this stream right now.").into(),
         };
     };
-    let found = if tried > 1 { several("this game") } else { "This game’s stream has nothing on it right now.".into() };
+    let found = if tried > 1 { several(t!("this game")) } else { t!("This game’s stream has nothing on it right now.").into() };
     let (now, day) = (now(), day_of(e.start));
     let timed = !e.untimed && !e.all_day;
-    let when: String = if e.done { " The game is over.".into() }
-        else if timed && e.start > now { format!(" The game begins {}at {}.", if day == day_of(now) { String::new() } else { format!("on {} ", weekday(day)) }, clock(e.start)) }
+    let when: String = if e.done { t!("The game is over.").into() }
+        else if timed && e.start > now {
+            if day == day_of(now) { tf!("live.gameBeginsAt", "time" => clock(e.start)) }
+            else { tf!("live.gameBeginsOnAt", "weekday" => weekday(day), "time" => clock(e.start)) }
+        }
         // A Test's later days began at a time nobody gave.
-        else if timed && e.live && day == day_of(now) { format!(" The game began at {}.", clock(e.start)) }
+        else if timed && e.live && day == day_of(now) { tf!("live.gameBeganAt", "time" => clock(e.start)) }
         else { String::new() };
-    found + &when
+    if when.is_empty() { found } else { tf!("live.foundPlus", "found" => found, "note" => when) }
 }
 
 /// Whether there is a stream of what's playing that hasn't been tried.
@@ -389,13 +393,13 @@ pub(super) fn way_out(s: &State) -> &'static str {
 /// else it is shown.
 pub(crate) fn ways_out(s: &State) -> Vec<El> {
     if s.live_key().is_none() { return vec![]; }
-    let button = |key: &str, name: &str| el().key(key.to_string()).h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv().child(label(name.to_string(), 14.0, 600.0, Color::WHITE));
+    let button = |key: &str, name: &str| el().key(key.to_string()).role("button").label(name.to_string()).h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv().child(label(name.to_string(), 14.0, 600.0, Color::WHITE));
     let mut out = Vec::new();
     // Not a list with only this one in it.
     let one = s.live.gave_out && s.live.given_up.len() < 2 && !untried(s);
-    if s.can_choose_stream() && !one { out.push(button("error-streams", "Other streams").on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("error-streams", tx))); }
-    out.push(button("error-on-now", "On now").on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("error-on-now", tx)));
-    if let Some(id) = s.playing_game().map(|e| e.id.clone()) { out.push(button("error-game", "About the game").on_press(move |s: &mut State, tx: &mut Tx| s.leave_for_game(&id, tx))); }
+    if s.can_choose_stream() && !one { out.push(button("error-streams", t!("Other streams")).on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("error-streams", tx))); }
+    out.push(button("error-on-now", t!("On now")).on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("error-on-now", tx)));
+    if let Some(id) = s.playing_game().map(|e| e.id.clone()) { out.push(button("error-game", t!("About the game")).on_press(move |s: &mut State, tx: &mut Tx| s.leave_for_game(&id, tx))); }
     out
 }
 
@@ -405,7 +409,7 @@ pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
     if s.playing_game().is_some() { return None; }
     let card = s.playing_channel()?;
     let (on, next) = around(&card.on, now());
-    let after = |out: El| match next { Some(n) => out.child(label(format!("Next: {}, {}", n.2, clock(n.0)), 13.0 * k, 400.0, white(0.75)).truncate()), None => out };
+    let after = |out: El| match next { Some(n) => out.child(label(tf!("live.nextProgramme", "title" => &n.2, "time" => clock(n.0)), 13.0 * k, 400.0, white(0.75)).wrap().min_w(0.0)), None => out };
     if let Some(r) = recording(s) { return Some(after(col().key("player-programme").w(w).gap(4.0 * k).child(recorded_bar(s, &r, w, k)))); }
     let x = on?;
     let time = |t: i64| label(clock(t), 12.5 * k, 500.0, white(0.75));
@@ -461,7 +465,7 @@ fn recorded_bar(s: &State, r: &Recorded, w: f32, k: f32) -> El {
         bar = bar.children(part(r.to, white(0.16))).children(part(live, white(0.36))).children(part(shown, Color::WHITE));
     }
     let tip = s.play.as_ref().and_then(|p| p.hover_at).map(|f| from + (f64::from(f) * long as f64) as i64).filter(|t| *t <= live).map(|t| {
-        let what = r.on.iter().find(|p| p.0 <= t && p.1 > t).map(|p| format!("{}  ·  {}", clock(t), p.2)).unwrap_or_else(|| clock(t));
+        let what = r.on.iter().find(|p| p.0 <= t && p.1 > t).map(|p| tf!("live.programmeTip", "time" => clock(t), "title" => &p.2)).unwrap_or_else(|| clock(t));
         let wide = 260.0f32.min(w);
         el().pin(Some((x(t) - wide / 2.0).clamp(0.0, w - wide)), Some(-22.0), None, None).size(wide, 22.0).center().child(label(what, 12.5, 600.0, Color::WHITE).truncate())
     });
@@ -495,7 +499,7 @@ fn recorded_bar(s: &State, r: &Recorded, w: f32, k: f32) -> El {
 pub(crate) fn from_start(s: &State, size: f32, h: f32) -> Option<El> {
     let start = recording(s)?.on.last().filter(|x| x.1 > now())?.0;
     Some(row().key("player-start").h(h).px(12.0).radius(h / 2.0).items_center().fill(white(0.16)).hover_fill(white(0.28)).cursor(Cursor::Pointer).tv()
-        .on_act(move |s: &mut State| s.go_in_programme(start)).child(label("From the start", size, 600.0, white(0.95))))
+        .role("button").label(t!("From the start")).on_act(move |s: &mut State| s.go_in_programme(start)).child(label(t!("From the start"), size, 600.0, white(0.95))))
 }
 
 /// When, in the last `seconds`, a programme began on the channel that's playing: seconds ago.

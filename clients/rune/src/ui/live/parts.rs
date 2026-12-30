@@ -2,6 +2,7 @@
 //! the four kinds of screen it's drawn on.
 use super::feed::*;
 use super::*;
+use crate::{t, tf};
 use rune::Spring;
 
 pub(super) const RED: u32 = 0xE5484D;
@@ -110,10 +111,10 @@ pub(crate) fn header_tabs(s: &State) -> bool {
 /// Sport, TV and Guide, as words. The one that's open is white with a line under it (a phone's has no line), and pressing
 /// it goes back to the top. `px`: each one's padding.
 pub(crate) fn tabs(s: &State, size: f32, px: f32, h: f32) -> El {
-    row().key("live-tabs").items_center().children([("Sport", View::Sport), ("TV", View::Tv), ("Guide", View::Guide)].into_iter().enumerate().map(|(i, (name, v))| {
+    row().key("live-tabs").items_center().children([(t!("Sport"), View::Sport), (t!("TV"), View::Tv), (t!("Guide"), View::Guide)].into_iter().enumerate().map(|(i, (name, v))| {
         let on = s.live.tab() == v;
         let words = label(name, size, 650.0, c(if on { INK } else { 0xB0ACA7 }));
-        let e = el().key(format!("live-tab-{i}")).h(h).px(px).center().cursor(Cursor::Pointer).hover_group().child(if on_tv() { lit_ink(words) } else { words.group_color(c(INK)) })
+        let e = el().key(format!("live-tab-{i}")).role("tab").label(name).checked(on).h(h).px(px).center().cursor(Cursor::Pointer).hover_group().child(if on_tv() { lit_ink(words) } else { words.group_color(c(INK)) })
             .children((on && !compact()).then(|| el().pin(Some(px), None, Some(px), Some(if on_tv() { 0.0 } else { 5.0 })).h(2.0).radius(1.0).fill(c(INK)).inert()));
         let e = if on_tv() { lit(e.radius(h / 2.0), false) } else { e.radius(10.0) };
         e.stop().on_choose(move |s: &mut State, tx: &mut Tx| s.live_view(v.clone(), tx))
@@ -130,23 +131,23 @@ pub(super) fn tall(plain: f32) -> f32 { if compact() { plain.max(TOUCH) } else {
 /// A filter chip: white when it's the one chosen.
 pub(super) fn pick(key: String, name: &str, on: bool) -> El {
     let h = tall(38.0);
-    lit(el().key(key).h(h).px(15.0).radius(h / 2.0).center().cursor(Cursor::Pointer)
+    lit(el().key(key).role("button").label(name).checked(on).h(h).px(15.0).radius(h / 2.0).center().cursor(Cursor::Pointer)
         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) }).press_fill(if on { white(0.82) } else { white(0.26) })
-        .child(lit_ink(label(name, 14.0, 600.0, on_ink(on)))), on)
+        .child(lit_ink(label(name.to_string(), 14.0, 600.0, on_ink(on)))), on)
 }
 
 /// [`pick`] with an arrow after its name, or alone.
 pub(super) fn pick_with(key: String, name: &str, arrow: &'static rune::Icon) -> El {
     let h = tall(38.0);
-    lit(row().key(key).h(h).px(if name.is_empty() { (h - 15.0) / 2.0 } else { 15.0 }).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
+    lit(row().key(key).role("button").label(name).h(h).px(if name.is_empty() { (h - 15.0) / 2.0 } else { 15.0 }).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
         .fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26))
-        .children((!name.is_empty()).then(|| lit_ink(label(name, 14.0, 600.0, c(INK)).truncate().shrink())))
+        .children((!name.is_empty()).then(|| lit_ink(label(name.to_string(), 14.0, 600.0, c(INK)).wrap().shrink())))
         .child(lit_ink(icon(arrow, 15.0).color(c(INK)))), false)
 }
 
 /// A quiet filter: nothing round it until it's the one chosen.
 pub(super) fn quiet_pick(key: String, on: bool, h: f32, px: f32, inside: Vec<El>) -> El {
-    lit(row().key(key).h(h).min_w(h).px(px).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
+    lit(row().key(key).role("button").checked(on).h(h).min_w(h).px(px).gap(8.0).radius(h / 2.0).items_center().justify_center().cursor(Cursor::Pointer)
         .fill(if on { white(0.18) } else { white(0.0) }).hover_fill(if on { white(0.22) } else { white(0.12) }).press_fill(white(0.26)).children(inside), on)
 }
 
@@ -157,7 +158,7 @@ pub(super) fn pick_sport(s: &State, info: &SportInfo, on: bool, busy: bool, h: f
     let named = picture.is_none();
     let words = named.then(|| lit_ink(label(info.label.clone(), 14.0, 600.0, c(if busy || on { INK } else { DIM }))));
     quiet_pick(format!("sport-{}", info.key), on, h, if named { 11.0 } else { 5.0 }, picture.into_iter().chain(words).collect()).label(info.label.clone())
-        .help(if on_tv() || compact() { String::new() } else if busy { info.label.clone() } else { format!("{}: nothing this week", info.label) })
+        .help(if on_tv() || compact() { String::new() } else if busy { info.label.clone() } else { tf!("live.sportNothingWeek", "sport" => &info.label) })
 }
 
 /// A row of chips: one line that swipes on a phone, wrapping where there's room.
@@ -174,8 +175,8 @@ pub(super) fn blank(p: Page, words: &str) -> El {
 
 pub(super) fn heading(title: &str, sub: Option<String>) -> El {
     let size = 19.0;
-    let mut r = row().gap(12.0).items_center().child(label(title, size, 700.0, c(INK)));
-    if let Some(sub) = sub { r = r.child(label(sub, 14.0, 400.0, c(DIM)).truncate().shrink()); }
+    let mut r = row().gap(12.0).items_center().child(label(title.to_string(), size, 700.0, c(INK)).wrap().min_w(0.0));
+    if let Some(sub) = sub { r = r.child(label(sub, 14.0, 400.0, c(DIM)).wrap().min_w(0.0).shrink()); }
     r
 }
 
@@ -183,8 +184,9 @@ pub(super) fn subheading(title: &str) -> El { label(title, 13.0, 500.0, white(0.
 
 /// What opens the rest of a list, beside its heading.
 pub(super) fn see_all(key: String, n: usize) -> El {
-    lit(el().key(format!("{key}-all")).h(tall(30.0)).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
-        .child(lit_ink(label(format!("See all {n}"), 14.0, 400.0, c(DIM)))), false)
+    let words = tf!("live.seeAll", "n" => n);
+    lit(el().key(format!("{key}-all")).role("button").label(words.clone()).h(tall(30.0)).px(8.0).radius(15.0).center().hover_fill(white(0.1)).press_fill(white(0.2)).cursor(Cursor::Pointer)
+        .child(lit_ink(label(words, 14.0, 400.0, c(DIM)).wrap().shrink())), false)
 }
 
 /// `url` for a picture drawn `size` points at its longest: a small one decoded to about that (`net::small`).
@@ -302,7 +304,7 @@ pub(super) fn dot(rgb: u32, size: f32) -> El { el().size(size, size).radius(size
 pub(super) fn tag(name: &str, fill: u32, ink: Color) -> El {
     el().h(23.0).px(10.0).radius(12.0).center().fill(c(fill)).child(label(name, 12.0, 700.0, ink))
 }
-pub(super) fn close_tag() -> El { tag("Close game", AMBER, Color::BLACK) }
+pub(super) fn close_tag() -> El { tag(t!("Close game"), AMBER, Color::BLACK) }
 
 pub(super) fn bar(f: f32, h: f32) -> El {
     let f = f.clamp(0.0, 1.0);
@@ -326,9 +328,10 @@ pub(super) fn line(l: Line) -> El { line_with(l, None) }
 pub(super) fn line_with(l: Line, lead: Option<El>) -> El {
     let (ink, dim) = if l.first { (Color::BLACK, black(0.62)) } else { (c(INK), c(DIM)) };
     // Smaller on a TV, as all its words are.
+    let named = if l.sub.is_empty() { l.title.clone() } else { format!("{}, {}", l.title, l.sub) };
     let mut words = col().grow(1.0).shrink().gap(3.0).child(label(l.title, 15.0, 600.0, ink).wrap().max_lines(2));
     if !l.sub.is_empty() { words = words.child(label(l.sub, 13.0, 400.0, dim).wrap().max_lines(2)); }
-    let mut r = row().key(l.key).w_full().min_h(58.0).py(9.0).px(16.0).gap(14.0).radius(11.0).items_center()
+    let mut r = row().key(l.key).role("button").label(named).w_full().min_h(58.0).py(9.0).px(16.0).gap(14.0).radius(11.0).items_center()
         .fill(if l.first { c(PAPER) } else { c(ROW_FILL) }).hover_fill(if l.first { Color::WHITE } else { c(0x303030) }).press_fill(if l.first { c(0xD9D6D1) } else { c(0x3A3A3A) }).cursor(Cursor::Pointer);
     let have = lead.is_some();
     if let Some(x) = lead { r = r.child(x); }
@@ -358,7 +361,7 @@ fn growth() -> f32 { 1.03 }
 pub(super) fn to_today(s: &State, h: f32) -> Option<El> {
     let g = &s.live;
     if match g.span { Span::Week => g.week, Span::Month => g.month, Span::Season => g.season_back } == 0 { return None; }
-    Some(el().key("to-today").h(h).px(14.0).radius(h / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).cursor(Cursor::Pointer).child(label("Today", 13.5, 600.0, Color::WHITE)).stop()
+    Some(el().key("to-today").role("button").label(t!("Today")).h(h).px(14.0).radius(h / 2.0).center().fill(white(0.08)).hover_fill(white(0.16)).press_fill(white(0.24)).cursor(Cursor::Pointer).child(label(t!("Today"), 13.5, 600.0, Color::WHITE)).stop()
         .on_press(|s: &mut State, tx: &mut Tx| {
             let g = &mut s.live;
             (g.week, g.month, g.season_back) = (0, 0, 0);
@@ -392,7 +395,7 @@ pub(super) fn grows(e: El) -> El { e.press_scale(0.98).hover_group().hover_motio
 /// A round button, dark over a picture and lighter on the page.
 pub(super) fn back_button(over: bool) -> El {
     let (fill, hover, press) = if over { (black(0.5), black(0.7), black(0.8)) } else { (white(0.1), white(0.18), white(0.26)) };
-    el().key("live-back").size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help("Back")
+    el().key("live-back").role("button").label(t!("Back")).size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help(t!("Back"))
         .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })
 }
 

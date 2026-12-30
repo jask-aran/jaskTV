@@ -2,13 +2,14 @@
 //! week ahead comes from the main answer, which knows the ways to watch; the rest of the month is only the schedule.
 use super::sport::{game_tile, remote_line, remote_row};
 use super::*;
+use crate::{t, tf};
 
 /// Months before and after this one the schedule is worth showing for.
 const MONTHS: std::ops::RangeInclusive<i64> = -12..=11;
 
 /// What a month not here yet says for itself.
 pub(super) fn load_note(held: Option<&(f64, Option<Vec<Event>>)>) -> Option<&'static str> {
-    match held { Some((_, Some(_))) => None, Some((at, None)) if *at > 0.0 => Some("Couldn’t load the schedule. Retrying…"), _ => Some("Loading the schedule…") }
+    match held { Some((_, Some(_))) => None, Some((at, None)) if *at > 0.0 => Some(t!("Couldn’t load the schedule. Retrying…")), _ => Some(t!("Loading the schedule…")) }
 }
 
 impl Guide {
@@ -30,7 +31,7 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let (next, name) = (month_first(today, g.month + 1), month_name(first).0);
     let turn = |key: &'static str, by: i64, face: &'static rune::Icon| {
         let can = MONTHS.contains(&(g.month + by));
-        el().key(key).size(tall(38.0), tall(38.0)).radius(tall(38.0) / 2.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
+        el().key(key).role("button").label(if by < 0 { t!("live.monthBefore") } else { t!("live.monthAfter") }).size(tall(38.0), tall(38.0)).radius(tall(38.0) / 2.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).child(icon(face, 17.0).color(Color::WHITE))
             .stop().on_choose(move |s: &mut State, tx: &mut Tx| if can { s.live.month += by; s.live.month_day = None; tx.instant(); })
     };
     let head = row().w(p.width).gap(8.0).items_center().child(label(name, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK))).child(el().grow(1.0)).children(to_today(s, tall(38.0)))
@@ -38,7 +39,7 @@ pub(super) fn month_page(s: &State, p: Page) -> El {
     let note = load_note(g.months.get(&first));
     let mut page = col().key(format!("month-page-{first}")).w(p.width).gap(12.0).children(p.phone().then(|| super::sport::phone_spans(s, p))).child(head);
     let day_w = (p.width / 7.0).floor();
-    let names = row().w(p.width).children((0..7).map(|n| { let d = weekday(n - 3); el().w(day_w).px(if p.phone() { 0.0 } else { 10.0 }).child(label(if p.phone() { &d[..1] } else { &d[..3] }, 13.0, 600.0, c(DIM)).w_full().align(if p.phone() { Align::Center } else { Align::Start })) }));
+    let names = row().w(p.width).children((0..7).map(|n| { let d = weekday(n - 3); let short = weekday_short(n - 3); let one = d.chars().next().map_or("", |c| &d[..c.len_utf8()]); el().w(day_w).px(if p.phone() { 0.0 } else { 10.0 }).child(label(if p.phone() { one } else { short }, 13.0, 600.0, c(DIM)).w_full().align(if p.phone() { Align::Center } else { Align::Start })) }));
     let mut grid = col().w(p.width).child(names.pb(8.0));
     let start = first - (first + 3).rem_euclid(7);
     let open = g.month_day.filter(|d| (first..next).contains(d));
@@ -64,7 +65,7 @@ fn cell(s: &State, p: Page, first: i64, day: i64, w: f32, open: bool) -> El {
     let (today, phone) = (g.today(), p.phone());
     let all = g.month_on(first, day);
     let number = el().size(26.0, 26.0).radius(13.0).center().fill(if day == today { c(PAPER) } else { white(0.0) }).child(label(date_number(day).to_string(), 14.0, 600.0, if day == today { Color::BLACK } else if all.is_empty() { c(DIM) } else { c(INK) }));
-    let mut b = col().key(format!("month-{day}")).w(w).radius(10.0).cursor(Cursor::Pointer);
+    let mut b = col().key(format!("month-{day}")).role("button").label(tf!("live.dayDate", "day" => weekday(day), "date" => date_long(day))).w(w).radius(10.0).cursor(Cursor::Pointer);
     b = if open { b.fill(c(0x2E2E2E)) } else { b.hover_fill(white(0.07)).press_fill(white(0.14)) };
     // This month's days that are over; one gone back to is all over.
     if day < today && g.month == 0 { b = b.opacity(0.5); }
@@ -89,17 +90,17 @@ fn cell(s: &State, p: Page, first: i64, day: i64, w: f32, open: bool) -> El {
             } else { label(short(e, info), 12.0, 600.0, c(INK)).truncate().max_w(room) }).collect();
             let mut faces = faces.into_iter().peekable();
             while faces.peek().is_some() { b = b.child(row().gap(10.0).children(faces.by_ref().take(if two { across } else { 1 }))); }
-            if games.len() > most { b = b.child(label(format!("{} more", games.len() - most), 12.0, 400.0, c(DIM))); }
+            if games.len() > most { b = b.child(label(tf!("live.moreCount", "n" => games.len() - most), 12.0, 400.0, c(DIM))); }
         } else {
             for (info, games) in by_sport.iter().take(4) {
                 // A followed team's game is named by its badges.
-                let words = match games.as_slice() { [e] => short(e, info), all => plural(all.len(), if info.meeting { "session" } else if all.iter().all(|e| e.sides.len() == 2) { "game" } else { "event" }) };
+                let words = match games.as_slice() { [e] => short(e, info), all => plural(all.len(), if info.meeting { Count::Session } else if all.iter().all(|e| e.sides.len() == 2) { Count::Game } else { Count::Event }) };
                 let mine = games.iter().find(|e| g.mine(e) && e.sides.len() == 2);
                 let mut r = row().w_full().h(20.0).gap(7.0).items_center().child(image(s, info.logo.as_deref(), 24.0, 16.0));
                 r = match mine { Some(e) => r.children(e.sides.iter().map(|x| crest(s, x, 20.0, 18.0))).children((games.len() > 1).then(|| label(format!("+{}", games.len() - 1), 12.0, 400.0, c(DIM)))), None => r.child(label(words, 12.0, 500.0, c(INK)).truncate().shrink()) };
                 b = b.child(r);
             }
-            if by_sport.len() > 4 { b = b.child(label(format!("{} more", by_sport.len() - 4), 12.0, 400.0, c(DIM))); }
+            if by_sport.len() > 4 { b = b.child(label(tf!("live.moreCount", "n" => by_sport.len() - 4), 12.0, 400.0, c(DIM))); }
         }
     }
     let any = !all.is_empty();
@@ -132,7 +133,7 @@ fn day_panel(s: &State, p: Page, first: i64, day: i64) -> El {
         if games.len() > most {
             remote_row(s, format!("more-{more}"), vec![format!("more-{more}")], None, None);
             let next = format!("game-{}", games[most].id);
-            out = out.child(row().child(pick(format!("more-{more}"), &format!("{} more", games.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &more, &next))));
+            out = out.child(row().child(pick(format!("more-{more}"), &tf!("live.moreCount", "n" => games.len() - most), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &more, &next))));
         }
     }
     out

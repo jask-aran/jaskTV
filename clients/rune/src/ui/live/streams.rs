@@ -2,6 +2,7 @@
 //! it was the last time it played here. Opened with "All 12 streams", by holding a way to watch (OK, a finger or a right
 //! click), and by the player's Streams button. The menu a held programme opens is here too.
 use super::*;
+use crate::{t, tf};
 use crate::{TvContextAction, TvFocusContext};
 use std::rc::Rc;
 
@@ -39,7 +40,7 @@ pub(super) struct Sheet { offer: Offer, pub rows: Vec<Choice>, over: bool }
 
 impl Sheet {
     /// The player's list of what else is on.
-    pub(super) fn on_now(rows: Vec<Choice>) -> Sheet { Sheet { offer: Offer { title: "On now".into(), ..Default::default() }, rows, over: true } }
+    pub(super) fn on_now(rows: Vec<Choice>) -> Sheet { Sheet { offer: Offer { title: t!("On now").into(), ..Default::default() }, rows, over: true } }
     pub(super) fn is_on_now(&self) -> bool { self.over && self.offer.ways.is_empty() }
     /// The player went on from one stream to another by itself while this was open.
     pub(super) fn moved(&mut self, from: &str, to: &str) {
@@ -64,15 +65,23 @@ pub(super) fn about_stream(x: &Stream) -> Vec<String> {
     out.extend(x.version.clone().or(Some(country(&x.region).to_string())).filter(|r| !r.is_empty()));
     out.extend(x.service.clone());
     if let Some(s) = &x.seen {
-        if s.kbps >= 100 { out.push(format!("{:.1} Mb/s", s.kbps as f32 / 1000.0)); }
+        if s.kbps >= 100 { out.push(tf!("live.megabits", "rate" => format!("{:.1}", s.kbps as f32 / 1000.0))); }
         // Its name promised more than it was.
-        if let Some(q) = super::super::quality(x.quality).filter(|q| matches!(*q, "4K" | "8K") && !s.badge.is_empty() && !s.badge.starts_with(*q)) { out.push(format!("named {q}")); }
+        if let Some(q) = super::super::quality(x.quality).filter(|q| matches!(*q, "4K" | "8K") && !s.badge.is_empty() && !s.badge.starts_with(*q)) { out.push(tf!("live.namedQuality", "quality" => q)); }
     }
     out
 }
 
-const FAILED: &str = "Didn’t open last time";
+pub(super) const FAILED: &str = "Didn’t open last time";
 pub(super) fn trouble(x: &Stream) -> &'static str { if x.seen.as_ref().is_some_and(|s| !s.ok) { FAILED } else { "" } }
+/// A stream's state as people read it. The stored note stays a stable key so comparisons and tests don't follow the locale.
+pub(super) fn note_text(note: &str) -> String {
+    if note.is_empty() { String::new() }
+    else if note == player::PLAYING { t!("Playing").into() }
+    else if note == player::LAST { t!("Last watched").into() }
+    else if note == FAILED { t!("Didn’t open last time").into() }
+    else { note.into() }
+}
 
 /// The other streams of the channel that `key` is one of, those that had trouble last time last. Only its own country's: a
 /// channel of the same name elsewhere has something else on.
@@ -115,15 +124,15 @@ impl Offer {
     fn rows(&self, known: &[Stream], playing: Option<&str>) -> Vec<Choice> {
         let mut out = Vec::new();
         if let Some((name, keys)) = self.ways.first().filter(|w| w.1.len() > 1) {
-            out.push(Choice { title: "Best stream that works".into(), sub: name.clone(), keys: keys.clone(), on: name.clone(), ..Default::default() });
+            out.push(Choice { title: t!("Best stream that works").into(), sub: name.clone(), keys: keys.clone(), on: name.clone(), ..Default::default() });
         }
         let row = |way: &str, key: &str, x: Option<&Stream>, n: usize| {
             let mut words = x.map(about_stream).unwrap_or_default();
             // A channel's own streams are told apart by where they're from; a game's by the channel, or by what the
             // provider named the stream for it.
             let named = x.and_then(|x| x.name.clone()).filter(|n| !n.is_empty());
-            let title = if self.channel.is_none() { named.unwrap_or_else(|| way.to_string()) } else if words.is_empty() { format!("Stream {n}") } else { words.remove(0) };
-            let note = if playing == Some(key) { "Playing" } else { x.map_or("", trouble) };
+            let title = if self.channel.is_none() { named.unwrap_or_else(|| way.to_string()) } else if words.is_empty() { tf!("live.streamNumber", "n" => n) } else { words.remove(0) };
+            let note = if playing == Some(key) { player::PLAYING } else { x.map_or("", trouble) };
             Choice { sharp: x.map(sharp).unwrap_or_default(), title, sub: words.join(", "), note, keys: vec![key.to_string()], on: way.to_string(), go: None }
         };
         if self.channel.is_some() && !known.is_empty() {
@@ -333,24 +342,24 @@ pub(crate) fn sheet(s: &State, w: f32, h: f32) -> Option<El> {
             Some(x) => el().w_full().h(tall).px(5.0).pt(5.0).child(choice(x, i, k)),
             None => el().h(tall),
         });
-    let body = col().key("live-sheet").w(wide).padding(15.0 * k).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
+    let body = col().key("live-sheet").role("dialog").label(sheet.offer.title.clone()).w(wide).padding(15.0 * k).gap(9.0).radius(20.0).fill(c(0x1B1B1B)).border(1.0, white(0.14))
         .child(row().px(5.0).pt(3.0).items_center().gap(12.0).child(label(sheet.offer.title.clone(), 18.0 * k, 700.0, c(INK)).truncate().grow(1.0).shrink())
-            .child(pick("sheet-close".into(), "Close", false).stop().on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))))
+            .child(pick("sheet-close".into(), t!("Close"), false).stop().on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx))))
         .child(col().key("sheet-list").w_full().h((count as f32 * tall + 5.0).min(h - 150.0).max(tall)).scroll(ScrollSpec::default()).child(list));
     Some(el().key("live-sheet-shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.6)).center()
-        .on_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx)).child(body.on_press(|_: &mut State| {})
+        .on_background_press(|s: &mut State, tx: &mut Tx| s.close_streams(tx)).child(body.on_background_press(|_: &mut State| {})
             .modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_streams(tx)).tv_scope()))
 }
 
 /// A stream: how sharp it is, whose it is, and what there is to say about it.
 fn choice(x: &Choice, i: usize, k: f32) -> El {
-    let mut words = col().grow(1.0).shrink().gap(2.0).child(lit_ink(label(x.title.clone(), 15.0 * k, 600.0, c(INK)).truncate()));
-    if !x.sub.is_empty() { words = words.child(lit_ink(label(x.sub.clone(), 13.0 * k, 400.0, c(DIM)).truncate())); }
+    let mut words = col().grow(1.0).shrink().gap(2.0).child(lit_ink(label(x.title.clone(), 15.0 * k, 600.0, c(INK)).wrap().min_w(0.0)));
+    if !x.sub.is_empty() { words = words.child(lit_ink(label(x.sub.clone(), 13.0 * k, 400.0, c(DIM)).wrap().min_w(0.0))); }
     let lead = el().w(62.0 * k);
     let lead = if x.sharp.is_empty() { lead.child(lit_ink(icon(&icons::PLAY, 15.0 * k).color(c(INK)))) } else { lead.child(lit_ink(label(x.sharp.clone(), 14.0 * k, 700.0, c(INK)).truncate())) };
-    let mut r = lit(row().key(format!("sheet-row-{i}")).w_full().h(56.0 * k).px(14.0 * k).gap(12.0 * k).radius(11.0).items_center().cursor(Cursor::Pointer)
+    let mut r = lit(row().key(format!("sheet-row-{i}")).role("button").label(x.title.clone()).w_full().h(56.0 * k).px(14.0 * k).gap(12.0 * k).radius(11.0).items_center().cursor(Cursor::Pointer)
         .fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)), false).child(lead).child(words);
-    if !x.note.is_empty() { r = r.child(lit_ink(label(x.note, 12.5 * k, 600.0, c(if x.note == "Playing" { GREEN } else { DIM })))); }
+    if !x.note.is_empty() { r = r.child(lit_ink(label(note_text(x.note), 12.5 * k, 600.0, c(if x.note == player::PLAYING { GREEN } else { DIM })).wrap().min_w(0.0))); }
     r.stop().on_press(move |s: &mut State, tx: &mut Tx| s.pick_stream(i, tx))
 }
 
