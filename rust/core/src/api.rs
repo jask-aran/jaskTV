@@ -45,6 +45,8 @@ mod find;
 mod jellyfin;
 mod import;
 mod media_servers;
+mod introdb;
+mod mdblist;
 mod live;
 mod live_look;
 mod live_made;

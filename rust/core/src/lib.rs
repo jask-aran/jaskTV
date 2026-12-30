@@ -25,6 +25,7 @@ pub use images::Priority;
 mod jobs;
 mod library;
 mod media;
+mod integrations;
 mod multiview;
 #[allow(dead_code)]
 pub mod recordings;
