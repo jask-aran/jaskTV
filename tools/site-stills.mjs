@@ -35,8 +35,11 @@ try {
     // The whole screen by itself, with nothing of the page over it.
     const box = JSON.parse(await ev(`(() => { const c = document.querySelector("#hero-${device}"), s = c.parentElement; document.querySelector("#only")?.remove(); document.head.insertAdjacentHTML("beforeend", '<style id="only">.lights, .cursor, .finger, .phone .bar, .phone::before, .phone::after, .say, .pad { display: none !important; } #' + c.closest("section, .hero").id + ' .tile { overflow: visible !important; } .screen:has(#hero-${device}) { position: fixed !important; inset: 20px auto auto 20px !important; z-index: 99; border-radius: 0 !important; }</style>'); for (let e = s.parentElement; e; e = e.parentElement) { e.style.overflow = "visible"; e.style.zIndex = e === s.closest(".tile") ? 9 : ""; } const r = c.getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, width: r.width, height: r.height }); })()`));
     await sleep(900);
-    const { data } = await send("Page.captureScreenshot", { format: "webp", quality: 80, clip: { ...box, scale: 1 }, captureBeyondViewport: true });
+    const shot = () => send("Page.captureScreenshot", { format: "webp", quality: 80, clip: { ...box, scale: 1 }, captureBeyondViewport: true });
+    // A page of posters is far bigger than this: a black one hasn't been drawn yet, and never goes on the site.
+    let { data } = await shot(); for (let i = 0; i < 12 && data.length < 14000; i++) { await sleep(1500); ({ data } = await shot()); }
+    if (data.length < 14000) { console.error(`${device}: nothing was drawn, so its old picture stays`); process.exitCode = 1; continue; }
     await writeFile(`${site}devices/first-${device}.webp`, Buffer.from(data, "base64"));
     console.log(device, Math.round(box.width), "x", Math.round(box.height), Math.round(data.length * 0.75 / 1024) + " KB");
   }
-} finally { await Promise.race([send?.("Browser.close"), sleep(1500)]); chrome.kill(); server.close(); process.exit(); }
+} finally { await Promise.race([send?.("Browser.close"), sleep(1500)]); chrome.kill(); server.close(); process.exit(process.exitCode); }
