@@ -1,6 +1,7 @@
 // The website's words in its five languages, from clients/rune/i18n/web/ (the same table as the app). The page follows
 // navigator.languages until someone picks a language; the menu can always switch to English. Film, channel and people names
 // in demo/data.js, titles.js and games.js are content, not chrome, and stay as they are.
+import { controlActivatesNatively } from "./keys.js";
 
 export const LOCALES = [
   { id: "en", tag: "en", label: "English" },
@@ -9,6 +10,17 @@ export const LOCALES = [
   { id: "de", tag: "de", label: "Deutsch" },
   { id: "pt-BR", tag: "pt-BR", label: "Português (Brasil)" },
 ];
+
+/** The TV remote's buttons, named as their message keys, and the key each sends to the app. */
+export const REMOTE_KEYS = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight", OK: "Enter", Back: "Escape", Menu: "ContextMenu" };
+/** The three buttons of a Mac window, in order; their names are their message keys. */
+export const WINDOW_BUTTONS = ["Close", "Minimise", "Full screen"];
+
+/** Whether a key event is the page's own rather than the taken-over app's: fields keep arrows and letters, native controls
+ *  keep Enter and Space, and the browser's shortcuts and Tab are never taken. */
+export function keyStaysOnPage(e) {
+  return e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || !!e.target?.closest?.("input, textarea, select") || controlActivatesNatively(e.target, e.key);
+}
 
 export const MESSAGES = {
   "en": {
@@ -729,7 +741,7 @@ async function runTests() {
   };
 
   const every_ui_key_exists_in_all_five_locales_and_plain_english_stays_its_key = () => {
-    const used = new Set([FAILED, ...OPTIONS.map(([, key]) => key)]);
+    const used = new Set([FAILED, ...OPTIONS.map(([, key]) => key), ...Object.keys(REMOTE_KEYS), ...WINDOW_BUTTONS]);
     for (const name of ["index.html", "phone.html", "photos.html", "script.js"]) {
       const text = read(name);
       for (const match of text.matchAll(/data-i18n(?:-html|-aria-label|-title|-placeholder|-content)?="([^"]+)"/g)) used.add(match[1]);
@@ -738,6 +750,7 @@ async function runTests() {
     }
     const keys = Object.keys(MESSAGES.en);
     for (const key of used) assert(keys.includes(key), `used key missing from web/en.json: ${key}`);
+    for (const key of keys) assert(used.has(key), `web/en.json key never read by the site: ${key}`);
     for (const key of keys) {
       if (!key.startsWith("web.")) assert.equal(MESSAGES.en[key], key, `English plain key must stay letter for letter: ${key}`);
     }
@@ -749,6 +762,37 @@ async function runTests() {
         assert(table[key].length > 0, `${id}: ${key} is empty`);
       }
     }
+  };
+
+  const keys_stay_with_the_language_select_while_a_hero_canvas_is_taken_over = () => {
+    const matches = (selector, tag, attrs = {}) => selector.split(",").some((raw) => {
+      const s = raw.trim();
+      if (s === "a[href]") return tag === "a" && "href" in attrs;
+      if (s === '[role="button"]') return attrs.role === "button";
+      return s === tag;
+    });
+    const node = (tag, attrs = {}) => ({ closest: (selector) => matches(selector, tag, attrs) ? node(tag, attrs) : null });
+    const event = (target, key, more = {}) => ({ target, key, ctrlKey: false, metaKey: false, altKey: false, ...more });
+    const select = node("select");
+    assert.match(read("script.js"), /keyStaysOnPage\(/, "the page's key capture must leave field keys alone");
+    for (const key of ["ArrowDown", "ArrowUp", "a", "Enter", " "]) assert.equal(keyStaysOnPage(event(select, key)), true, `language select keeps ${key}`);
+    assert.equal(keyStaysOnPage(event(node("input"), "a")), true, "an input keeps letters");
+    assert.equal(keyStaysOnPage(event(node("textarea"), "a")), true, "a textarea keeps letters");
+    assert.equal(keyStaysOnPage(event(node("button"), "Enter")), true, "a button keeps its activation");
+    assert.equal(keyStaysOnPage(event(node("button"), "ArrowDown")), false, "arrows on a button still go to a taken canvas");
+    assert.equal(keyStaysOnPage(event(node("canvas"), "ArrowDown")), false, "a taken canvas gets the app's keys");
+    assert.equal(keyStaysOnPage(event(select, "Tab")), true, "Tab always leaves");
+    assert.equal(keyStaysOnPage(event(select, "c", { ctrlKey: true })), true, "browser shortcuts stay the browser's");
+  };
+
+  const the_failed_start_button_can_wrap_inside_a_phone_frame_in_every_locale = () => {
+    const html = read("index.html");
+    const style = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]).join("\n");
+    const rule = style.match(/\.whole\.small\s+#open\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.match(html, /<button[^>]*class="button"[^>]*id="open"[^>]*>/, "#open is the try-the-app button");
+    assert.match(rule, /white-space:\s*normal/, "#open must wrap a long translated failure message on a phone");
+    assert.match(rule, /max-width:\s*calc\(100%\s*-\s*24px\)/, "#open must stay inside the phone frame");
+    for (const { id } of LOCALES) assert.ok(t(FAILED, id), `${id} has no failed-start message`);
   };
 
   const auto_follows_navigator_languages_and_keeps_portuguese_regions_apart = () => {
@@ -869,6 +913,8 @@ async function runTests() {
   const tests = [
     ["the_static_map_matches_the_web_layer_in_every_locale", the_static_map_matches_the_web_layer_in_every_locale],
     ["every_ui_key_exists_in_all_five_locales_and_plain_english_stays_its_key", every_ui_key_exists_in_all_five_locales_and_plain_english_stays_its_key],
+    ["keys_stay_with_the_language_select_while_a_hero_canvas_is_taken_over", keys_stay_with_the_language_select_while_a_hero_canvas_is_taken_over],
+    ["the_failed_start_button_can_wrap_inside_a_phone_frame_in_every_locale", the_failed_start_button_can_wrap_inside_a_phone_frame_in_every_locale],
     ["auto_follows_navigator_languages_and_keeps_portuguese_regions_apart", auto_follows_navigator_languages_and_keeps_portuguese_regions_apart],
     ["the_english_switch_updates_marked_nodes_lang_storage_and_tells_the_script", the_english_switch_updates_marked_nodes_lang_storage_and_tells_the_script],
     ["translated_html_keeps_the_same_links_and_addresses", translated_html_keeps_the_same_links_and_addresses],

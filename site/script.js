@@ -1,8 +1,8 @@
 // Opens the page's screens and plays them. Each is a canvas drawn by the app itself (clients/rune/src/demo.rs), all by one
 // program; site/demo/data.js answers what it asks for.
 import init, * as scenes from "/site/app/app.js";
-import { controlActivatesNatively, releaseForSwitch } from "./keys.js";
-import { t } from "/site/i18n.js";
+import { releaseForSwitch } from "./keys.js";
+import { t, REMOTE_KEYS as KEYS, WINDOW_BUTTONS, keyStaysOnPage } from "/site/i18n.js";
 const { scene_do: ask, scene_find, scene_hits, scene_open, scene_take, scene_zoom } = scenes;
 
 const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)];
@@ -50,7 +50,6 @@ let chosen = null;
 let check;
 const scene_do = (id, what) => { check?.did(id, what); ask(id, what); };
 
-const KEYS = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight", OK: "Enter", Back: "Escape", Menu: "ContextMenu" };
 const sendKey = (canvas, type, name, repeat = false) => canvas.dispatchEvent(new KeyboardEvent(type, { key: KEYS[name], code: KEYS[name], repeat, bubbles: true, cancelable: true }));
 /** A TV's remote, beside it. It shows what's being pressed, and is there to press once the TV has been taken over. */
 const pads = new Map();
@@ -79,7 +78,8 @@ for (const c of $$('canvas[data-layout="tv"]')) pads.set(c, new Pad(c));
 // until the pointer is at its top edge. What's only a piece of the app has none.
 for (const c of $$('canvas[data-layout="desktop"]:not([data-part])')) {
   const bar = document.createElement("div"), leave = () => c.closest(".taken")?.querySelector(".who button").click();
-  bar.className = "lights"; bar.innerHTML = "<div>" + [["Close", "#ff5f57", "M3 3l6 6M9 3 3 9"], ["Minimise", "#febc2e", "M2.500 6h7"], ["Full screen", "#28c840", "M2.500 6h7M6 2.500v7"]].map(([name, colour, d]) => `<button type="button" tabindex="-1" data-key="${name}" style="--c:${colour}"><svg viewBox="0 0 12 12"><path d="${d}"/></svg></button>`).join("") + "</div>";
+  const lights = { Close: ["#ff5f57", "M3 3l6 6M9 3 3 9"], Minimise: ["#febc2e", "M2.500 6h7"], "Full screen": ["#28c840", "M2.500 6h7M6 2.500v7"] };
+  bar.className = "lights"; bar.innerHTML = "<div>" + WINDOW_BUTTONS.map((name) => `<button type="button" tabindex="-1" data-key="${name}" style="--c:${lights[name][0]}"><svg viewBox="0 0 12 12"><path d="${lights[name][1]}"/></svg></button>`).join("") + "</div>";
   for (const b of bar.querySelectorAll("button")) { b.dataset.i18nAriaLabel = b.dataset.key; b.ariaLabel = t(b.dataset.key); }
   const [close, minimise, full] = bar.querySelectorAll("button"); close.onclick = minimise.onclick = leave; full.onclick = () => { bar.classList.remove("peek"); scene_do(c.id, "full"); c.focus({ preventScroll: true }); };
   c.after(bar);
@@ -738,9 +738,9 @@ for (const section of $$("[data-play]")) {
 // Pressing something in the app can leave the browser's focus beside its canvas, so whatever is typed goes to the canvas.
 // Not what's typed in a field, the browser's own shortcuts, or Tab, which is the way out.
 for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
-  const name = taken && pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
+  if (!taken || !e.isTrusted || e.target === taken || keyStaysOnPage(e)) return;
+  const name = pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
   if (name) pads.get(taken).light(name, type === "keydown");
-  if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || controlActivatesNatively(e.target, e.key)) return;
   e.preventDefault(); e.stopImmediatePropagation();
   taken.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
 }, true);
