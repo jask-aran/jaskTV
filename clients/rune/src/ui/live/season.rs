@@ -839,12 +839,20 @@ fn year_page(s: &State, p: Page, page: El) -> El {
         let crowned = !hidden(s) && [g.season_back, g.season_back - 1].iter().any(|b| g.season(&key, *b).is_some_and(|x| !x.rounds.is_empty() && !x.champions.is_empty() && x.rounds.iter().any(|r| (first..last).contains(&day_of(r.end)))));
         let lane_h = if crowned { 78.0 } else { 58.0 };
         let held = [g.season_back, g.season_back - 1].into_iter().filter_map(|b| Some((b, g.season(&key, b)?)));
-        let (lane, at) = lane(s, &key, held, (first, last), w, lane_h, 24.0);
+        let (lane, at, round_stops) = lane(s, &key, held, (first, last), w, lane_h, 24.0, true);
         if let Some((r, x)) = at { over = Some((r, info, lead + x, high, lane_h)); }
-        let b = row().key(format!("lane-{key}")).w(p.width).items_center().radius(8.0).cursor(Cursor::Pointer).hover_fill(white(0.05)).press_fill(white(0.1)).label(format!("{}, its season", info.label))
-            .child(el().w(lead).h(58.0).center().child(if info.logo.is_some() { image(s, info.logo.as_deref(), 40.0, 30.0) } else { label(info.label.clone(), 12.5, 600.0, c(INK)).truncate() })).child(lane);
-        let b = if on_tv() { b.focus_ring(2.0, 0.0, Color::WHITE) } else { b };
-        lanes = lanes.child(b.stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.only = Some(key.clone()); land(tx, "season-back".into()); tx.scroll_to_y("page", 0.0); tx.instant(); })).child(rule());
+        let line = format!("lane-{key}");
+        let mut stops = vec![(line.clone(), lead / 2.0)];
+        stops.extend(round_stops.into_iter().map(|(k, x)| (k, lead + x)));
+        stops.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        remote_line(s, line.clone(), stops, Some(line.clone()));
+        let title = el().w(lead).h(58.0).center().child(if info.logo.is_some() { image(s, info.logo.as_deref(), 40.0, 30.0) } else { label(info.label.clone(), 12.5, 600.0, c(INK)).truncate() });
+        let title_key = key.clone();
+        let title = if on_tv() { title.key(line.clone()).stop().on_press(move |s: &mut State, tx: &mut Tx| open_season(s, tx, title_key.clone())) } else { title };
+        let b = row().w(p.width).items_center().radius(8.0).cursor(Cursor::Pointer).hover_fill(white(0.05)).press_fill(white(0.1)).label(format!("{}, its season", info.label)).child(title).child(lane);
+        let row_key = key.clone();
+        let b = if on_tv() { b } else { b.key(line).stop().on_press(move |s: &mut State, tx: &mut Tx| open_season(s, tx, row_key.clone())) };
+        lanes = lanes.child(b).child(rule());
         high += lane_h + 1.0;
     }
     if g.season_back == 0 {
@@ -854,12 +862,23 @@ fn year_page(s: &State, p: Page, page: El) -> El {
     page.child(lanes.children(over.map(|(r, info, x, y, h)| peek(s, r, info, p.width, x, y, h))))
 }
 
+/// Opens one sport's season page from its line in the year.
+fn open_season(s: &mut State, tx: &mut Tx, key: String) {
+    s.live.only = Some(key);
+    land(tx, "season-back".into());
+    tx.scroll_to_y("page", 0.0);
+    tx.instant();
+}
+
 /// A sport's seasons across the days between `first` and `last`: its rounds at their days, its stages as bars, and who won.
-/// With it, the round the pointer is over and where that is. `most`: the largest a circuit is drawn.
-fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>, (first, last): (i64, i64), w: f32, lane_h: f32, most: f32) -> (El, Option<(&'a Round, f32)>) {
+/// With it, the round the pointer is over and where that is, and on a TV its round stops across the line. `most`: the
+/// largest a circuit is drawn. `remote`: whether the rounds are stops on a TV (the year view's lines are; a season's track
+/// is not, as the round cards below it already are).
+fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>, (first, last): (i64, i64), w: f32, lane_h: f32, most: f32, remote: bool) -> (El, Option<(&'a Round, f32)>, Vec<(String, f32)>) {
     let g = &s.live;
     let x_of = |day: i64| across_days(day, first, last, w);
     let mut over = None;
+    let mut stops: Vec<(String, f32)> = Vec::new();
     let mut lane = el().w(w).h(lane_h);
     for (back, x) in held {
         for a in x.parts.iter().filter(|a| day_of(a.end) > first && day_of(a.start) < last) {
@@ -875,7 +894,9 @@ fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>,
         for (i, (n, r, at)) in here.iter().enumerate() {
             let me = (key.to_string(), back, *n);
             if g.over.as_ref() == Some(&me) { over = Some((*r, *at)); }
-            lane = lane.child(marker(s, key, r, me, (near(i) >= CLOSE).then_some(size), x.rounds[..*n].iter().all(|r| r.over)).absolute((at - 15.0).min(w - 28.0), 5.0));
+            let left = (at - 15.0).min(w - 28.0);
+            if remote && on_tv() { stops.push((round_key(key, back, *n), left + 15.0)); }
+            lane = lane.child(marker(s, key, r, me, (near(i) >= CLOSE).then_some(size), x.rounds[..*n].iter().all(|r| r.over), remote).absolute((left, 5.0)));
         }
         // Under the rounds, or beside the playoffs: who won.
         let won = x.champions.first().filter(|_| !hidden(s)).map(|w| w.name.clone());
@@ -885,7 +906,8 @@ fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>,
             lane = lane.child(row().absolute(x.min(w - 160.0), y).gap(5.0).items_center().child(icon(&icons::CUP, 14.0).color(c(GOLD))).child(label(t, 12.0, 600.0, c(0xD9D5D0))));
         }
     }
-    (lane, over)
+    stops.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    (lane, over, stops)
 }
 
 fn across_days(day: i64, first: i64, last: i64, w: f32) -> f32 { ((day - first) as f32 / (last - first) as f32 * w).clamp(0.0, w) }
@@ -905,7 +927,7 @@ fn track(s: &State, p: Page, info: &SportInfo, x: &Season) -> Option<El> {
     // The rounds' days are at the middle of their marks: the first has room before it.
     let (lead, high) = (if x.rounds.is_empty() { 0.0 } else { 14.0 }, if x.champions.is_empty() || x.rounds.is_empty() || hidden(s) { 58.0 } else { 78.0 });
     let w = p.width - lead;
-    let (lane, over) = lane(s, &info.key, std::iter::once((g.season_back, x)), (first, last), w, high, 24.0);
+    let (lane, over, _) = lane(s, &info.key, std::iter::once((g.season_back, x)), (first, last), w, high, 24.0, false);
     let rule = || el().w_full().h(1.0).fill(white(0.12));
     let mut b = col().key("season-track").w(p.width).child(el().w(p.width).h(31.0).children(month_names(g.today(), first, last, lead, w))).child(rule()).child(row().pl(lead).child(lane)).child(rule());
     if (first..last).contains(&g.today()) {
@@ -920,22 +942,25 @@ fn track(s: &State, p: Page, info: &SportInfo, x: &Season) -> Option<El> {
 /// Rounds nearer each other than this on their line have no room for more than a dot.
 const CLOSE: f32 = 16.0;
 
+/// One round's key on a sport's line.
+fn round_key(sport: &str, back: i64, n: usize) -> String { format!("round-at-{sport}-{back}-{n}") }
+
 /// A round on its sport's line: its circuit or its card's number, or a dot where it has neither or no room (`size`), over
-/// its day.
-fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), size: Option<f32>, next: bool) -> El {
+/// its day. `focus`: a stop on a TV, for the year view's line; a season's track has the round cards below it instead.
+fn marker(s: &State, sport: &str, r: &Round, me: (String, i64, usize), size: Option<f32>, next: bool, focus: bool) -> El {
     let number = r.title.rsplit(' ').next().filter(|n| r.pictured() && n.len() > 1 && n.chars().all(|c| c.is_ascii_digit()));
     let next = next && !r.over;
     let face = size.and_then(|size| if let Some(n) = number { Some(label(n.to_string(), if size < 22.0 { 10.0 } else { 12.5 }, 700.0, c(INK))) } else { circuit(s, r, size) });
     let face = el().size(24.0, 26.0).center().child(face.unwrap_or_else(|| dot(INK, 8.0))).opacity(if r.over { 0.5 } else { 1.0 });
     let day = size.is_some().then(|| label(date_number(day_of(r.end)).to_string(), 11.0, if next { 700.0 } else { 500.0 }, c(if next { INK } else { DIM })));
-    let mut b = col().key(format!("round-at-{}-{}-{}", me.0, me.1, me.2)).w(30.0).h(48.0).pt(3.0).gap(2.0).items_center().radius(8.0).child(face).children(day);
-    if on_tv() { return b; }
+    let mut b = col().key(round_key(&me.0, me.1, me.2)).w(30.0).h(48.0).pt(3.0).gap(2.0).items_center().radius(8.0).child(face).children(day);
+    if on_tv() && !focus { return b; }
     let at = me.clone();
     b = b.hover_fill(white(0.14)).press_fill(white(0.22)).on_hover_change(move |s: &mut State, on: bool, _: &mut Tx| {
         // The next one's "on" may come before this one's "off".
         if on { s.live.over = Some(me.clone()); } else if s.live.over.as_ref() == Some(&me) { s.live.over = None; }
     });
-    opens(b, sport, (at.1, Some(at.2)), format!("round-at-{}-{}-{}", at.0, at.1, at.2))
+    opens(b, sport, (at.1, Some(at.2)), round_key(&at.0, at.1, at.2))
 }
 
 /// What a round is, by its place on the line while the pointer is over it.

@@ -2785,4 +2785,33 @@ mod tests {
             }
         }
     }
+
+    /// A TV's remote opens a round straight from its sport's line in the year view, and Back returns to it.
+    #[test]
+    fn a_tv_opens_a_year_round_from_its_line() {
+        if !on_tv() { return; }
+        let mut rt = runtime(View::Sport, (1440.0, 1000.0), |g| {
+            g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() }], ..Default::default() };
+            (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, None);
+            let first = month_first(day_of(g.now), 0);
+            let round = |n: i64| Round { title: format!("Round {n}"), start: first + (10 + n * 40) * DAY, end: first + (10 + n * 40) * DAY, ..Default::default() };
+            g.seasons.insert(("f1".into(), 0), (f64::MAX, Some(Season { label: "2026".into(), rounds: (0..4).map(|n| round(n)).collect(), ..Default::default() })));
+        });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let key = "round-at-f1-0-0";
+        assert!(rt.presented(key).is_some(), "the round is drawn");
+        let stops = rt.state.nav_rows.borrow().iter().find(|r| r.line == "lane-f1").map(|r| r.stops.clone()).expect("the lane's remote row");
+        assert!(stops.contains(&key.to_string()), "its markers are stops: {stops:?}");
+        rt.update(|_, tx| tx.focus_when_shown(key, true));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.core().focused_key().as_deref(), Some(key));
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.live.round.is_some(), "the round opened");
+        rt.update(|s, tx| { assert!(s.live_back(tx)); });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.core().focused_key().as_deref(), Some(key), "Back returns to the round's marker");
+    }
 }
