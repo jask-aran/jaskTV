@@ -168,6 +168,9 @@ pub struct Api {
     owned_calls: AtomicU64,
     owned_hits: AtomicU64,
     owned_debug: bool,
+    /// Tests drive the catalogue loop's waits in turn and hear how each went.
+    #[cfg(test)]
+    catalogue_rest: Mutex<Option<(std::collections::VecDeque<Duration>, std::sync::mpsc::Sender<RestEvent>)>>,
 }
 
 struct PcmJob {
@@ -929,6 +932,13 @@ enum IdleShow {
     Busy,
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+enum RestEvent {
+    Entered(Duration),
+    Done(Duration, u64),
+}
+
 /// Rests the catalogue loop until the VOD lists move past `seen` or `wait` ends, returning the version then.
 fn wait_for_vod(provider: &crate::provider::Provider, seen: u64, wait: Duration) -> u64 {
     let end = Instant::now() + wait;
@@ -1035,6 +1045,8 @@ impl Api {
             owned_calls: AtomicU64::new(0),
             owned_hits: AtomicU64::new(0),
             owned_debug: std::env::var_os("JASKTV_OWNED_DEBUG").is_some(),
+            #[cfg(test)]
+            catalogue_rest: Mutex::new(None),
         })
     }
 
@@ -1105,7 +1117,43 @@ impl Api {
             }
             // Films that have just come are what someone waits for: a first playlist's most of all. Sleep until
             // the lists move (or ten seconds pass) rather than looking twice a second.
-            let _ = wait_for_vod(&core.provider, seen, Duration::from_secs(10));
+            #[cfg(test)]
+            let rest_seam = {
+                let mut rest = self.catalogue_rest.lock().unwrap();
+                rest.as_mut().and_then(|(waits, events)| {
+                    let wait = waits.pop_front()?;
+                    let _ = events.send(RestEvent::Entered(wait));
+                    Some(wait)
+                })
+            };
+            #[cfg(test)]
+            let wait = rest_seam.unwrap_or(Duration::from_secs(10));
+            #[cfg(not(test))]
+            let wait = Duration::from_secs(10);
+            #[cfg(test)]
+            let at = Instant::now();
+            let now = wait_for_vod(&core.provider, seen, wait);
+            #[cfg(test)]
+            if rest_seam.is_some() {
+                let emptied = {
+                    let mut rest = self.catalogue_rest.lock().unwrap();
+                    let emptied = match rest.as_mut() {
+                        Some((waits, events)) => {
+                            let _ = events.send(RestEvent::Done(at.elapsed(), now));
+                            waits.is_empty()
+                        }
+                        None => false,
+                    };
+                    if emptied {
+                        *rest = None;
+                    }
+                    emptied
+                };
+                if emptied {
+                    return;
+                }
+            }
+            let _ = now;
         }
     }
 
@@ -7473,25 +7521,51 @@ mod catalogue_wait_tests {
         let dir = std::env::temp_dir().join(format!("jasktv-catalogue-wait-{}-{}", std::process::id(), now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let link = crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
-        let p = crate::provider::Provider::new(dir.join("provider"), link, true);
+        let core = super::position_tests::test_core(&dir);
+        let p = core.provider.clone();
         let seen = p.vod_version();
-        let at = Instant::now();
-        assert_eq!(wait_for_vod(&p, seen, Duration::from_millis(1200)), seen);
-        assert!(at.elapsed() >= Duration::from_millis(1100), "the loop's wait ended early");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *core.api.catalogue_rest.lock().unwrap() = Some((
+            std::collections::VecDeque::from([Duration::from_millis(1200), Duration::from_secs(5)]),
+            tx,
+        ));
+        let running = {
+            let core = core.clone();
+            std::thread::spawn(move || {
+                let api = core.api.clone();
+                api.run(core);
+            })
+        };
+        match rx.recv_timeout(Duration::from_secs(3)).expect("the catalogue loop entered its quiet wait") {
+            RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_millis(1200)),
+            RestEvent::Done(..) => panic!("the catalogue loop finished before entering its quiet wait"),
+        }
+        let (quiet, quiet_now) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
+            RestEvent::Done(elapsed, now) => (elapsed, now),
+            RestEvent::Entered(_) => panic!("the catalogue loop entered another wait before the first ended"),
+        };
+        assert_eq!(quiet_now, seen, "nothing changed during the quiet wait");
+        assert!(quiet >= Duration::from_millis(1100), "the catalogue loop's wait ended early after {quiet:?}");
         let checks = p.vod_checks();
-        assert_eq!(checks, 1, "the loop's quiet wait checked {checks} times, not once");
+        assert_eq!(checks, 1, "the catalogue loop's quiet wait checked {checks} times, not once");
+        match rx.recv_timeout(Duration::from_secs(2)).expect("the catalogue loop rested again") {
+            RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_secs(5)),
+            RestEvent::Done(..) => panic!("the catalogue loop stopped before its second rest"),
+        }
         let other = p.clone();
         let mover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             other.vod_moved_for_test();
         });
-        let at = Instant::now();
-        let now = wait_for_vod(&p, seen, Duration::from_secs(10));
-        let elapsed = at.elapsed();
+        let (elapsed, now) = match rx.recv_timeout(Duration::from_secs(2)).expect("the VOD move woke the wait") {
+            RestEvent::Done(elapsed, now) => (elapsed, now),
+            RestEvent::Entered(_) => panic!("the catalogue loop entered another wait instead of waking"),
+        };
         mover.join().unwrap();
-        assert_eq!(now, seen + 1, "the loop's wait woke on the moved lists");
+        assert_eq!(now, seen + 1, "the catalogue loop woke on the moved lists");
         assert!(elapsed < Duration::from_millis(200), "the move took {elapsed:?} to wake the catalogue loop");
+        rx.recv_timeout(Duration::from_secs(1)).expect_err("the catalogue loop stopped after the test's waits");
+        running.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -7501,7 +7575,7 @@ mod position_tests {
     use super::*;
 
     /// A core over `dir` with nothing in it: no playlists, no library, no account.
-    fn test_core(dir: &Path) -> Arc<Core> {
+    pub(super) fn test_core(dir: &Path) -> Arc<Core> {
         let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), "", 7000, "full", vec![]);
         let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
         let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
