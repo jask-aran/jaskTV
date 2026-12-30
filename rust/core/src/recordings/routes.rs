@@ -952,7 +952,9 @@ fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>
             done_row(&value)
         }
     } else if let Some(d) = old_done_of(v) {
-        if d.device.is_empty() || d.device == me {
+        if !d.device.is_empty() && d.device != me {
+            done_row(v)
+        } else {
             if let Some(path) = safe_join(&folder, &d.file) {
                 match std::fs::remove_file(&path) {
                     Ok(()) => deleted += 1,
@@ -960,9 +962,9 @@ fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>
                     Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
                 }
             }
+            core.link.keep("rec", &format!("done|{}", id), None);
+            Value::Null
         }
-        core.link.keep("rec", &format!("done|{}", id), None);
-        Value::Null
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));
     };
@@ -1550,6 +1552,28 @@ mod tests {
         assert!(!head.contains("Content-Length"), "a growing response has no fixed length: {head}");
         assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
         assert!(body.ends_with(b"0\r\n\r\n"), "the chunked response ends cleanly at EOF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_an_old_done_record_from_another_device_keeps_it_shared() {
+        let dir = temp("done-old-foreign");
+        let now = crate::link::now_ms();
+        let old = serde_json::to_value(Done {
+            job: "d1".into(), title: "Show".into(), episode: None, at: now - 7_200_000, end: now - 3_600_000,
+            device: "phone".into(), file: "Show.ts".into(), bytes: 50, state: crate::recordings::State::Whole,
+            why: None, by: who("Sam"),
+        }).unwrap();
+        let shared = vec![
+            json!(["rec", "job|d1", job("d1", "Show", now - 7_200_000, now - 3_600_000, "p1", "s1")]),
+            json!(["rec", "done|d1", old]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["removed"].as_u64(), Some(0));
+        assert_eq!(v["done"]["device"].as_str(), Some("phone"), "the foreign recording is returned, not removed");
+        assert!(core.link.shared("rec", "done|d1").is_some(), "the shared finished record stays for its device");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
