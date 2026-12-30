@@ -2067,9 +2067,9 @@ mod tests {
             ("empty-meta", manifest(vec![full("meta", &["series"], &["kitsu:"])])),
             ("meta-addon", manifest(vec![full("meta", &["series"], &["kitsu:"])])),
         ];
-        let mut asked: Vec<(&str, &str, &str, &str)> = Vec::new();
+        let mut asked: Vec<(String, String, String, String)> = Vec::new();
         let videos = meta_videos(&manifests, "series", "kitsu:7442", |addon, res, kind, id| {
-            asked.push((*addon, res, kind, id));
+            asked.push((addon.to_string(), res.to_string(), kind.to_string(), id.to_string()));
             if *addon == "empty-meta" { return None; }
             Some(json!({ "meta": { "videos": [
                 { "id": "kitsu:7442:1:1", "season": 1, "episode": 1 }, { "id": "kitsu:7442:1:2", "season": 1, "episode": 2 },
@@ -2079,6 +2079,7 @@ mod tests {
                 { "id": "kitsu:7442:2:3", "season": 2, "episode": 3 }
             ] } }))
         }).unwrap();
+        let asked: Vec<(&str, &str, &str, &str)> = asked.iter().map(|a| (a.0.as_str(), a.1.as_str(), a.2.as_str(), a.3.as_str())).collect();
         assert_eq!(asked, vec![
             ("empty-meta", "meta", "series", "kitsu:7442"),
             ("meta-addon", "meta", "series", "kitsu:7442"),

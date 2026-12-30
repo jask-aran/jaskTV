@@ -1046,7 +1046,7 @@ mod tests {
             meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
             anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
             library: Some(Arc::new(crate::library::Library::new(dir.join("library")))),
-            media: Some(Arc::new(crate::media::Media::new(dir.join("media")))),
+            media: Some(Arc::new(crate::media::Media::new(&dir.join("media")))),
             api: crate::api::Api::new(dir.join("cache/api")),
         })
     }
@@ -1246,6 +1246,7 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let id2 = id.to_string();
+        let range = range.map(str::to_string);
         let client = std::thread::spawn(move || {
             let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
