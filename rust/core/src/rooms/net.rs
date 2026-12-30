@@ -673,6 +673,8 @@ struct Node {
     #[cfg(test)]
     rejoin_waits: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    rejoin_done_seen: AtomicBool,
+    #[cfg(test)]
     dial_wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     live_source: Mutex<Option<Arc<dyn Fn() -> io::Result<super::share::Upstream> + Send + Sync>>>,
@@ -744,6 +746,8 @@ impl Node {
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            rejoin_done_seen: AtomicBool::new(false),
+            #[cfg(test)]
             dial_wake_hook: Mutex::new(None),
             #[cfg(test)]
             live_source: Mutex::new(None),
@@ -795,6 +799,8 @@ impl Node {
             resumed: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rejoin_done_seen: AtomicBool::new(false),
             #[cfg(test)]
             dial_wake_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1822,6 +1828,8 @@ fn rejoin(node: Arc<Node>) {
                     return;
                 }
                 if done.load(Ordering::SeqCst) || handle.is_finished() {
+                    #[cfg(test)]
+                    node.rejoin_done_seen.store(true, Ordering::SeqCst);
                     drop(s);
                     let wait = REJOIN_RETRY.min(left);
                     if !wait.is_zero() { std::thread::sleep(wait); }
@@ -4436,10 +4444,10 @@ mod tests {
             gs.host_addr = Some(addr);
         }
         g.begin_rejoin();
-        // Hold the first attempt unfinished after its wake until the rejoin thread has re-rested. Without the
-        // done flag the thread is now parked until the deadline with no later wake to free it.
+        // Hold the first attempt unfinished after its wake until the rejoin thread has taken its done branch.
+        // Without the done flag that branch is never reached: the thread parks until the deadline with no later wake.
         let setup = Instant::now() + Duration::from_secs(2);
-        while !(woke.load(Ordering::SeqCst) && g.rejoin_waits.load(Ordering::SeqCst) >= 2) {
+        while !(woke.load(Ordering::SeqCst) && g.rejoin_done_seen.load(Ordering::SeqCst)) {
             if Instant::now() >= setup {
                 let (lock, cv) = &*release;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -4447,7 +4455,7 @@ mod tests {
                 g.leave_guest();
                 g.shutdown_for_test();
                 fake.stop_join();
-                panic!("the first attempt never woke the rejoin thread and came to rest");
+                panic!("the first attempt never let the rejoin thread see it done");
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -4456,7 +4464,7 @@ mod tests {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(2);
         loop {
             if g.snapshot()["state"] == "joined" { break; }
             if Instant::now() >= until {
