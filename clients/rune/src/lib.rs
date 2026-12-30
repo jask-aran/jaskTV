@@ -9107,17 +9107,36 @@ pub(crate) mod copy_watch {
     pub(crate) fn reset() { FOCUS.with(|n| n.set(0)); ART.with(|n| n.set(0)); LIVE_KEY.with(|n| n.set(0)); QUERY.with(|n| n.set(0)); }
 }
 
+#[cfg(all(test, not(any(windows, target_arch = "wasm32", target_os = "android"))))]
+thread_local! {
+    /// Counts glances this test thread started, apart from other tests' polls in parallel.
+    pub(crate) static PC_GLANCE_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads core's `glance` on a thread of its own, as Windows' tray does, and hands it to the app on its own thread.
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 fn pc_glance(handle: AppHandle<State>) {
+    #[cfg(test)]
+    PC_GLANCE_STARTS.with(|c| c.set(c.get() + 1));
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
-    let spawned = std::thread::Builder::new().name("pc-glance".into()).spawn(move || {
+    let spawned = pc_glance_with(handle, move || {
         let g = jasktv_core::glance();
         RUNNING.store(false, std::sync::atomic::Ordering::Release);
-        handle.update(move |s: &mut State, _| { s.pc_came(g); });
+        g
     });
-    if spawned.is_err() { RUNNING.store(false, std::sync::atomic::Ordering::Release); }
+    if spawned.is_none() { RUNNING.store(false, std::sync::atomic::Ordering::Release); }
+}
+
+/// The same over a supplied read, for a test of the thread and the answer. `update_if` keeps an unchanged glance
+/// from rebuilding the view or redrawing.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+fn pc_glance_with(handle: AppHandle<State>, read: impl FnOnce() -> Option<serde_json::Value> + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+    let spawned = std::thread::Builder::new().name("pc-glance".into()).spawn(move || {
+        let g = read();
+        handle.update_if(move |s: &mut State, _| s.pc_came(g));
+    });
+    spawned.ok()
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {

@@ -856,18 +856,33 @@ fn on_now_names_its_key_only_where_there_is_one() {
 #[test]
 fn keys_are_named_only_where_there_is_one() {
     let help = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some(key) { e.help } else { None });
-    let wants = |words: &str, key: &str| Some(if desktop_layout() { format!("{words} ({key})") } else { words.to_string() });
+    let wants = |words: &str, what: shortcuts::Do| Some(if desktop_layout() { format!("{words} ({})", shortcuts::key_of(what)) } else { words.to_string() });
     let mut rt = film();
-    assert_eq!(help(&rt, "player-back"), wants("Back", "Esc"));
-    assert_eq!(help(&rt, "rewind"), wants("Back 10 s", "←"));
-    assert_eq!(help(&rt, "forward"), wants("Forward 10 s", "→"));
-    if desktop_layout() { assert_eq!(help(&rt, "player-mute"), Some("Mute (M) · 100% (↑/↓)".to_string())); }
-    if !phone_layout() { assert_eq!(help(&rt, "pause"), wants("Play or pause", "Space")); }
+    assert_eq!(help(&rt, "player-back"), wants("Back", shortcuts::Do::Close));
+    assert_eq!(help(&rt, "rewind"), Some(shortcuts::hint("Back 10 s", shortcuts::Do::Seek(-10))));
+    assert_eq!(help(&rt, "forward"), Some(shortcuts::hint("Forward 10 s", shortcuts::Do::Seek(10))));
+    let volume = |muted: bool, arrows: bool| {
+        let words = if muted { "Unmute" } else { "Mute" };
+        let mute = if desktop_layout() { format!("{words} ({})", shortcuts::key_of(shortcuts::Do::Mute)) } else { words.to_string() };
+        if desktop_layout() && arrows { format!("{mute} · 100% ({}/{})", shortcuts::key_of(shortcuts::Do::Volume(1)), shortcuts::key_of(shortcuts::Do::Volume(-1))) }
+        else { format!("{mute} · 100%") }
+    };
+    if desktop_layout() { assert_eq!(help(&rt, "player-mute"), Some(volume(false, true))); }
+    if !phone_layout() { assert_eq!(help(&rt, "pause"), wants("Play or pause", shortcuts::Do::Pause)); }
+    // Wide enough that the volume slider is in the row, as a tablet or a landscape phone has it.
+    let mut wide = runtime_of((1200.0, 600.0), |_| {});
+    wide.update(|s, _| {
+        s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), start: Some(600_000), ..Default::default() }, vec![]);
+        s.play.as_mut().unwrap().duration = 6000.0;
+        s.seek_to(600.0);
+    });
+    frames(&mut wide, 5);
+    if !on_tv() { assert_eq!(help(&wide, "player-mute"), Some(volume(false, true))); }
     rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
     frames(&mut rt, 5);
-    assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", "F"));
-    let mute = if desktop_layout() { "Mute (M) · 100%" } else { "Mute · 100%" };
-    assert_eq!(help(&rt, "more-volume-mute"), Some(mute.to_string()));    if phone_layout() {
+    assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", shortcuts::Do::FullScreen));
+    assert_eq!(help(&rt, "more-volume-mute"), Some(volume(false, false)));
+    if phone_layout() {
         // Upright, the sound button is behind More and opens its sheet instead; on its side the volume menu still hangs over it.
         let mut rt = runtime_of((800.0, 450.0), |s| {
             s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), start: Some(600_000), ..Default::default() }, vec![]);
@@ -877,18 +892,18 @@ fn keys_are_named_only_where_there_is_one() {
         frames(&mut rt, 5);
         rt.update(|s, _| if let Some(p) = &mut s.play { (p.player_menu, p.volume, p.muted) = (Some(crate::PlayerMenu::Volume), 0.0, true); });
         frames(&mut rt, 5);
-        assert_eq!(help(&rt, "volume-menu-mute"), wants("Unmute", "M"));
+        assert_eq!(help(&rt, "volume-menu-mute"), wants("Unmute", shortcuts::Do::Mute));
     }
     rt.update(|s, _| { s.play = None; s.open.push(library_title(true)); });
     frames(&mut rt, 20);
     let back = if on_tv() { "title-back" } else if desktop_layout() { "header-back" } else { "back" };
-    assert_eq!(help(&rt, back), wants("Back", "Esc"));
+    assert_eq!(help(&rt, back), wants("Back", shortcuts::Do::Close));
     rt.update(|s, _| {
         s.show_sources_open = true;
         s.show_sources = Some(serde_json::from_value(serde_json::json!({ "sources": [], "seasons": [{ "season": 1, "episodes": [{ "season": 1, "episode": 2, "name": "Two", "sources": 3 }] }] })).unwrap());
     });
     frames(&mut rt, 20);
-    assert_eq!(help(&rt, "close-show-sources"), wants("Close", "Esc"));
+    assert_eq!(help(&rt, "close-show-sources"), wants("Close", shortcuts::Do::Close));
 }
 
 /// The More sheet's buttons are the row's buttons: the same words and the same keys where there is a keyboard.
@@ -951,26 +966,72 @@ impl ReadyForTest {
 }
 impl Drop for ReadyForTest { fn drop(&mut self) { crate::startup::set_ready_for_test(None); } }
 
-/// On a Mac or Linux computer the poll asks core's `glance` every few seconds; Windows' tray does that itself.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+static GLANCE_VIEWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
+fn glance_view(_: &State, _: &mut rune::Cx<State>) -> El {
+    GLANCE_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    rune::el().key("glance-root")
+}
+
+/// On a Mac or Linux computer the poll asks for core's glance, on a thread of its own; its answer comes through
+/// `pc_came`, and an unchanged answer rebuilds nothing.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 #[test]
 fn a_computer_hears_its_glance() {
-    if cfg!(any(windows, target_arch = "wasm32", target_os = "android")) { return; }
     let _ready = ReadyForTest::new(true);
-    let mut rt = runtime(|s| {
+    let mut poll = runtime(|s| {
         (s.dest, s.settings_page, s.account_at, s.asked.at) = (Dest::Settings, Some(settings::Page::About), 1e9, 1e9);
     });
-    rt.update(|s, tx| { crate::poll(s, 100.0, tx); });
-    assert_eq!(rt.state.pc_at, 100.0, "the poll asked for core's glance");
-    rt.update(|s, tx| { crate::poll(s, 101.0, tx); });
-    assert_eq!(rt.state.pc_at, 100.0, "not asked again within the interval");
-    rt.update(|s, tx| { crate::poll(s, 106.0, tx); });
-    assert_eq!(rt.state.pc_at, 106.0, "asked again after it");
+    let starts = || crate::PC_GLANCE_STARTS.with(|c| c.get());
+    let first = starts();
+    poll.update(|s, tx| { crate::poll(s, 100.0, tx); });
+    assert_eq!(poll.state.pc_at, 100.0, "the poll asked for core's glance");
+    assert_eq!(starts(), first + 1, "the poll started the glance on its thread");
+    poll.update(|s, tx| { crate::poll(s, 101.0, tx); });
+    assert_eq!(poll.state.pc_at, 100.0, "not asked again within the interval");
+    assert_eq!(starts(), first + 1, "no second glance within the interval");
+    poll.update(|s, tx| { crate::poll(s, 106.0, tx); });
+    assert_eq!(poll.state.pc_at, 106.0, "asked again after it");
+    assert_eq!(starts(), first + 2, "and started again");
+
+    let size = (160.0, 100.0);
+    let app = App::new(AppSpec::without_init("t", size, glance_view));
+    let handle = app.handle();
+    let mut s = crate::first_state(handle.clone(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+    let shared = serde_json::json!({ "shared": true });
+    s.pc = Some(shared.clone());
+    let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
+    for _ in 0..3 { rt.frame(FRAME as _); }
+    GLANCE_VIEWS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let main = std::thread::current().id();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let read_seen = seen.clone();
+    let same = shared;
+    let join = crate::pc_glance_with(handle.clone(), move || {
+        *read_seen.lock().unwrap() = Some(std::thread::current().id());
+        Some(same)
+    }).expect("the glance thread started");
+    join.join().unwrap();
+    assert_ne!(seen.lock().unwrap().unwrap(), main, "glance was read on the poll thread");
+    rt.frame(FRAME as _);
+    assert_eq!(GLANCE_VIEWS.load(std::sync::atomic::Ordering::Relaxed), 0, "an unchanged glance rebuilt the view");
+
+    let changed = serde_json::json!({ "shared": false });
+    let next = changed.clone();
+    let join = crate::pc_glance_with(handle, move || Some(next)).expect("the second glance thread started");
+    join.join().unwrap();
+    rt.frame(FRAME as _);
+    assert_eq!(rt.state.pc, Some(changed), "the answer reached State::pc through pc_came");
+    assert!(GLANCE_VIEWS.load(std::sync::atomic::Ordering::Relaxed) > 0, "a changed glance rebuilds the view");
 }
 
 /// Before the first picture the glance is not asked: it reads core's media library, and the first picture must not wait for it.
+#[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 #[test]
 fn a_computer_waits_for_the_first_picture_before_its_glance() {
-    if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
+    let starts = || crate::PC_GLANCE_STARTS.with(|c| c.get());
+    let first = starts();
     {
         let _ready = ReadyForTest::new(false);
         assert!(crate::startup::glance_ready(true), "a tray with no window has no first picture to wait for");
@@ -978,12 +1039,14 @@ fn a_computer_waits_for_the_first_picture_before_its_glance() {
         let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
         rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "nothing is asked before the first picture"));
         assert!(rt.state.pc.is_some(), "the old glance stays when no new one is asked");
+        assert_eq!(starts(), first, "no glance started before the first picture");
     }
     let _ready = ReadyForTest::new(true);
     let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
     rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "the look starts on its thread"));
     assert_eq!(rt.state.pc_at, 100.0, "the first look after the picture is due");
     assert!(rt.state.pc.is_some(), "the answer comes through pc_came, not inline");
+    assert_eq!(starts(), first + 1, "one glance started once the picture is there");
 }
 
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old
