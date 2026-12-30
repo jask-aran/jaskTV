@@ -35,7 +35,7 @@ const BASE_EVERY_MS: i64 = 24 * 3600_000;
 #[derive(Debug)]
 enum RestEvent {
     Entered(Duration),
-    Done(Duration, bool),
+    Done(Duration, bool, usize),
 }
 
 pub struct Shared {
@@ -259,7 +259,7 @@ impl Shared {
                     let mut rest = self.rest_seam.lock().unwrap();
                     let emptied = match rest.as_mut() {
                         Some((waits, events)) => {
-                            let _ = events.send(RestEvent::Done(at.elapsed(), woke));
+                            let _ = events.send(RestEvent::Done(at.elapsed(), woke, self.link.rest_checks()));
                             waits.is_empty()
                         }
                         None => false,
@@ -622,14 +622,13 @@ mod tests {
             RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_millis(1200)),
             RestEvent::Done(..) => panic!("the shared loop finished before entering its quiet wait"),
         }
-        let (quiet, woke) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
-            RestEvent::Done(elapsed, woke) => (elapsed, woke),
+        let (quiet, woke, checks) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
+            RestEvent::Done(elapsed, woke, checks) => (elapsed, woke, checks),
             RestEvent::Entered(_) => panic!("the shared loop entered another wait before the first ended"),
         };
         assert!(!woke, "nothing changed during the quiet wait");
         assert!(quiet >= Duration::from_millis(1100), "the shared loop's wait ended early after {quiet:?}");
         assert_eq!(link.sign_in_epoch(), epoch, "nothing moved the epoch during the quiet wait");
-        let checks = link.rest_checks();
         assert!((1..=2).contains(&checks), "the shared loop's quiet wait checked {checks} times in 1.2 s");
         match rx.recv_timeout(Duration::from_secs(1)).expect("the shared loop rested again") {
             RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_secs(5)),
@@ -641,7 +640,7 @@ mod tests {
             other.sign_in_moved_for_test();
         });
         let (elapsed, woke) = match rx.recv_timeout(Duration::from_secs(2)).expect("the sign-in wait woke") {
-            RestEvent::Done(elapsed, woke) => (elapsed, woke),
+            RestEvent::Done(elapsed, woke, _) => (elapsed, woke),
             RestEvent::Entered(_) => panic!("the shared loop entered another wait instead of waking"),
         };
         mover.join().unwrap();

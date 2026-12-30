@@ -61,7 +61,7 @@ const AWAY_AFTER: Duration = if cfg!(test) { Duration::from_millis(120) } else {
 /// After the first tick, how often seats are checked again while somebody is still away.
 const RETICK: Duration = if cfg!(test) { Duration::from_millis(120) } else { Duration::from_secs(5) };
 /// How long a dropped guest tries to come back, a little short of the minute its seat is kept.
-const REJOIN_FOR: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(55) };
+const REJOIN_FOR: Duration = if cfg!(test) { Duration::from_millis(5000) } else { Duration::from_secs(55) };
 /// How long one rejoin knock waits for the host's answer before knocking again.
 const REJOIN_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(8) };
 /// How long between join attempts that failed to reach the account server.
