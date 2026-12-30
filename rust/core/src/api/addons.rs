@@ -485,6 +485,8 @@ fn setting_rows(addons: &[Addon]) -> Value {
 const WORKERS: usize = 4;
 /// How many stream lookups may run at once, shared by every caller and kept apart from the quick workers.
 const STREAM_WORKERS: usize = 4;
+/// How many batch lookups (every add-on's manifest, catalog or meta) may run at once on their shared pool.
+const FANOUT_WORKERS: usize = 12;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -515,6 +517,13 @@ fn stream_workers() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
     POOL.get_or_init(|| pool("addon-stream", STREAM_WORKERS))
 }
 
+/// A shared bounded pool for a page's batch lookups, so asking every add-on costs no thread per add-on and no new
+/// thread on a cache hit.
+fn fan_workers() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    static POOL: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| pool("addon-fanout", FANOUT_WORKERS))
+}
+
 /// How a bounded job ended.
 enum Bounded<T> {
     Done(T),
@@ -528,21 +537,6 @@ enum Bounded<T> {
 /// deadline, which the job is given, starts then and not before. What is still blocked afterwards is left behind, and a job
 /// given up before it started is never run.
 fn bounded<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(Instant) -> T + Send + 'static) -> Bounded<T> {
-    bounded_with(|work| workers().lock().unwrap().send(work).is_ok(), queue, run, job)
-}
-
-/// Like [`bounded`], on a thread of its own, so lookups asked together all start at once instead of queueing for one of
-/// the shared pool's workers. A blocked thread is left behind until its own deadline ends it.
-fn bounded_spawn<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(Instant) -> T + Send + 'static) -> Bounded<T> {
-    bounded_with(|work| std::thread::Builder::new().name("addon-quick".into()).spawn(work).is_ok(), queue, run, job)
-}
-
-fn bounded_with<T: Send + 'static>(
-    launch: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> bool,
-    queue: Instant,
-    run: Duration,
-    job: impl FnOnce(Instant) -> T + Send + 'static,
-) -> Bounded<T> {
     enum Msg<T> {
         Began,
         Done(T),
@@ -550,15 +544,15 @@ fn bounded_with<T: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::channel();
     let given_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let off = given_up.clone();
-    let started = launch(Box::new(move || {
-        if off.load(std::sync::atomic::Ordering::Relaxed) {
+    let sent = workers().lock().unwrap().send(Box::new(move || {
+        if off.load(Ordering::Relaxed) {
             return;
         }
         let _ = tx.send(Msg::Began);
         let _ = tx.send(Msg::Done(job(Instant::now() + run)));
-    }));
-    if !started || !matches!(rx.recv_timeout(queue.saturating_duration_since(Instant::now())), Ok(Msg::Began)) {
-        given_up.store(true, std::sync::atomic::Ordering::Relaxed);
+    })).is_ok();
+    if !sent || !matches!(rx.recv_timeout(queue.saturating_duration_since(Instant::now())), Ok(Msg::Began)) {
+        given_up.store(true, Ordering::Relaxed);
         return Bounded::Unsent;
     }
     match rx.recv_timeout(run) {
@@ -599,13 +593,11 @@ fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String>
 }
 
 /// A manifest or catalog answer, with the short time a page can wait for it, counted from when its request starts. None:
-/// no worker was free, so it wasn't asked. `wide`: ask on a thread of its own, for a page asking every add-on together.
-fn ask_quick(url: &str, wait: Duration, queued: Duration, wide: bool) -> Option<Result<Option<Value>, String>> {
+/// no worker was free, so it wasn't asked.
+fn ask_quick(url: &str, wait: Duration, queued: Duration) -> Option<Result<Option<Value>, String>> {
     let url = url.to_string();
     let queue = Instant::now() + queued;
-    let job = move |deadline| quick_answer(&url, deadline);
-    let got = if wide { bounded_spawn(queue, wait, job) } else { bounded(queue, wait, job) };
-    match got {
+    match bounded(queue, wait, move |deadline| quick_answer(&url, deadline)) {
         Bounded::Done(got) => Some(got),
         Bounded::Late => Some(Err("it didn’t answer".into())),
         Bounded::Unsent => None,
@@ -680,7 +672,7 @@ fn parse_manifest(manifest: &Value) -> Result<Manifest, String> {
 }
 
 /// Where a resource of one type and id is asked for, with its extra arguments as the path segment Stremio uses.
-fn resource_url(a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> String {
+pub(super) fn resource_url(a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> String {
     // Stream requests keep their old form; every other resource encodes each path part, so an ID can't move the endpoint.
     if res == "stream" {
         return format!("{}/stream/{kind}/{id}.json{}", a.base, a.query);
@@ -774,6 +766,54 @@ fn cached(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flig
     got
 }
 
+/// A fresh cached answer, checked without taking a worker; an expired entry is dropped so it is asked again.
+pub(super) fn peek_cache(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, url: &str) -> Option<Result<Value, String>> {
+    let mut all = cache.lock().unwrap();
+    let (at, got) = all.get(url)?;
+    if at.elapsed() < lasts(got) {
+        return Some(got.clone());
+    }
+    all.remove(url);
+    None
+}
+
+/// A manifest's answer: from the cache, or one request. With `deadline` the request runs here on the caller's batch
+/// worker under that one deadline instead of taking a quick worker of its own.
+fn manifest_value(manifests: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flights: &Flights, url: &str,
+    wait: Duration, queued: Duration, deadline: Option<Instant>) -> Result<Value, String> {
+    cached(manifests, flights, url, || {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
+        let asked = match deadline {
+            Some(at) => Some(quick_answer(url, at)),
+            None => ask_quick(url, wait, queued),
+        };
+        asked.map(|got| got.and_then(|answer| match answer {
+            None => Ok(Value::Null),
+            Some(v) => parse_manifest(&v).map(|_| v),
+        }))
+    })
+}
+
+/// One resource's answer the same way.
+fn resource_value(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flights: &Flights, url: &str,
+    wait: Duration, queued: Duration, res: &str, deadline: Option<Instant>) -> Result<Value, String> {
+    cached(cache, flights, url, || {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return None;
+        }
+        let asked = match deadline {
+            Some(at) => Some(quick_answer(url, at)),
+            None => ask_quick(url, wait, queued),
+        };
+        asked.map(|got| got.and_then(|answer| match answer {
+            None => Ok(Value::Null),
+            Some(v) => valid_resource(res, &v).map(|_| v),
+        }))
+    })
+}
+
 /// Runs `n` jobs over `items` with at most `WORKERS` threads, keeping the order of `items`.
 pub(super) fn each_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
@@ -798,27 +838,71 @@ pub(super) fn each_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -
     slots.into_iter().map(|s| s.into_inner().unwrap().expect("each item was run")).collect()
 }
 
-/// Runs every job at once, on a thread of its own, keeping the order of `items`. A page waiting for its add-ons must
-/// not wait in waves: each lookup has its own short deadline, so all of them together cost one.
-pub(super) fn all_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// Sends one batch job to the shared fan-out pool; if the pool is gone, runs it inline rather than lose it.
+fn launch_fan(work: Job) {
+    if let Err(returned) = fan_workers().lock().unwrap().send(work) {
+        let job = returned.0;
+        job();
+    }
+}
+
+/// Runs `job` for each item on the shared bounded fan-out pool, handing each answer to `each` as it arrives. Stops as
+/// soon as `each` says so, skipping work that has not started, and never starts a thread per item or a second one per
+/// request.
+fn all_in_parallel_early<T, R, F>(
+    items: &[T],
+    job: F,
+    mut each: impl FnMut(usize, R) -> bool,
+) where T: Clone + Send + Sync + 'static, R: Send + 'static, F: Fn(&T) -> R + Send + Sync + 'static {
+    if items.is_empty() {
+        return;
+    }
+    let items = Arc::new(items.to_vec());
+    let job: Arc<F> = Arc::new(job);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, R)>();
+    for i in 0..items.len() {
+        let (items, job, tx, stop) = (items.clone(), job.clone(), tx.clone(), stop.clone());
+        let work: Job = Box::new(move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let run: &F = &*job;
+            let got = run(&items[i]);
+            let _ = tx.send((i, got));
+        });
+        launch_fan(work);
+    }
+    drop(tx);
+    loop {
+        match rx.recv() {
+            Ok((i, got)) => {
+                if !each(i, got) {
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Runs every job on the shared bounded fan-out pool, keeping the order of `items`. One item runs inline, so a single
+/// add-on does not wake the pool; two or more are all sent together so one slow add-on never holds the others back.
+pub(super) fn all_in_parallel<T, R>(items: &[T], job: impl Fn(&T) -> R + Send + Sync + 'static) -> Vec<R>
+where T: Clone + Send + Sync + 'static, R: Send + 'static {
     if items.is_empty() {
         return Vec::new();
     }
     if let [item] = items {
         return vec![job(item)];
     }
-    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
-    let slots = &slots;
-    let job = &job;
-    std::thread::scope(|scope| {
-        for (i, item) in items.iter().enumerate() {
-            scope.spawn(move || {
-                let got = job(item);
-                *slots[i].lock().unwrap() = Some(got);
-            });
-        }
+    let mut slots: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    all_in_parallel_early(items, job, |i, got| {
+        slots[i] = Some(got);
+        true
     });
-    slots.iter().map(|s| s.lock().unwrap().take().expect("each item was run")).collect()
+    slots.into_iter().map(|s| s.expect("each item was run")).collect()
 }
 
 /// What an add-on's answer has that can be played, each with a pick of its own.
@@ -1091,11 +1175,11 @@ pub(super) struct Addons {
     /// How copies did, by their own keys, and since when.
     did: Mutex<HashMap<String, (i64, Did)>>,
     /// Manifest answers by address, failures included: a broken add-on is not asked on every page.
-    manifests: Mutex<HashMap<String, (Instant, Result<Value, String>)>>,
+    manifests: Arc<Mutex<HashMap<String, (Instant, Result<Value, String>)>>>,
     /// Catalog, page and subtitle answers, likewise. Never written to disk: addresses can hold keys.
-    resources: Mutex<HashMap<String, (Instant, Result<Value, String>)>>,
+    resources: Arc<Mutex<HashMap<String, (Instant, Result<Value, String>)>>>,
     /// One fetch at a time for each address, shared by concurrent pages.
-    inflight: Flights,
+    inflight: Arc<Flights>,
     /// One change to the add-on setting at a time: the list is read after the fetch, then edited and written.
     editing: Mutex<()>,
     /// What each add-on's manifest last said it can do, by id: newer than what the saved list has, and written into it.
@@ -1116,9 +1200,9 @@ impl Default for Addons {
             kept: Mutex::new(HashMap::new()),
             given: Mutex::new(HashMap::new()),
             did: Mutex::new(HashMap::new()),
-            manifests: Mutex::new(HashMap::new()),
-            resources: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashMap::new()),
+            manifests: Arc::new(Mutex::new(HashMap::new())),
+            resources: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
             editing: Mutex::new(()),
             learnt: Mutex::new(HashMap::new()),
             changed: AtomicBool::new(false),
@@ -1140,28 +1224,55 @@ pub(super) struct Found {
     pub whole: bool,
 }
 
+/// A page's shared batch fetcher: the caches and one time budget, cheap to clone into the fan-out pool's jobs.
+#[derive(Clone)]
+pub(super) struct BatchFetch {
+    manifests: Arc<Mutex<HashMap<String, (Instant, Result<Value, String>)>>>,
+    resources: Arc<Mutex<HashMap<String, (Instant, Result<Value, String>)>>>,
+    inflight: Arc<Flights>,
+    wait: Duration,
+    queued: Duration,
+}
+
+impl BatchFetch {
+    /// The one deadline every lookup in this batch shares.
+    pub(super) fn deadline(&self) -> Instant {
+        Instant::now() + self.wait
+    }
+    pub(super) fn manifest(&self, url: &str, deadline: Instant) -> Result<Value, String> {
+        manifest_value(&self.manifests, &self.inflight, url, self.wait, self.queued, Some(deadline))
+    }
+    pub(super) fn manifest_cached(&self, url: &str) -> Option<Result<Value, String>> {
+        peek_cache(&self.manifests, url)
+    }
+    pub(super) fn resource(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)], deadline: Instant) -> Result<Value, String> {
+        let url = resource_url(a, res, kind, id, extra);
+        resource_value(&self.resources, &self.inflight, &url, self.wait, self.queued, res, Some(deadline))
+    }
+    pub(super) fn resource_cached(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Option<Result<Value, String>> {
+        let url = resource_url(a, res, kind, id, extra);
+        peek_cache(&self.resources, &url)
+    }
+}
+
 impl Addons {
+    /// The same caches and budget, cloned so a batch's jobs own them.
+    pub(super) fn batch(&self) -> BatchFetch {
+        BatchFetch { manifests: self.manifests.clone(), resources: self.resources.clone(), inflight: self.inflight.clone(), wait: self.wait, queued: self.queued }
+    }
+
     /// The manifest at an address, validated before it is cached: an empty `{}` is a failure for 20 seconds, not ten minutes.
-    fn manifest_answer(&self, url: &str, wide: bool) -> Result<Value, String> {
-        let (wait, queued) = (self.wait, self.queued);
-        cached(&self.manifests, &self.inflight, url, || ask_quick(url, wait, queued, wide).map(|got| got.and_then(|answer| match answer {
-            None => Ok(Value::Null),
-            Some(v) => parse_manifest(&v).map(|_| v),
-        })))
+    fn manifest_answer(&self, url: &str) -> Result<Value, String> {
+        manifest_value(&self.manifests, &self.inflight, url, self.wait, self.queued, None)
     }
 
     /// What an add-on's manifest says it offers, with names that can't repeat its address. What it says it can do is kept.
     pub(super) fn manifest_json(&self, a: &Addon) -> Result<Manifest, String> {
-        self.manifest_json_with(a, false)
+        self.manifest_answer(&a.manifest).and_then(|v| self.manifest_from(a, v))
     }
 
-    /// The same on a thread of its own, for a page asking every add-on at once.
-    fn manifest_json_wide(&self, a: &Addon) -> Result<Manifest, String> {
-        self.manifest_json_with(a, true)
-    }
-
-    fn manifest_json_with(&self, a: &Addon, wide: bool) -> Result<Manifest, String> {
-        self.manifest_answer(&a.manifest, wide).and_then(|v| parse_manifest(&v)).map(|mut m| {
+    fn manifest_from(&self, a: &Addon, v: Value) -> Result<Manifest, String> {
+        parse_manifest(&v).map(|mut m| {
             m.name = safe_name(&m.name, &a.manifest);
             for c in &mut m.catalogs {
                 if echoes_address(&c.name, &a.manifest) {
@@ -1182,22 +1293,9 @@ impl Addons {
         self.resource_at(a, res, kind, id, extra)
     }
 
-    /// The same on a thread of its own, for a page asking every add-on at once.
-    pub(super) fn resource_json_wide(&self, _core: &Core, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
-        self.resource_at_with(a, res, kind, id, extra, true)
-    }
-
     fn resource_at(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
-        self.resource_at_with(a, res, kind, id, extra, false)
-    }
-
-    fn resource_at_with(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)], wide: bool) -> Result<Value, String> {
         let url = resource_url(a, res, kind, id, extra);
-        let (wait, queued) = (self.wait, self.queued);
-        cached(&self.resources, &self.inflight, &url, || ask_quick(&url, wait, queued, wide).map(|got| got.and_then(|answer| match answer {
-            None => Ok(Value::Null),
-            Some(v) => valid_resource(res, &v).map(|_| v),
-        })))
+        resource_value(&self.resources, &self.inflight, &url, self.wait, self.queued, res, None)
     }
 
     /// What an add-on can do as far as is known: the last manifest read, else what the saved list says.
@@ -1244,9 +1342,34 @@ impl Addons {
     }
 
     fn manifests_of(&self, addons: Vec<Addon>) -> Vec<(Addon, Manifest)> {
-        let got = all_in_parallel(&addons, |a| self.manifest_json_wide(a));
-        addons.into_iter().zip(got).filter_map(|(a, got)| match got {
-            Ok(m) => Some((a, m)),
+        let batch = self.batch();
+        let deadline = batch.deadline();
+        let mut answers: Vec<Option<Result<Value, String>>> = Vec::with_capacity(addons.len());
+        let mut jobs: Vec<(usize, Addon)> = Vec::new();
+        for (i, a) in addons.iter().enumerate() {
+            match batch.manifest_cached(&a.manifest) {
+                Some(got) => answers.push(Some(got)),
+                None => {
+                    answers.push(None);
+                    jobs.push((i, a.clone()));
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            let fetch = batch.clone();
+            let got = all_in_parallel(&jobs, move |(_, a)| fetch.manifest(&a.manifest, deadline));
+            for ((i, _), got) in jobs.into_iter().zip(got) {
+                answers[i] = Some(got);
+            }
+        }
+        addons.into_iter().zip(answers).filter_map(|(a, got)| match got.expect("each manifest asked or ready") {
+            Ok(v) => match self.manifest_from(&a, v) {
+                Ok(m) => Some((a, m)),
+                Err(why) => {
+                    eprintln!("api: add-on {}: {why}", a.id);
+                    None
+                }
+            },
             Err(why) => {
                 eprintln!("api: add-on {}: {why}", a.id);
                 None
@@ -1266,7 +1389,7 @@ impl Addons {
             "add" => {
                 let manifest = address(v["address"].as_str().unwrap_or(""))?;
                 // What it says of itself is a sentence already; what went wrong on the way is not.
-                let answer = self.manifest_answer(&manifest, false).map_err(|e| if e.ends_with('.') { e } else { format!("Couldn’t add that add-on: {e}.") })?;
+                let answer = self.manifest_answer(&manifest).map_err(|e| if e.ends_with('.') { e } else { format!("Couldn’t add that add-on: {e}.") })?;
                 let m = parse_manifest(&answer)?;
                 let addon = Addon::new(&manifest, &m.name).ok_or("That address can’t be used.")?;
                 Ok(Edit::Add(Addon { can: Some(Can::of(&m)), ..addon }))
@@ -1365,11 +1488,9 @@ impl Addons {
     /// read first; if that fails or is slow the add-on is asked all the same, as it was before there were manifests.
     fn stream_addons(&self, addons: Vec<Addon>, show: bool, ask: bool) -> Vec<Addon> {
         if ask {
-            let unknown: Vec<&Addon> = addons.iter().filter(|a| self.stream_ready(a, show).is_none()).collect();
-            for (a, got) in unknown.iter().zip(all_in_parallel(&unknown, |a| self.manifest_json_wide(a))) {
-                if let Err(why) = got {
-                    eprintln!("api: add-on {}: {why}", a.id);
-                }
+            let unknown: Vec<Addon> = addons.iter().filter(|a| self.stream_ready(a, show).is_none()).cloned().collect();
+            if !unknown.is_empty() {
+                let _ = self.manifests_of(unknown);
             }
         }
         addons.into_iter().filter(|a| self.stream_ready(a, show) != Some(false)).collect()

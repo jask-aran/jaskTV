@@ -16,7 +16,7 @@
 
 use super::addons::Addons;
 use super::*;
-use super::addons::{all_in_parallel, Addon, Catalog, Manifest, ManifestResource};
+use super::addons::{all_in_parallel, all_in_parallel_early, Addon, Catalog, Manifest, ManifestResource};
 use super::ext_titles::{local_id, ExtTitle, ExtTitles};
 use std::io::Read;
 
@@ -328,6 +328,16 @@ fn cinemeta_get(base: &str, show: bool, imdb: &str, wait: Duration) -> Result<Va
     Err(away())
 }
 
+/// Stores a valid add-on meta answer for `wanted`, if it names that same title; None when it is for another or malformed.
+fn store_meta(titles: &ExtTitles, show: bool, local: i64, wanted: &str, v: &Value) -> Option<ExtTitle> {
+    let meta = v.get("meta").filter(|m| m.is_object())?;
+    if meta.get("id").and_then(Value::as_str).is_some_and(|id| id.trim() != wanted) {
+        return None;
+    }
+    titles.put(show, wanted, meta.clone()).ok()?;
+    titles.get(show, local)
+}
+
 impl Addons {
     /// Enabled movie or series catalog shelves, in the add-ons' order. Each card has the title's local id and stores
     /// the catalog's preview metadata; metadata already kept for that title (an import or a loaded page) is not
@@ -336,16 +346,33 @@ impl Addons {
         let setting = row_setting(&core.link);
         let all: Vec<(Addon, String, String, Manifest)> = self.manifests(core).into_iter()
             .map(|(a, m)| { let (id, name) = (a.id.clone(), a.name.clone()); (a, id, name, m) }).collect();
-        self.rows_from(all, &setting, show, titles, |a, res, kind, id, extra| self.resource_json_wide(core, a, res, kind, id, extra))
+        let batch = self.batch();
+        let deadline = batch.deadline();
+        let ready_batch = batch.clone();
+        let ready = move |a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]| ready_batch.resource_cached(a, res, kind, id, extra);
+        let ask = move |a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]| batch.resource(a, res, kind, id, extra, deadline);
+        self.rows_from_ready(all, &setting, show, titles, ready, ask)
     }
 
-    fn rows_from<T: Sync>(
+    fn rows_from<T: Clone + Send + Sync + 'static>(
         &self,
         all: Vec<(T, String, String, Manifest)>,
         setting: &Value,
         show: bool,
         titles: &ExtTitles,
-        ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Sync,
+        ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Vec<Value> {
+        self.rows_from_ready(all, setting, show, titles, |_, _, _, _, _| None, ask)
+    }
+
+    fn rows_from_ready<T: Clone + Send + Sync + 'static>(
+        &self,
+        all: Vec<(T, String, String, Manifest)>,
+        setting: &Value,
+        show: bool,
+        titles: &ExtTitles,
+        ready: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Option<Result<Value, String>>,
+        ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Vec<Value> {
         let kind = kind_word(show);
         let mut jobs: Vec<(&T, &str, &str, &str, &str)> = Vec::new();
@@ -370,10 +397,26 @@ impl Addons {
         if jobs.is_empty() {
             return Vec::new();
         }
-        let answers: Vec<Result<Value, String>> = all_in_parallel(&jobs, |job| {
+        let mut answers: Vec<Option<Result<Value, String>>> = jobs.iter().map(|_| None).collect();
+        let mut waiting: Vec<usize> = Vec::new();
+        for (i, job) in jobs.iter().enumerate() {
             let (item, _, _, catalog_id, _) = *job;
-            ask(item, "catalog", kind, catalog_id, &[])
-        });
+            match ready(item, "catalog", kind, catalog_id, &[]) {
+                Some(got) => answers[i] = Some(got),
+                None => waiting.push(i),
+            }
+        }
+        if !waiting.is_empty() {
+            let work: Vec<(T, String)> = waiting.iter().map(|&i| {
+                let (item, _, _, catalog_id, _) = jobs[i];
+                (item.clone(), catalog_id.to_string())
+            }).collect();
+            let got = all_in_parallel(&work, move |job: &(T, String)| ask(&job.0, "catalog", kind, &job.1, &[]));
+            for (i, got) in waiting.into_iter().zip(got) {
+                answers[i] = Some(got);
+            }
+        }
+        let answers: Vec<Result<Value, String>> = answers.into_iter().map(|a| a.expect("each catalog asked or ready")).collect();
         struct Row { addon_id: String, addon_name: String, catalog_id: String, catalog_name: String, drafts: Vec<Draft> }
         let mut rows: Vec<Row> = Vec::new();
         let mut batch: Vec<(bool, String, Value)> = Vec::new();
@@ -466,38 +509,70 @@ impl Addons {
     /// the catalog preview or import stored. Nothing is asked for an id not in the registry, and TMDB is never asked.
     pub(super) fn load_title(&self, core: &Core, titles: &ExtTitles, show: bool, local: i64) -> Option<ExtTitle> {
         let all = self.manifests(core);
-        self.load_title_from(titles, show, local, &all, |a, kind, id| self.resource_json_wide(core, a, "meta", kind, id, &[]), |show, imdb| cinemeta_saved(show, imdb))
+        let batch = self.batch();
+        let deadline = batch.deadline();
+        let ready_batch = batch.clone();
+        let ready = move |a: &Addon, kind: &str, id: &str| ready_batch.resource_cached(a, "meta", kind, id, &[]);
+        let ask = move |a: &Addon, kind: &str, id: &str| batch.resource(a, "meta", kind, id, &[], deadline);
+        self.load_title_from_ready(titles, show, local, &all, ready, ask, |show, imdb| cinemeta_saved(show, imdb))
     }
 
-    fn load_title_from<T: Sync>(
+    fn load_title_from<T: Clone + Send + Sync + 'static>(
         &self,
         titles: &ExtTitles,
         show: bool,
         local: i64,
         all: &[(T, Manifest)],
-        ask: impl Fn(&T, &str, &str) -> Result<Value, String> + Sync,
+        ask: impl Fn(&T, &str, &str) -> Result<Value, String> + Send + Sync + 'static,
+        cinemeta: impl Fn(bool, &str) -> Option<Value>,
+    ) -> Option<ExtTitle> {
+        self.load_title_from_ready(titles, show, local, all, |_, _, _| None, ask, cinemeta)
+    }
+
+    fn load_title_from_ready<T: Clone + Send + Sync + 'static>(
+        &self,
+        titles: &ExtTitles,
+        show: bool,
+        local: i64,
+        all: &[(T, Manifest)],
+        ready: impl Fn(&T, &str, &str) -> Option<Result<Value, String>>,
+        ask: impl Fn(&T, &str, &str) -> Result<Value, String> + Send + Sync + 'static,
         cinemeta: impl Fn(bool, &str) -> Option<Value>,
     ) -> Option<ExtTitle> {
         let known = titles.get(show, local)?;
         let kind = kind_word(show);
-        let jobs: Vec<&T> = all.iter().filter(|entry| declares_meta(&entry.1, kind, &known.item)).map(|entry| &entry.0).collect();
+        let wanted = known.item.as_str();
+        let jobs: Vec<T> = all.iter().filter(|entry| declares_meta(&entry.1, kind, wanted)).map(|entry| entry.0.clone()).collect();
         if !jobs.is_empty() {
-            let wanted = known.item.as_str();
-            let answers: Vec<Result<Value, String>> = all_in_parallel(&jobs, |item| {
-                let item = *item;
-                ask(item, kind, wanted)
-            });
-            for answer in answers {
-                let Ok(v) = answer else { continue };
-                let Some(meta) = v.get("meta").filter(|m| m.is_object()) else { continue };
-                if meta.get("id").and_then(Value::as_str).is_some_and(|id| id.trim() != known.item.as_str()) {
-                    continue;
-                }
-                if titles.put(show, &known.item, meta.clone()).is_ok() {
-                    if let Some(found) = titles.get(show, local) {
-                        return Some(found);
+            let mut misses: Vec<T> = Vec::new();
+            let mut loaded: Option<ExtTitle> = None;
+            for item in &jobs {
+                match ready(item, kind, wanted) {
+                    Some(Ok(v)) => {
+                        if let Some(found) = store_meta(titles, show, local, wanted, &v) {
+                            loaded = Some(found);
+                            break;
+                        }
                     }
+                    Some(Err(_)) => {}
+                    None => misses.push(item.clone()),
                 }
+            }
+            if loaded.is_none() && !misses.is_empty() {
+                let wanted_owned = wanted.to_string();
+                let ask = Arc::new(ask);
+                all_in_parallel_early(&misses, move |item| ask(item, kind, &wanted_owned), |_, answer| {
+                    if let Ok(v) = answer {
+                        if let Some(found) = store_meta(titles, show, local, wanted, &v) {
+                            loaded = Some(found);
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            if loaded.is_some() {
+                return loaded;
             }
         }
         if let Some(imdb) = known.imdb.as_deref() {
@@ -600,11 +675,11 @@ mod tests {
             log.lock().unwrap().push(format!("{who}|{res}|{kind}|{id}"));
             Ok(json!({ "metas": [meta(&format!("{who}:{id}"), kind, "A Title")] }))
         };
-        let movies = addons.rows_from(all.clone(), &setting, false, &titles, &ask);
+        let movies = addons.rows_from(all.clone(), &setting, false, &titles, ask.clone());
         assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:top"], "a movie row is only a movie catalog that is on");
         assert_eq!((movies[0]["title"].as_str(), movies[0]["style"].as_str()), (Some("Alpha · Top films"), Some("posters")));
         assert_eq!(*asked.lock().unwrap(), ["a|catalog|movie|top"]);
-        let shows = addons.rows_from(all.clone(), &setting, true, &titles, &ask);
+        let shows = addons.rows_from(all.clone(), &setting, true, &titles, ask);
         assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:shows", "addon:b:series:drama"]);
         assert_eq!(shows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Alpha · Shows", "Beta · Drama"]);
         let asked = asked.lock().unwrap().clone();
@@ -636,15 +711,16 @@ mod tests {
             ("first".to_string(), "first".to_string(), "First".to_string(), first),
             ("second".to_string(), "second".to_string(), "Second".to_string(), second),
         ];
-        let ask = |who: &String, _: &str, _kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+        let metas = Arc::new(metas);
+        let ask = move |who: &String, _: &str, _kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
             if who == "first" {
                 std::thread::sleep(Duration::from_millis(60));
-                Ok(json!({ "metas": metas.clone() }))
+                Ok(json!({ "metas": metas.as_ref().clone() }))
             } else {
                 Ok(json!({ "metas": [meta("tt99999", "movie", "Second Film")] }))
             }
         };
-        let movies = addons.rows_from(vec![all[0].clone()], &Value::Null, false, &titles, &ask);
+        let movies = addons.rows_from(vec![all[0].clone()], &Value::Null, false, &titles, ask.clone());
         assert_eq!(movies.len(), 1);
         let items = movies[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), MOST_CARDS, "an oversized catalog is cut to the limit");
@@ -659,12 +735,12 @@ mod tests {
         assert_eq!(titles.get(false, local).unwrap().item.as_str(), "tt00000", "the preview metadata is stored for the page");
         assert!(!items.iter().any(|c| c["title"] == "Wrong kind" || c["title"] == "Long" || c["title"] == "Empty"));
         // The slow add-on's row stays first, and reversing the add-ons reverses the rows.
-        let both = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let both = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
         assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:first:movie:top", "addon:second:movie:two"]);
         assert_eq!(both[1]["items"][0]["title"], "Second Film");
         let mut reversed = all.clone();
         reversed.reverse();
-        let movies = addons.rows_from(reversed, &Value::Null, false, &titles, &ask);
+        let movies = addons.rows_from(reversed, &Value::Null, false, &titles, ask);
         assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:second:movie:two", "addon:first:movie:top"]);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -676,8 +752,9 @@ mod tests {
         let addons = Addons::default();
         let cat = manifest(vec![catalog("movie", "custom", "Custom picks")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
         let preview = json!({ "id": "custom:film", "type": "movie", "name": "Custom Film", "poster": "https://img.example/c.jpg" });
+        let shown_card = preview.clone();
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), cat)], &Value::Null, false, &titles,
-            |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [preview.clone()] })));
+            move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [shown_card.clone()] })));
         let local = local_id(false, "custom:film");
         assert_eq!((rows[0]["items"][0]["tmdb"].as_i64(), rows[0]["items"][0]["title"].as_str()), (Some(local), Some("Custom Film")));
         assert_eq!(titles.get(false, local).unwrap().item.as_str(), "custom:film");
@@ -719,8 +796,9 @@ mod tests {
         let addons = Addons::default();
         let bare = json!({ "id": "custom:bare", "type": "movie" });
         let cat = manifest(vec![catalog("movie", "list", "List")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let bare_card = bare.clone();
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), cat)], &Value::Null, false, &titles,
-            |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [bare.clone()] })));
+            move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [bare_card.clone()] })));
         assert_eq!(rows.len(), 1);
         let card = &rows[0]["items"][0];
         let local = local_id(false, "custom:bare");
@@ -851,8 +929,8 @@ mod tests {
         let ask = |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
             Ok(json!({ "metas": [meta(&format!("{kind}:{id}"), kind, &format!("{kind} {id}"))] }))
         };
-        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
-        let shows = addons.rows_from(all.clone(), &Value::Null, true, &titles, &ask);
+        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
+        let shows = addons.rows_from(all.clone(), &Value::Null, true, &titles, ask);
         assert_eq!(movies[0]["id"], "addon:a:movie:top");
         assert_eq!(shows[0]["id"], "addon:a:series:top");
         assert_ne!(movies[0]["id"], shows[0]["id"], "one catalog id for both kinds gets two distinct shelves");
@@ -871,8 +949,8 @@ mod tests {
             log.lock().unwrap().push(format!("{kind}:{id}"));
             Ok(json!({ "metas": [meta(&format!("{kind}:{id}"), kind, "A Title")] }))
         };
-        assert!(addons.rows_from(all.clone(), &setting, false, &titles, &ask_log).is_empty());
-        let shows = addons.rows_from(all.clone(), &setting, true, &titles, &ask_log);
+        assert!(addons.rows_from(all.clone(), &setting, false, &titles, ask_log.clone()).is_empty());
+        let shows = addons.rows_from(all.clone(), &setting, true, &titles, ask_log);
         assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:top"]);
         assert_eq!(*asked.lock().unwrap(), ["series:top"], "the film row's off choice never silences the series row");
         let _ = std::fs::remove_dir_all(&d);
@@ -896,7 +974,7 @@ mod tests {
             log.lock().unwrap().push(id.to_string());
             Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
         };
-        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, ask);
         assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:genre", "addon:a:movie:top"]);
         // They're asked side by side, in no order.
         let mut seen = asked.lock().unwrap().clone();
@@ -916,7 +994,7 @@ mod tests {
             log.lock().unwrap().push(id.to_string());
             Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
         };
-        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, ask);
         assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:real"]);
         assert_eq!(*asked.lock().unwrap(), ["real"]);
         let _ = std::fs::remove_dir_all(&d);
@@ -932,7 +1010,7 @@ mod tests {
             let metas: Vec<Value> = (0..30).map(|i| meta(&format!("{id}-{i}"), "movie", &format!("Film {id} {i}"))).collect();
             Ok(json!({ "metas": metas }))
         };
-        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, &ask);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, ask.clone());
         assert_eq!(rows.len(), 2);
         let per_title = d.join("ext-titles");
         assert!(!per_title.exists() || std::fs::read_dir(&per_title).unwrap().next().is_none(), "previews must not write one file per card");
@@ -945,7 +1023,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let same = manifest(vec![catalog("movie", "one", "One"), catalog("movie", "two", "Two")],
             vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
-        let rows2 = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), same)], &Value::Null, false, &again, &ask);
+        let rows2 = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), same)], &Value::Null, false, &again, ask);
         assert_eq!(rows2.len(), 2);
         assert_eq!(std::fs::metadata(d.join("ext-previews.json")).unwrap().modified().unwrap(), before, "an unchanged page does not rewrite the preview file");
 
@@ -1058,8 +1136,8 @@ mod tests {
             let item = if kind == "series" { "saved-show" } else { "saved-film" };
             Ok(json!({ "metas": [meta(item, kind, "Saved")] }))
         };
-        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), movie)], &Value::Null, false, &titles, &ask).len(), 1);
-        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), show)], &Value::Null, true, &titles, &ask).len(), 1);
+        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), movie)], &Value::Null, false, &titles, ask.clone()).len(), 1);
+        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), show)], &Value::Null, true, &titles, ask).len(), 1);
         let film = local_id(false, "saved-film");
         let series = local_id(true, "saved-show");
         link.put_record("fv", &format!("movie|tmdb|{film}"), json!(true)).unwrap();
@@ -1095,8 +1173,8 @@ mod tests {
             let metas: Vec<Value> = (0..MOST_CARDS).map(|i| meta(&format!("{kind}-{id}-{i}"), kind, &format!("Title {id} {i}"))).collect();
             Ok(json!({ "metas": metas }))
         };
-        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
-        let shows = addons.rows_from(all, &Value::Null, true, &titles, &ask);
+        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
+        let shows = addons.rows_from(all, &Value::Null, true, &titles, ask);
         assert_eq!((movies.len(), shows.len()), (MOST_ROWS, MOST_ROWS));
         let first = movies[0]["items"][0]["tmdb"].as_i64().unwrap();
         let no_addons: Vec<(String, Manifest)> = Vec::new();
@@ -1164,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_and_title_meta_ask_every_addon_together_in_one_wait() {
+    fn catalog_rows_ask_every_addon_together_within_one_wait() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let d = dir("all-at-once");
         let titles = ExtTitles::at(&d);
@@ -1174,10 +1252,11 @@ mod tests {
             (id.clone(), id.clone(), format!("Addon {i}"),
                 manifest(vec![catalog("movie", "top", "Top")], vec![ManifestResource::Short("catalog".into()), ManifestResource::Short("meta".into())], &["movie"], &[]))
         }).collect();
-        let calls = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
         let slow = Duration::from_millis(300);
-        let ask = |who: &String, res: &str, kind: &str, id: &str, _extra: &[(&str, &str)]| -> Result<Value, String> {
-            calls.fetch_add(1, Ordering::Relaxed);
+        let ask = move |who: &String, res: &str, kind: &str, id: &str, _extra: &[(&str, &str)]| -> Result<Value, String> {
+            counted.fetch_add(1, Ordering::Relaxed);
             // Slow add-ons all wait out their 4 s quick-lookup deadline in real life; the first one answers at once.
             if who != "a0" {
                 std::thread::sleep(slow);
@@ -1189,21 +1268,148 @@ mod tests {
             }
         };
         let started = Instant::now();
-        let rows = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let rows = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
         let took = started.elapsed();
         assert_eq!(rows.len(), 10, "every shelf is kept");
         assert_eq!(calls.load(Ordering::Relaxed), 10, "each catalog is asked once");
-        assert!(took < Duration::from_millis(600), "ten slow catalogs cost one wait, not waves of four: {took:?}");
+        assert!(took < Duration::from_millis(600), "ten slow catalogs cost one wait, not waves: {took:?}");
 
         let local = titles.put(false, "ttcustom", json!({ "id": "ttcustom", "type": "movie", "name": "Known" })).unwrap();
-        calls.store(0, Ordering::Relaxed);
         let named: Vec<(String, Manifest)> = all.iter().map(|x| (x.0.clone(), x.3.clone())).collect();
         let started = Instant::now();
-        let loaded = addons.load_title_from(&titles, false, local, &named, |who, kind, id| ask(who, "meta", kind, id, &[]), |_, _| None).expect("title loaded from add-ons");
+        let loaded = addons.load_title_from(&titles, false, local, &named, move |who, kind, id| ask(who, "meta", kind, id, &[]), |_, _| None).expect("title loaded from add-ons");
         let took = started.elapsed();
         assert_eq!(loaded.meta["name"].as_str(), Some("Loaded"), "the first add-on's valid answer is used");
-        assert_eq!(calls.load(Ordering::Relaxed), 10, "each add-on with meta is asked once");
-        assert!(took < Duration::from_millis(600), "ten slow meta asks cost one wait, not waves of four: {took:?}");
+        assert!(took < Duration::from_millis(600), "title meta waits inside one deadline, not waves: {took:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn title_meta_returns_when_a_valid_answer_arrives_despite_slow_addons() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = dir("early-meta");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let local = titles.put(false, "ttcustom", json!({ "id": "ttcustom", "type": "movie", "name": "Known" })).unwrap();
+        let named: Vec<(String, Manifest)> = (0..10).map(|i| {
+            (format!("a{i}"), manifest(vec![], vec![ManifestResource::Short("meta".into())], &["movie"], &[]))
+        }).collect();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let wait_gate = gate.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let ask = move |who: &String, kind: &str, id: &str| -> Result<Value, String> {
+            counted.fetch_add(1, Ordering::Relaxed);
+            if who != "a5" {
+                let (open, change) = &*wait_gate;
+                let guard = open.lock().unwrap();
+                let _ = change.wait_timeout_while(guard, Duration::from_secs(2), |open| !*open).unwrap();
+            }
+            Ok(json!({ "meta": meta(id, kind, "Fast") }))
+        };
+        let started = Instant::now();
+        let loaded = addons.load_title_from(&titles, false, local, &named, ask, |_, _| None).expect("title loaded from add-ons");
+        let took = started.elapsed();
+        {
+            let (open, change) = &*gate;
+            *open.lock().unwrap() = true;
+            change.notify_all();
+        }
+        assert_eq!(loaded.meta["name"].as_str(), Some("Fast"));
+        assert!(took < Duration::from_millis(600), "the first valid add-on answer returns without waiting for slow ones: {took:?}");
+        let asked = calls.load(Ordering::Relaxed);
+        assert!((1..=10).contains(&asked), "each add-on asked at most once: {asked}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn core_at(dir: std::path::PathBuf, link: Arc<Link>) -> Arc<Core> {
+        use crate::Config;
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("media.json"), json!({ "folders": [], "files": [], "scanned": 0 }).to_string()).unwrap();
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("matcher.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let search = crate::search::Search::new(Config::default(), services.clone());
+        Arc::new(Core {
+            account_panel: String::new(),
+            listen: String::new(),
+            tickets: Default::default(),
+            hosts: Vec::new(),
+            shared,
+            guides,
+            status_now: Default::default(),
+            search,
+            link,
+            provider,
+            matcher,
+            services,
+            lan,
+            tv: Default::default(),
+            images: Arc::new(crate::images::Images::new(dir.join("images"), 1 << 20)),
+            meta: Arc::new(crate::meta::Meta::new(dir.join("meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("anime")),
+            library: None,
+            media: Some(Arc::new(crate::media::Media::new(&media_dir))),
+            api: crate::api::Api::new(dir.join("api")),
+        })
+    }
+
+    #[test]
+    fn cached_catalog_rows_fan_out_without_a_thread_burst() {
+        let d = dir("cached-rows");
+        let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+        let mut cats: Vec<Value> = Vec::new();
+        for i in 0..MOST_ROWS {
+            cats.push(json!({ "type": "movie", "id": format!("c{i}"), "name": format!("Row {i}") }));
+        }
+        let manifest_body = json!({ "id": "a", "name": "A", "resources": ["catalog"], "types": ["movie"], "catalogs": cats }).to_string();
+        let (base, asked) = serve(move |url| {
+            if url.ends_with("/manifest.json") {
+                return (200, manifest_body.clone());
+            }
+            let id = url.rsplit('/').next().unwrap_or("").trim_end_matches(".json");
+            (200, json!({ "metas": [meta(&format!("tt{id}"), "movie", "A Title")] }).to_string())
+        });
+        link.put_record("st", "stremioAddons", json!([{ "manifestUrl": format!("{base}/a/manifest.json"), "name": "A" }])).unwrap();
+        let core = core_at(d.clone(), link);
+        let titles = Arc::new(ExtTitles::at(&d));
+        let first = core.api.addons.rows(&core, &titles, false);
+        assert_eq!(first.len(), MOST_ROWS);
+        let before_asked = asked.lock().unwrap().len();
+        let baseline = std::fs::read_dir("/proc/self/task").unwrap().count();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watching = Arc::new(AtomicBool::new(true));
+        let watch_peak = peak.clone();
+        let watch_on = watching.clone();
+        let watcher = std::thread::spawn(move || {
+            while watch_on.load(Ordering::Relaxed) {
+                let now = std::fs::read_dir("/proc/self/task").map(|t| t.count()).unwrap_or(0);
+                watch_peak.fetch_max(now, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let start = Arc::new(std::sync::Barrier::new(9));
+        let mut callers = Vec::new();
+        for _ in 0..8 {
+            let (core, titles, start) = (core.clone(), titles.clone(), start.clone());
+            callers.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..10 {
+                    assert_eq!(core.api.addons.rows(&core, &titles, false).len(), MOST_ROWS);
+                }
+            }));
+        }
+        start.wait();
+        for c in callers { c.join().unwrap(); }
+        watching.store(false, Ordering::Relaxed);
+        watcher.join().unwrap();
+        assert_eq!(asked.lock().unwrap().len(), before_asked, "cached catalogs were not fetched again");
+        let extra = peak.load(Ordering::Relaxed).saturating_sub(baseline);
+        assert!(extra < 32, "cached rows spawned {} extra threads; eight callers should need only their own", extra.saturating_sub(8));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1217,10 +1423,10 @@ mod tests {
         let ask = |_: &String, _: &str, kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
             Ok(json!({ "metas": [meta("tt1", kind, "One"), meta("tt2", kind, "Two"), meta("tt3", kind, "Three")] }))
         };
-        let first = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let first = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
         assert_eq!(first.len(), 1);
         let _ = super::super::ext_titles::count_title_clones(true);
-        let again = addons.rows_from(all, &Value::Null, false, &titles, &ask);
+        let again = addons.rows_from(all, &Value::Null, false, &titles, ask);
         assert_eq!(again, first, "an existing title makes the same cards");
         assert_eq!(super::super::ext_titles::count_title_clones(false), 0, "existing catalog cards copied stored title metadata");
         let _ = std::fs::remove_dir_all(&d);

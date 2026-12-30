@@ -681,6 +681,49 @@ fn slow_manifests_are_all_fetched_together_in_one_wait() {
 }
 
 #[test]
+fn cached_manifests_fan_out_without_a_thread_burst() {
+    let (base, asked) = serve(|url| {
+        let id = url.trim_start_matches('/').trim_end_matches("/manifest.json");
+        (200, json!({ "id": id, "name": id, "resources": ["meta"] }).to_string())
+    });
+    let addons = Arc::new(Addons::default());
+    let list: Vec<Addon> = (0..12).map(|i| Addon::new(&format!("{base}/c{i}/manifest.json"), &format!("C{i}")).unwrap()).collect();
+    let first = addons.manifests_of(list.clone());
+    assert_eq!(first.len(), 12);
+    let before_asked = asked.lock().unwrap().len();
+    let baseline = std::fs::read_dir("/proc/self/task").unwrap().count();
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watching = Arc::new(AtomicBool::new(true));
+    let watch_peak = peak.clone();
+    let watch_on = watching.clone();
+    let watcher = std::thread::spawn(move || {
+        while watch_on.load(std::sync::atomic::Ordering::Relaxed) {
+            let now = std::fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or(0);
+            watch_peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let start = Arc::new(std::sync::Barrier::new(9));
+    let mut callers = Vec::new();
+    for _ in 0..8 {
+        let (addons, list, start) = (addons.clone(), list.clone(), start.clone());
+        callers.push(std::thread::spawn(move || {
+            start.wait();
+            for _ in 0..10 {
+                assert_eq!(addons.manifests_of(list.clone()).len(), 12);
+            }
+        }));
+    }
+    start.wait();
+    for c in callers { c.join().unwrap(); }
+    watching.store(false, Ordering::Relaxed);
+    watcher.join().unwrap();
+    assert_eq!(asked.lock().unwrap().len(), before_asked, "cached manifests were not fetched again");
+    let extra = peak.load(Ordering::Relaxed).saturating_sub(baseline);
+    assert!(extra < 32, "cached manifests spawned {} extra threads; eight callers should need only their own", extra.saturating_sub(8));
+}
+
+#[test]
 fn concurrent_requests_for_one_manifest_share_a_fetch() {
     let seen = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
