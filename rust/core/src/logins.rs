@@ -737,7 +737,7 @@ fn open_of(p: &Value, v: &Value, id: String, read: Present) -> Option<Open> {
 
 /// What a presence says is open: a row per pane (`mv:<id>`), falling back to the old single player.
 fn players(p: &Value) -> Vec<Open> {
-    pane_views(p).into_iter().map(|(v, id, read)| open_of(p, v, id, read)).collect()
+    pane_views(p).into_iter().filter_map(|(v, id, read)| open_of(p, v, id, read)).collect()
 }
 
 /// The local presence's rows, one per pane: (row id, playlist, key, live).
