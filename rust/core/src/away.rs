@@ -42,13 +42,15 @@ const FEW: u64 = 512 << 10;
 const BUFFERED: Duration = Duration::from_millis(1);
 /// A write held this long means the reader is full, not that the line is slow.
 const HELD: Duration = Duration::from_millis(20);
+/// A write taking more than this many times the wait over a stretch means the reader, not the line, is holding it up.
+const BUSY: u32 = 4;
 /// A wait this long is an idle connection or a server thinking, not a transfer in progress.
 const IDLE: Duration = Duration::from_secs(2);
 /// A chunk either way.
 const CHUNK: usize = 64 << 10;
 const READ: usize = 16 << 10;
 
-/// One sustained figure: bits a second over a stretch in which the reader waited.
+/// One sustained figure: bits a second over a stretch of transferring.
 #[derive(Clone, Copy)]
 struct Sample { at: Instant, bps: u64 }
 
@@ -130,7 +132,8 @@ impl Meter {
             self.draining = false;
             self.reset();
         }
-        if self.wrote > self.waited / 16 {
+        // Bytes read with no wait at all while writes took time were already buffered.
+        if self.wrote > Duration::ZERO && self.waited.is_zero() || self.wrote > self.waited.saturating_mul(BUSY) {
             self.draining = true;
             self.reset();
             return;
@@ -139,9 +142,8 @@ impl Meter {
         self.bytes = self.bytes.saturating_add(bytes);
         self.waited = self.waited.saturating_add(wait);
         if self.bytes >= FEW && self.waited >= LEAST {
-            if self.wrote <= self.waited / 16 {
-                self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
-            }
+            // Writes are part of the stretch: without them a slow player would make the line look faster.
+            self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited.saturating_add(self.wrote));
             self.reset();
         }
     }
@@ -150,7 +152,7 @@ impl Meter {
     /// was already buffered until a read has to wait on the line again.
     fn wrote(&mut self, took: Duration, wait: Duration) {
         self.wrote = self.wrote.saturating_add(took);
-        if took >= HELD || (took >= BUFFERED && took > wait) || self.wrote > self.waited / 16 {
+        if took >= HELD || (took >= BUFFERED && took > wait) || self.wrote > self.waited.saturating_mul(BUSY) {
             self.draining = true;
             self.reset();
         }

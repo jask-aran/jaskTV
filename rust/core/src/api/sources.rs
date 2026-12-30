@@ -1254,7 +1254,9 @@ impl Api {
         };
         let known = held(key);
         let fails = |t: &Torrent| { self.failed_torrents.lock().unwrap().insert(t.hash.clone(), Instant::now()); };
-        let best = || found(&|r| r["pick"] == true);
+        // A word on how it streams is a preference, not a condition: without one (or with a dead one) the best offered torrent still plays.
+        let some = |r: &Value| r["origin"] == "torrent" && r["hash"].as_str().is_some_and(|h| !h.is_empty());
+        let best = || found(&|r| r["pick"] == true).or_else(|| found(&some));
         let (t, to) = match known.or_else(by_hash).or_else(|| if hash.is_empty() { best() } else { found(&|r| r["hash"] == hash) }) {
             Some(t) => match open(&t) {
                 Ok(to) => (t, to),
