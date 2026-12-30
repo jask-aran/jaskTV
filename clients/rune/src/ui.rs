@@ -11911,7 +11911,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
         } else {
             edit.text.clone()
         };
-        return row().key(key).grow(1.0).shrink().min_w(0.0).h(44.0).radius(10.0).px(14.0).items_center()
+        return row().key(key).label(hint).grow(1.0).shrink().min_w(0.0).h(44.0).radius(10.0).px(14.0).items_center()
             .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Pointer)
             .help("Edit with the on-screen keyboard")
             .tv().on_press(move |s: &mut State| s.open_tv_keyboard(key))

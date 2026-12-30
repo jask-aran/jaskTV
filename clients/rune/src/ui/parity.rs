@@ -948,6 +948,18 @@ fn a_tv_types_a_folder_path_into_the_folder_field() {
     assert_eq!(rt.state.query.text, "", "search is left alone");
 }
 
+/// A page field has the same name for a screen reader on every layout, not what was typed or the keyboard's hint.
+#[test]
+fn a_pages_fields_are_named_for_a_screen_reader() {
+    let mut rt = runtime(|s| {
+        (s.dest, s.settings_page, s.playlists, s.adding_playlist) = (Dest::Settings, Some(settings::Page::Sources), Some(Vec::new()), true);
+        s.pl_name = TextEdit::new("My list");
+    });
+    frames(&mut rt, 20);
+    let field = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pl-name")).expect("the name field");
+    assert_eq!(field.accessible_name.as_deref(), Some("Name (optional)"));
+}
+
 /// Add-ons with torrents only say where they play without calling this computer a PC on a Mac or Linux.
 #[test]
 fn torrent_only_addons_say_computer_not_pc() {
