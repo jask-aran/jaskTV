@@ -3548,8 +3548,14 @@ impl State {
 
     pub fn load_playlists(&mut self) {
         net::get(&self.handle, "/api/playlists", |s: &mut State, r: Result<Vec<model::PlaylistRow>, String>, _| {
-            if let Ok(rows) = r { s.playlists = Some(rows); }
+            if let Ok(rows) = r { s.take_playlists(rows); }
         });
+    }
+
+    /// Other playlists than before have other channels: Live TV asks for them now, not in the minutes a page is good for.
+    pub(crate) fn take_playlists(&mut self, rows: Vec<model::PlaylistRow>) {
+        if self.playlists.as_ref().is_some_and(|had| *had != rows) { self.live.ask_again(); }
+        self.playlists = Some(rows);
     }
 
     pub fn profile(&self) -> Option<&model::Profile> { self.profiles.iter().find(|p| p.active) }

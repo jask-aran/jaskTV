@@ -1086,6 +1086,8 @@ impl Guide {
 
     /// Has the sports read again at once: a team is followed now that wasn't.
     pub(crate) fn reread_sport(&mut self) { self.sport_at = 0.0; }
+    /// Every page asks for what it shows as soon as it's looked at.
+    pub(crate) fn ask_again(&mut self) { (self.sport_at, self.tv_at, self.browse_at, self.refresh) = (0.0, 0.0, 0.0, 0.0); }
 
     /// Core is still working something out: ask again soon.
     fn settling(&self) -> bool { self.sport.loading || self.tv.loading || self.browse.loading || self.data.sorting }
@@ -1745,6 +1747,22 @@ mod tests {
         });
     }
     fn on(rt: &rune::Runtime<State>) -> String { rt.state.live_key().unwrap().to_string() }
+
+    /// A page of Live TV looked at before there was a playlist said that there is nothing, and was good for five minutes.
+    #[test]
+    fn other_playlists_have_live_tv_ask_again() {
+        let mut rt = runtime(View::Channels, (960.0, 540.0), |_| {});
+        let row = |uid: &str| crate::model::PlaylistRow { uid: uid.into(), enabled: true, ..Default::default() };
+        let mut due = |rows: Vec<crate::model::PlaylistRow>| {
+            (rt.state.live.browse_at, rt.state.live.tv_at) = (300.0, 300.0);
+            rt.state.take_playlists(rows);
+            (rt.state.live.browse_at, rt.state.live.tv_at)
+        };
+        assert_eq!(due(vec![]), (300.0, 300.0), "the first time they're read nothing has changed");
+        assert_eq!(due(vec![row("a")]), (0.0, 0.0));
+        assert_eq!(due(vec![row("a")]), (300.0, 300.0), "the same ones");
+        assert_eq!(due(vec![]), (0.0, 0.0), "taken away");
+    }
 
     /// A game with one stream and nothing on it: the player says so, when the game began, and what else there is to do.
     #[test]
