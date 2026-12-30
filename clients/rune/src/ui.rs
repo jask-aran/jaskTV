@@ -9151,7 +9151,7 @@ struct DesktopDensePlan {
     /// Watch alongside fits directly on the toolbar (only a computer's toolbar draws it).
     alongside: bool,
     /// Watch together sits in the bottom row beside Devices only when it fits beside every control planned without it;
-    /// otherwise it is behind More if the row already has it, else on the devices sheet.
+    /// otherwise it is behind More if the row already has it, else on the devices sheet when there is one.
     room: bool,
     more: bool,
     more_label: bool,
@@ -9262,16 +9262,20 @@ fn desktop_dense_plan(
     };
     let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, sleep_active);
     // Watch together gets the last place: it never moves or pushes out a control already in the row. If the row needs
-    // More anyway, More carries it; if it does not, the devices sheet is its place (devices/view.rs).
+    // More anyway, More carries it; if the Devices button is there, the devices sheet is its place (devices/view.rs).
+    // With neither, fall through to the More plan so the button is still reachable.
     let with_room = |p: DesktopDensePlan| {
-        let mut with = DesktopDensePlan { room: true, ..p };
-        if width_of(&with) <= bar_w { return with; }
-        with.room = false;
-        with
+        let with = DesktopDensePlan { room: true, ..p };
+        if width_of(&with) <= bar_w { return Some(with); }
+        (p.more || p.devices).then_some(p)
     };
-    if width_of(&all) <= bar_w { return with_room(all); }
+    if width_of(&all) <= bar_w {
+        if let Some(p) = with_room(all) { return p; }
+    }
     let icons = DesktopDensePlan { tracks_label: false, ..all };
-    if tv && width_of(&icons) <= bar_w { return with_room(icons); }
+    if tv && width_of(&icons) <= bar_w {
+        if let Some(p) = with_room(icons) { return p; }
+    }
 
     let mut picked = DesktopDensePlan { pause: !centre, more: true, more_label: bar_w >= 480.0, ..Default::default() };
     // Priority for what stays direct when room runs out: position/time, transport, then right
@@ -9308,7 +9312,7 @@ fn desktop_dense_plan(
     enable!(pip = pip);
     enable!(mute = !tv || quiet);
     enable!(alongside = direct_alongside);
-    with_room(picked)
+    with_room(picked).unwrap_or(picked)
 }
 
 #[cfg(test)]
@@ -9407,6 +9411,24 @@ mod desktop_player_tests {
         let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false, false);
         assert!(up.more && !up.room, "a row already carrying More keeps it behind More: {up:?}");
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
+    }
+
+    /// Without a Devices button (a website scene with no other screens) Watch together is never dropped onto a
+    /// devices sheet that cannot be opened: a row with no room for it shows More to carry it instead.
+    #[test]
+    fn watch_together_stays_reachable_without_devices() {
+        let without_room = DesktopDensePlan {
+            next: true, mute: true, time: true, tracks: true, speed: true, sources: true, episodes: true,
+            sleep: true, aspect: true, pip: true, ..Default::default()
+        };
+        let full = desktop_dense_plan_width(&without_room, 44.0, 8.0, 110.5, true);
+        let with_room = desktop_dense_plan_width(&DesktopDensePlan { room: true, ..without_room }, 44.0, 8.0, 110.5, true);
+        let bar_w = (full + with_room) / 2.0;
+        // The phone landscape inputs of the test above, with embedded = false (no Devices button).
+        let p = desktop_dense_plan(bar_w, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, false, false, true, true, true, false, false, false, false);
+        assert!(!p.devices, "there is no Devices button to open a sheet from: {p:?}");
+        assert!(p.room || p.more, "Watch together is in the row or behind More: {p:?}");
+        assert!(desktop_dense_plan_width(&p, 44.0, 8.0, 110.5, true) <= bar_w, "the row still fits");
     }
 }
 
