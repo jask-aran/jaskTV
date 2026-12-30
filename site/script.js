@@ -295,7 +295,7 @@ const PARTS = !alone ? [
   { id: "search", by: "desktop", at: "home", s: 11, says: "One search finds it,\non every screen" },
   { id: "typed", by: "tv", at: "home", s: 11, says: "Or type on your phone,\nand find it on your TV", room: "tv", lit: ["tv", "phone"] },
   // Live: the week on all three, a game on the computer, the seasons on the TV, and what's on now on all of them.
-  { id: "week", by: "phone", at: "home", s: 4, says: "This week’s games,\nwith live scores", game: true },
+  { id: "week", by: "tv", at: "home", s: 4, says: "This week’s games,\nwith live scores", game: true },
   { id: "game", by: "desktop", at: "live", s: 9, says: "Open any game for player\nstats and the standings", room: "desktop", over: true },
   { id: "stream", by: "desktop", at: "live", s: 6, says: "Go straight from\na game to its stream", room: "desktop", game: true },
   { id: "season", by: "tv", at: "live", s: 6, says: "Every league’s season,\nside by side", room: "tv", game: true },
@@ -353,9 +353,9 @@ const STORIES = {
       async discover() {
         await both(async () => {
           if (!(await h.where("hero-0"))) await h.press(PAGE.movies);
-          await h.rest(900); await h.bring("hero-0", 0.1, 1700); await h.rest(700); await h.press("hero-next"); await h.rest(1300); await h.press("hero-next"); await h.rest(1200);
-          await h.bring("for-you-because-45745-0", 0.2, 1700); await h.rest(1100); await h.bring("new-0", 0.24, 1800); await h.rest(1000); await h.bring("trending-2", 0.3, 1300);
-        }, async () => { await tv.rest(500); await tv.keys("Top Right", 420); await tv.key("OK"); await tv.rest(1300); await tv.keys("Down Down Right Down Right Down Right Down Right", 1150); },
+          await h.rest(400); await h.bring("hero-0", 0.1, 1400); await h.rest(500); await h.press("hero-next"); await h.rest(1200);
+          await h.bring("for-you-because-45745-0", 0.2, 1500); await h.rest(1000); await h.bring("new-0", 0.24, 1500); await h.rest(1000); await h.bring("trending-2", 0.3, 1100);
+        }, async () => { await tv.rest(500); await tv.keys("Top Right", 420); await tv.key("OK"); await tv.rest(1300); await tv.keys("Down Down Right Down Right Down Right Down Right", 950); },
         async () => {
           await phone.rest(700); if (!(await phone.where(["hero-0", "seeall-0-server-recent"]))) { await phone.press(PAGE.movies); await phone.rest(700); }
           for (let i = 0; i < 5; i++) { if (await phone.where("hero-0")) { await phone.bring("hero-0", 0.2, 1000); break; } await phone.scroll(360, 900); }
@@ -389,7 +389,7 @@ const STORIES = {
           await h.press(`cell-${game.id}`); await h.rest(1300);
           // It was folded the last time round.
           if (await h.where("week-panel-score")) await h.press("week-panel-more");
-          await h.rest(700); await h.scroll(380, 1500); await h.rest(900); if (await h.where("week-panel-more")) await h.press("week-panel-more"); await h.rest(300); await h.scroll(-700, 900);
+          await h.rest(1100); await h.scroll(190, 1300); await h.rest(1500); if (await h.where("week-panel-more")) await h.press("week-panel-more"); await h.rest(300); await h.scroll(-700, 900);
         }, async () => { await tv.seek(`cell-${game.id}`); await tv.key("OK"); await tv.rest(2300); await tv.key("Right"); await tv.rest(1900); await tv.key("Back"); },
         async () => {
           // A phone keeps the finished ones folded away.
@@ -417,7 +417,7 @@ const STORIES = {
       },
       async now() {
         const go = async (x) => { if (!(await x.where("live-tab-1"))) { await x.press(PAGE.live); await x.rest(500); } await x.press("live-tab-1"); await x.rest(1200); };
-        await both(async () => { await go(h); await middle(h); await h.scroll(320, 2200); await h.rest(900); await h.scroll(260, 2000); await h.rest(700); },
+        await both(async () => { await go(h); await middle(h); await h.scroll(170, 1700); await h.rest(1100); await h.scroll(150, 1600); await h.rest(900); },
           async () => { if (!(await tv.where("live-tab-1"))) { await picks(PAGE.live); await tv.rest(500); } await picks("live-tab-1"); await tv.rest(1200); await tv.keys("Down Down Down Right Right Down", 850); },
           async () => { await phone.rest(400); await go(phone); await phone.scroll(300); await phone.rest(900); await phone.scroll(260); });
       },
@@ -445,8 +445,8 @@ const STORIES = {
       async keep() {
         await both(async () => {
           await h.rest(400); if (!(await h.where("sources"))) { await h.press(PAGE.home); await h.rest(700); await h.press(Array.from({ length: 12 }, (_, n) => `recent-${FILM}-${n}`)); await h.rest(900); }
-          await h.press("sources"); await h.find(OTHER); await h.rest(700); await h.press(`dl-new-${OTHER.slice(5)}`); await h.rest(1100);
-          await h.press("close-sources"); await h.rest(300); await h.press("nav-downloads"); await h.rest(3200); await h.press("downloads-close"); await h.rest(300); await h.press(PAGE.home); await h.find(RESUME); await h.rest(600);
+          await h.press("sources"); await h.find(OTHER); await h.rest(700); await h.press(`dl-new-${OTHER.slice(5)}`); await h.rest(800);
+          await h.press("close-sources"); await h.rest(200); await h.press("nav-downloads"); await h.rest(2600); await h.press("downloads-close"); await h.rest(300); await h.press(PAGE.home); await h.find(RESUME); await h.rest(600);
         }, async () => {
           // It says where its stream went, and is told OK.
           await tv.rest(1200); if (await tv.where("taken-ok")) { await tv.key("OK"); await tv.rest(900); } await tv.seek(PAGE.home);
