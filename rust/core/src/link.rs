@@ -61,7 +61,7 @@ struct Left {
 }
 
 /// What a device has of its own without an account, and what goes to the account later when it can't be reached.
-const KEPT: [&str; 11] = ["pl", "st", "wp", "fv", "cw", "cm", "tv", "pr", "rm", "srcpref", "xp"];
+const KEPT: [&str; 12] = ["pl", "st", "wp", "fv", "cw", "cm", "tv", "pr", "rm", "srcpref", "xp", "rec"];
 
 /// Settings that hold a whole list: what was put in one here joins what the account has in it.
 const LISTS: [&str; 5] = ["stremioAddons", "followedSports", "followedTeams", "liveRegions", "hiddenCategories"];
@@ -2078,7 +2078,7 @@ impl Link {
                     synced.pending_positions.remove(key);
                 }
             },
-            "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref" | "xp" => match value {
+            "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref" | "xp" | "rec" => match value {
                 Some(v) => {
                     synced.shared.insert((coll.into(), key.into()), v.clone());
                 }
@@ -2548,7 +2548,7 @@ impl Link {
                                     if let Some(r) = records::open(&account_key, sealed) { Self::apply_client_record(&mut synced, r); }
                                 } else {
                                     if synced.stamps.get(&at).is_none_or(|h| h < stamp) { synced.stamps.insert(at.clone(), stamp.clone()); }
-                                    if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
+                                    if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
                                         synced.shared.insert(at.clone(), value.clone());
                                     }
                                 }
@@ -2562,7 +2562,7 @@ impl Link {
                                     Self::apply_client_record(&mut synced, r);
                                 } else {
                                     synced.stamps.insert(at.clone(), r.stamp.clone());
-                                    if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
+                                    if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "rec") {
                                         match r.value { Some(v) => { synced.shared.insert(at, v); }, None => { synced.shared.remove(&at); } }
                                     }
                                 }
@@ -2712,7 +2712,7 @@ impl Link {
                         .stamps
                         .insert((coll.to_string(), key.to_string()), stamp);
                 }
-                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
+                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
                     match value {
                         Some(value) => synced.shared.insert((coll.to_string(), key.to_string()), value),
                         None => synced.shared.remove(&(coll.to_string(), key.to_string())),
@@ -2739,7 +2739,7 @@ impl Link {
                 synced
                     .stamps
                     .insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
+                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
                     match r.value {
                         Some(v) => {
                             synced.shared.insert((r.coll, r.key), v);
@@ -2751,7 +2751,7 @@ impl Link {
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr" | "rm" | "xp") {
+        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
             self.save_synced();
         }
         Ok(())
@@ -2958,7 +2958,7 @@ impl Link {
             };
             // Only what devices tell each other. The rest comes from the account, which knows who was taken off it: a
             // device that was still has the key.
-            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "xp") {
+            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "xp" | "rec") {
                 continue;
             }
             let mut synced = self.synced.lock().unwrap();
@@ -2998,6 +2998,22 @@ impl Link {
             return;
         }
         if matches!(r.coll.as_str(), "fv" | "cw" | "srcpref" | "xp") {
+            let at = (r.coll, r.key);
+            if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
+                return;
+            }
+            synced.stamps.insert(at.clone(), r.stamp);
+            match r.value {
+                Some(v) => {
+                    synced.shared.insert(at, v);
+                }
+                None => {
+                    synced.shared.remove(&at);
+                }
+            }
+            return;
+        }
+        if r.coll == "rec" {
             let at = (r.coll, r.key);
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
                 return;
@@ -3168,7 +3184,7 @@ impl Link {
                 synced.core_record = r.value.clone();
                 continue;
             }
-            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
+            if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "rec") {
                 match r.value {
                     Some(v) => {
                         synced.shared.insert((r.coll, r.key), v);
@@ -4720,6 +4736,20 @@ mod profile_tests {
         assert!(!has("pr", "here1") && !has("tv", "here1|abc") && !s.pending.contains_key(&of("pr", "here1")));
         assert_eq!(s.positions["there|movie|a|1"]["p"], 1, "the account's stays until the newer one is sent");
         assert_eq!(s.pending[&of("wp", "there|movie|a|1")].value.as_ref().unwrap()["p"], 5);
+    }
+
+    #[test]
+    fn recording_records_are_kept_and_shared_locally_and_from_the_account() {
+        assert!(KEPT.contains(&"rec"));
+        let mut s = Synced::default();
+        let at = ("rec".to_string(), "rule|r1".to_string());
+        Link::apply_local(&mut s, "rec", "rule|r1", &Some(json!({ "id": "r1" })));
+        assert_eq!(s.shared.get(&at), Some(&json!({ "id": "r1" })));
+        // An account copy also lands in shared, and a newer one replaces it; a removal deletes it.
+        Link::apply_client_record(&mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "2".into(), value: Some(json!({ "id": "r1", "off": true })), seq: 2 });
+        assert_eq!(s.shared[&at]["off"], json!(true));
+        Link::apply_client_record(&mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "3".into(), value: None, seq: 3 });
+        assert!(!s.shared.contains_key(&at));
     }
 }
 

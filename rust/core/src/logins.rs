@@ -65,6 +65,9 @@ pub struct Open {
     pub kind: Use,
     /// The playlist's id in the account.
     pub playlist: String,
+    /// The playing key (playlist and channel or film), so another device can tell the same channel from another.
+    #[serde(default)]
+    pub key: String,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -453,7 +456,7 @@ fn pane_views(p: &Value) -> Vec<(&Value, String)> {
 
 /// One presence row as a logins row; each pane inherits the device's who and art from the top-level presence.
 fn open_of(p: &Value, v: &Value, id: String) -> Option<Open> {
-    let (playlist, _key, key_live) = present_key(v)?;
+    let (playlist, key, key_live) = present_key(v)?;
     let item: Option<CastItem> = serde_json::from_value(v["item"].clone()).ok();
     let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let title = if text("title").is_empty() { item.map_or_else(String::new, |i| i.title) } else { text("title") };
@@ -463,6 +466,7 @@ fn open_of(p: &Value, v: &Value, id: String) -> Option<Open> {
         kind: Use::Play,
         title,
         playlist,
+        key,
         detail: text("detail"),
         live: key_live || v["kind"].as_str() == Some("live"),
         paused: (v["playing"] == false).then_some(0),
@@ -737,7 +741,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
             return (200, json!({ "leave": false }));
         }
         // Put down first, checked second: the server's own work looks here after taking its place in the gate.
-        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
+        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, key: String::new(), title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = state.rows.entry(login.clone()).or_default();
         // Its last file may have closed a moment ago, before it said so.
         let its_own = rows.iter().any(|r| r.device == device && !r.open.kind.watched());
@@ -827,7 +831,7 @@ pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
         let Some(playlist) = core.api.playlist_of_login(core, &h.login) else { continue };
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };
-        out.push((h.login, Open { id: format!("core-{}", h.id), kind, playlist, title: String::new(), detail: String::new(), paused: None, live: h.live, who: Value::Null, art: Value::Null }));
+        out.push((h.login, Open { id: format!("core-{}", h.id), kind, playlist, key: String::new(), title: String::new(), detail: String::new(), paused: None, live: h.live, who: Value::Null, art: Value::Null }));
     }
     out
 }
@@ -1416,7 +1420,7 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
         .map(|(login, name, playlists)| {
             let mut ours: Vec<Value> = Vec::new();
             for r in state.rows.get(&login).into_iter().flatten() {
-                ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail, "who": r.open.who, "art": r.open.art,
+                ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail, "key": r.open.key, "who": r.open.who, "art": r.open.art,
                     "seconds": now.saturating_duration_since(r.since).as_secs(), "heard": now.saturating_duration_since(r.heard).as_secs(),
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
                     "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
@@ -1424,7 +1428,7 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
             for (_, o) in own.iter().filter(|(l, _)| *l == login) {
                 // A browser playing through this server isn't a device of the account.
                 let name = if o.kind.watched() && !core.link.in_app() { "A web player".into() } else { core.link.name() };
-                ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
+                ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "key": o.key, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
                     "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": false }));
             }
             let (streams, allowed, age) = core.provider.last_count(&login);
@@ -1447,7 +1451,7 @@ mod tests {
     use super::*;
 
     fn open(id: &str, kind: Use, title: &str) -> (String, Open) {
-        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
+        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), key: String::new(), title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
     }
     /// A device that waits plays nothing yet: a stream still counted is one that ended, or a stranger's.
     #[test]
@@ -1836,7 +1840,7 @@ mod tests {
 
     #[test]
     fn free_and_own_rows_have_no_login_so_used_and_presence_leave_them_out() {
-        let open = |id: &str, playlist: &str| Open { id: id.into(), kind: Use::Play, playlist: playlist.into(), title: String::new(),
+        let open = |id: &str, playlist: &str| Open { id: id.into(), kind: Use::Play, playlist: playlist.into(), key: String::new(), title: String::new(),
             detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = vec![open("mv:p0", "p1"), open("mv:p1", "free"), open("mv:p2", "own"), open("mv:p3", "own:film")];
         let kept = with_login(rows, |pl| (pl == "p1").then(|| "login-a".to_string()));
