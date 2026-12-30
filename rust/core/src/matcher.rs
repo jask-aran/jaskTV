@@ -1322,6 +1322,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        // The free channels are a playlist too while there is no other.
+        link.put_record("st", crate::free::SETTING, json!(false)).unwrap();
         let provider = Provider::new(dir.join("provider"), link.clone(), true);
         let m = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
         m.may_match.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -13,7 +13,7 @@ mod parts;
 mod player;
 mod preview;
 mod season;
-mod sport;
+pub(crate) mod sport;
 mod streams;
 mod whatson;
 
@@ -25,7 +25,7 @@ pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, Fou
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
-pub(crate) use parts::{header_tabs, read_logo, tabs, LOGO_EDGE};
+pub(crate) use parts::{image as picture, header_tabs, read_logo, tabs, LOGO_EDGE};
 pub(crate) use player::{moving_on, on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;
@@ -561,14 +561,14 @@ impl State {
         if wanted && !g.pending && !g.saving && (self.clock >= g.refresh || (outside && g.error.is_none())) {
             g.pending = true;
             let from = left - 60 * MIN;
+            let whose = self.account_epoch;
             // The first answer is what core saved of it last time.
             net::get(
                 &self.handle,
                 &format!("/api/live?from={from}"),
-                |s, result: Result<Whole, String>, tx| {
-                    if !s.signed_in() {
-                        return;
-                    }
+                move |s, result: Result<Whole, String>, tx| {
+                    // Asked for by an account that has been left since.
+                    if s.account_epoch != whose { return; }
                     let g = &mut s.live;
                     g.pending = false;
                     g.refresh = s.clock + 10.0;
@@ -1247,7 +1247,6 @@ impl State {
     }
 
     /// Plays a stream known only by its key, as another device had it on: the game it is named for, else its channel.
-    #[cfg(linked)]
     pub(crate) fn watch_key(&mut self, title: &str, key: &str) {
         let game = self.live.sport.events.iter().find(|e| e.title == title && e.ways.iter().any(|w| w.keys.iter().any(|k| k == key)));
         let offer = game.map_or_else(|| Offer::stream(key, title), sport::offer);
@@ -1480,7 +1479,7 @@ mod tests {
             let top = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("{from:?}: no {key}")).0;
             let game = top(&rt, "found-game-0");
             assert!(game[1] < top(&rt, "search-0-movie:0")[1], "{from:?}: a team first");
-            assert!(rt.presented("search-type-3").is_some() && rt.presented("search-type-5").is_none(), "{from:?}: only the kinds there are");
+            assert!(rt.presented("search-type-3").is_some() && rt.presented("search-type-0").is_some(), "{from:?}: what is looked through");
             // One kind alone.
             rt.update(|s, _| s.search_type = 3);
             for _ in 0..60 { rt.frame(1.0 / 60.0); }
@@ -1495,6 +1494,47 @@ mod tests {
             assert_eq!((rt.state.dest, rt.state.live.route(), rt.state.searched.as_str()), (Dest::Live, "game-g1".to_string(), ""), "{from:?}");
             rt.update(|s, tx| assert!(s.live_back(tx)));
             assert!(rt.state.dest == from && rt.state.query.text == "cav", "{from:?}: back to what was typed");
+        }
+    }
+
+    /// Search is a page of its own as soon as it's opened, over whatever was there, and leaving it is back to that.
+    #[test]
+    fn a_search_opens_its_page_and_goes_back_to_what_it_was_over() {
+        let size = if on_tv() { (960.0, 540.0) } else if compact() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        for (from, owns) in [(Dest::Home, true), (Dest::Movies, true), (Dest::Live, true), (Dest::Library, true), (Dest::Library, false)] {
+            let mut rt = runtime(View::Sport, size, |_| {});
+            rt.hooks.on_key_capture = Some(crate::on_key);
+            let title = crate::Card { key: "movie:900".into(), title: "The one open".into(), ..Default::default() };
+            let under = title.clone();
+            rt.update(move |s, tx| {
+                s.dest = from;
+                let mut library = crate::Library::default();
+                if owns { library.owned = vec![crate::Card { key: "own:1".into(), title: "Mine".into(), owned: true, ..Default::default() }]; }
+                s.library = Some(library);
+                if from == Dest::Movies { s.open = vec![crate::Open { card: under, page: None, season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }]; }
+                if on_tv() { s.open_tv_search(tx); } else { s.begin_search(); }
+            });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            let mine = u8::from(from == Dest::Library && owns);
+            if !on_tv() || from != Dest::Movies {
+                assert!(rt.presented("search-type-0").is_some() && rt.presented("search-type-5").is_some(), "{from:?}: before anything is typed");
+            }
+            assert_eq!(rt.state.search_scope, mine, "{from:?}: one's own files first in the Library only, and only with some");
+            if on_tv() { continue; }
+            // Nothing of one's own is called that, but it's elsewhere.
+            rt.update(|s, _| { s.query = rune::TextEdit::new("film"); found_things(s); s.search_whole = true; s.bump_listing_rev(); });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            assert_eq!(rt.presented("search-elsewhere").is_some(), mine == 1, "{from:?}");
+            assert!(rt.presented(if mine == 1 { "search-else-0-movie:0" } else { "search-0-movie:0" }).is_some(), "{from:?}: found all the same");
+            if from == Dest::Live { assert!(rt.presented("found-channel-0").unwrap().0[1] < rt.presented("search-0-movie:0").unwrap().0[1], "channels first in Live TV"); }
+            rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            assert!(rt.state.search_closed() && rt.state.query.text.is_empty() && rt.state.dest == from, "{from:?}: one step out");
+            assert_eq!(rt.state.open.last().map(|o| o.card.key.as_str()), (from == Dest::Movies).then_some("movie:900"), "{from:?}: the title it was over");
+            // Another page is gone to without the search.
+            rt.update(|s, tx| { s.begin_search(); s.query = rune::TextEdit::new("film"); s.select(Dest::Shows, tx); });
+            for _ in 0..5 { rt.frame(1.0 / 60.0); }
+            assert!(rt.state.dest == Dest::Shows && rt.state.search_closed(), "{from:?}: the page picked, not a search over it");
         }
     }
 
@@ -1618,7 +1658,7 @@ mod tests {
             for _ in 0..10 { rt.frame(1.0 / 60.0); }
             rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { ctrl: true, cmd: true, ..Default::default() } });
             for _ in 0..10 { rt.frame(1.0 / 60.0); }
-            assert!(rt.core().focused_key().is_some_and(|k| k.contains("search")), "{dest:?}: {:?}", rt.core().focused_key());
+            assert!(rt.core().focused_key().as_deref() == Some("search"), "{dest:?}: {:?}", rt.core().focused_key());
             rt.key_up(rune::KeyEvent { key: rune::Key::Command('f'), mods: Default::default() });
             rt.key(rune::KeyEvent { key: rune::Key::Command('3'), mods: rune::Mods { ctrl: true, cmd: true, ..Default::default() } });
             for _ in 0..3 { rt.frame(1.0 / 60.0); }

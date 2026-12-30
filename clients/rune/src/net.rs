@@ -1276,6 +1276,21 @@ pub fn image_bytes(handle: &AppHandle<State>, target: String, _ahead: bool, appl
     true
 }
 
+/// The network logos that have come with nothing see-through in them: in white they would be plain boxes.
+static SOLID_LOGOS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Looks at a network's logo as it comes, on the thread that fetched it: its pixels can't be read once it is drawn.
+pub(crate) fn note_solid_logo(url: &str, bytes: &[u8]) {
+    let solid = bytes.starts_with(&[0xFF, 0xD8]) || ::image::load_from_memory(bytes).is_ok_and(|img| !img.color().has_alpha() || {
+        let px = img.to_rgba8();
+        px.pixels().filter(|p| p.0[3] >= 128).count() * 20 >= px.pixels().len() * 19
+    });
+    if solid { SOLID_LOGOS.lock().unwrap().insert(url.to_string()); }
+}
+
+/// Whether the network logo asked for as `url` fills its whole box, and so can't be drawn in white.
+pub(crate) fn solid_logo(url: &str) -> bool { SOLID_LOGOS.lock().unwrap().contains(url) }
+
 /// Image bytes prepared on the download worker for a cheap UI apply: the compressed
 /// bytes are hashed and converted to shared `Arc<[u8]>` there, and `apply` receives a
 /// [`PreparedImage`] to register with `ImageCache::load_keyed` (see
@@ -1291,6 +1306,7 @@ pub fn image_prepared(handle: &AppHandle<State>, target: String, priority: Image
         let edge = edge_of(&name);
         // Small enough to be a logo, which may be too dark for the page.
         if let Some(edge) = edge.filter(|e| *e <= crate::ui::live::LOGO_EDGE) { crate::ui::live::read_logo(&name, edge, &b); }
+        if name.contains("/w154/") { note_solid_logo(&name, &b); }
         PreparedImage { key: image_key(&b), bytes: std::sync::Arc::from(b), edge }
     };
     #[cfg(not(target_arch = "wasm32"))]

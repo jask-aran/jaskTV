@@ -503,7 +503,7 @@ impl Guide {
                     }
                 })
                 .unwrap_or_default();
-            (s.playlists.clone(), marks, saved, regions)
+            (s.every_playlist(), marks, saved, regions)
         });
         // What each stream is. Before the first sort is done, a plain list; ask again.
         let sorted = core.api.whats_on.channels();
@@ -631,7 +631,7 @@ fn is_hidden(category: &str, hidden: &[String]) -> bool {
 
 /// The enabled playlists with live channels: (playlist uid, provider key).
 fn sources(core: &Core) -> Vec<(String, String)> {
-    let playlists = core.link.synced(|s| s.playlists.clone());
+    let playlists = core.link.synced(|s| s.every_playlist());
     playlists
         .into_iter()
         .filter(|(_, p)| {
@@ -726,22 +726,21 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     // M3U entries carry their playable URL; Stalker entries carry a cmd the portal resolves now.
     // (Live lists for both are synthesised in provider.rs; Xtream builds its URL below.)
     if let Some(kind) = core.link.synced(|s| {
-        s.playlists
-            .get(uid)
+        s.a_playlist(uid)
             .and_then(|p| p["kind"].as_str().map(str::to_string))
     }) {
         if kind == "M3U" || kind == "STALKER" {
             // Copy what resolving needs, then let the lock go: a Stalker create_link is network IO.
             let copied = core.link.synced(|s| {
-                let p = s.playlists.get(uid)?;
+                let p = s.a_playlist(uid)?;
                 if p["enabled"] == false {
                     return None;
                 }
                 Some((
-                    text_station_p(p, "url").to_string(),
-                    text_station_p(p, "username").to_string(),
-                    text_station_p(p, "macAddress").to_string(),
-                    text_station_p(p, "userAgent").to_string(),
+                    text_station_p(&p, "url").to_string(),
+                    text_station_p(&p, "username").to_string(),
+                    text_station_p(&p, "macAddress").to_string(),
+                    text_station_p(&p, "userAgent").to_string(),
                 ))
             })?;
             let source = crate::provider::source_key(&kind, &copied.0, &copied.1);

@@ -37,7 +37,9 @@ fn a_first_playlist_is_on_every_page_within_seconds() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    // With no playlist the pages say that there is nothing, not that it's on its way, and nothing is fetched for them.
+    let free = |on: bool| ureq::post(&format!("{base}/api/free")).send_json(json!({ "on": on })).unwrap().into_json::<Value>().unwrap();
+    free(false);
+    // With no playlist and nothing free the pages say that there is nothing, not that it's on its way, and nothing is fetched for them.
     until("an answer", 20, &|| ask("/api/live/channels")["cards"].is_array() && ask("/api/live/on")["loading"] == false && ask("/api/home/movies")["shelves"].is_array());
     assert_ne!(ask("/api/live/channels")["loading"], true);
     let known = dir.join("cache/api/live/catalogue.json");
@@ -45,6 +47,13 @@ fn a_first_playlist_is_on_every_page_within_seconds() {
     assert!(!known.is_file(), "the world's channels are fetched only for a playlist's");
     std::fs::create_dir_all(known.parent().unwrap()).unwrap();
     std::fs::write(&known, "[]").unwrap();
+
+    // The free channels are built in: there as soon as they're turned on, and gone once they're turned off.
+    if free(true)["channels"].as_array().is_some_and(|c| !c.is_empty()) {
+        until("the free channels", 6, &|| ask("/api/live/channels")["cards"].as_array().is_some_and(|c| !c.is_empty()));
+    }
+    free(false);
+    until("a page without them", 6, &|| ask("/api/live/channels")["cards"].as_array().is_some_and(|c| c.is_empty()));
 
     let added = ureq::post(&format!("{base}/api/playlists/add")).send_json(json!({ "kind": "XTREAM", "name": "Made up", "url": playlist(), "username": "u", "password": "p" })).unwrap();
     assert_eq!(added.status(), 200);

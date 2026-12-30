@@ -197,9 +197,10 @@ fn account(s: &State, w: f32) -> Vec<El> {
     if !s.in_account() { return vec![signed_out()]; }
     const SAME: &str = "Playlists, settings and watch history are the same on all your devices";
     let who = if s.settings_form == Some("sign-out") {
-        setting("Sign out of this device?", Some("What came from your account leaves this device. It stays on your others."), row().gap(8.0)
+        setting("Sign out of this device?", Some("Your playlists, history and profiles leave this device, and stay in your account. Or keep a copy here."), row().gap(8.0).flex_wrap()
             .child(button("sign-out-no", "Cancel", |s, _| s.settings_form = None))
-            .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(); })))
+            .child(button("sign-out-keep", "Keep a copy", |s, _| { s.settings_form = None; s.sign_out(true); }))
+            .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(false); })))
     } else {
         setting(email(s).unwrap_or("Signed in"), plan(s).is_none().then_some(SAME), button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
     };
@@ -304,6 +305,9 @@ fn playlists(s: &State) -> Vec<El> {
     if let Some(n) = &s.playlist_note { rows.push(inset(small(n.clone()))); }
     if s.adding_playlist { rows.extend(add_playlist(s)); } else {
         let none = s.playlists.as_ref().is_some_and(|l| l.is_empty());
+        if let Some(f) = s.free.as_ref().filter(|f| f.on || f.chosen || !none) {
+            rows.push(setting("Free to watch", Some("Free channels and movies, beside your own"), toggle("free", f.on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.on); s.set_free(on); })));
+        }
         rows.push(setting(if none { "No playlists yet" } else { "Another playlist" }, Some("Xtream, M3U or Stalker"), button("add-playlist-open", "Add", |s, _| s.adding_playlist = true)));
     }
     rows
@@ -315,7 +319,7 @@ fn playlist(s: &State, p: &crate::PlaylistRow) -> El {
     let name = if p.name.is_empty() { host } else { &p.name };
     let (uid, on) = (p.uid.clone(), p.enabled);
     if s.settings_remove.as_deref() == Some(uid.as_str()) {
-        return setting(&format!("Remove {name}?"), Some("From all your devices"), row().gap(8.0)
+        return setting(&format!("Remove {name}?"), s.in_account().then_some("From all your devices"), row().gap(8.0)
             .child(button(format!("pl-remove-{uid}"), "Cancel", |s, _| s.settings_remove = None))
             .child(main_button(format!("pl-gone-{uid}"), "Remove", move |s, _| { s.settings_remove = None; s.remove_playlist(uid.clone()); })));
     }
@@ -349,7 +353,7 @@ fn addons(s: &State) -> Vec<El> {
     let mut rows: Vec<El> = known.iter().map(|a| {
         let (ask, gone) = (a.id.clone(), a.id.clone());
         if s.settings_remove.as_deref() == Some(a.id.as_str()) {
-            return setting(&format!("Remove {}?", a.name), Some("From all your devices"), row().gap(8.0)
+            return setting(&format!("Remove {}?", a.name), s.in_account().then_some("From all your devices"), row().gap(8.0)
                 .child(button(format!("addon-remove-{}", a.id), "Cancel", |s, _| s.settings_remove = None))
                 .child(main_button(format!("addon-gone-{}", a.id), "Remove", move |s, _| { s.settings_remove = None; s.addon_action("remove", serde_json::json!({ "id": gone })); })));
         }

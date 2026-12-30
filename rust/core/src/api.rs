@@ -52,6 +52,7 @@ mod series;
 mod servers;
 mod source_policy;
 mod sources;
+mod phone_form;
 pub(crate) mod profiles;
 mod torrent_health;
 use gate::{Kind, Lease, Leave, GATE};
@@ -63,6 +64,7 @@ pub(crate) mod whats_on;
 pub struct Api {
     /// The core this belongs to, for answers given from a thread of their own (set by `run`).
     core: std::sync::OnceLock<std::sync::Weak<Core>>,
+    phone_form: phone_form::PhoneForm,
     live: live::Guide,
     whats_on: whats_on::WhatsOn,
     live_pages: live_pages::Pages,
@@ -326,10 +328,66 @@ fn playlist_rows(core: &Core) -> Value {
     let mut rows: Vec<Value> = core.link.synced(|s| s.playlists.iter().map(|(uid, p)| {
         let t = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
         json!({ "uid": uid, "name": t("name"), "kind": t("kind"), "url": t("url"), "username": t("username"),
-            "macAddress": t("macAddress"), "enabled": p["enabled"] != false })
+            "macAddress": t("macAddress"), "enabled": p["enabled"] != false,
+            "source": crate::provider::source_key(t("kind"), t("url").trim_end_matches('/'), t("username")) })
     }).collect());
+    // What came of each: how much is in its lists, and why one wouldn't come.
+    for r in &mut rows {
+        let source = r["source"].take();
+        let counts = core.provider.counts(source.as_str().unwrap_or(""));
+        if let (Some(r), Some(c)) = (r.as_object_mut(), counts.as_object()) { r.remove("source"); r.extend(c.clone()); }
+    }
     rows.sort_by_key(|r| r["name"].as_str().unwrap_or("").to_lowercase());
     Value::Array(rows)
+}
+
+/// What core calls itself to a provider that wasn't given a name to use.
+const PLAYER: &str = "OpenTV/0.1 (Android)";
+
+fn agent_named(name: &str, secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(secs)).timeout(Duration::from_secs(secs)).user_agent(if name.is_empty() { PLAYER } else { name }).build()
+}
+
+/// The server, username and password in a provider's one long address (`…/get.php?username=…&password=…`).
+fn login_in(url: &str) -> Option<(String, String, String)> {
+    let (path, query) = url.split_once('?')?;
+    let page = path.rsplit('/').next()?;
+    if !["get.php", "player_api.php", "panel_api.php", "xmltv.php"].contains(&page) { return None; }
+    let of = |k: &str| query.split('&').find_map(|p| p.strip_prefix(k)?.strip_prefix('=')).map(crate::decode).filter(|v| !v.is_empty());
+    Some((path[..path.len() - page.len()].trim_end_matches('/').to_string(), of("username")?, of("password")?))
+}
+
+/// Why a provider couldn't be asked. Never its address, which can hold the login.
+fn why_not(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(401 | 403, _) => "The provider refused. Check the username and password.".into(),
+        ureq::Error::Status(404, _) => "There’s nothing at that address. Check it for a typing mistake.".into(),
+        ureq::Error::Status(code, _) => format!("The provider has a problem of its own (error {code}). Try again later."),
+        ureq::Error::Transport(t) => match t.kind() {
+            ureq::ErrorKind::Dns | ureq::ErrorKind::InvalidUrl => "No server has that address. Check it for a typing mistake.".into(),
+            _ => "That server isn’t answering. Check the address and its number after the colon.".into(),
+        },
+    }
+}
+
+/// Whether an Xtream provider lets this login in, and if not, why.
+fn xtream_answer(server: &str, user: &str, pass: &str, agent: &ureq::Agent) -> Result<(), String> {
+    let check = format!("{server}/player_api.php?username={}&password={}", crate::search::enc(user), crate::search::enc(pass));
+    let v = agent.get(&check).call().map_err(why_not)?.into_json::<Value>().map_err(|_| "That address isn’t an Xtream provider’s.".to_string())?;
+    login_said(&v)
+}
+
+fn login_said(v: &Value) -> Result<(), String> {
+    let u = &v["user_info"];
+    if !u.is_object() { return Err("That address isn’t an Xtream provider’s.".into()); }
+    // Said as a number or as a word, by provider.
+    let auth = u["auth"].as_i64().or_else(|| u["auth"].as_str().and_then(|a| a.parse().ok()));
+    if auth == Some(0) { return Err("The username or password isn’t right.".into()); }
+    match u["status"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+        "expired" => Err("That account has expired. Renew it with your provider.".into()),
+        "banned" | "disabled" => Err("The provider has switched that account off. Ask them why.".into()),
+        _ => Ok(()),
+    }
 }
 
 /// Adds a playlist from a client's settings form: {name?, kind (XTREAM|M3U|STALKER), url, username?, password?, macAddress?}.
@@ -358,6 +416,14 @@ fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     if !url.to_lowercase().starts_with("http://") && !url.to_lowercase().starts_with("https://") {
         url = format!("http://{url}");
     }
+    let (mut kind, mut username, mut password) = (kind, text("username"), text("password"));
+    // Providers send one long address with the login in it. As Xtream it has the movies and shows too.
+    let inside = login_in(&url);
+    if let Some((server, user, pass)) = inside.filter(|_| username.is_empty() && password.is_empty() && kind != "STALKER") {
+        if kind == "XTREAM" || xtream_answer(&server, &user, &pass, &agent_named("", 10)).is_ok() {
+            (kind, url, username, password) = ("XTREAM".into(), server, user, pass);
+        }
+    }
     if kind == "XTREAM" {
         for cut in [
             "/player_api.php",
@@ -369,47 +435,15 @@ fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         }
     }
     let url = url.trim_end_matches('/').to_string();
-    let (username, password, mac) = (text("username"), text("password"), text("macAddress"));
-    let ua = {
-        let u = text("userAgent");
-        if u.is_empty() {
-            "OpenTV/0.1 (Android)".to_string()
-        } else {
-            u
-        }
-    };
-    let probe_err = |e: ureq::Error| match e {
-        ureq::Error::Status(code, _) => format!("the provider answered HTTP {code}"),
-        ureq::Error::Transport(t) => format!("couldn't reach it ({})", t.kind()),
-    };
-    let agent = |secs: u64| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(secs))
-            .timeout(Duration::from_secs(secs))
-            .user_agent(&ua)
-            .build()
-    };
+    let mac = text("macAddress");
+    let ua = Some(text("userAgent")).filter(|u| !u.is_empty()).unwrap_or_else(|| PLAYER.to_string());
+    let agent = |secs: u64| agent_named(&ua, secs);
     match kind.as_str() {
         "XTREAM" => {
             if username.is_empty() || password.is_empty() {
-                return err("Enter the Xtream username and password");
+                return err("Enter the username and password");
             }
-            let check = format!(
-                "{url}/player_api.php?username={}&password={}",
-                crate::search::enc(&username),
-                crate::search::enc(&password)
-            );
-            match agent(10).get(&check).call() {
-                Ok(r) => {
-                    let ok = r
-                        .into_json::<Value>()
-                        .is_ok_and(|j| j.get("user_info").is_some());
-                    if !ok {
-                        return err("the provider didn't accept that login");
-                    }
-                }
-                Err(e) => return (400, json!({ "error": probe_err(e) })),
-            }
+            if let Err(e) = xtream_answer(&url, &username, &password, &agent(10)) { return (400, json!({ "error": e })); }
         }
         "M3U" => match agent(15).get(&url).call() {
             Ok(r) => {
@@ -419,17 +453,17 @@ fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
                 let _ = r.into_reader().take(4096).read_to_end(&mut head);
                 let head = String::from_utf8_lossy(&head);
                 if !head.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace()).to_lowercase().starts_with("#extm3u") {
-                    return err("that isn't an M3U playlist");
+                    return err("There’s no playlist at that address. It should be the link to an M3U file.");
                 }
             }
-            Err(e) => return (400, json!({ "error": probe_err(e) })),
+            Err(e) => return (400, json!({ "error": why_not(e) })),
         },
         _ => {
             if mac.is_empty() {
                 return err("Enter the MAC address");
             }
             if !core.provider.stalker_handshake_ok(&url, &mac, &ua) {
-                return err("the portal didn't accept that MAC");
+                return err("The portal didn’t accept that MAC address.");
             }
         }
     }
@@ -851,6 +885,7 @@ impl Api {
         let views = crate::cache::ViewCache::new(dir.join("views"));
         Arc::new(Api {
             core: std::sync::OnceLock::new(),
+            phone_form: Default::default(),
             live: Default::default(),
             whats_on: whats_on::WhatsOn::new(dir.join("live")),
             live_pages: Default::default(),
@@ -1405,6 +1440,13 @@ impl Api {
             ["live", "mytv"] => return Some(live_pages::set_mytv(core, body)),
             // Playlists and the API keys: entered in a client's settings, signed in or not (local records
             // while signed out — see Link::flush_pending). Answered before the catalogue index exists.
+            ["phone-form", action] => return Some(self.phone_form.action(self.core.get().unwrap_or(&std::sync::Weak::new()), action)),
+            ["free"] => {
+                if let Some(on) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["on"].as_bool()) {
+                    if let Err(e) = core.link.put_record("st", crate::free::SETTING, json!(on)) { return Some((400, json!({ "error": e }))); }
+                }
+                return Some((200, core.link.synced(crate::free::answer)));
+            }
             ["playlists"] => return Some((200, playlist_rows(core))),
             ["playlists", "add"] => return Some(add_playlist(core, body)),
             ["playlists", uid, "enabled"] => return Some(set_playlist_enabled(core, uid, body)),
@@ -3731,7 +3773,7 @@ impl Api {
                 card = o.card.clone();
             }
         }
-        let with_addons = self.addons.has(core);
+        let with_addons = self.addons.may_have(core, show, id);
         let mut out = json!({ "card": card, "details": d, "own": own_files, "addons": with_addons, "torrents": core.search.can_search() && core.search.can_play() });
         if !show {
             let mut copies: Vec<Value> = {
@@ -5473,6 +5515,9 @@ fn search(core: &Core, ix: &Index, q: &str) -> Value {
         return json!([]);
     }
     let mut hits = search_here(core, ix, q).0;
+    let free = core.link.synced(|s| crate::free::found(s, q));
+    let here: HashSet<Option<i64>> = hits.iter().filter(|c| c["show"] == false).map(|c| c["tmdb"].as_i64()).collect();
+    hits.extend(free.into_iter().filter(|c| !here.contains(&c["tmdb"].as_i64())));
     // An add-on may have what no playlist has: TMDB's own finds after those.
     if core.api.addons.has(core) && q.chars().count() > 1 {
         let ask = format!("query={}&include_adult=false", crate::search::enc(q));
@@ -5539,7 +5584,7 @@ fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
     let o = if show {
         tmdb(core, &format!("tv/{id}"), SHOW_QUERY)?
     } else {
-        tmdb(core, &format!("movie/{id}"), FILM_QUERY)?
+        match tmdb(core, &format!("movie/{id}"), FILM_QUERY) { Some(o) => o, None => return crate::free::details(id) }
     };
     let s = |v: &Value| {
         v.as_str()
@@ -5868,6 +5913,17 @@ fn logins(core: &Core) -> Vec<Login> {
 #[cfg(test)]
 mod browse_tests {
     use super::*;
+
+    /// A provider's one long address has the login in it, and a refusal says what is wrong.
+    #[test]
+    fn a_login_is_read_from_its_address_and_a_refusal_says_why() {
+        assert_eq!(login_in("http://a.example:8080/get.php?username=me%40x&password=p%26w&type=m3u_plus"), Some(("http://a.example:8080".into(), "me@x".into(), "p&w".into())));
+        assert_eq!([login_in("http://a.example/list.m3u?username=a&password=b"), login_in("http://a.example/get.php?username=a"), login_in("http://a.example")], [None, None, None]);
+        let said = |v: Value| login_said(&json!({ "user_info": v }));
+        assert!(said(json!({ "auth": 1, "status": "Active" })).is_ok() && said(json!({ "auth": "1", "status": "Trial" })).is_ok() && said(json!({ "username": "a" })).is_ok());
+        assert!(said(json!({ "auth": 0 })).unwrap_err().contains("password") && said(json!({ "auth": 1, "status": "Expired" })).unwrap_err().contains("expired"));
+        assert!(said(json!({ "auth": 1, "status": "Banned" })).is_err() && login_said(&json!([])).is_err());
+    }
 
     #[test]
     fn a_playlist_describes_its_own_titles() {
