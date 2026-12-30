@@ -227,7 +227,7 @@ mod tests {
         let form = PhoneForm(Mutex::new(open(weak.clone(), "127.0.0.1".into())));
         let at = form.action(&weak, "m3u").1["address"].as_str().unwrap().to_string();
         let post = |body: Value| -> (u16, Value) {
-            match ureq::post(&at).send_string(body.to_string()) {
+            match ureq::post(&at).send_string(&body.to_string()) {
                 Ok(r) => (r.status(), serde_json::from_str(&r.into_string().unwrap()).unwrap()),
                 Err(ureq::Error::Status(status, r)) => (status, serde_json::from_str(&r.into_string().unwrap()).unwrap()),
                 Err(e) => panic!("POST failed: {e}"),

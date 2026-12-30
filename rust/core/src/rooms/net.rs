@@ -2276,6 +2276,13 @@ async fn open_guest_media(conn: Connection, ask: &MediaAsk) -> Result<(MediaHead
     Ok((head, recv))
 }
 
+/// The host's word for what it sends, kept only if it is a plain media type: it comes from somebody else's device.
+fn media_type(said: &str) -> &str {
+    let plain = said.len() <= 60 && said.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-.+".contains(&b));
+    let known = said.starts_with("video/") || said.starts_with("audio/") || said == "application/vnd.apple.mpegurl" || said == "application/x-mpegurl";
+    if plain && known { said } else { "application/octet-stream" }
+}
+
 /// A guest's local HTTP address for the host's stream: `/s/<secret>/api/room/media`, answered only while in the room.
 pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix: &str) {
     let _ = core;
@@ -2339,7 +2346,7 @@ pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix
                 }
             }
         });
-        let mut headers = vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], head.content_type.as_bytes()).unwrap()];
+        let mut headers = vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], media_type(&head.content_type).as_bytes()).unwrap()];
         let body_len = match head.status {
             206 => {
                 let range = content_range(&head).into_bytes();
@@ -3899,8 +3906,8 @@ mod tests {
                             if out.len() >= limit { break; }
                         }
                         match recv.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => out.extend_from_slice(&buf[..n]),
+                            Ok(None | Some(0)) => break,
+                            Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
                             Err(_) => break,
                         }
                     }
@@ -4017,7 +4024,7 @@ mod tests {
                     while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
                 }
                 let mut out = Vec::new();
-                recv.read_to_end(&mut out).await.ok();
+                if let Ok(all) = recv.read_to_end(64 << 20).await { out.extend_from_slice(&all); }
                 (head, out)
             }));
             (gate, j)
@@ -4069,7 +4076,7 @@ mod tests {
                     while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
                 }
                 let mut out = Vec::new();
-                let _ = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(&mut out)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(64 << 20)).await;
                 (head.status, out)
             })
         });
