@@ -39,8 +39,7 @@ pub(super) struct Offer {
 }
 
 struct Held {
-    /// The film or episode and its extras, without the add-on list.
-    media: String,
+    /// The film or episode, its extras and the add-ons asked.
     key: String,
     at: Instant,
     offers: Vec<Offer>,
@@ -51,7 +50,30 @@ pub(super) struct SubtitleAddons {
     http: ureq::Agent,
     timeout: Duration,
     ttl: Duration,
-    held: Mutex<Vec<Held>>,
+    state: Mutex<State>,
+    /// Told when a lookup in flight has published its answer.
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    held: Vec<Held>,
+    /// Keys being looked up now: a second ask for one waits and shares the answer, so there is one set of tokens.
+    flying: HashSet<String>,
+    waiting: usize,
+}
+
+/// Marks a lookup as done, answer or not (even on a panic), and wakes those waiting for it.
+struct Flight<'a> {
+    owner: &'a SubtitleAddons,
+    key: String,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.owner.state.lock().unwrap_or_else(|e| e.into_inner()).flying.remove(&self.key);
+        self.owner.ready.notify_all();
+    }
 }
 
 impl SubtitleAddons {
@@ -60,8 +82,8 @@ impl SubtitleAddons {
     }
 
     fn with(timeout: Duration, ttl: Duration) -> SubtitleAddons {
-        let http = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout.min(Duration::from_secs(5))).timeout(timeout).user_agent("jaskTV").build();
-        SubtitleAddons { http, timeout, ttl, held: Mutex::new(Vec::new()) }
+        // Only parses addresses; every download hop builds its own agent (see `hop`).
+        SubtitleAddons { http: hop(timeout), timeout, ttl, state: Mutex::new(State::default()), ready: Condvar::new() }
     }
 
     /// The subtitle offers for one film or episode, and the add-ons that didn't answer. Asking is the only time an
@@ -97,14 +119,23 @@ impl SubtitleAddons {
             }
         }
         let key = format!("{media}\0{identity}");
-        {
+        let mut st = self.state.lock().unwrap();
+        loop {
             // Expired answers are let go on the next request, never by a timer.
-            let mut held = self.held.lock().unwrap();
-            held.retain(|h| h.at.elapsed() < self.ttl);
-            if let Some(h) = held.iter().find(|h| h.key == key) {
+            st.held.retain(|h| h.at.elapsed() < self.ttl);
+            if let Some(h) = st.held.iter().find(|h| h.key == key) {
                 return (h.offers.clone(), h.silent.clone());
             }
+            if !st.flying.contains(&key) {
+                break;
+            }
+            st.waiting += 1;
+            st = self.ready.wait(st).unwrap();
+            st.waiting -= 1;
         }
+        st.flying.insert(key.clone());
+        drop(st);
+        let _flight = Flight { owner: self, key: key.clone() };
         let mut extra: Vec<(&str, &str)> = Vec::new();
         if let Some(h) = hash.map(str::trim).filter(|h| !h.is_empty()) {
             extra.push(("videoHash", h));
@@ -137,8 +168,8 @@ impl SubtitleAddons {
                             break;
                         }
                         let Some(url) = row["url"].as_str().and_then(|u| web_address(&self.http, u)) else { continue };
-                        let language = words(&row["lang"], 32).to_ascii_lowercase();
-                        if language.is_empty() || !seen.insert(url.clone()) {
+                        let Some(language) = clean_language(&row["lang"]) else { continue };
+                        if !seen.insert(url.clone()) {
                             continue;
                         }
                         let shown = label_for(&row["label"], &url, &language);
@@ -149,12 +180,13 @@ impl SubtitleAddons {
             }
         }
         {
-            let mut held = self.held.lock().unwrap();
-            held.retain(|h| h.at.elapsed() < self.ttl && h.media != media);
-            if held.len() >= MOST_QUERIES {
-                held.remove(0);
+            // Older answers for the same film stay: their tokens live until their own expiry.
+            let mut st = self.state.lock().unwrap();
+            st.held.retain(|h| h.at.elapsed() < self.ttl);
+            if st.held.len() >= MOST_QUERIES {
+                st.held.remove(0);
             }
-            held.push(Held { media, key, at: Instant::now(), offers: offers.clone(), silent: silent.clone() });
+            st.held.push(Held { key, at: Instant::now(), offers: offers.clone(), silent: silent.clone() });
         }
         (offers, silent)
     }
@@ -168,9 +200,9 @@ impl SubtitleAddons {
 
     fn fetch_offer(&self, offer_id: &str, installed: &[String]) -> Result<Vec<read::Cue>, String> {
         let offer = {
-            let mut held = self.held.lock().unwrap();
-            held.retain(|h| h.at.elapsed() < self.ttl);
-            held.iter().flat_map(|h| &h.offers).find(|o| o.id == offer_id).cloned()
+            let mut st = self.state.lock().unwrap();
+            st.held.retain(|h| h.at.elapsed() < self.ttl);
+            st.held.iter().flat_map(|h| &h.offers).find(|o| o.id == offer_id).cloned()
         };
         let Some(offer) = offer else { return Err("That subtitle offer has expired. Look again.".into()) };
         if !installed.iter().any(|id| id == &offer.addon_id) {
@@ -198,11 +230,8 @@ impl SubtitleAddons {
             if left.is_zero() {
                 return Err(away());
             }
-            let reply = match self.http.get(&at).timeout(left).set("Accept-Encoding", "identity").call() {
-                Ok(r) => r,
-                Err(ureq::Error::Status(_, _)) => return Err(away()),
-                Err(_) => return Err(away()),
-            };
+            // A new agent per hop, so connecting is held to what is left of the one deadline too.
+            let reply = hop(left).get(&at).set("Accept-Encoding", "identity").call().map_err(|_| away())?;
             let status = reply.status();
             if (300..400).contains(&status) {
                 let to = reply.header("Location").ok_or_else(bad)?;
@@ -232,6 +261,11 @@ impl Default for SubtitleAddons {
     fn default() -> Self {
         SubtitleAddons::with(FETCH_TIMEOUT, OFFER_TTL)
     }
+}
+
+/// An agent for one hop of a download: no redirects of its own, and connecting and the whole exchange both end within `left`.
+fn hop(left: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).timeout_connect(left).timeout(left).user_agent("jaskTV").build()
 }
 
 /// Whether a manifest declares a resource for this kind and id. Short resources take the manifest's types and
@@ -282,12 +316,30 @@ fn words(v: &Value, most: usize) -> String {
     text.chars().take(most).collect()
 }
 
-/// A display label that never carries the download link or its host: those can hold the add-on's keys.
+/// A short plain name: letters, digits, spaces, '-' and '_' only, so no address can pass as one.
+fn plain(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
+/// An add-on's language as the client may see it: a known code (three letters become two), or a short plain name.
+/// Anything with an address in it, or too long, is None and the offer is left out.
+fn clean_language(v: &Value) -> Option<String> {
+    let raw = words(v, 33).to_ascii_lowercase();
+    if raw.chars().count() > 32 || !plain(&raw) {
+        return None;
+    }
+    let (first, region) = raw.split_once('-').map_or((raw.as_str(), None), |(a, b)| (a, Some(b)));
+    let code = read::short_code(first);
+    Some(match region { Some(r) => format!("{code}-{r}"), None => code })
+}
+
+/// A display label that never carries a link, its host or anything address-like: those can hold the add-on's keys.
+/// Otherwise it falls back to the (already clean) language.
 fn label_for(v: &Value, url: &str, language: &str) -> String {
-    let label = words(v, 160);
+    let label = words(v, 80);
     let lower = label.to_ascii_lowercase();
-    let host = url.split("://").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or("").to_ascii_lowercase();
-    let link = lower.contains("://") || label.contains(url) || (!host.is_empty() && lower.contains(&host));
+    let host = url.split("://").nth(1).and_then(|rest| rest.split(['/', '?', '#', '@']).next()).unwrap_or("").to_ascii_lowercase();
+    let link = lower.contains(['/', ':', '?', '=', '&', '@']) || lower.contains("www.") || (!host.is_empty() && lower.contains(&host));
     if label.is_empty() || link { language.to_string() } else { label }
 }
 
@@ -336,6 +388,8 @@ mod tests {
                     "/moved" => tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", "/good.srt")),
                     "/away" => tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", "file:///etc/passwd")),
                     "/big" => tiny_http::Response::new(tiny_http::StatusCode(200), Vec::new(), std::io::Cursor::new(vec![b'x'; (LARGEST + 16) as usize]), None, None),
+                    "/cafe.srt" => tiny_http::Response::from_data(b"1\r\n00:00:01,000 --> 00:00:02,000\r\nCaf\xe9\r\n".to_vec()),
+                    "/rus.srt" => tiny_http::Response::from_data(b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\xcf\xf0\xe8\xe2\xe5\xf2\r\n".to_vec()),
                     "/junk" => tiny_http::Response::from_string("not subtitles at all"),
                     "/subs/one.srt" => tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", "?v=2")),
                     "/subs/one.srt?v=2" => tiny_http::Response::from_string("1\r\n00:00:01,000 --> 00:00:02,500\r\nQuery\r\n"),
@@ -383,6 +437,24 @@ mod tests {
         base
     }
 
+    /// Answers the first request after `wait` with a redirect to `to`.
+    fn jump(to: String, wait: Duration) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                std::thread::sleep(wait);
+                let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+                let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+            }
+        });
+        base
+    }
+
+    fn sub_addon() -> Vec<(String, String, String, Manifest)> {
+        vec![candidate("Sub", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])]
+    }
+
     #[test]
     fn only_addons_that_declare_subtitles_are_asked() {
         let s = SubtitleAddons::default();
@@ -405,7 +477,7 @@ mod tests {
         let mut names: Vec<&str> = asked.iter().map(|a| a.0.as_str()).collect();
         names.sort();
         assert_eq!(names, ["Every", "Shows"], "workers may answer in any order");
-        assert_eq!(offers.iter().map(|o| (o.addon.as_str(), o.language.as_str(), o.name.as_str())).collect::<Vec<_>>(), [("Every", "eng", "Every label"), ("Shows", "eng", "Shows label")]);
+        assert_eq!(offers.iter().map(|o| (o.addon.as_str(), o.language.as_str(), o.name.as_str())).collect::<Vec<_>>(), [("Every", "en", "Every label"), ("Shows", "en", "Shows label")]);
         // Every ask names the resource, kind and episode id, with hash and size as extras.
         for (_, res, kind, id, extra) in asked.iter() {
             assert_eq!((res.as_str(), kind.as_str(), id.as_str()), ("subtitles", "series", "tt123:1:2"));
@@ -598,5 +670,97 @@ mod tests {
         let again = |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| { *count.lock().unwrap() += 1; Ok(answer(json!([one("https://a.example/b.srt", "en", "B")]))) };
         let (new, _) = s.offer_list(all(), again, false, "tt6", None, None);
         assert_eq!((asked.lock().unwrap().clone(), new.len()), (1, 1));
+    }
+
+    #[test]
+    fn nothing_address_like_reaches_the_client_in_a_language_or_a_label() {
+        let s = SubtitleAddons::default();
+        let signed = "https://a.invalid/x?t=secret";
+        let rows = json!([
+            { "id": "x", "url": signed, "lang": signed },
+            { "id": "x", "url": "https://a.invalid/y?t=secret", "lang": "en", "label": "https://a.invalid/y?t=secret" },
+            { "id": "x", "url": "https://a.invalid/z", "lang": "en", "label": "a.invalid" },
+            { "id": "x", "url": "https://a.invalid/w", "lang": "en", "label": "see a.b/c?d=e&f=g" },
+            { "id": "x", "url": "https://a.invalid/v", "lang": "x".repeat(40) },
+            { "id": "x", "url": "https://a.invalid/u", "lang": "FRE", "label": "Français" },
+            { "id": "x", "url": "https://a.invalid/t", "lang": "Español" },
+            { "id": "x", "url": "https://a.invalid/s", "lang": "chi-TW" },
+        ]);
+        let (offers, _) = s.offer_list(sub_addon(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt1", None, None);
+        assert_eq!(offers.iter().map(|o| (o.language.as_str(), o.name.as_str())).collect::<Vec<_>>(), [("en", "en"), ("en", "en"), ("en", "en"), ("fr", "Français"), ("español", "español"), ("zh-tw", "zh-tw")]);
+        assert!(offers.iter().all(|o| !o.language.contains(['/', ':', '?', '=', '&']) && !o.name.contains(['/', ':', '?', '=', '&'])));
+    }
+
+    #[test]
+    fn two_lookups_at_once_share_one_flight_and_one_set_of_tokens() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let s = SubtitleAddons::default();
+        let (go, calls) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let ask = |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| {
+            calls.fetch_add(1, SeqCst);
+            while !go.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            Ok(answer(json!([one("https://a.example/a.srt", "en", "A")])))
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| s.offer_list(sub_addon(), &ask, false, "tt7", None, None));
+            while calls.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(|| s.offer_list(sub_addon(), &ask, false, "tt7", None, None));
+            while s.state.lock().unwrap().waiting == 0 {
+                std::thread::yield_now();
+            }
+            go.store(true, SeqCst);
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(calls.load(SeqCst), 1, "the add-on is asked once");
+        assert_eq!(first.0[0].id, second.0[0].id, "both clients hold the same token");
+        let live = s.state.lock().unwrap().held.iter().flat_map(|h| &h.offers).any(|o| o.id == first.0[0].id);
+        assert!(live && s.state.lock().unwrap().flying.is_empty(), "the token is kept and the flight is over");
+    }
+
+    #[test]
+    fn a_token_stays_good_until_its_own_expiry_when_the_addons_change() {
+        let base = serve();
+        let s = SubtitleAddons::default();
+        let rows = json!([one(&format!("{base}/good.srt"), "en", "A")]);
+        let (old, _) = s.offer_list(sub_addon(), { let r = rows.clone(); move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(r.clone())) }, false, "tt2", None, None);
+        let mut two = sub_addon();
+        two.push(candidate("Sub2", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[]));
+        let (new, _) = s.offer_list(two, move |who: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(if who == "Sub2" { json!([one("https://b.example/b.srt", "en", "B")]) } else { rows.clone() })), false, "tt2", None, None);
+        assert_eq!(new.len(), 2);
+        assert!(s.fetch_offer(&old[0].id, &installed(&["Sub", "Sub2"])).is_ok(), "the first answer's token outlives a newer lookup for the same film");
+    }
+
+    #[test]
+    fn a_decoder_gets_two_letter_codes_for_three_letter_ones() {
+        let base = serve();
+        let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
+        let rows = json!([one(&format!("{base}/cafe.srt"), "ENG", "English"), one(&format!("{base}/rus.srt"), "rus", "Russian")]);
+        let (offers, _) = s.offer_list(sub_addon(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt10", None, None);
+        let inst = installed(&["Sub"]);
+        assert_eq!(s.fetch_offer(&offers[0].id, &inst).unwrap()[0].2, "0,0,Default,,0,0,0,,Café");
+        assert_eq!(s.fetch_offer(&offers[1].id, &inst).unwrap()[0].2, "0,0,Default,,0,0,0,,Привет");
+        for (long, short) in [("fre", "fr"), ("ger", "de"), ("dut", "nl"), ("cze", "cs"), ("gre", "el"), ("rum", "ro"), ("slo", "sk"), ("chi", "zh"), ("per", "fa"), ("may", "ms"), ("alb", "sq"), ("arm", "hy"), ("baq", "eu"), ("bur", "my"), ("geo", "ka"), ("ice", "is"), ("mac", "mk"), ("wel", "cy"), ("tib", "bo"), ("fra", "fr"), ("deu", "de"), ("xyz", "xyz")] {
+            assert_eq!(read::short_code(long), short);
+        }
+    }
+
+    #[test]
+    fn a_connect_late_in_a_redirect_chain_is_held_to_the_time_left() {
+        // A listener nobody accepts from, with its queue filled, leaves further connects waiting.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap();
+        let _filled: Vec<_> = (0..1024).filter_map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)).ok()).collect();
+        let first = jump(format!("http://{addr}/x.srt"), Duration::from_millis(1500));
+        let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
+        let rows = json!([one(&format!("{first}/a.srt"), "en", "A")]);
+        let (offers, _) = s.offer_list(sub_addon(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt11", None, None);
+        let started = Instant::now();
+        assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["Sub"])).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
+        // 1.5 s for the first hop leaves 0.5 s; a fresh 2 s connect wait would end near 3.5 s.
+        assert!(started.elapsed() < Duration::from_millis(3000), "took {:?}", started.elapsed());
     }
 }
