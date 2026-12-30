@@ -417,12 +417,38 @@ fn positive_tmdb(hint: Option<String>) -> Option<i64> {
     (tmdb > 0).then_some(tmdb)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIST_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct CountedList(std::fs::File);
+
+#[cfg(test)]
+impl std::io::Read for CountedList {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = <std::fs::File as std::io::Read>::read(&mut self.0, buf)?;
+        LIST_BYTES_READ.with(|c| c.set(c.get() + n));
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+fn reset_list_bytes_read() { LIST_BYTES_READ.with(|c| c.set(0)); }
+
+#[cfg(test)]
+fn list_bytes_read() -> usize { LIST_BYTES_READ.with(|c| c.get()) }
+
 /// A film's TMDB id from the provider's cached `get_vod_streams` list, for when the matcher has no row yet.
 fn vod_tmdb(core: &Core, source: &str, stream: &str) -> Option<i64> {
     let file = core.provider.cached_file(source, crate::provider::ACTIONS[3])?;
-    let rows = jasktv_engine::xtream::vod_rows(std::fs::File::open(file).ok()?).ok()?;
-    let row = rows.into_iter().find(|r| r.stream_id.as_str() == stream)?;
-    positive_tmdb(row.tmdb_id)
+    #[cfg(test)]
+    let reader = CountedList(std::fs::File::open(file).ok()?);
+    #[cfg(not(test))]
+    let reader = std::fs::File::open(file).ok()?;
+    let hint = jasktv_engine::xtream::lookup_vod_tmdb(reader, stream).ok()?;
+    positive_tmdb(hint)
 }
 
 /// Resolve a finished position key the services can't read directly: an owned file or a playlist copy.
@@ -470,9 +496,12 @@ fn resolve_media(core: &Core, key: &str, base: &std::path::Path) -> Option<Targe
             let answer: Value = serde_json::from_slice(&std::fs::read(cached).ok()?).ok()?;
             let (season, episode) = episode_in_answer(&answer, episode_id)?;
             let file = core.provider.cached_file(&source, crate::provider::ACTIONS[1])?;
-            let rows = jasktv_engine::xtream::series_rows(std::fs::File::open(file).ok()?).ok()?;
-            let row = rows.into_iter().find(|r| r.series_id.as_str() == series)?;
-            let tmdb = positive_tmdb(row.tmdb_id)?;
+            #[cfg(test)]
+            let reader = CountedList(std::fs::File::open(file).ok()?);
+            #[cfg(not(test))]
+            let reader = std::fs::File::open(file).ok()?;
+            let hint = jasktv_engine::xtream::lookup_series_tmdb(reader, series).ok()?;
+            let tmdb = positive_tmdb(hint)?;
             (tmdb > 0).then_some((true, tmdb, Some(season), Some(episode)))
         }
         _ => None,
@@ -2098,13 +2127,21 @@ mod tests {
         let source = crate::provider::source_key("XTREAM", url, "me");
         let src_dir = base.join("cache/provider").join(&source);
         std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(src_dir.join("get_vod_streams.json"), json!([
-            { "stream_id": 123, "name": "Matched Film", "tmdb_id": "42" },
-            { "stream_id": 124, "name": "Provider Hint Film", "tmdb_id": "550" },
-        ]).to_string()).unwrap();
-        std::fs::write(src_dir.join("get_series.json"), json!([
-            { "series_id": "88", "name": "Show", "tmdb_id": "777" },
-        ]).to_string()).unwrap();
+        let mut vod = vec![
+            json!({ "stream_id": 123, "name": "Matched Film", "tmdb_id": "42" }),
+            json!({ "stream_id": 124, "name": "Provider Hint Film", "tmdb_id": "550" }),
+        ];
+        let mut series_rows = vec![json!({ "series_id": "88", "name": "Show", "tmdb_id": "777" })];
+        for i in 0..4_000u32 {
+            vod.push(json!({ "stream_id": 10_000 + i, "name": format!("Unrelated Film {i}"), "tmdb_id": format!("{}", 800_000 + i) }));
+            series_rows.push(json!({ "series_id": format!("{}", 20_000 + i), "name": format!("Unrelated Show {i}"), "tmdb_id": format!("{}", 900_000 + i) }));
+        }
+        let vod_text = serde_json::to_vec(&vod).unwrap();
+        let series_text = serde_json::to_vec(&series_rows).unwrap();
+        let list_bytes = vod_text.len() + series_text.len();
+        assert!(list_bytes > 400_000, "the cached lists are large enough to tell a partial read");
+        std::fs::write(src_dir.join("get_vod_streams.json"), &vod_text).unwrap();
+        std::fs::write(src_dir.join("get_series.json"), &series_text).unwrap();
         std::fs::write(base.join("cache/api/series").join(format!("{}-88.json", &source[..16])), json!({
             "episodes": { "1": [ { "id": "7", "episode_num": "2" } ] }
         }).to_string()).unwrap();
@@ -2133,8 +2170,11 @@ mod tests {
             link.put_positions(vec![(key, value)], |_| {});
         }
         let svc = TestService::new();
+        reset_list_bytes_read();
         sync_job(&store, Service::Trakt, "main", &svc).unwrap();
+        let read = list_bytes_read();
         sync_job(&store, Service::Trakt, "main", &svc).unwrap();
+        assert!(read > 0 && read < list_bytes / 2, "resolving two provider hints read {read} of {list_bytes} bytes in cached lists");
         let pushes = svc.pushes.lock().unwrap();
         assert_eq!(pushes.len(), 1, "resolved plays are pushed once, not again on the second sync");
         assert!(pushes[0].contains(&film(42, 500)), "matcher DB row resolves the playlist film");
