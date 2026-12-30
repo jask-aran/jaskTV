@@ -1520,3 +1520,24 @@ fn a_pause_from_the_media_controls_tells_the_room() {
     assert!(crate::rooms::sent_log().iter().any(|(p, _)| p == "/api/room/play" || p == "/api/room/jump"),
         "the media controls' pause tells the room: {:?}", crate::rooms::sent_log());
 }
+
+/// Without an engine the media pause goes through the browser's player, which tells the room itself; the button must
+/// not tell the room a second time.
+#[cfg(not(engine))]
+#[test]
+fn a_media_button_pause_without_an_engine_tells_the_room_once() {
+    let mut rt = runtime(guest_room_state);
+    rt.update(|s, _| {
+        if let Some(play) = &mut s.play {
+            let player = rune::Player::url("about:blank");
+            player.play();
+            play.player = Some(player);
+        }
+    });
+    assert!(rt.state.play.as_ref().unwrap().playing(), "the browser's player is playing");
+    crate::rooms::clear_sent();
+    rt.update(|s, tx| crate::outside::media_button(s, tx, 1, 0));
+    assert!(!rt.state.play.as_ref().unwrap().playing(), "the media pause paused the browser's player");
+    let plays: Vec<_> = crate::rooms::sent_log().into_iter().filter(|(path, _)| path == "/api/room/play").collect();
+    assert_eq!(plays.len(), 1, "one pause is told to the room once: {:?}", crate::rooms::sent_log());
+}

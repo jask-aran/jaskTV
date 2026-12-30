@@ -89,10 +89,13 @@ pub(crate) fn media_button(s: &mut State, tx: &mut Tx, button: i32, at: i64) {
             let on = match button { 0 => true, 1 => false, _ => s.play.as_ref().is_some_and(|p| !p.going()) };
             if !on {
                 #[cfg(engine)]
-                if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); }
+                {
+                    if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); }
+                    crate::rooms::player_moved(s);
+                }
+                // toggle_player tells an open room itself, so only a pause that did not toggle reports here.
                 #[cfg(not(engine))]
-                if s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
-                crate::rooms::player_moved(s);
+                if s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); } else { crate::rooms::player_moved(s); }
             } else if !s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
         },
         3 => skip_to(s, t - 10.0),
