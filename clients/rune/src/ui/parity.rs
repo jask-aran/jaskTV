@@ -790,7 +790,8 @@ fn on_now_names_its_key_only_where_there_is_one() {
         s.play(crate::Playing { media_key: "live|p|1".into(), title: "A channel".into(), ..Default::default() }, vec![]);
     });
     frames(&mut rt, 5);
-    let help = rt.elements().into_iter().find_map(|e| (e.key.as_deref() == Some("player-on-now")).then_some(e.help).flatten()).expect("the On now button");
+    let help = rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some("player-on-now") { e.help } else { None })
+        .expect("the On now button");
     assert_eq!(help, if desktop_layout() { "On now (C)" } else { "On now" });
 }
 
