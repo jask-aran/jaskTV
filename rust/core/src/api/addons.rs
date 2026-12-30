@@ -1354,14 +1354,18 @@ impl Addons {
         // No IMDb id: nothing to ask with.
         let Some(imdb) = imdb() else { return found };
         let id = at.map_or(imdb.clone(), |(s, e)| format!("{imdb}:{s}:{e}"));
-        let jobs: Vec<(&Addon, &Option<Option<Arc<Vec<Stream>>>>)> = addons.iter().zip(&held).collect();
-        let answers: Vec<Result<Arc<Vec<Stream>>, String>> = each_in_parallel(&jobs, |pair| {
-            let (a, held) = *pair;
-            if let Some(known) = held {
-                return known.clone().ok_or_else(String::new);
-            }
-            let kind = if show { "series" } else { "movie" };
-            self::ask(&resource_url(a, "stream", kind, &id, &[])).map(|v| Arc::new(read_streams(&v)))
+        let answers: Vec<Result<Arc<Vec<Stream>>, String>> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = addons.iter().zip(&held).map(|(a, held)| {
+                let id = &id;
+                scope.spawn(move || {
+                    if let Some(known) = held {
+                        return known.clone().ok_or_else(String::new);
+                    }
+                    let kind = if show { "series" } else { "movie" };
+                    self::ask(&resource_url(a, "stream", kind, &id, &[])).map(|v| Arc::new(read_streams(&v)))
+                })
+            }).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
         });
         let mut kept = self.kept.lock().unwrap();
         for (a, answer) in addons.into_iter().zip(answers) {

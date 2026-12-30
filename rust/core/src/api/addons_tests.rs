@@ -1130,22 +1130,33 @@ fn what_a_manifest_taught_is_written_once_and_only_when_new() {
 }
 
 #[test]
-fn many_stream_addons_are_asked_by_the_bounded_quick_workers() {
+fn every_stream_addon_is_asked_at_the_same_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = 12;
     let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (a, m) = (active.clone(), most.clone());
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (a, m, g) = (active.clone(), most.clone(), gate.clone());
     let (base, _) = serve(move |url| {
         if !url.contains("/stream/") {
             return (404, String::new());
         }
         let now = a.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(120));
+        let (lock, ready) = &*g;
+        let mut open = lock.lock().unwrap();
+        if now == n {
+            *open = true;
+            ready.notify_all();
+            drop(open);
+        } else {
+            // Wait for all of them to arrive, so what is counted is the requests sent together and not scheduling luck.
+            drop(ready.wait_timeout_while(open, Duration::from_secs(2), |open| !*open).unwrap());
+        }
         a.fetch_sub(1, Ordering::SeqCst);
         (200, json!({ "streams": [{ "name": "A 1080p", "title": "Film 1080p.mkv", "url": "https://v.example/1" }] }).to_string())
     });
     let addons = Addons::default();
-    let list: Vec<Addon> = (0..12)
+    let list: Vec<Addon> = (0..n)
         .map(|i| {
             Addon::new(&format!("{base}/add{i}/manifest.json"), &format!("Add{i}"))
                 .map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a })
@@ -1153,8 +1164,8 @@ fn many_stream_addons_are_asked_by_the_bounded_quick_workers() {
         })
         .collect();
     let found = addons.find_in(list, false, 7, None, true, || Some("tt77".into()));
-    assert_eq!(found.streams.len(), 12);
-    assert_eq!(found.streams.iter().map(|(_, s)| s.len()).sum::<usize>(), 12);
+    assert_eq!(found.streams.len(), n);
+    assert_eq!(found.streams.iter().map(|(_, s)| s.len()).sum::<usize>(), n);
     let peak = most.load(Ordering::SeqCst);
-    assert!(peak <= WORKERS, "stream lookups used {peak} threads at once, more than the {WORKERS} quick workers");
+    assert_eq!(peak, n, "the most stream lookups in flight was {peak}, not all {n} add-ons together");
 }
