@@ -8438,26 +8438,31 @@ impl State {
     }
 
     /// Saves each non-chosen pane's position while it plays and when it pauses, once per poll.
-    fn save_polled_panes(&mut self, now: f64) {
-        let ids: Vec<(String, bool)> = self.multiview.as_ref().map(|m| {
-            m.panes.iter().enumerate().map(|(i, p)| (p.id.clone(), i != m.chosen)).collect()
-        }).unwrap_or_default();
-        for (id, other) in ids {
-            if !other { continue; }
-            let Some(m) = &self.multiview else { break };
-            let Some(pane) = m.panes.iter().find(|p| p.id == id) else { continue };
-            if pane.item.media_key.starts_with("live|") || pane.item.media_key.starts_with("past|") { continue; }
-            let playing = pane.video.playing();
-            let at = pane.video.checkpoint();
-            let dur = pane.video.duration();
-            let due = {
-                let book = self.mv_book.entry(id.clone()).or_default();
+    fn save_polled_panes(&mut self, now: f64, obs: &[Option<PaneObs>]) {
+        let mut due: Vec<usize> = Vec::new();
+        if let Some(m) = &self.multiview {
+            let chosen = m.chosen;
+            for (i, pane) in m.panes.iter().enumerate() {
+                if i == chosen { continue; }
+                if pane.item.media_key.starts_with("live|") || pane.item.media_key.starts_with("past|") { continue; }
+                let (playing, at) = match obs.get(i).and_then(|o| o.as_ref()) {
+                    Some(o) => (o.playing, o.checkpoint),
+                    None => (pane.video.playing(), pane.video.checkpoint()),
+                };
+                if !self.mv_book.contains_key(pane.id.as_str()) {
+                    let id = pane.id.clone();
+                    self.mv_book.insert(id, PaneBook::default());
+                }
+                let book = self.mv_book.get_mut(pane.id.as_str()).expect("the pane's book");
                 let paused = book.playing && !playing;
                 let moved = book.last_saved.is_none_or(|(t, _)| ((at * 1000.0) as i64 - t).abs() > 3000);
                 book.playing = playing;
-                paused || moved || now - book.saved_at > 5.0
-            };
-            if due { self.save_pane_position(&id, false, false, now); }
+                if paused || moved || now - book.saved_at > 5.0 { due.push(i); }
+            }
+        }
+        for i in due {
+            let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
+            self.save_pane_position(&id, false, false, now);
         }
     }
 
@@ -8978,6 +8983,7 @@ impl State {
                     matches!(&p.state, multiview::PaneState::Opening),
                     matches!(&p.state, multiview::PaneState::Playing), o)
             };
+            let checkpoint = o.checkpoint;
             let mut step = Step::Done;
             {
                 let Some(p) = self.multiview.as_ref().and_then(|m| m.panes.get(i)) else { continue };
@@ -9022,8 +9028,8 @@ impl State {
                 Step::Retry => {
                     let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
                     let book = self.mv_book.remove(&id).unwrap_or_default();
-                    let at = if live { 0.0 } else { o.checkpoint };
-                    if self.reopen_pane(&id, at, std::time::Duration::ZERO, false) { changed = true; }
+                    let at = if live { 0.0 } else { checkpoint };
+                    if self.reopen_pane(&id, at, std::time::Duration::ZERO, false) { changed = true; obs[i] = None; }
                     self.mv_book.insert(id, book);
                 }
                 Step::Why(why) => {
@@ -9034,8 +9040,8 @@ impl State {
                         if book.busy_tries < limit {
                             book.busy_tries += 1;
                             if !live { self.save_pane_position(&id, false, true, now); }
-                            let at = if live { 0.0 } else { o.checkpoint };
-                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(2), false) { changed = true; }
+                            let at = if live { 0.0 } else { checkpoint };
+                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(2), false) { changed = true; obs[i] = None; }
                         } else {
                             book.busy_tries = 0;
                             book.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 };
@@ -9048,8 +9054,8 @@ impl State {
                             book.recovery_tries += 1;
                             book.recovered_at = now;
                             if !live { self.save_pane_position(&id, false, true, now); }
-                            let at = if live { 0.0 } else { o.checkpoint };
-                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
+                            let at = if live { 0.0 } else { checkpoint };
+                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; obs[i] = None; }
                         } else {
                             book.gave_up = true;
                             let msg = format!("Couldn't play this ({why})");
@@ -9064,7 +9070,7 @@ impl State {
                     if live && book.recovery_tries < 4 && !book.gave_up {
                         book.recovery_tries += 1;
                         book.recovered_at = now;
-                        if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
+                        if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; obs[i] = None; }
                     } else {
                         book.gave_up = true;
                         let msg = if live { BROADCAST_ENDED } else { "This stream ended." };
@@ -9074,9 +9080,15 @@ impl State {
                 }
             }
         }
-        self.save_polled_panes(now);
+        self.save_polled_panes(now, &obs);
         let (opening, playing) = self.multiview.as_ref().map_or((false, false), |m| {
-            m.panes.iter().fold((false, false), |(o, p), pane| (o || pane.state == multiview::PaneState::Opening, p || pane.video.playing()))
+            m.panes.iter().enumerate().fold((false, false), |(o, p), (i, pane)| {
+                let plays = match obs.get(i).and_then(|o| o.as_ref()) {
+                    Some(o) => o.playing,
+                    None => pane.video.playing(),
+                };
+                (o || pane.state == multiview::PaneState::Opening, p || plays)
+            })
         });
         if opening { tx.wake_after(std::time::Duration::from_millis(16)); }
         else if playing { tx.wake_after(std::time::Duration::from_millis(250)); }
@@ -15302,8 +15314,8 @@ mod tests {
             let polls = 10;
             for _ in 0..polls { s.poll_multiview(1.0, &mut tx); }
             let reads: usize = probes.iter().map(|p| p.reads()).sum();
-            // A quiet poll reads each pane once and checks what plays at the end; reading twice per poll takes about 26.
-            assert!(reads <= polls * 24, "ten quiet polls of two panes read their backends {reads} times");
+            // A quiet poll reads each pane's backend once; reading again to save or wake took about 21, and twice about 29.
+            assert!(reads <= polls * 18, "ten quiet polls of two panes read their backends {reads} times");
         }
     }
 }
