@@ -22,6 +22,30 @@ export function keyStaysOnPage(e) {
   return e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || !!e.target?.closest?.("input, textarea, select") || controlActivatesNatively(e.target, e.key);
 }
 
+/** Takes keys for the taken-over app, lighting that TV's on-screen remote for every remote key whether the key came from
+ *  the page, the canvas itself or the browser. Page keys are left alone. Returns a function that stops listening. */
+export function installKeyCapture({
+  getTaken, getPad, keys, send,
+  on = (type, fn, capture) => globalThis.addEventListener?.(type, fn, capture),
+  off = (type, fn, capture) => globalThis.removeEventListener?.(type, fn, capture),
+}) {
+  const handlers = {};
+  for (const type of ["keydown", "keyup"]) {
+    handlers[type] = (e) => {
+      const canvas = getTaken();
+      if (!canvas) return;
+      const pad = getPad?.(canvas);
+      const name = pad && Object.keys(keys).find((k) => keys[k] === e.key);
+      if (name) pad.light(name, type === "keydown");
+      if (!e.isTrusted || e.target === canvas || keyStaysOnPage(e)) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      send(canvas, type, e);
+    };
+    on(type, handlers[type], true);
+  }
+  return () => { for (const type of ["keydown", "keyup"]) off(type, handlers[type], true); };
+}
+
 export const MESSAGES = {
   "en": {
     "web.hero.title": "<b>zedTV,</b> the one personal media app to rule them all",
@@ -774,7 +798,6 @@ async function runTests() {
     const node = (tag, attrs = {}) => ({ closest: (selector) => matches(selector, tag, attrs) ? node(tag, attrs) : null });
     const event = (target, key, more = {}) => ({ target, key, ctrlKey: false, metaKey: false, altKey: false, ...more });
     const select = node("select");
-    assert.match(read("script.js"), /keyStaysOnPage\(/, "the page's key capture must leave field keys alone");
     for (const key of ["ArrowDown", "ArrowUp", "a", "Enter", " "]) assert.equal(keyStaysOnPage(event(select, key)), true, `language select keeps ${key}`);
     assert.equal(keyStaysOnPage(event(node("input"), "a")), true, "an input keeps letters");
     assert.equal(keyStaysOnPage(event(node("textarea"), "a")), true, "a textarea keeps letters");
@@ -783,6 +806,56 @@ async function runTests() {
     assert.equal(keyStaysOnPage(event(node("canvas"), "ArrowDown")), false, "a taken canvas gets the app's keys");
     assert.equal(keyStaysOnPage(event(select, "Tab")), true, "Tab always leaves");
     assert.equal(keyStaysOnPage(event(select, "c", { ctrlKey: true })), true, "browser shortcuts stay the browser's");
+
+    const doc = fakeDoc(), storage = fakeStorage();
+    boot({ doc, nav: { languages: ["en"] }, storage });
+    const language = doc.nodes["select[data-language]"][0];
+    let taken = node("canvas");
+    const pad = { lights: [], light(name, on) { this.lights.push([name, on]); } };
+    const sends = [], listeners = {};
+    const stop = installKeyCapture({
+      getTaken: () => taken, getPad: (canvas) => canvas === taken ? pad : null, keys: REMOTE_KEYS,
+      send: (canvas, type, e) => sends.push([canvas, type, e.key]),
+      on: (type, fn, capture) => { assert.equal(capture, true); (listeners[type] ??= []).push(fn); },
+      off: (type, fn) => { listeners[type] = (listeners[type] ?? []).filter((f) => f !== fn); },
+    });
+    const fire = (type, e) => { for (const fn of listeners[type] ?? []) fn(e); };
+    const keyEvent = (target, key, more = {}) => ({
+      target, key, isTrusted: true, ctrlKey: false, metaKey: false, altKey: false, prevented: false, stopped: false,
+      preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...more,
+    });
+
+    language.value = "fr";
+    for (const key of ["ArrowDown", "ArrowUp", "a", "Enter", " "]) {
+      const e = keyEvent(language, key);
+      fire("keydown", e);
+      assert.equal(e.prevented, false, `language select keydown ${key} is not swallowed`);
+      assert.equal(e.stopped, false, `language select keydown ${key} still propagates`);
+      assert.equal(sends.length, 0, `language select keydown ${key} is not sent to the app`);
+    }
+    language.dispatch("change");
+    assert.equal(doc.documentElement.lang, "fr", "the language select still switches language while a canvas is taken");
+
+    pad.lights.length = 0;
+    const onCanvas = keyEvent(taken, "ArrowDown");
+    fire("keydown", onCanvas);
+    assert.deepEqual(pad.lights, [["Down", true]], "a key on the taken TV lights its on-screen remote");
+    assert.equal(onCanvas.prevented, false, "the canvas itself keeps its own event");
+    assert.equal(sends.length, 0, "a key already on the canvas is not dispatched again");
+    fire("keyup", keyEvent(taken, "ArrowDown"));
+    assert.deepEqual(pad.lights, [["Down", true], ["Down", false]], "releasing the key unlights the remote");
+
+    pad.lights.length = 0;
+    const onPage = keyEvent(node("div"), "ArrowDown");
+    fire("keydown", onPage);
+    assert.deepEqual(pad.lights, [["Down", true]], "a key taken from the page also lights the remote");
+    assert.equal(onPage.prevented, true, "a key on the page is held back from the browser");
+    assert.equal(onPage.stopped, true, "no other page handling sees the taken key");
+    assert.equal(sends.length, 1, "the taken key is dispatched to the canvas");
+    assert.equal(sends[0][0], taken); assert.equal(sends[0][1], "keydown"); assert.equal(sends[0][2], "ArrowDown");
+    stop();
+    assert.equal((listeners.keydown ?? []).length + (listeners.keyup ?? []).length, 0, "stopping removes both listeners");
+    assert.match(read("script.js"), /installKeyCapture\(\{/, "script.js installs the key capture");
   };
 
   const the_failed_start_button_can_wrap_inside_a_phone_frame_in_every_locale = () => {
@@ -882,6 +955,7 @@ async function runTests() {
     const listeners = {};
     return {
       dataset: {}, value: "", children: [],
+      closest(selector) { return selector.split(",").some((part) => part.trim() === "select") ? this : null; },
       replaceChildren() { this.children = []; },
       append(child) { this.children.push(child); },
       addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },

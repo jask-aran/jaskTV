@@ -2,7 +2,7 @@
 // program; site/demo/data.js answers what it asks for.
 import init, * as scenes from "/site/app/app.js";
 import { releaseForSwitch } from "./keys.js";
-import { t, REMOTE_KEYS as KEYS, WINDOW_BUTTONS, keyStaysOnPage } from "/site/i18n.js";
+import { t, REMOTE_KEYS as KEYS, WINDOW_BUTTONS, installKeyCapture } from "/site/i18n.js";
 const { scene_do: ask, scene_find, scene_hits, scene_open, scene_take, scene_zoom } = scenes;
 
 const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)];
@@ -737,13 +737,10 @@ for (const section of $$("[data-play]")) {
 
 // Pressing something in the app can leave the browser's focus beside its canvas, so whatever is typed goes to the canvas.
 // Not what's typed in a field, the browser's own shortcuts, or Tab, which is the way out.
-for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
-  if (!taken || !e.isTrusted || e.target === taken || keyStaysOnPage(e)) return;
-  const name = pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
-  if (name) pads.get(taken).light(name, type === "keydown");
-  e.preventDefault(); e.stopImmediatePropagation();
-  taken.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
-}, true);
+installKeyCapture({
+  getTaken: () => taken, getPad: (canvas) => pads.get(canvas), keys: KEYS,
+  send: (canvas, type, e) => canvas.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true })),
+});
 
 // The last is the app itself, to use.
 if (small && hero) { $("#yours").className = "screen whole small"; Object.assign($("#app").dataset, { layout: "phone", w: 412 }); }
