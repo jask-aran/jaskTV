@@ -288,8 +288,7 @@ impl Matcher {
     }
 
     /// Rests out the startup deferral, waking for a sign-in, a playlist write or new VOD lists.
-    fn rest_out_deferral(&self, span: Duration) {
-        let epoch = self.link.sign_in_epoch();
+    fn rest_out_deferral(&self, epoch: u64, span: Duration) {
         let started = Instant::now();
         let mut looked = String::new();
         loop {
@@ -333,7 +332,8 @@ impl Matcher {
         } else {
             Duration::from_secs(60)
         };
-        self.rest_out_deferral(span);
+        let epoch = self.link.sign_in_epoch();
+        self.rest_out_deferral(epoch, span);
         let mut copied_at: Option<Instant> = None;
         loop {
             // First what devices on the home network matched already (a TV or phone that's been matching for days),
@@ -1383,16 +1383,21 @@ mod tests {
         let provider = Provider::new(dir.join("provider"), link.clone(), true);
         let m = Matcher::new(dir.join("core.db"), link.clone(), provider, false).unwrap();
         let at = Instant::now();
-        m.rest_out_deferral(Duration::from_millis(900));
+        m.rest_out_deferral(link.sign_in_epoch(), Duration::from_millis(900));
         assert!(at.elapsed() >= Duration::from_millis(850), "the matcher deferral ended early");
         assert_eq!(m.deferral_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet matcher deferral checked again");
+        let epoch = link.sign_in_epoch();
+        let watched = m.clone();
         let other = link.clone();
         let mover = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            let until = Instant::now() + Duration::from_secs(2);
+            while watched.deferral_checks.load(std::sync::atomic::Ordering::Relaxed) < 2 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             other.sign_in_moved_for_test();
         });
         let at = Instant::now();
-        m.rest_out_deferral(Duration::from_secs(5));
+        m.rest_out_deferral(epoch, Duration::from_secs(5));
         let took = at.elapsed();
         mover.join().unwrap();
         assert!(took < Duration::from_secs(2), "a sign-in took {took:?} to wake the matcher deferral");

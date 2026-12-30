@@ -198,7 +198,8 @@ impl Guides {
             Duration::from_secs(120)
         };
         let mut failed = false; // the pass after the wait tries again
-        self.rest_out_deferral(span, &mut failed);
+        let epoch = self.link.sign_in_epoch();
+        self.rest_out_deferral(epoch, span, &mut failed);
         let mut built: HashMap<String, i64> = HashMap::new();
         loop {
             let building = self.matcher.may_match.load(Ordering::SeqCst);
@@ -242,8 +243,8 @@ impl Guides {
     }
 
     /// Rests out the startup deferral, waking for a sign-in, a playlist write or Live TV asking (`want`).
-    fn rest_out_deferral(&self, span: Duration, failed: &mut bool) {
-        let epoch = self.link.sign_in_epoch();
+    /// [epoch] is captured before any work that precedes the wait, so a sign-in landing then still ends it at once.
+    fn rest_out_deferral(&self, epoch: u64, span: Duration, failed: &mut bool) {
         let started = std::time::Instant::now();
         loop {
             let seen = self.link.data_epoch();
@@ -943,6 +944,8 @@ mod tests {
     use serde_json::json;
     use std::collections::HashSet;
     use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn marks_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("jasktv-guide-marks-{tag}-{}", std::process::id()));
@@ -974,19 +977,61 @@ mod tests {
         let g = super::Guides::new(link.clone(), matcher, provider, dir.join("guides"));
         let mut failed = false;
         let at = std::time::Instant::now();
-        g.rest_out_deferral(std::time::Duration::from_millis(900), &mut failed);
-        assert!(at.elapsed() >= std::time::Duration::from_millis(850), "the guide deferral ended early");
-        assert_eq!(g.deferral_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet guide deferral checked again");
+        g.rest_out_deferral(link.sign_in_epoch(), Duration::from_millis(900), &mut failed);
+        assert!(at.elapsed() >= Duration::from_millis(850), "the guide deferral ended early");
+        assert_eq!(g.deferral_checks.load(Ordering::Relaxed), 1, "a quiet guide deferral checked again");
+        let epoch = link.sign_in_epoch();
+        let watched = g.clone();
         let other = link.clone();
         let mover = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while watched.deferral_checks.load(Ordering::Relaxed) < 2 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             other.sign_in_moved_for_test();
         });
         let at = std::time::Instant::now();
-        g.rest_out_deferral(std::time::Duration::from_secs(5), &mut failed);
+        g.rest_out_deferral(epoch, Duration::from_secs(5), &mut failed);
         let took = at.elapsed();
         mover.join().unwrap();
-        assert!(took < std::time::Duration::from_secs(2), "a sign-in took {took:?} to wake the guide deferral");
+        assert!(took < Duration::from_secs(2), "a sign-in took {took:?} to wake the guide deferral");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_guide_deferral_wakes_when_live_tv_wants_it() {
+        let dir = marks_dir("deferral-want");
+        let link = crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        link.put_record("st", crate::free::SETTING, json!(false)).unwrap();
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), true);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let g = super::Guides::new(link.clone(), matcher, provider, dir.join("guides"));
+        let epoch = link.sign_in_epoch();
+        let first = g.deferral_checks.load(Ordering::Relaxed);
+        let runner = g.clone();
+        let rest = std::thread::spawn(move || {
+            let mut failed = false;
+            runner.rest_out_deferral(epoch, Duration::from_secs(15 * 60), &mut failed);
+        });
+        let wait_for = |want: usize| {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while g.deferral_checks.load(Ordering::Relaxed) < want {
+                if std::time::Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        };
+        assert!(wait_for(first + 1), "the guide deferral never started waiting");
+        let at = std::time::Instant::now();
+        g.want();
+        let woke = wait_for(first + 2);
+        let took = at.elapsed();
+        link.sign_in_moved_for_test();
+        rest.join().unwrap();
+        assert!(woke && took < Duration::from_secs(2), "Live TV asking took {took:?} to wake the guide deferral");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

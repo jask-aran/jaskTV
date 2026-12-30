@@ -2221,14 +2221,20 @@ mod tests {
         let dir = temp_dir("deferral-rest");
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
         link.set_in_app("launch".into());
+        // The free channels are a playlist too while there is no other.
+        link.put_record("st", crate::free::SETTING, serde_json::json!(false)).unwrap();
         let p = Provider::new(dir.join("provider"), link.clone(), true);
         let at = Instant::now();
         p.wait_out_deferral(link.sign_in_epoch(), Duration::from_millis(900));
         assert!(at.elapsed() >= Duration::from_millis(850), "the deferral ended early");
         assert_eq!(p.deferral_checks(), 1, "a quiet deferral checked the lists again");
+        let watched = p.clone();
         let other = link.clone();
         let adder = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            let until = Instant::now() + Duration::from_secs(2);
+            while watched.deferral_checks() < 2 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             other.put_record("pl", "one", serde_json::json!({ "kind": "M3U", "url": "http://made.up", "username": "u" })).unwrap();
         });
         let at = Instant::now();
