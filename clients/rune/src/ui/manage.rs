@@ -34,7 +34,7 @@ pub(crate) struct Manage {
 }
 
 /// Files being told what they are: every part of what's open, or one.
-pub(crate) struct Fix { ids: Vec<String>, show: bool, manual: bool }
+pub(crate) struct Fix { ids: Vec<String>, pub(crate) show: bool, manual: bool }
 
 impl Default for Manage {
     fn default() -> Self {
