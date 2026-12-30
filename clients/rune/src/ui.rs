@@ -12037,7 +12037,7 @@ pub(crate) fn qr_rows(text: &str) -> Vec<String> {
     for &b in text.as_bytes() { push(b as u32, 8); }
     let cap = data_cw * 8;
     let term = (cap - bits.len()).min(4);
-    push(0, term);
+    bits.resize(bits.len() + term, false);
     while bits.len() % 8 != 0 { bits.push(false); }
     let mut data: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect();
     let (mut pad, mut flip) = (0xECu8, true);

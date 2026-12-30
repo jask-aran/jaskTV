@@ -295,7 +295,7 @@ fn kb_id(ch: char) -> String {
 fn char_key(ch: char, shown: char) -> El {
     el().key(format!("import-kb-{}", kb_id(ch))).label(shown.to_string()).h(30.0).min_w(30.0).grow(1.0).px(4.0).radius(8.0).center()
         .fill(white(0.12)).hover_fill(white(0.22)).cursor(Cursor::Pointer).tv()
-        .on_press(move |s: &mut State, _| s.import_type(ch))
+        .on_press(move |s: &mut State, _: &mut Tx| s.import_type(ch))
         .child(label(shown.to_string(), 12.0, 600.0, Color::WHITE))
 }
 

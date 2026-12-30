@@ -517,7 +517,7 @@ fn watch_history(s: &State) -> Vec<El> {
             let user = svc.and_then(|v| v["user"].as_str()).filter(|u| !u.trim().is_empty()).unwrap_or("Connected");
             match errors { Some(e) => format!("{user} · {e}"), None if pending_count > 0 => format!("{user} · {pending_count} waiting"), None => user.to_string() }
         } else { errors.unwrap_or("Watched on every device").to_string() };
-        let title = format!("{label} · {who}");
+        let title = format!("{named} · {who}");
         let control = if connected {
             let (sync_name, gone_name) = (name, name);
             row().gap(8.0).items_center()
