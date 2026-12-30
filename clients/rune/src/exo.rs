@@ -437,7 +437,7 @@ impl Exo {
             let mut address = resolved.clone();
             let mut pieces = None;
             if is_live && resolved.split('?').next().is_some_and(|p| p.ends_with(".m3u8")) {
-                let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, (u64::from(memory.0) << 20).saturating_sub(backend::QUEUES)));
+                let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, backend::film_share(memory.0)));
                 *live.lock().unwrap() = Some(store.clone());
                 let ready = store.ready(Duration::from_secs(8));
                 if ready { address = crate::android::play_live(&store, memory); } else { *live.lock().unwrap() = None; }
@@ -892,7 +892,7 @@ impl Backend for Exo {
             shown: s.rendered.max(0) as u64,
             dropped: s.dropped.max(0) as u64,
             ram_bytes: (s.ram_limit > 0).then_some(s.ram + film.map_or(0, |f| f.held as i64)),
-            ram_limit: film.map_or(s.ram_limit, |f| (f.limit + backend::QUEUES) as i64),
+            ram_limit: film.map_or(s.ram_limit, |f| (f.limit + f.limit.min(backend::QUEUES)) as i64),
             ..Default::default()
         })
     }

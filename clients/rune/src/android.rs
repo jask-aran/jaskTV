@@ -975,7 +975,7 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _
     if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|l| (mobile != 0) != l.mobile) {
         if let Some(store) = l.store.upgrade() {
             l.mobile = mobile != 0;
-            store.set_limit((u64::from(if l.mobile { l.memory.1 } else { l.memory.0 }) << 20).saturating_sub(crate::backend::QUEUES));
+            store.set_limit(crate::backend::film_share(if l.mobile { l.memory.1 } else { l.memory.0 }));
         }
     }
     let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -986,7 +986,7 @@ pub extern "system" fn Java_app_jasktv_rune_ProviderKt_providerMark(_env: Env, _
     if (mobile != 0) != played.mobile {
         played.mobile = mobile != 0;
         let mb = if played.mobile { played.memory.1 } else { played.memory.0 };
-        film.set_limit((u64::from(mb) << 20).saturating_sub(crate::backend::QUEUES));
+        film.set_limit(crate::backend::film_share(mb));
         eprintln!("jasktv: film memory {mb} MB, mobile data {}", played.mobile);
     }
 }

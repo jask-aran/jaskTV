@@ -757,7 +757,7 @@ fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker:
     let mib = i64::from(memory) << 20;
     // The film itself is in memory, or the packets read from it are, 3 parts ahead to 4 behind.
     unsafe {
-        if film.is_some() { jp_set_memory(j, backend::QUEUES as i64 * 2 / 3, backend::QUEUES as i64 / 3, 12.0) } else { jp_set_memory(j, mib / 7 * 3, mib / 7 * 4, 60.0) }
+        if film.is_some() { let q = backend::queues(memory) as i64; jp_set_memory(j, q * 2 / 3, q / 3, 12.0) } else { jp_set_memory(j, mib / 7 * 3, mib / 7 * 4, 60.0) }
     }
     log(t0, "FFmpeg opened it");
     if live { unsafe { jp_set_tap_enabled(j, 0); jp_watch_black(j); jp_set_live(j) }; }

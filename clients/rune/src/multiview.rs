@@ -1,6 +1,19 @@
 //! The app's Multiview session: several streams at once, their rectangles on screen and which one has the sound.
 //! The session lives in memory only; core keeps the matching in-memory claims (rust/core/src/multiview.rs), and the
 //! app asks it before opening anything. Nothing here starts a backend: J8 opens accepted panes through `backend`.
+//!
+//! Full screen, sound, the chosen pane, swap and Back are one state, with these rules:
+//! - Exactly one pane is chosen and audible, at the user's volume; every other pane is muted first.
+//! - Full screen shows one pane and that pane is the chosen one for as long as it is open (`full == Some(chosen)`).
+//!   `full(n)` while already full moves full screen to `n`; the state kept for Back stays the one from before the first.
+//! - While full screen is open `choose`, `swap` and `set_layout` change nothing the user can see or hear, so they only
+//!   record: `choose` and `swap` are ignored, `set_layout` is kept for Back.
+//! - Back restores the layout, the order of the panes and the chosen pane (by id) from before full screen opened.
+//! - Closing a pane keeps all of the above: closing the full pane ends full screen as Back would; closing another keeps
+//!   the full pane full, chosen and audible.
+//!
+//! A claim reply that has been overtaken (another claim or an end was asked since) opens nothing, and a pane that is
+//! playing already is never opened again; see `net::Link`.
 
 use serde::Deserialize;
 
@@ -53,6 +66,8 @@ pub struct Multiview {
     volume: f32,
     /// This device's cap (2 on a phone, 4 otherwise), fixed for the session.
     phone: bool,
+    /// This session's line to core: its claims, ends and their order. Pass it to the `net` calls.
+    pub link: net::Link,
 }
 
 /// A phone holds two streams, anything else four.
@@ -143,7 +158,7 @@ impl Multiview {
 
     /// A new Focus session with the phone or full four-pane cap chosen explicitly, for tests and callers that know it.
     pub fn new_for(session: String, phone: bool) -> Multiview {
-        Multiview { session, panes: Vec::new(), chosen: 0, layout: Arrangement::Focus, full: None, note: None, before_full: None, volume: 1.0, phone }
+        Multiview { session, panes: Vec::new(), chosen: 0, layout: Arrangement::Focus, full: None, note: None, before_full: None, volume: 1.0, phone, link: net::Link::new() }
     }
 
     /// Whether this device has room for another pane. Check before claiming or opening one.
@@ -157,9 +172,10 @@ impl Multiview {
         self.apply_sound();
     }
 
-    /// Makes pane `n` the audible one. Out-of-range is ignored.
+    /// Makes pane `n` the audible one. Out-of-range is ignored, and so is any choice during full screen, which keeps
+    /// the sound on the pane in view.
     pub fn choose(&mut self, n: usize) {
-        if n >= self.panes.len() { return; }
+        if n >= self.panes.len() || self.full.is_some() { return; }
         self.chosen = n;
         self.apply_sound();
     }
@@ -171,15 +187,18 @@ impl Multiview {
     }
 
     /// Swaps the focused pane `n` with the chosen/big slot. The chosen slot keeps the sound and now holds pane `n`.
+    /// Ignored during full screen, so Back finds the panes in the order it left them.
     pub fn swap(&mut self, n: usize) {
-        if n >= self.panes.len() || self.chosen >= self.panes.len() || n == self.chosen { return; }
-        let full = self.full.and_then(|f| self.panes.get(f)).map(|p| p.id.clone());
+        if n >= self.panes.len() || self.chosen >= self.panes.len() || n == self.chosen || self.full.is_some() { return; }
         self.panes.swap(n, self.chosen);
-        if let Some(id) = full { self.full = self.panes.iter().position(|p| p.id == id); }
         self.apply_sound();
     }
 
-    pub fn set_layout(&mut self, layout: Arrangement) { self.layout = layout; }
+    /// During full screen the new layout waits for Back.
+    pub fn set_layout(&mut self, layout: Arrangement) {
+        self.layout = layout;
+        if let Some(b) = &mut self.before_full { b.layout = layout; }
+    }
 
     /// Full screen of pane `n`: it fills the window, becomes chosen, and the others stay behind muted.
     pub fn full(&mut self, n: usize) {
@@ -237,6 +256,7 @@ impl Multiview {
                 }
             } else {
                 self.full = self.panes.iter().position(|p| p.id == fid);
+                if let Some(f) = self.full { self.chosen = f; }
             }
         } else {
             self.full = None;
@@ -358,10 +378,12 @@ impl Claimed {
 }
 
 /// Hands each proposed pane that the answer accepted with the same id and media key to `open`, and returns the ids
-/// opened. A rejected, missing or key-mismatched proposal never reaches the opener.
-pub fn open_accepted(proposed: &[Proposed], claimed: &Claimed, mut open: impl FnMut(&Proposed, &Accepted)) -> Vec<String> {
+/// opened. A rejected, missing or key-mismatched proposal never reaches the opener, nor does one in `running` (same id
+/// and key): a pane that plays already is not opened again.
+pub fn open_accepted(proposed: &[Proposed], running: &[Proposed], claimed: &Claimed, mut open: impl FnMut(&Proposed, &Accepted)) -> Vec<String> {
     let mut opened = Vec::new();
     for p in proposed {
+        if running.iter().any(|r| r.id == p.id && r.item.media_key == p.item.media_key) { continue; }
         if let Some(a) = claimed.accepted.iter().find(|a| a.id == p.id && a.k == p.item.media_key) {
             open(p, a);
             opened.push(p.id.clone());
@@ -375,11 +397,11 @@ pub mod net {
     use super::*;
     use rune::{AppHandle, Tx};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     pub(super) type Job = Box<dyn FnOnce() + Send>;
 
-    /// Claims and ends run one at a time in the order asked, so a delayed removal or end cannot be overtaken.
+    /// Writes run one at a time in the order asked, so a delayed removal or end cannot be overtaken on the wire.
     pub(super) struct Sequence { queue: VecDeque<Job>, busy: bool }
 
     impl Sequence {
@@ -397,28 +419,69 @@ pub mod net {
         }
     }
 
-    static WRITES: Mutex<Sequence> = Mutex::new(Sequence::new());
+    struct Chain { writes: Sequence, asked: u64 }
 
-    fn submit(job: Job) {
-        let next = WRITES.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-        if let Some(job) = next { job(); }
+    /// One Multiview session's line to core, kept in `Multiview::link` so a closed window takes it along. Every claim
+    /// and end is numbered when asked. The writes go out one after another, each started when the one before has its
+    /// answer on the network side (never when the UI has handled it), and an answer is acted on only while its number
+    /// is still the latest asked.
+    #[derive(Clone)]
+    pub struct Link(Arc<Mutex<Chain>>);
+
+    impl Default for Link { fn default() -> Link { Link::new() } }
+
+    impl Link {
+        pub fn new() -> Link { Link(Arc::new(Mutex::new(Chain { writes: Sequence::new(), asked: 0 }))) }
+
+        fn lock(&self) -> MutexGuard<'_, Chain> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+
+        /// Numbers a new request; every earlier one is overtaken.
+        pub(super) fn ask(&self) -> u64 {
+            let mut c = self.lock();
+            c.asked += 1;
+            c.asked
+        }
+
+        /// Whether request `n` is still the newest asked.
+        pub(super) fn is_latest(&self, n: u64) -> bool { self.lock().asked == n }
+
+        /// Starts `job` now, or after every write before it has finished.
+        pub(super) fn submit(&self, job: Job) {
+            let next = self.lock().writes.push(job);
+            if let Some(job) = next { job(); }
+        }
+
+        /// The running write has its answer: starts the next.
+        pub(super) fn finished(&self) {
+            let next = self.lock().writes.finish();
+            if let Some(job) = next { job(); }
+        }
+
+        /// The panes that reply `claimed` to request `n` lets open: none when `n` is overtaken, else the proposed panes
+        /// it accepted that are not already in `running`.
+        pub(super) fn plan(&self, n: u64, proposed: &[Proposed], running: &[Proposed], claimed: &Claimed) -> Vec<(Proposed, Accepted)> {
+            let mut out = Vec::new();
+            if self.is_latest(n) { open_accepted(proposed, running, claimed, |p, a| out.push((p.clone(), a.clone()))); }
+            out
+        }
     }
 
-    fn finished() {
-        let next = WRITES.lock().unwrap_or_else(|e| e.into_inner()).finish();
-        if let Some(job) = next { job(); }
+    pub(super) type Done = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
+
+    /// How a body is sent; tests put their own in place of the network.
+    pub(super) type Post = fn(&str, String, Done);
+
+    fn send(path: &str, body: String, done: Done) { crate::net::post_net(path, body, done); }
+
+    /// Sends one ordered POST; `deliver` gets the answer on the network side, then the next write starts.
+    pub(super) fn ordered(link: &Link, post: Post, path: &'static str, body: String,
+        deliver: impl FnOnce(Result<serde_json::Value, String>) + Send + 'static) {
+        let l = link.clone();
+        link.submit(Box::new(move || post(path, body, Box::new(move |result| { deliver(result); l.finished(); }))));
     }
 
-    /// Sends one ordered POST; `apply` runs on the UI thread after the answer, then the next write starts.
-    fn ordered(handle: &AppHandle<crate::State>, path: &'static str, body: String,
-        apply: impl FnOnce(&mut crate::State, Result<serde_json::Value, String>, &mut Tx) + Send + 'static) {
-        let handle = handle.clone();
-        submit(Box::new(move || {
-            crate::net::post_then(&handle, path, body, move |s, result, tx| {
-                apply(s, result, tx);
-                finished();
-            });
-        }));
+    fn decoded(result: Result<serde_json::Value, String>) -> Result<Claimed, String> {
+        result.and_then(|v| serde_json::from_value::<Claimed>(v).map_err(|e| e.to_string()))
     }
 
     /// GET `/api/multiview?max=N`; reads cached accounts and local rows, asking no provider.
@@ -428,31 +491,43 @@ pub mod net {
         crate::net::get(handle, &format!("/api/multiview?max={max}"), apply);
     }
 
-    /// POST `/api/multiview` with the proposed panes, ordered across changes; `apply` gets the decoded claim answer.
-    pub fn claim(handle: &AppHandle<crate::State>, max: usize, session: &str, chosen: Option<&str>, proposed: &[Proposed],
+    /// POST `/api/multiview` with the proposed panes, ordered across changes. `apply` gets the decoded answer on the
+    /// UI thread, and is not called when another claim or an end has been asked since.
+    pub fn claim(handle: &AppHandle<crate::State>, link: &Link, max: usize, session: &str, chosen: Option<&str>, proposed: &[Proposed],
         apply: impl FnOnce(&mut crate::State, Result<Claimed, String>, &mut Tx) + Send + 'static) {
         let body = claim_body(session, max, chosen, proposed);
-        ordered(handle, "/api/multiview", body, move |s, result, tx| {
-            let result = result.and_then(|v| serde_json::from_value::<Claimed>(v).map_err(|e| e.to_string()));
-            apply(s, result, tx);
-        });
+        let (n, l, h) = (link.ask(), link.clone(), handle.clone());
+        ordered(link, send, "/api/multiview", body, move |result| h.update(move |s, tx| {
+            s.enter();
+            if l.is_latest(n) { apply(s, decoded(result), tx); }
+        }));
     }
 
-    /// POST `/api/multiview`, then call `open` only for proposals accepted with their same id and media key.
-    pub fn claim_open(handle: &AppHandle<crate::State>, max: usize, session: &str, chosen: Option<&str>, proposed: Vec<Proposed>,
+    /// POST `/api/multiview` with the whole proposed set (what `running` plays plus what is new), then call `open` for
+    /// each pane the answer accepted with its same id and media key that is not already in `running`. An overtaken reply
+    /// opens nothing and does not call `apply`.
+    pub fn claim_open(handle: &AppHandle<crate::State>, link: &Link, max: usize, session: &str, chosen: Option<&str>,
+        proposed: Vec<Proposed>, running: Vec<Proposed>,
         mut open: impl FnMut(&mut crate::State, &Proposed, &Accepted) + Send + 'static,
         apply: impl FnOnce(&mut crate::State, Result<Claimed, String>, &mut Tx) + Send + 'static) {
         let body = claim_body(session, max, chosen, &proposed);
-        ordered(handle, "/api/multiview", body, move |s, result, tx| {
-            let result = result.and_then(|v| serde_json::from_value::<Claimed>(v).map_err(|e| e.to_string()));
-            if let Ok(c) = &result { open_accepted(&proposed, c, |p, a| open(s, p, a)); }
+        let (n, l, h) = (link.ask(), link.clone(), handle.clone());
+        ordered(link, send, "/api/multiview", body, move |result| h.update(move |s, tx| {
+            s.enter();
+            if !l.is_latest(n) { return; }
+            let result = decoded(result);
+            if let Ok(c) = &result { for (p, a) in l.plan(n, &proposed, &running, c) { open(s, &p, &a); } }
             apply(s, result, tx);
-        });
+        }));
     }
 
-    /// POST `/api/multiview/end`: release this session's claims, after every earlier write has finished.
-    pub fn end(handle: &AppHandle<crate::State>, session: &str) {
-        ordered(handle, "/api/multiview/end", end_body(session), |_, _, _| {});
+    /// POST `/api/multiview/end`: release this session's claims. It goes out after every earlier write has its answer,
+    /// from the network side, so it still goes when the window closes first. Any claim reply still to come is overtaken.
+    pub fn end(link: &Link, session: &str) { end_via(link, session, send); }
+
+    pub(super) fn end_via(link: &Link, session: &str, post: Post) {
+        link.ask();
+        ordered(link, post, "/api/multiview/end", end_body(session), |_| {});
     }
 
     /// The POST body for proposed panes. `chosen` is the chosen pane's id, null when there is none.
@@ -530,7 +605,8 @@ mod tests {
     }
 
     fn pos(log: &Log, id: &str, on: bool) -> usize {
-        log.lock().unwrap().iter().position(|e| e.0 == id && e.1 == on).unwrap_or_else(|| panic!("no {id}={on} in {:?}", *log.lock().unwrap()))
+        let events = log.lock().unwrap();
+        events.iter().position(|e| e.0 == id && e.1 == on).unwrap_or_else(|| panic!("no {id}={on} in {events:?}"))
     }
 
     fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 1.0 }
@@ -650,7 +726,7 @@ mod tests {
         assert_eq!(last(&log, "b"), Some((true, 1.0)));
         assert_eq!(last(&log, "c"), Some((false, 0.0)));
         assert!(!m.back(), "Back from the grid leaves Multiview");
-        // Focus: full screen leaves the underlying big pane where it was, even across a swap; Back returns to a by id.
+        // Focus: full screen leaves the underlying big pane where it was; a swap or choice during it changes nothing.
         m.set_layout(Arrangement::Focus);
         m.choose(0);
         clear(&log);
@@ -661,12 +737,65 @@ mod tests {
         assert_eq!(under[1], before[1]);
         assert_eq!(under[2], [0.0, 0.0, 800.0, 600.0]);
         m.swap(0);
-        assert_eq!(m.panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["c", "b", "a"]);
-        assert_eq!(m.full, Some(0), "full screen follows its pane");
+        m.choose(1);
+        assert_eq!(ids(&m), ["a", "b", "c"], "swap during full screen is ignored");
+        assert_eq!((m.full, m.chosen), (Some(2), 2), "the pane in view keeps the sound");
+        assert_eq!(last(&log, "c"), Some((true, 1.0)));
+        assert_eq!((last(&log, "a"), last(&log, "b")), (Some((false, 0.0)), Some((false, 0.0))));
+        assert_eq!(m.placed(false, 800.0, 600.0), under);
         assert!(m.back());
         assert_eq!(m.layout, Arrangement::Focus);
         assert_eq!(m.panes[m.chosen].id, "a", "Back restores the chosen pane by id");
-        assert_eq!(m.placed(false, 800.0, 600.0)[m.chosen], before[0], "a is back in the big slot");
+        assert_eq!(m.placed(false, 800.0, 600.0), before, "every pane is back where it was");
+        assert_eq!(last(&log, "a"), Some((true, 1.0)));
+        assert_eq!(last(&log, "c"), Some((false, 0.0)));
+    }
+
+    fn ids(m: &Multiview) -> Vec<&str> { m.panes.iter().map(|p| p.id.as_str()).collect() }
+
+    #[test]
+    fn full_screen_follows_the_rules_for_every_order_of_a_few_steps() {
+        #[derive(Clone, Copy, Debug)]
+        enum Op { Full(usize), Swap(usize), Choose(usize), Close(usize), Back, Layout(Arrangement) }
+        let mut ops = vec![Op::Back, Op::Layout(Arrangement::Grid), Op::Layout(Arrangement::Focus)];
+        for i in 0..3 { ops.extend([Op::Full(i), Op::Swap(i), Op::Choose(i), Op::Close(i)]); }
+        let n = ops.len();
+        for code in 0..n * n * n * n {
+            let seq = [ops[code % n], ops[code / n % n], ops[code / n / n % n], ops[code / n / n / n]];
+            let (mut m, log) = session(&["a", "b", "c"]);
+            let (mut saved, mut want_layout): (Option<(Vec<String>, Arrangement, String)>, Option<Arrangement>) = (None, None);
+            for op in seq {
+                let was_full = m.full.is_some();
+                match op {
+                    Op::Full(i) => {
+                        if !was_full && i < m.panes.len() { saved = Some((ids(&m).iter().map(|s| s.to_string()).collect(), m.layout, m.panes[m.chosen].id.clone())); want_layout = None; }
+                        m.full(i);
+                    }
+                    Op::Swap(i) => m.swap(i),
+                    Op::Choose(i) => m.choose(i),
+                    Op::Close(i) => { if i < m.panes.len() { saved = None; } m.close(i); }
+                    Op::Layout(l) => { if was_full { want_layout = Some(l); } m.set_layout(l); }
+                    Op::Back => {
+                        let back = m.back();
+                        assert_eq!(back, was_full, "{seq:?}: Back leaves full screen only when it is open");
+                        if let (true, Some((order, layout, chosen))) = (back, saved.take()) {
+                            assert_eq!(ids(&m), order, "{seq:?}: Back keeps the order");
+                            assert_eq!(m.layout, want_layout.unwrap_or(layout), "{seq:?}: Back restores the layout");
+                            assert_eq!(m.panes[m.chosen].id, chosen, "{seq:?}: Back restores the chosen pane");
+                        }
+                    }
+                }
+                if m.panes.is_empty() { break; }
+                assert!(m.chosen < m.panes.len(), "{seq:?}");
+                if let Some(f) = m.full { assert_eq!(f, m.chosen, "{seq:?}: the pane in view is the chosen one"); }
+                for (i, p) in m.panes.iter().enumerate() {
+                    let want = if i == m.chosen { (true, 1.0) } else { (false, 0.0) };
+                    assert_eq!(last(&log, &p.id), Some(want), "{seq:?}: sound on {}", p.id);
+                }
+                let rs = m.placed(false, 800.0, 600.0);
+                if let Some(f) = m.full { assert_eq!(rs[f], [0.0, 0.0, 800.0, 600.0], "{seq:?}: full pane fills the frame"); }
+            }
+        }
     }
 
     #[test]
@@ -715,15 +844,16 @@ mod tests {
         assert!(c.accepts("p0", "live|u|a"));
         assert!(!c.accepts("p1", "live|u|b"));
         let mut opened = Vec::new();
-        let opened_ids = open_accepted(&proposed, &c, |p, a| opened.push((p.id.clone(), p.item.media_key.clone(), a.source.clone())));
-        assert_eq!(opened, vec![("p0".into(), "live|u|a".into(), "login".into())], "only the accepted matching proposal opens");
+        let opened_ids = open_accepted(&proposed, &[], &c, |p, a| opened.push((p.id.clone(), p.item.media_key.clone(), a.source.clone())));
+        let expected = vec![("p0".to_string(), "live|u|a".to_string(), "login".to_string())];
+        assert_eq!(opened, expected, "only the accepted matching proposal opens");
         assert_eq!(opened_ids, vec!["p0".to_string()]);
         let r = c.rejection("p1").unwrap();
         assert_eq!((r.why.as_str(), r.holder.as_ref().unwrap().name.as_str()), ("holder", "TV"));
         assert_eq!(c.note.as_deref(), Some("one at a time"));
         let wrong: Claimed = serde_json::from_str(r#"{"accept":[{"id":"p0","k":"live|u|WRONG","source":"login"}]}"#).unwrap();
         let mut none = Vec::new();
-        open_accepted(&proposed, &wrong, |p, _| none.push(p.id.clone()));
+        open_accepted(&proposed, &[], &wrong, |p, _| none.push(p.id.clone()));
         assert!(none.is_empty(), "an accepted id with another key never opens");
         let body: serde_json::Value = serde_json::from_str(&net::claim_body("s1", 4, Some("p0"), &proposed)).unwrap();
         assert_eq!(body["session"], "s1");
@@ -749,48 +879,117 @@ mod tests {
     }
 
     #[test]
-    fn pane_memory_divides_each_network_budget_exactly_even_below_the_settings_minimum() {
+    fn pane_memory_divides_each_network_budget_exactly_whatever_the_platform() {
         let desktop = prefs::Prefs::default();
         let base = desktop.film_memory(false);
         let four = pane_prefs(&desktop, 4, false);
         assert_eq!(four.film_memory(false), base / 4);
         assert_eq!(four.memory_split, Some((base / 4, desktop.film_memory(true) / 4)));
         assert_eq!(pane_prefs(&desktop, 1, false), desktop, "a single pane keeps the whole budget");
-        let small = prefs::Prefs { memory: 128, ..Default::default() };
-        assert_eq!(small.film_memory(false), 128);
-        assert_eq!(pane_prefs(&small, 4, false).film_memory(false), 32, "an exact share below the 128 MB minimum");
-        let phone = prefs::Prefs { memory: 768, memory_mobile: 96, ..Default::default() };
-        let two = pane_prefs(&phone, 2, false);
-        assert_eq!(two.memory_split, Some((phone.film_memory(false) / 2, phone.film_memory(true) / 2)));
-        assert_eq!(two.film_memory(false), 384);
-        assert_eq!(two.film_memory(true), phone.film_memory(true) / 2, "mobile data keeps its own divided budget");
-        assert!(phone.memory_split.is_none(), "the saved prefs are unchanged");
+        // Explicit budgets, valid on no platform in particular: Wi-Fi 768 MB, mobile data 96 MB.
+        let given = prefs::Prefs { memory_split: Some((768, 96)), ..Default::default() };
+        let two = pane_prefs(&given, 2, false);
+        assert_eq!((two.film_memory(false), two.film_memory(true)), (384, 48), "each network divides on its own");
+        assert_eq!(pane_prefs(&given, 4, false).film_memory(false), 192);
+        assert_eq!(pane_prefs(&prefs::Prefs { memory_split: Some((128, 128)), ..Default::default() }, 4, false).film_memory(false), 32);
+        assert_eq!(given.memory_split, Some((768, 96)), "the saved prefs are unchanged");
     }
 
-    fn push(q: &mut net::Sequence, name: &'static str, log: &Arc<Mutex<Vec<&'static str>>>) -> bool {
-        let l = log.clone();
-        match q.push(Box::new(move || l.lock().unwrap().push(name))) {
-            Some(job) => { job(); true }
-            None => false,
+    #[test]
+    fn a_panes_packet_queues_and_film_together_stay_inside_its_share() {
+        let mib = |n: u64| n << 20;
+        // A whole film keeps the fixed budget, so one pane plays as before.
+        for mb in [128u32, 256, 448, 768, 2048] { assert_eq!(backend::queues(mb), backend::QUEUES, "{mb}"); }
+        // Four panes of the smallest setting: 32 MB each, 128 MB in all, queues included.
+        let share = pane_prefs(&prefs::Prefs { memory_split: Some((128, 128)), ..Default::default() }, 4, false).film_memory(false);
+        assert_eq!(share, 32);
+        let (queues, film) = (backend::queues(share), backend::film_share(share));
+        assert_eq!((queues, film), (mib(16), mib(16)));
+        assert!(4 * (queues + film.max(mib(2))) <= mib(128), "four panes fit in 128 MB");
+        for mb in [8u32, 16, 32, 48, 64, 95, 96, 128] {
+            let (q, f) = (backend::queues(mb), backend::film_share(mb));
+            assert_eq!(q + f, mib(mb as u64), "{mb}: nothing is counted twice or lost");
+            assert!(q <= backend::QUEUES && q <= f, "{mb}: the queues never take more than the film");
         }
     }
 
-    fn run_next(q: &mut net::Sequence) { if let Some(job) = q.finish() { job(); } }
+    fn pane_of(id: &str) -> Proposed { Proposed::new(id, Playing { title: id.into(), media_key: format!("live|u|{id}"), ..Default::default() }) }
+
+    fn accepting(ids: &[&str]) -> Claimed {
+        Claimed { accepted: ids.iter().map(|i| Accepted { id: i.to_string(), k: format!("live|u|{i}"), source: "login".into() }).collect(), ..Default::default() }
+    }
+
+    fn opened_by(link: &net::Link, n: u64, proposed: &[Proposed], running: &[Proposed], claimed: &Claimed) -> Vec<String> {
+        link.plan(n, proposed, running, claimed).into_iter().map(|(p, _)| p.id).collect()
+    }
 
     #[test]
-    fn session_writes_wait_for_the_previous_request_to_finish() {
-        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut q = net::Sequence::new();
-        assert!(push(&mut q, "claim s1 a,b", &log), "the first write starts");
-        assert!(!push(&mut q, "claim s1 a", &log), "the removal waits while the first is delayed");
-        assert!(!push(&mut q, "end s1", &log), "the end waits behind the removal");
-        assert_eq!(*log.lock().unwrap(), ["claim s1 a,b"]);
-        run_next(&mut q);
-        assert_eq!(*log.lock().unwrap(), ["claim s1 a,b", "claim s1 a"], "only completion starts the removal");
-        run_next(&mut q);
-        assert_eq!(*log.lock().unwrap(), ["claim s1 a,b", "claim s1 a", "end s1"], "only completion starts the end");
-        run_next(&mut q);
-        assert!(push(&mut q, "claim s2 c", &log), "after the queue drains a new session writes at once");
-        assert_eq!(log.lock().unwrap().last(), Some(&"claim s2 c"));
+    fn a_reply_opens_only_new_accepted_panes_and_nothing_once_overtaken() {
+        let link = net::Link::new();
+        let (p0, p1) = (pane_of("p0"), pane_of("p1"));
+        let both = [p0.clone(), p1.clone()];
+        // p0 plays; adding p1 is refused: nothing opens, p0 is not opened again.
+        let n = link.ask();
+        assert!(opened_by(&link, n, &both, &[p0.clone()], &accepting(&["p0"])).is_empty());
+        // The same claim with p1 accepted opens p1 alone.
+        let n = link.ask();
+        assert_eq!(opened_by(&link, n, &both, &[p0.clone()], &accepting(&["p0", "p1"])), ["p1"]);
+        // The same id with another media key is another stream.
+        let other = Proposed::new("p0", Playing { media_key: "live|u|else".into(), ..Default::default() });
+        assert_eq!(opened_by(&link, n, &[other.clone()], &[p0.clone()], &Claimed { accepted: vec![Accepted { id: "p0".into(), k: "live|u|else".into(), source: String::new() }], ..Default::default() }), ["p0"]);
+        // A later claim overtakes it: the earlier reply, accepted in full, opens nothing.
+        let later = link.ask();
+        assert!(opened_by(&link, n, &both, &[], &accepting(&["p0", "p1"])).is_empty(), "overtaken by a claim");
+        assert_eq!(opened_by(&link, later, &[p0.clone()], &[], &accepting(&["p0", "p1"])), ["p0"], "the removed p1 never opens");
+        // An end overtakes every claim before it, even though the end has no reply to open anything.
+        let before_end = link.ask();
+        net::end_via(&link, "s1", |_, _, _| {});
+        assert!(opened_by(&link, before_end, &both, &[], &accepting(&["p0", "p1"])).is_empty(), "overtaken by an end");
+    }
+
+    type Sent = Vec<(String, String, net::Done)>;
+
+    thread_local! { static SENT: std::cell::RefCell<Sent> = std::cell::RefCell::new(Vec::new()); }
+
+    /// Stands in for the network: keeps the request and its way back, and answers when the test says so.
+    fn held(path: &str, body: String, done: net::Done) { SENT.with(|s| s.borrow_mut().push((path.to_string(), body, done))); }
+
+    fn paths() -> Vec<String> { SENT.with(|s| s.borrow().iter().map(|r| r.0.clone()).collect()) }
+
+    /// The network answers the oldest held request, as its worker does: no UI is involved.
+    fn answer_oldest() { let (_, _, done) = SENT.with(|s| s.borrow_mut().remove(0)); done(Ok(serde_json::json!({}))); }
+
+    #[test]
+    fn an_end_waits_for_the_claim_then_goes_from_the_network_side_even_with_no_ui() {
+        SENT.with(|s| s.borrow_mut().clear());
+        let link = net::Link::new();
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let n = link.ask();
+        let (l, g) = (link.clone(), log.clone());
+        // `deliver` is what a claim hands the UI; here it only notes whether the reply is still wanted.
+        net::ordered(&link, held, "/api/multiview", "claim a,b".into(), move |_| g.lock().unwrap().push(format!("reply latest={}", l.is_latest(n))));
+        net::end_via(&link, "s1", held);
+        assert_eq!(paths(), ["/api/multiview"], "the end is not sent while the claim is out");
+        answer_oldest();
+        assert_eq!(*log.lock().unwrap(), ["reply latest=false"], "the end overtook the claim's reply");
+        assert_eq!(paths(), ["/api/multiview/end"], "the end was sent when the claim's answer came in, with nothing from the UI");
+        answer_oldest();
+        net::ordered(&link, held, "/api/multiview", "next".into(), |_| {});
+        assert_eq!(paths(), ["/api/multiview"], "a drained line starts the next write at once");
+    }
+
+    #[test]
+    fn each_window_has_its_own_line_and_writes_keep_their_order() {
+        SENT.with(|s| s.borrow_mut().clear());
+        let (one, two) = (net::Link::new(), net::Link::new());
+        for name in ["/a", "/b", "/c"] { net::ordered(&one, held, name, String::new(), |_| {}); }
+        assert_eq!(paths(), ["/a"], "one at a time");
+        net::ordered(&two, held, "/other", String::new(), |_| {});
+        assert_eq!(paths(), ["/a", "/other"], "a busy line of another window holds nothing back");
+        answer_oldest();
+        assert_eq!(paths(), ["/other", "/b"]);
+        answer_oldest();
+        answer_oldest();
+        assert_eq!(paths(), ["/c"]);
     }
 }

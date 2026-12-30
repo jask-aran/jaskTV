@@ -109,13 +109,20 @@ fn normalize_redirect(original: &str, location: Option<&str>) -> String {
 /// Of the memory the user gives a film, what the player's own queues of read packets take: the rest is film.rs's.
 pub const QUEUES: u64 = 48 << 20;
 
+/// The packet queues' share of a film's `memory_mb`: the fixed `QUEUES`, but never more than half of a small share
+/// (a Multiview pane), so queues and film together stay inside what the pane was given.
+pub fn queues(memory_mb: u32) -> u64 { QUEUES.min((u64::from(memory_mb) << 20) / 2) }
+
+/// What film.rs may keep of `memory_mb`: all of it but the queues.
+pub fn film_share(memory_mb: u32) -> u64 { (u64::from(memory_mb) << 20) - queues(memory_mb) }
+
 /// The film to read `url` through, when it is one: not live, not a playlist of pieces, not a file on this device.
 /// `prefs` says how much memory it gets.
 pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Duration) -> Option<crate::film::Film> {
     let key = media_key(url).filter(|k| !k.starts_with("live%7C"))?;
     let path = resolved.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     if place == Place::Here || !resolved.starts_with("http") || path.ends_with(".m3u8") || path.ends_with(".mpd") { return None; }
-    let film = crate::film::Film::open(key, url, resolved, (u64::from(memory_mb) << 20).saturating_sub(QUEUES), delay);
+    let film = crate::film::Film::open(key, url, resolved, film_share(memory_mb), delay);
     // Your own server is there whenever it is asked, so a minute of it is plenty.
     if place.own() { film.set_ahead(60.0); }
     Some(film)

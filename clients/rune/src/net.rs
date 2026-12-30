@@ -1166,25 +1166,30 @@ pub fn post(path: &str, body: String) {
 /// POSTs a JSON body to `path` and hands the JSON answer to `apply` (Err when it fails or answers an error).
 pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     apply: impl FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx) + Send + 'static) {
-    let target = url(path);
     let handle = handle.clone();
+    post_net(path, body, move |result| handle.update(move |s, tx| { s.enter(); apply(s, result, tx) }));
+}
+
+/// POSTs a JSON body to `path` and hands the JSON answer to `done` where the request ran (a network worker; in the
+/// browser, the main thread), the moment it is in. Nothing waits for the UI, so work chained on it goes on after a
+/// closed window.
+pub fn post_net(path: &str, body: String, done: impl FnOnce(Result<serde_json::Value, String>) + Send + 'static) {
+    let target = url(path);
     note_api_request();
     #[cfg(not(target_arch = "wasm32"))]
     pool::post(path, Box::new(move || {
         let body = answer(&target, pool::agent().post(&target).header("Content-Type", "text/plain").send(body.as_bytes()))
             .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()));
         if let Ok(bytes) = &body { note_api_response(bytes.len()); }
-        let result = body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
-        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
+        done(body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())));
     }));
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
     let near = crate::demo::answer(path, &body);
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
         #[cfg(feature = "demo")]
-        if let Some(v) = near { handle.update(move |s, tx| { s.enter(); apply(s, Ok(v), tx) }); return; }
-        let result = web::fetch_bytes(&target, Some(body)).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice(&b).map_err(|e| e.to_string()) });
-        handle.update(move |s, tx| { s.enter(); apply(s, result, tx) });
+        if let Some(v) = near { done(Ok(v)); return; }
+        done(web::fetch_bytes(&target, Some(body)).await.and_then(|b| { note_api_response(b.len()); serde_json::from_slice(&b).map_err(|e| e.to_string()) }));
     });
 }
 

@@ -344,7 +344,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "zedTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
-        ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::QUEUES.to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
+        ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::queues(memory).to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
     #[cfg(test)]
     h.option("ao", "null");
     if start > 0.5 { h.option("start", &format!("{start:.3}")); }
