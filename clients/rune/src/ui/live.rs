@@ -1104,6 +1104,7 @@ impl Guide {
 impl State {
     /// Opens a page of Live TV at its top.
     pub(crate) fn live_view(&mut self, v: View, tx: &mut Tx) {
+        self.live.preview = None;
         self.stir(tx);
         tx.instant();
         let g = &mut self.live;

@@ -89,6 +89,8 @@ fn the_panel_sets_the_time_and_the_size() {
     assert_eq!(engine.how.get().later_ms, 200, "and the first still has it");
     rt.update(|s, tx| { s.time_subtitles(None, tx); s.size_subtitles(1, tx); });
     assert_eq!((engine.how.get().later_ms, engine.how.get().scale, rt.state.prefs.subtitle_size), (0, 1.25, 2));
+    rt.update(|s, tx| { s.style_subtitles(|st| { st.ink = 1; st.back = subs::BOX; st.strength = 2; st.weight = 2; st.own = false; }, tx); s.raise_subtitles(2, tx); });
+    assert_eq!((engine.how.get().ink, engine.how.get().back, engine.how.get().strength, engine.how.get().weight, engine.how.get().own, engine.how.get().height), (1, subs::BOX, 2, 2, false, 2));
 }
 
 /// Every control of it, with the arrows alone.

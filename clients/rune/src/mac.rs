@@ -207,6 +207,8 @@ struct Shared {
     snap: Mutex<Snap>,
     mpv: Mutex<Option<H>>,
     sound: Mutex<Sound>,
+    /// What was asked for before mpv was ready, and what the player has now.
+    subtitle: Mutex<Option<How>>,
     waker: Option<Waker>,
     frames: AtomicU64,
     opened: Instant,
@@ -215,6 +217,22 @@ struct Shared {
 impl Shared {
     fn wake(&self) { if let Some(w) = &self.waker { w(); } }
     fn with(&self, f: impl FnOnce(H)) { if let Some(h) = *self.mpv.lock().unwrap() { f(h); } }
+    /// Publishes the mpv handle with the pane's sound and the latest subtitle settings already applied.
+    fn publish(&self, h: H) {
+        let sound = self.sound.lock().unwrap();
+        let subtitle = *self.subtitle.lock().unwrap();
+        let mut mpv = self.mpv.lock().unwrap();
+        h.set_double("volume", f64::from(sound.volume.clamp(0.0, 2.0)) * 100.0);
+        h.set_flag("mute", !sound.audible);
+        if let Some(how) = subtitle { apply_subtitles(h, how); }
+        *mpv = Some(h);
+    }
+    fn set_subtitles(&self, how: How) {
+        let mut subtitle = self.subtitle.lock().unwrap();
+        *subtitle = Some(how);
+        let mpv = self.mpv.lock().unwrap();
+        if let Some(h) = *mpv { apply_subtitles(h, how); }
+    }
 }
 
 pub struct Mac { surface: NativeSurface, shared: Arc<Shared> }
@@ -273,6 +291,7 @@ fn new_shared(quit: Arc<AtomicBool>, start: f64, volume: f32, waker: Option<Wake
         snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
         mpv: Mutex::new(None),
         sound: Mutex::new(Sound { volume, audible: true }),
+        subtitle: Mutex::new(None),
         waker,
         frames: AtomicU64::new(0),
         opened: Instant::now(),
@@ -299,6 +318,44 @@ impl Mac {
             s.wake();
         }).ok();
         Mac { surface, shared }
+    }
+}
+
+/// The mpv properties for the app's subtitle look (size, height, colour, weight and background).
+fn subtitle_props(how: &How) -> Vec<(&'static str, String)> {
+    let strength = how.strength.min(2) as usize;
+    let mut p = vec![
+        ("sub-delay", format!("{:.3}", f64::from(how.later_ms) / 1000.0)),
+        ("sub-scale", format!("{:.2}", how.scale.max(0.1))),
+        ("sub-pos", match how.height.min(2) { 0 => "100", 1 => "94", _ => "86" }.to_string()),
+        ("sub-ass-override", if how.own { "no" } else { "force" }.to_string()),
+        ("sub-color", format!("#{:06X}", crate::subs::INKS[how.ink.min(3) as usize].1)),
+        ("sub-bold", if how.weight >= 2 { "yes" } else { "no" }.to_string()),
+    ];
+    match how.back.min(3) {
+        crate::subs::NO_BACK => {
+            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", "0".to_string())]);
+        }
+        crate::subs::SHADOW => {
+            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", ["1", "2", "3"][strength].to_string()), ("sub-shadow-color", "#000000".to_string())]);
+        }
+        crate::subs::OUTLINE => {
+            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", ["1.5", "2.5", "3.5"][strength].to_string()), ("sub-shadow-offset", "0".to_string()), ("sub-border-color", "#000000".to_string())]);
+        }
+        _ => {
+            p.extend([("sub-border-style", "opaque-box".to_string()), ("sub-back-color", "#000000".to_string()), ("sub-border-size", "0".to_string())]);
+        }
+    }
+    p
+}
+
+fn apply_subtitles(h: H, how: How) {
+    for (name, value) in subtitle_props(&how) {
+        match name {
+            "sub-delay" | "sub-scale" => h.set_double(name, value.parse().unwrap_or(0.0)),
+            "sub-bold" => h.set_flag(name, value == "yes"),
+            _ => h.set_text(name, &value),
+        }
     }
 }
 
@@ -375,13 +432,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         cv.notify_all();
     }
     unsafe { mpv_render_context_set_update_callback(render, Some(updated), Arc::as_ptr(&signal).cast_mut().cast()); }
-    *s.mpv.lock().unwrap() = Some(h);
-    // The pane may already have been made silent or given a volume before its handle existed.
-    {
-        let sound = s.sound.lock().unwrap();
-        h.set_double("volume", f64::from(sound.volume.clamp(0.0, 2.0)) * 100.0);
-        h.set_flag("mute", !sound.audible);
-    }
+    s.publish(h);
 
     let target = if film.is_some() { "jtv://film".to_string() } else { resolved };
     let owned = c(&target);
@@ -704,7 +755,7 @@ impl Backend for Mac {
     }
     // mpv draws the subtitles into the picture itself, so there is nothing for the app to draw over it.
     fn subtitles(&self, _at: f64) -> Subtitles { Subtitles::default() }
-    fn set_subtitles(&self, how: How) { let ms = how.later_ms; self.shared.with(|h| h.set_double("sub-delay", f64::from(ms) / 1000.0)); }
+    fn set_subtitles(&self, how: How) { self.shared.set_subtitles(how); }
 
     fn badge(&self) -> Option<String> {
         let (_, h) = self.shared.snap.lock().unwrap().size;
@@ -904,6 +955,27 @@ mod tests {
         other.set_audible(true, 0.7);
         let s = other.shared.sound.lock().unwrap();
         assert!(s.audible && s.volume == 0.7, "unmuting restores the volume asked for");
+    }
+
+    #[test]
+    fn a_volume_and_subtitles_set_before_mpv_opens_are_kept_for_it() {
+        let mut prefs = crate::prefs::Prefs::default();
+        prefs.volume = 0.0;
+        // Opening is held until after the handover sets the full volume, as a preview becoming Watch does.
+        let mac = Mac::open_after("http://127.0.0.1:9/".into(), 0.0, None, prefs, Duration::from_millis(500));
+        let shared = mac.shared.clone();
+        mac.set_volume(0.4);
+        assert_eq!(shared.sound.lock().unwrap().volume, 0.4, "kept for the handle when it is published");
+        let how = How { later_ms: 500, scale: 1.55, own: false, ink: 1, back: 3, strength: 2, weight: 2, height: 2, ..Default::default() };
+        mac.set_subtitles(how);
+        assert_eq!(*shared.subtitle.lock().unwrap(), Some(how));
+        let props = subtitle_props(&how);
+        assert!(props.contains(&("sub-delay", "0.500".to_string())) && props.contains(&("sub-scale", "1.55".to_string())));
+        assert!(props.contains(&("sub-color", "#FFE45C".to_string())) && props.contains(&("sub-pos", "86".to_string())));
+        assert!(props.contains(&("sub-border-style", "opaque-box".to_string())) && props.contains(&("sub-bold", "yes".to_string())));
+        let outlined = How { own: true, ink: 0, back: crate::subs::OUTLINE, strength: 1, weight: 0, height: 0, ..how };
+        let p = subtitle_props(&outlined);
+        assert!(p.contains(&("sub-ass-override", "no".to_string())) && p.contains(&("sub-border-size", "2.5".to_string())) && p.contains(&("sub-pos", "100".to_string())));
     }
 
     // One at a time on one lane, as in the app: the players share that lane's stream (`Lease`).

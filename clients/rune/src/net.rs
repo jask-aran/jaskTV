@@ -210,12 +210,20 @@ pub const SIGN_UP_AT: &str = "zedtv.jask-aran.com/join";
 #[cfg(not(target_arch = "wasm32"))]
 const ACCOUNT_SERVER: &str = "https://jasktv-account-staging.jaskarann-singhh.workers.dev";
 
-/// Whether other devices may use this app as their server: as chosen, but never a copy started to look at something.
+/// What this launch forces sharing to, if anything: JASKTV_SHARE forces it on, and any other JASKTV_ variable starts a
+/// scratch copy whose sharing stays off.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-pub fn shares(chosen: bool) -> bool {
-    if std::env::var_os("JASKTV_SHARE").is_some() { return true; }
-    chosen && !std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_"))
+pub fn share_override() -> Option<bool> {
+    if std::env::var_os("JASKTV_SHARE").is_some() { Some(true) } else if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_")) { Some(false) } else { None }
 }
+
+/// Whether other devices may use this app as their server: as chosen, never against an explicit Off, and with a launch
+/// override deciding when one is present.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn shares(chosen: bool) -> bool { shares_with(chosen, share_override()) }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn shares_with(chosen: bool, forced: Option<bool>) -> bool { chosen && forced.unwrap_or(true) }
 
 /// The embedded core's data folder: `JASKTV_CORE_DIR` when non-empty (a scratch profile for the
 /// diagnostic stages; on Android also `debug.jasktv.coredir`), else %APPDATA%\jaskTV\core on

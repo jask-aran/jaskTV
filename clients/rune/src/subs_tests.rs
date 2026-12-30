@@ -122,7 +122,7 @@ fn sizes_suit_the_screen() {
 
 #[test]
 fn a_picture_grows_from_its_foot_and_stays_in() {
-    let how = |scale, lift, clear| How { later_ms: 0, scale, lift, clear };
+    let how = |scale, lift, clear| How { later_ms: 0, scale, lift, clear, ..Default::default() };
     let at = [0.3, 0.85, 0.4, 0.1];
     let same = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| near(*a, b));
     assert!(same(fitted(at, &how(1.0, 0.0, 0.0)), at));

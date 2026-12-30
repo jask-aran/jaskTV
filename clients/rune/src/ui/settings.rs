@@ -591,6 +591,19 @@ fn look(s: &State) -> Vec<El> {
 
 // ---- Home server -------------------------------------------------------------------------------------------------
 
+/// What the sharing row shows: whether sharing is effectively on, its explanation, and whether a launch override locks it.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) -> (bool, String, bool) {
+    let on = net::shares_with(chosen, forced);
+    let sub = match forced {
+        Some(true) if chosen => "On in this launch: JASKTV_SHARE is set".to_string(),
+        Some(true) => "Off by your choice; JASKTV_SHARE is set".to_string(),
+        Some(false) => "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(),
+        None => format!("They play {computer}’s movies and shows, and use it as their server"),
+    };
+    (on, sub, forced == Some(false))
+}
+
 fn server(s: &State) -> Vec<El> {
     let (name, detail) = server_labels(s);
     let health = s.server_health.as_ref();
@@ -633,8 +646,8 @@ fn server(s: &State) -> Vec<El> {
         let mut first = vec![manage::this_pc_line(s)];
         #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
         {
-            let hint = format!("They play {}’s movies and shows, and use it as their server", this_computer(false));
-            first.push(setting("Share with your TV and phone", Some(&hint), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+            let (on, sub, locked) = share_state(s.prefs.share, net::share_override(), this_computer(false));
+            first.push(setting("Share with your TV and phone", Some(&sub), toggle("share", on, |s, _| s.set_sharing(!s.prefs.share)).disabled(locked)));
         }
         out.push(card(first));
         #[cfg(windows)]

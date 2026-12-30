@@ -143,6 +143,13 @@ pub struct How {
     /// Of a picture: how far up, and how much of the foot of the screen the controls have, as parts of its height.
     pub lift: f32,
     pub clear: f32,
+    /// The profile's text subtitle look and this screen's height choice, for an engine that draws them itself.
+    pub own: bool,
+    pub ink: u8,
+    pub back: u8,
+    pub strength: u8,
+    pub weight: u8,
+    pub height: u8,
 }
 
 /// A picture's place `[x, y, w, h]` when it is `how` much larger and higher. It grows about its middle, away from the edge

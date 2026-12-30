@@ -169,7 +169,9 @@ impl State {
     }
 
     pub(crate) fn subtitle_how(&self, p: &Play) -> How {
-        How { later_ms: self.subtitle_timing(p), scale: subs::scale(self.prefs.subtitle_size), lift: if self.prefs.subtitle_height >= 2 { LIFT } else { 0.0 }, clear: p.subtitle_clear.get() }
+        let style = self.subtitle_style();
+        How { later_ms: self.subtitle_timing(p), scale: subs::scale(self.prefs.subtitle_size), lift: if self.prefs.subtitle_height >= 2 { LIFT } else { 0.0 }, clear: p.subtitle_clear.get(),
+            own: style.own, ink: style.ink, back: style.back, strength: style.strength, weight: style.weight, height: self.prefs.subtitle_height.min(2) }
     }
 
     /// The engine hears of it at every poll, and here at once.
@@ -203,6 +205,7 @@ impl State {
         change(&mut style);
         self.set_prefs(|p| p.subtitle_style = style.sane(), tx);
         self.send_subtitle_style();
+        self.tell_subtitles();
     }
 
     /// One at a time, and the last one last: two on their way at once could land either way round.
@@ -232,7 +235,7 @@ impl State {
             Some(style) if self.subtitle_style_sent.is_none() => style,
             _ => return,
         }.sane();
-        if to != self.prefs.subtitle_style { self.prefs.subtitle_style = to; self.save_prefs_checked(); }
+        if to != self.prefs.subtitle_style { self.prefs.subtitle_style = to; self.save_prefs_checked(); self.tell_subtitles(); }
     }
 }
 

@@ -1,20 +1,24 @@
 //! A live game's picture, playing muted in its card before it's opened. It's asked for by a press and lasts under a
 //! minute: an account often has one connection, and whoever is watching on another device needs it. Only where the
-//! player draws into the page (Windows); Android's plays behind the whole app.
+//! player draws into the page; Android's plays behind the whole app.
 use super::*;
 
 /// How long one runs, in seconds.
 const LASTS: f64 = 45.0;
 /// Copies tried before saying none has a picture.
 const TRIES: usize = 4;
+/// Wait after a player stops before asking the provider again, so its closed connection is counted first.
+const AFTER_CLOSE: f64 = 0.7;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Ask { id: u64, key: String }
 
 pub(super) struct Preview {
     /// The game it's for, and its streams still to try after the one opening.
     event: String,
     rest: Vec<String>,
-    /// The playlist found to have nothing else open, whether one is being asked about, and whether one was in use.
+    /// The playlist found to have nothing else open, until its stream opens, and whether one was in use.
     free: String,
-    asking: bool,
     in_use: bool,
     /// Whether a stream has been opened already.
     tried: bool,
@@ -24,6 +28,10 @@ pub(super) struct Preview {
     until: f64,
     /// Why there's nothing to see.
     note: Option<&'static str>,
+    /// The idle question waiting for its answer.
+    ask: Option<Ask>,
+    /// When to try again after the previous player stopped.
+    retry_at: f64,
     #[cfg(engine)]
     video: Option<Box<dyn crate::backend::Backend>>,
 }
@@ -32,22 +40,70 @@ pub(super) struct Preview {
 #[derive(Debug, PartialEq)]
 enum Next { Ask(String), Open(String), GiveUp }
 
-/// Each playlist is its own account, and one stream of it may be all it allows: it's asked about before the first of
-/// its streams opens, not only the first playlist's.
-fn next(rest: &mut Vec<String>, free: &str) -> Next {
+/// Each playlist is its own account, and one stream of it may be all it allows: it's asked about before each of its
+/// streams opens, not only the first of its playlist's. An idle answer is used once.
+fn next(rest: &mut Vec<String>, free: &mut String) -> Next {
     match rest.first() {
         None => Next::GiveUp,
         Some(k) if playlist(k) != free => Next::Ask(k.clone()),
-        Some(_) => Next::Open(rest.remove(0)),
+        Some(_) => { *free = String::new(); Next::Open(rest.remove(0)) }
     }
 }
 
 fn playlist(key: &str) -> &str { key.split('|').next().unwrap_or("") }
 
+/// A fresh id for each idle question, so an earlier attempt's answer can't land on a later one.
+fn next_attempt() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Any engine that draws into the page can show a preview; Android's picture is behind the whole app.
 fn preview_platform(engine: bool, android: bool) -> bool { engine && !android }
 
 pub(super) fn can_preview() -> bool { preview_platform(cfg!(engine), cfg!(target_os = "android")) }
+
+impl Preview {
+    fn new(event: &str, keys: Vec<String>) -> Preview {
+        Preview {
+            event: event.to_string(), rest: keys, free: String::new(), in_use: false, tried: false, media_key: String::new(), until: f64::MAX, note: None,
+            ask: None, retry_at: 0.0,
+            #[cfg(engine)]
+            video: None,
+        }
+    }
+
+    /// Takes an idle reply only if it answers this preview's current question for this key.
+    fn reply(&mut self, id: u64, key: &str, idle: bool) -> bool {
+        if !self.ask.as_ref().is_some_and(|a| a.id == id && a.key == key) { return false; }
+        self.ask = None;
+        if idle { self.free = playlist(key).to_string(); } else {
+            self.in_use = true;
+            let pl = playlist(key);
+            self.rest.retain(|k| playlist(k) != pl);
+        }
+        true
+    }
+}
+
+/// Whether a preview is still on the card it was started from. The week's panel is only open in the week for a game
+/// with room for it; the game page has its own card.
+fn preview_visible(dest_live: bool, playing: bool, minimized: bool, view: &View, span: Span, chosen: Option<&str>, card_present: bool, in_place: bool, event: &str) -> bool {
+    if !dest_live || playing || minimized || !card_present { return false; }
+    match view {
+        View::Game(id) => id.as_str() == event,
+        View::Sport => span == Span::Week && chosen == Some(event) && in_place,
+        _ => false,
+    }
+}
+
+fn shown_in(s: &State) -> bool {
+    let Some(p) = &s.live.preview else { return false };
+    let event = s.live.event(&p.event);
+    let in_place = event.is_some_and(|e| s.live.is_open(s.live_width(), e));
+    preview_visible(s.dest.is_live_page(), s.play.is_some(), s.handle.is_minimized() == Some(true), &s.live.view, s.live.span, s.live.chosen.as_deref(), event.is_some(), in_place, &p.event)
+}
 
 impl Guide {
     /// Ends the preview. Its player, when it's showing just what is about to play.
@@ -66,27 +122,24 @@ impl State {
         let Some(mut keys) = e.best().map(|w| w.keys.iter().take(2).cloned().collect::<Vec<_>>()) else { return };
         keys.extend(sport::others(e, &keys).into_iter().map(|x| x.1));
         if keys.is_empty() { return; }
-        self.live.preview = Some(Preview {
-            event: event.to_string(), rest: keys.into_iter().take(TRIES).collect(), free: String::new(), asking: false, in_use: false, tried: false, media_key: String::new(), until: f64::MAX, note: None,
-            #[cfg(engine)]
-            video: None,
-        });
+        self.live.preview = Some(Preview::new(event, keys.into_iter().take(TRIES).collect()));
         self.next_preview();
     }
 
     /// Whether a stream's playlist has nothing else open; then its streams are tried, or passed over.
     fn ask_preview(&mut self, key: String) {
         let Some(p) = &mut self.live.preview else { return };
-        (p.asking, p.until) = (true, f64::MAX);
+        let id = next_attempt();
+        p.ask = Some(Ask { id, key: key.clone() });
+        p.until = f64::MAX;
+        p.retry_at = 0.0;
         let event = p.event.clone();
-        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&key)), move |s, r: Result<Idle, String>, tx| {
-            // Closed, or another game's asked for, since.
-            let Some(p) = s.live.preview.as_mut().filter(|p| p.asking && p.event == event) else { return };
-            p.asking = false;
-            if r.is_ok_and(|x| x.idle) { p.free = playlist(&key).to_string(); } else {
-                p.in_use = true;
-                p.rest.retain(|k| playlist(k) != playlist(&key));
-            }
+        net::get(&self.handle, &format!("/api/live/idle?k={}", crate::enc(&key)), move |s, r, tx| {
+            // Closed, replaced by another game, or replaced by another try of this one.
+            let accepted = s.live.preview.as_mut().is_some_and(|p| p.event == event && p.reply(id, &key, r.is_ok_and(|x| x.idle)));
+            if !accepted { return; }
+            // The card went while the answer was on its way: nobody wants a stream opened for it.
+            if !shown_in(s) { s.live.preview = None; tx.animated(); return; }
             s.next_preview();
             tx.wake_after(Duration::from_millis(250));
             tx.instant();
@@ -99,7 +152,9 @@ impl State {
         let Some(p) = &mut self.live.preview else { return };
         #[cfg(engine)]
         { p.video = None; }
-        let key = match next(&mut p.rest, &p.free) {
+        p.ask = None;
+        p.retry_at = 0.0;
+        let key = match next(&mut p.rest, &mut p.free) {
             Next::Ask(key) => return self.ask_preview(key),
             Next::Open(key) => key,
             Next::GiveUp => {
@@ -124,19 +179,36 @@ impl State {
 
     /// Ends the preview when its time is up or its card is gone, and moves on from a stream that won't open.
     pub(crate) fn poll_preview(&mut self, tx: &mut Tx) -> bool {
-        let g = &self.live;
-        let Some(p) = &g.preview else { return false };
-        let shown = self.dest.is_live_page() && self.play.is_none() && self.handle.is_minimized() != Some(true)
-            && match &g.view { View::Game(id) => *id == p.event, View::Sport => g.chosen.as_ref() == Some(&p.event), _ => false };
-        if !shown || self.clock > p.until { self.live.preview = None; tx.animated(); return true; }
+        if self.live.preview.is_some() && !shown_in(self) { self.live.preview = None; tx.animated(); return true; }
+        let Some(p) = &self.live.preview else { return false };
+        let (until, retry) = (p.until, p.retry_at);
+        if self.clock > until { self.live.preview = None; tx.animated(); return true; }
+        if self.clock < retry {
+            tx.wake_after(Duration::from_millis(((retry - self.clock) * 1000.0).ceil().clamp(1.0, 1_000.0) as u64));
+            return false;
+        }
+        if retry > 0.0 {
+            if let Some(p) = self.live.preview.as_mut() { p.retry_at = 0.0; }
+            self.next_preview();
+            return true;
+        }
         tx.wake_after(Duration::from_millis(500));
         #[cfg(engine)]
-        if let Some(v) = &p.video {
-            // A clip the provider plays where nothing is on: remembered, for this game's streams and the next one's.
-            let why = if v.loading() { "" } else if crate::stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
-            let nothing = !why.is_empty();
-            if nothing { if let Some(key) = p.media_key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": key, "ok": false, "why": why }).to_string()); } }
-            if nothing || v.failed().is_some() || v.ended() || v.open_timed_out() { self.next_preview(); return true; }
+        {
+            let ended = self.live.preview.as_ref().and_then(|p| p.video.as_ref()).map(|v| {
+                // A clip the provider plays where nothing is on: remembered, for this game's streams and the next one's.
+                let why = if v.loading() { "" } else if crate::stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
+                let stop = !why.is_empty() || v.failed().is_some() || v.ended() || v.open_timed_out();
+                (why, stop)
+            });
+            if let Some((why, true)) = ended {
+                let key = self.live.preview.as_ref().map(|p| p.media_key.clone()).unwrap_or_default();
+                if !why.is_empty() { if let Some(k) = key.strip_prefix("live|") { net::post("/api/live/seen", serde_json::json!({ "key": k, "ok": false, "why": why }).to_string()); } }
+                // Drop the player's connection first; the next idle check runs after the provider has had time to count it closed.
+                if let Some(p) = self.live.preview.as_mut() { p.video = None; p.retry_at = self.clock + AFTER_CLOSE; p.until = p.until.max(self.clock + AFTER_CLOSE + 6.0); }
+                tx.wake_after(Duration::from_millis((AFTER_CLOSE * 1000.0) as u64));
+                return true;
+            }
         }
         false
     }
@@ -194,14 +266,58 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_asks_about_every_playlist_it_moves_on_to() {
-        let mut rest: Vec<String> = ["a|1", "a|2", "b|3"].map(String::from).to_vec();
-        assert_eq!(next(&mut rest, ""), Next::Ask("a|1".into()));
-        assert_eq!(next(&mut rest, "a"), Next::Open("a|1".into()));
-        assert_eq!(next(&mut rest, "a"), Next::Open("a|2".into()));
-        assert_eq!(next(&mut rest, "a"), Next::Ask("b|3".into()), "another account, which may be in use");
-        assert_eq!(rest.len(), 1);
-        assert_eq!(next(&mut rest, "b"), Next::Open("b|3".into()));
-        assert_eq!(next(&mut rest, "b"), Next::GiveUp);
+    fn a_preview_asks_about_every_playlist_and_after_every_stream() {
+        let mut p = Preview::new("g", vec!["a|1".into(), "a|2".into(), "b|3".into()]);
+        p.ask = Some(Ask { id: 1, key: "a|1".into() });
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::Ask("a|1".into()));
+        assert!(p.reply(1, "a|1", true));
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::Open("a|1".into()));
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::Ask("a|2".into()), "a second copy on the same playlist is checked again");
+        p.ask = Some(Ask { id: 2, key: "a|2".into() });
+        assert!(p.reply(2, "a|2", false));
+        assert!(p.in_use && p.free.is_empty());
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::Ask("b|3".into()), "busy skips the playlist");
+        p.ask = Some(Ask { id: 3, key: "b|3".into() });
+        assert!(p.reply(3, "b|3", true));
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::Open("b|3".into()));
+        assert_eq!(next(&mut p.rest, &mut p.free), Next::GiveUp);
+    }
+
+    #[test]
+    fn an_old_idle_reply_cannot_start_a_new_preview() {
+        let key = "a|1";
+        // Old idle reply (id 1, from a cancelled preview) arrives while the new preview (id 2) asks: ignored; the busy
+        // reply then gives up.
+        let mut new = Preview::new("g", vec![key.into()]);
+        new.ask = Some(Ask { id: 2, key: key.into() });
+        assert!(!new.reply(1, key, true));
+        assert!(new.free.is_empty());
+        assert!(new.reply(2, key, false));
+        assert!(new.in_use && new.free.is_empty());
+        assert_eq!(next(&mut new.rest, &mut new.free), Next::GiveUp);
+        // New busy reply arrives first, then the old idle one: neither starts a stream.
+        let mut new = Preview::new("g", vec![key.into()]);
+        new.ask = Some(Ask { id: 3, key: key.into() });
+        assert!(new.reply(3, key, false));
+        assert!(!new.reply(1, key, true));
+        assert!(new.in_use && new.free.is_empty());
+        assert_eq!(next(&mut new.rest, &mut new.free), Next::GiveUp);
+        // A reply for another key is not this one either.
+        let mut other = Preview::new("g", vec![key.into(), "a|2".into()]);
+        other.ask = Some(Ask { id: 4, key: key.into() });
+        assert!(!other.reply(4, "a|2", true));
+        assert!(other.reply(4, key, true));
+        assert_eq!(next(&mut other.rest, &mut other.free), Next::Open(key.into()));
+    }
+
+    #[test]
+    fn a_preview_stops_when_its_panel_closes_or_the_span_changes() {
+        assert!(preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), true, true, "g"));
+        assert!(!preview_visible(true, false, false, &View::Sport, Span::Month, Some("g"), true, true, "g"), "month hides the week panel");
+        assert!(!preview_visible(true, false, false, &View::Sport, Span::Season, Some("g"), true, true, "g"));
+        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("other"), true, true, "g"));
+        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), false, true, "g"), "the game left the feed");
+        assert!(!preview_visible(true, false, false, &View::Sport, Span::Week, Some("g"), true, false, "g"), "no room for the panel");
+        assert!(preview_visible(true, false, false, &View::Game("g".into()), Span::Month, None, true, false, "g"));
     }
 }

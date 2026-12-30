@@ -64,7 +64,7 @@ impl Guide {
     }
 
     /// Whether a game is the one open in the week.
-    fn is_open(&self, p: Page, e: Ev) -> bool { opens_in_place(p) && self.span == Span::Week && self.chosen.as_ref() == Some(&e.id) && !self.is_meeting(&e.sport) }
+    pub(super) fn is_open(&self, p: Page, e: Ev) -> bool { opens_in_place(p) && self.span == Span::Week && self.chosen.as_ref() == Some(&e.id) && !self.is_meeting(&e.sport) }
 
     /// The race weekend on now or next, and its sessions; of a week turned to, the one in it.
     fn weekend(&self, sport: &str, week: i64) -> Vec<Ev<'_>> {
@@ -101,6 +101,7 @@ fn open_in_week(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     s.live.more.remove(OPEN_WAYS);
     if s.live.chosen.take().is_none_or(|was| was != id) {
         s.live.chosen = Some(id.to_string());
+        s.live.preview = None;
         show_panel(s, tx);
         // A remote goes into the card: OK opens a game, and OK again plays it.
         if let Some(e) = s.live.event(id) { land(tx, panel_start(e).into()); }
@@ -115,6 +116,7 @@ fn show_panel(s: &State, tx: &mut Tx) {
 
 fn choose(s: &mut State, id: &str, p: Page, tx: &mut Tx) {
     s.live.chosen = Some(id.to_string());
+    s.live.preview = None;
     if p.beside() { tx.instant(); } else { s.live_view(View::Game(id.to_string()), tx); }
 }
 
@@ -182,6 +184,7 @@ pub(super) fn phone_spans(s: &State, p: Page) -> El {
 
 fn go_span(s: &mut State, to: Span, tx: &mut Tx) {
     s.live.span = to;
+    s.live.preview = None;
     (s.live.week, s.live.month_day) = (0, None);
     tx.scroll_to_y("page", 0.0);
     tx.instant();
@@ -205,7 +208,7 @@ fn switch_spans(s: &State, names: &[(&'static str, Span)]) -> El {
         let on = s.live.span == to;
         lit(el().key(format!("sport-span-{name}")).h_full().px(13.0).radius(8.0).center().cursor(Cursor::Pointer).fill(white(if on { 0.2 } else { 0.0 })).hover_fill(white(if on { 0.24 } else { 0.08 })).press_fill(white(0.28))
             .child(lit_ink(label(name, 13.5, 600.0, if on { Color::WHITE } else { c(0xB9B5B0) }))), on).stop()
-            .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.span = to; (s.live.week, s.live.month_day) = (0, None); tx.instant(); })
+            .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.span = to; s.live.preview = None; (s.live.week, s.live.month_day) = (0, None); tx.instant(); })
     }))
 }
 
@@ -220,7 +223,7 @@ fn turns(s: &State) -> El {
             .child(icon(face, 16.0).color(Color::WHITE)).stop().on_choose(move |s: &mut State, tx: &mut Tx| {
                 if !can { return; }
                 s.live.week += by;
-                (s.live.chosen, s.live.day) = (None, None);
+                (s.live.chosen, s.live.day, s.live.preview) = (None, None, None);
                 tx.scroll_to_y("page", 0.0);
                 tx.instant();
             })
@@ -274,7 +277,7 @@ fn top(s: &State, p: Page) -> El {
         let (k, on) = (info.key.clone(), g.only.as_ref() == Some(&info.key));
         // The one chosen, pressed again, is all of them again.
         list.push(pick_sport(s, info, on, busy, h, mark).stop()
-            .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.only = (!on).then(|| k.clone()); s.live.chosen = None; tx.instant(); }));
+            .on_choose(move |s: &mut State, tx: &mut Tx| { s.live.only = (!on).then(|| k.clone()); s.live.chosen = None; s.live.preview = None; tx.instant(); }));
     }
     list.push(quiet_pick("sport-choose".into(), false, h, 0.0, vec![lit_ink(icon(&icons::PLUS, 18.0).color(c(DIM)))]).label("Choose sports").help(if on_tv() || compact() { "" } else { "Choose sports" })
         .stop().on_press(|s: &mut State, tx: &mut Tx| open_choose(s, tx)));
@@ -1618,6 +1621,7 @@ impl State {
         // Its panel goes, and a remote inside it: back on the game it was opened from.
         let Some(from) = open.map(|e| format!("{}-{}", if e.days > 1 { "span" } else { "cell" }, e.meeting.as_deref().filter(|_| e.days > 1).unwrap_or(&e.id))) else { return false };
         self.live.chosen = None;
+        self.live.preview = None;
         if on_tv() { tx.scroll_into_view(from.clone()); }
         land(tx, from);
         tx.instant();

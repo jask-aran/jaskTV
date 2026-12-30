@@ -1,6 +1,7 @@
 // Opens the page's screens and plays them. Each is a canvas drawn by the app itself (clients/rune/src/demo.rs), all by one
 // program; site/demo/data.js answers what it asks for.
 import init, * as scenes from "/site/app/app.js";
+import { controlActivatesNatively, releaseForSwitch } from "./keys.js";
 const { scene_do: ask, scene_find, scene_hits, scene_open, scene_take, scene_zoom } = scenes;
 
 const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)];
@@ -91,7 +92,7 @@ for (const c of $$('canvas[data-layout="desktop"]:not([data-part])')) {
 // The app takes the keyboard when it's pressed. In what's only watched that would be the visitor's, who may be reading or
 // scrolling with it: it may have it only for what came with the app that's there to use.
 const focus = HTMLElement.prototype.focus, fields = "canvas, textarea, input, [data-rune-a11y] *";
-let watched = null, taken = null;
+let watched = null, taken = null, release = null;
 HTMLElement.prototype.focus = function (...how) { if (taken || !this.matches(fields) || (watched && !watched.has(this))) focus.apply(this, how); };
 /** A phone's keyboard, as the phone draws it. How high it is, in the app's points. */
 const KEYBOARD = 272;
@@ -666,15 +667,19 @@ function moving(tile, change) {
 }
 for (const tile of $$(".hero .lit")) {
   const canvas = tile.querySelector("canvas"), button = tile.querySelector(".who button");
+  const giveBack = () => {
+    if (taken !== canvas) return;
+    document.activeElement?.blur(); taken = null; release = null;
+    if (pads.has(canvas)) pads.get(canvas).element.inert = true; scene_take(canvas.id, false);
+    moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Try it yourself";
+    begin(hero);
+  };
   button.onclick = async () => {
-    if (taken) {
-      document.activeElement?.blur(); taken = null; if (pads.has(canvas)) pads.get(canvas).element.inert = true; scene_take(canvas.id, false);
-      moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Try it yourself";
-      return begin(hero);
-    }
+    if (taken === canvas) { giveBack(); return; }
+    releaseForSwitch(taken, canvas, release);
     try { await app(); } catch (e) { console.error(e); return tile.querySelector(".screen").classList.add("failed"); }
     if (taken) return;
-    lead(); open(canvas); taken = canvas; scene_take(canvas.id, true); if (pads.has(canvas)) pads.get(canvas).element.inert = false;
+    lead(); open(canvas); taken = canvas; release = giveBack; scene_take(canvas.id, true); if (pads.has(canvas)) pads.get(canvas).element.inert = false;
     // Nothing plays on behind it.
     for (const c of $$(".hero canvas")) if (c !== canvas && opened.has(c)) scene_do(c.id, "home");
     moving(tile, () => { hero.classList.add("using"); tile.classList.add("taken"); }); button.textContent = "Give it back";
@@ -693,7 +698,7 @@ for (const section of $$("[data-play]")) {
   const canvas = section.querySelector("canvas"), screen = canvas.parentElement, tag = screen.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "yours", textContent: "Try it yourself" }));
   const back = () => {
     if (taken !== canvas) return;
-    document.activeElement?.blur(); taken = null; pads.get(canvas)?.element.setAttribute("inert", ""); scene_take(canvas.id, false);
+    document.activeElement?.blur(); taken = null; release = null; pads.get(canvas)?.element.setAttribute("inert", ""); scene_take(canvas.id, false);
     section.classList.remove("taken"); tag.textContent = "Try it yourself"; tag.style.translate = ""; begin(section);
   };
   // At the pointer, and in its corner where there's none.
@@ -705,11 +710,12 @@ for (const section of $$("[data-play]")) {
   screen.addEventListener("pointerleave", () => { tag.classList.remove("at"); if (taken !== canvas) tag.style.translate = ""; });
   screen.addEventListener("click", async (e) => {
     if (taken === canvas) { if (e.target === tag) back(); return; }
+    releaseForSwitch(taken, canvas, release);
     const page = PAGES[section.dataset.play];
     if (page) { const all = $("#open"); if (all) await all.onclick({ target: all }); $("#try").scrollIntoView({ behavior: "smooth", block: "center" }); if (opened.has($("#app"))) scene_do("app", page); return; }
     try { await app(); } catch (x) { console.error(x); return screen.classList.add("failed"); }
     if (taken) return;
-    open(canvas); taken = canvas; scene_take(canvas.id, true); pads.get(canvas)?.element.removeAttribute("inert");
+    open(canvas); taken = canvas; release = back; scene_take(canvas.id, true); pads.get(canvas)?.element.removeAttribute("inert");
     tag.classList.remove("at"); tag.style.translate = ""; section.classList.add("taken"); tag.textContent = "Give it back"; tag.blur();
     if (canvas.tabIndex < 0) canvas.tabIndex = 0;
     canvas.focus({ preventScroll: true });
@@ -723,7 +729,7 @@ for (const section of $$("[data-play]")) {
 for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
   const name = taken && pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
   if (name) pads.get(taken).light(name, type === "keydown");
-  if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || (e.target.closest?.(".who, .yours") && (e.key === "Enter" || e.key === " "))) return;
+  if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || controlActivatesNatively(e.target, e.key)) return;
   e.preventDefault(); e.stopImmediatePropagation();
   taken.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
 }, true);
