@@ -1,0 +1,80 @@
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index e20db02..bd2bdba 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -28,6 +28,7 @@ import android.os.Build
+ import android.os.Bundle
+ import android.os.Handler
+ import android.os.Looper
++import android.os.SystemClock
+ import android.provider.OpenableColumns
+ import android.provider.Settings
+ import android.text.InputType
+@@ -119,6 +120,13 @@ open class RuneView @JvmOverloads constructor(
+         context.getSystemService(AutofillManager::class.java)
+     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
+     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
++    /** The keyboard shows. */
++    private var imeShown = false
++
++    /** The person closed the keyboard while the field kept focus: only a touch brings it back, not a restarted connection. */
++    private var imeClosedByPerson = false
++    private var imeClosedAt = 0L
++    private var lastTouchAt = 0L
+     private val showSoftInputRunnable = Runnable {
+         if (!detached && imeEnabled && windowToken != null) {
+             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+@@ -839,6 +847,10 @@ open class RuneView @JvmOverloads constructor(
+         if (detached) return
+         val wasEnabled = imeEnabled
+         val prevHint = imeAutofillHint
++        val touched = lastTouchAt > imeClosedAt && SystemClock.uptimeMillis() - lastTouchAt < IME_TOUCH_MS
++        // A tap on the field asks without a restart.
++        val show = !wasEnabled || !restart || !imeClosedByPerson || touched
++        if (!enabled || show) imeClosedByPerson = false
+         imeEnabled = enabled
+         if (enabled) {
+             imeInputType = inputType
+@@ -864,7 +876,7 @@ open class RuneView @JvmOverloads constructor(
+             if (!wasEnabled || restart) {
+                 imm.restartInput(this)
+             }
+-            if (!imm.showSoftInput(this, 0)) {
++            if (show && !imm.showSoftInput(this, 0)) {
+                 post(showSoftInputRunnable)
+             }
+         } else if (wasEnabled) {
+@@ -1635,6 +1647,15 @@ open class RuneView @JvmOverloads constructor(
+                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+             )
+             val ime = insets.getInsets(WindowInsets.Type.ime())
++            val shown = insets.isVisible(WindowInsets.Type.ime())
++            if (imeShown && !shown && imeEnabled && hasWindowFocus()) {
++                imeClosedByPerson = true
++                imeClosedAt = SystemClock.uptimeMillis()
++                removeCallbacks(showSoftInputRunnable)
++            } else if (shown) {
++                imeClosedByPerson = false
++            }
++            imeShown = shown
+             nativeInsets(bars.top, bars.right, bars.bottom, bars.left, ime.bottom, scale)
+             return WindowInsets.CONSUMED
+         }
+@@ -1718,6 +1739,7 @@ open class RuneView @JvmOverloads constructor(
+ 
+     override fun onTouchEvent(event: MotionEvent): Boolean {
+         if (detached) return super.onTouchEvent(event)
++        lastTouchAt = SystemClock.uptimeMillis()
+         val action = event.actionMasked
+         val flags = event.flags
+         val count = event.pointerCount
+@@ -3511,6 +3533,9 @@ open class RuneView @JvmOverloads constructor(
+         /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
+         const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
+         private const val TAG: String = "RuneView"
++
++        /** A field asked for the keyboard this soon after a touch: the touch asked. */
++        private const val IME_TOUCH_MS: Long = 700
+         @Volatile
+         private var stagedSavedState: ByteArray? = null
+ 
