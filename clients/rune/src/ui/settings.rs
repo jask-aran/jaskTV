@@ -1243,6 +1243,8 @@ mod tests {
             s.pl_mac = rune::TextEdit::new("AA:BB:CC:DD:EE:FF");
             s.mdblist_key_edit = rune::TextEdit::new("mdb-secret-99").secure();
             s.mdblist_hint = Some("••••1234".into());
+            s.addon_edit = rune::TextEdit::new("https://addon.test/addon-secret-22/manifest.json");
+            s.addon_note = Some("Couldn’t add it".into());
         });
         rt.update(|s, _| s.forget_account());
         assert!(rt.state.server_address.text.is_empty() && rt.state.server_user.text.is_empty());
@@ -1257,6 +1259,7 @@ mod tests {
         assert!(rt.state.pl_pass.text.is_empty() && rt.state.pl_mac.text.is_empty());
         assert!(rt.state.mdblist_key_edit.text.is_empty());
         assert_eq!(rt.state.mdblist_hint, None);
+        assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none());
     }
 
     /// Switching a list on stores the answer and asks Home for both kinds again; a refusal changes neither.

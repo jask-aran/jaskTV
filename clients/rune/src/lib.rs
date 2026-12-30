@@ -4085,6 +4085,8 @@ impl State {
         self.pl_mac = TextEdit::new("");
         self.mdblist_key_edit = TextEdit::new("").secure();
         self.mdblist_hint = None;
+        self.addon_edit = TextEdit::new("");
+        self.addon_note = None;
         self.watching.clear();
         app_icon::tell(self);
         self.profiles.clear();
