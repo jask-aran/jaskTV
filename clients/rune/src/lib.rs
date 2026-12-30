@@ -10891,6 +10891,17 @@ mod tests {
             step("what is owned", Box::new(move |s| s.owned_came(own)));
             step("what is owned, again", Box::new(move |s| s.owned_came(again)));
             step("nothing", Box::new(|_| {}));
+            if !ui::on_tv() { continue; }
+            rt.hooks.on_key_capture = Some(on_key);
+            rt.hooks.on_key_up_capture = Some(on_key_up);
+            rt.update(|_, tx| tx.focus_when_shown("nav-0", true));
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            held(&mut rt, "down Home", rune::Key::Down, 1.5);
+            let first = format!("saved-{}-0", rt.state.library.as_ref().unwrap().watchlist[0].key);
+            rt.update(|_, tx| tx.focus_when_shown(first, true));
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            held(&mut rt, "along the watchlist", rune::Key::Right, 4.0);
+            held(&mut rt, "back along it", rune::Key::Left, 2.0);
         }
     }
 

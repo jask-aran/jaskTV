@@ -215,8 +215,9 @@ unzip -l "$out/classes.jar" | grep app/jasktv/rune/JaskActivity.class >/dev/null
 stdlib=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")/lib/kotlin-stdlib.jar
 "$build_tools/d8" --lib "$platform/android.jar" --min-api $min_api --output "$out/dex" "$out/classes.jar" "$stdlib" "$zxing" "${media_jars[@]}"
 cp "$out"/dex/classes*.dex "$out/apk/"
-# Native libraries stored, not deflated, so they load straight from the APK on 16 KiB page boundaries.
-(cd "$out/apk" && zip -q "$out/unaligned.apk" classes*.dex && zip -q -0 "$out/unaligned.apk" lib/"$abi"/*.so)
+# Stored, not deflated, as the Windows build does: native libraries load straight from the APK on 16 KiB page boundaries, and
+# a device that hasn't prepared the app's bytecode doesn't unpack all of it at every start (0.6 s on the Fire TV).
+(cd "$out/apk" && zip -q -0 "$out/unaligned.apk" classes*.dex lib/"$abi"/*.so)
 "$build_tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
 keystore=$repo/.local/rune-android-debug.keystore
 [ -f "$keystore" ] || keytool -genkeypair -noprompt -keystore "$keystore" -storepass android -keypass android \
