@@ -47,7 +47,7 @@ fn another_profile_has_none_of_the_last_ones() {
 fn a_tapped_notification_opens_its_page_and_plays_nothing() {
     let mut rt = runtime(Default::default());
     rt.update(|s, tx| {
-        assert!(!s.open_notice("https://jasktv.jask-aran.com/pair?c=1", tx));
+        assert!(!s.open_notice("https://zedtv.jask-aran.com/pair?c=1", tx));
         s.accept_open_url("jasktv://open/game/espn%3Anba%3A401", tx);
         assert!(s.dest == Dest::Live && s.live.on_page(&ui::live::View::Game("espn:nba:401".into())));
         s.accept_open_url("jasktv://open/channel/x%7C5/News%20on%20BBC%20One", tx);

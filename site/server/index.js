@@ -48,8 +48,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
     // Short enough to type with a TV's remote.
-    if (/^\/tv\/?$/.test(url.pathname)) return Response.redirect(`${url.origin}/site/get/zedTV-tv.apk`, 302);
-    if (/^\/site\/get\/(jaskTV-mac\.zip|almanac-tv\.apk)$/.test(url.pathname)) return Response.redirect(`${url.origin}/site/get/${url.pathname.endsWith("zip") ? "zedTV-mac.zip" : "zedTV-tv.apk"}`, 302);
+    if (url.pathname === "/app") return Response.redirect(`${url.origin}/site/get/zedTV-tv.apk`, 302);
     if (/^\/site\/get\/[\w-]+\.(zip|apk)$/.test(url.pathname)) return whole(request, env, url);
     if (/^\/site\/(legacy\/)?app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));

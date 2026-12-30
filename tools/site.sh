@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The website (site/). `tools/site.sh` shows it at http://localhost:8791, without clubs' badges; `tools/site.sh deploy` puts it on
-# jasktv.jask-aran.com, as the Worker jasktv-site: files, which Cloudflare serves free however many visit, and a little code
+# zedtv.jask-aran.com, as the Worker jasktv-site: files, which Cloudflare serves free however many visit, and a little code
 # (site/server/index.js). Build the app that draws its screens first, with `tools/rune.sh demo`.
 # At http://localhost:8791/?check the story at the top counts its ghosts: gestures that do nothing, changes nobody made (site/check.js).
 set -euo pipefail

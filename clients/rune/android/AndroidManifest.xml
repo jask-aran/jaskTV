@@ -99,7 +99,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" />
                 <data android:host="jasktv-account-staging.jaskarann-singhh.workers.dev" />
-                <data android:host="jasktv.jask-aran.com" />
+                <data android:host="zedtv.jask-aran.com" />
                 <data android:path="/pair" />
                 <data android:path="/open" />
             </intent-filter>

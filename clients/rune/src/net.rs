@@ -176,9 +176,9 @@ pub fn cached_view(key: &str) -> Option<String> {
 
 /// The account server's page by its short name, for typing: where a TV's code goes, and where an account is made.
 /// The app's own address. The account server says the name it was asked by, which can be an older one.
-pub const SITE: &str = "jasktv.jask-aran.com";
-pub const SET_UP_AT: &str = "jasktv.jask-aran.com/pair";
-pub const SIGN_UP_AT: &str = "jasktv.jask-aran.com/join";
+pub const SITE: &str = "zedtv.jask-aran.com";
+pub const SET_UP_AT: &str = "zedtv.jask-aran.com/pair";
+pub const SIGN_UP_AT: &str = "zedtv.jask-aran.com/join";
 
 /// The account server a fresh embedded core joins (the home core's, until accounts move).
 #[cfg(not(target_arch = "wasm32"))]
