@@ -1,0 +1,730 @@
+//! Recording's screens, shared by the computer, phone and TV layouts: the Library's Recordings list (Upcoming, Now,
+//! Done), the Record buttons with their default pads, the clash card over a player, and Settings > Recordings with its
+//! logins and streams view. Core owns the facts (`GET /api/recordings`, `/api/recordings/logins`); this file only draws
+//! them and sends the actions core's routes take, never putting a provider address, login or local path on screen.
+use super::*;
+use crate::recordings::{self as rec, countdown, pad_text, Ask, DoneRow, JobRow, RuleWhat, RunRow, Tab, Who};
+
+/// "8:14 pm", from the guide's local clock.
+fn hm(ms: i64) -> String { live::when(ms).rsplit_once(", ").map_or_else(|| live::when(ms), |(_, t)| t.to_string()) }
+
+fn profile_name(s: &State, id: &str) -> Option<String> {
+    s.profiles.iter().find(|p| p.id == id).map(|p| p.name.clone()).filter(|n| !n.trim().is_empty())
+}
+
+fn state_word(state: &str) -> &'static str {
+    match state {
+        "planned" => "Scheduled",
+        "waiting" => "Starting soon",
+        "recording" => "Recording",
+        "done" | "whole" => "Recorded",
+        "part" => "Part recorded",
+        "missed" => "Missed",
+        "replay" => "Recorded from a repeat",
+        _ => "Scheduled",
+    }
+}
+
+fn why_word(why: &str) -> &str {
+    match why {
+        "disk" => "Ran out of space",
+        "stream" => "Stream was taken",
+        "network" => "Connection lost",
+        "stopped" => "Stopped",
+        "removed" => "Removed",
+        "missed" => "Missed the start",
+        "overruled" => "Overruled",
+        "refused" => "Provider refused the stream",
+        "taken over" => "Taken over",
+        "" => "",
+        other => other,
+    }
+}
+
+fn device_kind_icon(kind: &str) -> &'static rune::Icon {
+    match kind { "phone" | "tablet" => &icons::PHONE, "tv" => &icons::TV, "server" | "core" => &icons::SERVER, _ => &icons::COMPUTER }
+}
+
+/// A chosen tab chip, or one to choose (`Upcoming`, `Now`, `Done`), with its count.
+fn tab_chip(tab: Tab, count: usize, on: bool) -> El {
+    super::chip_count(format!("rec-tab-{}", tab.key()), tab.name(), count, on)
+        .focusable(true).press_on_return().tv()
+        .on_press(move |s: &mut State, _: &mut Tx| { s.rec.tab = tab; s.rec.open = None; s.rec.ask = None; s.rec.note = None; })
+}
+
+// ---- Record buttons -----------------------------------------------------------------------------------------------
+
+/// The Record control for a programme, series, team or game, with its default padding under it. Once set, it is a
+/// badge rather than a second rule. `key` is the remote's name for it.
+pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
+    let set = s.rec.rules.contains(&what.mark());
+    let sport = matches!(what, RuleWhat::Team { .. } | RuleWhat::Game { .. });
+    let pill = if set {
+        row().key(key.to_string()).h(if on_tv() { tv_metrics::TITLE_PILL_H } else { 40.0 }).px(if on_tv() { 12.0 } else { 14.0 }).gap(6.0)
+            .radius(if on_tv() { tv_metrics::TITLE_PILL_RADIUS } else { 20.0 }).items_center().fill(white(0.10)).border(1.0, white(0.22))
+            .child(icon(&icons::CHECK, if on_tv() { 14.0 } else { 16.0 }).color(c(0x7BD88F)))
+            .child(label("Recording set", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
+    } else {
+        row().key(key.to_string()).h(if on_tv() { tv_metrics::TITLE_PILL_H } else { 40.0 }).px(if on_tv() { 12.0 } else { 14.0 }).gap(6.0)
+            .radius(if on_tv() { tv_metrics::TITLE_PILL_RADIUS } else { 20.0 }).items_center().cursor(Cursor::Pointer)
+            .fill(white(0.12)).hover_fill(white(0.22))
+            .focusable(true).press_on_return().tv().focus_fill(white(0.18))
+            .help(format!("{} · {}", what.label(), pad_text(sport)))
+            .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
+            .child(icon(&icons::CALENDAR, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE))
+            .child(label(what.label(), if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
+    };
+    col().gap(3.0).items_center().child(pill).child(label(pad_text(sport), if on_tv() { 10.5 } else { 11.5 }, 400.0, white(0.55)).truncate())
+}
+
+/// Record a show's new episodes, from its title page.
+pub(super) fn series_button(s: &State, title: &str) -> El {
+    record_pill(s, "rec-series", RuleWhat::Series { title: title.to_string(), source: String::new(), stream: String::new() })
+}
+
+/// The title page's own hook: a show gets `Record new episodes`; a film has no airing to record without the guide.
+pub(super) fn title_control(s: &State, card: &Card) -> Option<El> {
+    card.show.then(|| series_button(s, &card.title))
+}
+
+/// Record one guide programme (`Record`).
+pub(super) fn programme_button(s: &State, key: &str, title: &str, source: &str, stream: &str, channel: &str, at: i64, end: i64) -> El {
+    record_pill(s, key, RuleWhat::Programme { title: title.to_string(), source: source.to_string(), stream: stream.to_string(), channel: channel.to_string(), at, end })
+}
+
+/// Record every game of a followed team (`Record every game`).
+pub(super) fn team_button(s: &State, key: &str, team_key: &str, title: &str, source: &str, stream: &str) -> El {
+    record_pill(s, key, RuleWhat::Team { key: team_key.to_string(), title: title.to_string(), source: source.to_string(), stream: stream.to_string() })
+}
+
+/// Record one game (`Record`), sport's longer late pad shown.
+pub(super) fn game_button(s: &State, key: &str, title: &str, source: &str, stream: &str, channel: &str, at: i64, end: i64) -> El {
+    record_pill(s, key, RuleWhat::Game { title: title.to_string(), source: source.to_string(), stream: stream.to_string(), channel: channel.to_string(), at, end })
+}
+
+// ---- the warning and the actions ----------------------------------------------------------------------------------
+
+/// The short warning under a row or in the clash card: who else sees it, that everyone sees who did it, and Cancel
+/// plus the one confirm. `send` lists the other devices instead of asking to stop.
+fn warn_box(s: &State, ask: &Ask, prefix: &str) -> El {
+    let mut words = col().w_full().gap(6.0)
+        .child(label(ask.warning.clone(), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 500.0, c(INK)).wrap());
+    let mut buttons = row().w_full().gap(8.0).flex_wrap().items_center();
+    buttons = buttons.child(button(format!("{prefix}-cancel"), "Cancel", |s, _| { s.rec.ask = None; }));
+    if ask.action == "send" {
+        let here = s.rec.devices.first().map(|d| d.id.as_str()).unwrap_or("");
+        let others: Vec<_> = s.rec.devices.iter().filter(|d| d.id != here).cloned().collect();
+        if others.is_empty() {
+            words = words.child(label("No other device can take it.", 12.0, 400.0, c(DIM)));
+        } else {
+            for (i, d) in others.iter().enumerate() {
+                let (id, job) = (d.id.clone(), ask.job.clone());
+                buttons = buttons.child(button(format!("{prefix}-to-{i}"), &format!("Send to {}", if d.name.is_empty() { d.kind.as_str() } else { d.name.as_str() }),
+                    move |s, _| s.record_act(&job, "send", Some(&id))));
+            }
+        }
+    } else {
+        let (job, action, to, confirm) = (ask.job.clone(), ask.action.clone(), ask.to.clone(), ask.confirm);
+        buttons = buttons.child(main_button(format!("{prefix}-confirm"), confirm, move |s, _| s.record_act(&job, &action, to.as_deref())));
+    }
+    words.child(buttons)
+}
+
+/// What Stop asks before stopping: the other devices that see it and who will be named.
+fn others_warning(s: &State, verb: &str, job: &str, device: &str) -> String {
+    let watchers: &[Who] = s.rec.now.iter().find(|r| r.job == job).and_then(|r| r.clash.as_ref()).map_or(&[], |c| &c.watchers);
+    let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
+    rec::warning(verb, watchers, &devices)
+}
+
+fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done: Option<&DoneRow>) -> El {
+    let mut acts = row().w_full().flex_wrap().gap(8.0).items_center().pt(4.0);
+    let stop_action = if kind == Tab::Upcoming { "cancel" } else { "stop" };
+    if kind != Tab::Done {
+        let (j, t, dev) = (job.to_string(), title.to_string(), device.to_string());
+        let warn = others_warning(s, "stop recording", job, device);
+        acts = acts.child(button("rec-stop", "Stop", move |s, _| s.record_ask(&j, stop_action, &t, warn.clone(), "Stop recording", None)));
+    } else if let Some(d) = done {
+        let last = s.rec.last.get(job);
+        if d.state != "whole" || d.why.is_some() {
+            let j = job.to_string();
+            acts = acts.child(button("rec-replay", "Try replay", move |s, _| s.record_act(&j, "replay", None)));
+        }
+        let j = job.to_string();
+        let here = s.rec.devices.first().map(|x| x.id.as_str()).unwrap_or("");
+        let other = s.rec.devices.iter().find(|x| x.id != here).map(|x| if x.name.is_empty() { x.kind.clone() } else { x.name.clone() }).unwrap_or_else(|| "another device".into());
+        let warn = format!("Send {} to {}? It is copied there and stays here too.", d.title, other);
+        acts = acts.child(button("rec-send", "Send to…", move |s, _| s.record_ask(&j, "send", &d.title, warn.clone(), "", None)));
+        let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
+        let warn = format!("Remove {} from {}? The recorded file is deleted and cannot be brought back.", t, s.rec.device_name(&dev));
+        acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));
+        if let Some(line) = last { acts = acts.child(label(line.clone(), 12.0, 500.0, c(0xFF9A8A)).wrap().grow(1.0).shrink()); }
+    }
+    acts
+}
+
+// ---- the Library list ---------------------------------------------------------------------------------------------
+
+fn widest(w: f32) -> f32 { (w - page_start() - content_inset() - right_pad()).clamp(240.0, 960.0) }
+
+/// A job row (Upcoming): title, channel, padded time, device and place, state, warning and its actions when open.
+fn upcoming_row(s: &State, j: &JobRow, i: usize, width: f32) -> El {
+    let key = format!("rec-upcoming-{i}");
+    let open = s.rec.open.as_deref() == Some(j.id.as_str());
+    let place = s.rec.devices.iter().find(|d| j.to.as_deref() == Some(d.id.as_str()) || j.to.is_none() && d.main).map(|d| d.place.clone()).unwrap_or_else(|| "Recordings folder".into());
+    let device = j.to.clone().unwrap_or_else(|| s.rec.fleet.main.clone());
+    let device = if device.is_empty() { "a device".to_string() } else { s.rec.device_name(&device) };
+    let title = match &j.episode {
+        Some(e) if !e.is_empty() => format!("{} · {}", j.title, e),
+        _ => j.title.clone(),
+    };
+    let when = format!("{} to {}", live::when(j.from), hm(j.until));
+    let detail = [j.channel.clone(), when, format!("{device} · {place}")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+        .child(row().gap(8.0).items_center().child(label(title.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, c(INK)).truncate().shrink())
+            .child(label(state_word(&j.state), 12.0, 600.0, if j.state == "missed" { c(0xFF9A8A) } else { white(0.7) })))
+        .child(label(detail, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, c(DIM)).truncate())
+        .children(j.state == "missed".then(|| label("Missed its start. Choose another airing from the guide.", 12.0, 400.0, c(0xFF9A8A))))
+        .children(s.rec.last.get(&j.id).map(|l| label(l.clone(), 12.0, 500.0, c(0xFF9A8A))));
+    let id = j.id.clone();
+    let mut line = row().key(key).w_full().px(12.0).py(9.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
+        .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.08))
+        .on_press(move |s: &mut State, _: &mut Tx| { s.rec.ask = None; s.rec.open = if s.rec.open.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) }; })
+        .child(words);
+    if open { line = line.child(label("Close", 12.0, 500.0, white(0.55))); }
+    let mut out = col().key(format!("rec-upcoming-{i}-box")).w(width).radius(12.0).fill(white(if open { 0.08 } else { 0.04 })).border(1.0, white(0.07)).gap(0.0);
+    out = out.child(line);
+    if open {
+        let body = if let Some(ask) = s.rec.ask.as_ref().filter(|a| a.job == j.id) {
+            warn_box(s, ask, "rec-warn")
+        } else {
+            row_actions(s, &j.id, Tab::Upcoming, &device, &title, None)
+        };
+        out = out.child(el().w_full().px(12.0).pb(10.0).child(body));
+    }
+    out
+}
+
+fn now_row(s: &State, r: &RunRow, i: usize, width: f32) -> El {
+    let key = format!("rec-now-{i}");
+    let open = s.rec.open.as_deref() == Some(r.job.as_str());
+    let job = s.rec.job_of(&r.job);
+    let title = job.map_or(r.job.as_str(), |j| j.title.as_str());
+    let channel = job.map_or("", |j| j.channel.as_str());
+    let where_ = s.rec.device_name(&r.device);
+    let parts = r.parts.len();
+    let detail = [channel.to_string(), where_.clone(), if parts > 0 { format!("{parts} part{}", if parts == 1 { "" } else { "s" }) } else { String::new() },
+        if r.bytes > 0 { bytes_text(r.bytes as f64) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let bar = download_bar(r.percent as f32 / 100.0, (width - 44.0).max(80.0), if r.why.is_some() { c(0xFF9A8A) } else { Color::WHITE });
+    let words = col().grow(1.0).shrink().min_w(0.0).gap(3.0)
+        .child(row().gap(8.0).items_center().child(label(format!("{} · {}%", title, r.percent), if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, c(INK)).truncate().shrink())
+            .child(label(state_word(&r.state), 12.0, 600.0, white(0.7))))
+        .child(label(detail, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, c(DIM)).truncate())
+        .child(bar)
+        .children(r.why.as_deref().map(|w| label(why_word(w), 12.0, 500.0, c(0xFF9A8A))))
+        .children(s.rec.last.get(&r.job).map(|l| label(l.clone(), 12.0, 500.0, c(0xFF9A8A))));
+    let id = r.job.clone();
+    let mut out = col().key(format!("rec-now-{i}-box")).w(width).radius(12.0).fill(white(if open { 0.08 } else { 0.04 })).border(1.0, white(0.07)).gap(0.0);
+    out = out.child(row().key(key).w_full().px(12.0).py(9.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
+        .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.08))
+        .on_press(move |s: &mut State, _: &mut Tx| { s.rec.ask = None; s.rec.open = if s.rec.open.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) }; })
+        .child(words));
+    if open {
+        let body = if let Some(ask) = s.rec.ask.as_ref().filter(|a| a.job == r.job) { warn_box(s, ask, "rec-warn") } else { row_actions(s, &r.job, Tab::Now, &r.device, title, None) };
+        out = out.child(el().w_full().px(12.0).pb(10.0).child(body));
+    }
+    out
+}
+
+fn done_row(s: &State, d: &DoneRow, i: usize, width: f32) -> El {
+    let key = format!("rec-done-{i}");
+    let open = s.rec.open.as_deref() == Some(d.job.as_str()) || s.rec.open.as_deref() == Some(d.id.as_str());
+    let title = match &d.episode {
+        Some(e) if !e.is_empty() => format!("{} · {}", d.title, e),
+        _ => d.title.clone(),
+    };
+    let where_ = s.rec.device_name(&d.device);
+    let detail = [where_, live::when(d.at), if d.bytes > 0 { bytes_text(d.bytes as f64) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+        .child(row().gap(8.0).items_center().child(label(title.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, c(INK)).truncate().shrink())
+            .child(label(state_word(&d.state), 12.0, 600.0, if d.state == "whole" { white(0.7) } else { c(0xFF9A8A) })))
+        .child(label(detail, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, c(DIM)).truncate())
+        .children(d.why.as_deref().map(|w| label(why_word(w), 12.0, 500.0, c(0xFF9A8A))))
+        .children(s.rec.last.get(&d.job).map(|l| label(l.clone(), 12.0, 500.0, c(0xFF9A8A))));
+    let id = d.job.clone();
+    let mut out = col().key(format!("rec-done-{i}-box")).w(width).radius(12.0).fill(white(if open { 0.08 } else { 0.04 })).border(1.0, white(0.07)).gap(0.0);
+    out = out.child(row().key(key).w_full().px(12.0).py(9.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
+        .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.08))
+        .on_press(move |s: &mut State, _: &mut Tx| { s.rec.ask = None; s.rec.open = if s.rec.open.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) }; })
+        .child(words));
+    if open {
+        let body = if let Some(ask) = s.rec.ask.as_ref().filter(|a| a.job == d.job) { warn_box(s, ask, "rec-warn") }
+            else { row_actions(s, &d.job, Tab::Done, &d.device, &title, Some(d)) };
+        out = out.child(el().w_full().px(12.0).pb(10.0).child(body));
+    }
+    out
+}
+
+/// The Library's Recordings area: a heading, the three tabs with counts, and their rows or an honest empty state.
+pub(super) fn library_section(s: &State, w: f32) -> El {
+    let width = widest(w);
+    let inset = page_start() + content_inset();
+    let tabs = row().gap(8.0).items_center().children(Tab::ALL.into_iter().map(|t| tab_chip(t, s.rec.tab_count(t), t == s.rec.tab)));
+    let mut out = col().key("library-recordings").w_full().gap(8.0)
+        .child(row().w_full().pl(inset).pr(right_pad()).gap(10.0).items_center().flex_wrap()
+            .child(section_title("Recordings")).child(el().grow(1.0).shrink()).child(tabs));
+    if let Some(note) = &s.rec.note {
+        out = out.child(el().pl(inset).pr(right_pad()).child(label(note.clone(), 12.5, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.7) }).wrap()));
+    }
+    let body = match s.rec.tab {
+        Tab::Upcoming => s.rec.upcoming.iter().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
+        Tab::Now => s.rec.now.iter().enumerate().take(60).map(|(i, r)| now_row(s, r, i, width)).collect::<Vec<_>>(),
+        Tab::Done => s.rec.done.iter().enumerate().take(60).map(|(i, d)| done_row(s, d, i, width)).collect::<Vec<_>>(),
+    };
+    let list = if body.is_empty() {
+        glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }).child(el().w_full().px(16.0).py(18.0)
+            .child(label(s.rec.tab.empty(), if on_tv() { tv_metrics::CAPTION } else { 14.0 }, 400.0, c(DIM)))))
+    } else {
+        col().w_full().gap(6.0).children(body)
+    };
+    out = out.child(el().w(width).pl(inset).child(list));
+    out
+}
+
+// ---- the clash card -----------------------------------------------------------------------------------------------
+
+/// What/When/Where for a clash, drawn at the top of a player on the computer and phone and at the bottom on a TV.
+/// `Let it record` is the default focus on a TV, so a remote with no input records rather than cancels.
+pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
+    let c = s.rec.clash()?;
+    let now = net::wall_ms();
+    let (_, left) = countdown(c.at, now);
+    let title = c.title.to_string();
+    let job = c.job.to_string();
+    let where_ = if !c.channel.is_empty() { format!("{} on {}", c.channel, s.rec.device_name(c.device)) } else { s.rec.device_name(c.device) };
+    let when = format!("{} · starts in {}", hm(c.at), left);
+    let asking_keep = s.rec.ask.as_ref().filter(|a| a.job == c.job && a.action == "keep");
+    let mut card = col().gap(8.0);
+    if let Some(ask) = asking_keep {
+        card = card.child(warn_box(s, ask, "clash-warn"));
+    } else {
+        let watchers = c.watchers.iter().map(|x| if x.name.trim().is_empty() { "a device".to_string() } else { x.name.clone() }).collect::<Vec<_>>().join(", ");
+        let mut buttons = row().gap(8.0).items_center().flex_wrap();
+        let (j, t) = (job.clone(), title.clone());
+        let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != c.device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
+        let warn = rec::warning("keep watching and stop the recording", c.watchers, &devices);
+        let keep = button("clash-keep", "Keep watching", move |s, tx| {
+            s.record_ask(&j, "keep", &t, warn.clone(), "Stop recording", None);
+            if on_tv() { tx.focus_when_shown("clash-warn-cancel", true); }
+        });
+        let j = job.clone();
+        let mut record = main_button("clash-record", "Let it record", move |s, _| s.record_act(&j, "record", None));
+        if on_tv() { record = record.autofocus(); }
+        buttons = buttons.child(keep).child(record);
+        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap())
+            .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap())
+            .child(buttons);
+    }
+    let card = glass_menu(row().key("rec-clash").w((w - 32.0).min(560.0)).padding(if on_tv() { 14.0 } else { 16.0 }).radius(if on_tv() { 16.0 } else { 20.0 }).child(card), 32.0, if on_tv() { 0.92 } else { 0.78 });
+    // A banner at the top on a computer or phone; a bottom card on a TV, clear of the system bars.
+    Some(if on_tv() {
+        col().w_full().pin(Some(0.0), None, Some(0.0), Some(16.0 + foot())).items_center().child(card).directional_focus()
+    } else {
+        col().w_full().pin(Some(0.0), Some(14.0), Some(0.0), None).items_center().child(card).directional_focus()
+    })
+}
+
+// ---- Settings > Recordings ----------------------------------------------------------------------------------------
+
+fn logins_view(s: &State) -> El {
+    let mut rows: Vec<El> = Vec::new();
+    if s.rec.logins.is_empty() {
+        rows.push(el().px(16.0).py(14.0).child(label(if s.rec.logins_at.is_none() { "Loading streams and logins…" } else { "No provider playlists yet." }, 13.0, 400.0, c(DIM))));
+    }
+    for (i, l) in s.rec.logins.iter().enumerate() {
+        let so_far = match (l.counted, l.fresh) {
+            (Some(n), true) => format!("{n} counted now"),
+            (Some(_), false) => "Count is from a while ago".into(),
+            (None, _) => "Not counted yet".into(),
+        };
+        let head = row().w_full().gap(8.0).items_center()
+            .child(icon(&icons::LAYERS, if on_tv() { 15.0 } else { 17.0 }).color(white(0.7)))
+            .child(label(if l.name.trim().is_empty() { "Playlist" } else { l.name.as_str() }, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate().grow(1.0).shrink())
+            .child(label(format!("{} allowed · {so_far}", l.allowed), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.6)).truncate());
+        let mut body = col().w_full().gap(4.0).pl(if on_tv() { 8.0 } else { 10.0 });
+        body = body.child(label("In use", if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 600.0, white(0.6)));
+        if l.uses.is_empty() {
+            body = body.child(label("Nothing playing or recording on this login.", 12.0, 400.0, c(DIM)));
+        }
+        for u in l.uses.iter().take(12) {
+            let kind = match u.kind.as_str() { "play" => "Playing", "record" => "Recording", "preview" => "Preview", "save" => "Saving", "details" => "Checking details", "idle" => "Idle", other => other };
+            let who = [u.name.clone().unwrap_or_default(), profile_name(s, &u.profile).unwrap_or_default()].into_iter().filter(|x| !x.trim().is_empty()).collect::<Vec<_>>().join(" · ");
+            let what = if let Some(t) = u.title.as_deref().filter(|t| !t.trim().is_empty()) { t.to_string() } else { String::new() };
+            body = body.child(row().w_full().gap(6.0).items_center()
+                .child(icon(match u.kind.as_str() { "play" => &icons::PLAY, "record" => &icons::CALENDAR, "save" => &icons::DOWNLOAD, "details" => &icons::INFO, _ => &icons::MOVIE }, 13.0).color(white(0.55)))
+                .child(label(format!("{kind} · {what}"), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 500.0, c(INK)).truncate().grow(1.0).shrink())
+                .children((!who.is_empty()).then(|| label(who, 12.0, 400.0, white(0.55)).truncate())));
+        }
+        if !l.due.is_empty() {
+            body = body.child(label("Due", if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 600.0, white(0.6)));
+            for d in l.due.iter().take(8) {
+                body = body.child(row().w_full().gap(6.0).items_center()
+                    .child(icon(&icons::CALENDAR, 13.0).color(white(0.55)))
+                    .child(label(format!("{} · {}", d.title, live::when(d.at)), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 500.0, c(INK)).truncate().grow(1.0).shrink())
+                    .child(label(s.rec.device_name(&d.device), 12.0, 400.0, white(0.55)).truncate()));
+            }
+        }
+        rows.push(el().key(format!("rec-login-{i}")).w_full().px(14.0).py(10.0).child(col().w_full().gap(6.0).child(head).child(body)));
+    }
+    let mut out = vec![
+        row().w_full().gap(10.0).items_center()
+            .child(super::glass_circle_in_page(&icons::BACK, "Recordings", if on_tv() { 36.0 } else { 40.0 })
+                .key("rec-streams-back").on_press(|s: &mut State, tx: &mut Tx| { s.rec.streams_open = false; if on_tv() { tx.focus_when_shown("rec-open-streams", true); } }))
+            .child(label("Streams and logins", if on_tv() { tv_metrics::SETTINGS_TITLE } else { 18.0 }, 700.0, c(INK)).grow(1.0).shrink()),
+        label("One allowed stream per login can play or record at once. A due recording asks anyone watching another stream before it takes over.", 12.5, 400.0, white(0.6)).wrap(),
+        super::settings::card(rows),
+    ];
+    if let Some(note) = &s.rec.note { out.insert(1, label(note.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()); }
+    vec![col().key("rec-streams").w_full().gap(12.0).children(out)]
+}
+
+/// Settings > Recordings: the main device, the fallback order, where files go and the space warning, the way into
+/// logins and streams, and where finished recordings are sent. On a TV it is the same page, reached by remote.
+pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
+    if s.rec.streams_open { return logins_view(s); }
+    let devices = &s.rec.devices;
+    let mut device_rows = Vec::new();
+    if devices.is_empty() { device_rows.push(setting("No device can record yet", Some("Open Recordings on this device to report it"), el())); }
+    for d in devices {
+        let room = if d.free > 0 { format!("{} free", bytes_text(d.free as f64)) } else { String::new() };
+        let kind = match d.kind.as_str() { "phone" | "tablet" => "Phone", "tv" => "TV", "server" | "core" => "Server", _ => "Computer" };
+        let talk = if d.can_record { "Can record" } else { "Can’t record" };
+        let detail = [talk.to_string(), d.place.clone(), room].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let mut line = row().w_full().min_h(if on_tv() { tv_metrics::SETTINGS_ROW_MIN_H } else { 50.0 }).px(if on_tv() { 14.0 } else { 16.0 }).py(7.0).gap(12.0).items_center()
+            .child(icon(device_kind_icon(&d.kind), if on_tv() { 16.0 } else { 19.0 }).color(white(0.7)))
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                .child(label(if d.name.trim().is_empty() { kind } else { d.name.as_str() }, if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate())
+                .child(label(format!("{kind} · {detail}"), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).wrap()));
+        if d.main || d.id == s.rec.fleet.main && !d.id.is_empty() {
+            line = line.child(row().h(20.0).px(8.0).radius(10.0).fill(Color::WHITE).items_center().child(label("Main", 11.0, 700, Color::BLACK)));
+        }
+        device_rows.push(line);
+    }
+    let mut order_rows: Vec<El> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    if !s.rec.fleet.main.is_empty() { order.push(s.rec.fleet.main.clone()); }
+    for id in &s.rec.fleet.order { if !order.iter().any(|x| x == id) { order.push(id.clone()); } }
+    for d in devices { if !order.iter().any(|x| x == &d.id) { order.push(d.id.clone()); } }
+    for (n, id) in order.iter().enumerate() {
+        order_rows.push(setting(&format!("{}. {}", n + 1, s.rec.device_name(id)), Some(if n == 0 { "Tried first" } else { "Next if earlier devices can’t" }), el()));
+    }
+    if order_rows.is_empty() { order_rows.push(setting("This device first", None, el())); }
+    let place = devices.first().map(|d| d.place.as_str()).filter(|p| !p.is_empty()).unwrap_or("Recordings folder");
+    let room = devices.first().map(|d| d.free).unwrap_or(0);
+    let folder_rows = vec![
+        setting(place, Some(&if room > 0 { format!("{} free", bytes_text(room as f64)) } else { "Its room is reported when this device records".into() }),
+            button("rec-folder-change", "Change folder", |s, _| s.toggle_downloads())),
+        setting("Space warning", Some(&format!("Warn once when less than {} is left. Recording stops cleanly when the disk is full.", bytes_text(s.rec.fleet.low() as f64))), el()),
+    ];
+    let mut others: Vec<&rec::DeviceRow> = devices.iter().collect();
+    let here = others.first().map(|d| d.id.clone()).unwrap_or_default();
+    others.retain(|d| d.id != here);
+    let send_rows = if others.is_empty() {
+        vec![setting("Send finished recordings to", Some("No other device is in your account yet"), el())]
+    } else {
+        let chosen = s.rec.send_to.clone().or_else(|| others.first().map(|d| d.id.clone()));
+        let mut chips = row().gap(8.0).flex_wrap().items_center();
+        for (i, d) in others.iter().enumerate() {
+            let on = chosen.as_deref() == Some(d.id.as_str());
+            let id = d.id.clone();
+            chips = chips.child(el().key(format!("rec-send-pref-{i}")).h(32.0).px(12.0).radius(16.0).center().cursor(Cursor::Pointer)
+                .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
+                .focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
+                .on_press(move |s: &mut State, _: &mut Tx| s.rec.send_to = Some(id.clone()))
+                .child(label(if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }, 12.5, 600.0, if on { Color::BLACK } else { Color::WHITE })));
+        }
+        vec![setting_choice("Send finished recordings to", Some("Used as the default for Send to…"), chips)]
+    };
+    let streams_sub = format!("{} provider playlist{} · what uses each stream now, and what is due", s.rec.logins.len(), if s.rec.logins.len() == 1 { "" } else { "s" });
+    let mut out = Vec::new();
+    if let Some(note) = &s.rec.note {
+        out.push(label(note.clone(), 13.0, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.7) }).wrap());
+    }
+    out.push(section("Main device and fallback", device_rows));
+    out.push(section("Fallback order", order_rows));
+    out.push(section("Folder and space", folder_rows));
+    out.push(section("Streams and logins", vec![
+        setting("Streams and logins", Some(&streams_sub), button("rec-open-streams", "Open", |s, _| s.rec.streams_open = true)),
+    ]));
+    out.push(section("Sending", send_rows));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{App, AppSpec};
+
+    fn size() -> (f32, f32) {
+        if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) }
+    }
+
+    fn runtime(which: &str, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        let size = size();
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.prefs.size = 100;
+        s.library = Some(crate::Library::default());
+        s.dest = Dest::Library;
+        if !which.is_empty() { rec::sample(&mut s, which); }
+        fill(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn frames(rt: &mut rune::Runtime<State>, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
+    fn text(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
+    fn press(rt: &mut rune::Runtime<State>, key: &str) {
+        rt.update(|_, tx| tx.focus(key, true));
+        frames(rt, 4);
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        frames(rt, 4);
+    }
+
+    #[test]
+    fn every_state_and_reason_has_plain_words() {
+        for (s, w) in [("planned", "Scheduled"), ("waiting", "Starting soon"), ("recording", "Recording"), ("done", "Recorded"), ("whole", "Recorded"), ("part", "Part recorded"), ("missed", "Missed"), ("replay", "Recorded from a repeat")] {
+            assert_eq!(state_word(s), w);
+        }
+        for (s, w) in [("disk", "Ran out of space"), ("stream", "Stream was taken"), ("network", "Connection lost"), ("refused", "Provider refused the stream")] {
+            assert_eq!(why_word(s), w);
+        }
+    }
+
+    #[test]
+    fn the_library_shows_upcoming_now_and_done_with_counts_and_empty_states() {
+        let mut rt = runtime("", |s| {
+            let snap: crate::recordings::Snapshot = serde_json::from_value(serde_json::json!({
+                "fleet": { "main": "desk", "order": [], "lowBytes": 0 },
+                "upcoming": [], "now": [], "done": [], "devices": [], "server": false })).unwrap();
+            s.rec.came(snap, 1.0);
+            s.rec.made_up = true;
+        });
+        for k in ["rec-tab-upcoming", "rec-tab-now", "rec-tab-done"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        assert!(text(&rt, "Nothing scheduled"));
+        press(&mut rt, "rec-tab-now");
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.rec.tab, Tab::Now);
+        assert!(text(&rt, "Nothing recording"));
+        press(&mut rt, "rec-tab-done");
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.rec.tab, Tab::Done);
+        assert!(text(&rt, "Nothing recorded"));
+    }
+
+    #[test]
+    fn the_library_rows_show_every_state_and_open_their_actions_by_remote() {
+        let mut rt = runtime("", |s| rec::sample(s, ""));
+        // Upcoming, now and done each have their first row and count.
+        for k in ["library-recordings", "rec-tab-upcoming", "rec-tab-now", "rec-tab-done", "rec-upcoming-0", "rec-upcoming-1"] {
+            assert!(rt.presented(&k).is_some(), "{k}");
+        }
+        assert!(text(&rt, "Blue Planet II") && text(&rt, "BBC One") && text(&rt, "Jask’s PC"));
+        // Opening an upcoming row by Enter shows Stop, and Stop opens the warning, not the action.
+        press(&mut rt, "rec-upcoming-0");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-stop").is_some(), "the open row's Stop");
+        press(&mut rt, "rec-stop");
+        frames(&mut rt, 6);
+        let ask = rt.state.rec.ask.clone().expect("a warning before stopping");
+        assert!(ask.warning.contains("Everyone will see who did it"), "{}", ask.warning);
+        assert!(text(&rt, "Everyone will see who did it"));
+        assert!(rt.presented("rec-warn-cancel").is_some() && rt.presented("rec-warn-confirm").is_some());
+        // Cancel leafs the job scheduled and closes the warning.
+        press(&mut rt, "rec-warn-cancel");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none() && rt.state.rec.upcoming.len() == 3);
+        // Now: progress and Stop.
+        press(&mut rt, "rec-tab-now");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-now-0").is_some() && text(&rt, "The Repair Shop"));
+        press(&mut rt, "rec-now-0");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-stop").is_some());
+        // Done: partial state with its reason, who stopped it and the actions.
+        press(&mut rt, "rec-tab-done");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-done-0").is_some() && rt.presented("rec-done-1").is_some());
+        assert!(text(&rt, "Part recorded") && text(&rt, "Ran out of space") && text(&rt, "Stopped by Alice"));
+        press(&mut rt, "rec-done-1");
+        frames(&mut rt, 6);
+        for k in ["rec-replay", "rec-send", "rec-remove"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        // Try replay is a plain action for a partial recording; core answers whether it can be fetched again.
+        press(&mut rt, "rec-replay");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.note.as_deref().is_some_and(|n| n.contains("Replay")), "the replay ask is acknowledged: {:?}", rt.state.rec.note);
+        // Remove asks its warning first, then confirming marks the line and clears the ask.
+        press(&mut rt, "rec-remove");
+        frames(&mut rt, 6);
+        let ask = rt.state.rec.ask.clone().expect("warning before remove");
+        assert!(ask.warning.contains("cannot be brought back"), "{}", ask.warning);
+        press(&mut rt, "rec-warn-confirm");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none());
+        assert!(text(&rt, "Removed by Alice on Living room TV"), "the confirmed removal is shown: {:?}", rt.state.rec.last);
+        // Send lists the other devices and sends to the one chosen.
+        press(&mut rt, "rec-done-0");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-send");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-warn-to-0").is_some(), "another device is offered");
+        press(&mut rt, "rec-warn-to-0");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none());
+    }
+
+    fn focused(rt: &mut rune::Runtime<State>) -> Option<String> {
+        let mut out = None;
+        rt.update(|_, tx| out = tx.focused().map(str::to_string));
+        out
+    }
+
+    #[test]
+    fn the_clash_card_focuses_let_it_record_on_a_tv_and_warns_before_keep() {
+        let mut rt = runtime("clash", |_| {});
+        assert!(rt.presented("rec-clash").is_some());
+        assert!(text(&rt, "Blue Planet II") && text(&rt, "Let it record") && text(&rt, "Keep watching"));
+        assert!(text(&rt, "Living room TV") && text(&rt, "Alice’s phone"));
+        if on_tv() {
+            // A remote's first focus lands on the answer that records.
+            assert_eq!(focused(&mut rt).as_deref(), Some("clash-record"), "focus defaults to Let it record on a TV");
+        }
+        // Keep watching opens the warning naming who else sees it, and does not record over them yet.
+        press(&mut rt, "clash-keep");
+        frames(&mut rt, 6);
+        assert!(rt.presented("clash-warn-confirm").is_some());
+        assert!(text(&rt, "Everyone will see who did it"));
+        press(&mut rt, "clash-warn-cancel");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none() && rt.presented("clash-keep").is_some());
+        // Let it record sends the answer and clears the card.
+        press(&mut rt, "clash-record");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none() && rt.presented("rec-clash").is_none(), "the card clears");
+        assert!(rt.state.rec.note.is_some(), "the answer is acknowledged");
+    }
+
+    #[test]
+    fn settings_recordings_shows_the_device_order_folder_and_space_warning_and_opens_logins() {
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Recordings);
+        });
+        for k in ["rec-open-streams", "rec-folder-change", "rec-send-pref-0", "rec-send-pref-1"] {
+            assert!(rt.presented(k).is_some(), "{k}");
+            rt.update(|_, tx| tx.focus(k, true));
+            frames(&mut rt, 2);
+            assert_eq!(focused(&mut rt).as_deref(), Some(k), "{k} is a remote focus stop");
+        }
+        assert!(text(&rt, "Main device and fallback") && text(&rt, "Fallback order") && text(&rt, "Folder and space"));
+        assert!(text(&rt, "Jask’s PC") && text(&rt, "Alice’s phone") && text(&rt, "Living room TV"));
+        assert!(text(&rt, "1. Jask’s PC") && text(&rt, "3. Living room TV"));
+        assert!(text(&rt, "Warn once when less than 2.0 GB is left"));
+        assert!(text(&rt, "Library folder"));
+        // Streams and logins opens its own view, and Back returns to Recordings (settings_back handles the key).
+        press(&mut rt, "rec-open-streams");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.streams_open && rt.presented("rec-streams-back").is_some());
+        assert!(text(&rt, "Home Xtream") && text(&rt, "1 allowed") && text(&rt, "Nothing playing"));
+        assert!(text(&rt, "Dune: Part Two") && text(&rt, "Blue Planet II"));
+        // The row says how many streams are counted and whether the figure is fresh.
+        assert!(text(&rt, "Not counted yet") || text(&rt, "1 counted now"));
+        press(&mut rt, "rec-streams-back");
+        frames(&mut rt, 6);
+        assert!(!rt.state.rec.streams_open && rt.presented("rec-open-streams").is_some());
+        // Sending preference is chosen with the remote.
+        press(&mut rt, "rec-send-pref-1");
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.rec.send_to.as_deref(), Some("tv"));
+    }
+
+    fn record_buttons_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        col().gap(10.0)
+            .child(programme_button(s, "rec-prog", "News", "p", "s", "BBC One", 100, 200))
+            .child(team_button(s, "rec-team", "arsenal", "Arsenal", "", ""))
+            .child(game_button(s, "rec-game", "Arsenal v Chelsea", "p", "s", "Sky", 100, 200))
+    }
+
+    #[test]
+    fn record_buttons_carry_their_pads_and_become_a_badge_once_set() {
+        // The series button on a show's page: a badge once set, the button and its pad before.
+        let app = App::new(AppSpec::without_init("t", size(), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.prefs.size = 100;
+        s.rec.made_up = true;
+        s.rec.rules.insert("series|Blue Planet II".into());
+        let card = crate::Card { key: "show:1".into(), tmdb: Some(1), show: true, title: "Blue Planet II".into(), ..Default::default() };
+        let page = crate::model::TitlePage { own: vec![crate::model::Episode { season: 1, episode: 1, media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
+        s.open = vec![crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }];
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size(), rune::Env::new(true, 1.0));
+        frames(&mut rt, 20);
+        assert!(rt.presented("rec-series").is_some());
+        assert!(text(&rt, "Recording set"), "an already-set series shows its badge");
+        assert!(!text(&rt, "Record new episodes"));
+        rt.update(|s, _| s.rec.rules.clear());
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Record new episodes") && text(&rt, "Starts 2 min early · Ends 5 min late"));
+        // Pressing it with a remote marks the rule set, and the badge replaces the button.
+        press(&mut rt, "rec-series");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains("series|Blue Planet II") && text(&rt, "Recording set"));
+        // The programme, team and game buttons, with their pads, in a small view of their own.
+        let app = App::new(AppSpec::without_init("t", (600.0, 400.0), record_buttons_view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        let mut rt = rune::Runtime::new(s, record_buttons_view, (600.0, 400.0), rune::Env::new(true, 1.0));
+        frames(&mut rt, 10);
+        for k in ["rec-prog", "rec-team", "rec-game"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        assert!(text(&rt, "Record every game") && text(&rt, "Ends 30 min late") && text(&rt, "Ends 5 min late"));
+        press(&mut rt, "rec-game");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains("game|p|s|100"));
+    }
+
+    /// Settings > Recordings: Back closes its streams view first, then leaves the page (phone) or puts the remote
+    /// back on its line in the settings list (TV).
+    #[test]
+    fn back_leads_out_of_streams_and_from_the_recordings_page() {
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Recordings);
+        });
+        press(&mut rt, "rec-open-streams");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.streams_open);
+        rt.update(|_, tx| tx.focus("rec-streams-back", true));
+        frames(&mut rt, 4);
+        rt.update(|s, tx| assert!(s.settings_back(tx), "the first Back closes Streams and logins"));
+        frames(&mut rt, 6);
+        assert!(!rt.state.rec.streams_open && rt.state.settings_page == Some(crate::ui::settings::Page::Recordings));
+        assert!(rt.presented("rec-open-streams").is_some());
+        rt.update(|_, tx| tx.focus("rec-open-streams", true));
+        frames(&mut rt, 4);
+        if crate::ui::settings::beside() {
+            if on_tv() {
+                rt.update(|s, tx| assert!(s.settings_back(tx), "Back returns the remote to the page's line in the list"));
+                frames(&mut rt, 6);
+                assert_eq!(focused(&mut rt).as_deref(), Some("settings-to-3"));
+            }
+        } else {
+            rt.update(|s, tx| assert!(s.settings_back(tx), "Back leaves the page for the settings list"));
+            frames(&mut rt, 6);
+            assert_eq!(rt.state.settings_page, None);
+            rt.update(|s, tx| assert!(!s.settings_back(tx), "Back from the list leaves Settings"));
+        }
+    }
+}

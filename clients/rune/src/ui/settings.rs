@@ -15,10 +15,10 @@ pub(crate) fn as_website<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Page { Account, Sources, Library, Playback, Look, Server, Parental, About, Notifications }
+pub(crate) enum Page { Account, Sources, Library, Recordings, Playback, Look, Server, Parental, About, Notifications }
 
 impl Page {
-    const EVERY: [Page; 9] = [Page::Account, Page::Sources, Page::Library, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About, Page::Notifications];
+    const EVERY: [Page; 10] = [Page::Account, Page::Sources, Page::Library, Page::Recordings, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About, Page::Notifications];
 
     /// The ones this app has, in the list's order. Choosing folders isn't for a remote, and the website's preview has none;
     /// only a phone and a Windows PC tell people things. (That one is the last of `EVERY`, whose places JASKTV_START goes by.)
@@ -33,6 +33,7 @@ impl Page {
             Page::Account => "Account & devices",
             Page::Sources => "Playlists & services",
             Page::Library => "Library",
+            Page::Recordings => "Recordings",
             Page::Playback => "Playback",
             Page::Look => "Appearance",
             // A computer that keeps a library is the server itself.
@@ -48,6 +49,7 @@ impl Page {
             Page::Account => &PERSON,
             Page::Sources => &icons::LAYERS,
             Page::Library => &icons::FOLDER,
+            Page::Recordings => &icons::CALENDAR,
             Page::Playback => &icons::PLAY,
             Page::Look => &icons::CONTRAST,
             Page::Server => &icons::SERVER,
@@ -144,6 +146,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         Page::Account => if s.in_account() { email(s).unwrap_or("Signed in").to_string() } else { "Not signed in".into() },
         Page::Sources => match s.playlists.as_ref()?.len() { 0 => "No playlists yet".into(), 1 => "1 playlist".into(), n => format!("{n} playlists") },
         Page::Library => return manage::now_line(s),
+        Page::Recordings => if !s.rec.now.is_empty() { format!("{} recording", s.rec.now.len()) } else if !s.rec.upcoming.is_empty() { format!("{} scheduled", s.rec.upcoming.len()) } else { "Nothing scheduled".into() },
         Page::Playback => format!("Subtitles {}", ["off", "in English", "when it isn’t in English"][s.prefs.subtitles.min(2) as usize]),
         Page::Look => return None,
         Page::Server => server_labels(s).0.to_string(),
@@ -164,6 +167,7 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
         Page::Account => account(s, w),
         Page::Sources => sources(s),
         Page::Library => manage::page(s),
+        Page::Recordings => super::recordings::settings(s, w),
         Page::Playback => playback(s),
         Page::Look => look(s),
         Page::Server => server(s),

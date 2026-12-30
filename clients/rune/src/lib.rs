@@ -1508,6 +1508,8 @@ pub struct State {
     pub downloads_open: bool,
     /// What the other places have, and what is open in the panel (ui/downloads.rs).
     pub(crate) dl: ui::downloads::Panel,
+    /// Recording's lists, logins and open warning (recordings.rs).
+    pub(crate) rec: crate::recordings::Recordings,
     /// Aggregate download speed (MB/s), one sample per /api/downloads refresh, for the sidebar's bars.
     pub download_hist: Vec<f32>,
     /// Focused leaf key captured by `open_card`, restored by `back` when the title stack pops.
@@ -3782,6 +3784,7 @@ impl State {
         let left = std::mem::replace(&mut self.settings_page, page);
         self.settings_form = None;
         self.settings_remove = None;
+        if page != Some(ui::settings::Page::Recordings) { self.rec.streams_open = false; self.rec.ask = None; }
         // What was said about the page being left. A note that comes with the page being opened is set after this.
         self.account_note = None;
         if matches!(page, Some(ui::settings::Page::Library | ui::settings::Page::Server)) { self.manage.opened(); }
@@ -3802,6 +3805,8 @@ impl State {
     fn settings_back(&mut self, tx: &mut Tx) -> bool {
         if self.settings_form.take().is_some() | self.settings_remove.take().is_some() { return true; }
         if std::mem::take(&mut self.adding_playlist) { return true; }
+        if self.settings_page == Some(ui::settings::Page::Recordings) && self.rec.streams_open { self.rec.streams_open = false; return true; }
+        if self.settings_page == Some(ui::settings::Page::Recordings) && self.rec.ask.take().is_some() { return true; }
         if self.settings_page == Some(ui::settings::Page::Library) && self.manage.back() { return true; }
         if !ui::settings::beside() {
             if self.settings_page.is_none() { return false; }
@@ -9973,6 +9978,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if sources_open && saving_active { tx.wake_after(std::time::Duration::from_secs(1)); }
     s.follow_downloads(now, s.downloads_open || sources_open || s.show_sources_open, tx);
+    changed |= s.poll_recordings(now, tx);
     if let Some((jcode, _, deadline)) = s.join_showing.clone() {
         if now > deadline {
             s.join_showing = None;
@@ -11497,6 +11503,8 @@ fn fill(s: &mut State) {
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
         // downloads opens their panel with made-up ones.
         if start == "downloads" { ui::downloads::sample(s); s.dl.made_up = true; }
+        // recordings opens the Library's list, recordings:clash the clash card over a player, recordings:streams Settings' logins view.
+        if start == "recordings" || start.starts_with("recordings:") { recordings::sample(s, start.strip_prefix("recordings:").unwrap_or("")); }
         // library, or settings:<page's place in the list>.
         if start == "library" { s.dest = Dest::Library; }
         // search:<words> has them typed.
@@ -11567,7 +11575,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         results: None, found: Found::default(), search_scope: 0, search_type: 0,
         homes: [None, None],
         library: None, downloads: vec![], title_lookups: TitleLookups::default(), listing_cache: RefCell::new(ListingCache::default()), listing_rev: 0, downloads_free: 0.0, downloads_at: 0.0,
-        downloads_open: false, dl: Default::default(), download_hist: Vec::new(), downloads_request: 0, focus_back: None,
+        downloads_open: false, dl: Default::default(), rec: Default::default(), download_hist: Vec::new(), downloads_request: 0, focus_back: None,
         server_owned: None, owned_request: 0,
         watchlist_pending: false,
         personal_collection: None, personal_kind: 0, personal_sort: 0, personal_scroll: 0.0,

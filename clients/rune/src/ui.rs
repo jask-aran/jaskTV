@@ -1583,7 +1583,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
             cx.set_titlebar(rune::Titlebar::new(0.0).controls(false));
             return small::player(s, p, w, h);
         }
-        let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
+        let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w))
+            .children(recordings::clash_card(s, w, h));
         #[cfg(linked)]
         let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(typing_popup(s, w));
         return root;
@@ -1936,6 +1937,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     // A channel among a search's results lists its streams too, whichever page it was asked from.
     if (s.dest.is_live_page() || searching(s)) && s.open.is_empty() { root = root.children(live::sheet(s, w, clear_h)); }
     root = root.children(live::banner(s, w));
+    root = root.children(recordings::clash_card(s, w, h));
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
     let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, clear_h, w))).children(typing_popup(s, w));
@@ -5348,6 +5350,7 @@ fn library_page(s: &State, w: f32) -> El {
     let [all_visible, movies_visible, shows_visible, anime_count, nsfw_count, unwatched_count] = counts;
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(14.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
+    page = page.child(recordings::library_section(s, w));
     page = page.child(library_downloads(s, w));
     // A computer with nothing in it yet: here is where its folders are chosen.
     if lib.owned.is_empty() && s.keeps_library() && !matches!(&s.server, ServerState::Connected(x) if x.library.is_some_and(|(films, shows)| films + shows > 0)) {
@@ -6058,6 +6061,7 @@ fn play_buttons(
         let card = card.clone();
         actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
+    if let Some(record) = recordings::title_control(s, card) { actions = actions.child(record); }
     actions
 }
 
