@@ -37,7 +37,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname.replace(/^\/site\/live\/badge\//, "");
     // The TV app, short enough to type with a remote.
-    if (url.pathname === "/app") return Response.redirect("https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk", 302);
+    if (url.pathname === "/app") return Response.redirect("https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk", 302);
+    if (url.pathname === "/app64") return Response.redirect("https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk", 302);
     if (/^\/site\/app\/app_bg\.wasm$/.test(url.pathname)) return packed(request, env);
     if (path === url.pathname) return piece(request, await env.ASSETS.fetch(request));
     if (request.method !== "GET") return new Response("", { status: 405 });

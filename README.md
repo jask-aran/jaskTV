@@ -15,9 +15,9 @@ zedTV comes with no movies or channels of its own: you bring yours.
 
 ## Download
 
-**[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Linux](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-linux.AppImage)** · **[Android](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android.apk)** · **[Fire TV and Android TV](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk)** · [All versions](https://github.com/jask-aran/jaskTV/releases)
+**[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Linux](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-linux.AppImage)** · **[Android, 64-bit](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk)** (phones and tablets) · **[Android, 32-bit](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk)** (Fire TV and most Google TVs) · [All versions](https://github.com/jask-aran/jaskTV/releases)
 
-On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
+On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. If it won’t install, the TV is a 64-bit one: `/app64`. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
 
 ## Features
 

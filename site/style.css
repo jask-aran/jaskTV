@@ -148,6 +148,8 @@ p.soon { margin-top: 22px; font-size: 15px; color: var(--soft); } .runs.soon { -
 /* Taken over, it keeps its place under the TV, which leaves it the room. */
 .hero .taken .screen.tv { --d: min(var(--room) * .72, (var(--all) - 96px) / var(--shape)); --mid: 42%; }
 .taken .cursor, .taken .finger, .taken .glass, .using .say { display: none; }
+.yours { position: absolute; z-index: 5; right: 12px; bottom: 12px; padding: 6px 13px 7px; border-radius: 99px; font-size: 14px; line-height: 1.25; white-space: nowrap; color: #101112; background: rgb(255 255 255 / .92); opacity: 0; transition: opacity .15s; } .yours:focus-visible, .yours.at, .taken .yours { opacity: 1; } .yours.at { right: auto; bottom: auto; left: 0; top: 0; pointer-events: none; }
+[data-play]:not(.hero, .taken) .screen { cursor: pointer; } [data-play]:not(.hero, .taken) canvas { pointer-events: none; } @media (hover: none) { [data-play]:not(.hero) .yours { opacity: 1; } }
 .taken .who { bottom: 20px; } .taken .who button { background: var(--ink); color: #101112; } .taken .who small { display: block; }
 
 /* The library close up, lying back into the dark. */
@@ -184,6 +186,7 @@ p.soon { margin-top: 22px; font-size: 15px; color: var(--soft); } .runs.soon { -
 /* What it runs on. The one that was asked for at the top is lit (`#get-…`). */
 .apps { display: grid; --s: 32px; grid-template-columns: repeat(5, 1fr); gap: 40px 24px; margin-top: 48px; } .apps li { display: grid; justify-items: start; align-content: start; scroll-margin-top: 60vh; padding-top: 22px; border-top: 1px solid rgb(255 255 255 / .14); }
 .apps svg { margin: 0 0 20px; align-self: center; } .apps li { grid-template-rows: 40px; } .apps .button { margin-top: 18px; font-size: 17px; padding: 8px 18px 9px; } .apps .soon > :not(p) { opacity: .5; } .apps li:target { border-color: var(--ink); } .apps li:target > * { opacity: 1; }
+.apps .other { margin-top: 10px; font-size: 14px; color: var(--soft); text-decoration: underline; } .apps .other:hover { color: var(--ink); }
 .get p { max-width: 62ch; font-size: 15px; line-height: 21px; color: var(--soft); } .get p + p { margin-top: 8px; }
 footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; color: var(--soft); max-width: 120ch; }
 

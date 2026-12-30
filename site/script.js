@@ -288,10 +288,11 @@ const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0
     goes to the TV where the movie does. `by`: who does it, or where it happens, and says what it's about. `at`: the page that one has to be on, where someone
     chooses the part; or `after`, the part it can't do without. `s`: about how long it takes. `room`, `lit`: as `lead` has them. */
 const alone = small || !hero, first = alone ? "phone" : "desktop";
+const REAL = "This is the real zedTV app,\nrunning in your browser";
 const PARTS = !alone ? [
   // Each moment is one of two things: all three make the same move at once, or one of them acts while the others are dim and
   // still. Only where the phone runs the TV do two take part, one after the other.
-  { id: "home", by: "desktop", at: "home", s: 4, says: "Everything you have,\nwhere you left off" },
+  { id: "home", by: "desktop", at: "home", s: 7, says: "Everything you have,\nwhere you left off" },
   { id: "discover", by: "tv", at: "movies", s: 11, says: "Discover new\nmovies and shows" },
   // One movie, which the room goes to in turn: started on the computer, moved to the TV, run from the phone, and taken along.
   { id: "play", by: "desktop", at: `title:${FILM}`, s: 6, says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
@@ -304,7 +305,7 @@ const PARTS = !alone ? [
   { id: "season", by: "desktop", at: "live", s: 10.5, says: "Every league’s season,\nside by side", room: "desktop", lit: ["desktop"], game: true },
   { id: "reminder", by: "phone", at: "live", s: 7, says: "A game you asked about starts.\nOne tap and you’re there", room: "phone", lit: ["phone"], game: true },
 ] : [
-  { id: "home", by: first, at: "home", s: alone ? 4 : 6, says: "Everything you have,\nwhere you left off" },
+  { id: "home", by: first, at: "home", s: alone ? 7 : 9, says: "Everything you have,\nwhere you left off" },
   { id: "search", by: first, at: "home", s: 7, says: "One search for movies,\nshows, channels and games", room: first, lit: [first] },
   { id: "copies", by: first, at: `title:${FILM}`, s: 5.2, says: "Every copy you have,\nthe best one first", room: first, lit: [first] },
   alone ? { id: "send", by: "phone", at: `title:${FILM}`, s: 4, says: "Send it\nto your TV…", linked: true }
@@ -405,8 +406,8 @@ const STORIES = {
       },
       // The phone by itself: it says so, and one tap is the game. Then all of them go home, where it begins again.
       async reminder() {
-        if (later) { await phone.rest(500); await phone.told(later.title, later.finished ? "It’s over. See how it went" : "Starting now"); await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2300); }
-        lead(); say(first, PARTS[0].says); await wait(300); await together(900, () => h.press(PAGE.home), () => goes(PAGE.home), () => phone.press(PAGE.home));
+        if (later) { await phone.rest(500); await phone.told(later.title, "Starting now"); await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2300); }
+        lead(); say(first, REAL); await wait(300); await together(900, () => h.press(PAGE.home), () => goes(PAGE.home), () => phone.press(PAGE.home));
         await h.find(RESUME);
       },
       async play() {
@@ -482,15 +483,17 @@ const STORIES = {
     // A phone by itself has no other to send a movie to, and without the internet there are channels, but no games.
     const parts = PARTS.filter((p) => (hero || !p.linked) && (next || !p.game) && (game || !p.over)).map((p) => (p.id === "game" && !next ? { ...p, says: "Later, what’s on now\non your channels" } : p)), from = (id) => Math.max(0, parts.findIndex((p) => p.id === id));
     bar.has(parts.map((p) => p.id));
-    for (let i = 0, slips = 0; i < parts.length; ) {
+    for (let i = 0, slips = 0, went = false; i < parts.length; ) {
       if (chosen) {
-        i = from(chosen); chosen = null; const { at, by } = parts[i], who1 = who[by] ?? h;
+        i = from(chosen); chosen = null; went = true; const { at, by } = parts[i], who1 = who[by] ?? h;
         // Everyone has stopped by now, wherever they were. Their screens go dark for a moment, and come back on the right page.
         await curtain(all, () => { for (const x of all) scene_do(x.id, x === who1 ? at : !alone && /^(live|movies)$/.test(at) ? at : "home"); }, who1, { home: who1 === h ? RESUME : "nav-search", movies: "nav-search", live: "live-tab-0" }[at] ?? (at.startsWith("sources") ? BEST : "play"));
       }
       const p = parts[i]; check?.part(p.id);
-      bar.at(p.id); if (hero) { lead(p.room, p.lit); say(p.by, p.says); }
-      try { await does[p.id](); i++; }
+      // It opens with what this is, unless somebody went to the part themselves.
+      const real = hero && !i && !went; went = false;
+      bar.at(p.id); if (hero) { lead(p.room, p.lit); say(p.by, real ? REAL : p.says); }
+      try { if (real) { await h.rest(3200); say(p.by, p.says); } await does[p.id](); i++; }
       catch (e) {
         if (e instanceof Left || (!(e instanceof Skip || e instanceof Lost) && ++slips > 5)) throw e;
         for (const x of all) x.stop();
@@ -566,7 +569,7 @@ async function play(section) {
     await app();
     // Where there's room for one of the three, the computer has no part in it.
     const screens = $$(`#${section.id} canvas`).filter((c) => shown(c) && !(section === hero && alone && c.dataset.layout === "desktop")), who = {};
-    if (section === hero) { lead(); say(first, PARTS[0].says); }
+    if (section === hero) { lead(); say(first, REAL); }
     for (const c of screens) { open(c); if (!hands.has(c)) hands.set(c, new Hand(c, there)); who[c.dataset.layout] = hands.get(c); }
     while (there()) {
       // Only where someone comes in: from then on they find their own way back to the start.
@@ -666,7 +669,7 @@ for (const tile of $$(".hero .lit")) {
   button.onclick = async () => {
     if (taken) {
       document.activeElement?.blur(); taken = null; if (pads.has(canvas)) pads.get(canvas).element.inert = true; scene_take(canvas.id, false);
-      moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Take over";
+      moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Try it yourself";
       return begin(hero);
     }
     try { await app(); } catch (e) { console.error(e); return tile.querySelector(".screen").classList.add("failed"); }
@@ -680,6 +683,39 @@ for (const tile of $$(".hero .lit")) {
     if (canvas.tabIndex < 0) canvas.tabIndex = 0;
     canvas.focus({ preventScroll: true });
   };
+}
+
+// The ones further down are for the visitor from a press anywhere on the screen, where they stand. What's only a piece of the
+// app has nowhere to go, so a press on it opens the whole app at the end, on that page.
+const PAGES = { sources: `sources:${FILM}`, watching: "home" };
+for (const section of $$("[data-play]")) {
+  if (section === hero) continue;
+  const canvas = section.querySelector("canvas"), screen = canvas.parentElement, tag = screen.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "yours", textContent: "Try it yourself" }));
+  const back = () => {
+    if (taken !== canvas) return;
+    document.activeElement?.blur(); taken = null; pads.get(canvas)?.element.setAttribute("inert", ""); scene_take(canvas.id, false);
+    section.classList.remove("taken"); tag.textContent = "Try it yourself"; tag.style.translate = ""; begin(section);
+  };
+  // At the pointer, and in its corner where there's none.
+  screen.addEventListener("pointermove", (e) => {
+    if (taken === canvas || e.pointerType !== "mouse") return;
+    const r = screen.getBoundingClientRect(); tag.classList.add("at");
+    tag.style.translate = `${Math.min(e.clientX - r.x + 16, r.width - tag.offsetWidth - 8)}px ${Math.min(e.clientY - r.y + 18, r.height - tag.offsetHeight - 8)}px`;
+  });
+  screen.addEventListener("pointerleave", () => { tag.classList.remove("at"); if (taken !== canvas) tag.style.translate = ""; });
+  screen.addEventListener("click", async (e) => {
+    if (taken === canvas) { if (e.target === tag) back(); return; }
+    const page = PAGES[section.dataset.play];
+    if (page) { const all = $("#open"); if (all) await all.onclick({ target: all }); $("#try").scrollIntoView({ behavior: "smooth", block: "center" }); if (opened.has($("#app"))) scene_do("app", page); return; }
+    try { await app(); } catch (x) { console.error(x); return screen.classList.add("failed"); }
+    if (taken) return;
+    open(canvas); taken = canvas; scene_take(canvas.id, true); pads.get(canvas)?.element.removeAttribute("inert");
+    tag.classList.remove("at"); tag.style.translate = ""; section.classList.add("taken"); tag.textContent = "Give it back"; tag.blur();
+    if (canvas.tabIndex < 0) canvas.tabIndex = 0;
+    canvas.focus({ preventScroll: true });
+  });
+  // Out of sight it's nobody's, and keys are the page's again.
+  new IntersectionObserver(([e]) => { if (!e.isIntersecting) back(); }).observe(section);
 }
 
 // Pressing something in the app can leave the browser's focus beside its canvas, so whatever is typed goes to the canvas.
@@ -702,4 +738,4 @@ if (hero) $("#open").onclick = async ({ target }) => {
 for (const s of $$("[data-play]")) s.id ||= s.dataset.play === "hero" ? "hero" : `play-${s.dataset.play}`;
 for (const s of $$("[data-play]")) seen.observe(s);
 // What it's about can be read while the app comes.
-if (hero) say(first, PARTS[0].says);
+if (hero) say(first, REAL);
