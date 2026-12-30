@@ -22,7 +22,7 @@ mod free;
 pub(crate) mod tv_metrics;
 mod tv;
 mod discovery;
-mod rooms;
+pub(crate) mod rooms;
 #[cfg(engine)]
 pub(crate) mod multiview;
 
@@ -9172,7 +9172,8 @@ struct DesktopDensePlan {
     pip: bool,
     /// Watch alongside fits directly on the toolbar (only a computer's toolbar draws it).
     alongside: bool,
-    /// Watch together sits in the bottom row beside Devices when it fits; otherwise More carries it.
+    /// Watch together sits in the bottom row beside Devices only when it fits beside every control planned without it;
+    /// otherwise it is behind More if the row already has it, else on the devices sheet.
     room: bool,
     more: bool,
     more_label: bool,
@@ -9277,14 +9278,22 @@ fn desktop_dense_plan(
         fullscreen,
         pip,
         alongside: direct_alongside,
-        room: true,
+        room: false,
         more: more_for_alongside,
         more_label: more_for_alongside && bar_w >= 480.0,
     };
     let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, sleep_active);
-    if width_of(&all) <= bar_w { return all; }
+    // Watch together gets the last place: it never moves or pushes out a control already in the row. If the row needs
+    // More anyway, More carries it; if it does not, the devices sheet is its place (devices/view.rs).
+    let with_room = |p: DesktopDensePlan| {
+        let mut with = DesktopDensePlan { room: true, ..p };
+        if width_of(&with) <= bar_w { return with; }
+        with.room = false;
+        with
+    };
+    if width_of(&all) <= bar_w { return with_room(all); }
     let icons = DesktopDensePlan { tracks_label: false, ..all };
-    if tv && width_of(&icons) <= bar_w { return icons; }
+    if tv && width_of(&icons) <= bar_w { return with_room(icons); }
 
     let mut picked = DesktopDensePlan { pause: !centre, more: true, more_label: bar_w >= 480.0, ..Default::default() };
     // Priority for what stays direct when room runs out: position/time, transport, then right
@@ -9319,10 +9328,9 @@ fn desktop_dense_plan(
     enable!(episodes = (has_tmdb || live) && is_show && row_secondary);
     enable!(sleep = row_secondary);
     enable!(pip = pip);
-    enable!(room = true);
     enable!(mute = !tv || quiet);
     enable!(alongside = direct_alongside);
-    picked
+    with_room(picked)
 }
 
 #[cfg(test)]
@@ -9367,7 +9375,8 @@ mod desktop_player_tests {
     fn active_sleep_pill_is_budgeted() {
         let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(wide.sleep && !wide.more);
-        let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, true) - 1.0;
+        // Measure the row without Watch together: its own missing place must not add More.
+        let bar_w = desktop_dense_plan_width(&DesktopDensePlan { room: false, ..wide }, 44.0, 10.0, 110.5, true) - 1.0;
         let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, true) <= bar_w);
@@ -9379,7 +9388,7 @@ mod desktop_player_tests {
         assert!(wide.alongside && !wide.more, "a wide toolbar shows it directly: {wide:?}");
         // A row that fits without Watch alongside but not with it must show the More pill so the sheet keeps it reachable.
         let standard = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
-        let exact = desktop_dense_plan_width(&standard, 44.0, 10.0, 110.5, false);
+        let exact = desktop_dense_plan_width(&DesktopDensePlan { room: false, ..standard }, 44.0, 10.0, 110.5, false);
         let tight = desktop_dense_plan(exact, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, true);
         assert!(tight.more, "the row makes room for More: {tight:?}");
         assert!(!tight.alongside, "the direct button gives way to the More sheet: {tight:?}");
@@ -9392,17 +9401,33 @@ mod desktop_player_tests {
     }
 
     #[test]
-    fn a_phone_on_its_side_fits_its_row_and_puts_watch_together_behind_more() {
+    fn a_phone_on_its_side_shows_every_control_without_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
-        // sleep timer running is the widest row there is; Watch together waits behind More rather than crowding it.
+        // sleep timer running is the widest row there is.
         let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false, false);
-        assert!(p.more && !p.room, "{p:?}");
+        assert!(!p.more, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
-        assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.devices && p.next);
-        assert!(desktop_dense_plan_width(&p, 44.0, 8.0, 110.5, true) <= 732.0);
+        assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
         // Upright, the rest waits behind More and the row still fits.
         let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false, false);
         assert!(up.more && !up.mute);
+        assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
+    }
+
+    /// Watch together takes a place only after every other control: in the row with slack, behind More when More is
+    /// already there, and otherwise on the devices sheet, without ever pushing picture in picture or mute out.
+    #[test]
+    fn watch_together_is_last_in_the_row_then_behind_more_then_on_the_devices_sheet() {
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false, false, false);
+        assert!(wide.room && !wide.more, "a wide row fits it beside everything: {wide:?}");
+        assert!(wide.mute && wide.devices && wide.tracks_label && wide.fullscreen);
+        assert!(desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, false) <= 1544.0);
+        let side = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false, false);
+        assert!(!side.more && !side.room, "with no room and no More it waits on the devices sheet: {side:?}");
+        assert!(side.pip && side.mute && side.devices, "Watch together pushes nothing out of the old row");
+        assert!(desktop_dense_plan_width(&side, 44.0, 8.0, 110.5, true) <= 732.0);
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false, false);
+        assert!(up.more && !up.room, "a row already carrying More keeps it behind More: {up:?}");
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
     }
 }

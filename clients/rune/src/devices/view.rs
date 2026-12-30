@@ -126,7 +126,11 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
 /// The devices, those in use first, then the ones here, then the few seen last.
 fn list(s: &State, to_send: Option<&Choice>) -> El {
     let d = &s.devices;
-    let mut out = col().w_full();
+    let room = pressed(line("devices-room".into()), |s, tx| crate::ui::rooms::open_room(s, tx, "devices-room"))
+        .label(crate::t!("Watch together")).help(crate::t!("Watch together"))
+        .child(device_mark(&icons::DEVICES, true, None))
+        .child(label(crate::t!("Watch together"), if phone_layout() { 15.0 } else { 14.0 }, 600.0, white(0.95)));
+    let mut out = col().w_full().child(room);
     let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
     let (name, about) = crate::ui::server_labels(s);
     let name = name.strip_prefix("zedTV server on ").or_else(|| name.strip_prefix("zedTV on ")).or_else(|| name.strip_prefix("jaskTV server on ")).or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name).to_string();

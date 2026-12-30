@@ -906,6 +906,9 @@ mod tests {
     }
     fn full_runtime_at(sz: (f32, f32), fill: impl FnOnce(&mut State), poll: bool) -> Rt {
         rooms::reset();
+        // The player's Devices button and Watch together fallback are part of the real layout.
+        #[cfg(linked)]
+        crate::devices::pretend();
         let app = App::new(AppSpec::without_init("t", sz, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
@@ -1174,6 +1177,31 @@ mod tests {
             assert!(!has(&rt, "room-panel"), "{how}: the sheet closed");
             assert_eq!(rt.core().focused_key().as_deref(), Some("player-more"), "{how}: focus returns to More and the controls are back");
         }
+    }
+
+    /// The devices sheet carries Watch together as one ordinary row on every layout; pressing it opens the room panel
+    /// over the sheet, asking core nothing, and closing the room returns focus to the row.
+    #[cfg(linked)]
+    #[test]
+    fn the_devices_sheet_row_opens_watch_together_on_every_layout() {
+        rooms::clear_sent();
+        let sz = layout_size();
+        let words = crate::t!("Watch together");
+        let mut rt = full_runtime_at(sz, |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            s.devices.open = true;
+        }, false);
+        assert!(has(&rt, "devices-room") && says(&rt, words), "the devices sheet carries the row");
+        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("devices-room")).expect("the Watch together row");
+        assert_eq!(row.help.as_deref(), Some(words));
+        assert!(inside(row.rect, sz.0, sz.1), "the row stays inside the window: {:?}", row.rect);
+        press_key(&mut rt, "devices-room");
+        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the row opens the room panel");
+        assert!(rt.state.devices.open, "the devices sheet stays under the room so its row can take focus back");
+        assert!(rooms::sent_log().is_empty(), "opening the room asks core nothing");
+        press_back(&mut rt);
+        assert!(!rooms::is_open(&rt.state) && !has(&rt, "room-panel"), "Back closes the room sheet");
+        assert_eq!(rt.core().focused_key().as_deref(), Some("devices-room"), "focus returns to the Watch together row");
     }
 
     /// The room sheet's actions have their own glyphs, and Copy code only shows a tick while the copied word does.
