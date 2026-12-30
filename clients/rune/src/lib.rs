@@ -15461,7 +15461,9 @@ mod tests {
             player.play();
             play.player = Some(player);
         }
-        play.shown_until = 0.0;
+        // This harness installs no poll, so s.clock stays 0 while frames run: the row is only built while the
+        // controls start shown. Then move the hide deadline behind the clock before polling, so only focus pins it.
+        play.shown_until = s.clock + 3.0;
         play.controls_pinned = false;
         play.tv_controls_hidden = false;
         s.play = Some(play);
@@ -15471,7 +15473,11 @@ mod tests {
         rt.update(|_, tx| tx.focus_when_shown("player-room", true));
         for _ in 0..3 { rt.frame(1.0 / 60.0); }
         assert_eq!(rt.core().focused_key().as_deref(), Some("player-room"));
-        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        rt.update(|s, tx| {
+            if let Some(p) = s.play.as_mut() { p.shown_until = s.clock - 1.0; p.tv_controls_hidden = false; }
+            let now = s.clock + 0.05;
+            crate::poll(s, now, tx);
+        });
         let p = rt.state.play.as_ref().unwrap();
         assert!(p.controls_pinned, "focus on Watch together pins the TV controls");
         assert!(p.controls_shown(100.0, true), "so a playing film keeps them mounted past the timer");
