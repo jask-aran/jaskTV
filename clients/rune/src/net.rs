@@ -226,15 +226,14 @@ pub fn share_override() -> Option<bool> {
     if std::env::var_os("JASKTV_SHARE").is_some() { Some(true) } else if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("JASKTV_")) { Some(false) } else { None }
 }
 
-/// Whether other devices may use this app as their server: as chosen, never against an explicit Off, and with a launch
-/// override deciding when one is present.
+/// Whether other devices may use this app as their server: as a launch override says when one is present, else as chosen.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn shares(chosen: bool) -> bool { shares_with(chosen, share_override()) }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-pub fn shares_with(chosen: bool, forced: Option<bool>) -> bool { chosen && forced.unwrap_or(true) }
+pub fn shares_with(chosen: bool, forced: Option<bool>) -> bool { forced.unwrap_or(chosen) }
 
-/// Sends the effective sharing choice (honouring an explicit Off and any launch override) to the embedded core.
+/// Sends the effective sharing choice (a launch override wins over the saved choice) to the embedded core.
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "android")), any(windows, target_os = "macos", feature = "mpv", test)))]
 pub fn apply_share(chosen: bool, forced: Option<bool>) -> bool {
     let on = shares_with(chosen, forced);

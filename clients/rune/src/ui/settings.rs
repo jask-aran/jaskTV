@@ -621,8 +621,7 @@ fn look(s: &State) -> Vec<El> {
 pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) -> (bool, String, bool) {
     let on = net::shares_with(chosen, forced);
     let sub = match forced {
-        Some(true) if chosen => "On in this launch: JASKTV_SHARE is set".to_string(),
-        Some(true) => "Off by your choice; JASKTV_SHARE is set".to_string(),
+        Some(true) => "On in this launch: JASKTV_SHARE is set".to_string(),
         Some(false) => "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(),
         None => format!("They play {computer}’s movies and shows, and use it as their server"),
     };

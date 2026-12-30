@@ -330,18 +330,19 @@ fn every_desktop_can_stop_sharing() {
     assert_eq!(net::last_share(), Some(false), "scratch override sends Off to core");
     rt.update(|s, _| s.set_sharing_with(false, Some(true)));
     assert!(!rt.state.prefs.share);
-    assert_eq!(net::last_share(), Some(false), "explicit Off stops sharing even with JASKTV_SHARE set");
+    assert_eq!(net::last_share(), Some(true), "JASKTV_SHARE forces sharing on for this launch");
     rt.update(|s, _| s.set_sharing_with(true, Some(true)));
     assert_eq!(net::last_share(), Some(true));
     rt.update(|s, _| s.set_sharing(false));
     assert!(!rt.state.prefs.share);
     // The switch and the value sent to core agree under both launch overrides.
-    assert_eq!((net::shares_with(true, Some(true)), net::shares_with(false, Some(true)), net::shares_with(true, Some(false)), net::shares_with(true, None)), (true, false, false, true));
+    assert_eq!((net::shares_with(true, Some(true)), net::shares_with(false, Some(true)), net::shares_with(true, Some(false)),
+        net::shares_with(false, Some(false)), net::shares_with(true, None), net::shares_with(false, None)), (true, true, false, false, true, false));
     // The switch's own state and explanation under each launch override.
     let computer = this_computer(false);
     assert_eq!(settings::share_state(true, Some(true), computer), (true, "On in this launch: JASKTV_SHARE is set".to_string(), false));
     assert_eq!(settings::share_state(true, Some(false), computer), (false, "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(), true));
-    assert_eq!(settings::share_state(false, Some(true), computer), (false, "Off by your choice; JASKTV_SHARE is set".to_string(), false));
+    assert_eq!(settings::share_state(false, Some(true), computer), (true, "On in this launch: JASKTV_SHARE is set".to_string(), false));
     assert_eq!(settings::share_state(true, None, computer), (true, format!("They play {computer}’s movies and shows, and use it as their server"), false));
 }
 
