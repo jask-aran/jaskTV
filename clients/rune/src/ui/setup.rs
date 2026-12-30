@@ -239,7 +239,11 @@ impl State {
             Some(Step::Playlist) => "xtream",
             Some(Step::Addon) => "addon",
             Some(Step::Server(kind)) => kind.origin(),
-            None if self.dest == Dest::Settings && self.settings_form == Some("mdblist") => "mdblist",
+            None if self.dest == Dest::Settings => match self.settings_form {
+                Some("mdblist") => "mdblist",
+                Some(form) => crate::model::ServerKind::parse(form).map_or("close", |kind| kind.origin()),
+                None => "close",
+            },
             _ => "close",
         }
     }
@@ -586,6 +590,17 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.settings_form, None, "the key form closes when the phone filled it in");
         assert_eq!(rt.state.account_note.as_deref(), Some("MDBList key saved."));
+        rt.update(|s, tx| {
+            s.setup = None;
+            s.dest = Dest::Settings;
+            s.settings_form = Some("emby");
+            s.phone_form_at = 1e9;
+            assert_eq!(s.phone_form_name(), "emby");
+            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "emby" } }), tx);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.settings_form, None, "the server form closes when the phone filled it in");
+        assert_eq!(rt.state.server_note.as_deref(), Some("Emby connected."));
         for kind in ServerKind::ALL {
             rt.update(|s, _| { s.setup = Some(Step::Server(kind)); s.server_kind = kind; });
             assert_eq!(rt.state.phone_form_name(), kind.origin());

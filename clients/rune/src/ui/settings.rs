@@ -208,6 +208,13 @@ pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
     button(format!("open-{form}"), if open { "Cancel" } else { name }, move |s, _| s.settings_form = if s.settings_form == Some(form) { None } else { Some(form) })
 }
 
+/// The phone page's QR while `form` is the open Settings form on a TV.
+fn phone_qr(s: &State, form: &str) -> Option<El> {
+    if !on_tv() || s.dest != Dest::Settings || s.settings_form != Some(form) { return None; }
+    let qr: Vec<String> = s.phone_form.as_ref()?.get("qr")?.as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+    (!qr.is_empty()).then(|| inset(row().w_full().justify_center().child(qr_block_sized(&qr, 140.0))))
+}
+
 // ---- Account & devices -------------------------------------------------------------------------------------------
 
 pub(super) fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
@@ -474,6 +481,7 @@ fn server_form(s: &State, kind: crate::model::ServerKind) -> Vec<El> {
         }
     }
     rows.push(inset(fields.child(go)));
+    if let Some(qr) = phone_qr(s, origin) { rows.push(qr); }
     rows
 }
 
@@ -553,12 +561,7 @@ fn keys(s: &State) -> Vec<El> {
     if s.settings_form == Some("mdblist") {
         rows.push(entry(text_field(&s.mdblist_key_edit, "mdblist-key", "Paste your MDBList key", |s| &mut s.mdblist_key_edit),
             main_button("save-mdblist", if s.mdblist_key_edit.text.trim().is_empty() && s.mdblist_hint.is_some() { "Remove key" } else { "Save" }, |s, _| s.save_mdblist_key())));
-        if on_tv() {
-            if let Some(qr) = s.phone_form.as_ref().filter(|_| s.dest == Dest::Settings && s.settings_form == Some("mdblist"))
-                .and_then(|v| v["qr"].as_array()).map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect::<Vec<_>>()).filter(|q| !q.is_empty()) {
-                rows.push(inset(row().w_full().justify_center().child(qr_block_sized(&qr, 140.0))));
-            }
-        }
+        if let Some(qr) = phone_qr(s, "mdblist") { rows.push(qr); }
     }
     if let Some(note) = &s.mdblist_note { rows.push(inset(small(note.clone()))); }
     if let Some(v) = &s.mdblist {
@@ -1079,6 +1082,19 @@ mod tests {
         assert!(all.iter().any(|k| k == "mdblist-key") && all.iter().any(|k| k == "save-mdblist"));
         let mut rt = settings_rt(Page::Playback, |_| {});
         assert!(keys(&rt).iter().any(|k| k == "toggle-introdb"), "IntroDB has its switch on Playback");
+    }
+
+    /// On a TV a settings media-server form shows the phone page's code, as the setup form does.
+    #[test]
+    fn a_tv_settings_server_form_shows_the_phone_code() {
+        if !crate::ui::on_tv() { return; }
+        for form in ["jellyfin", "emby", "silo", "plex"] {
+            let rt = settings_rt(Page::Sources, |s| {
+                s.settings_form = Some(form);
+                s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+            });
+            assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "{form}: the phone page's code is drawn beside the form");
+        }
     }
 
     /// A secret typed into a server or MDBList field is never drawn in words.
