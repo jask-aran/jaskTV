@@ -218,9 +218,15 @@ impl State {
             own: style.own, ink: style.ink, back: style.back, strength: style.strength, weight: style.weight, height: self.prefs.subtitle_height.min(2) }
     }
 
-    /// The engine hears of it at every poll, and here at once.
+    /// Whether any subtitles are on for `p`: the engine's own track or one from outside.
+    pub(crate) fn subtitles_on(&self, p: &Play) -> bool {
+        p.found.on.is_some() || video(p).is_some_and(|v| v.subtitle_track() >= 0)
+    }
+
+    /// The engine hears of it at every poll while subtitles are on, and here at once.
     pub(crate) fn tell_subtitles(&self) {
         let Some(p) = &self.play else { return };
+        if !self.subtitles_on(p) { return; }
         if let Some(v) = video(p) { v.set_subtitles(self.subtitle_how(p)); }
     }
 

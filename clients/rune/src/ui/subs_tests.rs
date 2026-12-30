@@ -116,6 +116,31 @@ fn an_unchanged_cue_is_parsed_once_across_frames() {
     assert!(rect(rt, "Someone else").is_some(), "the new cue is drawn");
 }
 
+/// With subtitles off and none from outside, polling a film reads no subtitle timing; turning one on reads it again.
+#[test]
+fn a_film_with_subtitles_off_reads_no_timing_while_polling() {
+    let _lock = crate::i18n::lock_locale();
+    let engine = engine();
+    engine.subtitle.set(-1);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    film(rt);
+    rt.update(|s, _| {
+        s.rec.made_up = true;
+        let p = s.play.as_mut().unwrap();
+        p.found.of = p.item.media_key.clone();
+    });
+    super::TIMING_READS.with(|c| c.set(0));
+    for _ in 0..12 {
+        rt.update(|s, tx| { let now = s.clock + 0.25; crate::poll(s, now, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(super::TIMING_READS.with(|c| c.get()), 0, "polling a film with subtitles off read the timing every tick");
+    engine.subtitle.set(4);
+    rt.update(|s, tx| { let now = s.clock + 0.25; crate::poll(s, now, tx); });
+    assert!(super::TIMING_READS.with(|c| c.get()) > 0, "with subtitles on the poll reads the timing");
+}
+
 #[test]
 fn the_panel_sets_the_time_and_the_size() {
     let _lock = crate::i18n::lock_locale();

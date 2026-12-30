@@ -11128,8 +11128,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let quiet_overlay = false;
         tx.wake_after(std::time::Duration::from_millis(if opening { 16 } else if quiet_overlay { 1000 } else { 250 }));
         // A line comes and goes when it is to, not at the next of those.
-        #[cfg(engine)]
-        let later = s.play.as_ref().map_or(0, |p| s.subtitle_timing(p));
+        let later = s.play.as_ref().filter(|p| s.subtitles_on(p)).map_or(0, |p| s.subtitle_timing(p));
+        #[cfg(not(engine))]
+        let _ = later;
         #[cfg(engine)]
         if let Some(p) = s.play.as_ref().filter(|p| !opening && p.playing()) {
             if let Some(v) = &p.video {
