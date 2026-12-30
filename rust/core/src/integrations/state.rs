@@ -500,7 +500,20 @@ fn sent_prefix(service: Service, profile: &str) -> String {
     format!("{}Sent:{profile}:", service.name())
 }
 
+#[cfg(test)]
+thread_local! {
+    static PENDING_KEY_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_pending_key_formats() { PENDING_KEY_FORMATS.with(|c| c.set(0)); }
+
+#[cfg(test)]
+fn pending_key_formats() -> usize { PENDING_KEY_FORMATS.with(|c| c.get()) }
+
 fn pending_record_key(p: &Pending) -> String {
+    #[cfg(test)]
+    PENDING_KEY_FORMATS.with(|c| c.set(c.get() + 1));
     let key = p.key();
     if p.remove { format!("{key}|remove") } else { key }
 }
@@ -516,19 +529,18 @@ struct Loaded {
 fn load_state(store: &dyn Store, service: Service, profile: &str) -> Loaded {
     let mut state: State = store.setting(&service.state_key(profile)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     let (pp, sp) = (pending_prefix(service, profile), sent_prefix(service, profile));
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, p) in state.pending.iter().enumerate() {
+        index.entry(pending_record_key(p)).or_insert(i);
+    }
     let mut pending_keys = BTreeSet::new();
     for (key, value) in store.settings_with_prefix(&pp) {
         let Some(rk) = key.strip_prefix(&pp) else { continue };
         let Ok(p) = serde_json::from_value::<Pending>(value) else { continue };
-        let mut replaced = false;
-        for q in state.pending.iter_mut() {
-            if pending_record_key(q) == rk {
-                *q = p.clone();
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
+        if let Some(&i) = index.get(rk) {
+            state.pending[i] = p;
+        } else {
+            index.insert(rk.to_string(), state.pending.len());
             state.pending.push(p);
         }
         pending_keys.insert(rk.to_string());
@@ -2165,6 +2177,33 @@ mod tests {
         assert_eq!(state.sent.len(), 400);
         assert!(read <= 602, "loading one profile's sync state looked at {read} setting keys, not just its own");
         assert!(read >= 600, "the profile's setting keys were read through the range");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loading_sync_state_keys_each_pending_record_once_not_once_per_record_already_loaded() {
+        let base = std::env::temp_dir().join(format!("jasktv-state-pending-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let link = Link::load(base.join("state.json"), "", 0, "full", Vec::new());
+        let pp = pending_prefix(Service::Trakt, "main");
+        let mut old = State::default();
+        for i in 1..=20_i64 {
+            old.pending.push(Pending { confirm: true, ..Pending::of(&film(i, 100), false, false) });
+        }
+        let mut rows: Vec<(String, Value)> = vec![(Service::Trakt.state_key("main"), serde_json::to_value(&old).unwrap())];
+        for i in 1..=200_i64 {
+            let p = Pending::of(&film(i, 100), false, false);
+            rows.push((format!("{pp}{}", pending_record_key(&p)), serde_json::to_value(&p).unwrap()));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        let store = LinkStore::from_link(link);
+        reset_pending_key_formats();
+        let state = read_state(&store, Service::Trakt, "main");
+        let formats = pending_key_formats();
+        assert_eq!(state.pending.len(), 200, "old meta entries are replaced by their per-event records");
+        assert!(state.pending.iter().all(|p| p.at_ms == 100 && !p.confirm), "the per-event record wins over the old meta copy");
+        assert!((20..=40).contains(&formats), "loading 200 pending records formatted {formats} keys, not just the old meta ones");
         let _ = std::fs::remove_dir_all(&base);
     }
 
