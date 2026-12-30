@@ -1530,9 +1530,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         }
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
         #[cfg(linked)]
-        if s.devices.open {
-            return root.child(crate::devices::sheet(s, h, w));
-        }
+        let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(crate::devices::popup(s, w));
         return root;
     }
     #[cfg(target_os = "android")]
@@ -1878,9 +1876,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     root = root.children(live::banner(s, w));
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
-    if s.devices.open {
-        return root.child(crate::devices::sheet(s, clear_h, w));
-    }
+    let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, clear_h, w))).children(crate::devices::popup(s, w));
     root
 }
 
@@ -2890,7 +2886,7 @@ pub(crate) fn tv_finding(s: &State) -> bool {
 }
 
 /// The first thing found, for a remote to land on: of the kind that is shown first.
-fn first_found(s: &State) -> Option<String> {
+pub(crate) fn first_found(s: &State) -> Option<String> {
     let row = |kind: &str| match kind {
         "games" if !s.found.games.is_empty() => Some("found-game-0".to_string()),
         "channels" if !s.found.channels.is_empty() => Some("found-channel-0".to_string()),

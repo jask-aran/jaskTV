@@ -8,13 +8,14 @@ use crate::in_use::On;
 use crate::ui::{nav_bar, on_tv, phone_layout, player_panel, profile_face, sheet_glass, watched_picture};
 
 mod remote;
+pub(crate) mod typing;
 
 /// Who watches on another of the account's devices now, for the buttons that lead here.
 pub(crate) fn elsewhere(s: &State) -> Option<On> {
     s.devices.rows.iter().flatten().filter(|x| x["receiver"] != true).filter_map(|x| On::of(&x["presence"])).min_by_key(|on| (on.mine, on.paused))
 }
 
-fn glyph_of(x: &Value) -> &'static Icon {
+pub(super) fn glyph_of(x: &Value) -> &'static Icon {
     match x["kind"].as_str() { Some("tv") => &icons::TV, Some("tablet") => &icons::TABLET, Some("desktop") => &icons::COMPUTER, Some("core") => &icons::SERVER, _ => &icons::PHONE }
 }
 
@@ -69,7 +70,7 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
     if sends == Some(false) { return None; }
     let key = crate::enc(&id);
     let sending = { let id = id.clone(); move |s: &mut State| if receiver { cast_to_tv(s, &id) } else { cast(s, &id) } };
-    let remote = { let id = id.clone(); move |s: &mut State| { s.devices.remote = Some(id.clone()); s.devices.text_draft = rune::TextEdit::new(""); } };
+    let remote = { let id = id.clone(); move |s: &mut State| { s.devices.typing.close_box(); s.devices.remote = Some(id.clone()); } };
     let from_here = s.pc.as_ref().and_then(|pc| pc["streaming"].as_array()).is_some_and(|all| all.iter().any(|t| t["on"] == x["name"]));
     let Some(on) = On::of(&x["presence"]) else {
         let about = if let Some(why) = x["problem"].as_str() { why.to_string() } else if from_here { "Playing from this PC".into() } else if serves && near { "Your server".into() } else { idle_words(x) };

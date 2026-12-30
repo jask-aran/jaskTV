@@ -154,66 +154,7 @@ fn playing_there(s: &State, device: &Value, on: &On, w: f32) -> El {
         .children(bar)
 }
 
-/// A box to type in for the other device, while it has one open.
-fn typing(s: &State, id: &str, p: &Value) -> Option<El> {
-    let te = p.get("textEntry").filter(|v| v.is_object())?;
-    let field_label = te["label"].as_str().unwrap_or("Text");
-    let secure = te["secure"].as_bool().unwrap_or(false);
-    let placeholder = if secure { format!("Type {field_label} (hidden)") } else { field_label.to_string() };
-    // A textbox is its own focus stop (caret/selection shows focus, and text fields
-    // draw no ring), so no `.tv()`: that also sets press_on_return, which is for
-    // buttons and must not claim Return inside an edit field. The sheet panel is
-    // directional_focus, so arrows/Tab still move between this box, Send and the pad;
-    // on a phone/desktop a tap or click focuses it and the IME/hardware keys type.
-    let input = text_input(&s.devices.text_draft, TextStyle::new(16.0, 400.0))
-        .key("remote-text-input")
-        .label("Text for the other device")
-        .placeholder(placeholder, white(0.42))
-        .color(Color::WHITE)
-        .grow(1.0).shrink().min_w(0.0)
-        .no_focus_ring()
-        .on_edit(|s: &mut State| &mut s.devices.text_draft);
-    let target = id.to_string();
-    // The field this text is for, as last broadcast by the TV; omitted from the
-    // command entirely when an older TV presence has no field identity.
-    let field = te["field"].as_str().filter(|f| !f.is_empty()).map(str::to_owned);
-    let send_btn = chip("Send", move |s| {
-        if s.devices.text_sending { return; }
-        let text = s.devices.text_draft.text.clone();
-        if text.is_empty() { return; }
-        let generation = s.devices.generation;
-        let target = target.clone();
-        s.devices.text_sending = true;
-        let mut command = json!({"type":"text","text":text});
-        if let Some(f) = &field { command["field"] = json!(f); }
-        let sent_text = command["text"].as_str().unwrap_or("").to_string();
-        send(s, &target, command, move |s, _, sent| {
-            // As in remote_key/cast: a late answer must not clear a draft typed
-            // after the sheet was closed and reopened, or resurrect a note there.
-            // (close() already reset text_sending for the new session, and a new
-            // session's own send may own the flag now, so leave it when stale.)
-            if generation != s.devices.generation { return; }
-            s.devices.text_sending = false;
-            if sent {
-                // Clear only if the draft is still exactly what was sent; text
-                // typed while the send was in flight belongs to the next Send.
-                if s.devices.text_draft.text == sent_text {
-                    s.devices.text_draft = rune::TextEdit::new("");
-                }
-                s.devices.note = Some("Text sent to the other device.".into());
-            } else { lost(s); }
-        });
-    }).key("remote-text-send");
-    Some(
-        col().key("remote-text-entry").w_full().gap(6.0)
-            .child(label(if secure { format!("Typing on the other device · {field_label}") } else { format!("Type for the other device · {field_label}") }, 13.0, 600.0, white(0.82)).wrap())
-            .child(row().w_full().gap(8.0).items_center()
-                .child(row().grow(1.0).shrink().min_w(0.0).h(46.0).radius(12.0).px(14.0).items_center().fill(black(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14)).child(input))
-                .child(send_btn)),
-    )
-}
-
-fn chip(text: &str, press: impl Fn(&mut State) + 'static) -> El {
+pub(super) fn chip(text: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     // TV: 41pt targets (the native chip token; was 48pt at the preview scale). Phone
     // (compact touch layout): 44pt targets, so every chip here — Back/Close,
     // Remote/Play on/Watch here, Send and the TV/desktop pad keys — is thumb-sized.
@@ -229,7 +170,7 @@ fn chip(text: &str, press: impl Fn(&mut State) + 'static) -> El {
         // chips sit in tight rows on the device cards and pad, where an outside
         // ring would touch the neighbouring controls.
         .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(white(0.24)).tv_inner_ring()
-        .on_press(move |s: &mut State| press(s))
+        .on_press(press)
         .child(label(text, if tv { tv_metrics::CONTROL_LABEL } else if touch { 14.0 } else { 13.0 }, 600.0, Color::WHITE))
 }
 
@@ -275,26 +216,28 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
         else { title.child(label(name, if phone { 17.0 } else { 14.5 }, 600.0, Color::WHITE).truncate()).child(label(status, 12.0, 400.0, white(0.55)).truncate()) };
     let head = row().w(wide).h(side.max(46.0)).gap(10.0).items_center().child(round("devices-back", &icons::DEVICES, "Devices").on_press(|s: &mut State| s.devices.remote = None))
         .child(title).child(round("devices-close", &icons::CLOSE, "Close").on_press(|s: &mut State| close(s)));
-    let about = (on.is_some() || word.is_some() || typed).then(|| col().w(wide).gap(12.0).items_center().children(on.as_ref().map(|on| playing_there(s, device, on, if phone && !beside { wide.min(d.max(300.0)) } else { wide })))
-        .children(word.map(|t| label(t, 13.0, 400.0, white(0.68)).wrap().align(rune::Align::Center).max_w(wide))).children(typing(s, id, p)));
+    // Straight under the name, clear of a phone's keyboard.
+    let box_ = super::typing::remote_box(s, p).map(|b| col().w(wide).child(b));
+    let about = (on.is_some() || word.is_some()).then(|| col().w(wide).gap(12.0).items_center().children(on.as_ref().map(|on| playing_there(s, device, on, if phone && !beside { wide.min(d.max(300.0)) } else { wide })))
+        .children(word.map(|t| label(t, 13.0, 400.0, white(0.68)).wrap().align(rune::Align::Center).max_w(wide))));
 
     if phone && beside {
         let (ring, keys) = controls.map_or((None, None), |(a, b)| (Some(a), Some(b)));
         let page = body(s, row().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).px(24.0).gap(24.0).items_center().justify_center()
-            .child(col().w(wide).gap(20.0).child(head).children(about)).children(ring).children(keys);
+            .child(col().w(wide).gap(20.0).child(head).children(box_).children(about)).children(ring).children(keys);
         return dialog(page, "Remote");
     }
     let controls = controls.map(|(ring, keys)| if beside { row().gap(24.0) } else { col().gap(d * UNDER_RING) }.items_center().child(ring).child(keys));
     if phone {
         // The phone is the remote: its keys low, where a thumb is, and what is on over them.
         let page = body(s, col().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).pt(over + 8.0).pb(under + 20.0).items_center()
-            .child(head).child(el().grow(1.0).min_h(10.0)).children(about).child(el().grow(1.0).min_h(12.0)).children(controls);
+            .child(head).children(box_.map(|b| b.pt(12.0))).child(el().grow(1.0).min_h(10.0)).children(about).child(el().grow(1.0).min_h(12.0)).children(controls);
         return dialog(page, "Remote");
     }
     let body = body(s, col().key("remote").padding(18.0).gap(16.0).radius(38.0).min_h(0.0).items_center()).shadow(10.0, 34.0, black(0.6));
     let anchor = button(s);
     let body = if let Some((key, at)) = anchor { body.anchored_fit(key, at, rune::Align::End, if s.play.is_some() { PLAYER_GAP } else { 10.0 }).anchored_margin(12.0) } else { body.max_h(h - 24.0) };
-    let body = dialog(body.scroll(ScrollSpec::default()).child(head).children(about).children(controls), "Remote");
+    let body = dialog(body.scroll(ScrollSpec::default()).child(head).children(box_).children(about).children(controls), "Remote");
     if anchor.is_some() { return body; }
     col().key("devices-scrim").instant_entrances().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(black(0.35)).child(body)
 }

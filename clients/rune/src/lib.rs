@@ -5405,7 +5405,7 @@ impl State {
             || self.open.last().is_some_and(|o| o.sources.is_some())
             || self.show_sources_open || self.show_season_download_open;
         #[cfg(linked)]
-        let blocked = blocked || self.devices.open;
+        let blocked = blocked || self.devices.covers();
         let blocked = blocked || self.taken.is_some();
         blocked
     }
@@ -8122,6 +8122,10 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 impl State {
+    /// The whole answer for what is typed is there.
+    #[cfg(linked)]
+    pub(crate) fn found_all(&self) -> bool { self.search_whole && self.searched == self.query.text.trim() }
+
     /// Core's films and shows for what is typed (`/api/search/titles`), before the rest of the search.
     fn take_titles(&mut self, r: Result<Found, String>) {
         // The whole answer has these and perhaps more, and says itself when there are none.
@@ -8485,7 +8489,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let modal_open = s.menu.is_some() || s.files_open() || s.downloads_open || s.syncing_open || s.pin_entry.is_some() || s.asking() || s.tv_typing()
                 || s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open;
             #[cfg(linked)]
-            let modal_open = modal_open || s.devices.open;
+            let modal_open = modal_open || s.devices.covers();
             if still_trigger && !modal_open {
                 tx.focus_when_shown(key, true);
                 changed = true;
@@ -9289,7 +9293,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // not later steal focus to the entry upgrade default.
     if s.title_entry_at.is_some() { s.title_entry_touched = true; }
     #[cfg(linked)]
-    if s.devices.open { return false; }
+    if s.devices.covers() { return false; }
     // Nothing chosen with the keyboard yet: the arrows move the row under the pointer.
     if matches!(ev.key, Key::Left | Key::Right) && ev.mods == rune::Mods::default() && s.play.is_none() && ui::desktop_layout() && tx.focused().is_none() {
         if let Some(row) = s.hover_row.clone() { components::slide_row(&row, if ev.key == Key::Left { -1.0 } else { 1.0 }, tx); return true; }
@@ -9979,7 +9983,7 @@ pub(crate) fn launch() {
     let app = app
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             #[cfg(linked)]
-            { s.devices.focused = focused; }
+            devices::focus(s, focused);
             if focused && s.play.is_none() { s.stir(tx); }
         })
         // A volume change still inside poll's coalescing window must not die with the process.

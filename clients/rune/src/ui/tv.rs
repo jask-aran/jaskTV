@@ -338,28 +338,25 @@ pub(super) fn find_keys(s: &State) -> El {
         .child(row().w(wide).h(42.0).px(12.0).gap(8.0).mb(5.0).radius(11.0).items_center().fill(white(0.07)).border(1.0, white(0.14))
             .child(icon(&icons::SEARCH, 15.0).color(white(0.6)))
             .child(label(if text.is_empty() { "Search".to_string() } else { text.clone() }, 15.0, 500.0, if text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
+    // One press up from the keys: another device to type on.
+    #[cfg(linked)]
+    { keys = keys.children(crate::devices::typists_row(s, Some(wide)).map(|r| r.mb(3.0))); }
     for line in ["abcdef", "ghijkl", "mnopqr", "stuvwx", "yz1234", "567890"] {
-        keys = keys.child(row().gap(GAP).children(line.chars().map(|ch| {
+        // Keyed: the row of devices comes and goes over them, and the focus is to stay on its key.
+        keys = keys.child(row().key(format!("kb-row-{}", &line[..1])).gap(GAP).children(line.chars().map(|ch| {
             press(kb_id(ch), &ch.to_string(), key, 15.0, false).on_press(move |s: &mut State| s.tv_keyboard_char(ch))
         })));
     }
     let third = (wide - 2.0 * GAP) / 3.0;
     let half = (wide - GAP) / 2.0;
     keys = keys
-        .child(row().gap(GAP)
+        .child(row().key("kb-row-space").gap(GAP)
             .child(press("kb-space".into(), "Space", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_char(' ')))
             .child(press("kb-back".into(), "⌫", third, 14.0, false).help("Backspace").on_press(|s: &mut State| s.tv_keyboard_backspace()))
             .child(press("kb-clear".into(), "Clear", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_clear())))
-        .child(row().gap(GAP)
+        .child(row().key("kb-row-done").gap(GAP)
             .child(press("tv-kb-system".into(), "Keyboard", half, 12.5, false).help("Type with the system keyboard").on_press(|s: &mut State, tx: &mut Tx| { s.open_tv_keyboard("search"); s.tv_keyboard_system = true; tx.focus("tv-kb-input", true); }))
             .child(press("kb-done".into(), "Done", half, 12.5, true).on_press(|s: &mut State, tx: &mut Tx| if let Some(first) = first_found(s) { tx.focus_when_shown(first, true); })));
-    // Someone's phone nearby can be typed on instead.
-    #[cfg(linked)]
-    if let Some((id, name)) = crate::devices::text_remote_target(s) {
-        keys = keys.child(row().key("tv-kb-remote").w(wide).h(36.0).px(12.0).gap(8.0).radius(9.0).items_center().fill(white(0.1)).border(1.0, white(0.16)).cursor(Cursor::Pointer).tv()
-            .on_press(move |s: &mut State, _tx: &mut Tx| crate::devices::open_text_remote(s, &id))
-            .child(icon(&icons::PHONE, 15.0).color(Color::WHITE)).child(label(format!("Type on {name}"), 12.5, 600.0, Color::WHITE).truncate().grow(1.0).shrink()));
-    }
     keys
 }
 
@@ -406,24 +403,13 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
                 .child(label(title, tv_metrics::DIALOG_TITLE, 700.0, c(INK)))
                 .child(label(hint, tv_metrics::CAPTION, 400.0, c(DIM)).truncate()))
             .child(toggle));
-    // When a nearby trusted client is connected and can act as a remote, offer to open its
-    // text-entry box pointed at this TV instead of typing with the D-pad.
+    let system = s.tv_keyboard_system;
+    // One press up from the keys, past the field, which takes none: another device to type on.
     #[cfg(linked)]
-    if let Some((id, name)) = crate::devices::text_remote_target(s) {
-        panel_col = panel_col.child(
-            row().key("tv-kb-remote").w_full().h(tv_metrics::KB_TOGGLE_H).px(14.0).gap(9.0).radius(12.0).items_center()
-                .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.36), white(0.16))
-                .cursor(Cursor::Pointer)
-                .help(format!("Open the remote on {name} to type here"))
-                .tv()
-                .on_press(move |s: &mut State, _tx: &mut Tx| crate::devices::open_text_remote(s, &id))
-                .child(icon(&icons::PHONE, 17.0).color(Color::WHITE))
-                .child(label(format!("Type on {name}"), tv_metrics::CONTROL_LABEL, 600.0, Color::WHITE).truncate().grow(1.0).shrink()),
-        );
-    }
-    if s.tv_keyboard_system {
+    { panel_col = panel_col.children(crate::devices::typists_row(s, None)); }
+    if system {
         panel_col = panel_col
-            .child(row().w_full().h(tv_metrics::KB_FIELD_H).px(14.0).radius(12.0).items_center()
+            .child(row().key("kb-field").w_full().h(tv_metrics::KB_FIELD_H).px(14.0).radius(12.0).items_center()
                 .fill(c(0x141312).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14))
                 .child(system_field(s, hint)))
             .child(row().w_full().items_center()
@@ -443,7 +429,8 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
             .fill(c(0x141312).alpha(0.45)).gradient(white(0.07), black(0.14)).border_gradient(1.0, white(0.28), white(0.14))
             .child(icon(if field_key == "search" { &icons::SEARCH } else { &icons::PENCIL }, 17.0).color(white(0.6)))
             .child(label(shown, tv_metrics::KB_KEY_LABEL, 500.0, if raw.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
-        let mut grid = col().gap(7.0);
+        // Keyed: the row of devices comes and goes over it, and the focus is to stay on its key.
+        let mut grid = col().key("kb-grid").gap(7.0);
         for line in ["abcdefghijkl", "mnopqrstuvwx", "yz1234567890", ".,:/-_@?=&%+"] {
             let mut r = row().w_full().gap(7.0).justify_center();
             for ch in line.chars() {
@@ -456,7 +443,7 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
             }
             grid = grid.child(r);
         }
-        let actions = row().w_full().gap(7.0).justify_center()
+        let actions = row().key("kb-actions").w_full().gap(7.0).justify_center()
             .child(key_button(kb_id('#'), "#", key_w, tv_metrics::KB_KEY_LABEL, false).tv()
                 .on_press(|s: &mut State| s.tv_keyboard_char('#')))
             .child(key_button(kb_id('!'), "!", key_w, tv_metrics::KB_KEY_LABEL, false).tv()

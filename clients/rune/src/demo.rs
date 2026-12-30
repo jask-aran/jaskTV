@@ -256,7 +256,26 @@ impl CastItem {
 pub fn linked() -> bool { of(|s| !s.name.is_empty()).unwrap_or(false) }
 
 pub fn set_presence(presence: serde_json::Value) {
-    if let Some(n) = scene() { SCENES.with(|s| if let Some(x) = s.borrow_mut().get_mut(n) { x.presence = presence; }); }
+    let Some(n) = scene() else { return };
+    let box_ = |p: &serde_json::Value| ["/textEntry/field", "/textEntry/typed", "/textEntry/asked", "/remoteOn"].map(|k| p.pointer(k).cloned());
+    let news = SCENES.with(|s| {
+        let mut s = s.borrow_mut();
+        let x = s.get_mut(n)?;
+        let changed = box_(&x.presence) != box_(&presence);
+        x.presence = presence;
+        let (me, te) = (x.id.clone(), x.presence["textEntry"].clone());
+        changed.then(|| (me, te, s.iter().enumerate().filter(|(i, x)| *i != n && !x.name.is_empty()).map(|(_, x)| x.id.clone()).collect::<Vec<_>>()))
+    });
+    // What core says of it elsewhere (typing.rs): a box opened or closed, and whoever was asked no longer is.
+    let Some((me, te, others)) = news else { return };
+    for id in others {
+        let over = !te.is_object() || te["typed"] == true || te["asked"].as_str().is_some_and(|a| a != id);
+        let me = me.clone();
+        with(&id, move |s, tx| {
+            crate::devices::receive(s, tx, serde_json::json!({ "type": "box" }));
+            if over { crate::devices::receive(s, tx, serde_json::json!({ "type": "askOver", "from": me })); }
+        });
+    }
 }
 
 /// What core would answer about the other devices; nothing for anything else.
@@ -266,14 +285,20 @@ pub fn answer(path: &str, body: &str) -> Option<serde_json::Value> {
     let rest = path.strip_prefix("/api/devices").filter(|_| linked())?;
     if rest.is_empty() {
         let now = js_sys::Date::now() as i64;
-        return Some(SCENES.with(|s| s.borrow().iter().enumerate().filter(|(n, x)| *n != me && !x.name.is_empty()).map(|(_, x)| {
+        return Some(SCENES.with(|s| { let s = s.borrow(); let mine = s.get(me).map(|x| x.id.clone()); s.iter().enumerate().filter(|(n, x)| *n != me && !x.name.is_empty()).map(|(_, x)| {
             let kind = match x.layout { Layout::Desktop => "desktop", Layout::Tv => "tv", Layout::Phone => "phone" };
-            json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": x.presence })
-        }).collect()));
+            json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": {
+                let mut p = x.presence.clone();
+                if p["remoteOn"].is_string() && p["remoteOn"].as_str() == mine.as_deref() { p["holds"] = json!(true); }
+                p
+            } })
+        }).collect() }));
     }
     if rest.starts_with("/resolve") { return Some(json!({ "ready": true })); }
     let id = rest.strip_prefix('/')?.strip_suffix("/command")?;
-    let command = serde_json::from_str(body).ok()?;
+    let mut command: serde_json::Value = serde_json::from_str(body).ok()?;
+    command["from"] = json!(SCENES.with(|s| s.borrow().get(me).map(|x| x.id.clone())));
+    if command["type"] == "askText" { command["name"] = json!(SCENES.with(|s| s.borrow().get(me).map(|x| x.name.clone()))); }
     with(id, move |s, tx| { tx.animated(); crate::devices::receive(s, tx, command) });
     Some(json!({ "sent": true }))
 }

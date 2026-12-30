@@ -24,7 +24,8 @@ fn main() {
     // `linked`: it works with the account's other devices (devices.rs), as every app with a core of its own does. The
     // website's screens do too, with each other (demo.rs).
     println!("cargo::rustc-check-cfg=cfg(linked)");
-    if os == "windows" || os == "android" || std::env::var_os("CARGO_FEATURE_DEMO").is_some() { println!("cargo:rustc-cfg=linked"); }
+    // Linux compiles it for the tests, where there are none unless a test says so (devices::linked).
+    if os == "windows" || os == "android" || os == "linux" || std::env::var_os("CARGO_FEATURE_DEMO").is_some() { println!("cargo:rustc-cfg=linked"); }
     if os != "windows" { return; }
     println!("cargo:rerun-if-changed=assets/jasktv.ico");
     // Windows' newer heap, for programs that ask: the older one keeps what was freed in the gaps between what wasn't.
