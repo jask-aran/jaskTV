@@ -42,7 +42,7 @@ use crate::net;
 use crate::PlayerMenu;
 use crate::{Dest, PersonalCollection, Play, State};
 #[cfg(engine)]
-use crate::TorrentStats;
+use crate::{StreamStats, TorrentStats};
 pub(crate) use downloads::{download_frac, download_status_text};
 
 /// Compose-style TV focus ring geometry at native scale (960x540pt, density 2): controls get a
@@ -11118,16 +11118,16 @@ mod torrent_stats_tests {
         let expected_bitrate = 4_000_000_000f64 * 8.0 / duration;
         let expected_ahead = stats_span(50_000_000f64 * 8.0 / expected_bitrate);
         let want = vec![
-            ("Video".to_string(), "HEVC".to_string()),
-            ("Playing from".to_string(), "Torrent".to_string()),
-            ("Release".to_string(), "Film.2020.1080p.mkv".to_string()),
-            ("Peers".to_string(), "3 of 12".to_string()),
-            ("File here".to_string(), "1.00 of 4.00 GB · 25%".to_string()),
-            ("Ahead of place".to_string(), expected_ahead),
+            ("Video", "HEVC".to_string()),
+            ("Playing from", "Torrent".to_string()),
+            ("Release", "Film.2020.1080p.mkv".to_string()),
+            ("Peers", "3 of 12".to_string()),
+            ("File here", "1.00 of 4.00 GB · 25%".to_string()),
+            ("Ahead of place", expected_ahead),
         ];
-        for (name, overlay) in [("PC", false), ("phone", false), ("TV", false)] {
+        for (name, overlay) in [("PC", false), ("phone", false), ("TV", true)] {
             let view = stats_view(vec![("Video", "HEVC".to_string())], &st, duration, 10.0, false, true, 1.0, overlay);
-            assert_eq!(view.rows.iter().map(|(a, b)| (a.to_string(), b.clone())).collect::<Vec<_>>(), want, "{name}");
+            assert_eq!(view.rows, want, "{name}");
             assert_eq!((view.health, view.show_disk, view.down_label, view.torrent), ("Smooth", false, "Download", true), "{name}");
             assert!((view.bitrate as f64 - expected_bitrate).abs() < 1000.0, "{name}: the measured start rate gives way to size over length");
             assert!(!view.rows.iter().any(|(k, _)| k.contains("RAM") || k.contains("Disk")), "{name}: rows that mean nothing for a torrent are left out");
@@ -11137,6 +11137,11 @@ mod torrent_stats_tests {
         }
         // A measured bitrate that agrees with the file is kept.
         assert_eq!(torrent_bitrate(3.0e6, Some(&sample().1), duration), 3.0e6);
+        // A TV's overlay engine hides the disk graph, unlike a PC with a disk cache.
+        let mut plain = StreamStats::default();
+        plain.last = Reading { cache_size: 1_000_000_000, ..Default::default() };
+        assert!(stats_view(Vec::new(), &plain, duration, 10.0, false, false, 1.0, false).show_disk);
+        assert!(!stats_view(Vec::new(), &plain, duration, 10.0, false, false, 1.0, true).show_disk);
     }
 
     #[test]
@@ -11212,7 +11217,7 @@ struct StatsView {
 }
 
 #[cfg(engine)]
-fn stats_view(facts: Vec<(&'static str, String)>, st: &crate::StreamStats, duration: f64, ahead: f64, loading: bool, torrent_key: bool, rate: f64, overlay: bool) -> StatsView {
+fn stats_view(facts: Vec<(&'static str, String)>, st: &StreamStats, duration: f64, ahead: f64, loading: bool, torrent_key: bool, rate: f64, overlay: bool) -> StatsView {
     let torrent = st.torrent.as_ref().filter(|t| t.found);
     let torrent_playing = torrent_key || torrent.is_some();
     let bitrate = torrent_bitrate(st.bitrate, torrent, duration);

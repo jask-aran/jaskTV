@@ -1848,18 +1848,29 @@ impl Api {
     /// The figures for a torrent that is playing, by the key's hash and the file `play` chose for it.
     fn torrent_stats(&self, core: &Core, query: &HashMap<String, String>) -> Value {
         let key = query.get("k").map(String::as_str).unwrap_or("");
-        let Some(title) = addons::Key::parse(key).filter(addons::Key::torrent) else { return json!({ "found": false }) };
-        let (hash, _) = title.hash();
+        let Some(title) = addons::Key::parse(key) else { return json!({ "found": false }) };
         let mut known = self.opened_torrents.lock().unwrap().get(key).cloned();
         if known.is_none() { known = self.torrents.lock().unwrap().get(key).cloned(); }
-        if known.is_none() { known = self.opened_torrents.lock().unwrap().values().find(|t| t.hash.eq_ignore_ascii_case(hash)).cloned(); }
-        let (link, name) = match known {
-            Some(t) => (if t.link.is_empty() { format!("magnet:?xt=urn:btih:{hash}") } else { t.link }, t.name),
-            None => (format!("magnet:?xt=urn:btih:{hash}"), String::new()),
+        // An add-on's key is asked about only after it fell back to a torrent.
+        if !title.torrent() && known.is_none() { return json!({ "found": false }); }
+        let (key_hash, _) = title.hash();
+        if known.is_none() && title.torrent() && !key_hash.is_empty() {
+            known = self.opened_torrents.lock().unwrap().values().find(|t| t.hash.eq_ignore_ascii_case(key_hash)).cloned();
+            if known.is_none() { known = self.torrents.lock().unwrap().values().find(|t| t.hash.eq_ignore_ascii_case(key_hash)).cloned(); }
+        }
+        // The hash it opened as wins: a .torrent release's key hash can be short, and after.<old> may open another torrent.
+        let (link, name, hash) = match known {
+            Some(t) => (
+                if t.link.is_empty() { format!("magnet:?xt=urn:btih:{key_hash}") } else { t.link },
+                t.name,
+                if t.hash.is_empty() { key_hash.to_string() } else { t.hash },
+            ),
+            None => (format!("magnet:?xt=urn:btih:{key_hash}"), String::new(), key_hash.to_string()),
         };
+        if hash.is_empty() { return json!({ "found": false }); }
         let (s, e) = title.at.filter(|(s, _)| *s > 0).unwrap_or((0, 0));
         let (s, e) = (s.clamp(0, i64::from(u32::MAX)) as u32, e.clamp(0, i64::from(u32::MAX)) as u32);
-        let mut v = core.search.torrent_stats(&link, s, e, hash);
+        let mut v = core.search.torrent_stats(&link, s, e, &hash);
         if v["found"] == true {
             let from_core = v["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
             let release = (!name.is_empty()).then_some(name).or(from_core);
@@ -4709,11 +4720,13 @@ impl Api {
             let known_title = card["title"].as_str().filter(|t| !t.is_empty()).map(String::from);
             let title = match known_title {
                 Some(t) => t,
-                None => {
+                None if k.torrent() => {
                     let title = fallback.unwrap_or_else(|| "Torrent".into());
                     card["title"] = json!(title);
                     title
                 }
+                // An add-on's stream with no known title stays out of the row, as before.
+                None => return None,
             };
             let play = json!({ "url": "", "title": title, "mediaKey": key, "next": [] });
             // Its episodes are put in by `activity`.
@@ -6912,6 +6925,167 @@ mod position_tests {
         let at = |p: i64, own: bool| json!({"p": p, "d": 5_685_696, "t": 1, "own": own});
         assert!(meaningful(&at(30_322, true)) && !meaningful(&at(30_322, false)));
         assert!(!meaningful(&at(12_000, true)) && meaningful(&at(120_000, false)));
+    }
+}
+
+#[cfg(test)]
+mod torrent_stats_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-tstats-{tag}-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn core_at(dir: &Path, cfg: crate::Config) -> Arc<Core> {
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let images = Arc::new(crate::images::Images::new(dir.join("images"), 0));
+        let meta = Arc::new(crate::meta::Meta::new(dir.join("meta")));
+        let anime = crate::anime::Anime::nobody(&dir.join("anime"));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let search = crate::search::Search::new(cfg, services.clone());
+        let api = crate::api::Api::new(dir.join("api"));
+        Arc::new(Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: Vec::new(),
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images, meta, anime, library: None, media: None, api,
+        })
+    }
+
+    fn config(prowlarr: &str, torrserver: &str) -> crate::Config {
+        crate::Config {
+            prowlarr_url: prowlarr.into(), prowlarr_key: if prowlarr.is_empty() { String::new() } else { "test-key".into() },
+            torrserver_url: torrserver.into(), torrent_cache_gb: 0.0, image_cache_gb: 0.0,
+            ..Default::default()
+        }
+    }
+
+    fn cinemeta(dir: &Path, id: i64, imdb: &str) {
+        let meta = dir.join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let mut ids = serde_json::Map::new();
+        ids.insert(format!("movie:{id}"), json!(imdb));
+        std::fs::write(meta.join("cinemeta-ids.json"), serde_json::to_vec(&Value::Object(ids)).unwrap()).unwrap();
+        let key = format!("cinemeta meta/movie/{imdb}.json");
+        let body = json!({ "meta": { "id": imdb, "type": "movie", "name": "Film", "year": "2020", "imdb_id": imdb,
+            "poster": "https://img.example/p.jpg", "background": "https://img.example/b.jpg", "description": "About it.",
+            "released": "2020-01-01T00:00:00.000Z", "releaseInfo": "2020", "imdbRating": "7.5", "runtime": "100 min", "genres": ["Drama"], "videos": [] } });
+        std::fs::write(meta.join(format!("{:x}.json", Sha256::digest(key.as_bytes()))), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_continue_watching_addon_stream_needs_a_known_title_not_the_torrent_fallback() {
+        let dir = temp_dir("addon-title");
+        let core = core_at(&dir, crate::Config::default());
+        *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+        let key = "add|someaddon|movie:99|0.abc.def";
+        let body = json!({ "key": key, "p": 40_000, "d": 10_473_000 }).to_string();
+        assert_eq!(core.api.handle(&core, &["position"], &HashMap::new(), Some(body.as_bytes())).unwrap().0, 200);
+        let mut v = Value::Null;
+        for _ in 0..2 { v = core.api.handle(&core, &["library"], &HashMap::new(), None).unwrap().1; }
+        let got = v["watching"].as_array().and_then(|a| a.iter().find(|r| r["play"]["mediaKey"].as_str() == Some(key)));
+        assert!(got.is_none(), "an add-on's stream with no known title is not put in the row as Torrent: {got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_after_key_asks_for_the_torrent_it_opened_not_the_old_hash_in_its_key() {
+        let real = "1111111111111111111111111111111111111111";
+        let old = "2222222222222222222222222222222222222222";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let h = real.to_string();
+        std::thread::spawn(move || for mut r in server.incoming_requests() {
+            use std::io::Read;
+            let mut body = String::new();
+            let _ = r.as_reader().read_to_string(&mut body);
+            let list = r.method().as_str() == "POST" && r.url() == "/torrents"
+                && serde_json::from_str::<Value>(&body).ok().is_some_and(|v| v["action"] == "list");
+            if !list {
+                let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                continue;
+            }
+            let answer = json!([{ "hash": h, "title": "Other.mkv", "stat": 3, "loaded_size": 1_000_000_000u64,
+                "torrent_size": 2_000_000_000u64, "download_speed": 700_000.0, "active_peers": 2, "total_peers": 8 }]);
+            let _ = r.respond(tiny_http::Response::from_string(answer.to_string()));
+        });
+        let dir = temp_dir("after");
+        let core = core_at(&dir, config("", &base));
+        let key = format!("tor|movie:77|after.{old}");
+        core.api.opened_torrents.lock().unwrap().insert(key.clone(), super::sources::Torrent {
+            link: format!("magnet:?xt=urn:btih:{real}"), name: "Other.mkv".into(), hash: real.into(), ..Default::default()
+        });
+        let q = HashMap::from([("k".to_string(), key)]);
+        let (code, v) = core.api.handle(&core, &["torrent", "stats"], &q, None).unwrap();
+        assert_eq!((code, v["found"].as_bool()), (200, Some(true)), "the old hash in after.<old> isn't what is running");
+        assert_eq!(v["speed"].as_f64(), Some(700_000.0));
+        assert_eq!((v["name"].as_str(), v["have"].as_u64()), (Some("Other.mkv"), Some(1_000_000_000)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_addon_stream_that_falls_back_to_a_torrent_is_asked_about_as_that_torrent() {
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let h = hash.to_string();
+        std::thread::spawn(move || for mut r in server.incoming_requests() {
+            use std::io::Read;
+            let url = r.url().to_string();
+            let mut body = String::new();
+            let _ = r.as_reader().read_to_string(&mut body);
+            let answer = if url.contains("/manifest.json") {
+                json!({ "id": "k", "name": "Torr", "resources": ["stream"], "types": ["movie", "series"], "idPrefixes": ["tt"] })
+            } else if url.contains("/stream/movie/tt77.json") {
+                json!({ "streams": [
+                    { "name": "Magnet 1080p", "description": "👤 100 💾 4.0 GB", "infoHash": h.clone(), "fileIdx": 0,
+                      "behaviorHints": { "filename": "Film.2020.1080p.mkv" } }
+                ] })
+            } else if url.contains("/api/v1/search") {
+                json!([])
+            } else if url.contains("/stream/stat") {
+                json!({ "file_stats": [{ "id": 0, "path": "Film.2020.1080p.mkv", "length": 4_000_000_000u64 }] })
+            } else if r.method().as_str() == "POST" && url == "/torrents"
+                && serde_json::from_str::<Value>(&body).ok().is_some_and(|v| v["action"] == "list") {
+                json!([{ "hash": h.clone(), "title": "Film.2020.1080p.mkv", "stat": 3, "loaded_size": 3_000_000_000u64,
+                    "torrent_size": 4_000_000_000u64, "download_speed": 900_000.0, "active_peers": 2, "total_peers": 10,
+                    "file_stats": [{ "id": 0, "path": "Film.2020.1080p.mkv", "length": 4_000_000_000u64, "bytes_completed": 2_000_000_000u64 }] }])
+            } else {
+                let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                continue;
+            };
+            let _ = r.respond(tiny_http::Response::from_string(answer.to_string()));
+        });
+        let dir = temp_dir("addon-fallback");
+        let core = core_at(&dir, config(&base, &base));
+        cinemeta(&dir, 77, "tt77");
+        let manifest = format!("{base}/k/manifest.json");
+        core.link.put_and_share("st", "stremioAddons", json!([{ "manifestUrl": manifest, "name": "Torr" }]), |_| {}).unwrap();
+        let ix = Arc::new(catalogue::Made::new(vec![]).index());
+        *core.api.index.write().unwrap() = Some(ix.clone());
+        let titles = super::ext_titles::ExtTitles::at(&dir);
+        let list = core.api.sources(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &super::debrid::Debrid::new(), &titles);
+        assert!(list["sources"].as_array().unwrap().iter().any(|r| r["origin"] == "torrent"), "{list}");
+        let addon_id = super::addons::short(&manifest);
+        let key = format!("add|{addon_id}|movie:77|0.abc.def");
+        let to = core.api.torrent_instead(&core, &key, "127.0.0.1").expect("the add-on's torrent plays through TorrServer");
+        assert!(to.contains("/stream/"), "{to}");
+        // Core remembers the add-on's key as playing that torrent, so Stream info finds its figures.
+        assert!(core.api.opened_torrents.lock().unwrap().contains_key(&key));
+        let q = HashMap::from([("k".to_string(), key)]);
+        let (code, v) = core.api.handle(&core, &["torrent", "stats"], &q, None).unwrap();
+        assert_eq!((code, v["found"].as_bool()), (200, Some(true)), "an add-on's key playing as a torrent is asked about: {v}");
+        assert_eq!((v["name"].as_str(), v["speed"].as_f64()), (Some("Film.2020.1080p.mkv"), Some(900_000.0)));
+        assert_eq!((v["peers"].as_u64(), v["have"].as_u64(), v["size"].as_u64()), (Some(2), Some(3_000_000_000), Some(4_000_000_000)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -9332,6 +9332,10 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(linked)]
     if devices::linked() { devices::poll(s, tx); }
     let mut changed_stats = false;
+    // Closed Stream info lets go of a torrent's figures at once, so they don't feed the next sample or opening.
+    if let Some(p) = &mut s.play {
+        if !p.stats_open_active() { p.stream.torrent = None; }
+    }
     #[cfg(engine)]
     if let Some(p) = &mut s.play {
         let filled = p.drawn_filled.get();
@@ -9366,7 +9370,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(engine)]
     {
         let ask = s.play.as_ref().filter(|p| {
-            p.stats_open_active() && p.item.media_key.starts_with("tor|") && !p.stream.torrent_pending && now - p.stream.torrent_at >= 1.0
+            p.stats_open_active() && (p.item.media_key.starts_with("tor|") || p.item.media_key.starts_with("add|")) && !p.stream.torrent_pending && now - p.stream.torrent_at >= 1.0
         }).map(|p| p.item.media_key.clone());
         if let Some(key) = ask {
             if let Some(p) = s.play.as_mut() { p.stream.torrent_at = now; p.stream.torrent_pending = true; }
@@ -9376,6 +9380,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             net::get(&handle, &path, move |s: &mut State, r: Result<TorrentStats, String>, _| {
                 let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == asked) else { return; };
                 p.stream.torrent_pending = false;
+                if !p.stats_open_active() { p.stream.torrent = None; return; }
                 match r {
                     Ok(t) if t.found => {
                         if let Some(speed) = t.speed { p.stream.download = (speed.max(0.0) * 8.0) as f32; }
@@ -13778,6 +13783,25 @@ mod tests {
         s.library_came(same);
         assert_eq!(s.listing_rev, rev + 1);
         assert_eq!(s.watching.len(), 1);
+    }
+
+    #[test]
+    fn closing_stream_info_forgets_a_torrents_figures_before_the_next_sample() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Settings;
+        s.asked.at = f64::MAX;
+        s.server_due = f64::MAX;
+        s.play(Playing { media_key: "tor|movie:1|0123456789abcdef0123456789abcdef01234567".into(), title: "Film".into(), ..Default::default() }, vec![]);
+        let p = s.play.as_mut().expect("the player opened");
+        p.stream.bitrate = 1_000_000.0;
+        p.stream.download = 8_000_000.0;
+        p.stream.torrent = Some(TorrentStats { found: true, speed: Some(1_000_000.0), ..Default::default() });
+        p.stats_open = false;
+        let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        let st = &rt.state.play.as_ref().expect("still playing").stream;
+        assert!(st.torrent.is_none(), "closed Stream info no longer keeps a torrent's figures for the next sample");
     }
 
     #[test]

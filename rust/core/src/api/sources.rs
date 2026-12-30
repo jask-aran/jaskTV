@@ -1223,7 +1223,12 @@ impl Api {
     pub(super) fn torrent_instead(&self, core: &Core, key: &str, host: &str) -> Option<String> {
         let title = addons::Key::parse(key)?;
         if !core.search.can_play() || !self.addons.has_torrents(core, &title) { return None; }
-        self.torrent_url(core, &title.best_torrent().text(), host)
+        let torrent_key = title.best_torrent().text();
+        let to = self.torrent_url(core, &torrent_key, host)?;
+        // An add-on's key fell back to this torrent: keep what it is, for Stream info and the row.
+        let opened = { self.opened_torrents.lock().unwrap().get(&torrent_key).cloned() };
+        if let Some(t) = opened { self.opened_torrent(core, key, t); }
+        Some(to)
     }
 
     /// Keeps what was opened under a key.

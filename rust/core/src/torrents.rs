@@ -17,6 +17,8 @@ pub struct Engine {
     dir: PathBuf,
     /// Where links led.
     known: Mutex<HashMap<String, Source>>,
+    /// The infohash each link opened as, so figures can be asked for by what is playing, not its key.
+    hashes: Mutex<HashMap<String, String>>,
     /// The files there was room made for.
     room: Mutex<HashSet<(String, usize)>>,
 }
@@ -25,7 +27,7 @@ impl Engine {
     /// `keep`: how much stays on disk, the longest unwatched going first.
     pub fn new(dir: PathBuf, keep: u64) -> Engine {
         let own = jasktv_torrent::Engine::new(Options { dir: dir.clone(), keep, memory: 64 << 20, dht: true });
-        Engine { own, dir, known: Default::default(), room: Default::default() }
+        Engine { own, dir, known: Default::default(), hashes: Default::default(), room: Default::default() }
     }
 
     fn open(&self, link: &str) -> Result<Torrent, String> {
@@ -40,8 +42,15 @@ impl Engine {
                 s
             }
         };
-        match source { Source::Magnet(m) => self.own.open_magnet(&m), Source::Torrent(t) => self.own.open_torrent(&t) }
+        let t = match source { Source::Magnet(m) => self.own.open_magnet(&m), Source::Torrent(t) => self.own.open_torrent(&t) }?;
+        let mut all = self.hashes.lock().unwrap();
+        if all.len() >= 64 { all.clear(); }
+        all.insert(link.to_string(), t.hash());
+        Ok(t)
     }
+
+    /// The infohash a link opened as, once it has.
+    pub fn hash(&self, link: &str) -> Option<String> { self.hashes.lock().unwrap().get(link).cloned() }
 
     /// What's in the torrent `link` stands for: a magnet, or the address of a .torrent.
     pub fn files(&self, link: &str) -> Result<Vec<jasktv_torrent::File>, String> { self.open(link)?.files() }
