@@ -1826,7 +1826,7 @@ impl Core {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"faults" | &"manage" | &"downloads" | &"subtitles"))
+                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"multiview" | &"faults" | &"manage" | &"downloads" | &"subtitles"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
