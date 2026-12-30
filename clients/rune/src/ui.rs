@@ -21,6 +21,8 @@ pub(crate) mod tv_metrics;
 mod tv;
 mod discovery;
 mod rooms;
+#[cfg(engine)]
+mod multiview;
 
 use rune::{
     col, el, icon, row, text, text_input, Align, Color, Cursor, Cx, El,
@@ -1429,9 +1431,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::trace::note_visible_bytes(s.images.visible_bytes());
     }
     let root = view_inner(s, cx);
-    if !desktop_layout() { return root; }
-    let list = s.keys.list.then(|| shortcuts::sheet(s, cx.window_size().0));
-    root.children(list).on_any_press(|s: &mut State, button, _, tx| shortcuts::mouse(s, button, tx))
+    let root = if !desktop_layout() { root } else {
+        let list = s.keys.list.then(|| shortcuts::sheet(s, cx.window_size().0));
+        root.children(list).on_any_press(|s: &mut State, button, _, tx| shortcuts::mouse(s, button, tx))
+    };
+    #[cfg(engine)]
+    let root = { let (w, h) = cx.window_size(); root.children(multiview::chooser(s, w, h)) };
+    root
 }
 
 /// One piece of the app by itself, for a scene of the website's (demo.rs): "sources", the copies of the film it is on, or
@@ -9428,6 +9434,24 @@ fn volume_help(muted: bool, percent: f32, desktop: bool, arrows: bool) -> String
 /// The quiet line over a stalled film whose line to home is too slow for its copy.
 const SLOW_LINE: &str = "Your line to home is too slow for this copy";
 
+/// Whether the single player may offer Watch alongside: not while a Multiview session is already open.
+#[cfg(engine)]
+fn alongside_here(s: &State) -> bool { s.multiview.is_none() }
+#[cfg(not(engine))]
+fn alongside_here(_s: &State) -> bool { true }
+
+/// Opens the chooser from the single player; the website has no engine and says so in its note.
+fn start_alongside(s: &mut State, tx: &mut Tx, from: &str) {
+    if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
+    #[cfg(engine)]
+    s.open_alongside(from, tx);
+    #[cfg(not(engine))]
+    {
+        let _ = (tx, from);
+        if let Some(p) = &mut s.play { p.note = Some(("Watch alongside is not available here.".into(), s.clock + 3.0)); }
+    }
+}
+
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
     let (t, dur) = (p.time(), p.duration);
     // A phone turned sideways is short (about 360-430 pt tall): the desktop chrome at desktop sizes
@@ -9518,9 +9542,16 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // the controls, gradients and text over the hardware surface (translucent RuneView,
     // toggled by the Kotlin host while an exo item is open).
     #[cfg(engine)]
-    let overlay_video = p.video.as_ref().is_some_and(|v| v.overlay());
+    let overlay_video = p.video.as_ref().is_some_and(|v| v.overlay())
+        || s.multiview.as_ref().is_some_and(|m| !m.panes.is_empty() && m.panes.iter().all(|pane| pane.video.overlay()));
     #[cfg(not(engine))]
     let overlay_video = false;
+    // Single-player overlays (holder, waits, error, loading, skip and centre transport) belong to the one picture,
+    // not over a Multiview grid; each pane shows its own state and the chosen pane's subtitles still draw.
+    #[cfg(engine)]
+    let single_view = s.multiview.is_none();
+    #[cfg(not(engine))]
+    let single_view = true;
     let mut root = el()
         .key("player")
         .w_full()
@@ -9580,7 +9611,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             })
     };
     #[cfg(engine)]
-    if let Some(v) = &p.video {
+    if s.multiview.is_some() {
+        root = root.child(multiview::view(s, p, w, h));
+    } else if let Some(v) = &p.video {
         root = if v.overlay() {
             // Keep only the tap target (toggle controls on Android); the SurfaceView below
             // RuneView's translucent surface shows the picture itself.
@@ -9606,11 +9639,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             );
         }
     }
-    if let Some(holder) = &p.in_use.holder {
+    if let Some(holder) = p.in_use.holder.as_ref().filter(|_| single_view) {
         root = root.child(in_use_card(s, p, holder, h));
-    } else if let Some(wait) = &p.waits {
+    } else if let Some(wait) = p.waits.as_ref().filter(|_| single_view) {
         root = root.child(waiting(s, wait, if centre { centre_play_size(phone) } else { 44.0 }, p.opened && p.error.is_none()));
-    } else if let Some(e) = p.error.as_ref().filter(|_| !live::moving_on(s, p)) {
+    } else if let Some(e) = p.error.as_ref().filter(|_| single_view && !live::moving_on(s, p)) {
         root = root.child(
             col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -9638,7 +9671,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 ).children(p.from_addon().then(|| el().key("error-sources").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv()
                     .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
         );
-    } else if p.loading() || p.stalled() || p.finding {
+    } else if single_view && (p.loading() || p.stalled() || p.finding) {
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
         root = root.child(
             col()
@@ -9650,12 +9683,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
         if p.loading() { root = root.children(live::opening(s, p, ring, if tv { 0.85 } else { 1.0 })); }
     }
-    if let Some((note, _)) = &p.note {
-        // Under the title, which the controls have at the top.
-        root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0).items_center().inert()
-            .child(el().key("copy-note").px(16.0).py(9.0).radius(18.0).fill(black(0.72)).child(label(note.clone(), 14.0, 600.0, Color::WHITE).wrap())));
+    if single_view {
+        if let Some((note, _)) = &p.note {
+            // Under the title, which the controls have at the top.
+            root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0).items_center().inert()
+                .child(el().key("copy-note").px(16.0).py(9.0).radius(18.0).fill(black(0.72)).child(label(note.clone(), 14.0, 600.0, Color::WHITE).wrap())));
+        }
     }
-    if let Some(offer) = &p.slow_line {
+    if let Some(offer) = p.slow_line.as_ref().filter(|_| single_view) {
         // One quiet line over the picture: the way out is a control a remote can reach.
         let h = if phone { TOUCH } else if tv { tv_metrics::SHEET_CHIP_H } else { 34.0 };
         let action = |key: &str, glyph: &'static rune::Icon, name: &str, src: crate::model::Source, go: fn(&mut State, &crate::model::Source)| {
@@ -9730,7 +9765,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         let foot = if skip.is_some() && !panels_any { controls.max(if phone { pad_b + 24.0 } else { 40.0 }) + 56.0 } else { controls };
         root = root.children(subs::overlay(s, p, t, w, h, if shown { pad_t + 84.0 } else { pad_t }, foot, setting_subtitles));
     }
-    if let Some((label_, to)) = skip.filter(|_| !panels_any) {
+    if let Some((label_, to)) = skip.filter(|_| !panels_any && single_view) {
         root = root.child(
             row()
                 .key("skip")
@@ -9764,7 +9799,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
     }
     if !shown || ((centre || tv) && (s.player_sources || s.player_episodes)) {
-        return mount_sheets(root);
+        let root = mount_sheets(root);
+        return if p.player_more { root.child(player_more_sheet(s, p, w, h, pad_t, pad_b, pad_l, pad_r)) } else { root };
     }
     let at = p.scrub.unwrap_or(t);
     let fraction = if dur > 0.0 { (at / dur) as f32 } else { 0.0 };
@@ -9794,7 +9830,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             player_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Leave), btn)
                 .key("player-back")
                 .tv()
-                .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    #[cfg(engine)]
+                    if s.multiview.is_some() { s.alongside_back(tx); return; }
+                    s.stop(tx);
+                }),
         )
         .child(title.child(label(name, if phone { 18.0 } else if tv { tv_metrics::PLAYER_TITLE } else { 20.0 }, if tv { tv_metrics::PLAYER_TITLE_WEIGHT } else { 600.0 }, Color::WHITE).truncate()));
     #[cfg(engine)]
@@ -10010,7 +10050,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // The simplified tier (phone + TV) uses the centre transport + bottom row, not the old
     // desktop dense row, so every control is one coherent touch/D-pad scope.
     // Where it can't play, why it can't is there instead.
-    if centre && !panels_any && p.error.is_none() && p.waits.is_none() {
+    if centre && single_view && !panels_any && p.error.is_none() && p.waits.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
     let (face, word) = pause_face(p.error.is_some(), playing, p.waits.is_some() || p.loading() || p.stalled() || p.finding);
@@ -10253,6 +10293,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if p.is_live() && dense_plan.episodes {
         buttons = buttons.child(player_circle(&icons::LIBRARY, &shortcuts::hint("On now", shortcuts::Do::OnNow), btn).key("player-on-now").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
+    }
+    // A computer's toolbar has Watch alongside only when the row already has the slack, so it never widens or wraps it;
+    // the phone/TV More sheet carries it in the row below.
+    if !phone && !tv && alongside_here(s) {
+        let used = desktop_dense_plan_width(&dense_plan, dense_btn, bar_gap, time_w, s.sleep.is_some());
+        if !dense_plan.more && used + dense_btn + bar_gap <= bar_w {
+            buttons = buttons.child(player_circle(&icons::PLUS, "Watch alongside", btn).label("Watch alongside")
+                .key("player-alongside").tv().on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player")));
+        }
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {
@@ -10594,6 +10643,12 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     if live && s.can_choose_stream() {
         body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, &shortcuts::hint("Streams", shortcuts::Do::Streams))
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
+    }
+    if alongside_here(s) {
+        // Phone and TV reach Watch alongside here; a desktop More sheet keeps the `more-` prefix so its toolbar key stays unique.
+        let key = if desktop_layout() { "more-alongside" } else { "player-alongside" };
+        body = body.child(row_btn(key, &icons::PLUS, "Watch alongside", None, "Watch alongside")
+            .on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player-more")));
     }
     #[cfg(engine)]
     if let Some(v) = &p.video {
