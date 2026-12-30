@@ -273,8 +273,12 @@ impl Play {
     /// For how long the provider has refused it because its stream is taken.
     pub fn refused(&self) -> Option<f64> {
         #[cfg(not(target_arch = "wasm32"))]
-        return crate::film::busy(&enc(&self.item.media_key)).map(|t| t.as_secs_f64());
-        #[cfg(target_arch = "wasm32")]
+        {
+            // Live streams are never kept as films, and poll asks this on every frame.
+            if !self.item.media_key.starts_with("live|") {
+                return crate::film::busy_key(&self.item.media_key).map(|t| t.as_secs_f64());
+            }
+        }
         None
     }
 }

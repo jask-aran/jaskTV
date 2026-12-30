@@ -11260,8 +11260,35 @@ fn parse_episode_label(title: &str) -> Option<(i64, i64)> {
     if rest.is_empty() || rest.starts_with([' ', '·']) { Some((season, episode)) } else { None }
 }
 
+#[cfg(test)]
+thread_local! { static KEY_ENCODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// How many times [`enc`] was called since the last call.
+#[cfg(test)]
+pub(crate) fn take_key_encodes() -> usize { KEY_ENCODES.with(|c| c.replace(0)) }
+
 pub fn enc(s: &str) -> String {
+    #[cfg(test)]
+    KEY_ENCODES.with(|c| c.set(c.get() + 1));
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Whether `encoded` is `raw` as [`enc`] writes it, without making the copy a per-poll lookup would throw away.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_encoded(raw: &str, encoded: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let b = encoded.as_bytes();
+    let mut i = 0;
+    for &c in raw.as_bytes() {
+        if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) {
+            if b.get(i) != Some(&c) { return false; }
+            i += 1;
+        } else {
+            if b.get(i) != Some(&b'%') || b.get(i + 1) != Some(&HEX[(c >> 4) as usize]) || b.get(i + 2) != Some(&HEX[(c & 15) as usize]) { return false; }
+            i += 3;
+        }
+    }
+    i == b.len()
 }
 
 fn play_tv_sound(s: &State, kind: u8) { s.play_nav_sound(kind); }
@@ -14897,6 +14924,33 @@ mod tests {
         assert_eq!(desktop_header_title_opacity_target(95.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(96.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(10_000.0), 0.0);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_encoded_key_is_matched_without_encoding_it_again() {
+        let _ = take_key_encodes();
+        for key in ["", "movie|tmdb|1", "a b/c?d&e=f", "own:big", "café"] {
+            let e = enc(key);
+            assert!(is_encoded(key, &e), "{key} encoded as {e}");
+            assert!(!is_encoded(key, "x"), "{key} matched nonsense");
+        }
+        assert!(is_encoded("|", "%7C") && !is_encoded("|", "%7c"), "uppercase hex as enc writes it");
+        assert!(take_key_encodes() > 0, "enc is counted");
+    }
+
+    #[test]
+    #[cfg(not(engine))]
+    fn refusing_a_stream_does_not_encode_its_key_every_poll() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        for key in ["movie|tmdb|1", "live|p|1"] {
+            s.play(Playing { media_key: key.into(), title: "Film".into(), ..Default::default() }, vec![]);
+            let p = s.play.as_ref().unwrap();
+            let _ = take_key_encodes();
+            for _ in 0..20 { assert_eq!(p.refused(), None); }
+            assert_eq!(take_key_encodes(), 0, "{key}: refusing encoded its key every poll");
+        }
     }
 
     #[test]

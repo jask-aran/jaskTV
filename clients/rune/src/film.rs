@@ -366,6 +366,14 @@ pub fn busy(key: &str) -> Option<Duration> {
     Some(since.elapsed())
 }
 
+/// As [`busy`] for a media key as the app keeps it (`Playing::media_key`), before percent-encoding:
+/// poll asks on every frame, so the encoded form is matched without making a String for each ask.
+pub fn busy_key(key: &str) -> Option<Duration> {
+    let film = lock(&OPEN).iter().rev().find(|(k, _)| crate::is_encoded(key, k)).map(|(_, s)| s.clone())?;
+    let since = lock(&film.state).busy?;
+    Some(since.elapsed())
+}
+
 /// Whether playing `key` can begin from disk, without knowing where the file is yet.
 pub fn kept(key: &str) -> bool { dir().is_some_and(|d| d.join(name(key)).is_file()) }
 
