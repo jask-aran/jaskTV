@@ -1725,6 +1725,9 @@ pub struct Images {
     /// URL -> total visible-owner count (derived from `visible`); a URL with a count
     /// here is on screen somewhere and its slot must never be pruned.
     visible_urls: RefCell<HashMap<String, u32>>,
+    /// Set when a visible owner or a slot went away, so `reconcile_visible` only
+    /// scans the visible set when it may have lost a slot, not on every poll.
+    visible_dirty: Cell<bool>,
     /// Last-good decoded image per visible owner base (the owner key without its URL
     /// suffix, see `owner_base_of`), shown while that owner's current URL is still
     /// loading or failed to decode, so a URL change or replacement never flashes the
@@ -1905,6 +1908,7 @@ impl Images {
             route_epoch: Cell::new(0),
             visible: RefCell::new(HashMap::new()),
             visible_urls: RefCell::new(HashMap::new()),
+            visible_dirty: Cell::new(true),
             fallback: RefCell::new(HashMap::new()),
             pending_candidates: RefCell::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2001,6 +2005,8 @@ impl Images {
         let mut urls = self.visible_urls.borrow_mut();
         let count = urls.entry(url.to_string()).or_insert(0);
         *count += 1;
+        drop(urls);
+        self.visible_dirty.set(true);
     }
 
     fn unregister_visible(&self, owner: &str, url: &str) {
@@ -2351,15 +2357,25 @@ impl Images {
     /// in-flight or waiting to retry — are left to their existing paths (`loaded`,
     /// the completion callback, `retry_due`). Called from poll beside `prune`.
     fn reconcile_visible(&self, handle: &AppHandle<State>) {
-        // Only clone URLs that actually lost their slot (normally none): this runs on
-        // every poll, so cloning every visible URL at 30 Hz was pure UI-thread churn.
+        if !self.visible_dirty.replace(false) { return; }
+        // Only clone URLs that actually lost their slot (normally none): once the
+        // visible set has settled this is skipped entirely on later polls.
         let missing: Vec<String> = {
             let urls = self.visible_urls.borrow();
             let slots = self.slots.borrow();
-            urls.keys().filter(|url| !slots.contains_key(url.as_str())).cloned().collect()
+            urls.keys().filter(|url| {
+                #[cfg(test)]
+                VISIBLE_LOOKUPS.with(|c| c.set(c.get() + 1));
+                !slots.contains_key(url.as_str())
+            }).cloned().collect()
         };
         for url in &missing {
             self.request_prio(handle, url, net::ImagePriority::Focused);
+        }
+        // Still absent (no cache yet, or art off): look again on the next poll.
+        if !missing.is_empty() {
+            let slots = self.slots.borrow();
+            if missing.iter().any(|url| !slots.contains_key(url.as_str())) { self.visible_dirty.set(true); }
         }
     }
 
@@ -2711,6 +2727,7 @@ impl Images {
                 if remove {
                     self.slots.borrow_mut().remove(url);
                     self.decode_retry_slots.borrow_mut().remove(url);
+                    self.visible_dirty.set(true);
                 }
             }
             display
@@ -2764,6 +2781,7 @@ impl Images {
         self.route_epoch.set(self.route_epoch.get().wrapping_add(1));
         self.visible.borrow_mut().clear();
         self.visible_urls.borrow_mut().clear();
+        self.visible_dirty.set(false);
         self.fallback.borrow_mut().clear();
         self.pending_candidates.borrow_mut().clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2858,6 +2876,7 @@ impl Images {
             }
         }
         if dropped > 0 {
+            self.visible_dirty.set(true);
             let left: u64 = entries.iter().filter(|e| slots.contains_key(&e.url)).map(|e| e.weight).sum();
             crate::trace::note_prune(dropped as u64);
             eprintln!("jasktv: image prune dropped {dropped} handles ({} left, ~{} MiB est)", slots.len(), left >> 20);
@@ -2916,6 +2935,8 @@ fn prune_visible_pin() -> bool {
 
 #[cfg(test)]
 thread_local! { static PRUNE_ENTRIES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static VISIBLE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Whether the prune set is over budget or the entry cap; `min_keep` is a hard floor either way.
 fn prune_needed(bytes: u64, count: usize, budget: u64, max_entries: usize, min_keep: usize) -> bool {
@@ -12017,6 +12038,44 @@ mod tests {
         images.on_route_change();
         assert!(!images.is_visible_url("u4"));
         assert_eq!(images.route_epoch.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reconcile_visible_scans_slots_only_when_the_visible_set_changes() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut images = Images::blank();
+        images.begin_view();
+        images.register_visible("card|u1", "u1");
+        images.slots.borrow_mut().insert("u1".into(), ImageSlot {
+            image: None, prev: None, used: 0, generation: 1, epoch: 0,
+            retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 1,
+        });
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 1, "a newly visible URL is checked once");
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 0, "nothing changed: no scan on the next poll");
+        // A newly shown URL without a slot is found, and keeps being looked for
+        // until its request can make a slot.
+        images.register_visible("card|u2", "u2");
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 2, "the new URL is checked beside the first");
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 2, "a visible URL that still has no slot is retried");
+        images.slots.borrow_mut().insert("u2".into(), ImageSlot {
+            image: None, prev: None, used: 0, generation: 1, epoch: 0,
+            retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 2,
+        });
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 2, "the retry scans once more");
+        VISIBLE_LOOKUPS.with(|c| c.set(0));
+        images.reconcile_visible(&app.handle());
+        assert_eq!(VISIBLE_LOOKUPS.with(|c| c.get()), 0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
