@@ -85,6 +85,7 @@ object Notices {
                     "typing" -> typing(app, if (text.isEmpty()) null else JSONObject(text))
                     "saving" -> DownloadService.saving(app, if (text.isEmpty()) null else JSONObject(text))
                     "saved" -> saved(app, JSONObject(text))
+                    "icon" -> AppIcon.offer(app, JSONObject(text))
                 }
             }.onFailure { Log.w(TAG, what, it) }
         }

@@ -1,5 +1,5 @@
 //! Playback outside the app's own screen: what plays, as the system's media controls show it (smtc.rs on Windows,
-//! PlayerService.kt on a phone), and what a film does when a phone leaves the app or is locked.
+//! PlayerService.kt on a phone, TvVoice.kt for Alexa on a Fire TV), and what a film does when a phone leaves the app or is locked.
 
 use crate::{Play, State};
 
@@ -119,13 +119,12 @@ mod phone {
         sync(s);
     }
 
-    /// Tells the phone's media controls what plays, when that isn't what they show already.
+    /// Tells the phone's media controls what plays, when that isn't what they show already. On a TV it is Alexa who is told,
+    /// and only what plays: there is no little window, and no picture to show.
     pub fn sync(s: &State) {
         let tv = crate::ui::on_tv() || crate::android::characteristics_tv();
         TV.store(tv, Release);
         CHOSEN.store(s.prefs.leaving, Release);
-        // A TV keeps what it has.
-        if tv { return; }
         *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.handle.clone());
         let now = Now::of(s);
         GOING.store(now.as_ref().is_some_and(|n| n.going), Release);
@@ -134,7 +133,7 @@ mod phone {
             if said.take().is_some() { crate::android::now_playing(""); }
             return;
         };
-        let shrinks = Leaving::of(s.prefs.leaving).shrinks(now.going);
+        let shrinks = !tv && Leaving::of(s.prefs.leaving).shrinks(now.going);
         let aspect = s.play.as_ref().and_then(Play::picture_aspect).unwrap_or(16.0 / 9.0);
         let line = line(&now, shrinks, aspect);
         // They count on by themselves: only a place they wouldn't have come to is news.
@@ -142,7 +141,7 @@ mod phone {
             let expected = old.now.at + if old.now.going { old.at.elapsed().as_secs_f64() * old.now.speed } else { 0.0 };
             (now.at - expected).abs() > if now.live { 15.0 } else { 2.0 } || (now.length - old.now.length).abs() > if now.live { 30.0 } else { 0.5 }
         });
-        let art = crate::devices::playing_art(s);
+        let art = if tv { None } else { crate::devices::playing_art(s) };
         let old_art = said.as_ref().map(|o| o.art.clone());
         if moved || said.as_ref().is_none_or(|old| old.line != line) {
             crate::android::now_playing(&format!("{line}\n{}\n{}", (now.at * 1000.0) as i64, (now.length * 1000.0) as i64));
@@ -208,6 +207,8 @@ mod phone {
     pub fn back(picture: bool) {
         PICTURE.store(picture, Release);
         AWAY.store(false, Release);
+        // Its session ended when the app was left, so it is told again from the start.
+        if TV.load(Acquire) { *SAID.lock().unwrap_or_else(|e| e.into_inner()) = None; }
     }
 
     /// Rune asks the app for nothing while it isn't drawn. This does what it would have: the place is noted, the other devices

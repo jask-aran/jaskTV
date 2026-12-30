@@ -2,6 +2,7 @@
 //! search, title pages, the player) drawn by Rune's GPU renderer, from the jaskTV server's /api. The same code runs
 //! natively on Windows and in the browser.
 
+mod app_icon;
 mod icons;
 mod model;
 mod nav_grid;
@@ -739,6 +740,12 @@ fn refusal(r: Result<serde_json::Value, String>, what: &str) -> Option<String> {
         Ok(v) => v["error"].as_str().map(|e| format!("{what} ({e})")),
         Err(e) => Some(format!("{what} ({e})")),
     }
+}
+
+/// Whether a link is the account server's `/open`, which only means "open jaskTV".
+fn just_opens(link: &str) -> bool {
+    let rest = link.split_once("://").map_or("", |(_, rest)| rest);
+    rest.split(['?', '#']).next().and_then(|r| r.split_once('/')).is_some_and(|(_, path)| path == "open")
 }
 
 /// The code in an invitation's link: one that a signed-in device shows for another to use.
@@ -3379,13 +3386,15 @@ impl State {
 
     /// Opens the pair link from an incoming URL (Android App Link or custom link): once the
     /// account status is known this lands on Settings → Account & devices with the code filled and checked,
-    /// the same screen as the in-app "Scan TV QR code" flow. Ignored for any foreign link.
+    /// the same screen as the in-app "Scan TV QR code" flow. `/open` opens the sign-in page unless it's signed in.
+    /// Ignored for any foreign link.
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
         if self.open_notice(trimmed, tx) { return; }
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
         // A code to approve, or one a signed-in device is showing for this one to use.
-        if !trimmed.contains("/pair") || !(trimmed.contains("c=") || trimmed.contains("#invite=")) { return; }
+        let pairs = trimmed.contains("/pair") && (trimmed.contains("c=") || trimmed.contains("#invite="));
+        if !pairs && !just_opens(trimmed) { return; }
         self.pending_open_url = Some(trimmed.to_string());
         if self.account.is_some() {
             self.consume_pending_open_url(tx);
@@ -3397,6 +3406,13 @@ impl State {
 
     fn consume_pending_open_url(&mut self, tx: &mut Tx) {
         let Some(url) = self.pending_open_url.take() else { return; };
+        if just_opens(&url) {
+            // Let in from the browser a moment ago, it may not have heard yet: `check_account` closes the page when it has.
+            if self.show_sign_in { self.account_at = -10.0; self.check_account(); }
+            else if !self.in_account() && self.play.is_none() { self.open_sign_in(); }
+            self.handle.wake();
+            return;
+        }
         self.mark_welcomed();
         self.show_sign_in = false;
         self.stop_qr_scan();
@@ -3578,6 +3594,7 @@ impl State {
         self.live = Default::default();
         (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
         self.watching.clear();
+        app_icon::tell(self);
         self.profiles.clear();
         let p = &mut self.prefs;
         p.pin.clear();
@@ -3648,6 +3665,7 @@ impl State {
         invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
         self.library = None;
         self.watching = vec![];
+        app_icon::tell(self);
         self.open.clear();
         self.live = Default::default();
         self.forget_reminders();
@@ -3834,9 +3852,8 @@ impl State {
         });
     }
 
-    /// The personal settings this device enrols into sync, as st records ("desktop." = this kind of
-    /// device, so they never fight a phone's or TV's). PIN and hidden categories use the app's keys
-    /// and hash, so they carry across kinds; the session unlock itself never enrols.
+    /// The settings every device of the account shares, as st records ("desktop." is only what they were first called:
+    /// phones and TVs use the same). The session's unlock of what is hidden never enrols.
     fn enrolled_map(&self) -> serde_json::Map<String, serde_json::Value> {
         prefs::enrolled_map(&self.prefs)
     }
@@ -4332,6 +4349,7 @@ impl State {
                 }
                 s.account = Some(a);
             }
+            if was_in_account && !s.in_account() { app_icon::forget(s); }
             // Another account's channels and server. With no account at all both work, so only a change clears them.
             if identity_changed {
                 s.server_request += 1;
@@ -4692,6 +4710,7 @@ impl State {
     fn library_came(&mut self, lib: Library) {
         self.watching = lib.watching.clone();
         self.library = Some(lib);
+        app_icon::tell(self);
         self.refresh_title_lookups();
         self.bump_listing_rev();
     }
@@ -5054,6 +5073,7 @@ impl State {
                     s.library_request += 1;
                     s.watching = rows.clone();
                     if let Some(lib) = &mut s.library { lib.watching = rows; }
+                    app_icon::tell(s);
                     s.bump_listing_rev();
                 }
                 Err(e) => {
@@ -10194,7 +10214,7 @@ pub(crate) fn launch() {
                 _ => format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0)),
             };
             // On a computer the arrows begin on the page instead (ui/shortcuts.rs).
-            if !s.welcome_shown() && !s.show_sign_in && !ui::desktop_layout() { tx.focus_when_shown(key, true); }
+            if !s.welcome_shown() && !s.show_sign_in && !s.search_open && !ui::desktop_layout() { tx.focus_when_shown(key, true); }
         })
     });
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -12504,6 +12524,43 @@ mod tests {
         assert_eq!(preload_order(None), [None, Some(0), Some(1)]);
         assert_eq!(preload_order(Some(0)), [Some(0), None, Some(1)]);
         assert_eq!(preload_order(Some(1)), [Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn an_emails_open_button_leads_to_signing_in_only_where_nobody_is() {
+        for link in ["https://a.b/open", "https://a.b/open?utm=1", "https://a.b/open#x"] { assert!(just_opens(link), "{link}"); }
+        for link in ["https://a.b/open/123456", "https://a.b/", "https://open", "https://a.b/panel/open", "https://a.b/opens", "open"] { assert!(!just_opens(link), "{link}"); }
+        let runtime = |welcomed, account: Option<&str>| {
+            let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+            let mut s = first_state(app.handle(), prefs::Prefs { welcomed, ..Default::default() }, None, true, true);
+            s.account = account.map(|a| Account { account: a.into(), ..Default::default() });
+            rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(true, 1.0))
+        };
+        let open = "https://a.b/open";
+        // Never set up, and signed out since.
+        for welcomed in [false, true] {
+            let mut rt = runtime(welcomed, Some("standalone"));
+            rt.update(|s, tx| { s.accept_open_url(open, tx); assert!(s.show_sign_in && s.pending_open_url.is_none()); });
+        }
+        let mut rt = runtime(true, Some("signed_in"));
+        rt.update(|s, tx| {
+            s.select(Dest::Library, tx);
+            s.accept_open_url(open, tx);
+            assert!(!s.show_sign_in && s.dest == Dest::Library, "it is only brought forward");
+        });
+        // Cold: it waits until the app knows whether it's in an account.
+        let mut rt = runtime(true, None);
+        rt.update(|s, tx| {
+            s.accept_open_url(open, tx);
+            assert!(!s.show_sign_in && s.pending_open_url.is_some());
+            s.account = Some(Account { account: "standalone".into(), ..Default::default() });
+            s.consume_pending_open_url(tx);
+            assert!(s.show_sign_in);
+            // A code from an email has no place here.
+            s.show_sign_in = false;
+            s.accept_open_url("https://a.b/open/123456", tx);
+            assert!(!s.show_sign_in && s.pending_open_url.is_none());
+        });
     }
 
     #[test]

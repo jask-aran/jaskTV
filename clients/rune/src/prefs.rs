@@ -135,49 +135,20 @@ pub fn pin_hash(pin: &str) -> String {
     Sha256::digest(format!("opentv-pin::{pin}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The preference keys shared through core's `/api/settings` (`st` records). Glass is not one: how
-/// much a screen can blur is that device's own business, so it lives in this device's file only.
-pub const ENROLLED_KEYS: [&str; 6] = [
-    "desktop.uiScale",
+/// The preference keys shared through core's `/api/settings` (`st` records). Glass, Interface size and Picture quality
+/// aren't among them: they suit one screen and its connection, so they live in this device's file only. An account may
+/// still hold the last two ("desktop.uiScale", "desktop.sourceHeight"): older apps read them, this one leaves them alone.
+pub const ENROLLED_KEYS: [&str; 4] = [
     "desktop.subtitles",
-    "desktop.sourceHeight",
     "desktop.audioLanguage",
     "pinHash",
     "hiddenCategories",
 ];
 
-/// Shared `desktop.uiScale` strings (`auto`, `1.0`, `1.15`, ...). Compared numerically when
-/// reading, so `1` from an older Rune build equals `1.0` and is not rewritten unnecessarily.
-pub fn enrolled_scale_value(size: u32) -> String {
-    match size {
-        0 => "auto".into(),
-        100 => "1.0".into(),
-        115 => "1.15".into(),
-        130 => "1.3".into(),
-        150 => "1.5".into(),
-        other => {
-            let value = other as f64 / 100.0;
-            format!("{value}")
-        }
-    }
-}
-
-pub fn enrolled_scale_pref(raw: &str) -> Option<u32> {
-    let raw = raw.trim();
-    if raw.eq_ignore_ascii_case("auto") { return Some(0); }
-    let value = raw.parse::<f64>().ok()?;
-    if !value.is_finite() || value <= 0.0 { return None; }
-    let percent = (value * 100.0).round();
-    if !(1.0..=1000.0).contains(&percent) { return None; }
-    Some(percent as u32)
-}
-
 /// This device's enrolled settings, in the canonical shared vocabulary.
 pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
     let mut m = JsonMap::new();
-    m.insert("desktop.uiScale".into(), JsonValue::String(enrolled_scale_value(p.size)));
     m.insert("desktop.subtitles".into(), serde_json::json!(p.subtitles));
-    m.insert("desktop.sourceHeight".into(), serde_json::json!(p.source_height));
     m.insert("desktop.audioLanguage".into(), serde_json::json!(p.audio_language));
     m.insert("pinHash".into(), if p.pin.is_empty() { JsonValue::Null } else { JsonValue::String(p.pin.clone()) });
     m.insert("hiddenCategories".into(), serde_json::json!(p.hidden));
@@ -188,9 +159,7 @@ pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
 /// unnecessary writes and to recognize when core has caught up with a local change.
 pub fn enrolled_value_matches(key: &str, p: &Prefs, remote: &JsonValue) -> bool {
     match key {
-        "desktop.uiScale" => remote.as_str().and_then(enrolled_scale_pref) == Some(p.size),
         "desktop.subtitles" => remote.as_u64() == Some(p.subtitles as u64),
-        "desktop.sourceHeight" => remote.as_u64() == Some(p.source_height as u64),
         "desktop.audioLanguage" => remote.as_u64() == Some(p.audio_language as u64),
         "pinHash" => match remote {
             JsonValue::Null => p.pin.is_empty(),
@@ -214,18 +183,10 @@ pub fn enrolled_matches_default(key: &str, p: &Prefs) -> bool {
 
 fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
     match key {
-        "desktop.uiScale" => {
-            let Some(size) = remote.as_str().and_then(enrolled_scale_pref) else { return false };
-            if size != p.size { p.size = size; true } else { false }
-        }
         "desktop.subtitles" => {
             let Some(n) = remote.as_u64() else { return false };
             let n = n.min(2) as u8;
             if n != p.subtitles { p.subtitles = n; true } else { false }
-        }
-        "desktop.sourceHeight" => {
-            let Some(n) = remote.as_u64().and_then(|n| u32::try_from(n).ok()) else { return false };
-            if n != p.source_height { p.source_height = n; true } else { false }
         }
         "desktop.audioLanguage" => {
             let Some(n) = remote.as_u64() else { return false };
@@ -252,9 +213,7 @@ fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
 /// Applies a core deletion/removal (an omitted or null shared key) to its default/unset value.
 fn apply_enrolled_default(p: &mut Prefs, key: &str) -> bool {
     match key {
-        "desktop.uiScale" => if p.size != 0 { p.size = 0; true } else { false },
         "desktop.subtitles" => if p.subtitles != 0 { p.subtitles = 0; true } else { false },
-        "desktop.sourceHeight" => if p.source_height != 0 { p.source_height = 0; true } else { false },
         "desktop.audioLanguage" => if p.audio_language != 0 { p.audio_language = 0; true } else { false },
         "pinHash" => if !p.pin.is_empty() { p.pin.clear(); true } else { false },
         "hiddenCategories" => if !p.hidden.is_empty() { p.hidden.clear(); true } else { false },
@@ -634,18 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn enrolled_scale_uses_shared_vocabulary() {
-        assert_eq!(enrolled_scale_value(100), "1.0");
-        assert_eq!(enrolled_scale_value(130), "1.3");
-        assert_eq!(enrolled_scale_value(0), "auto");
-        assert_eq!(enrolled_scale_pref("1"), Some(100));
-        assert_eq!(enrolled_scale_pref("1.15"), Some(115));
-        assert_eq!(enrolled_scale_pref("auto"), Some(0));
-        let default = Prefs::default();
-        assert!(enrolled_value_matches("desktop.uiScale", &default, &serde_json::json!("auto")));
-    }
-
-    #[test]
     fn dirty_change_clears_only_on_actual_echo_and_diff_retries_until_then() {
         let mut p = Prefs { subtitles: 0, ..Default::default() };
         let mut dirty = BTreeSet::new();
@@ -675,13 +622,21 @@ mod tests {
     }
 
     #[test]
-    fn glass_stays_on_this_device() {
-        let mut p = Prefs { glass: 1, ..Default::default() };
-        assert!(!enrolled_map(&p).contains_key("desktop.glass"));
+    fn glass_size_and_picture_quality_stay_on_this_device() {
+        const OWN: [&str; 3] = ["desktop.glass", "desktop.uiScale", "desktop.sourceHeight"];
+        let mut p = Prefs { glass: 1, size: 130, source_height: 720, ..Default::default() };
+        let before = p.clone();
+        let (mut dirty, mut cache) = (BTreeSet::new(), None);
+        // An account that still holds another device's.
         let mut values = JsonMap::new();
-        values.insert("desktop.glass".into(), serde_json::json!("solid"));
-        assert!(!apply_enrolled_response(&mut p, &mut BTreeSet::new(), &mut None, &values));
-        assert_eq!(p.glass, 1, "an account still holding the old synced value must not change it");
+        for (key, v) in OWN.into_iter().zip([serde_json::json!("solid"), serde_json::json!("1.5"), serde_json::json!(2160)]) { values.insert(key.into(), v); }
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &values));
+        // And one where they were removed since.
+        assert!(!apply_enrolled_response(&mut p, &mut dirty, &mut cache, &JsonMap::new()));
+        assert_eq!(p, before);
+        // Nor does this device's go to the account, or take the account's away.
+        for key in OWN { dirty.insert(key.to_string()); }
+        assert!(enrolled_diff(&p, &values, &dirty, true).is_empty() && enrolled_diff(&p, &JsonMap::new(), &dirty, true).is_empty());
     }
 
     #[test]

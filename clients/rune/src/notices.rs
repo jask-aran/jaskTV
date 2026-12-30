@@ -146,13 +146,23 @@ impl State {
         if more { tell("ask", String::new()); }
     }
 
-    /// The page a tapped notification is about. False when the link isn't one of ours.
+    /// The page a tapped notification is about, or one of the icon's (app_icon.rs). False when the link isn't one of ours.
     pub(crate) fn open_notice(&mut self, url: &str, tx: &mut Tx) -> bool {
         let Some(page) = url.strip_prefix("jasktv://open/") else { return false };
         let parts: Vec<String> = page.split('/').map(plain).collect();
         let at = |n: usize| parts.get(n).map_or("", String::as_str);
-        // It would be behind the player. The film keeps its place.
-        if self.play.is_some() && at(0) != "type" { self.stop(tx); }
+        // These come over whatever is there.
+        let over = matches!(at(0), "type" | "remote");
+        // Nothing is set up yet, so its page would be empty: the first page stays.
+        if !over && self.welcome_shown() { return true; }
+        self.show_sign_in = false;
+        if !over {
+            // It would be behind the player. The film keeps its place.
+            if self.play.is_some() { self.stop(tx); }
+            (self.account_open, self.downloads_open, self.menu) = (false, false, None);
+            #[cfg(linked)]
+            crate::devices::close(self);
+        }
         match at(0) {
             "game" if !at(1).is_empty() => {
                 self.select(Dest::Live, tx);
@@ -167,8 +177,20 @@ impl State {
             kind @ ("show" | "movie") => if let Some(id) = at(1).parse().ok().filter(|id| *id > 0) {
                 self.open_card(Card { key: format!("{kind}:{id}"), title: at(2).to_string(), tmdb: Some(id), show: kind == "show", ..Default::default() }, tx);
             },
+            kind @ ("mine-show" | "mine-movie") if !at(1).is_empty() => {
+                self.open_card(Card { key: at(1).to_string(), title: at(2).to_string(), show: kind == "mine-show", mine: true, ..Default::default() }, tx);
+            }
+            "live" => self.select(Dest::Live, tx),
+            // From outside the app it looks through everything, whichever page it is over.
+            "search" => {
+                self.begin_search();
+                self.search_scope = 0;
+                tx.focus_when_shown("search", true);
+            }
             #[cfg(linked)]
             "type" => crate::devices::type_for(self, at(1), tx),
+            #[cfg(linked)]
+            "remote" => crate::devices::remote_for_tv(self),
             "library" => self.select(Dest::Library, tx),
             _ => self.select(Dest::Home, tx),
         }
