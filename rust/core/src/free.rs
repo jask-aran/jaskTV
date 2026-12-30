@@ -48,6 +48,8 @@ pub struct Film {
     pub id: String,
     pub title: String,
     pub year: i64,
+    /// 0 in the file for one TMDB doesn't have: it's given a made-up number, the same each time.
+    #[serde(default)]
     pub tmdb: i64,
     pub about: String,
     pub url: String,
@@ -70,7 +72,17 @@ pub fn channels() -> &'static [Channel] {
 
 pub fn films() -> &'static [Film] {
     static ALL: OnceLock<Vec<Film>> = OnceLock::new();
-    ALL.get_or_init(|| serde_json::from_str(include_str!("free/films.json")).unwrap_or_default())
+    ALL.get_or_init(|| {
+        let mut all: Vec<Film> = serde_json::from_str(include_str!("free/films.json")).unwrap_or_default();
+        for f in all.iter_mut().filter(|f| f.tmdb == 0) { f.tmdb = made_up(&f.id); }
+        all
+    })
+}
+
+fn made_up(id: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let sum = Sha256::digest(format!("free|{id}").as_bytes());
+    crate::api::MADE_UP + (u64::from_be_bytes(sum[..8].try_into().unwrap()) % (1 << 40)) as i64
 }
 
 pub fn film(tmdb: i64) -> Option<&'static Film> { films().iter().find(|f| f.tmdb == tmdb) }
@@ -102,9 +114,104 @@ pub fn ours(url: &str) -> bool { url == ADDRESS }
 
 /// The channels as a playlist's streams and categories (`Provider::fetch_m3u`).
 pub fn lists() -> (Vec<Value>, Vec<Value>) {
-    let streams = channels().iter().map(|c| json!({ "stream_id": c.id, "name": c.name, "category_id": c.group, "stream_icon": c.logo, "epg_channel_id": "", "url": c.url })).collect();
+    let streams = channels().iter().map(|c| json!({ "stream_id": c.id, "name": c.name, "category_id": c.group, "stream_icon": c.logo, "epg_channel_id": if c.url == NASA { c.id.as_str() } else { "" }, "url": c.url })).collect();
     let groups: std::collections::BTreeSet<&str> = channels().iter().map(|c| c.group.as_str()).collect();
     (streams, groups.into_iter().map(|g| json!({ "category_id": g, "category_name": g })).collect())
+}
+
+/// NASA has no channel that is always on: each event has its own address, in this list. It is the NASA channel's address
+/// in free/channels.json, and [`playing`] turns it into the event's.
+const NASA: &str = "https://plus.nasa.gov/wp-json/wp/v2/scheduled_video?per_page=20";
+
+/// One of NASA's events, in seconds since 1970.
+#[derive(Clone, Debug, PartialEq)]
+struct Event { title: String, about: String, url: String, start: i64, end: i64 }
+
+/// The events in NASA's answer, the first to start first. One without a time or an address isn't on yet.
+fn events(answer: &Value) -> Vec<Event> {
+    let time = |v: &Value| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|t| *t > 0);
+    let plain = |v: &Value| {
+        let mut out = String::new();
+        let mut tag = false;
+        for c in v.as_str().unwrap_or("").chars() {
+            match c { '<' => tag = true, '>' if tag => tag = false, _ if !tag => out.push(c), _ => {} }
+        }
+        let out = out.trim();
+        quick_xml::escape::unescape(out).map(|t| t.into_owned()).unwrap_or_else(|_| out.to_string())
+    };
+    let mut all: Vec<Event> = answer.as_array().into_iter().flatten().filter_map(|e| {
+        let (m, title) = (&e["meta"], plain(&e["title"]["rendered"]));
+        let (start, end) = (time(&m["first_aired_date"])?, time(&m["end_aired_date"])?);
+        let url = m["video-url"].as_str().filter(|u| u.starts_with("https://"))?.to_string();
+        (end > start && !title.is_empty()).then(|| Event { title, about: plain(&e["content"]["rendered"]), url, start, end })
+    }).collect();
+    all.sort_by_key(|e| e.start);
+    all
+}
+
+/// The event to show: the last to have started, on now or shown again until the next one.
+fn showing(all: &[Event], now: i64) -> Option<&Event> { all.iter().rev().find(|e| e.start <= now) }
+
+/// NASA's events, asked for at most every five minutes, and after a failure at most every half.
+fn nasa() -> Result<Vec<Event>, String> {
+    type Held = Option<(std::time::Instant, Result<Vec<Event>, String>)>;
+    static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new(None);
+    let mut held = HELD.lock().unwrap();
+    if let Some((at, said)) = held.as_ref() {
+        if at.elapsed().as_secs() < if said.is_ok() { 300 } else { 30 } { return said.clone(); }
+    }
+    let agent = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(4)).timeout(std::time::Duration::from_secs(8)).user_agent("jaskTV").build();
+    let said = agent.get(NASA).call().map_err(|_| "NASA's schedule can't be reached".to_string())
+        .and_then(|r| r.into_json::<Value>().map_err(|_| "NASA's schedule can't be read".to_string()))
+        .map(|v| events(&v));
+    *held = Some((std::time::Instant::now(), said.clone()));
+    said
+}
+
+/// Where a channel plays from now, given its address in the list. Without an answer from NASA it is left as it was,
+/// which plays nothing.
+pub fn playing(url: String) -> String {
+    if url != NASA { return url; }
+    let now = crate::link::now_ms() / 1000;
+    nasa().ok().and_then(|all| showing(&all, now).map(|e| e.url.clone())).unwrap_or(url)
+}
+
+/// The free channels' guide, as XMLTV: NASA's events, and between them what is shown again.
+pub fn guide() -> Result<String, String> {
+    let id = channels().iter().find(|c| c.url == NASA).map(|c| c.id.as_str()).unwrap_or_default();
+    Ok(guide_of(id, &nasa()?, crate::link::now_ms() / 1000))
+}
+
+fn guide_of(id: &str, all: &[Event], now: i64) -> String {
+    use quick_xml::escape::escape;
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv>\n");
+    let mut put = |from: i64, to: i64, title: &str, about: &str| if to > from {
+        out += &format!("<programme start=\"{}\" stop=\"{}\" channel=\"{}\"><title>{}</title><desc>{}</desc></programme>\n",
+            stamp(from), stamp(to), escape(id), escape(title), escape(about));
+    };
+    for (n, e) in all.iter().enumerate() {
+        // The next one's start ends this one, as it does in `showing`.
+        let next = all.get(n + 1).map_or(i64::MAX, |x| x.start);
+        put(e.start, e.end.min(next), &e.title, &e.about);
+        // Up to three days ahead: the guide is made again long before.
+        if e.start <= now { put(e.end, next.min(now + 3 * 86_400), &format!("Replay: {}", e.title), &e.about); }
+    }
+    out + "</tv>\n"
+}
+
+/// XMLTV's way to write a time.
+fn stamp(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}{:02}{:02}{:02} +0000", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
 fn picture(path: &str, size: &str) -> Value {
@@ -155,6 +262,36 @@ mod tests {
         for f in films() { said(&f.id, &f.words, &f.evidence, &f.checked, &f.url); assert!(f.tmdb > 0 && f.seconds > 0 && !f.licence.is_empty() && !f.licence.contains("NC"), "{}", f.id); }
         assert_eq!(channels().iter().map(|c| &c.id).collect::<HashSet<_>>().len(), channels().len());
         assert_eq!(films().iter().map(|f| f.tmdb).collect::<HashSet<_>>().len(), films().len());
+    }
+
+    #[test]
+    fn a_film_tmdb_does_not_have_gets_a_number_of_its_own() {
+        for f in films().iter().filter(|f| f.id.starts_with("nasa-")) {
+            assert!(f.tmdb >= crate::api::MADE_UP && f.tmdb < 1 << 53, "{}", f.id);
+            assert_eq!(details(f.tmdb).unwrap()["title"], json!(f.title));
+        }
+    }
+
+    #[test]
+    fn nasas_events_are_on_when_they_are_on_and_shown_again_after() {
+        let one = |title: &str, start: Value, end: Value, url: &str| json!({ "title": { "rendered": title }, "content": { "rendered": "<p>Two walk &amp; work.</p>\n" },
+            "meta": { "first_aired_date": start, "end_aired_date": end, "video-url": url } });
+        let all = events(&json!([
+            one("Launch &#8217;27", json!("1798700000"), json!("1798703600"), "https://a/launch.m3u8"),
+            one("Spacewalk", json!(1798542000), json!(1798570920), "https://a/walk.m3u8"),
+            one("No address yet", json!("1798800000"), json!("1798803600"), ""),
+        ]));
+        assert_eq!(all.iter().map(|e| (e.title.as_str(), e.about.as_str())).collect::<Vec<_>>(), [("Spacewalk", "Two walk & work."), ("Launch \u{2019}27", "Two walk & work.")]);
+        let at = |now| showing(&all, now).map(|e| e.url.as_str());
+        assert_eq!([at(1798541999), at(1798542000), at(1798699999), at(1798700000)], [None, Some("https://a/walk.m3u8"), Some("https://a/walk.m3u8"), Some("https://a/launch.m3u8")]);
+
+        assert_eq!(stamp(1798542000), "20261229110000 +0000");
+        assert_eq!(crate::guides::xmltv_ms(&stamp(1798542000)), Some(1798542000 * 1000));
+        let guide = guide_of("nasa", &all, 1798600000);
+        assert_eq!(guide.matches("<programme ").count(), 3, "{guide}");
+        assert!(guide.contains("start=\"20261229190200 +0000\" stop=\"20261231065320 +0000\" channel=\"nasa\"><title>Replay: Spacewalk</title>"), "{guide}");
+        assert!(!guide.contains("Replay: Launch") && guide.contains("walk &amp; work"), "{guide}");
+        assert_eq!(playing("https://a/other.m3u8".into()), "https://a/other.m3u8");
     }
 
     #[test]

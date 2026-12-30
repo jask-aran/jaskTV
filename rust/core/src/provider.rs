@@ -51,8 +51,8 @@ fn all_actions() -> impl Iterator<Item = &'static str> {
 /// The lists each playlist kind keeps: Xtream everything; M3U and Stalker live only (as in the app,
 /// whose VOD sync is Xtream-only), M3U with its declared guide if it has one.
 fn actions_for(p: &Playlist) -> Vec<&'static str> {
-    // Core's own, which has no guide to fetch.
-    if crate::free::ours(&p.url) { return LIVE.to_vec(); }
+    // Core's own, whose guide it makes itself.
+    if crate::free::ours(&p.url) { return vec![LIVE[0], LIVE[1], GUIDE]; }
     match p.kind.as_str() {
         "M3U" => vec!["get_live_categories", "get_live_streams", GUIDE],
         "STALKER" => vec!["get_live_categories", "get_live_streams"],
@@ -1354,6 +1354,14 @@ impl Provider {
         previous_bytes: u64,
         provider_allowed: &mut Option<bool>,
     ) -> Result<(u64, usize, bool), String> {
+        if action == GUIDE && crate::free::ours(&p.url) {
+            let text = crate::free::guide()?;
+            let _ = std::fs::create_dir_all(dir);
+            let tmp = dir.join(format!("{action}.part"));
+            std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+            let (len, hex) = (text.len() as u64, sha256_hex(text.as_bytes()));
+            return install_tmp(dir, action, &tmp, len, &hex).map(|changed| (len, 0, changed)).map_err(|e| e.to_string());
+        }
         let url = if action == GUIDE && p.kind == "M3U" {
             // An M3U playlist's own EPG address: the synced epgUrl, else the url-tvg its last fetch declared.
             let declared = if !p.epg_url.trim().is_empty() {
