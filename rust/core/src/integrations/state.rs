@@ -146,6 +146,17 @@ fn wp_key(play: &Play) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SETTING_KEYS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_setting_keys_read() { SETTING_KEYS_READ.with(|c| c.set(0)); }
+
+#[cfg(test)]
+fn setting_keys_read() -> usize { SETTING_KEYS_READ.with(|c| c.get()) }
+
 impl Store for LinkStore {
     fn setting(&self, key: &str) -> Option<Value> {
         self.link.synced(|s| s.settings.get(key).cloned())
@@ -153,7 +164,14 @@ impl Store for LinkStore {
 
     fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)> {
         self.link.synced(|s| {
-            s.settings.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+            let mut out = Vec::new();
+            for (k, v) in s.settings.range(prefix.to_string()..) {
+                #[cfg(test)]
+                SETTING_KEYS_READ.with(|c| c.set(c.get() + 1));
+                if !k.starts_with(prefix) { break; }
+                out.push((k.clone(), v.clone()));
+            }
+            out
         })
     }
 
@@ -2113,6 +2131,40 @@ mod tests {
         assert!(pushes[0].contains(&Play { tmdb: 9, show: true, season: Some(1), episode: Some(2), at_ms: 800 }), "cached media-server catalogue resolves own keys");
         assert!(pushes[0].contains(&film(43, 900)), "owned media.json resolves own keys");
         drop(pushes);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loading_sync_state_reads_only_the_profiles_setting_keys() {
+        let base = std::env::temp_dir().join(format!("jasktv-state-prefix-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let link = Link::load(base.join("state.json"), "", 0, "full", Vec::new());
+        let pp = pending_prefix(Service::Trakt, "main");
+        let sp = sent_prefix(Service::Trakt, "main");
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for i in 0..300u32 {
+            rows.push((format!("a-unrelated-{i:04}"), json!({ "text": "kept" })));
+        }
+        for i in 0..200u32 {
+            let p = Pending::of(&film(1 + i as i64, 100), false, false);
+            rows.push((format!("{pp}{}", pending_record_key(&p)), serde_json::to_value(&p).unwrap()));
+        }
+        for i in 0..400u32 {
+            rows.push((format!("{sp}movie:{}|100", 1 + i), json!(true)));
+        }
+        for i in 0..300u32 {
+            rows.push((format!("zz-unrelated-{i:04}"), json!({ "text": "kept" })));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        let store = LinkStore::from_link(link);
+        reset_setting_keys_read();
+        let state = read_state(&store, Service::Trakt, "main");
+        let read = setting_keys_read();
+        assert_eq!(state.pending.len(), 200);
+        assert_eq!(state.sent.len(), 400);
+        assert!(read <= 602, "loading one profile's sync state looked at {read} setting keys, not just its own");
+        assert!(read >= 600, "the profile's setting keys were read through the range");
         let _ = std::fs::remove_dir_all(&base);
     }
 
