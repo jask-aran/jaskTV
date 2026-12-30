@@ -124,6 +124,13 @@ impl WhatsOn {
         Some(self.channels.read().unwrap())
     }
 
+    /// Whether a playlist's channels are still to come or to be sorted, which this then starts: none is no answer yet.
+    pub(super) fn sorting(&self, core: &Core) -> bool {
+        let behind = self.slots.load(Ordering::Acquire) != core.provider.slots_version();
+        if behind { self.ask(); }
+        behind || core.provider.live_lists_due()
+    }
+
     /// Goes up when the channels are sorted again.
     pub(super) fn made(&self) -> u64 {
         self.made.load(Ordering::Acquire)
@@ -245,7 +252,8 @@ impl WhatsOn {
         if self.find_photos(work) {
             self.answer_with(core, work);
         }
-        if self.catalogue_old() {
+        // Which real channel a playlist's is: with no playlist there is nothing to tell apart.
+        if self.catalogue_old() && core.api.live.any(core) {
             self.fetch_catalogue(&mut work.failed);
             if first {
                 self.answer_with(core, work);
@@ -255,7 +263,7 @@ impl WhatsOn {
 
     fn answer_with(&self, core: &Core, work: &mut Work) {
         let choices = choices(core);
-        self.slots.store(core.provider.slots_version(), Ordering::Release);
+        let slots = core.provider.slots_version();
         let (stations, guide_loading) = core.api.live.stations(core);
         let marks: HashMap<String, Value> = core.link.synced(|s| {
             let marks = s.shared.iter().filter(|((kind, _), _)| kind == "cm");
@@ -317,6 +325,8 @@ impl WhatsOn {
         // A guide still being read makes this answer a part of one: look again on the next ask.
         let at = if guide_loading { Instant::now().checked_sub(FRESH) } else { None };
         *self.answer.lock().unwrap() = Some((at.unwrap_or_else(Instant::now), choices, Arc::new(v)));
+        // Only now: until then the channels are still being sorted.
+        self.slots.store(slots, Ordering::Release);
     }
 
     // ---- Schedules -----------------------------------------------------------------------------------------------

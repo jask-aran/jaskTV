@@ -947,6 +947,7 @@ impl Api {
             // Only what changed is taken over, so this is mostly a look. While video plays through this process the look
             // waits: the catalogue there is does until it's over.
             let playing = core.link.in_app() && self.index().is_some() && crate::skips::playback_wanted();
+            let seen = core.provider.vod_version();
             if !playing {
                 self.build_whole(&core);
             }
@@ -964,7 +965,11 @@ impl Api {
                 core.matcher.with_db(catalogue::shrink);
                 crate::give_back_memory();
             }
-            std::thread::sleep(Duration::from_secs(10));
+            // Films that have just come are what someone waits for: a first playlist's most of all.
+            for _ in 0..20 {
+                if core.provider.vod_version() != seen { break; }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     }
 
