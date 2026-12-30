@@ -92,6 +92,8 @@ pub(crate) fn local_presence() -> Value {
 
 pub struct LanPeer {
     link: Arc<Link>,
+    /// The core around this link, once it exists, for what only core knows (the recorder state in presence).
+    core: OnceLock<std::sync::Weak<crate::Core>>,
     matcher: Arc<Matcher>,
     unproven: AtomicUsize,
     rtt: Mutex<HashMap<String, i64>>,
@@ -207,9 +209,15 @@ impl Copies {
 }
 
 impl LanPeer {
+    /// Remembers the core this link belongs to; without it a frame still goes without its recorder state.
+    pub(crate) fn hold(&self, core: &Arc<crate::Core>) {
+        let _ = self.core.set(Arc::downgrade(core));
+    }
+
     pub fn new(link: Arc<Link>, matcher: Arc<Matcher>, http_base: Option<String>) -> Arc<Self> {
         let lan = Arc::new(LanPeer {
             link,
+            core: OnceLock::new(),
             matcher,
             unproven: AtomicUsize::new(0),
             rtt: Mutex::default(),
@@ -1070,8 +1078,13 @@ impl LanPeer {
         if self.link.serves() {
             f["server"] = json!(true);
         }
-        if self.link.in_app() {
-            let mut p = LOCAL.lock().unwrap().clone();
+        let recorder = self.core.get().and_then(|w| w.upgrade()).map(|c| crate::recordings::run::recorder_fields(&c));
+        if self.link.in_app() || recorder.is_some() {
+            let mut p = if self.link.in_app() {
+                LOCAL.lock().unwrap().clone()
+            } else {
+                Value::Null
+            };
             if !p.is_object() {
                 p = json!({ "at": t });
             }
@@ -1083,8 +1096,13 @@ impl LanPeer {
             if p["at"].is_null() {
                 p["at"] = json!(t);
             }
+            if let Some(r) = recorder.and_then(|r| r.as_object().cloned()) {
+                for (k, v) in r { p[k] = v; }
+            }
             f["presence"] = p;
-            f["offer"] = json!(crate::home::offer());
+            if self.link.in_app() {
+                f["offer"] = json!(crate::home::offer());
+            }
         }
         f
     }
@@ -1325,6 +1343,7 @@ mod tell_tests {
         writers.insert("tv-1".to_string(), (Arc::new(Mutex::new(writer)), "srv".to_string()));
         let lan = LanPeer {
             link: link.clone(),
+            core: OnceLock::new(),
             matcher,
             unproven: AtomicUsize::new(0),
             rtt: Mutex::new(HashMap::new()),

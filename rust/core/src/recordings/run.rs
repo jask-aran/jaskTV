@@ -1948,6 +1948,28 @@ fn kind_of(core: &crate::Core) -> Device {
     Device::of_kind(core.link.device_kind())
 }
 
+/// This device as the recorder sees it: its room and whether a TV has a folder chosen.
+fn local_recorder(core: &crate::Core) -> Recorder {
+    let folder = folder_of(core);
+    let free = crate::library::free_bytes_kept(&folder).unwrap_or(0);
+    let kind = kind_of(core);
+    let folder_ok = kind != Device::Tv || core.library.is_some();
+    Recorder { id: me_of(core), kind, able: true, main: false, free, folder: folder_ok }
+}
+
+/// What this device tells the others about its recorder, for the recording roster in the app.
+pub(crate) fn recorder_fields(core: &crate::Core) -> Value {
+    let rec = local_recorder(core);
+    let place = if !rec.folder {
+        "No folder chosen"
+    } else if core.library.is_some() {
+        "Library folder"
+    } else {
+        "Recordings folder"
+    };
+    json!({ "canRecord": rec.able && rec.folder, "able": rec.able, "folder": rec.folder, "place": place, "free": rec.free })
+}
+
 /// Turns the account's `rec` records into inputs: fleet, rules and jobs first so their runs exist before
 /// facts about them (done, lease, heartbeat, part, acts) are applied. Empty rule/job lists are always sent so a
 /// removed rule or job is cleared from the coordinator instead of lingering.
@@ -2158,11 +2180,7 @@ impl Machine {
     fn active_folder(&self) -> PathBuf { folder_of(&self.core) }
 
     fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut Option<Vec<(String, Value)>>) {
-        let folder = folder_of(&self.core);
-        let free = crate::library::free_bytes_kept(&folder).unwrap_or(0);
-        let kind = kind_of(&self.core);
-        let folder_ok = kind != Device::Tv || self.core.library.is_some();
-        let recorder = Recorder { id: self.me.clone(), kind, able: true, main: false, free, folder: folder_ok };
+        let recorder = local_recorder(&self.core);
         record_inputs_for(&self.core.link, &self.me, recorder, &mut self.seen_acts, &mut self.seen_done, last, inputs);
     }
 

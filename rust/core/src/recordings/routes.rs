@@ -430,15 +430,14 @@ fn snapshot(core: &Core, now: i64) -> Value {
         .collect();
     let me = me_of(core);
     let kind = crate::recordings::Device::of_kind(core.link.device_kind()).kind_name();
-    let free = core.library.as_ref().map(|l| l.free()).unwrap_or(0);
-    let place = if core.library.is_some() { "Library folder" } else { "Recordings folder" };
+    let mine = crate::recordings::run::recorder_fields(core);
     let mut devices = vec![json!({
         "id": me,
         "name": core.link.name(),
         "kind": kind,
-        "canRecord": true,
-        "place": place,
-        "free": free,
+        "canRecord": mine["canRecord"],
+        "place": mine["place"],
+        "free": mine["free"],
         "main": fleet.main.is_empty() || fleet.main == me,
     })];
     let mut seen = BTreeSet::from([me.clone()]);
@@ -447,12 +446,14 @@ fn snapshot(core: &Core, now: i64) -> Value {
         if id.is_empty() || !seen.insert(id.to_string()) { continue; }
         let kind = crate::recordings::Device::of_kind(d["kind"].as_str().unwrap_or("")).kind_name();
         let p = &d["presence"];
-        let place = p["place"].as_str().filter(|s| !s.is_empty()).unwrap_or(if kind == "tv" { "No folder chosen" } else { "Recordings folder" });
+        let able = p["canRecord"].as_bool().or_else(|| p["able"].as_bool().map(|a| a && p["folder"].as_bool().unwrap_or(true)));
+        let place = p["place"].as_str().filter(|s| !s.is_empty()).or_else(|| p["folder"].as_bool().map(|f| if f { "Recordings folder" } else { "No folder chosen" }))
+            .unwrap_or(if kind == "tv" { "No folder chosen" } else { "Recordings folder" });
         devices.push(json!({
             "id": id,
             "name": d["name"].as_str().unwrap_or(""),
             "kind": kind,
-            "canRecord": p["canRecord"].as_bool().unwrap_or(kind != "tv"),
+            "canRecord": able.unwrap_or(kind != "tv"),
             "place": place,
             "free": p["free"].as_u64().unwrap_or(0),
             "main": fleet.main.as_str() == id,
@@ -1227,12 +1228,16 @@ mod tests {
     }
 
     fn core_at(dir: &Path, signed: bool, shared: Vec<Value>, playlists: Option<Value>) -> Arc<Core> {
+        core_at_id(dir, signed, "device-1", shared, playlists)
+    }
+
+    fn core_at_id(dir: &Path, signed: bool, device_id: &str, shared: Vec<Value>, playlists: Option<Value>) -> Arc<Core> {
         if signed {
             let saved = json!({
                 "access_secret": "test-secret",
                 "server": ACCOUNT,
                 "token": "jt1.test.token",
-                "device_id": "device-1",
+                "device_id": device_id,
                 "email": "tv@example.invalid",
                 "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
                 "record_rev": 0,
@@ -1258,7 +1263,7 @@ mod tests {
         let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
         let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
         let search = crate::search::Search::new(crate::Config::default(), services.clone());
-        Arc::new(crate::Core {
+        let core = Arc::new(crate::Core {
             account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
             shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
             services, lan, tv: Default::default(), images,
@@ -1267,7 +1272,9 @@ mod tests {
             library: Some(Arc::new(crate::library::Library::new(dir.join("library")))),
             media: Some(Arc::new(crate::media::Media::new(&dir.join("media")))),
             api: crate::api::Api::new(dir.join("cache/api")),
-        })
+        });
+        core.api.hold(&core);
+        core
     }
 
     fn call(core: &Arc<Core>, parts: &[&str], q: &Query, body: Option<&str>) -> (u16, Value) {
@@ -1343,20 +1350,86 @@ mod tests {
     #[test]
     fn the_snapshot_lists_a_home_server_as_a_recording_device() {
         let dir = temp("server");
+        let server_dir = temp("server-core");
         let shared = vec![json!(["rec", "fleet", { "main": "server-1", "order": ["server-1", "device-1"], "lowBytes": 0 }])];
         let core = core_at(&dir, true, shared, None);
+        let server = core_at_id(&server_dir, true, "server-1", vec![], None);
+        let frame = server.lan.state("server-1");
+        let p = &frame["presence"];
+        let free = crate::library::free_bytes_kept(&server.library.as_ref().unwrap().folder()).unwrap_or(0);
+        assert_eq!(p["device"].as_str(), Some("server-1"), "a headless server still says who it is");
+        assert_eq!(p["deviceKind"].as_str(), Some("core"));
+        assert_eq!(p["place"].as_str(), Some("Library folder"));
+        assert_eq!(p["canRecord"].as_bool(), Some(true));
+        assert_eq!(p["free"].as_u64(), Some(free));
+        assert!(free > 0, "the test folder's disk has room");
         core.lan.test_set_devices(vec![
             json!({ "id": "device-1", "name": "This PC", "kind": "desktop", "lastSeen": 1 }),
             json!({ "id": "server-1", "name": "Home server", "kind": "core", "lastSeen": 2 }),
         ]);
+        core.lan.clone().take("device-1", "server-1", &frame, false);
         let (code, v) = call(&core, &[], &Query::new(), None);
         assert_eq!(code, 200);
         let devices = v["devices"].as_array().unwrap();
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[1]["id"].as_str(), Some("server-1"));
-        assert_eq!(devices[1]["name"].as_str(), Some("Home server"));
+        assert!(devices[1]["name"].as_str().is_some_and(|n| !n.is_empty()));
         assert_eq!(devices[1]["kind"].as_str(), Some("server"));
+        assert_eq!(devices[1]["canRecord"].as_bool(), Some(true));
+        assert_eq!(devices[1]["place"].as_str(), Some("Library folder"));
+        assert_eq!(devices[1]["free"].as_u64(), Some(free));
         assert_eq!(devices[1]["main"].as_bool(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&server_dir);
+    }
+
+    #[test]
+    fn a_devices_presence_carries_its_real_recorder_state_into_the_snapshot() {
+        let dir = temp("device-presence");
+        let other_dir = temp("other-device");
+        let core = core_at(&dir, true, vec![], None);
+        let other = core_at_id(&other_dir, true, "device-2", vec![], None);
+        other.link.set_in_app("test".into());
+        let frame = other.lan.state("device-2");
+        let p = &frame["presence"];
+        let free = crate::library::free_bytes_kept(&other.library.as_ref().unwrap().folder()).unwrap_or(0);
+        assert_eq!(p["place"].as_str(), Some("Library folder"));
+        assert_eq!(p["canRecord"].as_bool(), Some(true));
+        assert_eq!(p["free"].as_u64(), Some(free));
+        assert!(free > 0, "the test folder's disk has room");
+        core.lan.test_set_devices(vec![
+            json!({ "id": "device-1", "name": "This PC", "kind": "desktop", "lastSeen": 1 }),
+            json!({ "id": "device-2", "name": "Upstairs PC", "kind": "desktop", "lastSeen": 2 }),
+        ]);
+        core.lan.clone().take("device-1", "device-2", &frame, false);
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        let d = &v["devices"][1];
+        assert_eq!(d["id"].as_str(), Some("device-2"));
+        assert!(d["name"].as_str().is_some_and(|n| !n.is_empty()));
+        assert_eq!(d["kind"].as_str(), Some("desktop"));
+        assert_eq!(d["canRecord"].as_bool(), Some(true));
+        assert_eq!(d["place"].as_str(), Some("Library folder"));
+        assert_eq!(d["free"].as_u64(), Some(free));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    #[test]
+    fn a_tv_that_reports_a_folder_is_shown_as_able_to_record() {
+        let dir = temp("tv-device");
+        let core = core_at(&dir, true, vec![], None);
+        core.lan.test_set_devices(vec![json!({ "id": "tv-1", "name": "Living room TV", "kind": "tv", "lastSeen": 2 })]);
+        core.lan.clone().take("device-1", "tv-1", &json!({ "presence": {
+            "device": "tv-1", "deviceKind": "tv", "name": "Living room TV",
+            "canRecord": true, "place": "Library folder", "free": 900_000_000u64
+        } }), false);
+        let (_, v) = call(&core, &[], &Query::new(), None);
+        let d = &v["devices"][1];
+        assert_eq!(d["kind"].as_str(), Some("tv"));
+        assert_eq!(d["canRecord"].as_bool(), Some(true), "a TV with a folder can record");
+        assert_eq!(d["place"].as_str(), Some("Library folder"));
+        assert_eq!(d["free"].as_u64(), Some(900_000_000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

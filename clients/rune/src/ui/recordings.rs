@@ -610,8 +610,9 @@ mod tests {
         out
     }
 
-    /// The core snapshot's device rows are the account's: Settings lists both devices in the fallback order,
-    /// and with send unsupported there is no send preference or action to mislead.
+    /// The core snapshot's two devices carry their own recorder state (presence in core's `/api/recordings`):
+    /// Settings lists both in the fallback order with that place and room, and with send unsupported neither
+    /// preference nor action is offered.
     #[test]
     fn the_core_snapshot_lists_the_other_devices_and_send_is_not_offered() {
         let mut rt = runtime("", |s| {
@@ -619,8 +620,8 @@ mod tests {
                 "fleet": { "main": "desk", "order": ["desk", "phone"], "lowBytes": 0 },
                 "upcoming": [], "now": [], "done": [],
                 "devices": [
-                    { "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 1234, "main": true },
-                    { "id": "phone", "name": "Alice’s phone", "kind": "phone", "canRecord": true, "place": "Recordings folder", "free": 0, "main": false }
+                    { "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 84_000_000_000u64, "main": true },
+                    { "id": "phone", "name": "Alice’s phone", "kind": "phone", "canRecord": true, "place": "Recordings folder", "free": 12_000_000_000u64, "main": false }
                 ],
                 "server": false
             })).unwrap();
@@ -630,6 +631,7 @@ mod tests {
         });
         assert!(text(&rt, "Jask’s PC") && text(&rt, "Alice’s phone"));
         assert!(text(&rt, "1. Jask’s PC") && text(&rt, "2. Alice’s phone"));
+        assert!(text(&rt, "84.0 GB free") && text(&rt, "12.0 GB free"), "each device shows its own reported room");
         assert!(!text(&rt, "Send finished recordings to") && rt.presented("rec-send-pref-0").is_none());
         rt.update(|s, _| { s.dest = Dest::Library; s.library = Some(crate::Library::default()); });
         frames(&mut rt, 6);

@@ -3541,6 +3541,7 @@ impl Api {
     /// Records this core for whoever reaches it without an `Arc`, before the server takes requests.
     pub(crate) fn hold(&self, core: &Arc<Core>) {
         let _ = self.core.set(Arc::downgrade(core));
+        core.lan.hold(core);
     }
 
     /// The core this belongs to, for a thread of its own.
