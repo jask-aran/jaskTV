@@ -798,6 +798,14 @@ class JaskActivity : RuneActivity() {
         }
 
         @JvmStatic
+        fun exoSetSubtitles(gen: Int, laterMs: Int, scale: Float, lift: Float, clear: Float) {
+            main.post {
+                runCatching { current.get()?.exoHost?.setSubtitles(gen, laterMs, scale, lift, clear) }
+                    .onFailure { Log.e("jasktv-exo", "exoSetSubtitles failed", it) }
+            }
+        }
+
+        @JvmStatic
         fun exoSelectTrack(gen: Int, kind: Int, groupIndex: Int, index: Int) {
             main.post {
                 runCatching { current.get()?.exoHost?.selectTrack(gen, kind, groupIndex, index) }

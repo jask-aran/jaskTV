@@ -10,9 +10,9 @@
 //! player listener (see `Snapshot`), so UI-thread reads are cheap volatile-string parses.
 //! Pictures never enter Rune: `surface()` returns a dummy `NativeSurface` that is never pushed
 //! to, and the player screen skips its `native_surface` quad in overlay mode (ui.rs), keeping
-//! its root transparent so the SurfaceView shows through. Text/bitmap subtitles are rendered by
-//! Media3's `SubtitleView` inside the host (over the video surface, under RuneView), so
-//! `subtitle_at` stays None here (subtitles are drawn by Media3's SubtitleView).
+//! its root transparent so the SurfaceView shows through. Subtitles are drawn by
+//! Rune (text, which Subtitles.kt hands over as it comes up: `subtitles_shown`) and by Media3's
+//! `SubtitleView` inside the host (pictures, over the video surface and under RuneView).
 //!
 //! Deliberate limits (none affect basic playback):
 //! - The audio fingerprint tap (`tap_state`/`tap_read`) keeps the trait default (empty), so
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use rune::{NativeSurface, Waker};
 
 use crate::backend::{self, Backend, Place, Reading, Track};
+use crate::subs::{self, Cue, How, Subtitles};
 
 /// User-Agent sent for every exo load (the Rune backend carries no per-source UA today, and
 /// the server's /api/direct redirect target accepts the default).
@@ -250,6 +251,7 @@ struct TrackRow {
     label: String,
     /// Media3 `Format.selectionFlags` (host field 8, absent in older lines: 0).
     flags: i32,
+    picture: bool,
 }
 
 fn parse_tracks(text: &str) -> Vec<TrackRow> {
@@ -269,6 +271,7 @@ fn parse_tracks(text: &str) -> Vec<TrackRow> {
             lang: f.get(5).copied().unwrap_or("").trim().to_string(),
             label: f.get(6).copied().unwrap_or("").trim().to_string(),
             flags: num(7),
+            picture: num(8) == 1,
         });
     }
     out
@@ -296,6 +299,38 @@ fn too_slow(live: bool, open: f64, quiet: f64) -> bool { open > 20.0 || live && 
 
 /// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
 fn taken(status: i32) -> bool { matches!(status, 429 | 503 | 509) }
+
+/// The styles of the ASS tracks met lately, by their numbers in Subtitles.kt.
+static SCRIPTS: Mutex<Vec<(i32, Arc<subs::Script>)>> = Mutex::new(Vec::new());
+/// The text subtitles that are up, of which opener, and what draws them when they change.
+static SHOWN: Mutex<(i32, Option<Arc<subs::Script>>, Vec<Cue>)> = Mutex::new((0, None, Vec::new()));
+static REDRAW: Mutex<Option<Waker>> = Mutex::new(None);
+
+pub(crate) fn subtitle_script(id: i32, head: &str) {
+    let mut all = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|s| s.0 != id);
+    // A file with more ASS tracks than this has them in one style.
+    if all.len() >= 64 { all.remove(0); }
+    all.push((id, Arc::new(subs::Script::of(head))));
+}
+
+/// They come when they are to be up (the renderer in Subtitles.kt has the timing), so there is no asking for a time.
+pub(crate) fn subtitles_shown(generation: i32, at: f64, lines: &str) {
+    let (mut script, mut cues) = (None, Vec::new());
+    for (id, event) in lines.lines().filter_map(|l| l.split_once('\t')) {
+        let id = id.parse::<i32>().unwrap_or(0);
+        if id != 0 && script.is_none() { script = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == id).map(|s| s.1.clone()); }
+        cues.push(Cue { from: at, to: f64::INFINITY, event: event.to_string() });
+    }
+    {
+        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        // The same line may come again with a later time. It is the same line.
+        if shown.0 == generation && shown.1 == script && shown.2.iter().map(|c| &c.event).eq(cues.iter().map(|c: &Cue| &c.event)) { return; }
+        *shown = (generation, script, cues);
+    }
+    let redraw = REDRAW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(w) = redraw { w(); }
+}
 
 pub struct Exo {
     /// Never pushed to (the picture lives in the host's SurfaceView); kept for the trait.
@@ -328,6 +363,10 @@ pub struct Exo {
     memory: (u32, u32),
     /// The live stream in memory.
     live: Arc<Mutex<Option<Arc<crate::live_store::LiveStore>>>>,
+    /// What the host was last told of subtitles.
+    how: Mutex<Option<How>>,
+    /// The subtitles to begin with (`Prefs::subtitles`), until they have been chosen.
+    begin_with: AtomicI32,
 }
 
 impl Exo {
@@ -355,8 +394,11 @@ impl Exo {
             waiting_since: Mutex::new(None),
             film: Arc::default(),
             live: Arc::default(),
+            how: Mutex::new(None),
+            begin_with: AtomicI32::new(i32::from(prefs.subtitles)),
             memory: (prefs.film_memory(false), prefs.film_memory(true)),
         };
+        *REDRAW.lock().unwrap_or_else(|e| e.into_inner()) = waker.clone();
         let (film, memory, live) = (me.film.clone(), me.memory, me.live.clone());
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, matching, begin_at) = (me.volume.clone(), me.matching.clone(), me.begin_at.clone());
@@ -427,6 +469,20 @@ impl Exo {
             if let Some(w) = waker { w(); }
         }).ok();
         me
+    }
+
+    /// Chooses the subtitles to begin with, once the tracks are known, as the Windows engine does. ExoPlayer has begun
+    /// with some of the language by then, which are mostly the same ones.
+    fn begin(&self) {
+        let mode = self.begin_with.load(Ordering::Relaxed);
+        if mode < 0 { return; }
+        let tracks = self.tracks();
+        let spoken = self.audio_track();
+        if tracks.is_empty() || spoken < 0 && tracks.iter().any(|t| t.kind == 1) { return; }
+        self.begin_with.store(-1, Ordering::Relaxed);
+        if mode == 0 { return; }
+        let to = backend::first_subtitles(&tracks, mode as u8, tracks.iter().any(|t| t.index == spoken && t.english));
+        if to != self.subtitle_track() { self.select_subtitle(to); }
     }
 
     /// The host snapshot for this opener's generation, re-read over JNI at most every 100 ms
@@ -738,22 +794,15 @@ impl Backend for Exo {
         self.rows().iter().enumerate().map(|(index, r)| {
             // C.SELECTION_FLAG_FORCED (2) from the host's selectionFlags field.
             let forced = r.flags & 2 != 0;
-            let label = if forced && !r.label.contains("Forced") {
-                format!("{} · Forced", r.label)
-            } else {
-                r.label.clone()
-            };
+            let label = if r.kind == 2 { subs::track_name(&r.lang, &r.label, forced) } else { r.label.clone() };
             Track {
                 index: index as i32,
                 kind: r.kind,
                 label,
-                // Media3's SubtitleView renders text and bitmap cues itself, so subtitle
-                // tracks are selectable here (mpv sets false because it burns subs into
-                // the picture and the UI then disables the rows; exo must not) — except
-                // tracks Media3 itself reports unsupported, which the picker disables
-                // rather than letting a tap select something that can never render.
-                text_subtitle: r.kind == 2 && r.supported,
-                english: r.lang.eq_ignore_ascii_case("en") || r.lang.eq_ignore_ascii_case("eng"),
+                // One Media3 can't show is no choice, rather than a choice that shows nothing.
+                readable: r.kind != 2 || r.supported,
+                picture: r.picture,
+                english: subs::language_name(&r.lang) == Some("English"),
                 original: false,
                 forced,
             }
@@ -776,6 +825,7 @@ impl Backend for Exo {
     }
 
     fn select_subtitle(&self, index: i32) {
+        self.begin_with.store(-1, Ordering::Relaxed);
         if index < 0 {
             crate::android::exo_select_track(self.generation, 2, -1, -1);
             return;
@@ -785,7 +835,23 @@ impl Backend for Exo {
         }
     }
 
-    fn subtitle_at(&self, _at: f64) -> Option<String> { None }
+    fn subtitles(&self, _at: f64) -> Subtitles {
+        let track = self.subtitle_track();
+        if track < 0 { return Default::default(); }
+        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if shown.0 != self.generation { return Default::default(); }
+        Subtitles { language: self.rows().get(track as usize).map(|r| r.lang.clone()).unwrap_or_default(), script: shown.1.clone(), cues: shown.2.clone(), picture: None }
+    }
+
+    fn set_subtitles(&self, how: How) {
+        // The host takes nothing for a stream it hasn't got yet.
+        if !self.snap().live { return; }
+        self.begin();
+        let mut told = self.how.lock().unwrap();
+        if *told == Some(how) { return; }
+        crate::android::exo_set_subtitles(self.generation, how);
+        *told = Some(how);
+    }
 
     fn badge(&self) -> Option<String> {
         let s = self.snap();

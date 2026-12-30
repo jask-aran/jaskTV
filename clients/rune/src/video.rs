@@ -19,6 +19,7 @@ use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, 
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
 
 use crate::backend::{self, Backend, Place, Reading, Track};
+use crate::subs::{self, Cue, How, Picture, Subtitles};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -71,17 +72,25 @@ pub struct JpTrack {
     pub is_default: c_int,
     original: c_int,
     forced: c_int,
-    text_subtitle: c_int,
+    /// 1 text, 2 pictures, 0 one that can't be read.
+    subtitle: c_int,
     codec: [c_char; 32],
     lang: [c_char; 16],
     title: [c_char; 96],
 }
 
+/// The places of a picture subtitle's parts, on a picture of `wide` by `tall`.
 #[repr(C)]
-struct Cue {
-    start: f64,
-    end: f64,
-    text: [c_char; 2048],
+#[derive(Default)]
+struct JpPicture {
+    id: c_int,
+    wide: c_int,
+    tall: c_int,
+    count: c_int,
+    x: [c_int; 4],
+    y: [c_int; 4],
+    w: [c_int; 4],
+    h: [c_int; 4],
 }
 
 // The engine's C functions. By default they are jp.c built into this exe against the stock FFmpeg DLLs. With
@@ -133,7 +142,11 @@ engine! {
     jp_behind(j: *mut c_void, on: c_int);
     jp_next_audio(j: *mut c_void, data: *mut *const f32, pts: *mut f64, serial: *mut c_int, ms: c_int) -> c_int;
     jp_select_subtitle(j: *mut c_void, index: c_int);
-    jp_subtitle_at(j: *mut c_void, at: f64, out: *mut Cue) -> c_int;
+    jp_subtitles_at(j: *mut c_void, at: f64, out: *mut c_char, max: c_int) -> c_int;
+    jp_picture_at(j: *mut c_void, at: f64, out: *mut JpPicture) -> c_int;
+    jp_picture_copy(j: *mut c_void, id: c_int, part: c_int, rgba: *mut u8, bytes: i64) -> c_int;
+    jp_subtitle_next(j: *mut c_void, at: f64) -> f64;
+    jp_subtitle_head(j: *mut c_void, index: c_int, out: *mut c_char, max: c_int) -> c_int;
     jp_start(j: *mut c_void, audio: c_int) -> c_int;
     jp_seek(j: *mut c_void, seconds: f64, forward: c_int, audio: c_int) -> c_int;
     jp_tracks(j: *mut c_void, out: *mut JpTrack, max: c_int) -> c_int;
@@ -230,6 +243,8 @@ struct Shared {
     waker: Option<Waker>,
     info: JpInfo,
     tracks: Arc<[Track]>,
+    /// Of each subtitle track: its language, and its styles when it is ASS.
+    subtitles: Vec<(i32, String, Option<Arc<subs::Script>>)>,
     skips: (Option<[f64; 2]>, Option<[f64; 2]>),
     /// Pictures shown, and pictures dropped for arriving late.
     shown_frames: std::sync::atomic::AtomicU64,
@@ -325,6 +340,9 @@ pub struct Video {
     quit: Arc<AtomicBool>,
     gain: Arc<AtomicU32>,
     opened_at: Instant,
+    /// How much later the subtitles are, and the picture subtitle last made ready.
+    how: Mutex<How>,
+    last_picture: Mutex<Option<Picture>>,
 }
 
 impl Drop for Video {
@@ -354,7 +372,7 @@ impl Video {
         let quit = Arc::new(AtomicBool::new(false));
         // As loud as it was left, from the first sound.
         let gain = Arc::new(AtomicU32::new(prefs.volume.to_bits()));
-        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now() };
+        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now(), how: Default::default(), last_picture: Default::default() };
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {
             std::thread::sleep(delay);
@@ -526,7 +544,7 @@ impl Video {
 
     pub fn select_subtitle(&self, index: i32) {
         let Some(s) = self.get() else { return };
-        if index != -1 && !s.tracks.iter().any(|t| t.index == index && t.text_subtitle) { return; }
+        if index != -1 && !s.tracks.iter().any(|t| t.index == index && t.kind == 2 && t.readable) { return; }
         let mut c = s.clock.lock().unwrap();
         // SAFETY: shared owns the handle. The demuxer processes the request asynchronously.
         unsafe { jp_select_subtitle(s.j, index) };
@@ -537,16 +555,54 @@ impl Video {
         self.get().map_or(-1, |s| s.clock.lock().unwrap().subtitle_track)
     }
 
-    pub fn subtitle_at(&self, at: f64) -> Option<String> {
-        let s = self.get()?;
+    /// The subtitles' own time for `at` on the film's clock, while the picture shown is of the place it is at.
+    fn subtitles_time(&self, s: &Shared, at: f64) -> Option<(i32, f64)> {
         let c = s.clock.lock().unwrap();
-        if c.subtitle_track < 0 || c.shown != Some(c.serial) { return None; }
-        let mut cue = std::mem::MaybeUninit::<Cue>::uninit();
-        // SAFETY: C copies a complete, NUL-terminated cue under its lock on success.
-        unsafe {
-            if jp_subtitle_at(s.j, at, cue.as_mut_ptr()) == 0 { return None; }
-            Some(text(&cue.assume_init().text))
+        (c.subtitle_track >= 0 && c.shown == Some(c.serial)).then(|| (c.subtitle_track, crate::subs::asked(at, self.how.lock().unwrap().later_ms)))
+    }
+
+    pub fn subtitles(&self, at: f64) -> Subtitles {
+        let Some(s) = self.get() else { return Default::default() };
+        let Some((track, at)) = self.subtitles_time(&s, at) else { return Default::default() };
+        let kept = s.subtitles.iter().find(|k| k.0 == track);
+        let mut now = Subtitles { language: kept.map(|k| k.1.clone()).unwrap_or_default(), script: kept.and_then(|k| k.2.clone()), ..Default::default() };
+        let mut buffer = vec![0u8; 32 * 1024];
+        // SAFETY: C writes whole lines and a NUL within the buffer, under its lock, and says how long they are.
+        let length = unsafe { jp_subtitles_at(s.j, at, buffer.as_mut_ptr().cast(), buffer.len() as c_int) }.max(0) as usize;
+        for line in String::from_utf8_lossy(&buffer[..length.min(buffer.len())]).lines() {
+            let mut f = line.splitn(3, '\t');
+            if let (Some(Ok(from)), Some(Ok(to)), Some(event)) = (f.next().map(str::parse), f.next().map(str::parse), f.next()) { now.cues.push(Cue { from, to, event: event.to_string() }); }
         }
+        let mut shown = JpPicture::default();
+        // SAFETY: C fills in the struct it is given, which is laid out as its own.
+        if unsafe { jp_picture_at(s.j, at, &mut shown) } != 0 { now.picture = self.picture(&s, &shown); }
+        now
+    }
+
+    /// A picture subtitle, made ready once however often it is asked for.
+    fn picture(&self, s: &Shared, at: &JpPicture) -> Option<Picture> {
+        let mut last = self.last_picture.lock().unwrap();
+        if let Some(p) = last.as_ref().filter(|p| p.id == at.id) { return Some(p.clone()); }
+        let (wide, tall) = (at.wide.max(1) as f32, at.tall.max(1) as f32);
+        let parts = (0..at.count.clamp(0, 4) as usize).filter_map(|i| {
+            let (w, h) = (u32::try_from(at.w[i]).ok()?, u32::try_from(at.h[i]).ok()?);
+            let mut rgba = vec![0u8; w as usize * h as usize * 4];
+            // SAFETY: C writes exactly as many bytes as it is told there are, or none.
+            if unsafe { jp_picture_copy(s.j, at.id, i as c_int, rgba.as_mut_ptr(), rgba.len() as i64) } == 0 { return None; }
+            Some(([at.x[i] as f32 / wide, at.y[i] as f32 / tall, w as f32 / wide, h as f32 / tall], rune::Pixels::from_rgba(w, h, rgba)))
+        }).collect::<Vec<_>>();
+        if parts.is_empty() { return None; }
+        *last = Some(Picture { id: at.id, parts });
+        last.clone()
+    }
+
+    /// In how many seconds of the film what is up next changes, so it does so on time.
+    pub fn subtitles_change(&self, at: f64) -> Option<f64> {
+        let s = self.get()?;
+        let (_, at) = self.subtitles_time(&s, at)?;
+        // SAFETY: a read under C's own lock.
+        let next = unsafe { jp_subtitle_next(s.j, at) };
+        (next > at && next.is_finite()).then(|| next - at)
     }
 
     pub fn audio_track(&self) -> i32 { self.get().map(|s| s.clock.lock().unwrap().audio_track).unwrap_or(-1) }
@@ -559,28 +615,40 @@ fn read_tracks(j: *mut c_void) -> Vec<Track> {
     unsafe { jp_tracks(j, buf.as_mut_ptr(), count) };
     buf.iter().map(|t| {
         let (lang, title, codec) = (text(&t.lang), text(&t.title), text(&t.codec));
-        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { language(&lang) } else { format!("Track {}", t.index) };
+        if t.kind == 2 {
+            return Track { index: t.index, kind: 2, label: subs::track_name(&lang, &title, t.forced != 0), readable: t.subtitle != 0, picture: t.subtitle == 2,
+                english: english(&lang), original: t.original != 0, forced: t.forced != 0 };
+        }
+        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { format!("Track {}", t.index) };
         if t.kind == 1 {
             let ch = match t.channels { 1 => "Mono".to_string(), 2 => "Stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") };
             if !label.contains(&ch) { label = format!("{label} · {ch}"); }
             label = format!("{label} · {}", codec.to_uppercase());
         }
         if t.is_default != 0 { label.push_str(" · Default"); }
-        if t.forced != 0 { label.push_str(" · Forced"); }
-        Track { index: t.index, kind: t.kind, label, text_subtitle: t.text_subtitle != 0,
-            english: lang.eq_ignore_ascii_case("eng") || lang.eq_ignore_ascii_case("en"),
+        Track { index: t.index, kind: t.kind, label, readable: true, picture: false, english: english(&lang),
             original: t.original != 0, forced: t.forced != 0 }
     }).collect()
 }
 
-fn language(code: &str) -> String {
-    match code {
-        "eng" | "en" => "English", "fre" | "fra" | "fr" => "French", "ger" | "deu" | "de" => "German", "spa" | "es" => "Spanish",
-        "ita" | "it" => "Italian", "jpn" | "ja" => "Japanese", "kor" | "ko" => "Korean", "chi" | "zho" | "zh" => "Chinese",
-        "por" | "pt" => "Portuguese", "rus" | "ru" => "Russian", "hin" | "hi" => "Hindi", "ara" | "ar" => "Arabic",
-        "dut" | "nld" | "nl" => "Dutch", "swe" | "sv" => "Swedish", "nor" | "no" => "Norwegian", "dan" | "da" => "Danish",
-        "pol" | "pl" => "Polish", "tur" | "tr" => "Turkish", "und" => "Unknown", other => return other.to_string(),
-    }.to_string()
+fn english(code: &str) -> bool { subs::language_name(code) == Some("English") }
+
+/// Of every subtitle track: its language and, for ASS, its styles. Before the engine starts.
+fn read_heads(j: *mut c_void) -> Vec<(i32, String, Option<Arc<subs::Script>>)> {
+    // SAFETY: as in `read_tracks`; the head is copied into a buffer of the size C says it has.
+    let count = unsafe { jp_tracks(j, std::ptr::null_mut(), 0) };
+    let mut tracks: Vec<JpTrack> = vec![unsafe { std::mem::zeroed() }; count as usize];
+    unsafe { jp_tracks(j, tracks.as_mut_ptr(), count) };
+    tracks.iter().filter(|t| t.kind == 2).map(|t| {
+        let size = unsafe { jp_subtitle_head(j, t.index, std::ptr::null_mut(), 0) };
+        let head = (size > 0 && size < 4 << 20).then(|| {
+            let mut head = vec![0u8; size as usize + 1];
+            unsafe { jp_subtitle_head(j, t.index, head.as_mut_ptr().cast(), head.len() as c_int) };
+            head.truncate(size as usize);
+            Arc::new(subs::Script::of(&String::from_utf8_lossy(&head)))
+        });
+        (t.index, text(&t.lang), head)
+    }).collect()
 }
 
 /// A D3D11 device on Rune's GPU, safe to use from the decoder's and our threads at once.
@@ -705,15 +773,13 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     };
     if let Some(track) = preferred { info.audio_stream = track.index; }
     let english_audio = tracks.iter().any(|t| t.index == info.audio_stream && t.english);
-    let subtitle_track = tracks.iter().filter(|t| t.text_subtitle && t.english)
-        .filter(|_| prefs.subtitles == 1 || (prefs.subtitles == 2 && !english_audio))
-        .min_by_key(|t| t.forced).map_or(-1, |t| t.index);
+    let subtitle_track = backend::first_subtitles(&tracks, prefs.subtitles, english_audio);
     unsafe { jp_select_subtitle(j, subtitle_track) };
     let audio = (info.audio_stream >= 0).then(|| AudioOutput::open(AudioOutputSpec::new(SampleFormat::F32, 48_000, 2)
         .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        live, _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
+        live, _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), subtitles: read_heads(j), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, waiting: None, waits: 0, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
@@ -1235,7 +1301,12 @@ impl Backend for Video {
     fn select_audio(&self, index: i32) { Video::select_audio(self, index) }
     fn subtitle_track(&self) -> i32 { Video::subtitle_track(self) }
     fn select_subtitle(&self, index: i32) { Video::select_subtitle(self, index) }
-    fn subtitle_at(&self, at: f64) -> Option<String> { Video::subtitle_at(self, at) }
+    fn subtitles(&self, at: f64) -> Subtitles { Video::subtitles(self, at) }
+    fn subtitles_change(&self, at: f64) -> Option<f64> { Video::subtitles_change(self, at) }
+    fn set_subtitles(&self, how: How) { *self.how.lock().unwrap() = how; }
+    fn frame_aspect(&self) -> Option<f32> {
+        self.shown_aspect().or_else(|| self.get().filter(|s| s.info.width > 0 && s.info.height > 0).map(|s| s.info.width as f32 / s.info.height as f32))
+    }
     fn badge(&self) -> Option<String> { Video::badge(self) }
     fn reading(&self) -> Option<Reading> { Video::reading(self) }
     fn facts(&self, fps: f64) -> Vec<(&'static str, String)> { Video::facts(self, fps) }

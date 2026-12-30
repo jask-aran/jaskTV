@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
@@ -61,7 +62,7 @@ typedef struct JpVideo {
 
 typedef struct JpTrack {
     int index, kind, channels, is_default;  // kind: 0 video, 1 audio, 2 subtitle
-    int original, forced, text_subtitle;
+    int original, forced, subtitle;  // subtitle: 1 text, 2 pictures, 0 one that can't be read
     char codec[32], lang[16], title[96];
 } JpTrack;
 
@@ -74,12 +75,26 @@ typedef struct Queue { Node *head, *tail; int count; int64_t bytes; int eof; } Q
 #define AHEAD_SECONDS 60.0
 #define BACK_BYTES (256LL << 20)
 #define BACK_SECONDS 180.0
-#define SUBTITLE_BYTES (8LL << 20)
+#define SUBTITLE_BYTES (16LL << 20)
 #define SUBTITLE_PACKETS 8192
+// One ASS event, as FFmpeg makes of every kind of text. subs.rs reads what is in it.
 typedef struct Cue {
     double start, end;
     char text[2048];
 } Cue;
+
+// A subtitle that is a picture. None (`count` 0) is the word to take the last one away.
+#define MAX_PICTURES 96
+#define PICTURE_PARTS 4
+typedef struct JpPicture {
+    int id, wide, tall, count;  // the size of the picture its places are for
+    int x[PICTURE_PARTS], y[PICTURE_PARTS], w[PICTURE_PARTS], h[PICTURE_PARTS];
+} JpPicture;
+typedef struct Picture {
+    double start, end;
+    JpPicture at;
+    uint8_t *data[PICTURE_PARTS];  // 256 colours, then a byte a pixel
+} Picture;
 
 // A bounded, persistent cache is owned by Rust. These callbacks are used only by the opening/demux thread.
 #define CACHE_BLOCK (512 * 1024)
@@ -153,11 +168,14 @@ typedef struct Jp {
     Queue vq, aq;
     // Recently consumed video/audio packets retain their demux order for short rewinds.
     Queue video_history, audio_history;
-    // Text packets from all supported tracks, so selecting one never waits for the read-ahead to drain.
+    // Packets of all the subtitles that can be read, so selecting one never waits for the read-ahead to drain.
     Queue subtitle_packets;
     int selected_subtitle;
     unsigned subtitle_generation, cue_count, cue_next;
     Cue cues[MAX_CUES];
+    Picture pictures[MAX_PICTURES];
+    unsigned picture_count, picture_next;
+    int picture_id;
     HANDLE thread;
     volatile LONG quit;
     int serial, seek_req, selected_audio, forward;
@@ -1128,63 +1146,137 @@ static int seek_keyframe(Jp *j, double at, int forward) {
     return r;
 }
 
-static int text_subtitle(enum AVCodecID id) {
+static int subtitle_kind(enum AVCodecID id) {
     switch (id) {
     case AV_CODEC_ID_SUBRIP: case AV_CODEC_ID_SRT: case AV_CODEC_ID_TEXT:
     case AV_CODEC_ID_ASS: case AV_CODEC_ID_SSA: case AV_CODEC_ID_MOV_TEXT: case AV_CODEC_ID_WEBVTT:
-        return avcodec_find_decoder(id) != NULL;
+    case AV_CODEC_ID_DVB_TELETEXT:  // only an FFmpeg with libzvbi has a decoder for it
+        return avcodec_find_decoder(id) ? 1 : 0;
+    case AV_CODEC_ID_HDMV_PGS_SUBTITLE: case AV_CODEC_ID_DVB_SUBTITLE: case AV_CODEC_ID_DVD_SUBTITLE:
+        return avcodec_find_decoder(id) ? 2 : 0;
     default: return 0;
     }
+}
+
+// Forgets what was read of the last track or place. The lock is held.
+static void clear_cues(Jp *j) {
+    j->subtitle_generation++;
+    j->cue_count = j->cue_next = 0;
+    for (int i = 0; i < MAX_PICTURES; i++)
+        for (int k = 0; k < PICTURE_PARTS; k++) { free(j->pictures[i].data[k]); j->pictures[i].data[k] = NULL; }
+    j->picture_count = j->picture_next = 0;
 }
 
 __declspec(dllexport) void jp_select_subtitle(Jp *j, int index) {
     AcquireSRWLockExclusive(&j->lock);
     if (index != j->selected_subtitle) {
         j->selected_subtitle = index;
-        j->subtitle_generation++;
-        j->cue_count = j->cue_next = 0;
+        clear_cues(j);
         WakeAllConditionVariable(&j->moved);
     }
     ReleaseSRWLockExclusive(&j->lock);
 }
 
-__declspec(dllexport) int jp_subtitle_at(Jp *j, double at, Cue *out) {
-    int found = 0;
-    memset(out, 0, sizeof *out);
+// The text up at `at`: "start<tab>end<tab>event<newline>" for each, as many as fit whole. Returns the length.
+__declspec(dllexport) int jp_subtitles_at(Jp *j, double at, char *out, int max) {
+    int length = 0;
+    if (max <= 0) return 0;
+    out[0] = 0;
     AcquireSRWLockShared(&j->lock);
     unsigned oldest = j->cue_count == MAX_CUES ? j->cue_next : 0;
-    const Cue *previous = NULL;
-    size_t length = 0;
     for (unsigned i = 0; i < j->cue_count; i++) {
         const Cue *c = &j->cues[(oldest + i) % MAX_CUES];
         if (at < c->start || at >= c->end) continue;
-        if (previous && !strcmp(previous->text, c->text)) continue;
-        if (!found) { out->start = c->start; out->end = c->end; }
-        if (c->end > out->end) out->end = c->end;
-        if (length && length + 1 < sizeof out->text) out->text[length++] = '\n';
-        size_t room = sizeof out->text - 1 - length;
-        size_t count = strlen(c->text);
-        if (count > room) count = room;
-        memcpy(out->text + length, c->text, count);
-        length += count;
-        out->text[length] = 0;
-        previous = c;
-        found = 1;
+        int n = snprintf(out + length, (size_t)(max - length), "%.3f\t%.3f\t%s\n", c->start, c->end, c->text);
+        if (n < 0 || n >= max - length) { out[length] = 0; break; }
+        length += n;
     }
     ReleaseSRWLockShared(&j->lock);
-    return found;
+    return length;
+}
+
+// The one up at `at`: the last that began, unless it ended or was taken away. The lock is held.
+static const Picture *picture_at(const Jp *j, double at) {
+    const Picture *found = NULL;
+    for (unsigned i = 0; i < j->picture_count; i++) {
+        const Picture *p = &j->pictures[i];
+        if (p->start <= at && (!found || p->start > found->start || (p->start == found->start && p->at.id > found->at.id))) found = p;
+    }
+    return found && found->at.count && at < found->end ? found : NULL;
+}
+
+__declspec(dllexport) int jp_picture_at(Jp *j, double at, JpPicture *out) {
+    AcquireSRWLockShared(&j->lock);
+    const Picture *p = picture_at(j, at);
+    if (p) *out = p->at;
+    ReleaseSRWLockShared(&j->lock);
+    return p != NULL;
+}
+
+// One part of picture `id` as RGBA, `bytes` of it: 0 when it is gone or isn't that large.
+__declspec(dllexport) int jp_picture_copy(Jp *j, int id, int part, uint8_t *rgba, int64_t bytes) {
+    int done = 0;
+    if (part < 0 || part >= PICTURE_PARTS) return 0;
+    AcquireSRWLockShared(&j->lock);
+    for (unsigned i = 0; i < j->picture_count; i++) {
+        const Picture *p = &j->pictures[i];
+        if (p->at.id != id) continue;
+        int64_t n = (int64_t)p->at.w[part] * p->at.h[part];
+        if (part >= p->at.count || !p->data[part] || n * 4 != bytes) break;
+        uint32_t colours[256];
+        memcpy(colours, p->data[part], sizeof colours);
+        const uint8_t *from = p->data[part] + sizeof colours;
+        for (int64_t k = 0; k < n; k++) {
+            uint32_t c = colours[from[k]];  // 0xAARRGGBB
+            rgba[k * 4] = (uint8_t)(c >> 16); rgba[k * 4 + 1] = (uint8_t)(c >> 8); rgba[k * 4 + 2] = (uint8_t)c; rgba[k * 4 + 3] = (uint8_t)(c >> 24);
+        }
+        done = 1;
+        break;
+    }
+    ReleaseSRWLockShared(&j->lock);
+    return done;
+}
+
+// When what is up next changes after `at`; below 0 when nothing read so far says.
+__declspec(dllexport) double jp_subtitle_next(Jp *j, double at) {
+    double next = -1.0;
+    #define SOONER(t) do { double t_ = (t); if (t_ > at && (next < 0.0 || t_ < next)) next = t_; } while (0)
+    AcquireSRWLockShared(&j->lock);
+    for (unsigned i = 0; i < j->cue_count; i++) { SOONER(j->cues[i].start); SOONER(j->cues[i].end); }
+    for (unsigned i = 0; i < j->picture_count; i++) { SOONER(j->pictures[i].start); SOONER(j->pictures[i].end); }
+    ReleaseSRWLockShared(&j->lock);
+    #undef SOONER
+    return next;
+}
+
+// The head of an ASS track, with its styles: its length, and as much of it as fits. Before jp_start only.
+__declspec(dllexport) int jp_subtitle_head(Jp *j, int index, char *out, int max) {
+    if (index < 0 || (unsigned)index >= j->ic->nb_streams) return 0;
+    const AVCodecParameters *p = j->ic->streams[index]->codecpar;
+    if ((p->codec_id != AV_CODEC_ID_ASS && p->codec_id != AV_CODEC_ID_SSA) || p->extradata_size <= 0) return 0;
+    int n = p->extradata_size < max - 1 ? p->extradata_size : max - 1;
+    if (n > 0) { memcpy(out, p->extradata, (size_t)n); out[n] = 0; }
+    return p->extradata_size;
 }
 
 // The demuxer alone changes discard flags and owns the decoder.
 static AVCodecContext *subtitle_decoder(Jp *j, int index) {
     if ((unsigned)index >= j->stream_count) return NULL;
     AVStream *st = j->ic->streams[index];
-    if (!text_subtitle(st->codecpar->codec_id)) return NULL;
+    if (!subtitle_kind(st->codecpar->codec_id)) return NULL;
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     if (!ctx) return NULL;
     ctx->pkt_timebase = st->time_base;
-    if (avcodec_parameters_to_context(ctx, st->codecpar) < 0 || avcodec_open2(ctx, codec, NULL) < 0) {
+    AVDictionary *options = NULL;
+    if (st->codecpar->codec_id == AV_CODEC_ID_DVB_TELETEXT) {
+        av_dict_set(&options, "txt_format", "ass", 0);
+        av_dict_set(&options, "txt_page", "subtitle", 0);
+    }
+    int r = avcodec_parameters_to_context(ctx, st->codecpar);
+    if (r >= 0) r = avcodec_open2(ctx, codec, &options);
+    av_dict_free(&options);
+    if (r < 0) {
         avcodec_free_context(&ctx);
         return NULL;
     }
@@ -1192,31 +1284,38 @@ static AVCodecContext *subtitle_decoder(Jp *j, int index) {
     return ctx;
 }
 
-static void append_rect(Cue *cue, const AVSubtitleRect *rect) {
-    const char *p = rect->text;
-    if (!p && rect->ass) {
-        // FFmpeg ASS events have eight fields before Text, which may itself contain commas.
-        p = rect->ass;
-        for (int i = 0; i < 8; i++) {
-            p = strchr(p, ',');
-            if (!p) return;
-            p++;
-        }
-    }
-    if (!p) return;
-    size_t n = strlen(cue->text);
-    if (n && n + 1 < sizeof cue->text) cue->text[n++] = '\n';
-    while (*p && n + 1 < sizeof cue->text) {
-        if (*p == '{') {
-            const char *end = strchr(p, '}');
-            if (end) { p = end + 1; continue; }
-        }
-        if (*p == '\\' && (p[1] == 'N' || p[1] == 'n' || p[1] == 'h')) {
-            cue->text[n++] = p[1] == 'h' ? ' ' : '\n';
-            p += 2;
-        } else cue->text[n++] = *p++;
+// The event of a rect, on one line. 0 when it has none.
+static int read_event(Cue *cue, const AVSubtitleRect *rect) {
+    const char *p = rect->ass;
+    size_t n = 0;
+    if (!p && rect->text) { n = (size_t)snprintf(cue->text, sizeof cue->text, "0,0,Default,,0,0,0,,"); p = rect->text; }
+    if (!p) return 0;
+    for (; *p && n + 2 < sizeof cue->text; p++) {
+        if (*p == '\r') continue;
+        if (*p == '\n') { if (p[1]) { cue->text[n++] = '\\'; cue->text[n++] = 'N'; } }
+        else cue->text[n++] = *p;
     }
     cue->text[n] = 0;
+    return n > 0;
+}
+
+// What a bitmap subtitle shows, in memory of its own. Called without the lock.
+static void read_picture(const Jp *j, const AVCodecContext *ctx, const AVSubtitle *sub, Picture *out) {
+    const AVCodecParameters *video = j->ic->streams[j->vi]->codecpar;
+    out->at.wide = ctx->width > 0 ? ctx->width : video->width;
+    out->at.tall = ctx->height > 0 ? ctx->height : video->height;
+    for (unsigned i = 0; i < sub->num_rects && out->at.count < PICTURE_PARTS; i++) {
+        const AVSubtitleRect *r = sub->rects[i];
+        if (r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || r->w > 8192 || r->h > 8192 || !r->data[0] || !r->data[1]) continue;
+        uint8_t *data = (uint8_t *)calloc(1, 1024 + (size_t)r->w * (size_t)r->h);
+        if (!data) return;
+        int colours = r->nb_colors > 0 && r->nb_colors < 256 ? r->nb_colors : 256;
+        memcpy(data, r->data[1], (size_t)colours * 4);
+        for (int y = 0; y < r->h; y++) memcpy(data + 1024 + (size_t)y * (size_t)r->w, r->data[0] + (ptrdiff_t)y * r->linesize[0], (size_t)r->w);
+        int k = out->at.count++;
+        out->data[k] = data;
+        out->at.x[k] = r->x; out->at.y[k] = r->y; out->at.w[k] = r->w; out->at.h[k] = r->h;
+    }
 }
 
 static void decode_subtitle(Jp *j, AVCodecContext *ctx, AVPacket *pkt, unsigned generation) {
@@ -1226,19 +1325,46 @@ static void decode_subtitle(Jp *j, AVCodecContext *ctx, AVPacket *pkt, unsigned 
     double unit = av_q2d(ctx->pkt_timebase);
     if (pkt->pts != AV_NOPTS_VALUE || sub.pts != AV_NOPTS_VALUE) {
         double base = (pkt->pts != AV_NOPTS_VALUE ? pkt->pts * unit : (double)sub.pts / AV_TIME_BASE) - j->start;
-        Cue cue = {0};
-        cue.start = base + sub.start_display_time / 1000.0;
-        cue.end = sub.end_display_time > sub.start_display_time && sub.end_display_time != UINT32_MAX
-            ? base + sub.end_display_time / 1000.0
-            : pkt->duration > 0 ? base + pkt->duration * unit : cue.start + 4.0;
-        for (unsigned i = 0; i < sub.num_rects; i++) append_rect(&cue, sub.rects[i]);
-        AcquireSRWLockExclusive(&j->lock);
-        if (cue.text[0] && generation == j->subtitle_generation) {
-            j->cues[j->cue_next] = cue;
-            j->cue_next = (j->cue_next + 1) % MAX_CUES;
-            if (j->cue_count < MAX_CUES) j->cue_count++;
+        double start = base + sub.start_display_time / 1000.0;
+        double end = sub.end_display_time > sub.start_display_time && sub.end_display_time != UINT32_MAX
+            ? base + sub.end_display_time / 1000.0 : -1.0;
+        if (subtitle_kind(ctx->codec_id) == 2) {
+            // Up until the next one, which may be none, when the subtitle doesn't say. A file's own word for it isn't gone by.
+            Picture picture = {0};
+            picture.start = start;
+            picture.end = end > start ? end : HUGE_VAL;
+            read_picture(j, ctx, &sub, &picture);
+            AcquireSRWLockExclusive(&j->lock);
+            if (generation == j->subtitle_generation) {
+                Picture *slot = &j->pictures[j->picture_next];
+                for (int k = 0; k < PICTURE_PARTS; k++) free(slot->data[k]);
+                picture.at.id = ++j->picture_id;
+                *slot = picture;
+                j->picture_next = (j->picture_next + 1) % MAX_PICTURES;
+                if (j->picture_count < MAX_PICTURES) j->picture_count++;
+                memset(picture.data, 0, sizeof picture.data);
+            }
+            ReleaseSRWLockExclusive(&j->lock);
+            for (int k = 0; k < PICTURE_PARTS; k++) free(picture.data[k]);
+        } else {
+            if (end <= start && pkt->duration > 0) end = base + pkt->duration * unit;
+            // Teletext says when a page goes by sending the next, or an empty one.
+            int open = end <= start && ctx->codec_id == AV_CODEC_ID_DVB_TELETEXT;
+            AcquireSRWLockExclusive(&j->lock);
+            if (generation == j->subtitle_generation) {
+                if (ctx->codec_id == AV_CODEC_ID_DVB_TELETEXT)
+                    for (unsigned i = 0; i < j->cue_count; i++) if (j->cues[i].start < start && j->cues[i].end > start) j->cues[i].end = start;
+                for (unsigned i = 0; i < sub.num_rects; i++) {
+                    Cue *cue = &j->cues[j->cue_next];
+                    if (!read_event(cue, sub.rects[i])) continue;
+                    cue->start = start;
+                    cue->end = end > start ? end : start + (open ? 15.0 : 4.0);
+                    j->cue_next = (j->cue_next + 1) % MAX_CUES;
+                    if (j->cue_count < MAX_CUES) j->cue_count++;
+                }
+            }
+            ReleaseSRWLockExclusive(&j->lock);
         }
-        ReleaseSRWLockExclusive(&j->lock);
     }
     avsubtitle_free(&sub);
 }
@@ -1345,7 +1471,7 @@ static DWORD WINAPI demux(void *arg) {
         }
         else if (pkt->stream_index == j->selected_audio) { q_put(j, &j->aq, pkt); WakeAllConditionVariable(&j->moved); }
         else if (j->ic->streams[pkt->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE
-                 && text_subtitle(j->ic->streams[pkt->stream_index]->codecpar->codec_id)) {
+                 && subtitle_kind(j->ic->streams[pkt->stream_index]->codecpar->codec_id)) {
             q_put(j, &j->subtitle_packets, pkt);
             Queue *q = &j->subtitle_packets;
             while (q->head && (q->bytes > SUBTITLE_BYTES || q->count > SUBTITLE_PACKETS ||
@@ -1371,6 +1497,7 @@ __declspec(dllexport) void jp_close(Jp *j) {
     q_clear(&j->vq); q_clear(&j->aq);
     q_clear(&j->video_history); q_clear(&j->audio_history);
     q_clear(&j->subtitle_packets);
+    clear_cues(j);
     av_frame_free(&j->vframe); av_frame_free(&j->aframe);
     if (j->swr) swr_free(&j->swr);
     if (j->tap_swr) swr_free(&j->tap_swr);
@@ -1454,7 +1581,7 @@ static void *jp_open_impl(const char *url, double at, void *d3d11_device, int (*
     for (unsigned i = 0; i < j->ic->nb_streams; i++) {
         AVCodecParameters *params = j->ic->streams[i]->codecpar;
         if ((int)i != j->vi && params->codec_type != AVMEDIA_TYPE_AUDIO &&
-            !(params->codec_type == AVMEDIA_TYPE_SUBTITLE && text_subtitle(params->codec_id)))
+            !(params->codec_type == AVMEDIA_TYPE_SUBTITLE && subtitle_kind(params->codec_id)))
             j->ic->streams[i]->discard = AVDISCARD_ALL;
     }
     // The container's header says what we need for MKV/MP4; a short look fills in the rest (TS, frame rates).
@@ -2247,8 +2374,7 @@ __declspec(dllexport) int jp_seek(Jp *j, double seconds, int forward, int audio)
         timing(GetTickCount64(), "buffered keyframe seek");
         return serial;
     }
-    j->subtitle_generation++;
-    j->cue_count = j->cue_next = 0;
+    clear_cues(j);
     j->seek_req = 1;
     j->seek_to = seconds;
     j->forward = forward;
@@ -2286,7 +2412,7 @@ __declspec(dllexport) int jp_tracks(Jp *j, JpTrack *out, int max) {
             t->index = (int)i; t->kind = kind; t->channels = s->codecpar->ch_layout.nb_channels;
             t->original = (s->disposition & AV_DISPOSITION_ORIGINAL) != 0;
             t->forced = (s->disposition & AV_DISPOSITION_FORCED) != 0;
-            t->text_subtitle = kind == 2 && text_subtitle(s->codecpar->codec_id);
+            t->subtitle = kind == 2 ? subtitle_kind(s->codecpar->codec_id) : 0;
             t->is_default = (s->disposition & AV_DISPOSITION_DEFAULT) != 0;
             snprintf(t->codec, sizeof t->codec, "%s", avcodec_get_name(s->codecpar->codec_id));
             AVDictionaryEntry *e = av_dict_get(s->metadata, "language", NULL, 0);

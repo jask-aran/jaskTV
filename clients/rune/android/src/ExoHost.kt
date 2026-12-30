@@ -101,11 +101,10 @@ class ExoHost(
         isFocusable = false
         isFocusableInTouchMode = false
     }
-    private val subtitleView = SubtitleView(context).apply {
-        setUserDefaultStyle()
-        setUserDefaultTextSize()
-        isFocusable = false
-    }
+    // Only subtitles that are pictures come here; Rune draws text (Subtitles.kt).
+    private val subtitleView = SubtitleView(context).apply { isFocusable = false }
+    private val subtitles = SubtitleSettings()
+    private var pictureCues: List<Cue> = emptyList()
 
     init {
         visibility = View.GONE
@@ -414,6 +413,7 @@ class ExoHost(
         }
         highestGen = gen
         closedGens.removeAll { it < highestGen }
+        subtitles.reset()
         handler.removeCallbacks(restartRunnable)
         // Generation/request/error state first, so even a player-build failure publishes a
         // gen-tagged error snapshot below instead of leaving Rust waiting out its timeout.
@@ -475,7 +475,7 @@ class ExoHost(
         errorCode = 0
         // Drop any cue the player had up: nothing clears SubtitleView on stop(), so
         // the last line would otherwise freeze over the next item/title screen.
-        subtitleView.setCues(emptyList<Cue>())
+        showCues(emptyList(), 0L)
         handler.removeCallbacks(restartRunnable)
         player?.stop()
         player?.clearMediaItems()
@@ -548,6 +548,28 @@ class ExoHost(
         applyFill(fill)
     }
 
+    fun setSubtitles(gen: Int, laterMs: Int, scale: Float, lift: Float, clear: Float) {
+        if (gen != currentGen) return
+        subtitles.laterUs = laterMs * 1000L
+        subtitles.scale = scale
+        subtitles.lift = lift
+        subtitles.clear = clear
+        fitPictures()
+    }
+
+    private fun showCues(cues: List<Cue>, atUs: Long) {
+        pictureCues = Subtitles.show(currentGen, cues, atUs)
+        fitPictures()
+    }
+
+    private fun fitPictures() {
+        // The controls are measured from the foot of the screen, the subtitles from that of the picture.
+        val tall = subtitleView.height
+        val under = height - tall - ((subtitleView.layoutParams as? FrameLayout.LayoutParams)?.topMargin ?: 0)
+        val clear = if (tall > 0) ((subtitles.clear * height - under) / tall).coerceAtLeast(0f) else 0f
+        subtitleView.setCues(pictureCues.map { Subtitles.fitted(it, subtitles, clear) })
+    }
+
     private fun applyFill(fill: Boolean) {
         // ZOOM crops to fill preserving aspect (the Settings "fill"); FIT letterboxes.
         videoLayout.resizeMode =
@@ -611,12 +633,13 @@ class ExoHost(
     }
 
     private fun buildPlayer(): ExoPlayer {
-        val p = ExoPlayer.Builder(context)
+        val p = ExoPlayer.Builder(context, SubtitleRenderers(context, subtitles))
             .setSeekBackIncrementMs(SEEK_INCREMENT_MILLIS)
             .setSeekForwardIncrementMs(SEEK_INCREMENT_MILLIS)
             .setMediaSourceFactory(
                 KeepingSources(
                     DefaultMediaSourceFactory(dataSourceFactory, RateWatchingExtractors { loadRate })
+                        .setSubtitleParserFactory(SubtitleParsers())
                         .setLoadErrorHandlingPolicy(loadErrorPolicy),
                 ) { loadRate },
             )
@@ -708,7 +731,7 @@ class ExoHost(
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                subtitleView.setCues(cueGroup.cues)
+                showCues(cueGroup.cues, cueGroup.presentationTimeUs)
                 // Delivery diagnostic: log only on count transitions (0<->N), never per cue
                 // text, so a silent subtitle track is distinguishable from a layout problem.
                 val n = cueGroup.cues.size
@@ -742,7 +765,7 @@ class ExoHost(
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
         // item's last line while the new one buffers.
-        subtitleView.setCues(emptyList<Cue>())
+        showCues(emptyList(), 0L)
         // Until the new video's size arrives on prepare (onVideoSizeChanged) assume 16:9, not the
         // previous item's shape and not "no ratio", which stretches the first picture to the screen; and apply this request's fill preference (restarts keep it).
         videoLayout.setAspectRatio(16f / 9f)
@@ -958,7 +981,8 @@ class ExoHost(
             for (index in 0 until group.length) {
                 val format = group.getTrackFormat(index)
                 val lang = format.language ?: ""
-                var label = format.label?.takeIf { it.isNotBlank() }
+                // subs.rs `track_name` calls a subtitle track by its language and what the file calls it.
+                var label = if (kind == 2) format.label.orEmpty() else format.label?.takeIf { it.isNotBlank() }
                     ?: languageName(lang).takeIf { it.isNotEmpty() }
                     ?: "Track $index"
                 if (kind == 1) {
@@ -982,6 +1006,7 @@ class ExoHost(
                     // Format.selectionFlags (C.SELECTION_FLAG_*): Rust reads FORCED
                     // for the "· Forced" label suffix; DEFAULT is carried along.
                     format.selectionFlags.toString(),
+                    if (kind == 2 && Subtitles.isPicture(format)) "1" else "0",
                 ).joinToString("|")
             }
         }
