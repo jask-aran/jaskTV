@@ -64,6 +64,7 @@ object Notices {
         // Someone at the TV picked this phone and waits, so it shows over what is on. Without a sound, but it can be felt.
         TYPING("typing-asked", "Typing for a TV", NotificationManager.IMPORTANCE_HIGH, true),
         DOWNLOAD("downloads", "Downloads", NotificationManager.IMPORTANCE_LOW, true),
+        RECORDING("recordings", "Recordings", NotificationManager.IMPORTANCE_LOW, true),
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -77,7 +78,9 @@ object Notices {
         val app = context ?: return
         main.post {
             runCatching {
-                if (isTv(app)) return@runCatching
+                // Recording's wake plan is not the phone's notifications, so it is read on a TV too.
+                if (what == "recording") { RecordService.arm(app); return@runCatching }
+                if (isTv(app)) { if (what == "plan") RecordService.arm(app); return@runCatching }
                 when (what) {
                     "plan" -> look(app)
                     "ask" -> activity?.let { ask(it, false) }
@@ -140,6 +143,8 @@ object Notices {
 
     /** Reads the plan, tells what is due, and sets the alarm for what is next. */
     fun look(context: Context) {
+        // Recording's separate plan goes by the same moments (a change, a restart, an update, the clock).
+        runCatching { RecordService.arm(context) }.onFailure { Log.w(TAG, "recording plan", it) }
         val plan = runCatching { JSONObject(File(context.filesDir, "core/notices.json").readText()) }.getOrNull() ?: return
         val kept = kept(context)
         val profile = plan.optString("profile")

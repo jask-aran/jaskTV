@@ -24,6 +24,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <!-- For as long as a phone downloads (DownloadService.kt). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- For a scheduled recording (RecordService.kt): specialUse is not one of Android 15's six-hour dataSync/mediaProcessing types. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- A phone's reminders (Notices.kt): a start is told to the minute, which only an exact alarm keeps to while the phone sleeps,
@@ -119,9 +121,29 @@
             android:name="app.jasktv.rune.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <service
+            android:name="app.jasktv.rune.RecordService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Records a scheduled programme while the screen is off" />
+        </service>
         <!-- Off until a phone has something to tell, so a TV is never woken for it. -->
         <receiver
             android:name="app.jasktv.rune.NoticeReceiver"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+        <!-- Off until a recording is scheduled: then a restart, an update or a clock change sets its alarm again. -->
+        <receiver
+            android:name="app.jasktv.rune.RecordReceiver"
             android:enabled="false"
             android:exported="false">
             <intent-filter>
