@@ -1468,6 +1468,71 @@ impl State {
 /// One cached stream the Multiview chooser offers: the row's words and the item core will be asked to claim.
 pub(crate) struct CachedRow { pub title: String, pub detail: String, pub item: Playing }
 
+/// What one title page had that the Multiview chooser can offer: its copies and own files, without the rest of the page.
+#[derive(Clone)]
+pub(crate) struct TitleStreams { pub card: crate::Card, pub copies: Vec<crate::model::Copy>, pub own: Vec<crate::model::Episode> }
+
+/// The most title pages whose streams are remembered.
+const TITLE_STREAMS_KEEP: usize = 24;
+
+thread_local! {
+    static TITLE_STREAMS: std::cell::RefCell<std::collections::VecDeque<TitleStreams>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn same_title(a: &crate::Card, b: &crate::Card) -> bool {
+    (!a.key.is_empty() && a.key == b.key) || (a.tmdb.is_some() && a.tmdb == b.tmdb && a.show == b.show)
+}
+
+/// Remembers a title page's playable entries for the Multiview chooser. Polling clears `State::titles` while
+/// something plays, and pages expire after two minutes, so only the playable parts are kept, bounded and newest
+/// first, without the URLs and artwork of the page.
+pub(crate) fn remember_title_page(page: &crate::TitlePage) {
+    let copies: Vec<crate::model::Copy> = page.copies.iter().filter(|c| !c.media_key.is_empty())
+        .map(|c| crate::model::Copy { label: c.label.clone(), media_key: c.media_key.clone(), version: c.version.clone(), provider: c.provider.clone(), ..Default::default() })
+        .collect();
+    let own: Vec<crate::model::Episode> = page.own.iter().filter(|e| !e.media_key.is_empty())
+        .map(|e| crate::model::Episode { label: e.label.clone(), name: e.name.clone(), media_key: e.media_key.clone(), ..Default::default() })
+        .collect();
+    if copies.is_empty() && own.is_empty() { return; }
+    let entry = TitleStreams { card: page.card.clone(), copies, own };
+    TITLE_STREAMS.with(|c| {
+        let mut all = c.borrow_mut();
+        all.retain(|t| !same_title(&t.card, &page.card));
+        all.push_front(entry);
+        while all.len() > TITLE_STREAMS_KEEP { all.pop_back(); }
+    });
+}
+
+/// The remembered titles' playable entries, newest first.
+#[cfg(test)]
+pub(crate) fn cached_title_streams() -> Vec<TitleStreams> { TITLE_STREAMS.with(|c| c.borrow().iter().cloned().collect()) }
+
+#[cfg(test)]
+pub(crate) fn forget_title_streams() { TITLE_STREAMS.with(|c| c.borrow_mut().clear()); }
+
+/// Every remembered title's copies and own files as chooser rows; the same shape as the games and channels rows.
+pub(crate) fn multiview_title_streams() -> Vec<CachedRow> {
+    TITLE_STREAMS.with(|c| {
+        let mut out = Vec::new();
+        let all = c.borrow();
+        for t in all.iter() {
+            for copy in &t.copies {
+                if copy.media_key.is_empty() { continue; }
+                let detail = if copy.version.is_empty() { copy.provider.clone() } else { copy.version.clone() };
+                let play = Playing { title: t.card.title.clone(), subtitle: Some(copy.label.clone()).filter(|l| !l.is_empty()), media_key: copy.media_key.clone(), ..Default::default() };
+                out.push(CachedRow { title: format!("{} · {}", t.card.title, copy.label), detail, item: play });
+            }
+            for ep in &t.own {
+                if ep.media_key.is_empty() { continue; }
+                let play = Playing { title: t.card.title.clone(), subtitle: Some(ep.label.clone()), media_key: ep.media_key.clone(), ..Default::default() };
+                out.push(CachedRow { title: format!("{} · {}", t.card.title, ep.label), detail: ep.name.clone().unwrap_or_default(), item: play });
+            }
+        }
+        out
+    })
+}
+
 impl Guide {
     fn view_is_sport(&self) -> bool { self.tab() == View::Sport }
 
@@ -1482,8 +1547,9 @@ impl Guide {
     }
 
     /// Cached TV channels with a stream key: the TV page's cards (My TV and its country's channels), then any channel
-    /// of the all-channels list whose keys are cached there or on the open channel's page. A channel with no cached
-    /// key needs core to list its streams first, so it waits for its page rather than being offered unplayable.
+    /// of the all-channels list whose keys are cached there or on the open channel's page; a channel only on the
+    /// all-channels list uses the first streams its own card carries. A channel with no cached key needs core to list
+    /// its streams first, so it waits for its page rather than being offered unplayable.
     pub(crate) fn multiview_channels(&self) -> Vec<CachedRow> {
         let now = self.now;
         let row = |name: &str, keys: &[String], on: Option<&(i64, i64, String)>| -> Option<CachedRow> {
@@ -1525,9 +1591,12 @@ impl Guide {
             keys.entry(d.card.key.as_str()).or_insert((d.card.name.as_str(), ks));
         }
         for c in &self.browse.cards {
-            if let Some((name, keys)) = keys.get(c.mark.key.as_str()) {
-                if let Some(r) = row(*name, *keys, c.now.as_ref()) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
-            }
+            let (name, keys) = match keys.get(c.mark.key.as_str()) {
+                Some((name, keys)) => (*name, *keys),
+                None if !c.keys.is_empty() => (c.mark.name.as_str(), c.keys.as_slice()),
+                None => continue,
+            };
+            if let Some(r) = row(name, keys, c.now.as_ref()) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
         }
         out
     }
@@ -1574,6 +1643,14 @@ impl Guide {
     pub(crate) fn test_multiview_browse(&mut self, cards: &[(&str, &str)]) {
         self.browse.cards = cards.iter().map(|(key, name)| Listed {
             mark: Mark { key: (*key).into(), name: (*name).into(), ..Default::default() }, ..Default::default()
+        }).collect();
+    }
+
+    /// Test fixture: the all-channels list as `(channel key, name, stream keys)` rows.
+    pub(crate) fn test_multiview_browse_keys(&mut self, cards: &[(&str, &str, &[&str])]) {
+        self.browse.cards = cards.iter().map(|(key, name, keys)| Listed {
+            mark: Mark { key: (*key).into(), name: (*name).into(), ..Default::default() },
+            keys: keys.iter().map(|k| (*k).to_string()).collect(), ..Default::default()
         }).collect();
     }
 

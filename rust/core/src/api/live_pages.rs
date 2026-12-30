@@ -731,6 +731,21 @@ fn genre_word(g: Genre) -> &'static str {
 
 // ---- All channels ------------------------------------------------------------------------------------------------
 
+/// One All channels card: its name, logo, genre, how many streams it has, what is on now and the first streams to try.
+fn listed_card(shown: &Shown, i: usize) -> Value {
+    let c = &shown.all.channels[i];
+    let place = shown.all.lineup.place(i);
+    let streams = match place {
+        Some((_, e, _)) => e.channels.iter().map(|&v| shown.all.channels[v].copies.len()).sum(),
+        None => c.copies.len(),
+    };
+    let keys: Vec<&str> = shown.streams(i, None).into_iter().take(6).map(|s| s.0).collect();
+    json!({
+        "key": c.key, "name": shown.name(i), "logo": shown.logo(i), "genre": genre_word(c.genre),
+        "main": place.is_some_and(|p| p.1.main), "streams": streams, "keys": keys, "now": shown.showing(i),
+    })
+}
+
 /// One country's channels (the viewer's first, unless asked for another), what is on each now, and the countries
 /// there are.
 pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
@@ -748,21 +763,7 @@ pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
         .map(|i| (shown.rank(i), i))
         .collect();
     list.sort();
-    let cards: Vec<Value> = list
-        .iter()
-        .map(|&(_, i)| {
-            let c = &all.channels[i];
-            let place = all.lineup.place(i);
-            let streams = match place {
-                Some((_, e, _)) => e.channels.iter().map(|&v| all.channels[v].copies.len()).sum(),
-                None => c.copies.len(),
-            };
-            json!({
-                "key": c.key, "name": shown.name(i), "logo": shown.logo(i), "genre": genre_word(c.genre),
-                "main": place.is_some_and(|p| p.1.main), "streams": streams, "now": shown.showing(i),
-            })
-        })
-        .collect();
+    let cards: Vec<Value> = list.iter().map(|&(_, i)| listed_card(&shown, i)).collect();
     let mut countries: Vec<(&str, usize)> = all.regions().into_iter().filter(|(r, _)| !r.is_empty()).collect();
     countries.sort_by_key(|(r, n)| (homes.iter().position(|h| h == r).unwrap_or(homes.len()), std::cmp::Reverse(*n), *r));
     let mine: Vec<Value> = mine(core, &all)
@@ -1571,6 +1572,25 @@ mod tests {
         let silent = Seen { made: "h264 none".into(), ..went(0.4, 0.0) };
         let l = Learnt { now: 2000, seen: HashMap::from([("s".to_string(), silent)]), ..Default::default() };
         assert!(l.place("s", 400, false) > l.place("n", 100, false));
+    }
+
+    /// An All channels card carries its first streams' keys, capped at six, so a client can offer a channel it has
+    /// not opened the page of without asking core for its streams first.
+    #[test]
+    fn an_all_channels_card_lists_the_first_six_stream_keys() {
+        use jasktv_engine::live::channels::{build, Row};
+        let rows: Vec<Row> = (0..7)
+            .map(|i| Row { id: format!("s{i}"), name: "UK: EXAMPLE HD".into(), category: "UK| GENERAL".into(), ..Default::default() })
+            .collect();
+        let all = build(&rows, &Default::default());
+        assert_eq!(all.channels.len(), 1);
+        assert_eq!(all.channels[0].copies.len(), 7, "seven copies of one channel");
+        let shown = Shown { all: &all, stations: &[], now: 1_000, learnt: Learnt::default() };
+        let card = listed_card(&shown, 0);
+        let keys: Vec<&str> = card["keys"].as_array().expect("keys").iter().map(|k| k.as_str().unwrap()).collect();
+        let want: Vec<&str> = all.channels[0].copies.iter().take(6).map(String::as_str).collect();
+        assert_eq!(keys, want, "the first six stream keys, in the order they are tried");
+        assert_eq!(card["streams"], json!(7), "the count still says all seven");
     }
 
     #[test]

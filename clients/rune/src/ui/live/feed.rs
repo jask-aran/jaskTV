@@ -281,7 +281,7 @@ pub(crate) struct Mark { pub key: String, pub name: String, pub logo: Option<Str
 /// One of a country's channels, in All channels and the picker.
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct Listed { #[serde(flatten)] pub mark: Mark, pub genre: String, pub main: bool, pub streams: usize, pub now: Option<Prog> }
+pub(crate) struct Listed { #[serde(flatten)] pub mark: Mark, pub genre: String, pub main: bool, pub streams: usize, pub keys: Vec<String>, pub now: Option<Prog> }
 
 /// A country's channels (`/api/live/channels`), in the order its line-up has them.
 #[derive(Default, Deserialize)]

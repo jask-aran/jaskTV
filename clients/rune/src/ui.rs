@@ -10014,6 +10014,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
     }
     if !shown || ((centre || tv) && (s.player_sources || s.player_episodes)) {
+        // A phone's centre play/pause stays up over Multiview after the ordinary chrome hides: the bottom row has
+        // no pause pill there, and the Multiview bar has no play action of its own.
+        if !shown && centre && s.multiview.is_some() && !panels_any && p.error.is_none() && p.waits.is_none() {
+            root = root.child(centre_transport(p, playing, phone, span.is_some()));
+        }
         let root = mount_sheets(root);
         return if p.player_more { root.child(player_more_sheet(s, p, w, h, pad_t, pad_b, pad_l, pad_r)) } else { root };
     }

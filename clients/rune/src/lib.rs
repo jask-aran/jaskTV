@@ -6775,10 +6775,7 @@ impl State {
                 net::get(&self.handle, &format!("/api/owned-title?key={}", enc(&key)), move |s: &mut State, r: Result<TitlePage, String>, tx| {
                     if s.open.is_empty() { tx.live_only(); } // as below
                     if r.is_err() { s.page_retry = Some(s.clock + 3.0); }
-                    if let Ok(page) = r {
-                        let season = page.merged().first().map(|(e, _)| e.season).unwrap_or(1);
-                        for o in s.open.iter_mut().filter(|o| o.card.key == key) { o.season = season; o.page = Some(page.clone()); }
-                    }
+                    if let Ok(page) = r { s.take_owned_title(&key, page); }
                 });
             }
             return entry;
@@ -6789,6 +6786,7 @@ impl State {
         self.titles.retain(|(at, _)| stamp - at < 120.0);
         if let Some((_, cached)) = self.titles.iter().find(|(_, o)| matches(o)) {
             let entry = Open { card: entry.card, late: cached.page.as_ref().is_none_or(|p| p.waits_for("details")), ..cached.clone() };
+            if let Some(page) = &entry.page { crate::ui::live::remember_title_page(page); }
             self.warm_art(&entry.card, entry.page.as_ref().and_then(|p| p.details.as_ref()), false);
             return entry;
         }
@@ -6797,6 +6795,13 @@ impl State {
         self.titles.push_back((stamp, entry.clone()));
         self.ask_title(stamp, show, id, true);
         entry
+    }
+
+    /// An owned title's answer: remembers its playable entries for the Multiview chooser and fills its open page.
+    fn take_owned_title(&mut self, key: &str, page: model::TitlePage) {
+        crate::ui::live::remember_title_page(&page);
+        let season = page.merged().first().map(|(e, _)| e.season).unwrap_or(1);
+        for o in self.open.iter_mut().filter(|o| o.card.key == key) { o.season = season; o.page = Some(page.clone()); }
     }
 
     /// What core has at hand comes first (`now`), in a few milliseconds. Only when something of it is still to come is the
@@ -6820,6 +6825,7 @@ impl State {
             Err(_) if now => return true,
             Err(_) => { s.titles.retain(|item| !current(item)); s.page_retry = Some(s.clock + 3.0); return false }
         };
+        crate::ui::live::remember_title_page(&page);
         let eps = page.merged();
         let season = page.continuation.as_ref().and_then(|w| w.season).or_else(|| eps.first().map(|(e, _)| e.season)).unwrap_or(1);
         if let Some((_, cached)) = s.titles.iter_mut().find(|item| current(item)) {
@@ -7681,6 +7687,7 @@ haptics::answered(&r);
 
     /// The player's episodes are there. A remote or keyboard lands on the playing one's row, else the first of the season shown.
     fn take_player_title(&mut self, page: model::TitlePage, keyboard: bool, tx: &mut Tx) {
+        crate::ui::live::remember_title_page(&page);
         let current = self.play.as_ref().and_then(|p| p.item.season.zip(p.item.episode));
         let merged = page.merged();
         let target = current.filter(|se| merged.iter().any(|(e, _)| (e.season, e.episode) == *se)).or_else(|| {
@@ -9315,9 +9322,10 @@ impl State {
     }
 
     /// Whether Multiview can collapse to the ordinary single player: the chooser is closed, at most one pane is
-    /// playing and no claim is still on its way (ending now would overtake the answer and drop that pane).
+    /// playing, no claim is still on its way (ending now would overtake the answer and drop that pane), and no
+    /// holder card is waiting for its take/leave action.
     fn mv_can_settle(&self) -> bool {
-        !self.mv_chooser && self.mv_pending.is_empty()
+        !self.mv_chooser && self.mv_pending.is_empty() && self.mv_holder.is_none()
             && self.multiview.as_ref().is_some_and(|m| m.panes.len() <= 1)
     }
 
@@ -9345,6 +9353,9 @@ impl State {
     fn drop_multiview(&mut self) {
         if let Some(m) = self.multiview.take() {
             self.end_multiview(&m);
+            // Hand Android's hosts their full frame back now: leaving to a page never draws the single player.
+            #[cfg(engine)]
+            crate::ui::multiview::leave_bounds();
             self.mv_lanes.clear();
             self.mv_book.clear();
             self.mv_pending.clear();
@@ -15746,6 +15757,44 @@ mod tests {
             let bodies: Vec<serde_json::Value> = positions.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
             let body = bodies.iter().find(|b| b["key"] == "movie|u|a").expect("the non-chosen pane saved its place");
             assert_eq!((body["p"].as_i64(), body["d"].as_i64()), (Some(15000), Some(120000)));
+        }
+
+        #[test]
+        fn title_pages_remember_their_streams_however_they_arrived() {
+            let mut s = new_state();
+            let card = crate::model::Card { key: "movie:9".into(), title: "Saved Film".into(), tmdb: Some(9), ..Default::default() };
+            let page = crate::model::TitlePage {
+                card: card.clone(),
+                copies: vec![crate::model::Copy { label: "HD".into(), media_key: "movie|u|9".into(), provider: "A".into(), ..Default::default() }],
+                ..Default::default()
+            };
+            let has = |key: &str| crate::ui::live::cached_title_streams().iter().any(|t| t.copies.iter().any(|c| c.media_key.as_str() == key));
+            // The answer to a title page ask.
+            crate::ui::live::forget_title_streams();
+            s.titles.push_back((1.0, Open { card: card.clone(), page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None }));
+            assert!(!s.take_title(1.0, false, 9, false, Ok(page.clone())));
+            assert!(has("movie|u|9"), "take_title remembers the page's streams");
+            // Reopening a cached title page before poll clears it.
+            crate::ui::live::forget_title_streams();
+            s.title(card);
+            assert!(has("movie|u|9"), "the cached title page remembers its streams");
+            // An owned title's answer (no TMDB id).
+            crate::ui::live::forget_title_streams();
+            let owned = crate::model::Card { key: "own-film".into(), title: "Own Film".into(), owned: true, ..Default::default() };
+            let owned_page = crate::model::TitlePage {
+                card: owned.clone(),
+                own: vec![crate::model::Episode { label: "My File".into(), media_key: "own:file1".into(), ..Default::default() }],
+                ..Default::default()
+            };
+            s.open.push(Open { card: owned, page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None });
+            s.take_owned_title("own-film", owned_page);
+            assert!(has("own:file1"), "the owned-title answer remembers its own file");
+            assert!(s.open.last().unwrap().page.is_some());
+            // The player's episode sheet's title page.
+            let mut tx = Tx::default();
+            s.take_player_title(page, false, &mut tx);
+            assert!(has("movie|u|9"), "take_player_title remembers the show's streams");
+            crate::ui::live::forget_title_streams();
         }
 
         #[test]

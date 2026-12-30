@@ -327,6 +327,10 @@ fn choices(s: &State) -> Vec<Choice> {
             push(ep.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, ep.label), ep.name.clone().unwrap_or_default(), false);
         }
     }
+    // Remembered page streams outlive `s.titles`, which polling clears while anything plays.
+    for row in crate::ui::live::multiview_title_streams() {
+        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
+    }
     out
 }
 
@@ -493,6 +497,7 @@ mod tests {
     fn says(rt: &Rt, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
 
     fn runtime(sz: (f32, f32), fill: impl FnOnce(&mut State)) -> Rt {
+        crate::ui::live::forget_title_streams();
         let app = rune::App::new(rune::AppSpec::without_init("t", sz, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.free_now_due = f64::MAX;
@@ -823,6 +828,18 @@ mod tests {
     }
 
     #[test]
+    fn leaving_multiview_for_a_page_resets_android_host_bounds() {
+        let (mut rt, _probes) = mv_runtime(&["live|u|a", "live|u|b"], true);
+        let lanes: Vec<u8> = ["p0", "p1"].iter().map(|id| rt.state.mv_lanes.get(*id).expect("a lane per pane").lane).collect();
+        let _ = take_bounds_calls();
+        rt.update(|s, tx| s.alongside_back(tx));
+        settle(&mut rt);
+        assert!(rt.state.multiview.is_none() && rt.state.play.is_none(), "Back from the grid leaves Multiview for the page, without drawing a single player");
+        let calls = take_bounds_calls();
+        for lane in &lanes { assert!(calls.contains(&(*lane, None)), "lane {lane} is reset when leaving to a page: {calls:?}"); }
+    }
+
+    #[test]
     fn the_chooser_lists_live_games_channels_and_cached_own_files() {
         let phone = phone_layout();
         let max = crate::multiview::max_panes(phone);
@@ -982,6 +999,117 @@ mod tests {
         press(&mut rt, Key::Enter);
         settle(&mut rt);
         assert!(rt.state.multiview.is_none() && rt.state.play.is_none(), "leaving the card closes this session");
+    }
+
+    #[test]
+    fn play_pause_stays_in_multiview_when_the_phone_controls_are_hidden() {
+        if on_tv() || !phone_layout() { return; }
+        let (mut rt, probes) = mv_runtime(&["live|u|a", "live|u|b"], false);
+        rt.update(|s, _| {
+            if let Some(p) = &mut s.play { p.tv_controls_hidden = true; p.shown_until = 0.0; p.controls_pinned = false; }
+        });
+        settle(&mut rt);
+        assert!(!rt.state.play.as_ref().unwrap().controls_shown(rt.state.clock, false), "the phone controls are hidden");
+        assert!(has(&rt, "mv-actions"), "the Multiview bar is drawn");
+        assert!(has(&rt, "pause"), "the centre play/pause stays over Multiview while the ordinary controls are hidden");
+        let before = rt.state.play.as_ref().unwrap().playing();
+        focus(&mut rt, "pause");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(rt.state.play.as_ref().unwrap().playing(), !before, "the chosen pane pauses or resumes");
+        assert_eq!(probes[0].playing.load(Ordering::Relaxed), !before, "the chosen pane's engine got the command");
+    }
+
+    #[test]
+    fn the_chooser_offers_remembered_library_own_files_while_playback_polls() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let probe = Probe::new(false);
+        let p = probe.clone();
+        let page = TitlePage {
+            card: ModelCard { key: "own-film".into(), title: "Own Film".into(), owned: true, ..Default::default() },
+            own: vec![Episode { label: "My File".into(), media_key: "own:file1".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut rt = runtime(size(), move |s| {
+            crate::ui::live::remember_title_page(&page);
+            s.multiview = Some(Multiview::new_for("s-title-chooser".into(), phone));
+            s.mv_max = max;
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+            let id = "p0".to_string();
+            let item = Playing { title: "Playing".into(), media_key: "live|u|a".into(), ..Default::default() };
+            crate::test_backend(Box::new(PaneProbe(p.clone())));
+            s.open_claimed_pane(&Proposed::new(id.clone(), item), &Accepted { id, k: "live|u|a".into(), source: "login".into() });
+            s.titles.clear();
+        });
+        assert!(has(&rt, "mv-chooser"));
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        settle(&mut rt);
+        assert!(rt.state.titles.is_empty(), "polling cleared the title-page cache while something played");
+        let rows = choices(&rt.state);
+        assert!(rows.iter().any(|c| c.title == "Own Film · My File" && matches!(&c.pick, Pick::Item(p) if p.media_key == "own:file1")),
+            "the remembered own file is still offered after polling");
+        assert!(says(&rt, "Own Film · My File"), "the remembered own-file row is drawn in the chooser");
+    }
+
+    #[test]
+    fn the_chooser_offers_an_all_channels_entry_with_its_own_stream_key() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let mut rt = runtime(size(), move |s| {
+            s.multiview = Some(Multiview::new_for("s-all-channels".into(), phone));
+            s.mv_max = max;
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+            s.live.test_multiview_browse_keys(&[("gb:other", "Other Channel", &["u|own-key"])]);
+        });
+        let rows = choices(&rt.state);
+        let row = rows.iter().find(|c| c.title == "Other Channel").expect("the all-channels row is offered");
+        assert!(matches!(&row.pick, Pick::Item(p) if p.media_key == "live|u|own-key"),
+            "the row claims the card's own stream key, without the TV page or a channel page cached");
+        assert!(says(&rt, "Other Channel"), "the all-channels row is drawn");
+    }
+
+    #[test]
+    fn the_in_use_card_take_action_works_after_the_chooser_closes_on_one_pane() {
+        let probe = Probe::new(false);
+        let inside = vec![probe.clone()];
+        let mut rt = runtime(size(), move |s| {
+            panes_into(s, &["live|u|a"], &inside);
+            s.mv_chooser = true;
+            s.watching = vec![Watching { name: "Held".into(),
+                play: Some(Playing { title: "Held".into(), subtitle: Some("Film".into()), media_key: "movie|u|b".into(), ..Default::default() }),
+                ..Default::default() }];
+        });
+        let holder = Holder { device: "d".into(), name: "Living room TV".into(), title: "Film".into(), detail: "Bedroom".into(), can_stop: true, ..Default::default() };
+        crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p1".into(), why: "holder".into(), holder: Some(holder.clone()) }], note: Some(holder.words()), ..Default::default() }));
+        focus(&mut rt, "mv-chooser-row-1");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(rt.state.mv_holder, Some(holder));
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        settle(&mut rt);
+        assert!(rt.state.multiview.is_some(), "one pane with a holder card stays in Multiview across a poll");
+        assert_eq!(rt.state.mv_holder, Some(holder));
+        assert!(has(&rt, "mv-holder") && has(&rt, "in-use-take") && has(&rt, "in-use-leave"), "the holder card and its actions stay");
+        let added = Probe::new(false);
+        crate::test_login_stop_reply(Ok(serde_json::json!({ "ok": true })));
+        crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p1".into(), k: "movie|u|b".into(), source: "login".into() }], ..Default::default() }));
+        crate::test_backend(Box::new(PaneProbe(added)));
+        focus(&mut rt, "in-use-take");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        let stopped = crate::test_take_stopped();
+        assert_eq!(stopped.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(body["k"], "movie|u|b", "take stops the holder of the refused pane's key");
+        assert_eq!(rt.state.mv_holder, None, "taking it clears the holder card");
+        assert_eq!(rt.state.multiview.as_ref().unwrap().panes.len(), 2, "the refused pane is added once stopped");
     }
 
     #[test]

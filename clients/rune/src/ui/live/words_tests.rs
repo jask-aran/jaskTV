@@ -86,7 +86,7 @@ fn with_browse(s: &mut State) {
     let mark = Mark { key: "GB:one".into(), name: "One".into(), logo: None };
     g.browse = Browse {
         region: "GB".into(), homes: 1, countries: vec![Country { code: "GB".into(), name: "United Kingdom".into() }],
-        cards: vec![Listed { mark: mark.clone(), genre: "entertainment".into(), main: true, streams: 2, now: Some((g.now, g.now + 30 * MIN, "A programme".into())) }],
+        cards: vec![Listed { mark: mark.clone(), genre: "entertainment".into(), main: true, streams: 2, now: Some((g.now, g.now + 30 * MIN, "A programme".into())), ..Default::default() }],
         mine: vec![mark.clone()], ..Default::default()
     };
     g.browse.sort();
