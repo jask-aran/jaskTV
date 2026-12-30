@@ -90,6 +90,17 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn logins_news_count() -> usize { LOGINS_NEWS.with(|c| c.get()) }
 
+#[cfg(test)]
+thread_local! {
+    static STATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn state_builds() -> usize { STATE_BUILDS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_state_builds() { STATE_BUILDS.with(|c| c.set(0)); }
+
 /// Gives the app around this core a command from another device.
 pub(crate) fn receive(command: Value) {
     let handler = RECEIVE.lock().unwrap().clone();
@@ -1106,6 +1117,8 @@ impl LanPeer {
 
     /// What this device says of itself, at every heartbeat and when it changes.
     pub(crate) fn state(&self, me: &str) -> Value {
+        #[cfg(test)]
+        STATE_BUILDS.with(|c| c.set(c.get() + 1));
         let t = now();
         let mut f = json!({ "ping": t });
         if self.link.serves() {

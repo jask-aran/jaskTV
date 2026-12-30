@@ -186,9 +186,10 @@ pub(crate) fn forget(device: &str) { with(|s| s.peers.remove(device)); }
 pub(crate) fn outgoing(core: &Core, me: &str, key: &AccountKey) -> Vec<String> {
     let presence = if core.link.in_app() { crate::lanpeer::local_presence() } else { Value::Null };
     for (id, server) in with(State::lapsed) { core.lan.far_gone(&id, server); }
-    let state = core.lan.state(me);
+    // Nobody linked needs no frame: building one reads the recorder state, and on a TV that can spawn `df`.
+    let state = with(|s| s.peers.values().any(|p| p.proven)).then(|| core.lan.state(me));
     with(|s| {
-        s.next(me, key, &presence, || state);
+        s.next(me, key, &presence, move || state.unwrap_or_else(|| core.lan.state(me)));
         std::mem::take(&mut s.queue)
     })
 }
@@ -223,6 +224,41 @@ mod tests {
     use super::*;
 
     const KEY: AccountKey = [7; 32];
+
+    fn bare_core(dir: &std::path::Path) -> std::sync::Arc<Core> {
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let services = std::sync::Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = std::sync::Arc::new(crate::images::Images::new(dir.join("images"), 0));
+        let meta = std::sync::Arc::new(crate::meta::Meta::new(dir.join("meta")));
+        let anime = crate::anime::Anime::nobody(&dir.join("anime"));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        std::sync::Arc::new(Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: Vec::new(),
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images, meta, anime, library: None, media: None, api: crate::api::Api::new(dir.join("api")),
+        })
+    }
+
+    /// With no far device linked there is no frame to build: a greeting must not read the recorder state for a peer
+    /// that will never see it.
+    #[test]
+    fn an_idle_account_link_greets_without_building_presence() {
+        let dir = std::env::temp_dir().join(format!("jasktv-far-idle-{}-{}", std::process::id(), random_hex(4)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = bare_core(&dir);
+        greet();
+        crate::lanpeer::clear_state_builds();
+        let out = outgoing(&core, "me", &KEY);
+        assert_eq!(out.len(), 1, "the greeting is queued");
+        assert_eq!(crate::lanpeer::state_builds(), 0, "nothing was sent, so no presence was built");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Two devices and the messages between them. What each took as frames.
     struct Two { a: State, b: State, pa: Value, pb: Value }
