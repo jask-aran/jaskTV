@@ -880,15 +880,23 @@ mod tests {
             let fig = Arc::new(Mutex::new(Figure::default()));
             let (mut src, from) = tokio::io::duplex(2 << 20);
             let (to, mut drained) = tokio::io::duplex(1024);
+            let (ready_tx, ready) = tokio::sync::oneshot::channel();
             let writer = tokio::spawn(async move {
                 src.write_all(&vec![b'x'; 1 << 20]).await.unwrap();
-                for _ in 0..40 { src.write_all(&[b'y'; 16 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(12)).await; }
+                // The trickle starts only after the reader has taken the burst, so none queues behind it and is dropped as buffered.
+                let _ = ready.await;
+                for _ in 0..60 { src.write_all(&[b'y'; 16 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(12)).await; }
                 src.shutdown().await.unwrap();
             });
             let reader = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 let mut b = [0u8; 64 << 10];
-                while let Ok(n) = drained.read(&mut b).await { if n == 0 { break; } }
+                let (mut seen, mut ready) = (0usize, Some(ready_tx));
+                while let Ok(n) = drained.read(&mut b).await {
+                    if n == 0 { break; }
+                    seen += n;
+                    if seen >= 1 << 20 { if let Some(tx) = ready.take() { let _ = tx.send(()); } }
+                }
             });
             pump(from, to, CHUNK, Some(Meter::new(fig.clone(), None)), None).await.unwrap();
             writer.await.unwrap(); reader.await.unwrap();
