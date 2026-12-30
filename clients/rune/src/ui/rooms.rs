@@ -384,6 +384,13 @@ fn pill_with(key: String, words: &str, glyph: &'static rune::Icon, primary: bool
     pill(&key, words, glyph, primary, press)
 }
 
+#[cfg(test)]
+thread_local! { static ROOM_BUTTONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// How many times the player's Watch together button was built since the last call.
+#[cfg(test)]
+pub(crate) fn take_room_buttons() -> usize { ROOM_BUTTONS.with(|c| c.replace(0)) }
+
 /// The player's room layer: the Room button in its top bar, the chat and reactions beside (TV, computer) or over
 /// (phone) the picture, and the pause/seek toast and version nudge. None for the button only when no player is up.
 pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
@@ -396,15 +403,19 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
     let top = (safe[0] + 12.0).max(16.0);
     let right = (safe[1] + 14.0).max(16.0);
-    let words = if in_room && !chrome.code.is_empty() { format!("Room · {}", chrome.code) } else { "Watch together".into() };
-    let button = row().key("player-room").pin(None, Some(top), Some(right), None).h(if tv { 38.0 } else { 40.0 }).px(if tv { 11.0 } else { 13.0 })
-        .gap(7.0).radius(20.0).items_center().fill(white(0.18)).hover_fill(white(0.30)).border(1.0, white(0.20))
-        .cursor(Cursor::Pointer).focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.34))
-        .help("Watch together").label("Watch together")
-        .on_press(move |s: &mut State, tx: &mut Tx| open_room(s, tx))
-        .child(icon(&icons::DEVICES, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
-        .child(label(words, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate());
-    if shown { root = root.child(button); }
+    if shown {
+        #[cfg(test)]
+        ROOM_BUTTONS.with(|c| c.set(c.get() + 1));
+        let words = if in_room && !chrome.code.is_empty() { format!("Room · {}", chrome.code) } else { "Watch together".into() };
+        let button = row().key("player-room").pin(None, Some(top), Some(right), None).h(if tv { 38.0 } else { 40.0 }).px(if tv { 11.0 } else { 13.0 })
+            .gap(7.0).radius(20.0).items_center().fill(white(0.18)).hover_fill(white(0.30)).border(1.0, white(0.20))
+            .cursor(Cursor::Pointer).focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.34))
+            .help("Watch together").label("Watch together")
+            .on_press(move |s: &mut State, tx: &mut Tx| open_room(s, tx))
+            .child(icon(&icons::DEVICES, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
+            .child(label(words, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate());
+        root = root.child(button);
+    }
     if let Some(text) = chrome.toast {
         root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
             .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
@@ -962,6 +973,23 @@ mod tests {
         rooms::clear_snapshot_clones();
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert_eq!(rooms::snapshot_clones(), 0, "the player copied the room snapshot on each frame");
+    }
+
+    /// Hidden controls build no Watch together button; showing them builds it again.
+    #[test]
+    fn a_hidden_players_controls_build_no_room_button() {
+        let mut rt = runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+        });
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
+        settle(&mut rt);
+        let _ = take_room_buttons();
+        for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert_eq!(take_room_buttons(), 0, "the hidden player built its Watch together button every frame");
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
+        for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert!(take_room_buttons() > 0, "a shown player still builds its Watch together button");
+        assert!(has(&rt, "player-room"));
     }
 
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
