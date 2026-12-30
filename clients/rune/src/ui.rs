@@ -5484,7 +5484,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
             // As high as they are once TMDB’s are among them: a show’s are two lines, and the ratings one more.
             .child(title_badges(s, card, page, d, width).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 45.0, _ => 72.0 }));
-        info = info.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, width), None => actions_room(s, page, width) });
+        info = info.child(title_actions(s, page, card, &eps, width));
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
         if let Some(o) = overview {
@@ -5547,7 +5547,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         let content_w = (inner_w(w) - inset_x - page_right(inner)).max(240.0);
         let mut below = col().key("title-below-hero").w_full().pl(inset_x).pr(page_right(inner)).pt(if on_tv() { 15.0 } else { 18.0 }).gap(if on_tv() { 12.0 } else { 14.0 });
         let actions_w = if on_tv() { content_w.min(tv_metrics::TITLE_ACTIONS_MAX_W) } else { content_w.min(980.0) };
-        below = below.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, actions_w), None => actions_room(s, page, actions_w) });
+        below = below.child(title_actions(s, page, card, &eps, actions_w));
         if files_known.is_some() {
             if let Some(note) = &s.watchlist_note { below = below.child(label(note.clone(), 12.5, 400.0, c(DIM))); }
         }
@@ -5880,6 +5880,22 @@ fn actions_room(s: &State, page: Option<&TitlePage>, width: f32) -> El {
     room.child(label(said, 14.0, 400.0, c(DIM)).wrap())
 }
 
+/// The room a show's Record control takes below the actions row, and the gap above it; both the room made while a
+/// title's files are coming and the final actions use these so nothing under them moves.
+const TITLE_RECORD_H: f32 = 60.0;
+const TITLE_RECORD_GAP: f32 = 10.0;
+
+/// A title's Play row (or its room while the files are still coming) and, for a show, Record under it.
+fn title_actions(s: &State, page: Option<&TitlePage>, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
+    let actions = match page.filter(|p| !p.waits_for("files")) {
+        Some(p) => play_buttons(s, p, card, eps, width),
+        None => actions_room(s, page, width),
+    };
+    let Some(record) = recordings::title_control(s, card) else { return actions };
+    col().w(width).gap(TITLE_RECORD_GAP).child(actions)
+        .child(row().w(width).h(TITLE_RECORD_H).items_center().justify_center().child(record))
+}
+
 /// What a title's Play button plays.
 struct ToPlay<'a> { item: Playing, pos: Option<&'a Position>, episode: Option<(i64, i64)>, count: usize }
 
@@ -6068,7 +6084,6 @@ fn play_buttons(
         let card = card.clone();
         actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
-    if let Some(record) = recordings::title_control(s, card) { actions = actions.child(record); }
     actions
 }
 

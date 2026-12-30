@@ -8148,7 +8148,7 @@ haptics::answered(&r);
     pub fn finish_credits(&mut self, tx: &mut Tx) {
         #[cfg(engine)]
         if self.multiview.is_some() {
-            if let Some(p) = &mut self.play { flush_tap(p); }
+            if let Some(p) = &mut self.play { flush_tap(p); update_checkpoint(p); }
             let duration = self.play.as_ref().map_or(0.0, |p| p.duration);
             if duration <= 0.0 {
                 if self.play.is_some() {
@@ -8189,6 +8189,7 @@ haptics::answered(&r);
         #[cfg(engine)]
         if let Some(p) = &mut self.play { flush_tap(p); }
         let Some(p) = self.play.as_mut() else { return };
+        update_checkpoint(p);
         if p.duration <= 0.0 { return; }
         // Save completion, then stop without a second save at the earlier credits position.
         let duration = (p.duration * 1000.0) as i64;
@@ -15208,9 +15209,10 @@ mod tests {
             assert!(s.poll_multiview(2.0, &mut tx));
             assert!(r1.events().iter().any(|e| e.starts_with("audible:false:")), "the other pane's replacement stays silent");
             assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|a");
-            probes[0].clear_log();
+            r0.clear_log();
             s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
-            assert!(probes[0].events().contains(&"playing:true".to_string()));
+            assert!(r0.events().contains(&"playing:true".to_string()), "the chosen pane's replacement is still driven");
+            assert!(!probes[0].events().contains(&"playing:true".to_string()), "the dropped backend is left alone");
         }
 
         #[test]
@@ -15283,9 +15285,10 @@ mod tests {
             s.alongside_add(item("live|u|a", "A"), &mut tx);
             assert!(!s.live.test_preview_live(), "the preview was taken over");
             assert!(unused.events().is_empty(), "no second backend was opened");
-            assert!(crate::TEST_BACKENDS.with(|q| q.borrow().is_empty()), "the queued backend was not used");
+            assert_eq!(crate::TEST_BACKENDS.with(|q| q.borrow().len()), 1, "the queued backend was not used");
             s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
             assert!(preview.events().contains(&"playing:true".to_string()), "the pane drives the preview's backend");
+            assert!(unused.events().is_empty(), "the queued backend stayed untouched");
             crate::TEST_BACKENDS.with(|q| q.borrow_mut().clear());
         }
 

@@ -475,16 +475,19 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert!(!rt.state.mv_chooser, "Back closes the chooser");
         focus(&mut rt, "mv-choose-0");
-        crate::test_claim_reply(Ok(Claimed::default()));
-        focus(&mut rt, "mv-close");
-        press(&mut rt, Key::Enter);
-        assert_eq!(rt.state.multiview.as_ref().unwrap().panes.len(), 1);
         focus(&mut rt, "mv-full");
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.multiview.as_ref().unwrap().full, Some(0));
         press(&mut rt, Key::Escape);
         assert_eq!(rt.state.multiview.as_ref().unwrap().full, None);
+        focus(&mut rt, "mv-choose-0");
         focus(&mut rt, "mv-close");
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.multiview.is_none(), "one pane left is the ordinary single player again");
+        assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "live|u|a", "the kept pane keeps playing");
+        rt.update(|s, tx| s.open_alongside("mv-add", tx));
+        settle(&mut rt);
+        focus(&mut rt, "mv-chooser-row-0");
         press(&mut rt, Key::Enter);
         assert!(rt.state.multiview.is_none() && rt.state.play.is_none(), "closing the last pane leaves the player");
     }
