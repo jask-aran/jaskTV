@@ -24,7 +24,6 @@ fn detect_input(input: &Value) -> Result<PlaylistDraft, String> {
         let m = text("mac");
         if m.is_empty() { text("macAddress") } else { m }
     };
-    let mac_given = input.get("mac").is_some() || input.get("macAddress").is_some();
     let kind = text("kind").to_ascii_uppercase();
     if !kind.is_empty() && !matches!(kind.as_str(), "XTREAM" | "M3U" | "STALKER") {
         return Err("That kind of playlist can’t be imported.".into());
@@ -35,7 +34,7 @@ fn detect_input(input: &Value) -> Result<PlaylistDraft, String> {
     };
     let agent = (!agent.is_empty()).then_some(agent);
     let name = text("name");
-    let raw = if !link.is_empty() { link } else { url };
+    let raw = if !link.is_empty() { link.clone() } else { url.clone() };
     if raw.is_empty() {
         return Err("Enter the playlist address".into());
     }
@@ -48,11 +47,21 @@ fn detect_input(input: &Value) -> Result<PlaylistDraft, String> {
     }
     let addr = normalize(&raw)?;
     let ua = agent.as_deref().unwrap_or("");
-    // A provider's one long address has its login in it; as Xtream it has the films and series too.
+    // A provider's one long address has its login in it; as Xtream it has the films and series too. Some give out an
+    // M3U list from get.php while player_api.php isn't Xtream: when Xtream wasn't asked for, try the whole link too.
     if user.is_empty() && pass.is_empty() && kind != "M3U" {
         if let Some((server, u, p)) = login_in(&addr) {
-            xtream_answer(&server, &u, &p, &agent_named(ua, 10))?;
-            return Ok(draft(name, "XTREAM", server, u, p, None, agent));
+            match xtream_answer(&server, &u, &p, &agent_named(ua, 10)) {
+                Ok(()) => return Ok(draft(name, "XTREAM", server, u, p, None, agent)),
+                Err(e) if kind == "XTREAM" => return Err(e),
+                Err(e) => {
+                    let list = addr.trim_end_matches('/').to_string();
+                    if m3u_head(&list, &agent_named(ua, 15)).is_ok() {
+                        return Ok(draft(name, "M3U", list, String::new(), String::new(), None, agent));
+                    }
+                    return Err(e);
+                }
+            }
         }
     }
     let addr = addr.trim_end_matches('/').to_string();
@@ -67,10 +76,6 @@ fn detect_input(input: &Value) -> Result<PlaylistDraft, String> {
         let root = xtream_root(&addr);
         xtream_answer(&root, &user, &pass, &agent_named(ua, 10))?;
         return Ok(draft(name, "XTREAM", root, user, pass, None, agent));
-    }
-    // A MAC field with nothing in it, or a portal's own address, is someone trying Stalker without a MAC.
-    if link.is_empty() && mac_given && mac.is_empty() && kind.is_empty() && !looks_like_playlist(&url) {
-        return Err("Enter the MAC address".into());
     }
     if looks_like_stalker(&addr) {
         return Err("Enter the MAC address".into());
@@ -121,11 +126,6 @@ fn m3u_head(url: &str, agent: &ureq::Agent) -> Result<(), String> {
     }
 }
 
-fn looks_like_playlist(url: &str) -> bool {
-    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
-    path.ends_with(".m3u") || path.ends_with(".m3u8") || path.ends_with(".m3u/") || path.contains("m3u")
-}
-
 /// A portal often names itself in its path; saying so avoids a list request to a page that isn't one.
 fn looks_like_stalker(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -137,7 +137,7 @@ fn draft(name: String, kind: &str, url: String, username: String, password: Stri
     let name = if name.is_empty() {
         url.split("://")
             .nth(1)
-            .and_then(|r| r.split('/').next())
+            .and_then(|r| r.split(|c| matches!(c, '/' | '?' | '#')).next())
             // A login in the address is never a name.
             .and_then(|h| h.rsplit('@').next())
             .filter(|h| !h.is_empty())
@@ -216,7 +216,44 @@ mod tests {
             assert!(err.contains("M3U") || err.contains("nothing at that address"), "{bad}: {err}");
             assert!(!err.contains(&base), "{bad}: {err}");
         }
-        assert!(asked.lock().unwrap().iter().all(|u| u == "/list.m3u" || u == "/forwarded" || !u.contains("/live/")), "no stream was asked for");
+        let guard = asked.lock().unwrap();
+        let asked: Vec<&str> = guard.iter().map(String::as_str).collect();
+        assert_eq!(asked, ["/list.m3u", "/forwarded", "/plain", "/page", "/json", "/empty", "/missing"], "only the list heads were asked for, never a stream");
+    }
+
+    #[test]
+    fn a_get_php_list_still_works_when_player_api_is_not_xtream() {
+        let (base, asked) = serve(|url| match url.split('?').next().unwrap_or(url) {
+            "/player_api.php" => (404, ""),
+            "/get.php" => (200, "#EXTM3U\n#EXTINF:-1,One\nhttp://stream.example/1.ts\n"),
+            _ => (404, ""),
+        });
+        let link = format!("{base}/get.php?username=u&password=p&type=m3u_plus");
+        let draft = detect_input(&json!({ "link": link })).unwrap();
+        assert_eq!((draft.kind.as_str(), draft.url.as_str(), draft.username.as_str(), draft.password.as_str()), ("M3U", link.as_str(), "", ""));
+        let guard = asked.lock().unwrap();
+        let asked: Vec<&str> = guard.iter().map(String::as_str).collect();
+        assert_eq!(asked, ["/player_api.php?username=u&password=p", "/get.php?username=u&password=p&type=m3u_plus"]);
+    }
+
+    #[test]
+    fn a_list_is_not_mistaken_for_a_portal_because_the_form_sends_an_empty_mac() {
+        let (base, asked) = serve(|url| if url == "/lists/abc" { (200, "#EXTM3U\n") } else { (404, "") });
+        let link = format!("{base}/lists/abc");
+        let draft = detect_input(&json!({ "url": link, "username": "", "password": "", "mac": "" })).unwrap();
+        assert_eq!((draft.kind.as_str(), draft.url.as_str()), ("M3U", link.as_str()));
+        assert_eq!(*asked.lock().unwrap(), vec!["/lists/abc".to_string()]);
+    }
+
+    #[test]
+    fn a_query_in_the_address_never_becomes_the_playlists_name() {
+        let (base, _) = serve(|_| (200, "#EXTM3U\n"));
+        let host = base.strip_prefix("http://").unwrap().to_string();
+        let link = format!("{base}?username=u&password=SECRET");
+        let draft = detect_input(&json!({ "link": link })).unwrap();
+        assert_eq!(draft.kind.as_str(), "M3U");
+        assert_eq!(draft.name, host);
+        assert!(!draft.name.contains("SECRET") && !draft.name.contains('?'));
     }
 
     #[test]
@@ -236,8 +273,8 @@ mod tests {
 
     #[test]
     fn errors_never_show_a_login_or_an_address() {
-        let refused = r#"{"user_info":{"auth":0}}"#;
-        let (base, _) = serve(move |url| if url.starts_with("/player_api.php?") { (200, refused) } else { (401, "") });
+        let no = r#"{"user_info":{"auth":0}}"#;
+        let (base, _) = serve(move |url| if url.starts_with("/player_api.php?") { (200, no) } else { (401, "") });
         let err = refused(&json!({ "link": format!("{base}/get.php?username=alice&password=TOPSECRET99") }));
         assert_eq!(err, "The username or password isn’t right.");
         assert!(!err.contains("TOPSECRET99") && !err.contains("alice"));
