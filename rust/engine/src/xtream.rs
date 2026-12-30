@@ -30,9 +30,10 @@ fn field(v: Value) -> Option<String> {
 const STOP: &str = "\u{1}lookup found";
 
 /// Calls [each] with the wanted fields of every object in a JSON array (by key; the last duplicate wins);
-/// `each` returns false to stop after the row it wanted.
+/// `each` returns false to stop after the row it wanted. The stop is flagged apart from a real parse error because
+/// serde_json adds a line and column to the error's text.
 fn each_object<R: std::io::Read>(reader: R, keys: &'static [&'static str], mut each: impl FnMut(Vec<Option<String>>) -> bool) -> Result<(), String> {
-    struct Rows<'a, F> { keys: &'static [&'static str], each: &'a mut F }
+    struct Rows<'a, F> { keys: &'static [&'static str], each: &'a mut F, stopped: &'a mut bool }
     struct Row { keys: &'static [&'static str] }
     impl<'de> Visitor<'de> for Row {
         type Value = Option<Vec<Option<String>>>;
@@ -66,16 +67,24 @@ fn each_object<R: std::io::Read>(reader: R, keys: &'static [&'static str], mut e
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             while let Some(row) = seq.next_element_seed(Row { keys: self.keys })? {
                 if let Some(r) = row {
-                    if !(self.each)(r) { return Err(<A::Error as serde::de::Error>::custom(STOP)); }
+                    if !(self.each)(r) {
+                        *self.stopped = true;
+                        return Err(<A::Error as serde::de::Error>::custom(STOP));
+                    }
                 }
             }
             Ok(())
         }
     }
     let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::with_capacity(1 << 16, reader));
-    match de.deserialize_seq(Rows { keys, each: &mut each }) {
+    let mut stopped = false;
+    let outcome = {
+        let rows = Rows { keys, each: &mut each, stopped: &mut stopped };
+        de.deserialize_seq(rows)
+    };
+    match outcome {
         Ok(()) => Ok(()),
-        Err(e) if e.to_string() == STOP => Ok(()),
+        Err(_) if stopped => Ok(()),
         Err(e) => Err(format!("not a readable list: {e}")),
     }
 }

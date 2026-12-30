@@ -1416,9 +1416,11 @@ mod tests {
         assert_eq!(meta["cursor"], snapshot("2026-05-14T07:12:20Z"), "the activities snapshot is saved after the push");
         assert!(meta["lastError"].is_null());
         let sent = state::Store::settings_with_prefix(&store, "simklSent:main:");
-        for key in ["movie:238|1000", "movie:239|1000", "movie:999|1000", "movie:999|1000|remove"] {
+        assert_eq!(sent.len(), 3, "one sent mark per title: the removal's tombstone wins its same-time tie with the pulled watch");
+        for key in ["movie:238|1000", "movie:239|1000", "movie:999|1000|remove"] {
             assert!(sent.iter().any(|(k, v)| k == &format!("simklSent:main:{key}") && v == &json!(true)), "missing sent mark {key}");
         }
+        assert!(!sent.iter().any(|(k, _)| k.as_str() == "simklSent:main:movie:999|1000"), "the watch mark is pruned by its same-time tie-breaking tombstone");
         let calls = seen.lock().unwrap();
         let remove = calls.iter().filter(|r| path(&r.url) == "/sync/history/remove").collect::<Vec<_>>();
         assert_eq!(remove.len(), 1, "the confirmed removal runs after the acknowledged push");

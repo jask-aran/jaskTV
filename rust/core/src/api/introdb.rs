@@ -43,19 +43,23 @@ struct Running {
 struct Finish {
     path: PathBuf,
     flight: Arc<Running>,
+    result: Option<Option<[f64; 2]>>,
 }
 
 impl Drop for Finish {
     fn drop(&mut self) {
+        // Drop the flight before announcing its answer, so a waiter that wakes never joins a finished flight again.
+        {
+            let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.path).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+                map.remove(&self.path);
+            }
+        }
         {
             let mut done = self.flight.done.lock().unwrap_or_else(|e| e.into_inner());
-            if done.is_none() { *done = Some(None); }
+            if done.is_none() { *done = Some(self.result.take().unwrap_or(None)); }
         }
         self.flight.ready.notify_all();
-        let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&self.path).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
-            map.remove(&self.path);
-        }
     }
 }
 
@@ -249,19 +253,20 @@ impl Api {
         if leader {
             let (worker_path, worker_flight, worker_imdb, worker_base) = (path.clone(), flight.clone(), imdb.to_string(), base.to_string());
             let spawned = std::thread::Builder::new().name("jasktv-introdb".into()).spawn(move || {
-                let finish = Finish { path: worker_path, flight: worker_flight };
+                let mut finish = Finish { path: worker_path, flight: worker_flight, result: None };
                 let result = run_lookup(http, finish.path.clone(), worker_imdb, worker_base, show, show.then_some(season), show.then_some(episode));
-                *finish.flight.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                drop(finish);
+                finish.result = Some(result);
             });
             if spawned.is_err() {
                 hold(&path, HOLD);
+                {
+                    let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&path).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                        map.remove(&path);
+                    }
+                }
                 *flight.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
                 flight.ready.notify_all();
-                let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
-                if map.get(&path).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
-                    map.remove(&path);
-                }
                 return None;
             }
         }
