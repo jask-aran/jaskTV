@@ -120,7 +120,7 @@ impl State {
             Some(("tablet", _)) => "this tablet".into(),
             // A server looked at from elsewhere has a name of its own.
             Some((kind, name)) if kind != "desktop" && !name.is_empty() => name.into(),
-            _ => if on_tv() { "this TV".into() } else if phone_layout() { "this phone".into() } else if cfg!(target_os = "macos") { "this Mac".into() } else { "this PC".into() },
+            _ => if on_tv() { "this TV".into() } else if phone_layout() { "this phone".into() } else { this_computer(false).into() },
         }
     }
 

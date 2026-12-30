@@ -279,7 +279,7 @@ pub(super) fn page(s: &State) -> Vec<El> {
             .on_press(move |s: &mut State| if s.manage.server != server { s.show_library_of(server) })
             .child(label(text, 13.0, 600.0, if on { c(0x111111) } else { c(0xD8D8D8) }).truncate());
         out.push(row().child(row().padding(3.0).gap(2.0).radius(if compact() { TOUCH / 2.0 + 3.0 } else { 18.0 }).fill(white(0.08)).border(1.0, white(0.08)).shrink()
-            .child(choice("library-here", "This PC", !m.server, false)).child(choice("library-server", name, m.server, true))));
+            .child(choice("library-here", this_computer(true), !m.server, false)).child(choice("library-server", name, m.server, true))));
     }
     if here["app"] == true && here["folders_here"] != true && server.is_none() {
         out.push(card(vec![setting("Your own movies and shows", Some("They live on a computer: open zedTV there and add their folders, or connect a home server."),
@@ -350,7 +350,7 @@ pub(crate) fn since(ms: i64) -> String {
 
 /// Settings' Server page on a computer: what this one does for your devices.
 pub(super) fn this_pc(s: &State) -> Vec<El> {
-    let Some(v) = &s.manage.about else { return vec![section("This PC", vec![inset(small("Loading…"))])] };
+    let Some(v) = &s.manage.about else { return vec![section(this_computer(true), vec![inset(small("Loading…"))])] };
     let value = |t: String| label(t, 13.0, 600.0, c(INK)).truncate();
     let mut out = Vec::new();
     // Its playlists: one line each, with what came of it.
@@ -404,7 +404,7 @@ fn codes(s: &State, v: &Value) -> El {
     let mut rows = Vec::new();
     match v["code"]["code"].as_str() {
         Some(code) => rows.push(setting("Type this on the other device", Some("Settings, Home server, Connect. It works once, for five minutes."), label(code, 22.0, 700.0, c(INK)))),
-        None => rows.push(setting("Let a device in without your account", Some("It can play from this PC, and change nothing here"), button("pair-code", "Show a code", |s, _| s.manage("pair-code", json!({}))))),
+        None => rows.push(setting("Let a device in without your account", Some(&format!("It can play from {}, and change nothing here", this_computer(false))), button("pair-code", "Show a code", |s, _| s.manage("pair-code", json!({}))))),
     }
     for d in v["paired"].as_array().into_iter().flatten() {
         let (id, name) = (str_of(d, "id").to_string(), str_of(d, "name").to_string());
@@ -422,7 +422,7 @@ pub(super) fn this_pc_line(s: &State) -> El {
     let v = s.manage.about.as_ref();
     let devices: Vec<&str> = v.and_then(|v| v["devices"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
     let on = if devices.is_empty() { "No other device is connected right now".into() } else { format!("Connected now: {}", devices.join(", ")) };
-    setting(&v.map_or("This PC".into(), |v| str_of(v, "name").to_string()), Some(&on), el())
+    setting(&v.map_or(this_computer(true).to_string(), |v| str_of(v, "name").to_string()), Some(&on), el())
 }
 
 fn folders(s: &State, v: &Value) -> El {
@@ -465,7 +465,7 @@ fn folders(s: &State, v: &Value) -> El {
     }
     let mut rows = section("Folders", rows);
     // Said once there's something it applies to.
-    if v["app"] == true && !list.is_empty() && !s.prefs.share { rows = rows.child(small("Only this PC plays these. To play them on your TV and phone, turn on sharing under Server.").pl(4.0)); }
+    if v["app"] == true && !list.is_empty() && !s.prefs.share { rows = rows.child(small(format!("Only {} plays these. To play them on your TV and phone, turn on sharing under Server.", this_computer(false))).pl(4.0)); }
     rows
 }
 
@@ -618,7 +618,7 @@ pub(super) fn pc_line(s: &State) -> String {
         _ if streaming.len() == 1 => format!("Streaming to {}", str_of(&streaming[0], "on")),
         _ if !streaming.is_empty() => format!("Streaming to {} devices", streaming.len()),
         _ if p["account"] != true => "Not signed in".into(),
-        _ if p["shared"] != true => "Only for this PC".into(),
+        _ if p["shared"] != true => format!("Only for {}", this_computer(false)),
         0 => "Ready for your TV and phone".into(),
         1 => "1 device connected".into(),
         n => format!("{n} devices connected"),

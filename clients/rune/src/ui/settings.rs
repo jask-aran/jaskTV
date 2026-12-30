@@ -485,7 +485,7 @@ fn system() -> &'static str { if crate::notices::phone() { "Android" } else { "W
 
 /// Whose they are: the profile this device is on.
 fn for_whom(s: &State) -> String {
-    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => (if crate::notices::phone() { "On this phone" } else { "On this PC" }).into() }
+    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => if crate::notices::phone() { "On this phone".into() } else { format!("On {}", this_computer(false)) } }
 }
 
 fn notifications(s: &State) -> Vec<El> {
@@ -511,7 +511,8 @@ fn notifications(s: &State) -> Vec<El> {
         (false, true) => "Off, a download only goes on while zedTV is open",
         (_, false) => "When one you started is done",
     };
-    out.push(section(if phone { "From this phone" } else { "From this PC" }, vec![
+    let from = if phone { "From this phone".to_string() } else { format!("From {}", this_computer(false)) };
+    out.push(section(&from, vec![
         setting("Downloads", Some(downloads), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
     ]));
     out
@@ -566,7 +567,7 @@ fn look(s: &State) -> Vec<El> {
     ])];
     if cfg!(any(windows, test)) && desktop_layout() {
         out.push(section("Taskbar", vec![
-            setting("Continue watching on the taskbar icon", Some("Your last titles when you right-click it. Anyone at this PC can see them"), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
+            setting("Continue watching on the taskbar icon", Some(&format!("Your last titles when you right-click it. Anyone at {} can see them", this_computer(false))), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
                 s.set_prefs(|p| p.taskbar_titles = !p.taskbar_titles, tx);
                 s.show_jump_list();
             })),
@@ -618,7 +619,7 @@ fn server(s: &State) -> Vec<El> {
         #[allow(unused_mut)]
         let mut first = vec![manage::this_pc_line(s)];
         #[cfg(windows)]
-        first.push(setting("Share with your TV and phone", Some("They play this PC’s movies and shows, and use it as their server"), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+        first.push(setting("Share with your TV and phone", Some(&format!("They play {}’s movies and shows, and use it as their server", this_computer(false))), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
         out.push(card(first));
         #[cfg(windows)]
         out.push(when_closed(s));
@@ -637,7 +638,7 @@ fn server(s: &State) -> Vec<El> {
 #[cfg(windows)]
 fn when_closed(s: &State) -> El {
     section("When zedTV is closed", vec![
-        setting("Keep running by the clock", Some("Your TV and phone can go on using this PC"), toggle("stay", s.prefs.stay, |s, _| {
+        setting("Keep running by the clock", Some(&format!("Your TV and phone can go on using {}", this_computer(false))), toggle("stay", s.prefs.stay, |s, _| {
             s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
         setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| s.set_with_windows(!s.prefs.with_windows))),
     ])

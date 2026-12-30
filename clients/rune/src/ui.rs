@@ -790,6 +790,17 @@ pub(crate) fn mac() -> bool {
     #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
     { cfg!(target_os = "macos") }
 }
+/// What this computer is called: a Mac, a PC, or a Linux computer. The website's drawn Mac is a Mac (`mac()`).
+/// `cap`: at the start of a heading or a choice. Pure so every platform's name can be tested.
+fn computer_name(mac: bool, linux: bool, cap: bool) -> &'static str {
+    match (mac, linux, cap) {
+        (true, _, false) => "this Mac", (true, _, true) => "This Mac",
+        (_, true, false) => "this computer", (_, true, true) => "This computer",
+        (_, _, false) => "this PC", (_, _, true) => "This PC",
+    }
+}
+/// The one name for this computer wherever it is written.
+pub(crate) fn this_computer(cap: bool) -> &'static str { computer_name(mac(), cfg!(target_os = "linux"), cap) }
 const DESKTOP_HEADER: f32 = 86.0;
 const GAP: f32 = 12.0;
 /// Where pages start and how tall the bar over them is. The desktop keeps the sidebar on the left; on Android a TV
@@ -2683,7 +2694,7 @@ fn header_streaming(s: &State) -> Option<El> {
     // Two of a kind have a few letters more, which only a list needs.
     let word = match to.as_slice() { [one] => one["on"].as_str().unwrap_or("Another device").split(" · ").next().unwrap_or("").to_string(), all => format!("{} devices", all.len()) };
     Some(glass_live(row().key("nav-streaming").h(SEARCH_H).max_w(190.0).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
-        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help("Streaming from this PC").focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(format!("Streaming from {}", this_computer(false))).focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
         .child(icon(&icons::DEVICES, 17.0).color(c(0x7BD88F)).live_opacity(&s.desktop_header_opacity))
         .child(label(word, 13.0, 600.0, c(0xF4F1ED)).truncate().shrink().live_opacity(&s.desktop_header_opacity)))
 }
@@ -3127,7 +3138,7 @@ pub(crate) fn server_labels(s: &State) -> (&str, String) {
     match &s.server {
         ServerState::Unavailable => ("Your server", "Status unavailable".into()),
         // Signed out, nobody is looked for.
-        ServerState::Offline | ServerState::Checking if own => ("This PC", manage::pc_line(s)),
+        ServerState::Offline | ServerState::Checking if own => (this_computer(true), manage::pc_line(s)),
         ServerState::Checking => ("Your server", "Looking…".into()),
         ServerState::Offline => ("No server", "Everything runs on this device".into()),
         ServerState::Refused(name) => (name, "No longer accepts this device. Pair it again in Settings".into()),
@@ -5100,9 +5111,9 @@ fn search_page(s: &State, w: f32) -> El {
     let kinds = [(FIND_ALL, "All"), (FIND_FILMS, "Movies"), (FIND_SHOWS, "Shows"), (FIND_CHANNELS, "Channels"), (FIND_GAMES, "Games"), (FIND_PEOPLE, "People")];
     let mut chips = row().key("search-filters").gap(8.0).items_center().scroll_x().pl(inset).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
         .children(kinds.map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_choose(move |s: &mut State| { s.search_type = k; if k > FIND_SHOWS { s.search_scope = 0; } })));
-    let owned = if s.keeps_library() { "On this PC" } else { "On your server" };
+    let owned = if s.keeps_library() { format!("On {}", this_computer(false)) } else { "On your server".to_string() };
     if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || s.library.as_ref().is_some_and(|l| !l.owned.is_empty())) {
-        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), owned, s.search_scope == 1).tv().on_switch(s.search_scope == 1, |s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
+        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), &owned, s.search_scope == 1).tv().on_switch(s.search_scope == 1, |s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
     }
     let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
     // It opens before there is anything to look for.
@@ -5126,7 +5137,7 @@ fn search_page(s: &State, w: f32) -> El {
     let what = match s.search_type { FIND_FILMS => "movies", FIND_SHOWS => "shows", FIND_CHANNELS => "channels", FIND_GAMES => "games", FIND_PEOPLE => "people", _ => "titles" };
     let page = page.children(found).children(none.then(|| words(match (s.search_whole, s.search_scope) {
         (false, _) => "Searching…".into(),
-        (_, 1) => format!("Nothing {} matches “{q}”", owned.to_lowercase().replace("pc", "PC")),
+        (_, 1) => format!("Nothing on {} matches “{q}”", if s.keeps_library() { this_computer(false) } else { "your server" }),
         _ => format!("No {what} match “{q}”"),
     })));
     // A filter never hides that there is something: with nothing of its own, and always beside one's own files.
@@ -5347,7 +5358,7 @@ fn library_page(s: &State, w: f32) -> El {
         return page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label(message, 14.0, 400.0, c(DIM)).wrap()));
     }
     // Whose films these are: the server they're on, by its name.
-    let server = match &s.server { ServerState::Connected(x) if !x.name.is_empty() => Some(x.name.as_str()), _ if s.keeps_library() => Some("this PC"), _ => None };
+    let server = match &s.server { ServerState::Connected(x) if !x.name.is_empty() => Some(x.name.as_str()), _ if s.keeps_library() => Some(this_computer(false)), _ => None };
     let on = server.map(|name| row().gap(6.0).items_center().shrink()
         .child(icon(&icons::SERVER, if on_tv() { 16.0 } else { 15.0 }).color(c(0x7BD88F))).child(label(format!("On {name}"), if on_tv() { 14.0 } else { 13.0 }, 500.0, c(DIM)).truncate().shrink()));
     page = page.child(row().gap(12.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).child(section_title("Your library")).children(on).child(el().grow(1.0))
@@ -11704,4 +11715,15 @@ fn qr_block_sized(lines: &[String], max_px: f32) -> El {
 fn pair_code_text(code: &str) -> String {
     let c: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     if c.len() == 8 { format!("{} {}", &c[..4], &c[4..]) } else { c }
+}
+
+#[cfg(test)]
+mod computer_name_tests {
+    use super::computer_name;
+
+    #[test]
+    fn this_computers_name_is_mac_pc_or_linux_computer_wherever_it_is_written() {
+        assert_eq!([computer_name(true, false, false), computer_name(false, false, false), computer_name(false, true, false)], ["this Mac", "this PC", "this computer"]);
+        assert_eq!([computer_name(true, false, true), computer_name(false, false, true), computer_name(false, true, true)], ["This Mac", "This PC", "This computer"]);
+    }
 }
