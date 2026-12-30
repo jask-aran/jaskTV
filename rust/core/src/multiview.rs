@@ -859,6 +859,7 @@ mod tests {
         assert_eq!(held.len(), 1);
         let open = open_row(held[0], Value::Null).unwrap();
         assert_eq!((open.id.as_str(), open.playlist.as_str(), open.kind), ("mv:p0", "a", Use::Play));
+        assert_eq!(open.key, held[0].key, "the row keeps the playing key for same-channel checks");
         assert!(open_row(&Held { source: Source::Free, ..held[0].clone() }, Value::Null).is_none());
     }
 }

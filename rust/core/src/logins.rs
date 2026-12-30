@@ -796,6 +796,22 @@ const BEGUN: Duration = Duration::from_secs(15);
 /// nothing more is heard: a browser may be playing it, or it was only looked up.
 const ASKED: Duration = Duration::from_secs(30);
 
+/// A gate-held row as the login table shows it, keeping the playing key so another device can tell its channel.
+fn held_open(h: &crate::api::gate::Held, kind: Use, playlist: String) -> Open {
+    Open {
+        id: format!("core-{}", h.id),
+        kind,
+        playlist,
+        key: h.key.clone().unwrap_or_default(),
+        title: String::new(),
+        detail: String::new(),
+        paused: None,
+        live: h.live,
+        who: Value::Null,
+        art: Value::Null,
+    }
+}
+
 /// Everything this core has open, as (login, what). In an app its player's own word comes first: the gate only knows
 /// that a player was sent somewhere, not that it closed.
 pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
@@ -831,7 +847,7 @@ pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
         let Some(playlist) = core.api.playlist_of_login(core, &h.login) else { continue };
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };
-        out.push((h.login, Open { id: format!("core-{}", h.id), kind, playlist, key: String::new(), title: String::new(), detail: String::new(), paused: None, live: h.live, who: Value::Null, art: Value::Null }));
+        out.push((h.login, held_open(&h, kind, playlist)));
     }
     out
 }
@@ -1906,5 +1922,15 @@ mod tests {
         assert_eq!(far[0].1["panes"][0]["id"], "p0", "the pane id loses its row prefix");
         assert_eq!((far[0].1["title"].as_str(), far[0].1["playing"].as_bool()), (Some("One"), Some(true)));
         assert_eq!(far[0].1["panes"][1]["playing"], false);
+    }
+
+    #[test]
+    fn a_gate_held_live_play_keeps_its_playing_key_for_the_login_table() {
+        let h = crate::api::gate::Held { id: 7, login: "a".into(), kind: Use::Play, key: Some("live|p1|7".into()), live: true, since: Instant::now(), said: false };
+        let o = held_open(&h, Use::Play, "p1".into());
+        assert_eq!(o.key, "live|p1|7");
+        assert!(o.live);
+        let no_key = crate::api::gate::Held { id: 8, login: "a".into(), kind: Use::Idle, key: None, live: false, since: Instant::now(), said: false };
+        assert!(held_open(&no_key, Use::Idle, "p1".into()).key.is_empty());
     }
 }

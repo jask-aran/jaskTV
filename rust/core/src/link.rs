@@ -4912,6 +4912,21 @@ mod profile_tests {
         Link::apply_client_record(None, &mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "3".into(), value: None, seq: 3 });
         assert!(!s.shared.contains_key(&at));
     }
+
+    #[test]
+    fn a_recording_record_written_signed_out_is_shared_at_once_and_can_be_removed() {
+        let dir = std::env::temp_dir().join(format!("jasktv-link-rec-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        link.keep("rec", "rule|r1", Some(json!({ "id": "r1" })));
+        assert_eq!(link.shared("rec", "rule|r1"), Some(json!({ "id": "r1" })), "rec is visible locally without an account");
+        assert!(link.synced(|s| s.pending.contains_key(&("rec".into(), "rule|r1".into()))), "and waits to sync");
+        link.keep("rec", "rule|r1", None);
+        assert_eq!(link.shared("rec", "rule|r1"), None);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
