@@ -448,6 +448,10 @@ impl Search {
             .get("link")
             .filter(|l| !l.is_empty())
             .ok_or((400, "link missing".to_string()))?;
+        // Without TorrServer there is no file list to choose from.
+        if self.cfg.torrserver_url.trim().is_empty() {
+            return Err((503, "TorrServer isn't set up.".into()));
+        }
         let season: u32 = q.get("s").and_then(|s| s.parse().ok()).unwrap_or(0);
         let episode: u32 = q.get("e").and_then(|s| s.parse().ok()).unwrap_or(0);
         let name: String = q
