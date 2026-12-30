@@ -168,6 +168,13 @@ const TROUBLE: i64 = 2 * HOUR;
 /// How many streams are remembered; the ones played longest ago go first.
 const SEEN: usize = 600;
 
+#[cfg(test)]
+thread_local! { static SHARPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Test count of remembered stream sharpness reads since the last call.
+#[cfg(test)]
+fn take_sharp_calls() -> usize { SHARPS.with(|c| c.replace(0)) }
+
 /// Adds what one play found. One that didn't open keeps what it was when it did.
 fn note(all: &mut HashMap<String, Seen>, key: &str, new: Seen) {
     let old = all.remove(key).unwrap_or_default();
@@ -303,6 +310,8 @@ impl Learnt {
 
     /// As sharp as it was when it played: its name often says more, or nothing.
     fn sharp(&self, key: &str, named: u32) -> u32 {
+        #[cfg(test)]
+        SHARPS.with(|c| c.set(c.get() + 1));
         self.seen.get(key).and_then(Seen::sharp).unwrap_or(named)
     }
 
@@ -622,12 +631,23 @@ impl<'a> Shown<'a> {
         self.programmes(i).iter().find(|p| p.0 <= self.now && p.1 > self.now)
     }
 
-    /// Its streams in the order to try them, the viewer's own choice first.
-    fn streams(&self, i: usize, first: Option<&str>) -> Vec<(&'a str, u32)> {
+    /// Its streams in the order to try them, the viewer's own choice first. The order key is computed once per copy,
+    /// not on every comparison.
+    fn ordered_streams(&self, i: usize, first: Option<&str>) -> Vec<(&'a str, u32)> {
         let c = &self.all.channels[i];
         let mut out: Vec<(&str, u32)> = c.copies.iter().map(String::as_str).zip(c.qualities.iter().copied()).collect();
-        out.sort_by_key(|(k, q)| self.learnt.place(k, *q, Some(*k) == first));
-        out.into_iter().map(|(k, q)| (k, self.learnt.sharp(k, q))).collect()
+        out.sort_by_cached_key(|(k, q)| self.learnt.place(k, *q, Some(*k) == first));
+        out
+    }
+
+    /// Its streams in the order to try them, the viewer's own choice first, with how sharp each was.
+    fn streams(&self, i: usize, first: Option<&str>) -> Vec<(&'a str, u32)> {
+        self.ordered_streams(i, first).into_iter().map(|(k, q)| (k, self.learnt.sharp(k, q))).collect()
+    }
+
+    /// The first six stream keys to try: they need the order but not each stream's sharpness.
+    fn keys(&self, i: usize, first: Option<&str>) -> Vec<&'a str> {
+        self.ordered_streams(i, first).into_iter().take(6).map(|(k, _)| k).collect()
     }
 
     fn logo(&self, i: usize) -> Option<&'a str> {
@@ -638,7 +658,7 @@ impl<'a> Shown<'a> {
     fn card(&self, i: usize, first: Option<&str>) -> Value {
         let c = &self.all.channels[i];
         let on: Vec<_> = self.programmes(i).iter().take_while(|p| p.0 < self.now + 7 * HOUR).collect();
-        let keys: Vec<_> = self.streams(i, first).into_iter().take(6).map(|s| s.0).collect();
+        let keys = self.keys(i, first);
         json!({
             "key": c.key, "name": self.name(i), "region": c.region, "logo": self.logo(i), "archive": c.archive,
             "keys": keys, "on": on,
@@ -739,7 +759,7 @@ fn listed_card(shown: &Shown, i: usize) -> Value {
         Some((_, e, _)) => e.channels.iter().map(|&v| shown.all.channels[v].copies.len()).sum(),
         None => c.copies.len(),
     };
-    let keys: Vec<&str> = shown.streams(i, None).into_iter().take(6).map(|s| s.0).collect();
+    let keys = shown.keys(i, None);
     json!({
         "key": c.key, "name": shown.name(i), "logo": shown.logo(i), "genre": genre_word(c.genre),
         "main": place.is_some_and(|p| p.1.main), "streams": streams, "keys": keys, "now": shown.showing(i),
@@ -1586,11 +1606,13 @@ mod tests {
         assert_eq!(all.channels.len(), 1);
         assert_eq!(all.channels[0].copies.len(), 7, "seven copies of one channel");
         let shown = Shown { all: &all, stations: &[], now: 1_000, learnt: Learnt::default() };
+        let _ = take_sharp_calls();
         let card = listed_card(&shown, 0);
         let keys: Vec<&str> = card["keys"].as_array().expect("keys").iter().map(|k| k.as_str().unwrap()).collect();
         let want: Vec<&str> = all.channels[0].copies.iter().take(6).map(String::as_str).collect();
         assert_eq!(keys, want, "the first six stream keys, in the order they are tried");
         assert_eq!(card["streams"], json!(7), "the count still says all seven");
+        assert_eq!(take_sharp_calls(), 7, "seven copies read their sharpness once each, not again per comparison or for the key list");
     }
 
     #[test]
