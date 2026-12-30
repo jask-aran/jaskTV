@@ -437,6 +437,8 @@ pub struct Link {
     data_epoch: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     rest_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    data_wakes: std::sync::atomic::AtomicUsize,
     /// Bumped on every transition into a signed-in account (login, pair approval):
     /// background passes that deferred at startup (provider, matcher, shared and
     /// guides on embedded Android) end their deferral at once instead of waiting
@@ -547,6 +549,8 @@ impl Link {
             data_epoch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             rest_checks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            data_wakes: std::sync::atomic::AtomicUsize::new(0),
             sign_in_epoch: std::sync::atomic::AtomicU64::new(0),
         });
         if fresh {
@@ -715,8 +719,15 @@ impl Link {
         self.wake_data();
     }
 
+    /// Whether a record of [coll]/[key] is something the data waits read: a playlist or the TMDB key.
+    fn wakes_data(coll: &str, key: &str) -> bool {
+        coll == "pl" || (coll == "st" && key == "tmdbKey")
+    }
+
     /// Wakes the provider's waits now (a playlist was written, a sign-in moved, or a refresh was asked for).
     pub(crate) fn wake_data(&self) {
+        #[cfg(test)]
+        self.data_wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.data_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _guard = self.data_wake.lock().unwrap();
         self.data_wake_cv.notify_all();
@@ -2199,7 +2210,7 @@ impl Link {
             w.own = before.and_then(|b| b.own);
         }
         synced.pending.insert(at, w);
-        if matches!(coll, "pl" | "st") { self.wake_data(); }
+        if Self::wakes_data(coll, key) { self.wake_data(); }
     }
 
     fn stamp_of(&self, w: &Unsent) -> String { self.time.at(w.at, &w.after) }
@@ -2217,7 +2228,7 @@ impl Link {
     /// still counts here. (Positions have [Synced::pending_positions].)
     fn keep_newer(&self, synced: &mut Synced) {
         let mut pending = std::mem::take(&mut synced.pending);
-        let mut playlists = false;
+        let mut wakes = false;
         for (at, w) in &mut pending {
             // A signed-out xp write that reaches the account keeps the account's saved and watched marks too,
             // as remember_with does for two writes here.
@@ -2243,10 +2254,10 @@ impl Link {
                 w.seed = false;
             }
             Self::apply_local(synced, &at.0, &at.1, &w.value);
-            playlists |= matches!(at.0.as_str(), "pl" | "st");
+            wakes |= Self::wakes_data(&at.0, &at.1);
         }
         synced.pending = pending;
-        if playlists { self.wake_data(); }
+        if wakes { self.wake_data(); }
     }
 
     /// Uploads what the account hasn't got, once it has been read. Of what was written while signed out, a value only
@@ -2456,6 +2467,7 @@ impl Link {
             s.pending.iter().filter(|((c, _), w)| c == coll && w.seed && w.value.is_some()).map(|((_, k), w)| (k.clone(), w.clone())).collect()
         };
         let mut changed = false;
+        let mut wakes = false;
         // The secret in it, and what says that two are the same.
         for (coll, secret) in [("pl", "password"), ("st", "token")] {
             let locals = seeds(synced, coll);
@@ -2485,6 +2497,7 @@ impl Link {
                     rename(synced, |_, k| Some(part(k)).filter(|n| n != k),
                         |c, v| if let (true, Some(to)) = (c == "srcpref", v.as_str().and_then(|x| item(x))) { *v = json!(to); });
                 }
+                wakes |= coll == "pl" || here.as_str() == "tmdbKey" || there == "tmdbKey";
                 changed = true;
             }
         }
@@ -2505,7 +2518,7 @@ impl Link {
             }
             changed = true;
         }
-        if changed { self.wake_data(); }
+        if wakes { self.wake_data(); }
         changed
     }
 
@@ -3126,7 +3139,8 @@ impl Link {
             }
             return;
         }
-        let settings = matches!(r.coll.as_str(), "pl" | "st");
+        let mapped = matches!(r.coll.as_str(), "pl" | "st");
+        let wakes = Link::wakes_data(&r.coll, &r.key);
         let map = match r.coll.as_str() {
             "pl" => &mut synced.playlists,
             "st" => &mut synced.settings,
@@ -3145,7 +3159,7 @@ impl Link {
                 map.remove(&r.key);
             }
         }
-        if settings {
+        if mapped && wakes {
             if let Some(link) = link { link.wake_data(); }
         }
     }
@@ -3841,6 +3855,20 @@ mod tests {
         let link = Link::load(dir.join("jasktv-core-state.json"), &url, 7000, "full", vec![]);
         assert!(link.synced(|s| s.playlists.contains_key("p1")), "kept across a restart");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_setting_write_only_wakes_data_waiters_for_the_tmdb_key() {
+        let dir = test_dir("data-wake");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.data_wakes.store(0, Ordering::Relaxed);
+        link.put_record("st", "desktop.subtitles", json!(1)).unwrap();
+        assert_eq!(link.data_wakes.load(Ordering::Relaxed), 0, "a setting no data waiter reads woke them");
+        link.put_record("st", "tmdbKey", json!("key")).unwrap();
+        assert_eq!(link.data_wakes.load(Ordering::Relaxed), 1, "the TMDB key did not wake the matcher");
+        link.put_record("pl", "one", json!({ "name": "One" })).unwrap();
+        assert_eq!(link.data_wakes.load(Ordering::Relaxed), 2, "a playlist write did not wake the waits");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only another device's id reaches the account server: never a path, and never this device's own.
