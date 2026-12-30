@@ -40,6 +40,24 @@ pub(crate) fn clear_media_builds() { MEDIA_BUILDS.with(|c| c.set(0)); }
 
 #[cfg(test)]
 thread_local! {
+    static MEDIA_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEDIA_DEBUGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn media_clones() -> usize { MEDIA_CLONES.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn media_debugs() -> usize { MEDIA_DEBUGS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_media_copies() {
+    MEDIA_CLONES.with(|c| c.set(0));
+    MEDIA_DEBUGS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
     static TOAST_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REACTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -171,7 +189,7 @@ pub(crate) struct Playback {
     pub what: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Media {
     pub kind: String,
@@ -182,6 +200,40 @@ pub(crate) struct Media {
     pub episode: Option<i32>,
     pub runtime_ms: i64,
     pub channel: Option<String>,
+}
+
+impl Clone for Media {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        MEDIA_CLONES.with(|c| c.set(c.get() + 1));
+        Media {
+            kind: self.kind.clone(),
+            ids: self.ids.clone(),
+            title: self.title.clone(),
+            year: self.year,
+            season: self.season,
+            episode: self.episode,
+            runtime_ms: self.runtime_ms,
+            channel: self.channel.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(test)]
+        MEDIA_DEBUGS.with(|c| c.set(c.get() + 1));
+        f.debug_struct("Media")
+            .field("kind", &self.kind)
+            .field("ids", &self.ids)
+            .field("title", &self.title)
+            .field("year", &self.year)
+            .field("season", &self.season)
+            .field("episode", &self.episode)
+            .field("runtime_ms", &self.runtime_ms)
+            .field("channel", &self.channel)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -313,9 +365,9 @@ pub(crate) struct Ui {
     pub polling: bool,
     pub poll_gen: u64,
     pub snap_at: f64,
-    /// The room's title whose own sources are being looked through (its media signature), and the one found missing.
-    pub lookup_for: Option<String>,
-    pub missing_for: Option<String>,
+    /// The room's title whose own sources are being looked through, and the one found missing.
+    pub lookup_for: Option<Media>,
+    pub missing_for: Option<Media>,
     /// Bumps when the room or its title changes, so an answer for the old one is dropped.
     pub source_gen: u64,
     /// Don't look again before this time after a failed ask (never a loop on the error).
@@ -692,7 +744,7 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
         if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; u.waiting_sent = None; }
         // Another title or another room: an answer about the old one must not open it, and a title found missing
         // before is looked for afresh.
-        if !same_room || media_sig_of(&u.snapshot) != media_sig_of(&snap) {
+        if !same_room || snapshot_media(&u.snapshot) != snapshot_media(&snap) {
             u.source_gen = u.source_gen.wrapping_add(1);
             u.lookup_for = None;
             u.missing_for = None;
@@ -803,12 +855,9 @@ fn item_channel(item: &Playing) -> Option<&str> {
     Some(item.subtitle.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(item.media_key.as_str()))
 }
 
-/// A compact identity for the room's current title, to keep one lookup or missing answer per title.
-fn media_sig(media: &Media) -> String { format!("{media:?}") }
-
-/// The same for the title in a snapshot.
-fn media_sig_of(snap: &Snapshot) -> Option<String> {
-    snap.view.as_ref()?.playback.media.as_ref().map(media_sig)
+/// The title in a snapshot, read in place so a quiet poll or frame does not copy it.
+fn snapshot_media(snap: &Snapshot) -> Option<&Media> {
+    snap.view.as_ref()?.playback.media.as_ref()
 }
 
 /// Whether `text` is `n` as [`i64::to_string`] writes it, without making the String.
@@ -943,9 +992,8 @@ pub(crate) fn situation_in(u: &Ui, s: &State) -> Own {
     if s.play.as_ref().is_some_and(|p| p.item.room_media.is_some() && same_playing(&p.item, p.duration, room)) {
         return Own::HostStream;
     }
-    let sig = media_sig(room);
-    let missing = u.missing_for.as_deref() == Some(sig.as_str());
-    let looking = u.lookup_for.as_deref() == Some(sig.as_str());
+    let missing = u.missing_for.as_ref() == Some(room);
+    let looking = u.lookup_for.as_ref() == Some(room);
     let Some(play) = &s.play else {
         return if u.made_up || missing { Own::Missing } else { Own::Looking };
     };
@@ -1503,26 +1551,27 @@ fn pick_game_key(v: &Value, id: &str, title: &str) -> Option<String> {
     Some(key.to_string())
 }
 
-fn source_still(s: &State, sig: &str, turn: u64) -> bool {
-    ui(|u| u.source_gen == turn && u.lookup_for.as_deref() == Some(sig) && u.snapshot.open && !u.made_up)
+fn source_still(s: &State, media: &Media, turn: u64) -> bool {
+    ui(|u| u.source_gen == turn && u.lookup_for.as_ref() == Some(media) && u.snapshot.open && !u.made_up)
 }
 
 /// Takes the answer to a room title lookup: plays the own copy at the room's place, or remembers no copy was found
 /// and tells the guest to stay or leave. Anything for an older room or title is dropped.
-fn finish_source(s: &mut State, sig: String, turn: u64, item: Option<Playing>) {
-    if !source_still(s, &sig, turn) { return; }
-    let current = snapshot(s);
-    if media_sig_of(&current).as_deref() != Some(sig.as_str()) { return; }
+fn finish_source(s: &mut State, media: Media, turn: u64, item: Option<Playing>) {
+    if !source_still(s, &media, turn) { return; }
+    if with_snapshot(|snap| snapshot_media(snap) != Some(&media)) { return; }
     ui(|u| u.lookup_for = None);
     let Some(mut item) = item else {
-        ui(|u| u.missing_for = Some(sig));
+        ui(|u| u.missing_for = Some(media));
         maybe_host_stream(s);
         return;
     };
     ui(|u| u.missing_for = None);
     let live = item.media_key.starts_with("live|");
-    let elapsed = ((s.clock - ui(|u| u.snap_at)).max(0.0) * 1000.0) as i64;
-    let place = if live { 0 } else { room_place(&current, elapsed) };
+    let place = if live { 0 } else {
+        let elapsed = ((s.clock - ui(|u| u.snap_at)).max(0.0) * 1000.0) as i64;
+        with_snapshot(|snap| room_place(snap, elapsed))
+    };
     item.start = if live { None } else { Some(place) };
     s.play(item, Vec::new());
     // `Play` leaves a start under five seconds out to the player's first picture; a paused late joiner at 0:03 still
@@ -1534,8 +1583,8 @@ fn finish_source(s: &mut State, sig: String, turn: u64, item: Option<Playing>) {
 }
 
 /// Failed source ask: wait before trying again rather than marking the title missing for the whole room.
-fn source_failed(s: &mut State, sig: &str, turn: u64) {
-    if !source_still(s, sig, turn) { return; }
+fn source_failed(s: &mut State, media: &Media, turn: u64) {
+    if !source_still(s, media, turn) { return; }
     let retry = s.clock + 5.0;
     ui(|u| {
         u.lookup_for = None;
@@ -1543,40 +1592,45 @@ fn source_failed(s: &mut State, sig: &str, turn: u64) {
     });
 }
 
-fn ask_live_game(s: &State, sig: String, turn: u64, media: Media, id: String) {
+fn ask_live_game(s: &State, media: Media, turn: u64, id: String) {
     get_json(s, "/api/live/on".into(), move |s, r| {
         let picked = match r {
             Ok(v) => Some(pick_game_key(&v, &id, &media.title).map(|key| live_item(&media, &key, ""))),
             Err(_) => None,
         };
         match picked {
-            Some(item) => finish_source(s, sig, turn, item),
-            None => source_failed(s, &sig, turn),
+            Some(item) => finish_source(s, media, turn, item),
+            None => source_failed(s, &media, turn),
         }
     });
 }
 
-fn ask_source(s: &mut State, sig: String, turn: u64, media: Media) {
-    match media.kind.as_str() {
+fn ask_source(s: &mut State, media: Media, turn: u64) {
+    let kind = media.kind.clone();
+    match kind.as_str() {
         "movie" => match tmdb_of(&media) {
             Some(tmdb) => {
-                let media_cb = media.clone();
                 get_json(s, format!("/api/sources/movie/{tmdb}"), move |s, r| match r {
-                    Ok(v) => finish_source(s, sig, turn, pick_movie_source(&v).map(|key| room_item(&media_cb, &key))),
-                    Err(_) => source_failed(s, &sig, turn),
+                    Ok(v) => {
+                        let item = pick_movie_source(&v).map(|key| room_item(&media, &key));
+                        finish_source(s, media, turn, item);
+                    }
+                    Err(_) => source_failed(s, &media, turn),
                 });
             }
-            None => finish_source(s, sig, turn, None),
+            None => finish_source(s, media, turn, None),
         },
         "episode" => match (tmdb_of(&media), media.season, media.episode) {
             (Some(tmdb), Some(_), Some(_)) => {
-                let media_cb = media.clone();
                 get_json(s, format!("/api/show-sources/{tmdb}"), move |s, r| match r {
-                    Ok(v) => finish_source(s, sig, turn, pick_episode_source(&v, &media_cb).map(|key| room_item(&media_cb, &key))),
-                    Err(_) => source_failed(s, &sig, turn),
+                    Ok(v) => {
+                        let item = pick_episode_source(&v, &media).map(|key| room_item(&media, &key));
+                        finish_source(s, media, turn, item);
+                    }
+                    Err(_) => source_failed(s, &media, turn),
                 });
             }
-            _ => finish_source(s, sig, turn, None),
+            _ => finish_source(s, media, turn, None),
         },
         "live" => {
             // A channel is found by its name (the room's channel field when it is a name); a game by its title.
@@ -1585,25 +1639,27 @@ fn ask_source(s: &mut State, sig: String, turn: u64, media: Media) {
             let query = channel.or_else(|| Some(media.title.trim()).filter(|t| !t.is_empty()))
                 .or_else(|| media.channel.as_deref().map(str::trim).filter(|c| !c.is_empty())).unwrap_or("");
             if query.is_empty() {
-                finish_source(s, sig, turn, None);
+                finish_source(s, media, turn, None);
                 return;
             }
-            let media_cb = media.clone();
             get_json(s, format!("/api/search/all?q={}", crate::enc(query)), move |s, r| {
-                if !source_still(s, &sig, turn) { return; }
+                if !source_still(s, &media, turn) { return; }
                 let pick = match r {
-                    Ok(v) => Some(pick_live(&v, &media_cb)),
+                    Ok(v) => Some(pick_live(&v, &media)),
                     Err(_) => None,
                 };
                 match pick {
-                    Some(Some(LivePick::Channel { key, name })) => finish_source(s, sig, turn, Some(live_item(&media_cb, &key, &name))),
-                    Some(Some(LivePick::Game { id })) => ask_live_game(s, sig, turn, media_cb, id),
-                    Some(None) => finish_source(s, sig, turn, None),
-                    None => source_failed(s, &sig, turn),
+                    Some(Some(LivePick::Channel { key, name })) => {
+                        let item = live_item(&media, &key, &name);
+                        finish_source(s, media, turn, Some(item));
+                    }
+                    Some(Some(LivePick::Game { id })) => ask_live_game(s, media, turn, id),
+                    Some(None) => finish_source(s, media, turn, None),
+                    None => source_failed(s, &media, turn),
                 }
             });
         }
-        _ => finish_source(s, sig, turn, None),
+        _ => finish_source(s, media, turn, None),
     }
 }
 
@@ -1636,12 +1692,11 @@ fn maybe_host_stream(s: &mut State) {
         let stream = snap.media.as_ref()?;
         if stream.url.is_empty() || stream.item != v.sharing.item.clone().unwrap_or_default() { return None; }
         if s.play.as_ref().is_some_and(|p| p.item.room_media.as_deref() == Some(stream.url.as_str())) { return None; }
-        let sig = media_sig(room);
         // Keep a copy of one's own; play the host's once looking for one found none or failed.
         let own = s.play.as_ref().is_some_and(|p| p.item.room_media.is_none() && same_playing(&p.item, p.duration, room));
         if own { return None; }
-        if u.lookup_for.as_deref() == Some(sig.as_str()) && u.missing_for.as_deref() != Some(sig.as_str()) { return None; }
-        if s.play.is_some() && u.missing_for.as_deref() != Some(sig.as_str()) { return None; }
+        if u.lookup_for.as_ref() == Some(room) && u.missing_for.as_ref() != Some(room) { return None; }
+        if s.play.is_some() && u.missing_for.as_ref() != Some(room) { return None; }
         let live = stream.live;
         let place = if live { 0 } else { room_place(snap, ((s.clock - u.snap_at).max(0.0) * 1000.0) as i64) };
         Some((host_stream_item(room, &stream.url, place), live))
@@ -1710,17 +1765,16 @@ fn open_room_title(s: &mut State, now: f64) {
         if u.made_up || !u.snapshot.open { return None; }
         let snap = &u.snapshot;
         if !(snap.open && snap.role == "guest" && snap.state == "joined") { return None; }
-        let media = snap.view.as_ref()?.playback.media.as_ref()?;
-        let sig = media_sig(media);
+        let media = snapshot_media(snap)?;
         if s.play.as_ref().is_some_and(|p| same_playing(&p.item, p.duration, media)) { return None; }
-        if u.lookup_for.as_deref() == Some(sig.as_str()) || u.missing_for.as_deref() == Some(sig.as_str()) || now < u.source_after { return None; }
+        if u.lookup_for.as_ref() == Some(media) || u.missing_for.as_ref() == Some(media) || now < u.source_after { return None; }
         let media = media.clone();
         u.source_gen = u.source_gen.wrapping_add(1);
-        u.lookup_for = Some(sig.clone());
+        u.lookup_for = Some(media.clone());
         u.missing_for = None;
-        Some((sig, u.source_gen, media))
+        Some((u.source_gen, media))
     });
-    if let Some((sig, turn, media)) = start { ask_source(s, sig, turn, media); }
+    if let Some((turn, media)) = start { ask_source(s, media, turn); }
 }
 
 /// Tells core when this guest's own player is buffering, so the room's target holds as `Follower::step`'s waiting
@@ -2514,6 +2568,30 @@ mod tests {
             let _ = chrome(&s);
             assert_eq!(media_builds(), 0, "{role}: a quiet poll, situation or chrome built a media copy");
         }
+    }
+
+    /// A quiet poll and the player's status read the room's media in place: no copy and no debug signature every frame.
+    #[test]
+    fn a_quiet_poll_and_player_status_copy_or_format_no_room_media() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let playing = s.play.as_ref().unwrap().playing();
+        let snap = Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+            view: Some(View { playback: Playback { media: Some(media.clone()), playing, at_ms: 0, host_ms: 0, seq: 1, by: "h".into(), what: "played".into() }, ..view_of(media.clone()) }),
+            sync: Some(Sync { playing, at_ms: 0 }), ..Default::default()
+        };
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        clear_media_copies();
+        let mut tx = Tx::default();
+        for i in 0..20 { crate::poll(&mut s, 1.0 + i as f64 * 0.01, &mut tx); }
+        for _ in 0..20 { let _ = situation(&s); let _ = with_chrome(&s, |_| ()); }
+        assert_eq!((media_clones(), media_debugs()), (0, 0), "a quiet poll or player frame copied or formatted the room's media");
     }
 
     #[test]
