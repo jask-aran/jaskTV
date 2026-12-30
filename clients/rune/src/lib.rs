@@ -7755,7 +7755,7 @@ haptics::answered(&r);
         if self.play.is_none() { self.live.played_from = self.last_focus_key.clone(); }
         #[cfg(engine)]
         {
-            self.release_multiview();
+            self.drop_multiview();
             self.mv_play_lane = 0;
         }
         if let Some(mut old) = self.play.take() {
@@ -8124,7 +8124,7 @@ haptics::answered(&r);
                     if let Some(id) = id { self.save_pane_position(&id, true, true, self.clock); }
                 }
             }
-            self.release_multiview();
+            self.drop_multiview();
         }
         let position = self.play.take().and_then(|mut p| {
             #[cfg(engine)]
@@ -8183,7 +8183,7 @@ haptics::answered(&r);
                     let n = self.multiview.as_ref().map_or(0, |m| m.chosen);
                     self.alongside_close(n, tx);
                 } else {
-                    self.release_multiview();
+                    self.drop_multiview();
                     self.focus_player_exit(tx);
                 }
                 return;
@@ -8195,7 +8195,7 @@ haptics::answered(&r);
                 serde_json::json!({ "key": p.item.media_key, "p": d, "d": d, "final": true }).to_string()
             };
             self.save_other_panes(true, self.clock);
-            self.release_multiview();
+            self.drop_multiview();
             self.play = None;
             self.images.on_route_change();
             self.reset_player_popovers();
@@ -8874,7 +8874,7 @@ impl State {
             return;
         }
         self.bind_chosen();
-        if !self.mv_chooser && self.multiview.as_ref().is_some_and(|m| m.panes.len() <= 1) { self.settle_multiview(tx); }
+        if self.mv_can_settle() { self.settle_multiview(tx); }
         else { self.request_claim(false, tx); tx.instant(); }
     }
 
@@ -9138,22 +9138,35 @@ impl State {
         multiview::net::end(&m.link, &m.session);
     }
 
-    /// Releases Multiview whenever it holds at most one pane and the chooser is closed, so the ordinary single player
-    /// (reconnect, busy retry, in-use polling, next episode and its keys) runs again; the chosen backend stays playing.
+    /// Whether Multiview can collapse to the ordinary single player: the chooser is closed, at most one pane is
+    /// playing and no claim is still on its way (ending now would overtake the answer and drop that pane).
+    fn mv_can_settle(&self) -> bool {
+        !self.mv_chooser && self.mv_pending.is_empty()
+            && self.multiview.as_ref().is_some_and(|m| m.panes.len() <= 1)
+    }
+
+    /// Releases Multiview whenever it holds at most one pane, the chooser is closed and no claim is pending, so the
+    /// ordinary single player (reconnect, busy retry, in-use polling, next episode and its keys) runs again; the
+    /// chosen backend stays playing.
     pub(crate) fn settle_multiview(&mut self, tx: &mut Tx) {
-        let Some(m) = &self.multiview else { return };
-        if self.mv_chooser || m.panes.len() > 1 { return; }
-        let keep = !m.panes.is_empty();
+        if !self.mv_can_settle() { return; }
+        let keep = self.multiview.as_ref().is_some_and(|m| !m.panes.is_empty());
         if keep { self.bind_chosen(); }
-        self.release_multiview();
+        self.drop_multiview();
         #[cfg(linked)]
         devices::presence_changed(self);
         tx.instant();
     }
 
-    /// Ends the session and forgets its panes, lanes and note. The chosen backend stays alive through `play` until
-    /// `stop` has saved its position.
+    /// Ends an empty session from the chooser's close unless a claim is still on its way; that claim must answer
+    /// before the session settles. Internal stops end it at once through `drop_multiview`.
     fn release_multiview(&mut self) {
+        if self.mv_pending.is_empty() { self.drop_multiview(); }
+    }
+
+    /// Ends the session now and forgets its panes, lanes and note. The chosen backend stays alive through `play`
+    /// until `stop` has saved its position.
+    fn drop_multiview(&mut self) {
         if let Some(m) = self.multiview.take() {
             self.end_multiview(&m);
             self.mv_lanes.clear();
@@ -10603,7 +10616,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
     }
     #[cfg(engine)]
-    if s.multiview.as_ref().is_some_and(|m| !s.mv_chooser && m.panes.len() <= 1) { s.settle_multiview(tx); }
+    if s.mv_can_settle() { s.settle_multiview(tx); }
     #[cfg(engine)]
     let mut mv = s.multiview.is_some();
     #[cfg(not(engine))]
@@ -10617,7 +10630,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(engine)]
     if mv && s.poll_multiview(now, tx) { changed = true; }
     #[cfg(engine)]
-    if s.multiview.as_ref().is_some_and(|m| !s.mv_chooser && m.panes.len() <= 1) { s.settle_multiview(tx); }
+    if s.mv_can_settle() { s.settle_multiview(tx); }
     #[cfg(engine)]
     if mv && s.multiview.is_none() { mv = false; }
     if !mv {
@@ -11288,7 +11301,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return false;
         }
         #[cfg(engine)]
-        if s.multiview.as_ref().is_some_and(|m| !s.mv_chooser && m.panes.len() <= 1) { s.settle_multiview(tx); }
+        if s.mv_can_settle() { s.settle_multiview(tx); }
         #[cfg(engine)]
         if s.multiview.is_some() {
             if ev.key == Key::Escape && !tx.key_repeat() {
@@ -15265,6 +15278,50 @@ mod tests {
             crate::on_key_inner(&mut s, &esc, &mut tx);
             assert!(s.multiview.is_none() && s.play.is_none(), "cancelling an empty chooser releases the session");
             assert!(!crate::test_take_ended().is_empty());
+        }
+
+        #[test]
+        fn closing_the_chooser_keeps_a_claim_still_on_its_way() {
+            let mut s = new_state();
+            let mut tx = Tx::default();
+            let preview = Probe::new();
+            s.live.test_preview("live|u|a", Box::new(preview.clone()));
+            s.open_alongside("game", &mut tx);
+            s.mv_pending.push(Proposed::new("p0", item("live|u|a", "A")));
+            let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };
+            crate::on_key_inner(&mut s, &esc, &mut tx);
+            assert!(!s.mv_chooser);
+            assert!(s.multiview.is_some(), "closing the chooser keeps the session for the claim on its way");
+            assert_eq!(s.mv_pending.len(), 1, "the pending pane is not cleared");
+            assert!(crate::test_take_ended().is_empty(), "the session was not ended under the claim");
+            s.settle_multiview(&mut tx);
+            assert!(s.multiview.is_some() && s.mv_pending.len() == 1, "settling also waits for the answer");
+            assert!(crate::test_take_ended().is_empty());
+            s.release_multiview();
+            assert!(s.multiview.is_some() && s.mv_pending.len() == 1, "the chooser's empty-session release also waits");
+            assert!(crate::test_take_ended().is_empty());
+        }
+
+        #[test]
+        fn a_pending_claim_holds_the_last_pane_until_it_is_answered() {
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            s.mv_pending.push(Proposed::new("p2", item("live|u|c", "C")));
+            crate::test_claim_reply(Ok(Claimed::default()));
+            let _ = crate::test_take_ended();
+            s.alongside_close(1, &mut tx);
+            assert!(s.multiview.is_some(), "one pane left with a claim in flight stays in Multiview until the answer");
+            assert!(!crate::test_claim_pending(), "closing the pane sends the claim instead of settling");
+            assert!(s.mv_pending.is_empty());
+            assert!(crate::test_take_ended().is_empty(), "the session was not ended before the claim was answered");
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|a", "the remaining pane keeps its chosen play");
+            s.settle_multiview(&mut tx);
+            assert!(s.multiview.is_none(), "with the answer in and no chooser, one pane settles to the ordinary player");
+            assert!(s.mv_lanes.is_empty() && s.mv_book.is_empty());
+            assert!(crate::test_take_ended().contains(&"s-test".to_string()));
+            probes[0].clear_log();
+            s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
+            assert!(probes[0].events().contains(&"playing:true".to_string()), "the kept backend still plays");
         }
 
         #[test]
