@@ -76,9 +76,10 @@ fn lock_subs() -> MutexGuard<'static, [SlotSubs; SLOTS]> { SUBS.lock().unwrap_or
 /// both look fresh.
 fn open_slot(slot: u8, generation: i32, redraw: Option<Waker>) -> (bool, bool) {
     let mut subs = lock_subs();
-    let Some(s) = subs.get_mut(usize::from(slot)) else { return (false, false); };
+    let idx = usize::from(slot);
+    let sole = subs.iter().enumerate().all(|(i, s)| i == idx || s.generation == 0);
+    let Some(s) = subs.get_mut(idx) else { return (false, false); };
     let fresh = s.generation == 0;
-    let sole = subs.iter().enumerate().all(|(i, s)| i == usize::from(slot) || s.generation == 0);
     *s = SlotSubs { generation, script: None, cues: Vec::new(), redraw };
     (fresh, sole)
 }
@@ -1195,6 +1196,25 @@ mod tests {
         assert_eq!(pretty_codec("ac-3"), "AC-3");
         assert_eq!(pretty_codec("opus"), "Opus");
         assert_eq!(pretty_codec("vp09.00.10.08"), "VP09.00.10.08");
+    }
+
+    #[test]
+    fn a_second_slot_is_fresh_but_never_sole_and_an_unknown_slot_changes_nothing() {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let a = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let b = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let c = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let d = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(open_slot(0, a, None), (true, true));
+        // An out-of-range slot opens nothing and leaves the open pane in place.
+        assert_eq!(open_slot(super::SLOTS as u8, b, None), (false, false));
+        // Replacing the only open pane's generation is not fresh and stays sole.
+        assert_eq!(open_slot(0, c, None), (false, true));
+        // A second slot is fresh but never sole, so frame-rate matching stays off.
+        assert_eq!(open_slot(1, d, None), (true, false));
+        assert_eq!(open_slot(1, b, None), (false, false));
+        let _ = release_slot(1, b, || {});
+        let _ = release_slot(0, c, || {});
     }
 
     #[test]
