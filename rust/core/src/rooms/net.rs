@@ -2153,9 +2153,8 @@ mod tests {
         g.guest_down(Down::View(view_with_playback()), &pings);
         let since = g.snapshot()["rev"].as_u64().unwrap();
         assert!(g.snapshot()["sync"].is_null(), "no sync before a pong");
-        // The slower first trip is not the one the follower keeps, so the second pong really moves the clock.
-        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock());
-        std::thread::sleep(Duration::from_millis(100));
+        // A clearly slower first trip is not the one the follower keeps, so the second pong really moves the clock.
+        pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock().saturating_sub(30_000));
         g.guest_down(Down::Pong { n: 1, host_ms: 5_000 }, &pings);
         let snap = g.snapshot_for_wait(since, Instant::now() + Duration::from_millis(50)).unwrap();
         assert_ne!(snap["rev"].as_u64(), Some(since), "a pong that sets the clock bumps rev");
@@ -2163,7 +2162,7 @@ mod tests {
         let before = snap["rev"].as_u64().unwrap();
         let first_at = snap["sync"]["atMs"].as_i64().unwrap();
         pings.lock().unwrap_or_else(|e| e.into_inner()).insert(2, clock());
-        g.guest_down(Down::Pong { n: 2, host_ms: 9_000 }, &pings);
+        g.guest_down(Down::Pong { n: 2, host_ms: 60_000 }, &pings);
         let snap = g.snapshot_for_wait(before, Instant::now() + Duration::from_millis(50)).unwrap();
         assert_ne!(snap["rev"].as_u64(), Some(before), "a pong that moves the clock bumps rev");
         assert!(snap["sync"]["atMs"].as_i64().is_some_and(|at| at > first_at), "the long poll returns the moved sync");
@@ -2271,6 +2270,7 @@ mod tests {
         pings.lock().unwrap_or_else(|e| e.into_inner()).insert(1, clock().saturating_sub(4));
         assert!(!g.guest_down(Down::Pong { n: 1, host_ms: 5_000 }, &pings));
         assert!(!g.snapshot()["sync"].is_null());
+        assert!(!g.guest_down(Down::No { why: No::Full }, &pings));
         let snap = g.snapshot();
         assert_eq!(snap["state"], "refused");
         assert_eq!(snap["refusal"], "full");
