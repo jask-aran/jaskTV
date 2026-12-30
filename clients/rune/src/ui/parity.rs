@@ -1423,27 +1423,37 @@ fn a_panicking_glance_lets_the_next_one_start() {
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[test]
 fn a_windows_tray_waits_for_the_first_picture_before_its_glance() {
-    let asked = || crate::TRAY_GLANCES.with(|c| c.get());
+    let asked = || crate::tray_gate::glances();
     {
         let _ready = ReadyForTest::new(false);
         let before = asked();
-        assert!(crate::tray_glance(false).is_none(), "the tray poll waits for the window's first picture");
+        assert!(crate::tray_gate::follow_glance(false).is_none(), "the tray poll waits for the window's first picture");
         assert_eq!(asked(), before, "it asks core no glance before then");
-        assert!(crate::tray_glance(true).is_some(), "a tray with no window has none to wait for");
+        assert!(crate::tray_gate::follow_glance(true).is_some(), "a tray with no window has none to wait for");
         assert_eq!(asked(), before + 1, "and asks core's glance");
 
         let before = asked();
-        let _ = crate::tray_show_glance(false);
+        assert!(crate::tray_gate::show_glance(false).is_none(), "show before the first picture has no glance for its first menu");
         assert_eq!(asked(), before, "show before the first picture asks no glance");
-        let _ = crate::tray_show_glance(true);
+        let _ = crate::tray_gate::show_glance(true);
         assert_eq!(asked(), before + 1, "show with no window asks at once");
     }
     let _ready = ReadyForTest::new(true);
     let before = asked();
-    assert!(crate::tray_glance(false).is_some(), "after the first picture the poll asks core");
+    assert!(crate::tray_gate::follow_glance(false).is_some(), "after the first picture the poll asks core");
     assert_eq!(asked(), before + 1, "one glance for it");
-    let _ = crate::tray_show_glance(false);
+    let _ = crate::tray_gate::show_glance(false);
     assert_eq!(asked(), before + 2, "and show asks once the picture is there");
+}
+
+/// The tray's real poll and first menu call that tested gate, not core's glance themselves.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[test]
+fn the_windows_tray_calls_its_glance_gate() {
+    let tray = include_str!("../tray.rs");
+    assert!(tray.contains("let Some(g) = crate::tray_gate::follow_glance(asleep()) else"), "follow calls the tested gate");
+    assert!(tray.contains("let g = crate::tray_gate::show_glance(asleep());"), "show calls the tested gate");
+    assert!(!tray.contains("jasktv_core::glance"), "the tray asks core only through the gate");
 }
 
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old

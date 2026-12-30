@@ -59,6 +59,8 @@ mod ext;
 mod subs;
 #[cfg(windows)]
 mod tray;
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+mod tray_gate;
 #[cfg(all(windows, feature = "heapprof"))]
 mod heapprof;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
@@ -10112,30 +10114,6 @@ impl PcGlanceRunning {
 #[cfg(not(any(windows, target_arch = "wasm32", target_os = "android")))]
 impl Drop for PcGlanceRunning {
     fn drop(&mut self) { PC_GLANCE_RUNNING.store(false, std::sync::atomic::Ordering::Release); }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-thread_local! {
-    /// Counts the glances Windows' tray path asked core for on this test thread, apart from other tests.
-    pub(crate) static TRAY_GLANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether Windows' tray may read core's glance now, and the answer: `None` while a window waits for its first
-/// picture. A tray with no window (`windowless`) has none to wait for. `tray::follow` and `tray::show` come here.
-#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) fn tray_glance(windowless: bool) -> Option<Option<serde_json::Value>> {
-    if !crate::startup::glance_ready(windowless) { return None; }
-    #[cfg(test)]
-    TRAY_GLANCES.with(|c| c.set(c.get() + 1));
-    Some(jasktv_core::glance())
-}
-
-/// What `tray::show` builds its first menu from: no core glance before a window's first picture.
-#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) fn tray_show_glance(windowless: bool) -> Option<serde_json::Value> {
-    tray_glance(windowless).flatten()
 }
 
 /// Reads core's `glance` on a thread of its own, as Windows' tray does, and hands it to the app on its own thread.
