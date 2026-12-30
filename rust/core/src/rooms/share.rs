@@ -209,6 +209,10 @@ impl Share {
         self.item.as_deref()
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn pace(&self) -> &Pace {
         &self.pace
     }
@@ -330,8 +334,10 @@ impl Share {
 
     /// Finishes one tracked stream, counting the guest's place and stopping it if still running.
     pub fn finish(&mut self, guest: &str, id: u64) {
-        if let Some((who, stop)) = self.streams.remove(&id) {
-            if who == guest { self.close(guest); }
+        let mine = self.streams.get(&id).is_some_and(|(who, _)| who == guest);
+        if !mine { return; }
+        if let Some((_, stop)) = self.streams.remove(&id) {
+            self.close(guest);
             stop.cancel();
         }
     }
@@ -1192,5 +1198,29 @@ mod tests {
         wait_until("the timed out pull to leave the registry", || !taps.pulling("live|silent"));
         let (lock, _) = &*shared;
         assert!(lock.lock().unwrap_or_else(|e| e.into_inner()).dropped, "the upstream connection was closed");
+    }
+
+    /// A slow measurement takes away new admissions and says so, but never ends a stream already under way; finishing
+    /// with another guest's name leaves that guest's stream alone too.
+    #[test]
+    fn a_slow_measurement_in_the_middle_does_not_end_a_running_stream() {
+        let mut sh = Share::new("r1");
+        let token = sh.enable("movie|u|1", "video", 1);
+        let at = now();
+        sh.sent(WANT_BPS / 8, Duration::from_secs(1), at);
+        let (id, stop) = sh.begin("g1", &token, "movie|u|1", "video", 1, at).unwrap();
+        let later = at + FRESH + Duration::from_secs(1);
+        sh.sent(FEW, Duration::from_secs(120), later);
+        assert_eq!(sh.pace().carries(later), 0, "the slow line carries nobody now");
+        assert!(!stop.stopped(), "a stream already under way is not ended by a slow measurement");
+        assert_eq!(sh.watching(), 1);
+        assert_eq!(sh.open("g2", &token, "movie|u|1", "video", later), Err(Refused::Full), "a new guest is not let in");
+        assert!(sh.pace().words(later).contains("too slow"), "and the host is told why: {}", sh.pace().words(later));
+        sh.finish("bea", id);
+        assert!(!stop.stopped(), "another guest's finish does not stop g1's stream");
+        assert_eq!(sh.watching(), 1);
+        sh.finish("g1", id);
+        assert!(stop.stopped(), "its own finish stops it");
+        assert_eq!(sh.watching(), 0);
     }
 }

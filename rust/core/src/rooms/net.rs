@@ -34,14 +34,16 @@ const LAST_WAIT: Duration = Duration::from_secs(2);
 /// A guest's clock is kept fresh by a ping this often, which also keeps the connection alive.
 const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(2) };
 /// How long the host may stay silent before a guest cancels the connection and rejoins.
-const HEARTBEAT: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(7) };
+const HEARTBEAT: Duration = if cfg!(test) { Duration::from_secs(4) } else { Duration::from_secs(7) };
 /// The most unanswered pings kept at once; a full set already means the host is silent.
 const PING_KEEP: usize = 8;
 /// How long a connection waits for its first Hello after the account server's answer.
 const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_millis(1000) } else { Duration::from_secs(8) };
-/// The most bytes waiting for one connection, and how long a frame may wait in it before the peer is dropped.
+/// The most bytes waiting for one connection, and how long one write may block before the peer is dropped.
 const OUT_MOST: usize = 256 * 1024;
-const OUT_WAIT: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_secs(8) };
+const OUT_WAIT: Duration = Duration::from_secs(8);
+/// How many times a guest's local media answer asks the host again from the byte it already had after a break.
+const MEDIA_RETRIES: usize = 3;
 /// The most incoming control frames a connection may send in one window.
 const IN_BURST: usize = if cfg!(test) { 400 } else { 40 };
 const IN_WINDOW: Duration = Duration::from_secs(5);
@@ -323,10 +325,10 @@ fn up_kind(u: &Up) -> u8 {
     match u { Up::Has(_) => 1, _ => 0 }
 }
 
-struct Queued { kind: u8, bytes: Vec<u8>, at: Instant }
+struct Queued { kind: u8, bytes: Vec<u8> }
 
-/// One connection's bounded outbound queue: newest state replaces superseded state, overflow closes the peer, and
-/// nothing is ever sent after its deadline.
+/// One connection's bounded outbound queue: newest state replaces superseded state and overflow closes the peer; a
+/// frame is only dropped when a write to the peer itself blocks past its deadline.
 struct Outbox {
     inner: Mutex<OutboxInner>,
     wake: tokio::sync::Notify,
@@ -380,7 +382,7 @@ impl Outbox {
                     false
                 } else {
                     i.bytes = i.bytes.saturating_add(bytes.len());
-                    i.queue.push_back(Queued { kind, bytes, at: Instant::now() });
+                    i.queue.push_back(Queued { kind, bytes });
                     true
                 }
             }
@@ -411,13 +413,6 @@ impl Outbox {
             let notified = self.wake.notified();
             {
                 let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if i.queue.front().is_some_and(|q| q.at.elapsed() >= OUT_WAIT) {
-                    i.closed = true;
-                    i.drop_now = true;
-                    i.queue.clear();
-                    i.bytes = 0;
-                    return Next::Drop;
-                }
                 if let Some(q) = i.queue.pop_front() {
                     i.bytes = i.bytes.saturating_sub(q.bytes.len());
                     return Next::Frame(q.bytes);
@@ -678,6 +673,8 @@ struct Node {
     dial_wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     live_source: Mutex<Option<Arc<dyn Fn() -> io::Result<super::share::Upstream> + Send + Sync>>>,
+    #[cfg(test)]
+    fail_read: Mutex<Option<(PathBuf, u64)>>,
 }
 
 struct AnswerPlan {
@@ -751,6 +748,8 @@ impl Node {
             dial_wake_hook: Mutex::new(None),
             #[cfg(test)]
             live_source: Mutex::new(None),
+            #[cfg(test)]
+            fail_read: Mutex::new(None),
         });
         node.start_accept();
         node.schedule_expiry();
@@ -805,6 +804,8 @@ impl Node {
             dial_wake_hook: Mutex::new(None),
             #[cfg(test)]
             live_source: Mutex::new(None),
+            #[cfg(test)]
+            fail_read: Mutex::new(None),
         })
     }
 
@@ -839,6 +840,11 @@ impl Node {
     #[cfg(test)]
     fn set_dial_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.dial_wake_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    fn fail_read_after(&self, path: &Path, at: u64) {
+        *self.fail_read.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.to_path_buf(), at));
     }
 
     /// Drops a room that was replaced or cleared: a guest stops reconnecting and its endpoint closes.
@@ -1468,16 +1474,26 @@ impl Node {
                 let item = media.identity();
                 let generation = h.room.media_generation();
                 let source = host_source(&media)?;
-                let path = match source { super::share::Source::File(_) => "video", super::share::Source::Live(_) => "live" };
-                // A line the app has measured seeds the upload figure; until then nobody is let in.
-                if up_bps > 0 && h.share.pace().bps(Instant::now()) == 0 {
-                    h.share.sent((up_bps / 8).max(1), Duration::from_secs(1), Instant::now());
+                let path = match &source { super::share::Source::File(_) => "video", super::share::Source::Live(_) => "live" };
+                let same = h.share.on() && h.share.item() == Some(item.as_str()) && h.share.generation() == generation
+                    && h.share.source() == Some(&source) && h.share.ticket().is_some();
+                if same {
+                    // Said on again while already on for the same item: keep the ticket and every running stream.
+                    let token = h.share.ticket().map(str::to_string);
+                    let outs = h.room.set_sharing_with(true, up_bps, fits, token.as_deref(), Some(&item), generation);
+                    if !outs.is_empty() { self.bump_locked(&mut s); }
+                    outs
+                } else {
+                    // A line the app has measured seeds the upload figure; until then nobody is let in.
+                    if up_bps > 0 && h.share.pace().bps(Instant::now()) == 0 {
+                        h.share.sent((up_bps / 8).max(1), Duration::from_secs(1), Instant::now());
+                    }
+                    let token = h.share.enable_for(&item, path, generation, source);
+                    h.taps.cancel_all();
+                    let outs = h.room.set_sharing_with(true, up_bps, fits, Some(&token), Some(&item), generation);
+                    self.bump_locked(&mut s);
+                    outs
                 }
-                let token = h.share.enable_for(&item, path, generation, source);
-                h.taps.cancel_all();
-                let outs = h.room.set_sharing_with(true, up_bps, fits, Some(&token), Some(&item), generation);
-                self.bump_locked(&mut s);
-                outs
             } else {
                 h.share.disable();
                 h.taps.cancel_all();
@@ -1500,11 +1516,17 @@ impl Node {
             let media = h.room.view().playback.media.clone().ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
             let item = media.identity();
             let generation = h.room.media_generation();
-            let token = h.share.enable_for(&item, path, generation, source);
-            h.taps.cancel_all();
-            let outs = h.room.set_sharing_with(true, 0, true, Some(&token), Some(&item), generation);
-            self.bump_locked(&mut s);
-            outs
+            let same = h.share.on() && h.share.item() == Some(item.as_str()) && h.share.generation() == generation
+                && h.share.source() == Some(&source) && h.share.ticket().is_some();
+            if same {
+                Vec::new()
+            } else {
+                let token = h.share.enable_for(&item, path, generation, source);
+                h.taps.cancel_all();
+                let outs = h.room.set_sharing_with(true, 0, true, Some(&token), Some(&item), generation);
+                self.bump_locked(&mut s);
+                outs
+            }
         };
         deliver_host(self, outs);
         Ok(())
@@ -1731,31 +1753,51 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
     let ping_conn = conn.clone();
     let ping_task = node.net.handle.spawn(async move {
         let mut n = 0u64;
+        let mut due = clock();
+        let mut credit = 0i64;
         loop {
-            n += 1;
-            let timed_out = {
-                let now = clock();
-                let limit = HEARTBEAT.as_millis() as i64;
-                let mut p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
-                let overdue = p.values().any(|t| now.saturating_sub(*t) >= limit) || p.len() >= PING_KEEP;
-                if !overdue { p.insert(n, now); }
-                overdue
+            let now = clock();
+            // Lateness of our own wake-up is not the host being silent.
+            credit = credit.saturating_add(now.saturating_sub(due).max(0));
+            let limit = HEARTBEAT.as_millis() as i64;
+            let overdue = {
+                let p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
+                p.values().any(|t| now.saturating_sub(*t).saturating_sub(credit) >= limit)
             };
-            if timed_out {
-                let _ = ping_conn.close(1u8.into(), b"silent");
-                break;
+            if overdue {
+                // Pongs may already be waiting behind a late wake-up; let the reader take them before closing.
+                tokio::time::sleep(PING_EVERY / 2).await;
+                let again = clock();
+                let still = {
+                    let p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
+                    p.values().any(|t| again.saturating_sub(*t).saturating_sub(credit) >= limit)
+                };
+                if still {
+                    let _ = ping_conn.close(1u8.into(), b"silent");
+                    break;
+                }
             }
-            if !ping_out.push(3, frame_bytes(&Up::Ping { n })) {
+            let sent = {
+                let mut p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
+                if p.len() < PING_KEEP {
+                    n += 1;
+                    p.insert(n, clock());
+                    true
+                } else {
+                    false
+                }
+            };
+            if sent && !ping_out.push(3, frame_bytes(&Up::Ping { n })) {
                 let _ = ping_conn.close(1u8.into(), b"slow");
                 break;
             }
+            due = clock().saturating_add(PING_EVERY.as_millis() as i64);
             tokio::time::sleep(PING_EVERY).await;
         }
     });
     let mut ended = false;
     loop {
-        let got = tokio::time::timeout(HEARTBEAT, read_frame(&mut recv, MOST)).await;
-        let Ok(Ok(Some(bytes))) = got else { break; };
+        let Ok(Some(bytes)) = read_frame(&mut recv, MOST).await else { break; };
         let Ok(down) = serde_json::from_slice::<Down>(&bytes) else { break; };
         if node.guest_down(down, &pings) { ended = true; break; }
     }
@@ -2095,15 +2137,18 @@ async fn host_media(node: Arc<Node>, guest: String, mut send: SendStream, mut re
     let mut sent_bytes = 0u64;
     let mut transferred = Duration::ZERO;
     let mut live_sub: Option<(String, String)> = None;
-    let cancelled;
     let head_result: Result<(MediaHead, Option<Box<dyn Read + Send>>), (u16, String)> = match source {
         super::share::Source::File(path) => {
             match super::share::open_file(&path, ask.range.map(|r| (r.from, r.to))) {
                 Ok(super::share::FileRange::Whole { len, reader }) => {
+                    #[cfg(test)]
+                    let reader = test_failable_read(&node, &path, reader);
                     let head = MediaHead { status: 200, length: Some(len), from: 0, to: len.saturating_sub(1), content_type: super::share::content_type(&path).into(), error: None };
                     Ok((head, Some(reader)))
                 }
                 Ok(super::share::FileRange::Part { len, from, to, reader }) => {
+                    #[cfg(test)]
+                    let reader = test_failable_read(&node, &path, reader);
                     let head = MediaHead { status: 206, length: Some(len), from, to, content_type: super::share::content_type(&path).into(), error: None };
                     Ok((head, Some(reader)))
                 }
@@ -2144,31 +2189,93 @@ async fn host_media(node: Arc<Node>, guest: String, mut send: SendStream, mut re
         finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
         return;
     }
-    if let Some(reader) = reader {
+    let last = if let Some(reader) = reader {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
         let reader = std::sync::Mutex::new(reader);
+        let expected = match (head.status, head.length) {
+            (200, Some(len)) => Some(len),
+            (206, Some(_)) => Some(head.to.saturating_sub(head.from).saturating_add(1)),
+            _ => None,
+        };
         let feeder = std::thread::Builder::new().name("room-media-read".into()).spawn(move || {
             let mut buf = vec![0u8; 64 << 10];
+            let mut left = expected;
             loop {
-                let got = { let mut r = reader.lock().unwrap_or_else(|e| e.into_inner()); r.read(&mut buf) };
+                let limit = match left {
+                    Some(0) => break,
+                    Some(n) => (n.min(buf.len() as u64)) as usize,
+                    None => buf.len(),
+                };
+                let got = { let mut r = reader.lock().unwrap_or_else(|e| e.into_inner()); r.read(&mut buf[..limit]) };
                 match got {
-                    Ok(0) => break,
-                    Ok(n) => { if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() { break; } }
+                    Ok(0) => {
+                        if left.is_some_and(|n| n > 0) {
+                            let _ = tx.blocking_send(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file ended early")));
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        if let Some(l) = &mut left { *l = l.saturating_sub(n as u64); }
+                        if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() { break; }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => { let _ = tx.blocking_send(Err(e)); break; }
                 }
             }
-        }).ok();
-        cancelled = pump_host_media(&node, &stop, &mut send, &mut rx, &mut sent_bytes, &mut transferred).await;
+        });
+        let feeder = match feeder {
+            Ok(feeder) => feeder,
+            Err(_) => {
+                let _ = send.reset(1u8.into());
+                finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
+                return;
+            }
+        };
+        let ended = pump_host_media(&node, &stop, &mut send, &mut rx, &mut sent_bytes, &mut transferred, expected).await;
         drop(rx);
-        if let Some(feeder) = feeder { let _ = feeder.join(); }
+        // Waiting for the reader can block while a live source is silent; hand the join to a blocking task instead.
+        let _ = tokio::task::spawn_blocking(move || { let _ = feeder.join(); });
+        ended
     } else {
-        cancelled = false;
-    }
-    if !cancelled {
-        let _ = finish_stream(&mut send, LAST_WAIT).await;
+        Pumped::Done
+    };
+    match last {
+        Pumped::Done => { let _ = finish_stream(&mut send, LAST_WAIT).await; }
+        Pumped::Stopped | Pumped::Broken => reset_after_written(&mut send).await,
     }
     finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
+}
+
+/// Gives the connection a turn to send what was already written before resetting, so the break follows the bytes owed.
+async fn reset_after_written(send: &mut SendStream) {
+    for _ in 0..8 { tokio::task::yield_now().await; }
+    let _ = send.reset(1u8.into());
+}
+
+#[cfg(test)]
+fn test_failable_read(node: &Node, path: &Path, reader: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
+    let at = {
+        let mut hook = node.fail_read.lock().unwrap_or_else(|e| e.into_inner());
+        match hook.as_ref() {
+            Some((p, at)) if p == path => { let at = *at; *hook = None; at }
+            _ => return reader,
+        }
+    };
+    Box::new(TestFailingRead { inner: reader, left: at })
+}
+
+#[cfg(test)]
+struct TestFailingRead { inner: Box<dyn Read + Send>, left: u64 }
+
+#[cfg(test)]
+impl Read for TestFailingRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 { return Err(io::Error::new(io::ErrorKind::Other, "the test made the file unreadable")); }
+        let most = (buf.len() as u64).min(self.left) as usize;
+        let n = self.inner.read(&mut buf[..most])?;
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
 }
 
 /// Watches one guest's part of a live pull: the channel is opened once under the provider gate and split by `Taps`.
@@ -2205,25 +2312,38 @@ fn live_watch(node: &Arc<Node>, sub: &str, channel: &str, taps: &super::share::T
     taps.watch(sub, channel, gate, source)
 }
 
+/// How a host media pump ended: cleanly at the expected end, stopped by the room, or broken by a read or write.
+enum Pumped { Done, Stopped, Broken }
+
 /// Copies bounded chunks to the guest, counting write time both ways for the upload figure; a pause only waits.
-async fn pump_host_media(node: &Arc<Node>, stop: &super::share::Stop, send: &mut SendStream, rx: &mut tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>, sent: &mut u64, took: &mut Duration) -> bool {
+async fn pump_host_media(
+    node: &Arc<Node>, stop: &super::share::Stop, send: &mut SendStream,
+    rx: &mut tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>, sent: &mut u64, took: &mut Duration, expected: Option<u64>,
+) -> Pumped {
     let mut window_bytes = 0u64;
     let mut window_took = Duration::ZERO;
     loop {
         let chunk = tokio::select! {
-            _ = stop.stopped_async() => return true,
+            _ = stop.stopped_async() => return Pumped::Stopped,
             got = rx.recv() => got,
         };
-        let Some(Ok(chunk)) = chunk else { return stop.stopped(); };
-        if stop.stopped() { return true; }
+        let chunk = match chunk {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(_)) => return if stop.stopped() { Pumped::Stopped } else { Pumped::Broken },
+            None => {
+                if stop.stopped() { return Pumped::Stopped; }
+                return if expected.is_some_and(|n| *sent >= n) { Pumped::Done } else { Pumped::Broken };
+            }
+        };
+        if stop.stopped() { return Pumped::Stopped; }
         let at = Instant::now();
         let written = tokio::select! {
-            _ = stop.stopped_async() => return true,
+            _ = stop.stopped_async() => return Pumped::Stopped,
             r = send.write_all(&chunk) => r,
         };
         let elapsed = at.elapsed();
         *took = took.saturating_add(elapsed);
-        if written.is_err() { return true; }
+        if written.is_err() { return Pumped::Broken; }
         *sent = sent.saturating_add(chunk.len() as u64);
         window_bytes = window_bytes.saturating_add(chunk.len() as u64);
         window_took = window_took.saturating_add(elapsed);
@@ -2233,6 +2353,8 @@ async fn pump_host_media(node: &Arc<Node>, stop: &super::share::Stop, send: &mut
             window_bytes = 0;
             window_took = Duration::ZERO;
         }
+        // Let the connection send and the room answer heartbeats while a fast guest keeps the channel full.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -2311,50 +2433,91 @@ fn media_type(said: &str) -> &str {
     if plain && known { said } else { "application/octet-stream" }
 }
 
+/// The guest's current room connection and the ask for `range`, or a short reason it can't be made.
+fn guest_ask_now(node: &Node, range: Option<MediaRange>) -> Result<(Connection, MediaAsk), (String, u16)> {
+    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+    match &s.me {
+        Me::Guest(g) => match (&g.status, g.conn.clone()) {
+            (GuestStatus::Joined, Some(conn)) => match g.view.as_ref() {
+                Some(v) => match v.playback.media.as_ref() {
+                    Some(media) => {
+                        let ticket = v.sharing.ticket.clone().filter(|_| v.sharing.on);
+                        let item = v.sharing.item.clone().filter(|_| v.sharing.on);
+                        match (ticket, item) {
+                            (Some(ticket), Some(item)) if media.identity() == item => Ok((conn, MediaAsk { ticket, item, generation: v.sharing.generation, range })),
+                            (Some(_), Some(_)) => Err(("That title has changed.".to_string(), 409)),
+                            _ => Err(("The host isn't sending their stream.".to_string(), 404)),
+                        }
+                    }
+                    None => Err(("Nothing is playing.".to_string(), 404)),
+                },
+                None => Err(("No room view.".to_string(), 503)),
+            },
+            _ => Err(("Not connected to the room yet.".to_string(), 503)),
+        },
+        Me::Host(_) => Err(("Only a guest streams the host's room media.".to_string(), 403)),
+    }
+}
+
+/// Feeds one guest HTTP response body from the host's stream, asking again from the byte it had a few times after a break.
+async fn feed_guest_media(node: Arc<Node>, head: MediaHead, mut recv: RecvStream, tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>) {
+    let retry = (head.status == 200 || head.status == 206) && head.length.is_some();
+    let (start, end) = (head.from, head.to);
+    let expected = match (head.status, head.length) {
+        (200, Some(len)) => len,
+        (206, Some(_)) => head.to.saturating_sub(head.from).saturating_add(1),
+        _ => 0,
+    };
+    let mut sent = 0u64;
+    let mut tries = 0usize;
+    let mut buf = vec![0u8; 64 << 10];
+    let fail = loop {
+        let want = if retry { usize::try_from(expected.saturating_sub(sent)).unwrap_or(usize::MAX).min(buf.len()) } else { buf.len() };
+        if retry && want == 0 { break None; }
+        match recv.read(&mut buf[..want]).await {
+            Ok(Some(n)) => {
+                sent = sent.saturating_add(n as u64);
+                if tx.send(Ok(buf[..n].to_vec())).await.is_err() { return; }
+                continue;
+            }
+            Ok(None | Some(0)) => {
+                if !retry || sent >= expected { break None; }
+                if tries >= MEDIA_RETRIES { break Some(io::Error::new(io::ErrorKind::UnexpectedEof, "the host's stream ended early")); }
+            }
+            Err(e) => {
+                if !retry || sent >= expected { break Some(io::Error::new(io::ErrorKind::Other, e.to_string())); }
+                if tries >= MEDIA_RETRIES { break Some(io::Error::new(io::ErrorKind::Other, e.to_string())); }
+            }
+        }
+        tries += 1;
+        let from = start.saturating_add(sent);
+        let (conn, ask) = match guest_ask_now(&node, Some(MediaRange { from, to: Some(end) })) {
+            Ok(v) => v,
+            Err((why, _)) => break Some(io::Error::new(io::ErrorKind::Other, why)),
+        };
+        match open_guest_media(conn, &ask).await {
+            Ok((rhead, rrecv)) if (rhead.status == 206 || (rhead.status == 200 && from == 0)) && rhead.from == from && rhead.to == end => recv = rrecv,
+            Ok(_) => break Some(io::Error::new(io::ErrorKind::Other, "the host sent a different range")),
+            Err(e) => break Some(io::Error::new(io::ErrorKind::Other, e)),
+        }
+    };
+    if let Some(e) = fail { let _ = tx.send(Err(e)).await; }
+}
+
 /// A guest's local HTTP address for the host's stream: `/s/<secret>/api/room/media`, answered only while in the room.
 pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix: &str) {
     let _ = core;
     let Some(node) = current_node() else { let _ = request.respond(tiny_http::Response::from_string("no room").with_status_code(404)); return; };
     let range = range_header(request.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str()));
-    let prepared: Result<(Connection, MediaAsk), (String, u16)> = {
-        let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-        match &s.me {
-            Me::Guest(g) => {
-                match (&g.status, g.conn.clone()) {
-                    (GuestStatus::Joined, Some(conn)) => {
-                        match g.view.as_ref() {
-                            Some(v) => {
-                                match v.playback.media.as_ref() {
-                                    Some(media) => {
-                                        let ticket = v.sharing.ticket.clone().filter(|_| v.sharing.on);
-                                        let item = v.sharing.item.clone().filter(|_| v.sharing.on);
-                                        match (ticket, item) {
-                                            (Some(ticket), Some(item)) if media.identity() == item => Ok((conn, MediaAsk { ticket, item, generation: v.sharing.generation, range })),
-                                            (Some(_), Some(_)) => Err(("That title has changed.".to_string(), 409)),
-                                            _ => Err(("The host isn't sending their stream.".to_string(), 404)),
-                                        }
-                                    }
-                                    None => Err(("Nothing is playing.".to_string(), 404)),
-                                }
-                            }
-                            None => Err(("No room view.".to_string(), 503)),
-                        }
-                    }
-                    _ => Err(("Not connected to the room yet.".to_string(), 503)),
-                }
-            }
-            Me::Host(_) => Err(("Only a guest streams the host's room media.".to_string(), 403)),
-        }
-    };
     let _ = prefix;
-    let (conn, ask) = match prepared {
+    let (conn, ask) = match guest_ask_now(&node, range) {
         Ok(v) => v,
         Err((why, status)) => { let _ = request.respond(tiny_http::Response::from_string(why).with_status_code(status)); return; }
     };
     crate::library::on_its_own(request, move |request| {
         let ask_owned = ask.clone();
         let opened = node.net.run(async move { open_guest_media(conn, &ask_owned).await });
-        let (head, mut recv) = match opened {
+        let (head, recv) = match opened {
             Ok(v) => v,
             Err(e) => { let _ = request.respond(tiny_http::Response::from_string(e).with_status_code(502)); return; }
         };
@@ -2364,16 +2527,9 @@ pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix
             return;
         }
         let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
-        node.net.handle.spawn(async move {
-            let mut buf = vec![0u8; 64 << 10];
-            loop {
-                match recv.read(&mut buf).await {
-                    Ok(None | Some(0)) => break,
-                    Ok(Some(n)) => { if tx.send(Ok(buf[..n].to_vec())).await.is_err() { break; } }
-                    Err(e) => { let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e.to_string()))).await; break; }
-                }
-            }
-        });
+        let feed_node = node.clone();
+        let feed_head = head.clone();
+        node.net.handle.spawn(async move { feed_guest_media(feed_node, feed_head, recv, tx).await; });
         let mut headers = vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], media_type(&head.content_type).as_bytes()).unwrap()];
         let body_len = match head.status {
             206 => {
@@ -4564,5 +4720,161 @@ mod tests {
         g.leave_guest();
         g.shutdown_for_test();
         fake.stop_join();
+    }
+
+    fn fetch_until(g: &Arc<Node>, ask: MediaAsk) -> (MediaHead, Vec<u8>, bool) {
+        let conn = guest_conn(g);
+        g.net.run(async move {
+            match open_guest_media(conn, &ask).await {
+                Ok((head, mut recv)) => {
+                    let mut out = Vec::new();
+                    let mut buf = vec![0u8; 64 << 10];
+                    loop {
+                        match recv.read(&mut buf).await {
+                            Ok(None | Some(0)) => return (head, out, false),
+                            Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+                            Err(_) => return (head, out, true),
+                        }
+                    }
+                }
+                Err(e) => (MediaHead::refused(0, &e), Vec::new(), true),
+            }
+        })
+    }
+
+    /// A host that is busy and answers late is not a silent host: the guest keeps its connection and its seat.
+    #[test]
+    fn a_late_host_does_not_lose_a_joined_guest() {
+        let h = host();
+        let g = guest("g0000108", "Ada");
+        joined(&h, &g, "ask-late", "Ada");
+        {
+            let _held = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            std::thread::sleep(Duration::from_millis(2000));
+        }
+        wait_for(&h, "host still has the guest here", |s| {
+            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m.iter().any(|x| x["name"] == "Ada" && x["here"] == true))
+        });
+        wait_for(&g, "guest is still joined", |s| s["state"] == "joined");
+        assert_eq!(h.resumed.load(Ordering::SeqCst), 0, "the guest kept its connection instead of rejoining");
+        g.chat("still here").unwrap();
+        wait_for(&h, "host hears chat after the late wake-up", |s| {
+            s["chat"].as_array().is_some_and(|c| c.last().is_some_and(|m| m["text"] == "still here"))
+        });
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    /// Turning sharing on again for the same item and source is not turning it off: a stream under way goes on.
+    #[test]
+    fn saying_sharing_is_on_again_keeps_a_running_stream() {
+        let data: Vec<u8> = (0..(2 << 20)).map(|i| (i * 37 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-again", "Ada");
+        joined(&h, &g, "ask-again", "Ada");
+        h.play(&json!({ "media": own_media("f-again"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        let conn = guest_conn(&g);
+        let ask = guest_ask(&g, None).unwrap();
+        let (head_tx, head_rx) = std::sync::mpsc::channel();
+        let (release, waited) = tokio::sync::oneshot::channel::<()>();
+        let g2 = g.clone();
+        let reader = std::thread::spawn(move || {
+            g2.net.run(async move {
+                let Ok((head, mut recv)) = open_guest_media(conn, &ask).await else { return (MediaHead::default(), Vec::new()); };
+                let _ = head_tx.send(head.clone());
+                let _ = waited.await;
+                let mut out = Vec::new();
+                let mut buf = vec![0u8; 64 << 10];
+                loop {
+                    match recv.read(&mut buf).await {
+                        Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                (head, out)
+            })
+        });
+        let head = head_rx.recv_timeout(Duration::from_secs(4)).expect("the stream started");
+        assert_eq!((head.status, head.length), (200, Some(data.len() as u64)));
+        wait_for(&h, "host counts the guest watching", |s| s["share"]["watching"].as_u64() == Some(1));
+        h.set_sharing_source("video", crate::rooms::share::Source::File(path.clone())).unwrap();
+        h.set_sharing_source("video", crate::rooms::share::Source::File(path.clone())).unwrap();
+        let _ = release.send(());
+        let (_, got) = reader.join().unwrap();
+        assert!(got == data, "the running stream still arrives whole: got {} of {}", got.len(), data.len());
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A host read that fails in the middle resets the stream instead of ending it cleanly, and the guest can ask
+    /// again from the byte it already had and receive the rest.
+    #[test]
+    fn a_reader_that_fails_in_the_middle_breaks_the_stream_and_a_later_ask_gets_the_rest() {
+        let data: Vec<u8> = (0..(3 << 20)).map(|i| (i * 29 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-fail", "Ada");
+        joined(&h, &g, "ask-fail", "Ada");
+        h.play(&json!({ "media": own_media("f-fail"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        h.fail_read_after(&path, 1 << 20);
+        let ask = guest_ask(&g, None).unwrap();
+        let (head, first, broke) = fetch_until(&g, ask.clone());
+        assert_eq!((head.status, head.length), (200, Some(data.len() as u64)));
+        assert!(broke, "a read failure breaks the stream, not a clean end; got {} bytes", first.len());
+        assert!(first.len() <= (1 << 20) && first.len() < data.len(), "at most the bytes before the failure arrived: {}", first.len());
+        assert_eq!(first[..], data[..first.len()]);
+        let rest_ask = MediaAsk { range: Some(MediaRange { from: first.len() as u64, to: None }), ..ask };
+        let (head2, rest, broke2) = fetch_until(&g, rest_ask);
+        assert_eq!((head2.status, head2.from, head2.to), (206, first.len() as u64, data.len() as u64 - 1));
+        assert!(!broke2, "asking again from the byte it had delivers the rest cleanly");
+        assert_eq!(rest, &data[first.len()..]);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The guest's own media forwarding asks once more from the byte it had after a break, a few times, so the player
+    /// sees one whole response.
+    #[test]
+    fn the_guest_asks_again_from_the_byte_it_had_after_a_break() {
+        let data: Vec<u8> = (0..(3 << 20)).map(|i| (i * 41 % 251) as u8).collect();
+        let path = temp_media("film.mkv", &data);
+        let h = host();
+        let g = guest("g-media-feed", "Ada");
+        joined(&h, &g, "ask-feed", "Ada");
+        h.play(&json!({ "media": own_media("f-feed"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
+        sharing_on_file(&h, &g, &path);
+        h.fail_read_after(&path, 1 << 20);
+        let conn = guest_conn(&g);
+        let ask = guest_ask(&g, None).unwrap();
+        let g2 = g.clone();
+        let (head, got, broke) = g.net.run(async move {
+            let Ok((head, recv)) = open_guest_media(conn, &ask).await else { return (MediaHead::default(), Vec::new(), true); };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let feed = tokio::spawn(feed_guest_media(g2, head.clone(), recv, tx));
+            let mut out = Vec::new();
+            let mut broke = false;
+            while let Some(item) = rx.recv().await {
+                match item {
+                    Ok(chunk) => out.extend_from_slice(&chunk),
+                    Err(_) => { broke = true; break; }
+                }
+            }
+            let _ = feed.await;
+            (head, out, broke)
+        });
+        assert_eq!(head.status, 200);
+        assert!(!broke, "the guest covered the break by asking again");
+        assert!(got == data, "the whole film arrived: got {} of {}", got.len(), data.len());
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(&path);
     }
 }
