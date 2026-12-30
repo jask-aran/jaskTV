@@ -848,7 +848,8 @@ fn year_page(s: &State, p: Page, page: El) -> El {
         let title = el().w(lead).h(58.0).center().child(if info.logo.is_some() { image(s, info.logo.as_deref(), 40.0, 30.0) } else { label(info.label.clone(), 12.5, 600.0, c(INK)).truncate() });
         let title_key = key.clone();
         let title = if on_tv() { title.key(line.clone()).stop().on_press(move |s: &mut State, tx: &mut Tx| open_season(s, tx, title_key.clone())) } else { title };
-        let b = row().w(p.width).items_center().radius(8.0).cursor(Cursor::Pointer).hover_fill(white(0.05)).press_fill(white(0.1)).label(format!("{}, its season", info.label)).child(title).child(lane);
+        let b = row().w(p.width).items_center().radius(8.0).cursor(Cursor::Pointer).hover_fill(white(0.05)).press_fill(white(0.1))
+            .label(format!("{}, its season", info.label)).child(title).child(lane);
         let row_key = key.clone();
         let b = if on_tv() { b } else { b.key(line).stop().on_press(move |s: &mut State, tx: &mut Tx| open_season(s, tx, row_key.clone())) };
         lanes = lanes.child(b).child(rule());
@@ -873,7 +874,8 @@ fn open_season(s: &mut State, tx: &mut Tx, key: String) {
 /// With it, the round the pointer is over and where that is, and on a TV its round stops across the line. `most`: the
 /// largest a circuit is drawn. `remote`: whether the rounds are stops on a TV (the year view's lines are; a season's track
 /// is not, as the round cards below it already are).
-fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>, (first, last): (i64, i64), w: f32, lane_h: f32, most: f32, remote: bool) -> (El, Option<(&'a Round, f32)>, Vec<(String, f32)>) {
+fn lane<'a>(s: &State, key: &str, held: impl Iterator<Item = (i64, &'a Season)>, (first, last): (i64, i64), w: f32, lane_h: f32,
+    most: f32, remote: bool) -> (El, Option<(&'a Round, f32)>, Vec<(String, f32)>) {
     let g = &s.live;
     let x_of = |day: i64| across_days(day, first, last, w);
     let mut over = None;

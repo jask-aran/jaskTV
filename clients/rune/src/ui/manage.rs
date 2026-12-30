@@ -404,7 +404,10 @@ fn codes(s: &State, v: &Value) -> El {
     let mut rows = Vec::new();
     match v["code"]["code"].as_str() {
         Some(code) => rows.push(setting("Type this on the other device", Some("Settings, Home server, Connect. It works once, for five minutes."), label(code, 22.0, 700.0, c(INK)))),
-        None => rows.push(setting("Let a device in without your account", Some(&format!("It can play from {}, and change nothing here", this_computer(false))), button("pair-code", "Show a code", |s, _| s.manage("pair-code", json!({}))))),
+        None => {
+            let hint = format!("It can play from {}, and change nothing here", this_computer(false));
+            rows.push(setting("Let a device in without your account", Some(&hint), button("pair-code", "Show a code", |s, _| s.manage("pair-code", json!({})))));
+        }
     }
     for d in v["paired"].as_array().into_iter().flatten() {
         let (id, name) = (str_of(d, "id").to_string(), str_of(d, "name").to_string());
@@ -465,7 +468,9 @@ fn folders(s: &State, v: &Value) -> El {
     }
     let mut rows = section("Folders", rows);
     // Said once there's something it applies to.
-    if v["app"] == true && !list.is_empty() && !s.prefs.share { rows = rows.child(small(format!("Only {} plays these. To play them on your TV and phone, turn on sharing under Server.", this_computer(false))).pl(4.0)); }
+    if v["app"] == true && !list.is_empty() && !s.prefs.share {
+        rows = rows.child(small(format!("Only {} plays these. To play them on your TV and phone, turn on sharing under Server.", this_computer(false))).pl(4.0));
+    }
     rows
 }
 

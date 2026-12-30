@@ -2694,7 +2694,8 @@ fn header_streaming(s: &State) -> Option<El> {
     // Two of a kind have a few letters more, which only a list needs.
     let word = match to.as_slice() { [one] => one["on"].as_str().unwrap_or("Another device").split(" · ").next().unwrap_or("").to_string(), all => format!("{} devices", all.len()) };
     Some(glass_live(row().key("nav-streaming").h(SEARCH_H).max_w(190.0).px(14.0).gap(8.0).radius(SEARCH_H / 2.0).items_center(), 16.0, 0.55)
-        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(format!("Streaming from {}", this_computer(false))).focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(format!("Streaming from {}", this_computer(false)))
+        .focusable(true).press_on_return().tv().on_press(|s: &mut State| crate::devices::show(s, None))
         .child(icon(&icons::DEVICES, 17.0).color(c(0x7BD88F)).live_opacity(&s.desktop_header_opacity))
         .child(label(word, 13.0, 600.0, c(0xF4F1ED)).truncate().shrink().live_opacity(&s.desktop_header_opacity)))
 }
@@ -5113,7 +5114,8 @@ fn search_page(s: &State, w: f32) -> El {
         .children(kinds.map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_choose(move |s: &mut State| { s.search_type = k; if k > FIND_SHOWS { s.search_scope = 0; } })));
     let owned = if s.keeps_library() { format!("On {}", this_computer(false)) } else { "On your server".to_string() };
     if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || s.library.as_ref().is_some_and(|l| !l.owned.is_empty())) {
-        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), &owned, s.search_scope == 1).tv().on_switch(s.search_scope == 1, |s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
+        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), &owned, s.search_scope == 1).tv()
+            .on_switch(s.search_scope == 1, |s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
     }
     let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
     // It opens before there is anything to look for.

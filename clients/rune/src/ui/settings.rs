@@ -80,7 +80,8 @@ pub(super) fn list(s: &State, header: f32, under_header: bool) -> El {
             .fill(white(if on { 0.16 } else { 0.0 })).hover_fill(white(if on { 0.16 } else { 0.08 }))
             .tv().on_press(move |s: &mut State, tx: &mut Tx| s.show_settings_page(Some(p), tx))
             .child(icon(p.icon(), if tv { 17.0 } else { 19.0 }).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-            .child(label(p.name(s.keeps_library()), if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).truncate().grow(1.0).shrink());
+            .child(label(p.name(s.keeps_library()), if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, if on { 600.0 } else { 500.0 },
+                if on { Color::WHITE } else { c(0xC8C8C8) }).truncate().grow(1.0).shrink());
         // A remote turns the pages by moving along the list; Right goes in. Coming back, the arrow lands on whichever
         // line is nearest, so it's put on the page that's open instead of turning to another.
         if tv {
@@ -484,7 +485,10 @@ fn system() -> &'static str { if crate::notices::phone() { "Android" } else { "W
 
 /// Whose they are: the profile this device is on.
 fn for_whom(s: &State) -> String {
-    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => if crate::notices::phone() { "On this phone".into() } else { format!("On {}", this_computer(false)) } }
+    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) {
+        Some(n) => format!("For {n}"),
+        None => if crate::notices::phone() { "On this phone".into() } else { format!("On {}", this_computer(false)) },
+    }
 }
 
 fn notifications(s: &State) -> Vec<El> {
@@ -551,7 +555,11 @@ fn look(s: &State) -> Vec<El> {
         setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
     ];
     // The new one is said as it's chosen, so it can be felt.
-    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) { screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| { s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On); }))); }
+    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) {
+        screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| {
+            s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On);
+        })));
+    }
     if on_tv() { screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx)))); }
     let mut posters = vec![
         setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
@@ -565,8 +573,9 @@ fn look(s: &State) -> Vec<El> {
         setting("Start with NSFW shown", None, toggle("nsfw-default", p.nsfw_default, |s, tx| { s.set_prefs(|p| p.nsfw_default = !p.nsfw_default, tx); s.nsfw.fill(s.prefs.nsfw_default); })),
     ])];
     if cfg!(any(windows, test)) && desktop_layout() {
+        let hint = format!("Your last titles when you right-click it. Anyone at {} can see them", this_computer(false));
         out.push(section("Taskbar", vec![
-            setting("Continue watching on the taskbar icon", Some(&format!("Your last titles when you right-click it. Anyone at {} can see them", this_computer(false))), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
+            setting("Continue watching on the taskbar icon", Some(&hint), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
                 s.set_prefs(|p| p.taskbar_titles = !p.taskbar_titles, tx);
                 s.show_jump_list();
             })),
@@ -618,7 +627,10 @@ fn server(s: &State) -> Vec<El> {
         #[allow(unused_mut)]
         let mut first = vec![manage::this_pc_line(s)];
         #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
-        first.push(setting("Share with your TV and phone", Some(&format!("They play {}’s movies and shows, and use it as their server", this_computer(false))), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+        {
+            let hint = format!("They play {}’s movies and shows, and use it as their server", this_computer(false));
+            first.push(setting("Share with your TV and phone", Some(&hint), toggle("share", s.prefs.share, |s, _| s.set_sharing(!s.prefs.share))));
+        }
         out.push(card(first));
         #[cfg(windows)]
         out.push(when_closed(s));

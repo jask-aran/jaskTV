@@ -2791,7 +2791,8 @@ mod tests {
     fn a_tv_opens_a_year_round_from_its_line() {
         if !on_tv() { return; }
         let mut rt = runtime(View::Sport, (1440.0, 1000.0), |g| {
-            g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() }], ..Default::default() };
+            let info = SportInfo { key: "f1".into(), label: "F1".into(), season: true, meeting: true, ..Default::default() };
+            g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![info], ..Default::default() };
             (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, None);
             let first = month_first(day_of(g.now), 0);
             let round = |n: i64| Round { title: format!("Round {n}"), start: first + (10 + n * 40) * DAY, end: first + (10 + n * 40) * DAY, ..Default::default() };
