@@ -29,6 +29,8 @@ const BODY_MOST: usize = 4 << 20;
 /// Refresh a minute before expiry so a request in flight doesn't race the expiry.
 const REFRESH_MARGIN_MS: i64 = 60_000;
 const COOLDOWN_MOST_S: u64 = 86_400;
+/// How many looked-up episode ids are kept; a full cache is emptied before taking more.
+const EPISODE_IDS_MOST: usize = 256;
 
 fn now_ms() -> i64 {
     #[cfg(test)]
@@ -236,6 +238,17 @@ struct Pending {
 fn devices() -> &'static Mutex<HashMap<String, Pending>> {
     static DEVICES: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
     DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Trakt's episode id by API address, show and episode, so start, pause and stop look it up once.
+fn episode_ids() -> &'static Mutex<HashMap<String, i64>> {
+    static IDS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn clear_episode_ids() {
+    episode_ids().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[derive(Clone)]
@@ -529,6 +542,35 @@ impl Trakt {
         }
     }
 
+    /// Trakt's episode id for one show episode, looked up at the service once and then remembered.
+    fn episode_trakt_id(&self, profile: &str, tmdb: i64, season: i32, episode: i32) -> Result<i64, String> {
+        let key = format!("{}|{tmdb}|{season}|{episode}", self.api);
+        if let Some(id) = episode_ids().lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+            return Ok(id);
+        }
+        let (status, found) = self.api_json(profile, "GET", &format!("/search/tmdb/{tmdb}?type=show"), None)?;
+        if status != 200 {
+            return Err(self.status_error(status));
+        }
+        let show_trakt = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|hit| hit["show"]["ids"]["trakt"].as_i64().filter(|id| *id > 0))
+            .ok_or_else(|| "Trakt didn't recognize that show.".to_string())?;
+        let (status, info) = self.api_json(profile, "GET", &format!("/shows/{show_trakt}/seasons/{season}/episodes/{episode}"), None)?;
+        if status != 200 {
+            return Err(self.status_error(status));
+        }
+        let Some(id) = info["ids"]["trakt"].as_i64().filter(|id| *id > 0) else {
+            return Err("Trakt didn't recognize that episode.".into());
+        };
+        let mut ids = episode_ids().lock().unwrap_or_else(|e| e.into_inner());
+        if ids.len() >= EPISODE_IDS_MOST { ids.clear(); }
+        ids.insert(key, id);
+        Ok(id)
+    }
+
     /// Send start, pause or stop to Trakt's scrobble route. Stop at 80% or more makes Trakt record the watch; 1–79%
     /// pauses. A 409 is Trakt saying the same item was just scrobbled, which is an acceptance for our history sync.
     pub(crate) fn scrobble_action(&self, profile: &str, action: &str, play: &Play, progress: f64) -> Result<(), String> {
@@ -550,23 +592,7 @@ impl Trakt {
             if season < 0 || episode <= 0 {
                 return Err("that episode has no season or episode number".into());
             }
-            let (status, found) = self.api_json(profile, "GET", &format!("/search/tmdb/{}?type=show", play.tmdb), None)?;
-            if status != 200 {
-                return Err(self.status_error(status));
-            }
-            let show_trakt = found
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find_map(|hit| hit["show"]["ids"]["trakt"].as_i64().filter(|id| *id > 0))
-                .ok_or_else(|| "Trakt didn't recognize that show.".to_string())?;
-            let (status, info) = self.api_json(profile, "GET", &format!("/shows/{show_trakt}/seasons/{season}/episodes/{episode}"), None)?;
-            if status != 200 {
-                return Err(self.status_error(status));
-            }
-            let Some(episode_trakt) = info["ids"]["trakt"].as_i64().filter(|id| *id > 0) else {
-                return Err("Trakt didn't recognize that episode.".into());
-            };
+            let episode_trakt = self.episode_trakt_id(profile, play.tmdb, season, episode)?;
             json!({ "episode": { "ids": { "trakt": episode_trakt } }, "progress": progress })
         } else {
             json!({ "movie": { "ids": { "tmdb": play.tmdb } }, "progress": progress })
@@ -1112,6 +1138,41 @@ mod tests {
         assert_eq!(trakt.device_poll("pending").unwrap()["state"], json!("pending"));
         assert_eq!(fake.seen().iter().filter(|r| r.path == "/oauth/device/token").count(), 2);
         assert!(stored_opt(&link, "pending").is_none(), "a pending poll saves no connection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrobbled_episodes_look_up_their_trakt_id_once() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("GET", "/search/tmdb/1396") => (200, json!([{ "type": "show", "show": { "ids": { "trakt": 1388, "tmdb": 1396 } } }]), vec![]),
+            ("GET", "/shows/1388/seasons/1/episodes/2") => (200, json!({ "ids": { "trakt": 16, "tmdb": 62086 } }), vec![]),
+            ("GET", "/shows/1388/seasons/1/episodes/3") => (200, json!({ "ids": { "trakt": 17, "tmdb": 62087 } }), vec![]),
+            ("POST", "/scrobble/start") | ("POST", "/scrobble/pause") | ("POST", "/scrobble/stop") => (201, json!({}), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        clear_episode_ids();
+        let (link, dir) = folder("episode-ids");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let ep = episode(1396, 1, 2, 1_798_624_800_000);
+        for (action, progress) in [("start", 1.0), ("pause", 40.0), ("stop", 85.0)] {
+            assert_eq!(trakt.scrobble_action("main", action, &ep, progress), Ok(()));
+        }
+        let seen = fake.seen();
+        let lookups: Vec<&str> = seen.iter().filter(|r| r.method == "GET").map(|r| r.path.as_str()).collect();
+        assert_eq!(lookups, ["/search/tmdb/1396", "/shows/1388/seasons/1/episodes/2"], "one lookup for start, pause and stop");
+        let stops: Vec<_> = seen.iter().filter(|r| r.path == "/scrobble/stop").collect();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].body, json!({ "episode": { "ids": { "trakt": 16 } }, "progress": 85.0 }));
+
+        // Another episode gets its own id instead of the remembered one.
+        let other = episode(1396, 1, 3, 1_798_624_800_000);
+        assert_eq!(trakt.scrobble_action("main", "start", &other, 1.0), Ok(()));
+        let seen = fake.seen();
+        assert_eq!(seen.iter().filter(|r| r.method == "GET").count(), 4, "another episode looks up its own Trakt id");
+        let started: Vec<_> = seen.iter().filter(|r| r.path == "/scrobble/start").collect();
+        assert_eq!(started[1].body, json!({ "episode": { "ids": { "trakt": 17 } }, "progress": 1.0 }));
+        clear_episode_ids();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
