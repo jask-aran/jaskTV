@@ -1000,8 +1000,9 @@ mod tests {
         assert_eq!(pushes[0].headers.get("authorization").map(String::as_str), Some("Bearer a1"));
         assert_eq!(pushes[0].headers.get("trakt-api-key").map(String::as_str), Some("cid"));
         assert_eq!(pushes[0].headers.get("trakt-api-version").map(String::as_str), Some("2"));
-        let state = link.synced(|s| s.settings.get(&Service::Trakt.state_key("main")).cloned()).unwrap();
-        assert!(state["sent"].get("movie:42|1798624800000").is_some(), "the acked play is marked sent: {state}");
+        let sent_key = format!("{}Sent:main:{}", Service::Trakt.name(), film(42, 1_798_624_800_000).key());
+        let sent = link.synced(|s| s.settings.get(&sent_key).cloned());
+        assert_eq!(sent, Some(json!(true)), "the acked play is marked sent in its own st record");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
