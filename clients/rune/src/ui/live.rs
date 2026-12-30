@@ -2795,7 +2795,7 @@ mod tests {
             g.sport = SportFeed { loaded: true, followed: vec!["f1".into()], sports: vec![info], ..Default::default() };
             (g.sport_at, g.span, g.only) = (f64::MAX, Span::Season, None);
             let first = month_first(day_of(g.now), 0);
-            let round = |n: i64| Round { title: format!("Round {n}"), start: first + (10 + n * 40) * DAY, end: first + (10 + n * 40) * DAY, ..Default::default() };
+            let round = |n: i64| { let at = (first + 10 + n * 40) * DAY + DAY / 2; Round { title: format!("Round {n}"), start: at, end: at, ..Default::default() } };
             g.seasons.insert(("f1".into(), 0), (f64::MAX, Some(Season { label: "2026".into(), rounds: (0..4).map(|n| round(n)).collect(), ..Default::default() })));
         });
         rt.hooks.on_key_capture = Some(crate::on_key);
