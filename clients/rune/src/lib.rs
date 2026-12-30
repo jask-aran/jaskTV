@@ -624,9 +624,9 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
     matches!(key, Some(
         "pause" | "rewind" | "forward" | "seek" | "volume-slider" | "speed" | "sleep"
         | "player-next" | "player-mute" | "player-live" | "player-start"
-        | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
+        | "player-back" | "player-devices" | "player-room" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "in-use-leave" | "in-use-take" | "stream-info" | "player-more" | "player-aspect"
-        | "away-smaller" | "away-save"
+        | "player-fullscreen" | "away-smaller" | "away-save"
     ))
 }
 
@@ -14784,7 +14784,7 @@ mod tests {
 
     #[test]
     fn player_focus_keeps_controls_only_for_transport_stops() {
-        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-on-now", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect", "away-smaller", "away-save"] {
+        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-room", "player-sources", "player-streams", "player-on-now", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect", "player-fullscreen", "away-smaller", "away-save"] {
             assert!(player_focus_keeps_controls(Some(key)), "{key}");
         }
         // The skip pill works over hidden controls by design; nav/page keys are not
@@ -15306,6 +15306,46 @@ mod tests {
         crate::STALLED.set(false);
         let p = rt.state.play.as_ref().unwrap();
         assert!(p.controls_pinned, "focus on a slow-line action pins the TV controls");
+        assert!(p.controls_shown(100.0, true), "so a playing film keeps them mounted past the timer");
+    }
+
+    /// On a wide TV the Watch together button sits directly in the transport row; a remote resting on it keeps the
+    /// controls mounted past the hide timer, as it does on every other player control.
+    #[test]
+    fn a_remote_focus_on_watch_together_keeps_the_controls() {
+        if !ui::on_tv() { return; }
+        let sz = (1800.0, 900.0);
+        let app = rune::App::new(rune::AppSpec::without_init("t", sz, ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let item = Playing { media_key: "movie|p|1".into(), title: "Film".into(), ..Default::default() };
+        #[cfg(engine)]
+        let mut play = s.make_play(item, vec![], Box::new(StillVideo { surface: rune::NativeSurface::new() }), 0.0, false);
+        #[cfg(not(engine))]
+        let mut play = { s.play(item, vec![]); s.play.take().expect("a play") };
+        play.duration = 10.0;
+        play.opened = true;
+        play.error = None;
+        #[cfg(engine)]
+        { play.was_playing = true; }
+        #[cfg(not(engine))]
+        {
+            let player = rune::Player::url("about:blank");
+            player.play();
+            play.player = Some(player);
+        }
+        play.shown_until = 0.0;
+        play.controls_pinned = false;
+        play.tv_controls_hidden = false;
+        s.play = Some(play);
+        let mut rt = rune::Runtime::new(s, ui::view, sz, rune::Env::new(true, 1.0));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("player-room").is_some(), "a wide TV row carries Watch together directly");
+        rt.update(|_, tx| tx.focus_when_shown("player-room", true));
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.core().focused_key().as_deref(), Some("player-room"));
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        let p = rt.state.play.as_ref().unwrap();
+        assert!(p.controls_pinned, "focus on Watch together pins the TV controls");
         assert!(p.controls_shown(100.0, true), "so a playing film keeps them mounted past the timer");
     }
 
