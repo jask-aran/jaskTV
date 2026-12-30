@@ -1272,9 +1272,25 @@ pub fn post(path: &str, body: String) {
     wasm_bindgen_futures::spawn_local(async move { let _ = web::fetch_bytes(&target, Some(body)).await; });
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PHONE_POSTS: std::cell::RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps each phone-form POST on this test thread aside so a test can answer them, in any order.
+#[cfg(test)]
+pub(crate) fn take_test_phone_posts() -> Vec<(String, Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx)>)> {
+    TEST_PHONE_POSTS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 /// POSTs a JSON body to `path` and hands the JSON answer to `apply` (Err when it fails or answers an error).
 pub fn post_then(handle: &AppHandle<State>, path: &str, body: String,
     apply: impl FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx) + Send + 'static) {
+    #[cfg(test)]
+    if path.starts_with("/api/phone-form/") {
+        TEST_PHONE_POSTS.with(|p| p.borrow_mut().push((path.to_string(), Box::new(move |s: &mut State, r: Result<serde_json::Value, String>, tx: &mut Tx| { s.enter(); apply(s, r, tx); }))));
+        return;
+    }
     let handle = handle.clone();
     post_net(path, body, move |result| handle.update(move |s, tx| { s.enter(); apply(s, result, tx) }));
 }

@@ -244,7 +244,7 @@ pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
 /// The phone page's QR while `form` is the open Settings form on a TV.
 fn phone_qr(s: &State, form: &str) -> Option<El> {
     if !on_tv() || s.dest != Dest::Settings || s.settings_form != Some(form) { return None; }
-    let qr: Vec<String> = s.phone_form.as_ref()?.get("qr")?.as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+    let qr: Vec<String> = s.phone_form_now(form)?.get("qr")?.as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     (!qr.is_empty()).then(|| inset(row().w_full().justify_center().child(qr_block_sized(&qr, 140.0))))
 }
 
@@ -1162,9 +1162,27 @@ mod tests {
             let rt = settings_rt(Page::Sources, |s| {
                 s.settings_form = Some(form);
                 s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+                s.phone_form_tag = Some((form, s.phone_form_gen));
+                s.phone_form_asked = Some(form);
+                s.phone_form_at = 1e9;
             });
             assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "{form}: the phone page's code is drawn beside the form");
         }
+        // Another form's code, or an older reply's, is never drawn under the open form.
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.settings_form = Some("emby");
+            s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+            s.phone_form_tag = Some(("jellyfin", 0));
+            s.phone_form_asked = Some("emby");
+            s.phone_form_at = 1e9;
+        });
+        assert!(!keys(&rt).iter().any(|k| k.starts_with("qr-")), "Jellyfin's code must not show under Emby");
+        rt.update(|s, _| s.phone_form_tag = Some(("emby", s.phone_form_gen.wrapping_sub(1))));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(!keys(&rt).iter().any(|k| k.starts_with("qr-")), "an older Emby reply must not show either");
+        rt.update(|s, _| s.phone_form_tag = Some(("emby", s.phone_form_gen)));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "the current Emby reply does");
     }
 
     /// The IntroDB switch is saved for this device.

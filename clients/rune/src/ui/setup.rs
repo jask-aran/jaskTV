@@ -229,7 +229,9 @@ fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
 
 /// Beside a TV's form: the same form on a phone, which is easier to type on.
 fn by_phone(s: &State, z: &Sizes) -> Option<El> {
-    let v = s.phone_form.as_ref().filter(|_| on_tv())?;
+    if !on_tv() { return None; }
+    let form = s.phone_form_name();
+    let v = s.phone_form_now(form)?;
     let rows: Vec<String> = v["qr"].as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     if rows.is_empty() { return None; }
     Some(col().key("setup-phone").items_center().gap(12.0).child(qr_block_sized(&rows, 150.0))
@@ -252,24 +254,53 @@ impl State {
         }
     }
 
+    /// The stored phone page while it is for `form` and the request core is answering now.
+    pub(crate) fn phone_form_now(&self, form: &str) -> Option<&serde_json::Value> {
+        let (tagged, generation) = self.phone_form_tag?;
+        if tagged != form || generation != self.phone_form_gen || self.phone_form_name() != form { return None; }
+        self.phone_form.as_ref()
+    }
+
     /// Keeps core's page for a phone open for as long as a TV's form is, and goes on when it was filled in there.
     pub(crate) fn follow_phone_form(&mut self, now: f64, tx: &mut Tx) {
         let form = self.phone_form_name();
         let form = if on_tv() && !self.show_sign_in { form } else { "close" };
         if form == "close" {
-            if self.phone_form.take().is_some() { crate::net::post_then(&self.handle, "/api/phone-form/close", "{}".into(), |_: &mut State, _, _| {}); }
+            let was_open = self.phone_form_asked.is_some_and(|f| f != "close");
+            let had = self.phone_form.take().is_some() | self.phone_form_tag.take().is_some();
+            if self.phone_form_asked != Some("close") || had {
+                self.phone_form_asked = Some("close");
+                self.phone_form_gen = self.phone_form_gen.wrapping_add(1);
+            }
+            if was_open || had { crate::net::post_then(&self.handle, "/api/phone-form/close", "{}".into(), |_: &mut State, _, _| {}); }
             return;
         }
+        let fresh = self.phone_form_asked != Some(form);
+        if fresh {
+            self.phone_form_asked = Some(form);
+            self.phone_form = None;
+            self.phone_form_tag = None;
+            self.phone_form_gen = self.phone_form_gen.wrapping_add(1);
+        }
         tx.wake_after(std::time::Duration::from_secs(1));
-        if now - self.phone_form_at < 1.0 { return; }
+        if !fresh && now - self.phone_form_at < 1.0 { return; }
         self.phone_form_at = now;
-        crate::net::post_then(&self.handle, &format!("/api/phone-form/{form}"), "{}".into(), |s: &mut State, r, tx| {
-            let Ok(v) = r else { return };
-            s.phone_form_came(v, tx);
+        let generation = self.phone_form_gen;
+        crate::net::post_then(&self.handle, &format!("/api/phone-form/{form}"), "{}".into(), move |s: &mut State, r, tx| {
+            s.phone_form_reply(form, generation, r, tx);
         });
     }
 
+    /// Takes a phone-form answer only while it is for the form still on screen and the request is current.
+    pub(crate) fn phone_form_reply(&mut self, form: &'static str, generation: u64, r: Result<serde_json::Value, String>, tx: &mut Tx) {
+        let Ok(v) = r else { return };
+        if generation != self.phone_form_gen || self.phone_form_name() != form { return; }
+        self.phone_form_tag = Some((form, generation));
+        self.phone_form_came(v, tx);
+    }
+
     fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
+        let tag = (self.phone_form_name(), self.phone_form_gen);
         let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
         let from_settings = self.dest == Dest::Settings && self.settings_form.as_deref().is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some());
@@ -278,11 +309,12 @@ impl State {
             Some("playlist") => Added::Playlist,
             Some("addon") => Added::Addon,
             Some("mdblist") => Added::Mdblist,
-            Some(name) => match crate::model::ServerKind::parse(name) { Some(kind) => Added::Server(kind), None => { self.phone_form = Some(v); return } },
-            None => { self.phone_form = Some(v); return }
+            Some(name) => match crate::model::ServerKind::parse(name) { Some(kind) => Added::Server(kind), None => { self.phone_form = Some(v); self.phone_form_tag = Some(tag); return } },
+            None => { self.phone_form = Some(v); self.phone_form_tag = Some(tag); return }
         };
         if what == Added::Playlist { self.playlist_added = v["added"]["uid"].as_str().map(str::to_owned); }
         self.phone_form = Some(v);
+        self.phone_form_tag = Some(tag);
         // It may have been open on the field the phone filled in.
         if self.tv_keys { self.close_tv_keyboard(); }
         self.server_pending = None;
@@ -658,5 +690,70 @@ mod tests {
         assert!(rt.state.prefs.welcomed && rt.state.account_note.as_deref() == Some("MDBList key saved."));
         rt.update(|s, tx| s.follow_phone_form(2e9, tx));
         assert!(rt.state.phone_form.is_none(), "the phone page closes once the TV has moved on");
+    }
+
+    /// A TV's phone page is only shown for the form it was asked for, and a late reply for an old form is dropped.
+    #[test]
+    fn phone_form_replies_match_the_tvs_open_form() {
+        use crate::model::ServerKind;
+        if !on_tv() { return; }
+        let _ = crate::net::take_test_phone_posts();
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(ServerKind::Jellyfin));
+            s.server_kind = ServerKind::Jellyfin;
+        });
+        let mut jelly = crate::net::take_test_phone_posts();
+        assert_eq!(jelly.len(), 1, "the Jellyfin page is asked for once");
+        assert_eq!(jelly[0].0, "/api/phone-form/jellyfin");
+        let jelly = jelly.remove(0).1;
+        rt.update(|s, tx| jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null })), tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("jellyfin"));
+        assert!(rt.presented("setup-phone").is_some());
+        let _ = crate::net::take_test_phone_posts();
+
+        // A second Jellyfin ask stays in flight while the TV moves on.
+        rt.update(|s, tx| { let now = tx.clock() + 2.0; s.follow_phone_form(now, tx); });
+        let mut late = crate::net::take_test_phone_posts();
+        assert_eq!(late.len(), 1, "the next Jellyfin poll is in flight");
+        assert_eq!(late[0].0, "/api/phone-form/jellyfin");
+        let late_jelly = late.remove(0).1;
+
+        // Open Emby directly: the Jellyfin code goes at once, before the next reply.
+        rt.update(|s, _| { s.setup = Some(Step::Server(ServerKind::Emby)); s.server_kind = ServerKind::Emby; });
+        rt.update(|s, tx| { let now = tx.clock() + 3.0; s.follow_phone_form(now, tx); });
+        assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none(), "the old form's code is cleared on a form change");
+        let mut emby = crate::net::take_test_phone_posts();
+        assert_eq!(emby.len(), 1, "the Emby page is asked for");
+        assert_eq!(emby[0].0, "/api/phone-form/emby");
+        let emby = emby.remove(0).1;
+        rt.update(|s, tx| emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["20".repeat(17); 33], "added": null })), tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
+        assert!(rt.presented("setup-phone").is_some());
+        let _ = crate::net::take_test_phone_posts();
+
+        // A late Jellyfin reply cannot put its code back or advance Emby.
+        rt.update(|s, tx| late_jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["30".repeat(17); 33], "added": { "what": "jellyfin" } })), tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
+        assert_eq!(rt.state.setup, Some(Step::Server(ServerKind::Emby)), "the late reply neither closes nor advances Emby");
+        assert!(rt.presented("setup-phone").is_some());
+        let _ = crate::net::take_test_phone_posts();
+
+        // Closing the form clears it and tells core; a reply still in flight is dropped too.
+        rt.update(|s, tx| { let now = tx.clock() + 4.0; s.follow_phone_form(now, tx); });
+        let mut late = crate::net::take_test_phone_posts();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].0, "/api/phone-form/emby");
+        let late_emby = late.remove(0).1;
+        rt.update(|s, _| s.setup = None);
+        rt.update(|s, tx| { let now = tx.clock() + 5.0; s.follow_phone_form(now, tx); });
+        assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none());
+        let closed = crate::net::take_test_phone_posts();
+        assert!(closed.iter().any(|(path, _)| path == "/api/phone-form/close"), "{:?}", closed.iter().map(|(path, _)| path).collect::<Vec<_>>());
+        rt.update(|s, tx| late_emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["40".repeat(17); 33], "added": null })), tx));
+        settle(&mut rt);
+        assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none(), "a reply after close is dropped");
     }
 }

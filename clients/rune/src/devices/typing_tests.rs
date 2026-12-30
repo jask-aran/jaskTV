@@ -234,7 +234,7 @@ fn a_notification_opens_the_remote_and_a_phone_at_the_back_says_if_it_can_be_ask
 #[test]
 fn the_first_screen_has_the_popup_and_a_tvs_form_both_ways_to_type() {
     let mut rt = runtime();
-    rt.update(|s, tx| { s.phone_form_at = 1e9; s.set_up(crate::ui::setup::Step::Playlist, tx); });
+    rt.update(|s, tx| { s.phone_form_at = 1e9; s.set_up(crate::ui::setup::Step::Playlist, tx); s.phone_form_asked = Some("xtream"); });
     frames(&mut rt, 30);
     if !on_tv() {
         get(&mut rt, question("1", false));
@@ -242,7 +242,10 @@ fn the_first_screen_has_the_popup_and_a_tvs_form_both_ways_to_type() {
         return;
     }
     // The code to scan stands beside the form, and the devices over the keys that a field opens.
-    rt.update(|s, _| s.phone_form = Some(json!({ "open": true, "qr": vec!["10".repeat(17); 33] })));
+    rt.update(|s, _| {
+        s.phone_form = Some(json!({ "open": true, "qr": vec!["10".repeat(17); 33] }));
+        s.phone_form_tag = Some(("xtream", s.phone_form_gen));
+    });
     frames(&mut rt, 30);
     assert!(rt.presented("setup-phone").is_some() && rt.presented("tv-kb-devices").is_none());
     rt.update(|s, _| { s.open_tv_keyboard("pl-url"); s.devices.typing.typists = who_can(&phone_and_tablet()); });

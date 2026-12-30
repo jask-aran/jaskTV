@@ -1422,6 +1422,12 @@ pub struct State {
     pub adding_playlist: bool,
     /// The page a phone fills the TV's form in on: its address, code and what was added (core's phone_form.rs).
     pub phone_form: Option<serde_json::Value>,
+    /// The form and open-generation `phone_form` belongs to, so a late reply can't replace another form's page.
+    pub(crate) phone_form_tag: Option<(&'static str, u64)>,
+    /// Bumped whenever the TV asks for another form or closes it.
+    pub(crate) phone_form_gen: u64,
+    /// The form last asked of core, to clear the old page's code as soon as the form changes.
+    pub(crate) phone_form_asked: Option<&'static str>,
     pub phone_form_at: f64,
     pub playlists_at: f64,
     /// Whether core is asked about a playlist now, and the one it took last.
@@ -12578,7 +12584,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false,
         sign_in_note: None, sign_up_open: false, show_sign_in: false, pending_open_url: None,
-        playlists: None, playlist_note: None, adding_playlist: false, phone_form: None, phone_form_at: -10.0, playlists_at: 0.0, playlist_busy: false, playlist_added: None, setup: None, free: None, free_now: Default::default(), free_now_due: 0.0, pl_kind: 0,
+        playlists: None, playlist_note: None, adding_playlist: false, phone_form: None, phone_form_tag: None, phone_form_gen: 0, phone_form_asked: None, phone_form_at: -10.0, playlists_at: 0.0, playlist_busy: false, playlist_added: None, setup: None, free: None, free_now: Default::default(), free_now_due: 0.0, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, title_pressed: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
