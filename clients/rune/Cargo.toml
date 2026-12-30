@@ -27,7 +27,7 @@ heapprof = []
 demo = []
 
 [dependencies]
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
 flate2 = "1"

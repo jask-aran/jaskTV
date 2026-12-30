@@ -296,11 +296,9 @@ pub fn answer(path: &str, body: &str) -> Option<serde_json::Value> {
         let now = js_sys::Date::now() as i64;
         return Some(SCENES.with(|s| { let s = s.borrow(); let mine = s.get(me).map(|x| x.id.clone()); s.iter().enumerate().filter(|(n, x)| *n != me && !x.name.is_empty()).map(|(_, x)| {
             let kind = match x.layout { Layout::Desktop => "desktop", Layout::Tv => "tv", Layout::Phone => "phone" };
-            json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": {
-                let mut p = x.presence.clone();
-                if p["remoteOn"].is_string() && p["remoteOn"].as_str() == mine.as_deref() { p["holds"] = json!(true); }
-                p
-            } })
+            let mut p = x.presence.clone();
+            if p["remoteOn"].is_string() && p["remoteOn"].as_str() == mine.as_deref() { p["holds"] = json!(true); }
+            json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": p })
         }).collect() }));
     }
     if rest.starts_with("/resolve") { return Some(json!({ "ready": true })); }
