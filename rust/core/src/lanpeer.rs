@@ -48,14 +48,47 @@ pub fn on_remote_command(receive: impl Fn(Value) + Send + Sync + 'static) {
 
 pub fn set_presence(playing: Value) {
     crate::skips::note_front(playing["remote"] == true);
-    let far = crate::relay::differs(&LOCAL.lock().unwrap(), &playing);
-    *LOCAL.lock().unwrap() = playing;
+    let (far, logins) = {
+        let mut local = LOCAL.lock().unwrap();
+        let far = crate::relay::differs(&local, &playing);
+        let logins = !same_apart_from_playback(&local, &playing);
+        *local = playing;
+        (far, logins)
+    };
     CHANGED.notify_all();
-    crate::logins::news();
+    if logins {
+        #[cfg(test)]
+        LOGINS_NEWS.with(|c| c.set(c.get() + 1));
+        crate::logins::news();
+    }
     if far {
         crate::relay::wake();
     }
 }
+
+/// Whether `now` differs in anything the logins loops read, not only where a player has got to.
+fn same_apart_from_playback(a: &Value, b: &Value) -> bool {
+    let keep = |k: &str| !matches!(k, "positionMs" | "durationMs" | "at");
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            x.keys().filter(|k| keep(k.as_str())).count() == y.keys().filter(|k| keep(k.as_str())).count()
+                && x.iter().filter(|(k, _)| keep(k.as_str()))
+                    .all(|(k, v)| y.get(k.as_str()).is_some_and(|w| same_apart_from_playback(v, w)))
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same_apart_from_playback(u, v))
+        }
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOGINS_NEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn logins_news_count() -> usize { LOGINS_NEWS.with(|c| c.get()) }
 
 /// Gives the app around this core a command from another device.
 pub(crate) fn receive(command: Value) {
@@ -1374,5 +1407,50 @@ mod tell_tests {
         drop(lan);
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod presence_wake_tests {
+    use super::*;
+
+    /// A position tick changes nothing logins reads, so it wakes neither logins thread; a real change does.
+    #[test]
+    fn a_playback_tick_wakes_no_logins_work_but_a_real_change_does() {
+        let base = json!({
+            "title": "Dune", "detail": "", "kind": "movie", "playing": true,
+            "item": { "kind": "movie", "playlist": "p", "id": "1", "title": "Dune", "positionMs": 1000, "durationMs": 9000 },
+            "positionMs": 1000, "durationMs": 9000, "at": 1
+        });
+        set_presence(base.clone());
+        let start = logins_news_count();
+        for i in 2..8 {
+            let mut tick = base.clone();
+            tick["positionMs"] = json!(i * 1000);
+            tick["item"]["positionMs"] = json!(i * 1000);
+            tick["at"] = json!(i);
+            set_presence(tick);
+        }
+        assert_eq!(logins_news_count(), start, "a position tick woke the logins loops");
+        let mut paused = base.clone();
+        paused["playing"] = json!(false);
+        set_presence(paused);
+        assert_eq!(logins_news_count(), start + 1, "a pause wakes them");
+        let pane = json!({
+            "title": "Dune", "playing": true,
+            "item": { "kind": "movie", "playlist": "p", "id": "1", "title": "Dune", "positionMs": 1, "durationMs": 9000 },
+            "panes": [{ "id": "a", "mediaKey": "movie|p|1", "playing": true, "positionMs": 1 }]
+        });
+        set_presence(pane.clone());
+        let after_pane = logins_news_count();
+        let mut moved = pane.clone();
+        moved["panes"][0]["positionMs"] = json!(5000);
+        set_presence(moved);
+        assert_eq!(logins_news_count(), after_pane, "a pane's position tick woke them");
+        let mut stopped = pane.clone();
+        stopped["panes"][0]["playing"] = json!(false);
+        set_presence(stopped);
+        assert_eq!(logins_news_count(), after_pane + 1, "a pane pause wakes them");
+        set_presence(Value::Null);
     }
 }
