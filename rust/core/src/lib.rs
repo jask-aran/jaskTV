@@ -21,6 +21,7 @@ mod free;
 mod handoff;
 mod home;
 mod images;
+pub use images::Priority;
 mod jobs;
 mod library;
 mod media;
@@ -218,6 +219,18 @@ pub fn cached_view(base_dir: &std::path::Path, key: &str) -> Option<String> {
         o.remove("watchlist");
     }
     serde_json::to_string(&v).ok()
+}
+
+/// The image cache of the core this process runs, once `serve` has made it.
+static IMAGES: std::sync::OnceLock<std::sync::Weak<images::Images>> = std::sync::OnceLock::new();
+
+/// Read a cached `/img/...` path from the core this process runs without downloading a miss.
+/// A hit does what an HTTP image hit does: records the access with `priority` and touches an old
+/// foreground file's mtime, so pruning keeps artwork the app read directly. None when no core is
+/// running here, the path is refused, or the file is absent (the caller then asks the server).
+pub fn cached_image(path: &str, priority: Priority) -> Option<Vec<u8>> {
+    let (file, _) = IMAGES.get()?.upgrade()?.cached(path, priority)?;
+    std::fs::read(file).ok()
 }
 
 /// Fingerprints of already-decoded mono 8 kHz audio, for a client tapping its own playback.
@@ -1035,6 +1048,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         base_dir().join("cache").join("images"),
         (cfg.image_cache_gb * 1e9) as u64,
     ));
+    let _ = IMAGES.set(Arc::downgrade(&images));
     {
         let services = services.clone();
         std::thread::spawn(move || services.run());

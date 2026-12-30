@@ -106,6 +106,26 @@ pub struct Images {
 
 type Ask = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
+/// The path rules and content type shared by `load`, `warm` and the cached-only path.
+fn image_kind(path: &str) -> Option<&'static str> {
+    let ok = (path.starts_with("t/p/") || path.starts_with("web/") || is_logo(path))
+        && path.len() < 200
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
+    if !ok {
+        return None;
+    }
+    Some(if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "image/jpeg"
+    })
+}
+
 impl Images {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Self {
         let _ = std::fs::create_dir_all(&dir);
@@ -151,44 +171,44 @@ impl Images {
         self.load(path, Priority::Warm);
     }
 
-    fn load(&self, path: &str, priority: Priority) -> Option<(PathBuf, &'static str)> {
-        let ok = (path.starts_with("t/p/") || path.starts_with("web/") || is_logo(path))
-            && path.len() < 200
-            && !path.contains("..")
-            && path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
-        if !ok {
+    /// A cached-only lookup: the same path checks and on-hit bookkeeping as `load` (the access
+    /// record with `priority`, and an old file's mtime touched for foreground hits), but a miss
+    /// returns None instead of downloading.
+    pub fn cached(&self, path: &str, priority: Priority) -> Option<(PathBuf, &'static str)> {
+        let kind = image_kind(path)?;
+        let file = self.dir.join(path.replace('/', "_"));
+        self.hit(&file, kind, priority)
+    }
+
+    fn hit(&self, file: &Path, kind: &'static str, priority: Priority) -> Option<(PathBuf, &'static str)> {
+        // One stat serves as the hit check (as `is_file` did) and as the touch throttle:
+        let m = std::fs::metadata(file).ok()?;
+        if !m.is_file() {
             return None;
         }
-        let kind = if path.ends_with(".png") {
-            "image/png"
-        } else if path.ends_with(".svg") {
-            "image/svg+xml"
-        } else {
-            "image/jpeg"
-        };
+        // Touched on use, so pruning drops what nobody looks at — but at most once
+        // a day per file. Touching on every hit wrote flash metadata on every
+        // request during a scroll; most hits now cost only this stat. The mtime
+        // keeps day granularity (and still orders unseen files), while the
+        // in-memory access record below carries the fine-grained recency.
+        let stale = m.modified().map_or(true, |t| {
+            t.elapsed().map_or(false, |age| age >= TOUCH_INTERVAL)
+        });
+        if priority == Priority::Foreground && stale {
+            let _ = std::fs::File::options()
+                .append(true)
+                .open(file)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+        record_access(file, priority);
+        Some((file.to_path_buf(), kind))
+    }
+
+    fn load(&self, path: &str, priority: Priority) -> Option<(PathBuf, &'static str)> {
+        let kind = image_kind(path)?;
         let file = self.dir.join(path.replace('/', "_"));
-        // One stat serves as the hit check (as `is_file` did) and as the touch throttle:
-        if let Ok(m) = std::fs::metadata(&file) {
-            if m.is_file() {
-                // Touched on use, so pruning drops what nobody looks at — but at most once
-                // a day per file. Touching on every hit wrote flash metadata on every
-                // request during a scroll; most hits now cost only this stat. The mtime
-                // keeps day granularity (and still orders unseen files), while the
-                // in-memory access record below carries the fine-grained recency.
-                let stale = m.modified().map_or(true, |t| {
-                    t.elapsed().map_or(false, |age| age >= TOUCH_INTERVAL)
-                });
-                if priority == Priority::Foreground && stale {
-                    let _ = std::fs::File::options()
-                        .append(true)
-                        .open(&file)
-                        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                }
-                record_access(&file, priority);
-                return Some((file, kind));
-            }
+        if let Some(hit) = self.hit(&file, kind, priority) {
+            return Some(hit);
         }
         let mut wrote = false;
         self.flights.get(file.clone(), || {
@@ -511,6 +531,53 @@ mod tests {
         assert!(
             !visible.exists(),
             "visible evicted only as a last resort, so the cap is enforced"
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn cached_hit_is_recorded_and_outlives_unread_file_at_prune() {
+        let dir = temp_dir("cached-read");
+        let images = Images::new(dir.clone(), 1_000_000);
+        let read = write_sized(&dir, "t_p_w500_seen.jpg", 100, at(1_000));
+        let cold = write_sized(&dir, "t_p_w500_cold.jpg", 100, at(9_000));
+        let before = std::fs::metadata(&read).unwrap().modified().unwrap();
+        let hit = images.cached("t/p/w500/seen.jpg", Priority::Foreground);
+        assert_eq!(hit.map(|(p, _)| p), Some(read.clone()));
+        let after = std::fs::metadata(&read).unwrap().modified().unwrap();
+        assert!(after > before, "an old cached hit touches its mtime");
+
+        prune(&dir, 100);
+        assert!(
+            !cold.exists(),
+            "stock pictures with nothing recorded go first despite newer mtime"
+        );
+        assert!(read.exists(), "the file read through cached survives");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn cached_refuses_odd_paths_and_misses_without_downloading() {
+        let dir = temp_dir("cached-odd");
+        let images = Images::new(dir.clone(), 1_000_000);
+        // Even a file left under a filename matching an invalid path is not reachable.
+        let _ = write_sized(&dir, "t_p_w500_a b.jpg", 10, at(1_000));
+        let long = format!("t/p/w500/{}.jpg", "a".repeat(200));
+        for path in [
+            "",
+            "../secret.jpg",
+            "t/p/w500/../secret.jpg",
+            "t/p/w500/a b.jpg",
+            "t/p/w500/a?b.jpg",
+            "other/x.jpg",
+            "webx/x.jpg",
+            long.as_str(),
+        ] {
+            assert!(images.cached(path, Priority::Foreground).is_none(), "{path}");
+        }
+        assert!(
+            images.cached("t/p/w500/missing.jpg", Priority::Foreground).is_none(),
+            "a valid missing path is a miss"
         );
         cleanup(&dir);
     }
