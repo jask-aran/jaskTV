@@ -668,7 +668,7 @@ mod tests {
             rooms::reset(); rooms::open(s); rooms::adopt(s, room_snapshot("host", "joined", false, false, false));
             rooms::ask_share(s);
         });
-        assert!(has(&rt, "room-share-confirm") && says(&rt, "2 may stutter") && says(&rt, "terms may forbid"));
+        assert!(has(&rt, "room-share-confirm") && says(&rt, "two may stutter") && says(&rt, "terms may forbid"));
         assert!(has(&rt, "room-share-yes") && has(&rt, "room-share-no"));
         let snap = room_snapshot("guest", "joined", false, false, false);
         rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, snap); });

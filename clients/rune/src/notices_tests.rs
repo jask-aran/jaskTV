@@ -134,7 +134,8 @@ fn a_job_is_marked_only_in_the_foreground_and_its_failure_retries() {
     let begin = between(RECORD_SERVICE, "private fun begin(task: Task)", "private fun later");
     assert!(begin.contains("if (!ok) retryLater(app, task)"), "a core that couldn't start is tried again");
     let arm = between(RECORD_SERVICE, "fun arm(context: Context)", "fun wake(context: Context)");
-    assert!(arm.contains("prefs.getLong(retryKey(j), 0L)") && arm.contains("prefs.getLong(retryKey(it), 0L) <= now"));
+    assert!(arm.contains("prefs.getLong(retryKey(j), 0L)"), "arm() schedules a job at its retry time");
+    assert!(wake.contains("prefs.getLong(retryKey(it), 0L) <= now"), "wake() waits for the retry time before starting it");
 }
 
 #[test]
