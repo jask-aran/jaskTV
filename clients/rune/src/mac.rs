@@ -245,6 +245,8 @@ impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, 
 /// The app's settings that need a folder: macOS keeps them in Application Support and Linux in ~/.local/share, where Windows has %APPDATA%. Every
 /// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
 pub fn init() {
+    // mpv formats numbers by the locale: "1.5" must not become "1,5". Once, before any player thread runs.
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     app_folder();
     keep_log();
 }
@@ -396,8 +398,6 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         if fall_back { film = None; }
     }
 
-    // mpv formats numbers by the locale: "1.5" must not become "1,5".
-    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
@@ -777,6 +777,31 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    fn numeric_locale() -> String {
+        // SAFETY: a null name asks setlocale for the current locale's static name.
+        let p = unsafe { libc::setlocale(libc::LC_NUMERIC, std::ptr::null()) };
+        if p.is_null() { return String::new(); }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    /// Sets a numeric locale other than C so a pin to C is visible, and returns its name as setlocale reports it.
+    fn use_non_c_numeric_locale() -> String {
+        for name in ["C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8", "en_GB.UTF-8", "de_DE.UTF-8"] {
+            if unsafe { libc::setlocale(libc::LC_NUMERIC, c(name).as_ptr()) }.is_null() { continue; }
+            let now = numeric_locale();
+            if now != "C" && now != "POSIX" { return now; }
+        }
+        panic!("no non-C numeric locale on this machine to tell the pin apart");
+    }
+
+    struct RestoreNumericLocale(String);
+    impl Drop for RestoreNumericLocale {
+        fn drop(&mut self) {
+            let old = c(&self.0);
+            unsafe { libc::setlocale(libc::LC_NUMERIC, old.as_ptr()); }
+        }
+    }
+
     /// What the provider does wrong.
     #[derive(Clone, Copy, PartialEq)]
     enum Does { Refuses(u64), LosesTheMiddle }
@@ -1036,5 +1061,52 @@ mod tests {
         let why = v.failed().unwrap();
         assert!(why.contains("5XX") && why.contains("460"), "as busy: {why}");
         assert!(!why.contains("127.0.0.1"), "without its address: {why}");
+    }
+
+    // `init` pins numeric formatting to C before any player thread exists; run in a child so its folder and log stay out of the tests.
+    #[test]
+    fn init_pins_the_numeric_locale_to_c() {
+        if std::env::var_os("JASKTV_LOCALE_CHILD").is_some() {
+            let before = use_non_c_numeric_locale();
+            init();
+            assert_eq!(numeric_locale(), "C", "init leaves the numeric locale in C after {before}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("jasktv-init-locale-{}-{}", std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--test-threads", "1", "--nocapture", "init_pins_the_numeric_locale_to_c"])
+            .env("JASKTV_LOCALE_CHILD", "1")
+            .env("APPDATA", &dir)
+            .env("HOME", &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "init did not pin the numeric locale to C:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    // Opening a player must not call setlocale from its thread; multiview lanes can reach it at the same moment.
+    #[test]
+    fn opening_a_player_never_changes_the_process_numeric_locale() {
+        let _serial = TEST_LANES.lock().unwrap();
+        let _restore = RestoreNumericLocale(numeric_locale());
+        let non_c = use_non_c_numeric_locale();
+        let v = Mac::open_after_lane(1, "http://127.0.0.1:9/never.m3u8".into(), 0.0, None, Default::default(), Duration::ZERO);
+        let start = Instant::now();
+        loop {
+            let started = v.shared.mpv.lock().unwrap().is_some() || v.failed().is_some();
+            if started { break; }
+            assert!(start.elapsed() < Duration::from_secs(15), "the player never started; locale {}", numeric_locale());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(numeric_locale(), non_c, "the player thread changed the process numeric locale");
+        drop(v);
+        let start = Instant::now();
+        while ACTIVE.lock().unwrap()[1] {
+            assert!(start.elapsed() < Duration::from_secs(15), "lane 1 was not let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
