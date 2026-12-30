@@ -4,8 +4,10 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! { static WEBSITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-/// Whether this build is the website's browser preview (or a native test pretending to be it).
-fn website() -> bool { cfg!(target_arch = "wasm32") || WEBSITE.with(|w| w.get()) }
+/// Whether this build is a browser build (or a native test pretending to be one).
+pub(crate) fn website() -> bool { cfg!(target_arch = "wasm32") || WEBSITE.with(|w| w.get()) }
+/// Whether this build is the website's preview, which has no core (or a native test pretending to be it).
+pub(crate) fn preview() -> bool { cfg!(feature = "demo") || WEBSITE.with(|w| w.get()) }
 #[cfg(test)]
 pub(crate) fn as_website<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
@@ -22,9 +24,12 @@ impl Page {
 
     /// The ones this app has, in the list's order. Choosing folders isn't for a remote, and the website's preview has none;
     /// only a phone and a Windows PC tell people things. (That one is the last of `EVERY`, whose places JASKTV_START goes by.)
-    fn all() -> impl Iterator<Item = Page> {
+    pub(crate) fn all() -> impl Iterator<Item = Page> {
         let tells = crate::notices::tells().then_some(Page::Notifications);
-        Page::EVERY.into_iter().filter(|p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || cfg!(feature = "demo"))))
+        let preview = preview();
+        Page::EVERY.into_iter()
+            .filter(|p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || preview))
+                && (*p != Page::Recordings || crate::recordings::enabled()))
             .flat_map(move |p| [Some(p), tells.filter(|_| p == Page::Playback)]).flatten()
     }
 
@@ -167,7 +172,8 @@ fn cards(s: &State, p: Page, w: f32) -> Vec<El> {
         Page::Account => account(s, w),
         Page::Sources => sources(s),
         Page::Library => manage::page(s),
-        Page::Recordings => super::recordings::settings(s, w),
+        Page::Recordings if crate::recordings::enabled() => super::recordings::settings(s, w),
+        Page::Recordings => Vec::new(),
         Page::Playback => playback(s),
         Page::Look => look(s),
         Page::Server => server(s),
@@ -897,6 +903,12 @@ mod tests {
     fn a_computer_that_keeps_a_library_calls_the_server_page_server() {
         assert_eq!(Page::Server.name(true), "Server");
         assert_eq!(Page::Server.name(false), "Home server", "a phone, TV or website is another device");
+    }
+
+    #[test]
+    fn the_website_preview_has_no_recordings_page() {
+        assert!(Page::all().any(|p| p == Page::Recordings));
+        as_website(|| assert!(Page::all().all(|p| p != Page::Recordings)));
     }
 
     #[test]

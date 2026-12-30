@@ -5365,7 +5365,7 @@ fn library_page(s: &State, w: f32) -> El {
     let [all_visible, movies_visible, shows_visible, anime_count, nsfw_count, unwatched_count] = counts;
     let mut page = col().w_full().pt(page_header() + 8.0).pb(48.0).gap(14.0);
     if (cfg!(target_os = "android") || forced_phone()) && !on_tv() { page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(dest_heading(&icons::SERVER, Dest::Library.label()))); }
-    page = page.child(recordings::library_section(s, w));
+    if let Some(section) = recordings::library_section(s, w) { page = page.child(section); }
     page = page.child(library_downloads(s, w));
     // A computer with nothing in it yet: here is where its folders are chosen.
     if lib.owned.is_empty() && s.keeps_library() && !matches!(&s.server, ServerState::Connected(x) if x.library.is_some_and(|(films, shows)| films + shows > 0)) {

@@ -57,6 +57,7 @@ fn tab_chip(tab: Tab, count: usize, on: bool) -> El {
 /// The Record control for a programme, series, team or game, with its default padding under it. Once set, it is a
 /// badge rather than a second rule. `key` is the remote's name for it.
 pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
+    if !rec::enabled() { return el(); }
     let set = s.rec.rules.contains(&what.mark());
     let sport = matches!(what, RuleWhat::Team { .. } | RuleWhat::Game { .. });
     let pill = if set {
@@ -84,7 +85,7 @@ pub(super) fn series_button(s: &State, title: &str) -> El {
 
 /// The title page's own hook: a show gets `Record new episodes`; a film has no airing to record without the guide.
 pub(super) fn title_control(s: &State, card: &Card) -> Option<El> {
-    card.show.then(|| series_button(s, &card.title))
+    (card.show && rec::enabled()).then(|| series_button(s, &card.title))
 }
 
 /// Record one guide programme (`Record`).
@@ -247,7 +248,8 @@ fn done_row(s: &State, d: &DoneRow, i: usize, width: f32) -> El {
 }
 
 /// The Library's Recordings area: a heading, the three tabs with counts, and their rows or an honest empty state.
-pub(super) fn library_section(s: &State, w: f32) -> El {
+pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
+    if !rec::enabled() { return None; }
     let width = widest(w);
     let inset = page_start() + content_inset();
     let tabs = row().gap(8.0).items_center().children(Tab::ALL.into_iter().map(|t| tab_chip(t, s.rec.tab_count(t), t == s.rec.tab)));
@@ -269,7 +271,7 @@ pub(super) fn library_section(s: &State, w: f32) -> El {
         col().w_full().gap(6.0).children(body)
     };
     out = out.child(el().w(width).pl(inset).child(list));
-    out
+    Some(out)
 }
 
 // ---- the clash card -----------------------------------------------------------------------------------------------
@@ -277,6 +279,7 @@ pub(super) fn library_section(s: &State, w: f32) -> El {
 /// What/When/Where for a clash, drawn at the top of a player on the computer and phone and at the bottom on a TV.
 /// `Let it record` is the default focus on a TV, so a remote with no input records rather than cancels.
 pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
+    if !rec::enabled() { return None; }
     let clash = s.rec.clash()?;
     let now = net::wall_ms();
     let (_, left) = countdown(clash.at, now);
@@ -372,6 +375,7 @@ fn logins_view(s: &State) -> El {
 /// Settings > Recordings: the main device, the fallback order, where files go and the space warning, and the way
 /// into logins and streams. On a TV it is the same page, reached by remote.
 pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
+    if !rec::enabled() { return Vec::new(); }
     if s.rec.streams_open { return vec![logins_view(s)]; }
     let devices = &s.rec.devices;
     let mut device_rows = Vec::new();
@@ -747,4 +751,20 @@ mod tests {
         assert!(rt.presented("clash-keep").is_some() && rt.presented("clash-record").is_some());
     }
 
+    /// The website's preview has no core to record, so the Library's list and the polling are absent.
+    #[test]
+    fn the_website_preview_hides_the_library_recordings_section_and_polling() {
+        let app = App::new(AppSpec::without_init("t", size(), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Library;
+        s.play(crate::Playing { title: "A film".into(), media_key: "movie|p|1".into(), ..Default::default() }, vec![]);
+        assert!(crate::recordings::recordings_wanted(&s));
+        crate::ui::settings::as_website(|| {
+            assert!(!crate::recordings::recordings_wanted(&s));
+            assert!(crate::ui::settings::Page::all().all(|p| p != crate::ui::settings::Page::Recordings));
+            let mut rt = runtime("", |s| rec::sample(s, ""));
+            assert!(rt.presented("library-recordings").is_none(), "the preview hides the Library recordings section");
+            assert!(rt.presented("rec-tab-upcoming").is_none());
+        });
+    }
 }

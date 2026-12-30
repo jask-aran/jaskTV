@@ -356,15 +356,18 @@ pub(crate) fn warning(verb: &str, watchers: &[Who], devices: &[String]) -> Strin
 
 // ---- State: loading and sending -----------------------------------------------------------------------------------
 
+/// Whether recording screens and their routes exist here: the website's preview has no core to record or send.
+pub(crate) fn enabled() -> bool { !crate::ui::settings::preview() }
+
 /// On this screen, or while a stream is playing so a clash over any page can be shown.
-fn recordings_wanted(s: &State) -> bool {
-    s.dest == Dest::Library || s.dest == Dest::Settings && s.settings_page == Some(crate::ui::settings::Page::Recordings) || s.play.is_some()
+pub(crate) fn recordings_wanted(s: &State) -> bool {
+    enabled() && (s.dest == Dest::Library || s.dest == Dest::Settings && s.settings_page == Some(crate::ui::settings::Page::Recordings) || s.play.is_some())
 }
 
 impl State {
     /// One ask of `/api/recordings`, keeping only the newest answer (a slow earlier one is dropped).
     pub(crate) fn load_recordings(&mut self) {
-        if self.rec.made_up { return; }
+        if self.rec.made_up || !enabled() { return; }
         self.rec.snapshot_req += 1;
         let ask = self.rec.snapshot_req;
         self.rec.asked_at = Some(self.clock);
@@ -380,7 +383,7 @@ impl State {
 
     /// `GET /api/recordings/logins`, asked only when Settings > Recordings is open.
     pub(crate) fn load_logins(&mut self) {
-        if self.rec.made_up { return; }
+        if self.rec.made_up || !enabled() { return; }
         self.rec.logins_req += 1;
         let ask = self.rec.logins_req;
         self.rec.logins_at = Some(self.clock);
