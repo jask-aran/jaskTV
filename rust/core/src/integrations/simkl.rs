@@ -1412,10 +1412,10 @@ mod tests {
             ]),
         };
         state::sync_job(&store, Service::Simkl, "main", &s).unwrap();
-        let meta = store.setting("simklState:main").unwrap();
+        let meta = state::Store::setting(&store, "simklState:main").unwrap();
         assert_eq!(meta["cursor"], snapshot("2026-05-14T07:12:20Z"), "the activities snapshot is saved after the push");
         assert!(meta["lastError"].is_null());
-        let sent = store.settings_with_prefix("simklSent:main:");
+        let sent = state::Store::settings_with_prefix(&store, "simklSent:main:");
         for key in ["movie:238|1000", "movie:239|1000", "movie:999|1000", "movie:999|1000|remove"] {
             assert!(sent.iter().any(|(k, v)| k == &format!("simklSent:main:{key}") && v == &json!(true)), "missing sent mark {key}");
         }
