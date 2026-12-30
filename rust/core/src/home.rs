@@ -123,7 +123,19 @@ fn on_mains() -> Option<bool> {
     (!mains.is_empty()).then(|| mains.contains(&true))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Asked at most once a minute: it takes a program of the system's.
+#[cfg(target_os = "macos")]
+fn on_mains() -> Option<bool> {
+    static LAST: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, is)) = *last { if at.elapsed() < Duration::from_secs(60) { return is; } }
+    let out = std::process::Command::new("/usr/bin/pmset").args(["-g", "ps"]).output().ok();
+    let is = out.filter(|o| o.status.success()).map(|o| !String::from_utf8_lossy(&o.stdout).contains("Battery Power"));
+    *last = Some((Instant::now(), is));
+    is
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn on_mains() -> Option<bool> {
     None
 }

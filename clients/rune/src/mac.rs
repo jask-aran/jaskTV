@@ -26,6 +26,7 @@ use crate::subs::{How, Subtitles};
 #[repr(C)] struct MpvRender { _p: [u8; 0] }
 #[repr(C)] struct RenderParam { kind: c_int, data: *mut c_void }
 #[repr(C)] struct Event { id: c_int, error: c_int, reply_userdata: u64, data: *mut c_void }
+#[repr(C)] struct LogMessage { prefix: *const c_char, level: *const c_char, text: *const c_char, log_level: c_int }
 #[repr(C)] struct EndFile { reason: c_int, error: c_int }
 #[repr(C)] struct StreamInfo {
     cookie: *mut c_void,
@@ -40,6 +41,7 @@ const FORMAT_FLAG: c_int = 3;
 const FORMAT_INT64: c_int = 4;
 const FORMAT_DOUBLE: c_int = 5;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_LOG: c_int = 2;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const END_EOF: c_int = 0;
@@ -66,6 +68,7 @@ unsafe extern "C" {
     fn mpv_free(data: *mut c_void);
     fn mpv_wait_event(h: *mut MpvHandle, timeout: f64) -> *mut Event;
     fn mpv_error_string(code: c_int) -> *const c_char;
+    fn mpv_request_log_messages(h: *mut MpvHandle, level: *const c_char) -> c_int;
     fn mpv_stream_cb_add_ro(h: *mut MpvHandle, protocol: *const c_char, user: *mut c_void,
         open: extern "C" fn(*mut c_void, *mut c_char, *mut StreamInfo) -> c_int) -> c_int;
     fn mpv_render_context_create(res: *mut *mut MpvRender, h: *mut MpvHandle, params: *mut RenderParam) -> c_int;
@@ -123,14 +126,14 @@ impl H {
 // ---- reading the film for mpv ----
 
 /// What `jtv://film` opens: the film, and the flag that ends every wait when the player is closed.
-struct Source { film: Arc<Film>, quit: Arc<AtomicBool> }
-struct Reader { film: Arc<Film>, quit: Arc<AtomicBool>, pos: u64, cancelled: AtomicBool }
+struct Source { film: Arc<Film>, quit: Arc<AtomicBool>, broke: Arc<AtomicBool> }
+struct Reader { film: Arc<Film>, quit: Arc<AtomicBool>, pos: u64, cancelled: AtomicBool, broke: Arc<AtomicBool> }
 
 extern "C" fn stream_open(user: *mut c_void, uri: *mut c_char, info: *mut StreamInfo) -> c_int {
     // SAFETY: `user` is the Arc<Source> leaked by `play` until the player is gone; `info` is mpv's, to fill in.
     let (src, uri) = unsafe { (&*user.cast::<Source>(), CStr::from_ptr(uri).to_string_lossy().into_owned()) };
     if uri != "jtv://film" { return -13; }
-    let reader = Box::new(Reader { film: src.film.clone(), quit: src.quit.clone(), pos: 0, cancelled: AtomicBool::new(false) });
+    let reader = Box::new(Reader { film: src.film.clone(), quit: src.quit.clone(), pos: 0, cancelled: AtomicBool::new(false), broke: src.broke.clone() });
     unsafe {
         *info = StreamInfo { cookie: Box::into_raw(reader).cast(), read_fn: stream_read, seek_fn: stream_seek, size_fn: stream_size,
             close_fn: stream_close, cancel_fn: stream_cancel };
@@ -148,7 +151,8 @@ extern "C" fn stream_read(cookie: *mut c_void, buf: *mut c_char, n: u64) -> i64 
             Ok(Got::Bytes(0)) | Ok(Got::Waiting) => continue,
             Ok(Got::Bytes(k)) => { r.pos += k as u64; return k as i64; }
             Ok(Got::End) => return 0,
-            Err(_) => return -1,
+            // mpv takes this for the end of the film: `play` tells the two apart.
+            Err(_) => { r.broke.store(true, Ordering::Release); return -1; }
         }
     }
 }
@@ -315,7 +319,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
-        ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "jaskTV"),
+        ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "jaskTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
         ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::QUEUES.to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
     #[cfg(test)]
     h.option("ao", "null");
@@ -325,8 +329,13 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(format!("couldn't start the player: {}", why(code))); }
 
     // The film's bytes come from film.rs; its Arc<Source> stays leaked until the end of this function.
-    let source = film.as_ref().map(|f| Arc::into_raw(Arc::new(Source { film: f.clone(), quit: quit.clone() })));
+    let broke = Arc::new(AtomicBool::new(false));
+    let source = film.as_ref().map(|f| Arc::into_raw(Arc::new(Source { film: f.clone(), quit: quit.clone(), broke: broke.clone() })));
     if let Some(p) = source { unsafe { mpv_stream_cb_add_ro(h.0, c"jtv".as_ptr(), p.cast_mut().cast(), stream_open); } }
+
+    // What it opens by itself says only there what a server answered.
+    if film.is_none() { unsafe { mpv_request_log_messages(h.0, c"warn".as_ptr()); } }
+    let mut refused = None;
 
     // The software renderer: pictures arrive on this thread's wait for mpv's update callback.
     let mut render: *mut MpvRender = std::ptr::null_mut();
@@ -364,6 +373,11 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         let e = unsafe { &*mpv_wait_event(h.0, 0.1) };
         match e.id {
             EVENT_SHUTDOWN => break 'run,
+            EVENT_LOG => {
+                // SAFETY: a log event carries a LogMessage. Only the code is taken from it: the rest can hold an address.
+                let said = unsafe { CStr::from_ptr((*e.data.cast::<LogMessage>()).text) }.to_string_lossy();
+                refused = refused_with(&said).or(refused);
+            }
             EVENT_FILE_LOADED => {
                 let tracks: Arc<[Track]> = read_tracks(h).into();
                 let audio = tracks.iter().filter(|t| t.kind == 1);
@@ -384,7 +398,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
                 let mut sn = s.snap.lock().unwrap();
                 if end.reason == END_EOF { sn.ended = true; }
                 else if end.reason == END_ERROR {
-                    sn.error = Some(match film.as_ref().and_then(|f| f.said()) { Some(said) => said, None => format!("couldn't play it: {}", why(end.error)) });
+                    sn.error = Some(match film.as_ref().and_then(|f| f.said()).or_else(|| refused.map(refusal)) { Some(said) => said, None => format!("couldn't play it: {}", why(end.error)) });
                 }
                 drop(sn);
                 s.wake();
@@ -397,7 +411,12 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         if let Some(d) = h.double("duration") { sn.duration = if live { 0.0 } else { d }; }
         if let Some(p) = h.flag("pause") { sn.paused = p; }
         if let Some(w) = h.flag("paused-for-cache") { sn.waiting = w; }
-        if let Some(v) = h.flag("eof-reached") { if v { sn.ended = true; } }
+        // Kept open, it stands still at the end, and also where the film stopped coming: that is opened again from there.
+        if let Some(v) = h.flag("eof-reached") {
+            let cut = broke.load(Ordering::Acquire) && sn.time < sn.duration - 3.0;
+            if v && cut { sn.error = Some(film.as_ref().and_then(|f| f.said()).unwrap_or_else(|| "the connection was lost".into())); }
+            sn.ended = v && !cut && h.flag("seeking") != Some(true);
+        }
         if let Some(sp) = h.double("speed") { sn.speed = sp; }
         if sn.loaded {
             if let Some(a) = h.int("aid") { sn.audio = a as i32; } else { sn.audio = -1; }
@@ -412,7 +431,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
             let mut cur = s.snap.lock().unwrap();
             // What the UI set meanwhile (a pause, a seek) stays until mpv says the same.
             let (error, tracks) = (cur.error.take().or(sn.error.take()), cur.tracks.clone());
-            let changed = cur.paused != sn.paused || cur.waiting != sn.waiting || cur.ended != sn.ended;
+            let changed = error.is_some() || cur.paused != sn.paused || cur.waiting != sn.waiting || cur.ended != sn.ended;
             *cur = Snap { error, tracks, picture: cur.picture, ..sn };
             drop(cur);
             if changed { s.wake(); }
@@ -438,6 +457,24 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     drop(film);
     Ok(())
 }
+
+/// Minutes since midnight here, `seconds` from now.
+#[cfg(target_os = "macos")]
+pub fn local_minutes(seconds: i64) -> i64 {
+    // SAFETY: plain C time calls on values of ours.
+    unsafe {
+        let t = libc::time(std::ptr::null_mut()) + seconds as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() { return (t as i64).div_euclid(60).rem_euclid(1440); }
+        i64::from(tm.tm_hour) * 60 + i64::from(tm.tm_min)
+    }
+}
+
+/// The code in what FFmpeg says of a server's refusal: "http: HTTP error 460 Busy".
+fn refused_with(said: &str) -> Option<u16> { said.split_once("HTTP error ")?.1.split(' ').next()?.trim().parse().ok() }
+
+/// As the other players put it: "5XX" is a busy provider, asked again.
+fn refusal(code: u16) -> String { if code >= 500 || jasktv_core::codes::taken(code) { format!("5XX: {code}") } else { format!("HTTP {code}") } }
 
 fn read_tracks(h: H) -> Vec<Track> {
     let count = h.int("track-list/count").unwrap_or(0).clamp(0, 256);
@@ -579,8 +616,12 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
-    /// A provider with the film at JASKTV_TEST_FILM that says 460 to its first two requests. How many it had.
-    fn provider() -> (u16, Arc<AtomicU64>) {
+    /// What the provider does wrong.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does { Refuses(u64), LosesTheMiddle }
+
+    /// A provider with the film at JASKTV_TEST_FILM. How many requests it had.
+    fn provider(does: Does) -> (u16, Arc<AtomicU64>) {
         let film = Arc::new(std::fs::read(std::env::var("JASKTV_TEST_FILM").expect("a film")).unwrap());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (port, asked) = (listener.local_addr().unwrap().port(), Arc::new(AtomicU64::new(0)));
@@ -593,44 +634,73 @@ mod tests {
                 let ask = String::from_utf8_lossy(&ask).to_ascii_lowercase();
                 // Core's part: it says to play from the address itself.
                 if ask.contains("resolve=1") { let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); continue; }
-                if count.fetch_add(1, Ordering::SeqCst) < 2 { let _ = tcp.write_all(b"HTTP/1.1 460 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return; }
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if matches!(does, Does::Refuses(times) if n < times) { let _ = tcp.write_all(b"HTTP/1.1 460 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return; }
                 let range = ask.split("bytes=").nth(1).unwrap().split("\r\n").next().unwrap().to_string();
                 let (from, to) = range.split_once('-').unwrap();
                 let from: usize = from.parse().unwrap();
-                let to = to.parse::<usize>().map_or(film.len(), |t| (t + 1).min(film.len()));
+                let mut to = to.parse::<usize>().map_or(film.len(), |t| (t + 1).min(film.len()));
+                let (half, end) = (film.len() / 2, film.len() * 9 / 10);
+                let lost = does == Does::LosesTheMiddle && from < end && to > half;
+                if lost && from >= half { return; }
                 let head = format!("HTTP/1.1 206 P\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\n\r\n", to - 1, film.len(), to - from);
-                if tcp.write_all(head.as_bytes()).and_then(|()| tcp.write_all(&film[from..to])).is_err() { return; }
+                if lost { to = half; }
+                if tcp.write_all(head.as_bytes()).and_then(|()| tcp.write_all(&film[from..to])).is_err() || lost { return; }
             });
         });
         (port, asked)
     }
 
+    fn play(port: u16, key: &str, at: f64) -> Mac { Mac::open_after(format!("http://127.0.0.1:{port}/api/direct?k={key}"), at, None, Default::default(), Duration::ZERO) }
+
+    fn until(v: &Mac, what: &str, done: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(25), "{what}: at {:.2}, {:?}, ended {}", v.time(), v.failed(), v.ended());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("MAC {what}: {} ms, at {:.2} of {:.2}, {:?}", t.elapsed().as_millis(), v.time(), v.duration(), v.reading().map(|r| (r.shown, r.dropped)));
+    }
+    fn shown(v: &Mac) -> u64 { v.reading().map_or(0, |r| r.shown) }
+
+    // One at a time, as in the app: the players share the one stream (`Lease`).
     #[test]
-    fn a_refused_film_plays_pauses_and_jumps() {
-        let (port, asked) = provider();
-        let v = Mac::open_after(format!("http://127.0.0.1:{port}/api/direct?k=movie%7C1"), 5.0, None, Default::default(), Duration::ZERO);
-        let until = |what: &str, done: &dyn Fn() -> bool| {
-            let t = Instant::now();
-            while !done() {
-                assert!(t.elapsed() < Duration::from_secs(20) && v.failed().is_none(), "{what}: at {:.2}, {:?}, asked {}", v.time(), v.failed(), asked.load(Ordering::SeqCst));
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            println!("MAC {what}: {} ms, at {:.2} of {:.2}, {:?}", t.elapsed().as_millis(), v.time(), v.duration(), v.reading().map(|r| (r.shown, r.dropped)));
-        };
-        let shown = || v.reading().map_or(0, |r| r.shown);
-        until("begins where it was left", &|| !v.loading() && v.playing() && v.time() >= 5.0);
-        until("goes on", &|| v.time() > 6.5 && shown() > 20);
-        assert!(v.time() < 9.0 && v.duration() > 10.0 && v.picture_aspect().is_some());
+    fn plays_as_the_others_do() {
+        let (port, _) = provider(Does::Refuses(2));
+        let v = play(port, "movie%7C1", 5.0);
+        until(&v, "refused twice, begins where it was left", || !v.loading() && v.playing() && v.time() >= 5.0);
+        until(&v, "goes on", || v.time() > 6.5 && shown(&v) > 20);
+        assert!(v.failed().is_none() && v.time() < 9.0 && v.duration() > 10.0 && v.picture_aspect().is_some());
         v.set_playing(false);
-        until("pauses", &|| !v.playing());
+        until(&v, "pauses", || !v.playing());
         std::thread::sleep(Duration::from_millis(400));
         let at = v.time();
         std::thread::sleep(Duration::from_millis(500));
         assert!((v.time() - at).abs() < 0.05, "stands still");
         v.set_playing(true);
-        let before = shown();
+        let before = shown(&v);
         v.seek(1.0);
-        until("jumps back", &|| v.time() > 1.5 && v.time() < 4.0 && shown() > before + 5);
+        until(&v, "jumps back", || v.time() > 1.5 && v.time() < 4.0 && shown(&v) > before + 5);
         assert!(!v.tracks().is_empty(), "its sound is listed");
+        v.seek(v.duration() - 1.0);
+        until(&v, "ends", || v.ended());
+        v.seek(3.0);
+        v.set_playing(true);
+        until(&v, "plays again from the end", || v.time() > 4.0 && v.time() < 8.0);
+        assert!(!v.ended() && v.playing(), "and hasn't ended any more");
+        drop(v);
+
+        let (port, _) = provider(Does::LosesTheMiddle);
+        let v = play(port, "movie%7C2", 12.0);
+        until(&v, "the connection is lost: it says so", || v.failed().is_some() || v.ended());
+        assert!(!v.ended(), "a film cut short hasn't ended: at {:.1} of {:.1}", v.time(), v.duration());
+        drop(v);
+
+        let (port, _) = provider(Does::Refuses(u64::MAX));
+        let v = play(port, "live%7Cp%7C1", 0.0);
+        until(&v, "a channel is refused", || v.failed().is_some());
+        let why = v.failed().unwrap();
+        assert!(why.contains("5XX") && why.contains("460"), "as busy: {why}");
+        assert!(!why.contains("127.0.0.1"), "without its address: {why}");
     }
 }

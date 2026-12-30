@@ -748,11 +748,12 @@ static AGENT: std::sync::LazyLock<ureq::Agent> =
 
 /// Whether there is a home server to ask: one is known, and it wasn't out of reach moments ago.
 pub(crate) fn reachable(core: &Core) -> bool {
-    !servers(core).is_empty() && !AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    !servers(core).is_empty() && !only_far(core) && !AWAY.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 
 /// What the home server has at `path`; of a list, only its changes.
 pub(crate) fn fetch(core: &Core, path: &str, within: Duration) -> Option<crate::home::Got> {
+    if only_far(core) { return None; }
     ask_as(core, |base| AGENT.get(&format!("{base}{path}")), None, within, |r| {
         let delta = r.header("X-Core-Delta").is_some();
         let now = r.header("X-Core-Now").and_then(|t| t.parse().ok());
@@ -832,6 +833,9 @@ fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value
 /// The home server, when this device is linked to it over the account server and not to be asked at its address. A server
 /// asks no other: two would ask each other in turn.
 fn far_server(core: &Core) -> Option<String> { crate::far::server().filter(|_| !core.link.serves()) }
+
+/// Its addresses are its own network's, where this device isn't: each would be waited for.
+fn only_far(core: &Core) -> bool { far_server(core).is_some() && servers(core).iter().all(|(_, base)| crate::api::at_home(base)) }
 
 fn over_link(core: &Core, server: &str, path: &str, body: Option<&Value>, within: Duration) -> Option<Value> {
     serde_json::from_slice(&core.lan.ask_with(server, path, body, within)?.body).ok()

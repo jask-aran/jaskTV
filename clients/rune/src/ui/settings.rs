@@ -648,7 +648,7 @@ fn about(s: &State) -> Vec<El> {
     #[cfg(target_os = "android")]
     let player = if crate::android::player_engine_exo() { "ExoPlayer, with MediaCodec" } else { "mpv, with MediaCodec" };
     #[cfg(not(target_os = "android"))]
-    let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else { "The browser’s" };
+    let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else { "The browser’s" };
     let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
     if desktop_layout() {
         let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
