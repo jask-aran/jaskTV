@@ -142,6 +142,9 @@ pub struct Provider {
     /// When they were last read from the provider, not copied.
     slots_read: std::sync::atomic::AtomicI64,
     slots_version: std::sync::atomic::AtomicU64,
+    /// The slot pass rests here until someone looks at Live TV and the slots are due.
+    slots_wake: Mutex<()>,
+    slots_cv: std::sync::Condvar,
     /// Goes up when a playlist's films or shows have come and aren't what they were.
     vod_version: std::sync::atomic::AtomicU64,
     /// Held while the VOD version moves and waited on by the catalogue loop, so it sleeps until the lists change.
@@ -149,6 +152,8 @@ pub struct Provider {
     vod_cv: std::sync::Condvar,
     #[cfg(test)]
     vod_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    slot_rests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     status_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -226,11 +231,15 @@ impl Provider {
             slots_done: Default::default(),
             slots_read: Default::default(),
             slots_version: Default::default(),
+            slots_wake: Mutex::new(()),
+            slots_cv: std::sync::Condvar::new(),
             vod_version: Default::default(),
             vod_wait: Mutex::new(()),
             vod_cv: std::sync::Condvar::new(),
             #[cfg(test)]
             vod_checks: Default::default(),
+            #[cfg(test)]
+            slot_rests: Default::default(),
             #[cfg(test)]
             status_calls: Default::default(),
             #[cfg(test)]
@@ -613,10 +622,7 @@ impl Provider {
     /// Only without one does the app ask the provider itself, and not while it plays.
     fn follow_slots(&self, mut checked: std::collections::HashMap<(String, String), i64>) {
         loop {
-            std::thread::sleep(Duration::from_millis(500));
-            if !self.slots_due() {
-                continue;
-            }
+            self.wait_for_slots();
             for p in self.playlists() {
                 // Changes are worth nothing without the list they are changes to: an app just opened, or just installed,
                 // doesn't leave Live TV waiting for the list loop's first turn.
@@ -633,11 +639,36 @@ impl Provider {
         }
     }
 
+    /// Rests until someone looks and the event slots are due: asked for, and not brought up to date in the last minute.
+    /// A look only wakes it when the slots are due; looking sooner changes nothing.
+    fn wait_for_slots(&self) {
+        let mut guard = self.slots_wake.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.slots_due() {
+            #[cfg(test)]
+            self.slot_rests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            guard = self.slots_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_rests(&self) -> usize {
+        self.slot_rests.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Someone looked at what's on: mark when, and wake the slot pass if that makes the slots due.
+    fn looked_at_slots(&self) {
+        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        if self.slots_due() {
+            let _guard = self.slots_wake.lock().unwrap_or_else(|e| e.into_inner());
+            self.slots_cv.notify_all();
+        }
+    }
+
     /// Someone looks at what's on: an app's core follows the event slots for as long as this is called.
     /// `sports` and `regions`: what they follow, which an app with no server to copy from reads first.
     pub fn want_slots(&self, sports: Vec<String>, regions: Vec<String>) {
         *self.slots_first.lock().unwrap() = (sports, regions);
-        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        self.looked_at_slots();
     }
 
     /// Whether what's on is about to be told apart afresh: asked for, and not looked at in the last minute.
@@ -665,7 +696,7 @@ impl Provider {
 
     /// Another device follows the slots through this one: they're read here as if someone looked at them here.
     pub fn follow_for_others(&self) {
-        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        self.looked_at_slots();
     }
 
     /// The slots were just read from the provider here, so what [`Self::slots_since`] says is news.
@@ -676,7 +707,7 @@ impl Provider {
     /// For a linked device with no server (home.rs): the slots renamed since `since`, and the time to ask from next.
     /// This device follows them from now on, as if someone looked at them here. None: it hasn't read them lately.
     pub fn slots_since(&self, source: &str, since: i64) -> Option<(String, i64)> {
-        self.slots_asked.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+        self.looked_at_slots();
         if now_ms() - self.slots_read.load(std::sync::atomic::Ordering::SeqCst) > 150_000 {
             return None;
         }
@@ -2107,6 +2138,38 @@ mod tests {
         assert_eq!(p.vod_stamp(), parts.join(","));
         assert_eq!(p.status_calls(), 0, "the stamp serialised the provider's status");
         assert_eq!(list_state_serialised(), 0, "the stamp serialised the list state");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_slot_pass_rests_until_someone_looks_and_wakes_when_they_do() {
+        let dir = temp_dir("slots-wait");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        let p = Provider::new(dir.join("provider"), link, true);
+        let other = p.clone();
+        std::thread::spawn(move || other.run_slots());
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(p.slots_done.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was asked of it");
+        assert_eq!(p.slot_rests(), 1, "a quiet wait checked more than once");
+        let at = Instant::now();
+        p.want_slots(vec![], vec![]);
+        while p.slots_done.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(at.elapsed() < Duration::from_millis(500), "wanting slots did not wake the pass");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(at.elapsed() < Duration::from_millis(200), "the look took {:?} to wake the pass", at.elapsed());
+        assert!(!p.slots_due());
+        let at = Instant::now();
+        while p.slot_rests() < 2 {
+            assert!(at.elapsed() < Duration::from_millis(500), "the pass did not go back to rest");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Looking again while it is not due must leave it resting, not wake it for nothing.
+        p.want_slots(vec![], vec![]);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(p.slot_rests(), 2, "a look that made it no more due woke it anyway");
+        assert!(p.slots_done.load(std::sync::atomic::Ordering::SeqCst) > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
