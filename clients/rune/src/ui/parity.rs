@@ -44,6 +44,72 @@ fn film() -> Runtime<State> {
     rt
 }
 
+/// A watchlist of hundreds is one row, and a TV draws only the cards near the screen. A remote goes along it card by card, and both ways
+/// back to a card out of sight work: into the row again, and Back from a title.
+#[test]
+fn a_long_watchlist_is_all_there() {
+    let count = 400;
+    let mut rt = runtime(|s| {
+        let watchlist = (0..count).map(|n| Card { key: format!("movie:{n}"), title: format!("Film {n}"), tmdb: Some(n + 1), ..Default::default() }).collect();
+        s.library = Some(Library { watchlist, owned: vec![Card { key: "own-1".into(), title: "Mine".into(), ..Default::default() }], ..Default::default() });
+    });
+    let key = |n: i64| format!("saved-movie:{n}-{n}");
+    let strip = "watchlist-shelf-all";
+    let there = |rt: &Runtime<State>| (0..count).filter(|n| rt.presented(&key(*n)).is_some_and(|r| r.0[2] > 1.0 && r.0[3] > 5.0 && r.0[0] + r.0[2] > 0.0 && r.0[0] < size().0)).collect::<Vec<_>>();
+    let start = there(&rt);
+    assert_eq!(start[0], 0, "{start:?}");
+    let step = at(&rt, &key(1))[0] - at(&rt, &key(0))[0];
+    if !desktop_layout() {
+        // Far along by hand: the cards are where they'd be with every one before them built.
+        let first = at(&rt, &key(0))[0];
+        rt.update(|_, tx| tx.scroll_to_x(strip, 200.0 * step));
+        frames(&mut rt, 60);
+        assert!(there(&rt).contains(&201), "{:?}", there(&rt));
+        assert!((at(&rt, &key(201))[0] - first - step).abs() < 1.0);
+        rt.update(|_, tx| tx.scroll_to_x(strip, 1e6));
+        frames(&mut rt, 60);
+        assert!(there(&rt).ends_with(&[count - 1]), "{:?}", there(&rt));
+        rt.update(|_, tx| tx.scroll_to_x(strip, 0.0));
+        frames(&mut rt, 60);
+        assert_eq!(there(&rt), start);
+    }
+    if !on_tv() { return; }
+    let press = |rt: &mut Runtime<State>, key: rune::Key| {
+        std::thread::sleep(std::time::Duration::from_millis(90)); // `tv_arrow_gate` goes by the wall clock
+        rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+        frames(rt, 8);
+        rt.core().focused_key().unwrap_or_default().to_string()
+    };
+    rt.update(|_, tx| tx.focus_when_shown(key(0), true));
+    frames(&mut rt, 20);
+    for n in 1..=30 {
+        assert_eq!(press(&mut rt, rune::Key::Right), key(n));
+        assert!(there(&rt).contains(&n), "{n} is on screen: {:?}", there(&rt));
+    }
+    // Out of the row, which is then put back at its start, and in again.
+    for way in [rune::Key::Down, rune::Key::Up] {
+        let out = press(&mut rt, way.clone());
+        assert!(!out.starts_with("saved-movie"), "{way:?}: {out}");
+        rt.update(|_, tx| tx.scroll_to_x(strip, 0.0));
+        frames(&mut rt, 40);
+        assert!(!there(&rt).contains(&30));
+        let mut at = out;
+        for _ in 0..3 { if !at.starts_with("saved-movie") { at = press(&mut rt, if way == rune::Key::Down { rune::Key::Up } else { rune::Key::Down }); } }
+        frames(&mut rt, 40);
+        assert_eq!(rt.core().focused_key(), Some(key(30)), "back where it was left");
+        assert!(there(&rt).contains(&30), "{:?}", there(&rt));
+    }
+    // A title opened from it, and Back.
+    press(&mut rt, rune::Key::Enter);
+    frames(&mut rt, 30);
+    assert!(!rt.state.open.is_empty());
+    rt.update(|s, tx| s.back(tx));
+    frames(&mut rt, 60);
+    assert_eq!(rt.core().focused_key(), Some(key(30)));
+    assert!(there(&rt).contains(&30), "{:?}", there(&rt));
+}
+
 /// Recently added on Home: the newest 24 of everything owned, each once, whether films and shows are one list or two.
 #[test]
 fn home_shows_the_newest_titles_each_once() {
