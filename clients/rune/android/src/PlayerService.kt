@@ -43,7 +43,7 @@ private external fun playerTick()
 /**
  * What plays in the app, for the rest of the phone: the media controls in the notifications and on the lock screen, a headset's
  * buttons, and the buttons of the little window. While it plays with the app out of sight this also keeps the phone from
- * sleeping. It plays nothing itself: that is [ExoHost]. Never on a TV, and not while [CastService] has a film to look after.
+ * sleeping. It plays nothing itself: that is [ExoHost]. Never on a TV, which has [TvVoice], and not while [CastService] has a film to look after.
  * Main thread only.
  */
 class PlayerService : Service() {
@@ -59,16 +59,7 @@ class PlayerService : Service() {
         runCatching {
             session = MediaSession(this, "jaskTV").apply {
                 setSessionActivity(opens())
-                setCallback(object : MediaSession.Callback() {
-                    override fun onPlay() = press(PLAY)
-                    override fun onPause() = press(PAUSE)
-                    override fun onStop() = press(STOP)
-                    override fun onSkipToNext() = press(NEXT)
-                    override fun onFastForward() = press(FORWARD)
-                    override fun onRewind() = press(BACK)
-                    override fun onSeekTo(pos: Long) = press(SEEK, pos)
-                    override fun onCustomAction(action: String, extras: Bundle?) { action.toIntOrNull()?.let { press(it) } }
-                }, main)
+                setCallback(Buttons(), main)
                 isActive = true
             }
         }.onFailure { Log.w(TAG, "no media session", it) }
@@ -128,14 +119,7 @@ class PlayerService : Service() {
                     .apply { picture?.let { putBitmap(MediaMetadata.METADATA_KEY_ART, it) } }
                     .build(),
             )
-            var can = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
-            if (now.seeks) can = can or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_FAST_FORWARD or PlaybackState.ACTION_REWIND
-            if (now.next) can = can or PlaybackState.ACTION_SKIP_TO_NEXT
-            val state = PlaybackState.Builder().setActions(can).setState(
-                if (now.going) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                if (now.seeks) now.at else PlaybackState.PLAYBACK_POSITION_UNKNOWN,
-                if (now.going) now.speed else 0f, now.told,
-            )
+            val state = asState(now)
             // Android 13 and later draw the buttons from here rather than from the notification.
             if (now.seeks) {
                 state.addCustomAction(BACK.toString(), "Back 10 seconds", drawable(this, "ic_player_back"))
@@ -180,8 +164,20 @@ class PlayerService : Service() {
             .build()
     }
 
+    /** What the rest of the device asks for. */
+    internal open class Buttons : MediaSession.Callback() {
+        override fun onPlay() = press(PLAY)
+        override fun onPause() = press(PAUSE)
+        override fun onStop() = press(STOP)
+        override fun onSkipToNext() = press(NEXT)
+        override fun onFastForward() = press(FORWARD)
+        override fun onRewind() = press(BACK)
+        override fun onSeekTo(pos: Long) = press(SEEK, pos)
+        override fun onCustomAction(action: String, extras: Bundle?) { action.toIntOrNull()?.let { press(it) } }
+    }
+
     /** outside.rs `Now`, in ms; [told] is when, on the clock [PlaybackState] counts by. */
-    private data class Now(
+    internal data class Now(
         val title: String = "", val detail: String = "", val going: Boolean = false, val live: Boolean = false, val next: Boolean = false,
         val seeks: Boolean = false, val shrinks: Boolean = false, val aspect: Int = 1778, val speed: Float = 1f,
         val at: Long = 0, val length: Long = 0, val told: Long = 0,
@@ -253,7 +249,19 @@ class PlayerService : Service() {
             if (away && now?.going == true && was?.going != true) tickIn(TICK)
         }
 
-        private fun read(text: String): Now? {
+        /** What can be asked for, and where it is. */
+        internal fun asState(now: Now): PlaybackState.Builder {
+            var can = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
+            if (now.seeks) can = can or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_FAST_FORWARD or PlaybackState.ACTION_REWIND
+            if (now.next) can = can or PlaybackState.ACTION_SKIP_TO_NEXT
+            return PlaybackState.Builder().setActions(can).setState(
+                if (now.going) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                if (now.seeks) now.at else PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                if (now.going) now.speed else 0f, now.told,
+            )
+        }
+
+        internal fun read(text: String): Now? {
             val f = text.split('\n')
             if (f.size < 7) return null
             fun flag(i: Int) = f[2].getOrNull(i) == '1'

@@ -30,6 +30,9 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- "Alexa, pause" on a Fire TV (TvVoice.kt). Amazon's own: other devices don't know it. -->
+    <uses-permission android:name="com.amazon.permission.media.session.voicecommandcontrol" />
+
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -51,6 +54,10 @@
         android:hasCode="true">
         <!-- Lets `adb shell simpleperf` say which code a slow frame spends its time in. -->
         <profileable android:shell="true" />
+        <!-- With this Alexa hands on what was asked before giving the sound back, so that a film doesn't start again for a second first. -->
+        <meta-data
+            android:name="com.amazon.voice.supports_background_media_session"
+            android:value="true" />
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />

@@ -303,6 +303,7 @@ class JaskActivity : RuneActivity() {
     override fun onStart() {
         super.onStart()
         started = true
+        TvVoice.here()
         PlayerService.back(this)
         diagLine("onStart")
     }
@@ -341,6 +342,11 @@ class JaskActivity : RuneActivity() {
         navSound = 0
         selectSound = 0
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        TvVoice.key(event)
+        return super.dispatchKeyEvent(event)
     }
 
     /**
@@ -514,6 +520,7 @@ class JaskActivity : RuneActivity() {
     override fun onStop() {
         diagLine("onStop changingConfigurations=$isChangingConfigurations")
         started = false
+        TvVoice.gone()
         if (!isChangingConfigurations) PlayerService.gone(isTv(), closed = leftPicture)
         leftPicture = false
         super.onStop()
@@ -608,9 +615,9 @@ class JaskActivity : RuneActivity() {
         @JvmStatic
         fun castEnded() { main.post { CastService.ended { PlayerService.show(current.get(), shown = false) } } }
 
-        /** What plays, for the phone's media controls (outside.rs `sync`, android.rs `now_playing`); any thread. */
+        /** What plays, for the phone's media controls or a TV's Alexa (outside.rs `sync`, android.rs `now_playing`); any thread. */
         @JvmStatic
-        fun nowPlaying(text: String) { main.post { val a = current.get(); if (a?.isTv() != true) PlayerService.nowPlaying(a, text) } }
+        fun nowPlaying(text: String) { main.post { val a = current.get(); if (a != null && Notices.isTv(a)) TvVoice.nowPlaying(a, text) else PlayerService.nowPlaying(a, text) } }
 
         @JvmStatic
         fun nowPicture(bytes: ByteArray) { PlayerService.nowPicture(current.get(), bytes) }
