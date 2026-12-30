@@ -33,6 +33,10 @@ const SAME_TIMELINE_MS: i64 = 200;
 const ECHO_OFF_MS: i64 = 400;
 /// A local change smaller than this is player drift, not a person seeking.
 const MINE_DRIFT_MS: i64 = 2_500;
+/// After a person's action is sent, the follower holds back this long while the host answers.
+const MINE_HOLD_MS: i64 = 2_000;
+/// A gap between two readings this long is a device asleep, followed by no seek.
+const SLEEP_MS: i64 = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -401,20 +405,18 @@ impl Room {
         let at_ms = at_ms.max(0);
         let old = self.playback.clone();
         let same_media = old.media.as_ref() == Some(&media);
+        // Compare with the timeline followers were last told, not the last report: a slow player's small losses add up.
         let was_at = if old.playing { old.at_ms + (now - old.host_ms) } else { old.at_ms };
         let what = if !same_media {
             Some(if old.media.is_none() { What::Started } else { What::Changed })
         } else if old.playing != playing {
             Some(if playing { What::Played } else { What::Paused })
-        } else if playing && (at_ms - was_at).abs() <= SAME_TIMELINE_MS {
-            None
-        } else if !playing && at_ms == old.at_ms {
+        } else if (at_ms - was_at).abs() <= SAME_TIMELINE_MS {
             None
         } else {
             Some(What::Jumped)
         };
         let Some(what) = what else {
-            (self.playback.media, self.playback.playing, self.playback.at_ms, self.playback.host_ms) = (Some(media), playing, at_ms, now);
             return Vec::new();
         };
         let seq = old.seq + 1;
@@ -507,6 +509,7 @@ struct Seen {
     playing: bool,
     at_ms: i64,
     now: i64,
+    waiting: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -514,6 +517,12 @@ struct PendingJump {
     at: i64,
     issued: i64,
     playing: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    seq: u64,
+    at: i64,
 }
 
 pub struct Follower {
@@ -527,6 +536,8 @@ pub struct Follower {
     seen: Option<Seen>,
     pending_play: Option<bool>,
     pending_jump: Option<PendingJump>,
+    /// While set, a person's action is with the host: step waits for a newer playback, a refusal or two seconds.
+    hold: Option<Hold>,
 }
 
 impl Default for Follower {
@@ -546,6 +557,7 @@ impl Follower {
             seen: None,
             pending_play: None,
             pending_jump: None,
+            hold: None,
         }
     }
 
@@ -566,6 +578,9 @@ impl Follower {
         if self.playback.as_ref().is_some_and(|old| p.seq < old.seq) {
             return;
         }
+        if self.hold.is_some_and(|h| p.seq > h.seq) {
+            self.hold = None;
+        }
         let old_media = self.playback.as_ref().and_then(|old| old.media.as_ref());
         let media_changed = old_media != p.media.as_ref();
         if media_changed {
@@ -574,8 +589,16 @@ impl Follower {
             self.seen = None;
             self.pending_play = None;
             self.pending_jump = None;
+            self.hold = None;
         }
         self.playback = Some(p);
+    }
+
+    /// The host said no to the person's action, or the connection let it go: step may put the player back now.
+    pub fn refused(&mut self) {
+        self.hold = None;
+        self.pending_play = None;
+        self.pending_jump = None;
     }
 
     /// What the room is doing now: playing or not, and where it should be, with `nudge_ms` added. None until there is
@@ -594,6 +617,12 @@ impl Follower {
 
     /// Compares the local player with what the room wants and says what to do about it.
     pub fn step(&mut self, now: i64, is_playing: bool, at_ms: i64, waiting: bool, nudge_ms: i64) -> Step {
+        if let Some(h) = self.hold {
+            if now - h.at < MINE_HOLD_MS {
+                return Step::Nothing;
+            }
+            self.hold = None;
+        }
         if waiting {
             return Step::Nothing;
         }
@@ -628,14 +657,21 @@ impl Follower {
         }
     }
 
-    /// Turns what the person did in their own player into Play or Jump. What the follower asked for, and small drift,
-    /// is not passed on.
-    pub fn mine(&mut self, playing: bool, at_ms: i64, now: i64) -> Option<Up> {
-        let prev = self.seen.replace(Seen { playing, at_ms, now });
+    /// Turns what the person did in their own player into Play or Jump. What the follower asked for, small drift, a
+    /// player that is loading and a device that slept are not passed on. `waiting` is the player's own loading flag.
+    pub fn mine(&mut self, playing: bool, at_ms: i64, now: i64, waiting: bool) -> Option<Up> {
+        let prev = self.seen.replace(Seen { playing, at_ms, now, waiting });
         let Some(prev) = prev else { return None };
         let play_changed = prev.playing != playing;
         let expected = if prev.playing { prev.at_ms + (now - prev.now) } else { prev.at_ms };
-        let seeked = (at_ms - expected).abs() > MINE_DRIFT_MS;
+        let slept = now - prev.now > SLEEP_MS;
+        let stalled = waiting || prev.waiting;
+        let seeked = !slept
+            && if stalled {
+                (at_ms - prev.at_ms).abs() > MINE_DRIFT_MS
+            } else {
+                (at_ms - expected).abs() > MINE_DRIFT_MS
+            };
         let mut own_play = false;
         if let Some(want) = self.pending_play {
             if playing == want {
@@ -655,13 +691,17 @@ impl Follower {
                 self.pending_jump = None;
             }
         }
-        if play_changed && !own_play {
-            return Some(Up::Play { on: playing });
+        let up = if play_changed && !own_play {
+            Some(Up::Play { on: playing })
+        } else if seeked && !own_jump && !own_play {
+            Some(Up::Jump { at_ms })
+        } else {
+            None
+        };
+        if up.is_some() {
+            self.hold = Some(Hold { seq: self.playback.as_ref().map_or(0, |p| p.seq), at: now });
         }
-        if seeked && !own_jump && !own_play {
-            return Some(Up::Jump { at_ms });
-        }
-        None
+        up
     }
 }
 
@@ -781,10 +821,10 @@ mod tests {
         let out = r.host_plays(media("A film"), true, 100, 1_000);
         assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Started && p.seq == 1 && p.at_ms == 100));
         let before = r.view();
-        assert!(r.host_plays(media("A film"), true, 600, 1_500).is_empty(), "the same timeline only freshens its anchor");
+        assert!(r.host_plays(media("A film"), true, 600, 1_500).is_empty(), "the same timeline sends nothing");
         let after = r.view();
         assert_eq!((after.seq, after.playback.seq), (before.seq, before.playback.seq));
-        assert_eq!((after.playback.at_ms, after.playback.host_ms), (600, 1_500));
+        assert_eq!(after.playback, before.playback, "view still shows the timeline followers were told");
         let out = r.host_plays(media("A film"), false, 600, 1_500);
         assert!(matches!(out.as_slice(), [(To::All, Down::Playback(p))] if p.what == What::Paused && p.seq == 2));
         let out = r.host_plays(media("A film"), true, 600, 2_000);
@@ -879,11 +919,11 @@ mod tests {
         let mut f = synced(0);
         f.playback(view.playback.clone());
         let mut player = (true, 20_000);
-        f.mine(player.0, player.1, 2_000);
+        f.mine(player.0, player.1, 2_000, false);
         assert_eq!(f.step(2_100, player.0, player.1, false, 0), Step::Nothing);
-        assert_eq!(f.mine(player.0, player.1 + 100, 2_100), None, "being told is never echoed back");
+        assert_eq!(f.mine(player.0, player.1 + 100, 2_100, false), None, "being told is never echoed back");
         player.0 = false;
-        assert_eq!(f.mine(player.0, player.1 + 100, 2_200), Some(Up::Play { on: false }));
+        assert_eq!(f.mine(player.0, player.1 + 100, 2_200, false), Some(Up::Play { on: false }));
     }
 
     #[test]
@@ -963,28 +1003,142 @@ mod tests {
     fn mine_reports_the_person_but_never_the_follower() {
         let mut f = synced(0);
         f.playback(playback(true, 0, 0));
-        assert_eq!(f.mine(true, 0, 0), None, "the first look is only the baseline");
-        assert_eq!(f.mine(false, 0, 100), Some(Up::Play { on: false }));
-        assert_eq!(f.mine(false, 0, 200), None);
-        assert_eq!(f.mine(true, 0, 300), Some(Up::Play { on: true }));
-        assert_eq!(f.mine(true, 60_000, 400), Some(Up::Jump { at_ms: 60_000 }));
-        assert_eq!(f.mine(true, 60_100, 500), None);
+        assert_eq!(f.mine(true, 0, 0, false), None, "the first look is only the baseline");
+        assert_eq!(f.mine(false, 0, 100, false), Some(Up::Play { on: false }));
+        assert_eq!(f.mine(false, 0, 200, false), None);
+        assert_eq!(f.mine(true, 0, 300, false), Some(Up::Play { on: true }));
+        assert_eq!(f.mine(true, 60_000, 400, false), Some(Up::Jump { at_ms: 60_000 }));
+        assert_eq!(f.mine(true, 60_100, 500, false), None);
 
         let mut g = synced(0);
         g.playback(playback(true, 100_000, 0));
-        assert_eq!(g.mine(true, 0, 0), None);
+        assert_eq!(g.mine(true, 0, 0, false), None);
         let step = g.step(10_000, true, 0, false, 0);
         assert_eq!(step, Step::Jump(110_000));
-        assert_eq!(g.mine(true, 110_000, 10_000), None, "the follower's own jump is not passed on");
-        assert_eq!(g.mine(true, 110_100, 10_100), None);
+        assert_eq!(g.mine(true, 110_000, 10_000, false), None, "the follower's own jump is not passed on");
+        assert_eq!(g.mine(true, 110_100, 10_100, false), None);
 
         let mut h = synced(0);
         h.playback(playback(true, 0, 0));
-        assert_eq!(h.mine(false, 0, 0), None);
+        assert_eq!(h.mine(false, 0, 0, false), None);
         assert_eq!(h.step(100, false, 0, false, 0), Step::Play);
-        assert_eq!(h.mine(true, 0, 100), None, "the follower's own play is not passed on");
-        assert_eq!(h.mine(true, 0, 200), None);
-        assert_eq!(h.mine(false, 0, 300), Some(Up::Play { on: false }), "but the person's pause is");
+        assert_eq!(h.mine(true, 0, 100, false), None, "the follower's own play is not passed on");
+        assert_eq!(h.mine(true, 0, 200, false), None);
+        assert_eq!(h.mine(false, 0, 300, false), Some(Up::Play { on: false }), "but the person's pause is");
+    }
+
+    #[test]
+    fn host_plays_announces_accumulated_slow_playback_drift() {
+        let mut r = room();
+        hello(&mut r, "a", "Ann", 0);
+        let first = r.host_plays(media("A film"), true, 0, 0);
+        assert!(matches!(first.as_slice(), [(To::All, Down::Playback(_))]));
+        let mut f = synced(0);
+        f.playback(r.view().playback);
+        let mut told = r.view().playback;
+        let mut announced = 0;
+        for i in 1..=30i64 {
+            let now = i * 1_000;
+            let at = now - 150 * i;
+            let out = r.host_plays(media("A film"), true, at, now);
+            if let Some((_, Down::Playback(p))) = out.first() {
+                announced += 1;
+                assert!(p.what == What::Jumped, "{p:?}");
+                told = p.clone();
+                f.playback(p.clone());
+            }
+            assert_eq!(r.view().playback, told, "view shows the told timeline, not a newer anchor");
+            let (playing, place) = f.wanted(now, 0).unwrap();
+            assert!(playing);
+            assert!((place - at).abs() <= 400, "at {now} follower {place} host {at}");
+        }
+        assert!(announced >= 10, "the slow player was announced {announced} times");
+    }
+
+    #[test]
+    fn a_persons_pause_waits_for_the_hosts_answer_or_two_seconds() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.mine(true, 0, 0, false), None);
+        assert_eq!(f.mine(false, 0, 100, false), Some(Up::Play { on: false }));
+        assert_eq!(f.step(200, false, 0, false, 0), Step::Nothing, "does not fight the person");
+        assert_eq!(f.step(2_099, false, 0, false, 0), Step::Nothing);
+        let mut p = playback(true, 100, 500);
+        p.seq = 2;
+        f.playback(p);
+        assert_eq!(f.step(2_100, false, 0, false, 0), Step::Play, "follows the host's newer playback");
+
+        let mut g = synced(0);
+        g.playback(playback(true, 0, 0));
+        assert_eq!(g.mine(true, 0, 0, false), None);
+        assert_eq!(g.mine(false, 0, 100, false), Some(Up::Play { on: false }));
+        assert_eq!(g.step(2_099, false, 0, false, 0), Step::Nothing);
+        assert_eq!(g.step(2_100, false, 0, false, 0), Step::Play, "after two seconds it follows the room again");
+    }
+
+    #[test]
+    fn a_seek_holds_and_refused_puts_the_player_back_where_the_room_is() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.mine(true, 0, 0, false), None);
+        assert_eq!(f.mine(true, 50_000, 100, false), Some(Up::Jump { at_ms: 50_000 }));
+        assert_eq!(f.step(200, true, 50_000, false, 0), Step::Nothing);
+        assert_eq!(f.step(2_099, true, 50_000, false, 0), Step::Nothing);
+        f.refused();
+        assert_eq!(f.step(2_100, true, 50_000, false, 0), Step::Jump(2_100));
+
+        let mut g = synced(0);
+        g.playback(playback(true, 0, 0));
+        assert_eq!(g.mine(true, 0, 0, false), None);
+        assert_eq!(g.mine(false, 0, 100, false), Some(Up::Play { on: false }));
+        assert_eq!(g.step(200, false, 0, false, 0), Step::Nothing);
+        g.refused();
+        assert_eq!(g.step(200, false, 0, false, 0), Step::Play, "puts a refused pause back");
+
+        let mut h = synced(0);
+        h.playback(playback(true, 0, 0));
+        assert_eq!(h.mine(true, 0, 0, false), None);
+        assert_eq!(h.mine(true, 50_000, 100, false), Some(Up::Jump { at_ms: 50_000 }));
+        assert_eq!(h.step(200, true, 50_000, false, 0), Step::Nothing);
+        let mut p = playback(true, 1_000, 200);
+        p.seq = 2;
+        h.playback(p);
+        assert_eq!(h.step(300, true, 50_000, false, 0), Step::Jump(1_100), "a newer playback lets it follow again");
+    }
+
+    #[test]
+    fn mine_ignores_a_player_that_buffers_and_the_first_reading_after() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.mine(true, 0, 0, false), None);
+        assert_eq!(f.mine(true, 0, 3_000, true), None);
+        assert_eq!(f.mine(true, 0, 6_000, true), None);
+        assert_eq!(f.mine(true, 0, 6_100, false), None, "the first reading after waiting");
+        assert_eq!(f.mine(true, 100, 6_200, false), None, "then it advances from where it stood");
+    }
+
+    #[test]
+    fn mine_reports_a_person_seeking_while_the_player_buffers() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.mine(true, 0, 0, false), None);
+        assert_eq!(f.mine(true, 0, 3_000, true), None);
+        assert_eq!(f.mine(true, 60_000, 3_100, true), Some(Up::Jump { at_ms: 60_000 }));
+
+        let mut g = synced(0);
+        g.playback(playback(true, 10_000, 0));
+        assert_eq!(g.mine(true, 10_000, 0, false), None);
+        assert_eq!(g.mine(true, 10_000, 3_000, true), None);
+        assert_eq!(g.mine(true, 2_000, 3_100, true), Some(Up::Jump { at_ms: 2_000 }));
+    }
+
+    #[test]
+    fn mine_ignores_a_device_that_slept() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.mine(true, 0, 0, false), None);
+        assert_eq!(f.mine(true, 0, 20_000, false), None, "a reading more than ten seconds later is no seek");
+        assert_eq!(f.mine(true, 100, 20_100, false), None);
     }
 
     struct Remote {
@@ -992,6 +1146,7 @@ mod tests {
         skew: i64,
         follower: Follower,
         playing: bool,
+        waiting: bool,
         place: f64,
         speed: f32,
         ping_n: u64,
@@ -1031,6 +1186,7 @@ mod tests {
                 skew,
                 follower: Follower::new(),
                 playing: false,
+                waiting: false,
                 place: 0.0,
                 speed: 1.0,
                 ping_n: 0,
@@ -1064,7 +1220,7 @@ mod tests {
             if t > 0 {
                 let dt = (t - prev_t) as f64;
                 for remote in remotes.iter_mut() {
-                    if remote.playing {
+                    if remote.playing && !remote.waiting {
                         remote.place += dt * f64::from(remote.speed);
                     }
                 }
@@ -1128,8 +1284,8 @@ mod tests {
                 }
                 let remote = &mut remotes[i];
                 let now = t + remote.skew;
-                let (is_playing, at_ms) = (remote.playing, remote.place.round() as i64);
-                let step = remote.follower.step(now, is_playing, at_ms, false, 0);
+                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
+                let step = remote.follower.step(now, is_playing, at_ms, waiting, 0);
                 match step {
                     Step::Nothing => {}
                     Step::Play => {
@@ -1143,8 +1299,8 @@ mod tests {
                     Step::Jump(at) => remote.place = at as f64,
                     Step::Speed(s) => remote.speed = s,
                 }
-                let (is_playing, at_ms) = (remote.playing, remote.place.round() as i64);
-                if let Some(up) = remote.follower.mine(is_playing, at_ms, now) {
+                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
+                if let Some(up) = remote.follower.mine(is_playing, at_ms, now, waiting) {
                     let at = t + delay(remote.up_seed);
                     remote.up_seed += 1;
                     events.push(Event { at, to: i, up: Some(up), down: None });
@@ -1158,5 +1314,190 @@ mod tests {
             assert!(off <= 300, "{} is {off} ms off at {:.0}", remote.id, remote.place);
         }
         assert!(remotes.iter().all(|remote| !remote.sents.is_empty() || remote.ping_n > 0), "everyone kept measuring the clock");
+    }
+
+    fn delay_slow(seed: usize) -> i64 {
+        const DELAYS: [i64; 6] = [40, 300, 80, 260, 50, 180];
+        DELAYS[seed % DELAYS.len()]
+    }
+
+    #[test]
+    fn a_five_minute_room_with_stalls_and_a_person_stays_steady_with_few_messages() {
+        let mut r = room();
+        let mut remotes: Vec<Remote> = [("a", 4 * 3_600_000i64), ("b", -6 * 3_600_000i64)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, skew))| {
+                let out = r.take(id, Up::Hello { name: id.to_uppercase(), device: "phone".into() }, 0);
+                assert!(matches!(out.as_slice(), [(To::All, Down::View(_))]));
+                Remote {
+                    id: id.into(),
+                    skew,
+                    follower: Follower::new(),
+                    playing: false,
+                    waiting: false,
+                    place: 0.0,
+                    speed: 1.0,
+                    ping_n: 0,
+                    next_ping: 0,
+                    sents: Vec::new(),
+                    up_seed: i,
+                    down_seed: i + 2,
+                }
+            })
+            .collect();
+        let mut events: Vec<Event> = Vec::new();
+        let mut messages = 0usize;
+        let sent = |events: &mut Vec<Event>, remotes: &mut [Remote], messages: &mut usize, to: To, down: Down, t: i64| {
+            for (i, remote) in remotes.iter_mut().enumerate() {
+                let go = match &to {
+                    To::All => true,
+                    To::But(id) => &remote.id != id,
+                    To::One(id) => &remote.id == id,
+                };
+                if go {
+                    let at = t + delay_slow(remote.down_seed);
+                    remote.down_seed += 1;
+                    *messages += 1;
+                    events.push(Event { at, to: i, up: None, down: Some(down.clone()) });
+                }
+            }
+        };
+        let mut started = false;
+        let (mut paused, mut sought, mut resumed) = (false, false, false);
+        let mut prev_t = 0;
+        for t in (0..=300_000).step_by(100) {
+            remotes[0].waiting = (60_000..64_000).contains(&t) || (200_000..202_000).contains(&t);
+            remotes[1].waiting = (25_000..28_000).contains(&t);
+            if t > 0 {
+                let dt = (t - prev_t) as f64;
+                for remote in remotes.iter_mut() {
+                    if remote.playing && !remote.waiting {
+                        remote.place += dt * f64::from(remote.speed);
+                    }
+                }
+            }
+            prev_t = t;
+            events.sort_by_key(|e| e.at);
+            let mut due = Vec::new();
+            while events.first().is_some_and(|e| e.at <= t) {
+                due.push(events.remove(0));
+            }
+            for event in due {
+                let i = event.to;
+                if i >= remotes.len() {
+                    continue;
+                }
+                if let Some(up) = event.up {
+                    let from = remotes[i].id.clone();
+                    let out = r.take(&from, up, t);
+                    for (to, down) in out {
+                        sent(&mut events, &mut remotes, &mut messages, to, down, t);
+                    }
+                } else if let Some(down) = event.down {
+                    match down {
+                        Down::Playback(p) => remotes[i].follower.playback(p),
+                        Down::View(v) => remotes[i].follower.playback(v.playback),
+                        Down::Pong { n, host_ms } => {
+                            let remote = &mut remotes[i];
+                            if let Some(at) = remote.sents.iter().position(|(want, _)| *want == n) {
+                                let (_, one_sent) = remote.sents.remove(at);
+                                let got = t + remote.skew;
+                                remote.follower.pong(n, one_sent, got, host_ms);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if t == 2_000 && !started {
+                started = true;
+                let out = r.host_plays(media("A film"), true, 0, t);
+                for (to, down) in out {
+                    sent(&mut events, &mut remotes, &mut messages, to, down, t);
+                }
+            }
+            if t == 80_000 && !paused {
+                paused = true;
+                let now = t + remotes[0].skew;
+                remotes[0].playing = false;
+                let at = remotes[0].place.round() as i64;
+                let up = remotes[0].follower.mine(false, at, now, false);
+                assert!(matches!(&up, Some(Up::Play { on: false })), "{up:?}");
+                let at_net = t + delay_slow(remotes[0].up_seed);
+                remotes[0].up_seed += 1;
+                messages += 1;
+                events.push(Event { at: at_net, to: 0, up, down: None });
+            }
+            if t == 120_000 && !sought {
+                sought = true;
+                remotes[0].place = 90_000.0;
+                let now = t + remotes[0].skew;
+                let up = remotes[0].follower.mine(false, 90_000, now, false);
+                assert!(matches!(&up, Some(Up::Jump { at_ms: 90_000 })), "{up:?}");
+                let at_net = t + delay_slow(remotes[0].up_seed);
+                remotes[0].up_seed += 1;
+                messages += 1;
+                events.push(Event { at: at_net, to: 0, up, down: None });
+            }
+            if t == 160_000 && !resumed {
+                resumed = true;
+                remotes[0].playing = true;
+                let now = t + remotes[0].skew;
+                let at = remotes[0].place.round() as i64;
+                let up = remotes[0].follower.mine(true, at, now, false);
+                assert!(matches!(&up, Some(Up::Play { on: true })), "{up:?}");
+                let at_net = t + delay_slow(remotes[0].up_seed);
+                remotes[0].up_seed += 1;
+                messages += 1;
+                events.push(Event { at: at_net, to: 0, up, down: None });
+            }
+            for i in 0..remotes.len() {
+                if t >= remotes[i].next_ping {
+                    let remote = &mut remotes[i];
+                    remote.next_ping = t + 2_000;
+                    remote.ping_n += 1;
+                    let n = remote.ping_n;
+                    let one_sent = t + remote.skew;
+                    remote.sents.push((n, one_sent));
+                    let at = t + delay_slow(remote.up_seed);
+                    remote.up_seed += 1;
+                    messages += 1;
+                    events.push(Event { at, to: i, up: Some(Up::Ping { n }), down: None });
+                }
+                let remote = &mut remotes[i];
+                let now = t + remote.skew;
+                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
+                let step = remote.follower.step(now, is_playing, at_ms, waiting, 0);
+                match step {
+                    Step::Nothing => {}
+                    Step::Play => {
+                        remote.playing = true;
+                        remote.speed = 1.0;
+                    }
+                    Step::Pause => {
+                        remote.playing = false;
+                        remote.speed = 1.0;
+                    }
+                    Step::Jump(at) => remote.place = at as f64,
+                    Step::Speed(s) => remote.speed = s,
+                }
+                let (is_playing, at_ms, waiting) = (remote.playing, remote.place.round() as i64, remote.waiting);
+                if let Some(up) = remote.follower.mine(is_playing, at_ms, now, waiting) {
+                    let at = t + delay_slow(remote.up_seed);
+                    remote.up_seed += 1;
+                    messages += 1;
+                    events.push(Event { at, to: i, up: Some(up), down: None });
+                }
+            }
+        }
+        let view = r.view();
+        assert!(view.playback.playing);
+        let host_at = view.playback.at_ms + (300_000 - view.playback.host_ms);
+        for remote in &remotes {
+            let off = (remote.place.round() as i64 - host_at).abs();
+            assert!(off <= 1_500, "{} is {off} ms off at {:.0}", remote.id, remote.place);
+        }
+        assert!(messages < 1_000, "{messages} messages in five minutes is not small");
     }
 }
