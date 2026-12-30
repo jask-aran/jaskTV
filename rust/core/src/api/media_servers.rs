@@ -75,6 +75,7 @@ pub(super) struct Connection {
 thread_local! {
     static CONNECTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SETTINGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Clone for Connection {
@@ -225,8 +226,15 @@ pub(super) fn connections(link: &Link, kind: Kind) -> Vec<Connection> {
     let setting = kind.setting();
     let with_colon = format!("{setting}:");
     link.synced(|s| {
+        // Settings hold years of sync marks and other records; only the keys from this connection's name on are ours.
         s.settings
-            .iter()
+            .range(setting.to_string()..)
+            .take_while(|(key, _)| {
+                let ours = key.starts_with(setting);
+                #[cfg(test)]
+                if ours { SETTINGS_SCANNED.with(|c| c.set(c.get() + 1)); }
+                ours
+            })
             .filter_map(|(key, v)| {
                 if key != setting && !key.starts_with(&with_colon) {
                     return None;
@@ -1487,6 +1495,28 @@ mod tests {
         RESOLVES.with(|n| n.set(0));
         assert_eq!(servers.base_in(&link, &id).as_deref(), Some(c.base.as_str()));
         assert_eq!(RESOLVES.with(|n| n.get()), 1, "base resolved the same id twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connections_scan_only_their_own_setting_keys() {
+        let (link, dir) = empty_link("connections-range");
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for i in 0..300u32 {
+            rows.push((format!("a-other-{i:04}"), json!({ "kept": true })));
+        }
+        rows.push((Kind::Jellyfin.setting().into(), json!({ "base": "http://jellyfin.test", "token": "t", "user": "u", "name": "Jellyfin" })));
+        rows.push((format!("{}:key7", Kind::Plex.setting()), json!({ "base": "http://plex.test", "token": "t", "user": "u", "name": "Plex" })));
+        for i in 0..300u32 {
+            rows.push((format!("z-other-{i:04}"), json!({ "kept": true })));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        SETTINGS_SCANNED.with(|c| c.set(0));
+        assert_eq!(connections(&link, Kind::Jellyfin).len(), 1);
+        assert_eq!(connections(&link, Kind::Emby).len(), 0);
+        assert_eq!(connections(&link, Kind::Plex).len(), 1);
+        let scanned = SETTINGS_SCANNED.with(|c| c.get());
+        assert!(scanned <= 4, "looking up connections scanned {scanned} of 600 unrelated settings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
