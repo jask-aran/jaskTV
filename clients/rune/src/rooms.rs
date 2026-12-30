@@ -56,6 +56,15 @@ pub(crate) fn clear_room_clones() {
     REACTION_CLONES.with(|c| c.set(0));
 }
 
+#[cfg(test)]
+thread_local! { static HAS_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn has_keys() -> usize { HAS_KEYS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_has_keys() { HAS_KEYS.with(|c| c.set(0)); }
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -239,6 +248,21 @@ impl Anchor {
     }
 }
 
+/// What was last told to the host as this guest's `has`, kept to compare without formatting a key each poll.
+#[derive(Debug, PartialEq)]
+pub(crate) struct HasKey {
+    has: String,
+    ids: Vec<(String, String)>,
+}
+
+impl HasKey {
+    fn of(has: &str, ids: &[(String, String)]) -> Self {
+        #[cfg(test)]
+        HAS_KEYS.with(|c| c.set(c.get() + 1));
+        HasKey { has: has.to_string(), ids: ids.to_vec() }
+    }
+}
+
 /// The screen's own memory: what core last said and what the person has open or half typed.
 #[derive(Default)]
 pub(crate) struct Ui {
@@ -273,7 +297,7 @@ pub(crate) struct Ui {
     pub reaction_at: Option<f64>,
     pub reaction: Option<Reaction>,
     /// The last `has` sent for the current title, so the room is told once.
-    pub told_has: Option<String>,
+    pub told_has: Option<HasKey>,
     pub tick: f64,
     /// Pairing's code field is borrowed while the room sheet is open; the old value is put back on close.
     pub saved_pair: Option<TextEdit>,
@@ -1115,7 +1139,8 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
 fn tell_has(s: &mut State) {
     let send = ui(|u| {
         let snap = &u.snapshot;
-        if snap.role != "guest" || snap.state != "joined" || snap.view.as_ref().is_none_or(|v| v.playback.media.is_none()) { return None; }
+        if snap.role != "guest" || snap.state != "joined" { return None; }
+        let media = snap.view.as_ref().and_then(|v| v.playback.media.as_ref())?;
         let has = match situation_in(&*u, &*s) {
             Own::Own => "own",
             Own::OtherVersion(_) => "other_version",
@@ -1123,9 +1148,10 @@ fn tell_has(s: &mut State) {
             Own::HostStream => "host_stream",
             Own::Looking => "looking",
         };
-        let key = snap.view.as_ref().and_then(|v| v.playback.media.as_ref()).map(|m| format!("{has}|{:?}", m.ids));
-        if u.told_has.as_deref() == key.as_deref() { return None; }
-        u.told_has = key;
+        let ids = media.ids.as_slice();
+        if u.told_has.as_ref().is_some_and(|t| t.has.as_str() == has && t.ids.as_slice() == ids) { return None; }
+        let key = HasKey::of(has, ids);
+        u.told_has = Some(key);
         if u.made_up { return None; }
         Some(has)
     });
@@ -1895,6 +1921,30 @@ mod tests {
         newer.rev = 5;
         assert!(adopt(&mut s, newer), "a newer snapshot is a change");
         assert_eq!(snapshot(&s).rev, 5);
+    }
+
+    #[test]
+    fn a_quiet_guest_poll_does_not_rebuild_the_has_key() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let playing = s.play.as_ref().unwrap().playing();
+        let snap = Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+            view: Some(View { playback: Playback { media: Some(media.clone()), playing, at_ms: 0, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() }, ..view_of(media.clone()) }),
+            sync: Some(Sync { playing, at_ms: 0 }), ..Default::default()
+        };
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        clear_sent();
+        clear_has_keys();
+        let mut tx = Tx::default();
+        for i in 0..20 { crate::poll(&mut s, 1.0 + i as f64 * 0.01, &mut tx); }
+        assert_eq!(sent_log().iter().filter(|(p, _)| p == "/api/room/play").count(), 1, "the guest told the host once");
+        assert_eq!(has_keys(), 1, "a quiet poll rebuilt the has key");
     }
 
     #[test]
