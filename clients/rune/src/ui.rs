@@ -15,6 +15,7 @@ pub(crate) mod setup;
 mod sign_in;
 mod syncing;
 pub(crate) mod downloads;
+pub(crate) mod recordings;
 mod free;
 pub(crate) mod tv_metrics;
 mod tv;

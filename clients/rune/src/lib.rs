@@ -78,6 +78,7 @@ mod startup {
 }
 #[cfg(linked)]
 mod devices;
+mod recordings;
 
 use haptics::Feel;
 use std::cell::{Cell, RefCell};
