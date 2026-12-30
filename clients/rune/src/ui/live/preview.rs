@@ -98,12 +98,23 @@ fn preview_visible(dest_live: bool, page_shown: bool, playing: bool, minimized: 
     }
 }
 
+/// Whether nothing covers the Live page: no page, search or collection, and no panel, sheet, menu or dialog on top.
+fn page_shown(s: &State) -> bool {
+    let clear = s.open.is_empty() && !crate::ui::searching(s) && s.personal_collection.is_none() && !s.show_sign_in && !s.welcome_shown()
+        && !s.downloads_open && !s.syncing_open && !s.account_open && !s.files_open()
+        && !s.scanning_qr && !s.tv_typing() && !s.keys.list
+        && s.menu.is_none() && s.live.sheet.is_none() && s.pin_entry.is_none() && s.tv_context.is_none()
+        && !s.asking() && s.taken.is_none() && !s.show_sources_open && !s.show_season_download_open;
+    #[cfg(linked)]
+    let clear = clear && !s.devices.open && !s.devices.covers();
+    clear
+}
+
 fn shown_in(s: &State) -> bool {
     let Some(p) = &s.live.preview else { return false };
     let event = s.live.event(&p.event);
     let in_place = event.is_some_and(|e| s.live.is_open(s.live_width(), e));
-    let page_shown = s.open.is_empty() && !crate::ui::searching(s) && s.personal_collection.is_none() && !s.show_sign_in && !s.welcome_shown();
-    preview_visible(s.dest.is_live_page(), page_shown, s.play.is_some(), s.handle.is_minimized() == Some(true), &s.live.view, s.live.span, s.live.chosen.as_deref(), event.is_some(), in_place, &p.event)
+    preview_visible(s.dest.is_live_page(), page_shown(s), s.play.is_some(), s.handle.is_minimized() == Some(true), &s.live.view, s.live.span, s.live.chosen.as_deref(), event.is_some(), in_place, &p.event)
 }
 
 impl Guide {
@@ -324,6 +335,50 @@ mod tests {
         assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("g"), false, true, "g"), "the game left the feed");
         assert!(!preview_visible(true, true, false, false, &View::Sport, Span::Week, Some("g"), true, false, "g"), "no room for the panel");
         assert!(preview_visible(true, true, false, false, &View::Game("g".into()), Span::Month, None, true, false, "g"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_preview_ends_when_a_panel_or_sheet_covers_the_live_page() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (960.0, 540.0), rune::Env::new(true, 1.0));
+        let covers = if cfg!(linked) { 12 } else { 11 };
+        for cover in 0..covers {
+            rt.update(|s, _| {
+                s.dest = crate::Dest::Live;
+                s.live.view = View::Game("g".into());
+                s.live.sport.events = vec![Event { id: "g".into(), ..Default::default() }];
+                s.live.preview = Some(Preview::new("g", vec!["p|1".into()]));
+                s.open.clear(); s.personal_collection = None; s.show_sign_in = false;
+                s.downloads_open = false; s.syncing_open = false; s.account_open = false; s.menu = None;
+                s.live.sheet = None; s.pin_entry = None; s.tv_context = None; s.asks.clear(); s.ask_note = None; s.taken = None;
+                s.scanning_qr = false; s.keys.list = false; s.tv_keys = false; s.show_sources_open = false; s.show_season_download_open = false;
+                #[cfg(linked)]
+                { s.devices.open = false; }
+                match cover {
+                    0 => s.downloads_open = true,
+                    1 => s.account_open = true,
+                    2 => s.syncing_open = true,
+                    3 => s.menu = Some("sort"),
+                    4 => s.live.sheet = Some(super::streams::Sheet::on_now(Vec::new())),
+                    5 => s.pin_entry = Some(crate::ui::PinEntry { step: crate::ui::PinStep::Unlock, digits: String::new(), wrong: false }),
+                    6 => s.tv_context = Some(crate::TvContext { title: "T".into(), subtitle: String::new(), actions: Vec::new(), trigger: "g".into(), at: None }),
+                    7 => s.asks.push(crate::Ask { code: "1".into(), name: "TV".into(), choices: Vec::new(), until: 0.0 }),
+                    8 => s.taken = Some(crate::in_use::Taken::default()),
+                    9 => s.scanning_qr = true,
+                    10 => s.keys.list = true,
+                    #[cfg(linked)]
+                    11 => s.devices.open = true,
+                    _ => {}
+                }
+            });
+            assert!(!shown_in(&rt.state), "cover {cover} hides the live page");
+            let mut stopped = false;
+            rt.update(|s, tx| { stopped = s.poll_preview(tx); });
+            assert!(stopped, "the covered preview stops: {cover}");
+            assert!(rt.state.live.preview.is_none(), "and its connection is dropped: {cover}");
+        }
     }
 
     #[cfg(not(engine))]
