@@ -1971,7 +1971,7 @@ impl Link {
                 if synced.pending_positions.get(*key) == Some(*value) { synced.pending_positions.remove(*key); }
                 if !near { synced.stamps.insert(("wp".into(), key.to_string()), stamp.clone()); }
             }
-            for r in result.stale.iter().filter_map(|w| records::open(&k, w)) { Self::apply_client_record(&mut synced, r); }
+            for r in result.stale.iter().filter_map(|w| records::open(&k, w)) { Self::apply_client_record(Some(self), &mut synced, r); }
             // Not asked again: it stays here, and the title's next place is a new record.
             for r in &result.rejected {
                 eprintln!("jasktv-core: the account server refused a position: {}", r.reason);
@@ -2143,7 +2143,7 @@ impl Link {
         synced.pending = pending;
         drop(synced);
         self.save_synced();
-        if had_rec { crate::recordings::run::wake(); }
+        if had_rec { crate::recordings::run::wake(self); }
         crate::notices::look();
     }
 
@@ -2229,7 +2229,7 @@ impl Link {
     pub fn keep(self: &Arc<Self>, coll: &str, key: &str, value: Option<serde_json::Value>) {
         self.hold(&mut self.synced.lock().unwrap(), coll, key, value);
         self.save_synced();
-        if coll == "rec" { crate::recordings::run::wake(); }
+        if coll == "rec" { crate::recordings::run::wake(self); }
         crate::notices::look();
         if !self.has_account() { return; }
         let me = self.clone();
@@ -2573,7 +2573,7 @@ impl Link {
                             if accepted && !pending_other {
                                 if synced.pending.get(&at).is_some_and(|w| w.value.as_ref() == Some(value)) { synced.pending.remove(&at); }
                                 if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st" | "xp") {
-                                    if let Some(r) = records::open(&account_key, sealed) { Self::apply_client_record(&mut synced, r); }
+                                    if let Some(r) = records::open(&account_key, sealed) { Self::apply_client_record(Some(self), &mut synced, r); }
                                 } else {
                                     if synced.stamps.get(&at).is_none_or(|h| h < stamp) { synced.stamps.insert(at.clone(), stamp.clone()); }
                                     if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp" | "rec") {
@@ -2587,7 +2587,7 @@ impl Link {
                                 let at = (r.coll.clone(), r.key.clone());
                                 if synced.pending.get(&at).is_some_and(|p| p.value.as_ref() != r.value.as_ref()) { continue; }
                                 if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "xp") {
-                                    Self::apply_client_record(&mut synced, r);
+                                    Self::apply_client_record(Some(self), &mut synced, r);
                                 } else {
                                     synced.stamps.insert(at.clone(), r.stamp.clone());
                                     if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "rec") {
@@ -2732,7 +2732,7 @@ impl Link {
             // catch-up skip the record, and this device would go on serving the value it held before.
             if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st" | "xp") {
                 if let Some(r) = records::open(&k, &sealed) {
-                    Self::apply_client_record(&mut synced, r);
+                    Self::apply_client_record(Some(self), &mut synced, r);
                 }
             } else {
                 if !self.in_app() || coll != "wp" {
@@ -2761,7 +2761,7 @@ impl Link {
                 // Playlists and settings take the winning copy too: only inserting its stamp would make
                 // every later catch-up skip it (held == incoming) and strand the loser's value locally.
                 if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "xp") {
-                    Self::apply_client_record(&mut synced, r);
+                    Self::apply_client_record(Some(self), &mut synced, r);
                     continue;
                 }
                 synced
@@ -2993,12 +2993,12 @@ impl Link {
             if !self.identity().is_some_and(|(_, k)| k == *key) {
                 return;
             }
-            Self::apply_client_record(&mut synced, record);
+            Self::apply_client_record(Some(self), &mut synced, record);
             self.keep_newer(&mut synced);
         }
     }
 
-    fn apply_client_record(synced: &mut Synced, r: records::Record) {
+    fn apply_client_record(link: Option<&Link>, synced: &mut Synced, r: records::Record) {
         if r.coll == "sk" {
             // Per-field provenance outranks stamps: a fingerprint range ("fp", or legacy unmarked)
             // is never replaced by a classifier proposal ("model"), while missing fields can be
@@ -3055,7 +3055,7 @@ impl Link {
                     synced.shared.remove(&at);
                 }
             }
-            crate::recordings::run::wake();
+            if let Some(link) = link { crate::recordings::run::wake(link); }
             return;
         }
         if r.coll == "wp" {
@@ -3202,7 +3202,7 @@ impl Link {
         let rec = got.iter().any(|r| r.coll == "rec");
         for r in got {
             if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "srcpref" | "sk" | "xp") {
-                Self::apply_client_record(synced, r);
+                Self::apply_client_record(Some(self), synced, r);
                 continue;
             }
             let at = (r.coll.clone(), r.key.clone());
@@ -3241,7 +3241,7 @@ impl Link {
                 continue;
             }
         }
-        if rec { crate::recordings::run::wake(); }
+        if rec { crate::recordings::run::wake(self); }
         self.keep_newer(synced);
     }
 }
@@ -4811,9 +4811,9 @@ mod profile_tests {
         Link::apply_local(&mut s, "rec", "rule|r1", &Some(json!({ "id": "r1" })));
         assert_eq!(s.shared.get(&at), Some(&json!({ "id": "r1" })));
         // An account copy also lands in shared, and a newer one replaces it; a removal deletes it.
-        Link::apply_client_record(&mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "2".into(), value: Some(json!({ "id": "r1", "off": true })), seq: 2 });
+        Link::apply_client_record(None, &mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "2".into(), value: Some(json!({ "id": "r1", "off": true })), seq: 2 });
         assert_eq!(s.shared[&at]["off"], json!(true));
-        Link::apply_client_record(&mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "3".into(), value: None, seq: 3 });
+        Link::apply_client_record(None, &mut s, records::Record { coll: "rec".into(), key: "rule|r1".into(), stamp: "3".into(), value: None, seq: 3 });
         assert!(!s.shared.contains_key(&at));
     }
 }

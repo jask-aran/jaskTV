@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 const MIN: i64 = 60_000;
@@ -1615,6 +1615,8 @@ fn record_inputs_for(
 
 static EVENTS: OnceLock<(Mutex<Vec<Input>>, Condvar)> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The link whose records the running coordinator reads; another link's write must not wake it.
+static RUNNER_LINK: Mutex<Option<Weak<crate::link::Link>>> = Mutex::new(None);
 
 fn events() -> &'static (Mutex<Vec<Input>>, Condvar) {
     EVENTS.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
@@ -1640,9 +1642,16 @@ pub(crate) fn feed(input: Input) {
     cv.notify_all();
 }
 
-/// Wakes the runner when the recording records changed: a local write, account sync or a sign-out.
-pub(crate) fn wake() {
-    if RUNNING.load(Ordering::SeqCst) {
+/// Wakes the runner when its recording records changed: a local write, account sync or a sign-out.
+pub(crate) fn wake(link: &crate::link::Link) {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let mine = {
+        let slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().and_then(Weak::upgrade).is_some_and(|runner| std::ptr::eq(Arc::as_ptr(&runner), link))
+    };
+    if mine {
         feed(Input::Wake);
     }
 }
@@ -1676,15 +1685,23 @@ pub(crate) fn start(core: &Arc<crate::Core>) -> bool {
     if !has {
         return false;
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return true;
+    {
+        let mut slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        *slot = Some(Arc::downgrade(&core.link));
     }
     let core = core.clone();
     let spawned = std::thread::Builder::new().name("jasktv-record".into()).spawn(move || {
         run_loop(core);
+        let mut slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
         RUNNING.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {
+        let mut slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
         RUNNING.store(false, Ordering::SeqCst);
         return false;
     }
@@ -2874,9 +2891,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ROUNDS.load(Ordering::Relaxed), 1, "the runner did not start");
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other = crate::link::Link::load(other_dir.join("state.json"), "", 0, "full", vec![]);
+        other.keep("rec", "rule|other", Some(json!({ "id": "other" })));
+        drop(other);
         std::thread::sleep(Duration::from_millis(2500));
         let rested = ROUNDS.load(Ordering::Relaxed);
-        assert_eq!(rested, 1, "with a series rule and no airings the runner woke {rested} times in 2.5 s");
+        assert_eq!(rested, 1, "with a series rule and no airings, and another link writing records, the runner woke {rested} times in 2.5 s");
         core.link.keep("rec", "rule|r1", None);
         let at = std::time::Instant::now();
         while RUNNING.load(Ordering::SeqCst) && at.elapsed() < Duration::from_secs(5) {
