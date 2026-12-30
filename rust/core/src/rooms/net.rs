@@ -2178,7 +2178,7 @@ mod tests {
             k.at = Instant::now().checked_sub(KEEP_PENDING + Duration::from_secs(1)).unwrap();
         }
         assert_eq!(h.snapshot()["knocks"].as_array().unwrap().len(), 0, "an expired knock is not listed");
-        let err = h.plan_answer("ask-old", true).unwrap_err();
+        let err = h.plan_answer("ask-old", true).err().unwrap();
         assert_eq!(err.status, 404, "an expired knock cannot be answered");
         g.shutdown_for_test();
         h.shutdown_for_test();
