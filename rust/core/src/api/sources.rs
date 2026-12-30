@@ -70,6 +70,8 @@ thread_local! { static KEPT_CLONES: std::cell::Cell<usize> = const { std::cell::
 fn count_kept_clones(reset: bool) -> usize {
     KEPT_CLONES.with(|c| if reset { c.replace(0) } else { c.get() })
 }
+#[cfg(test)]
+thread_local! { static AWAY_HOMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// A title's details without asking TMDB when it came from an add-on or an import: its stored metadata first.
 fn about_title(core: &Core, titles: &ExtTitles, show: bool, tmdb: i64) -> Option<Value> {
@@ -594,34 +596,36 @@ impl Api {
             torrent_health::judge(&mut out, Some(seconds), &failed, &|r| { let (lang, tier, distance, ..) = policy.rank_row(r); (lang, tier, distance) });
         }
         // A line to home known to be too slow for the first home copy picks the first copy that fits it.
-        let away_bps = crate::away::state()
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|line| line["device"].as_str())
-            .filter_map(crate::away::bps)
-            .max();
-        let seconds = out
-            .iter()
-            .find_map(|r| r["probe"]["duration"].as_f64().filter(|d| *d > 0.0))
-            .or_else(|| {
-                titles
-                    .details(show, tmdb)
-                    .or_else(|| details_here(core, show, tmdb).then(|| details(core, show, tmdb)).flatten())
-                    .and_then(|d| d["runtime"].as_f64())
-                    .filter(|m| *m > 0.0)
-                    .map(|m| m * 60.0)
-            });
-        let mut home: Vec<usize> = out.iter().enumerate().filter(|(_, r)| r["home"] == true).map(|(i, _)| i).collect();
-        home.sort_by_key(|i| {
-            let r = &out[*i];
-            (torrent_health::place(r), policy.rank_row(r), -r["seeders"].as_i64().unwrap_or(0))
-        });
-        let home_rows: Vec<Value> = home.iter().map(|i| out[*i].clone()).collect();
-        let away_fit = crate::away::choice(&home_rows, away_bps, seconds)
-            .and_then(|n| home.get(n))
-            .and_then(|i| out[*i]["key"].as_str())
-            .map(str::to_owned);
+        // Without a measured away line nothing here runs: most requests have no slow line to decide for.
+        let away_fit = match crate::away::fastest_bps() {
+            Some(away_bps) => {
+                let seconds = out
+                    .iter()
+                    .find_map(|r| r["probe"]["duration"].as_f64().filter(|d| *d > 0.0))
+                    .or_else(|| {
+                        titles
+                            .details(show, tmdb)
+                            .or_else(|| details_here(core, show, tmdb).then(|| details(core, show, tmdb)).flatten())
+                            .and_then(|d| d["runtime"].as_f64())
+                            .filter(|m| *m > 0.0)
+                            .map(|m| m * 60.0)
+                    });
+                let mut home: Vec<usize> = out.iter().enumerate().filter(|(_, r)| r["home"] == true).map(|(i, _)| {
+                    #[cfg(test)]
+                    AWAY_HOMES.with(|c| c.set(c.get() + 1));
+                    i
+                }).collect();
+                home.sort_by_key(|i| {
+                    let r = &out[*i];
+                    (torrent_health::place(r), policy.rank_row(r), -r["seeders"].as_i64().unwrap_or(0))
+                });
+                crate::away::choice(home.iter().map(|i| &out[*i]), Some(away_bps), seconds)
+                    .and_then(|n| home.get(n))
+                    .and_then(|i| out[*i]["key"].as_str())
+                    .map(str::to_owned)
+            }
+            None => None,
+        };
         if let Some(key) = &away_fit {
             if let Some(r) = out.iter_mut().find(|r| r["key"].as_str() == Some(key.as_str())) {
                 r["reason"] = json!(AWAY_SLOW_REASON);
@@ -1393,6 +1397,9 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The away line tests share the one process-wide away state, so they run one at a time.
+    static AWAY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use sha2::{Digest, Sha256};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1785,6 +1792,7 @@ mod tests {
     /// Two home copies: a slow line takes the smaller one and says why; a fast or unknown line leaves the first.
     #[test]
     fn a_slow_line_to_home_picks_the_fitting_copy_and_sources_says_why() {
+        let _one = AWAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("away-pick");
         let core = away_core(&dir);
         *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
@@ -1811,6 +1819,26 @@ mod tests {
             assert_eq!(rows[0]["recommended"], true, "{bps:?}");
             assert!(rows[0]["reason"].is_null(), "a fast or unknown line says nothing: {bps:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sources with no measured away line never scores the home copies; one with a slow line still does.
+    #[test]
+    fn sources_with_no_away_line_does_no_slow_line_work() {
+        let _one = AWAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("away-idle");
+        let core = away_core(&dir);
+        *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
+        AWAY_HOMES.with(|c| c.set(0));
+        let (code, v) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
+        assert_eq!(code, 200);
+        assert!(v["sources"].as_array().is_some_and(|r| !r.is_empty()), "the fixture has sources");
+        assert_eq!(AWAY_HOMES.with(|c| c.get()), 0, "sources with no away line scored home copies");
+        crate::away::with_line_for_test("test-home", Some(5_000_000), || {
+            let (code, _) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
+            assert_eq!(code, 200);
+        });
+        assert!(AWAY_HOMES.with(|c| c.get()) > 0, "a measured away line still scores the home copies");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -377,23 +377,26 @@ pub(crate) fn fits(bps: u64, bytes: u64, seconds: f64) -> bool {
 }
 
 /// The first copy in order that fits a known slow line, when that isn't the first. None: leave the order alone.
-pub(crate) fn choice(rows: &[Value], bps: Option<u64>, seconds: Option<f64>) -> Option<usize> {
+pub(crate) fn choice<'a>(rows: impl IntoIterator<Item = &'a Value>, bps: Option<u64>, seconds: Option<f64>) -> Option<usize> {
     let bps = bps?;
     let seconds = seconds?;
     let size = |r: &Value| r["size"].as_u64().filter(|n| *n > 0);
-    let first = size(rows.first()?)?;
+    let mut rows = rows.into_iter();
+    let first = size(rows.next()?)?;
     if fits(bps, first, seconds) { return None; }
-    rows.iter().position(|r| size(r).is_some_and(|n| fits(bps, n, seconds)))
+    rows.position(|r| size(r).is_some_and(|n| fits(bps, n, seconds))).map(|n| n + 1)
 }
 
-/// The best sustained figure kept for `device`, while it is fresh.
-pub(crate) fn bps(device: &str) -> Option<u64> {
-    let figure = {
-        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_mut()?.rates.get_mut(device)?.clone()
-    };
-    let got = figure.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now());
-    got
+/// The best sustained figure among the lines that are open now, while it is fresh.
+pub(crate) fn fastest_bps() -> Option<u64> {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let State { lines, rates, .. } = guard.as_mut()?;
+    let now = Instant::now();
+    rates
+        .iter_mut()
+        .filter(|(device, _)| lines.get((*device).as_str()).is_some_and(|(c, _)| c.close_reason().is_none()))
+        .filter_map(|(_, f)| f.lock().unwrap_or_else(|e| e.into_inner()).bps(now))
+        .max()
 }
 
 /// Devices reached this way now: whether straight or by a relay, and how fast it has been.
