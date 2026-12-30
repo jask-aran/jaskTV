@@ -824,12 +824,13 @@ mod tests {
             let before = net::last_share();
             rt.pointer_down(x, y); rt.frame(1.0 / 60.0); rt.pointer_up(x, y); rt.frame(1.0 / 60.0);
             if locked {
-                assert_eq!(rt.state.prefs.share, chosen, "a forced Off keeps the choice");
-                assert_eq!(net::last_share(), before, "and a disabled switch sends nothing to core");
+                assert_eq!(rt.state.prefs.share, chosen, "a locked switch keeps the choice");
+                assert_eq!(net::last_share(), before, "and a locked switch sends nothing to core");
             } else {
                 let next = !chosen;
                 assert_eq!(rt.state.prefs.share, next, "an unlocked switch changes the choice");
                 assert_eq!(net::last_share(), Some(net::shares_with(next, forced)), "and sends the effective value to core");
+                assert_eq!(net::last_forced(), Some(forced), "with the override it was rendered with: {chosen} {forced:?}");
             }
         }
         FORCED_IN_ROW.with(|f| f.set(None));

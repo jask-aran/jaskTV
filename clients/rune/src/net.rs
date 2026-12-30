@@ -240,13 +240,20 @@ pub fn apply_share(chosen: bool, forced: Option<bool>) -> bool {
     jasktv_core::share(on);
     #[cfg(test)]
     LAST_SHARE.with(|last| last.set(Some(on)));
+    #[cfg(test)]
+    LAST_FORCED.with(|last| last.set(Some(forced)));
     on
 }
 
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
-thread_local! { static LAST_SHARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+thread_local! {
+    static LAST_SHARE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LAST_FORCED: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+}
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 pub(crate) fn last_share() -> Option<bool> { LAST_SHARE.with(|last| last.get()) }
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+pub(crate) fn last_forced() -> Option<Option<bool>> { LAST_FORCED.with(|last| last.get()) }
 
 /// The embedded core's data folder: `JASKTV_CORE_DIR` when non-empty (a scratch profile for the
 /// diagnostic stages; on Android also `debug.jasktv.coredir`), else %APPDATA%\jaskTV\core on
