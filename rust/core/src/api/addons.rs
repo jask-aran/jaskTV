@@ -5,8 +5,9 @@
 //!  - POST /api/addons/add {"address"}: any form of it people copy (https://, stremio://, its /configure page).
 //!  - POST /api/addons/remove {"id"}
 //!
-//! They are kept in the account's "stremioAddons" setting ([{manifestUrl, name}]), which the Android app and the
-//! server's panel read and write too. Manifest and resource answers live in memory only: address queries can hold keys.
+//! They are kept in the account's "stremioAddons" setting ([{manifestUrl, name, can}]), which the Android app and the
+//! server's panel read and write too; `can` is ours (what the manifest said the add-on offers) and they may leave it out.
+//! Manifest and resource answers live in memory only: address queries can hold keys.
 //!
 //! A stream's link can stop working after some hours, so it is never kept. Its media key says which stream it was
 //! and the add-on is asked again: `add|<add-on>|movie:<tmdb>|<pick>` or `add|<add-on>|show:<tmdb>:<s>:<e>|<pick>`. The
@@ -37,6 +38,8 @@ const KEPT_EMPTY: Duration = Duration::from_secs(60);
 const LEFT_ALONE: Duration = Duration::from_secs(20);
 /// How long a manifest or catalog answer may take: a page is waiting for it.
 const QUICK: Duration = Duration::from_secs(4);
+/// How long a quick lookup may wait for a free worker before it is given up unsent. That is no failure of the add-on.
+const QUEUED: Duration = Duration::from_secs(5);
 /// How many manifest and resource answers are kept before old ones are swept.
 const CACHED: usize = 400;
 pub(super) const ANY: &str = "any";
@@ -104,6 +107,40 @@ pub(super) struct Addon {
     base: String,
     query: String,
     manifest: String,
+    /// What its manifest said it can do, kept with the add-on in the account's list. None: not read yet, which counts as
+    /// "has streams, the rest unknown".
+    can: Option<Can>,
+}
+
+/// What an add-on can do, learnt from its manifest once and kept: a manifest that is slow or down later changes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Can {
+    pub movie_streams: bool,
+    pub series_streams: bool,
+    pub subtitles: bool,
+    pub catalog: bool,
+    pub meta: bool,
+}
+
+impl Can {
+    fn of(m: &Manifest) -> Can {
+        let has = |name: &str| m.resources.iter().any(|r| r.name() == name);
+        Can { movie_streams: declares_stream(m, false), series_streams: declares_stream(m, true), subtitles: has("subtitles"), catalog: has("catalog"), meta: has("meta") }
+    }
+    fn streams(self, show: bool) -> bool {
+        if show { self.series_streams } else { self.movie_streams }
+    }
+    /// How it is written in the account's setting: the words of what it can do.
+    fn words(self) -> Vec<&'static str> {
+        [("movie-streams", self.movie_streams), ("series-streams", self.series_streams), ("subtitles", self.subtitles), ("catalog", self.catalog), ("meta", self.meta)]
+            .into_iter().filter_map(|(w, on)| on.then_some(w)).collect()
+    }
+    /// None for anything that isn't a list of words, as an add-on saved before this was kept.
+    fn read(setting: &Value) -> Option<Can> {
+        let words = setting.as_array()?;
+        let has = |w: &str| words.iter().any(|x| x.as_str() == Some(w));
+        Some(Can { movie_streams: has("movie-streams"), series_streams: has("series-streams"), subtitles: has("subtitles"), catalog: has("catalog"), meta: has("meta") })
+    }
 }
 
 /// One entry of a manifest's `resources`: just its name, or its name with the types and id prefixes it takes.
@@ -325,49 +362,54 @@ fn address(input: &str) -> Result<String, String> {
     Ok(format!("{path}/manifest.json{}{query}", if query.is_empty() { "" } else { "?" }))
 }
 
-/// Whether `name` repeats any part of the add-on's address that can hold a key: the URL, its path, query values or user info.
+/// Words of an address that are no key: what any add-on address holds, and what a path says about itself.
+const PLAIN: [&str; 16] = ["manifest.json", "manifest", "configure", "stremio", "addon", "addons", "config", "catalog", "stream", "streams", "subtitles", "subtitle", "movie",
+    "series", "public", "stable"];
+
+/// The parts of an address that can hold a key, each 6 letters or more, in lower case and with its percent-codes undone:
+/// every path segment and the value after its `=`, every query value, the user info and its parts. Not the host's own
+/// words nor plain ones.
+fn key_parts(manifest: &str) -> Vec<String> {
+    let rest = manifest.split_once("://").map_or(manifest, |(_, r)| r);
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = before.split_once('/').unwrap_or((before, ""));
+    let (info, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let host = host.to_lowercase();
+    let own: Vec<&str> = host.split(['.', ':']).collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |part: &str| {
+        for text in [part.to_string(), crate::decode(part)] {
+            let text = text.to_lowercase();
+            if text.chars().count() >= 6 && !PLAIN.contains(&text.as_str()) && !own.contains(&text.as_str()) && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    };
+    add(path);
+    for segment in path.split(['/', '|']) {
+        add(segment);
+        if let Some((_, value)) = segment.split_once('=') {
+            add(value);
+        }
+    }
+    add(query);
+    for pair in query.split('&') {
+        add(pair.split_once('=').map_or(pair, |(_, v)| v));
+    }
+    if !info.is_empty() {
+        add(info);
+        info.split(':').for_each(&mut add);
+    }
+    out
+}
+
+/// Whether `name` repeats the add-on's address, or any part of it that can hold a key.
 fn echoes_address(name: &str, manifest: &str) -> bool {
-    let bare = manifest.split_once("://").map_or(manifest, |(_, r)| r);
-    if name.contains(bare) {
-        return true;
-    }
-    let endpoint = manifest.split_once('?').map_or(manifest, |(b, _)| b);
-    let endpoint = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
+    let (name, manifest) = (name.to_lowercase(), manifest.to_lowercase());
+    let bare = manifest.split_once("://").map_or(manifest.as_str(), |(_, r)| r);
+    let endpoint = bare.split_once('?').map_or(bare, |(b, _)| b);
     let base = endpoint.trim_end_matches("/manifest.json");
-    if !base.is_empty() && name.contains(base) {
-        return true;
-    }
-    if let Some((_, path)) = endpoint.split_once('/') {
-        let path = path.trim_end_matches("/manifest.json");
-        if path != "manifest.json" && path.len() >= 4 && name.contains(path) {
-            return true;
-        }
-    }
-    if let Some((_, query)) = manifest.split_once('?') {
-        if !query.is_empty() && name.contains(query) {
-            return true;
-        }
-        for pair in query.split('&') {
-            let value = pair.split_once('=').map_or(pair, |(_, v)| v);
-            let decoded = crate::decode(value);
-            for part in [value, decoded.as_str()] {
-                if part.len() >= 3 && name.contains(part) {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some((info, _)) = manifest.split("://").nth(1).and_then(|r| r.split('/').next()).and_then(|a| a.rsplit_once('@')) {
-        if !info.is_empty() && name.contains(info) {
-            return true;
-        }
-        for part in info.split(':') {
-            if part.len() >= 3 && name.contains(part) {
-                return true;
-            }
-        }
-    }
-    false
+    name.contains(bare) || (!base.is_empty() && name.contains(base)) || key_parts(&manifest).iter().any(|part| name.contains(part.as_str()))
 }
 
 /// A manifest's own name, unless it repeats the address or a key in it.
@@ -383,7 +425,7 @@ fn safe_name(name: &str, manifest: &str) -> String {
 impl Addon {
     fn new(manifest: &str, name: &str) -> Option<Addon> {
         let (base, query) = manifest.split_once("/manifest.json")?;
-        Some(Addon { id: short(manifest), name: safe_name(name, manifest), base: base.into(), query: query.into(), manifest: manifest.into() })
+        Some(Addon { id: short(manifest), name: safe_name(name, manifest), base: base.into(), query: query.into(), manifest: manifest.into(), can: None })
     }
     fn host(&self) -> &str {
         self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("")
@@ -398,7 +440,7 @@ fn list(core: &Core) -> Vec<Addon> {
 fn every(core: &Core, show: bool, tmdb: i64) -> Vec<Addon> {
     let mut all = list(core);
     if !show && crate::free::film(tmdb).is_some() && core.link.synced(crate::free::on) {
-        all.push(Addon { id: crate::free::ADDON.into(), name: "Free to watch".into(), base: String::new(), query: String::new(), manifest: String::new() });
+        all.push(Addon { id: crate::free::ADDON.into(), name: "Free to watch".into(), base: String::new(), query: String::new(), manifest: String::new(), can: None });
     }
     all
 }
@@ -421,13 +463,20 @@ fn read_list(setting: &Value) -> Vec<Addon> {
     setting.as_array().into_iter().flatten().filter_map(|a| {
         // The Android app kept what was pasted.
         let manifest = address(a["manifestUrl"].as_str()?).ok()?;
-        Addon::new(&manifest, a["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Add-on"))
+        Addon::new(&manifest, a["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Add-on")).map(|addon| Addon { can: Can::read(&a["can"]), ..addon })
     }).collect()
 }
 
-/// The account setting's shape, which the Android app and the server's panel read and write too.
+/// The account setting's shape, which the Android app and the server's panel read and write too. `can` is ours: they
+/// leave it out when they write the list, and it is read again from the add-on's manifest.
 fn setting_rows(addons: &[Addon]) -> Value {
-    json!(addons.iter().map(|a| json!({ "manifestUrl": a.manifest, "name": a.name })).collect::<Vec<_>>())
+    json!(addons.iter().map(|a| {
+        let mut row = json!({ "manifestUrl": a.manifest, "name": a.name });
+        if let Some(can) = a.can {
+            row["can"] = json!(can.words());
+        }
+        row
+    }).collect::<Vec<_>>())
 }
 
 /// The answer at one address, read the same way for streams, manifests and resources.
@@ -475,16 +524,41 @@ fn workers() -> &'static Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send +
     })
 }
 
-/// Runs `job` on a bounded worker and waits only until `deadline`; what is still blocked is left behind.
-fn bounded<T: Send + 'static>(deadline: Instant, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    if deadline <= Instant::now() {
-        return None;
+/// How a bounded job ended.
+enum Bounded<T> {
+    Done(T),
+    /// It started and didn't finish in its time.
+    Late,
+    /// No worker was free in time: it never started, so it says nothing of what it was to ask.
+    Unsent,
+}
+
+/// Runs `job` on a bounded worker. It waits for a free worker until `queue`, and once the job has started for `run`: its
+/// deadline, which the job is given, starts then and not before. What is still blocked afterwards is left behind, and a job
+/// given up before it started is never run.
+fn bounded<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(Instant) -> T + Send + 'static) -> Bounded<T> {
+    enum Msg<T> {
+        Began,
+        Done(T),
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    if workers().lock().unwrap().send(Box::new(move || { let _ = tx.send(job()); })).is_err() {
-        return None;
+    let given_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let off = given_up.clone();
+    let sent = workers().lock().unwrap().send(Box::new(move || {
+        if off.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let _ = tx.send(Msg::Began);
+        let _ = tx.send(Msg::Done(job(Instant::now() + run)));
+    }));
+    if sent.is_err() || !matches!(rx.recv_timeout(queue.saturating_duration_since(Instant::now())), Ok(Msg::Began)) {
+        given_up.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Bounded::Unsent;
     }
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+    match rx.recv_timeout(run) {
+        Ok(Msg::Done(got)) => Bounded::Done(got),
+        _ => Bounded::Late,
+    }
 }
 
 /// One quick lookup inside the time left: a redirect gets only what remains, and a 404 stays distinct from a bad 200.
@@ -518,16 +592,15 @@ fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String>
     Err("it didn’t answer".into())
 }
 
-/// A manifest or catalog answer, with the short wall-clock time a page can wait for it.
-fn ask_quick(url: &str, wait: Duration) -> Result<Option<Value>, String> {
-    let deadline = Instant::now() + wait;
+/// A manifest or catalog answer, with the short time a page can wait for it, counted from when its request starts. None:
+/// no worker was free, so it wasn't asked.
+fn ask_quick(url: &str, wait: Duration, queued: Duration) -> Option<Result<Option<Value>, String>> {
     let url = url.to_string();
-    bounded(deadline, move || {
-        if Instant::now() >= deadline {
-            return Err("it didn’t answer".into());
-        }
-        quick_answer(&url, deadline)
-    }).unwrap_or_else(|| Err("it didn’t answer".into()))
+    match bounded(Instant::now() + queued, wait, move |deadline| quick_answer(&url, deadline)) {
+        Bounded::Done(got) => Some(got),
+        Bounded::Late => Some(Err("it didn’t answer".into())),
+        Bounded::Unsent => None,
+    }
 }
 
 /// The strings of one array field, trimmed and without the empty ones.
@@ -586,11 +659,6 @@ fn parse_manifest(manifest: &Value) -> Result<Manifest, String> {
         types: texts(&manifest["types"]),
         prefixes: texts(&manifest["idPrefixes"]),
     })
-}
-
-/// The name of the add-on a manifest describes, when it is one that has something to use.
-fn named(manifest: &Value) -> Result<String, String> {
-    parse_manifest(manifest).map(|m| m.name)
 }
 
 /// Where a resource of one type and id is asked for, with its extra arguments as the path segment Stremio uses.
@@ -656,9 +724,13 @@ fn flight(flights: &Flights, url: &str) -> Arc<Mutex<()>> {
     slot
 }
 
-/// One cached answer, asked for again only when its time is up. A 404 is empty, not a failure; the cache is in RAM.
+/// What is said of a lookup that wasn't sent: it is not kept, so the next one asks.
+const BUSY: &str = "too many lookups were waiting";
+
+/// One cached answer, asked for again only when its time is up. A 404 is empty, not a failure; the cache is in RAM. `fetch`
+/// gives None when nothing was asked: that is not the add-on's failure and isn't kept.
 fn cached(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flights: &Flights, url: &str,
-    fetch: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    fetch: impl FnOnce() -> Option<Result<Value, String>>) -> Result<Value, String> {
     let slot = flight(flights, url);
     let _one = slot.lock().unwrap();
     {
@@ -679,7 +751,7 @@ fn cached(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flig
             }
         }
     }
-    let got = fetch();
+    let Some(got) = fetch() else { return Err(BUSY.into()) };
     cache.lock().unwrap().insert(url.to_string(), (Instant::now(), got.clone()));
     got
 }
@@ -982,8 +1054,11 @@ pub(super) struct Addons {
     inflight: Flights,
     /// One change to the add-on setting at a time: the list is read after the fetch, then edited and written.
     editing: Mutex<()>,
-    /// How long a quick answer may take.
+    /// What each add-on's manifest last said it can do, by id: newer than what the saved list has, and written into it.
+    learnt: Mutex<HashMap<String, Can>>,
+    /// How long a quick answer may take once its request starts, and how long it may wait for a worker first.
     wait: Duration,
+    queued: Duration,
     file: Option<PathBuf>,
 }
 
@@ -997,7 +1072,9 @@ impl Default for Addons {
             resources: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             editing: Mutex::new(()),
+            learnt: Mutex::new(HashMap::new()),
             wait: QUICK,
+            queued: QUEUED,
             file: None,
         }
     }
@@ -1016,17 +1093,23 @@ pub(super) struct Found {
 impl Addons {
     /// The manifest at an address, validated before it is cached: an empty `{}` is a failure for 20 seconds, not ten minutes.
     fn manifest_answer(&self, url: &str) -> Result<Value, String> {
-        let wait = self.wait;
-        cached(&self.manifests, &self.inflight, url, || ask_quick(url, wait).and_then(|answer| match answer {
+        let (wait, queued) = (self.wait, self.queued);
+        cached(&self.manifests, &self.inflight, url, || ask_quick(url, wait, queued).map(|got| got.and_then(|answer| match answer {
             None => Ok(Value::Null),
             Some(v) => parse_manifest(&v).map(|_| v),
-        }))
+        })))
     }
 
-    /// What an add-on's manifest says it offers, with a name that can't repeat its address.
+    /// What an add-on's manifest says it offers, with names that can't repeat its address. What it says it can do is kept.
     pub(super) fn manifest_json(&self, a: &Addon) -> Result<Manifest, String> {
         self.manifest_answer(&a.manifest).and_then(|v| parse_manifest(&v)).map(|mut m| {
             m.name = safe_name(&m.name, &a.manifest);
+            for c in &mut m.catalogs {
+                if echoes_address(&c.name, &a.manifest) {
+                    c.name = "List".into();
+                }
+            }
+            self.learnt.lock().unwrap().insert(a.id.clone(), Can::of(&m));
             m
         })
     }
@@ -1038,16 +1121,41 @@ impl Addons {
 
     fn resource_at(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
         let url = resource_url(a, res, kind, id, extra);
-        let wait = self.wait;
-        cached(&self.resources, &self.inflight, &url, || ask_quick(&url, wait).and_then(|answer| match answer {
+        let (wait, queued) = (self.wait, self.queued);
+        cached(&self.resources, &self.inflight, &url, || ask_quick(&url, wait, queued).map(|got| got.and_then(|answer| match answer {
             None => Ok(Value::Null),
             Some(v) => valid_resource(res, &v).map(|_| v),
-        }))
+        })))
+    }
+
+    /// What an add-on can do as far as is known: the last manifest read, else what the saved list says.
+    fn can(&self, a: &Addon) -> Option<Can> {
+        self.learnt.lock().unwrap().get(&a.id).copied().or(a.can)
+    }
+
+    /// Writes what manifests have said into the account's list, beside each name, where it differs. The list is read again
+    /// under the lock: a change made meanwhile is kept.
+    fn remember(&self, core: &Core) {
+        let learnt = self.learnt.lock().unwrap().clone();
+        let _one = self.editing.lock().unwrap();
+        let mut addons = list(core);
+        let mut changed = false;
+        for a in &mut addons {
+            if let Some(can) = learnt.get(&a.id).filter(|c| a.can != Some(**c)) {
+                a.can = Some(*can);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = core.link.put_and_share("st", SETTING, setting_rows(&addons), |r| core.lan.share(r));
+        }
     }
 
     /// Every installed add-on whose manifest can be read, in the order they were added.
     pub(super) fn manifests(&self, core: &Core) -> Vec<(Addon, Manifest)> {
-        self.manifests_of(list(core))
+        let all = self.manifests_of(list(core));
+        self.remember(core);
+        all
     }
 
     fn manifests_of(&self, addons: Vec<Addon>) -> Vec<(Addon, Manifest)> {
@@ -1072,9 +1180,11 @@ impl Addons {
         match action {
             "add" => {
                 let manifest = address(v["address"].as_str().unwrap_or(""))?;
-                let answer = self.manifest_answer(&manifest).map_err(|e| format!("Couldn’t add that add-on: {e}."))?;
-                let addon = Addon::new(&manifest, &named(&answer)?).ok_or("That address can’t be used.")?;
-                Ok(Edit::Add(addon))
+                // What it says of itself is a sentence already; what went wrong on the way is not.
+                let answer = self.manifest_answer(&manifest).map_err(|e| if e.ends_with('.') { e } else { format!("Couldn’t add that add-on: {e}.") })?;
+                let m = parse_manifest(&answer)?;
+                let addon = Addon::new(&manifest, &m.name).ok_or("That address can’t be used.")?;
+                Ok(Edit::Add(Addon { can: Some(Can::of(&m)), ..addon }))
             }
             "remove" => Ok(Edit::Remove(v["id"].as_str().unwrap_or("").to_string())),
             _ => Err("unknown action".into()),
@@ -1149,67 +1259,42 @@ impl Addons {
         !list(core).is_empty()
     }
 
-    /// Whether a title may have something from one, the free films included. Only cached manifests are read here.
+    /// Whether a title may have something from one, the free films included. Only what is known of each add-on is read.
     pub(super) fn may_have(&self, core: &Core, show: bool, tmdb: i64) -> bool {
-        every(core, show, tmdb).into_iter().any(|a| a.id == crate::free::ADDON || self.stream_ready(&a, show) != Some(false))
+        every(core, show, tmdb).into_iter().any(|a| self.stream_ready(&a, show) != Some(false))
     }
 
-    /// Whether a cached manifest declares streams of this kind; None before it has been fetched.
+    /// Whether an add-on is known to serve streams of this kind; None while its manifest hasn't been read, which asks it.
     fn stream_ready(&self, a: &Addon, show: bool) -> Option<bool> {
         if a.id == crate::free::ADDON {
             return Some(true);
         }
-        if let Some((at, got)) = self.manifests.lock().unwrap().get(&a.manifest) {
-            if at.elapsed() < lasts(got) {
-                return Some(match got {
-                    Ok(v) if !v.is_null() => parse_manifest(v).map_or(false, |m| declares_stream(&m, show)),
-                    _ => false,
-                });
-            }
-        }
-        // A stream answer already kept here proves it serves streams even before its manifest is read.
-        let prefix = format!("{}|", a.id);
-        let kept = self.kept.lock().unwrap();
-        kept.iter().any(|(key, (at, got))| key.starts_with(&prefix) && matches!(got, Some(Some(_))) && at.elapsed() < KEPT).then_some(true)
+        self.can(a).map(|can| can.streams(show))
     }
 
     fn has_streams(&self, core: &Core, show: bool) -> bool {
         list(core).into_iter().any(|a| self.stream_ready(&a, show) != Some(false))
     }
 
-    /// Those allowed to be asked for streams. Page checks read cached manifests; only `ask` resolves a missing one.
-    fn stream_addons(&self, addons: Vec<Addon>, show: bool, ask: bool) -> (Vec<Addon>, Vec<String>) {
-        let ready: Vec<Option<bool>> = addons.iter().map(|a| self.stream_ready(a, show)).collect();
-        if !ask {
-            return (addons.into_iter().zip(ready).filter_map(|(a, r)| (r != Some(false)).then_some(a)).collect(), Vec::new());
-        }
-        let unknown: Vec<usize> = ready.iter().enumerate().filter_map(|(i, r)| r.is_none().then_some(i)).collect();
-        let fetched = each_in_parallel(&unknown, |&i| self.manifest_json(&addons[i]));
-        let (mut out, mut silent, mut fetched) = (Vec::new(), Vec::new(), fetched.into_iter());
-        for (a, r) in addons.into_iter().zip(ready) {
-            let yes = match r {
-                Some(v) => v,
-                None => match fetched.next().unwrap_or_else(|| Err(String::new())) {
-                    Ok(m) => declares_stream(&m, show),
-                    Err(why) => {
-                        if !why.is_empty() {
-                            eprintln!("api: add-on {}: {why}", a.id);
-                        }
-                        silent.push(a.name.clone());
-                        false
-                    }
-                },
-            };
-            if yes {
-                out.push(a);
+    /// Those allowed to be asked for streams: all but the ones known to have none. With `ask`, a manifest not read yet is
+    /// read first; if that fails or is slow the add-on is asked all the same, as it was before there were manifests.
+    fn stream_addons(&self, addons: Vec<Addon>, show: bool, ask: bool) -> Vec<Addon> {
+        if ask {
+            let unknown: Vec<&Addon> = addons.iter().filter(|a| self.stream_ready(a, show).is_none()).collect();
+            for (a, got) in unknown.iter().zip(each_in_parallel(&unknown, |a| self.manifest_json(a))) {
+                if let Err(why) = got {
+                    eprintln!("api: add-on {}: {why}", a.id);
+                }
             }
         }
-        (out, silent)
+        addons.into_iter().filter(|a| self.stream_ready(a, show) != Some(false)).collect()
     }
 
     /// The streams of a film or an episode. `ask`: also from add-ons whose answer isn't kept, all at once.
     pub(super) fn find(&self, core: &Core, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool) -> Found {
-        self.find_in(every(core, show, tmdb), show, tmdb, at, ask, || details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from)))
+        let found = self.find_in(every(core, show, tmdb), show, tmdb, at, ask, || details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from)));
+        self.remember(core);
+        found
     }
 
     fn find_in(&self, addons: Vec<Addon>, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool, imdb: impl FnOnce() -> Option<String>) -> Found {
@@ -1219,8 +1304,7 @@ impl Addons {
         if addons.is_empty() || (show && at.is_none()) {
             return found;
         }
-        let (addons, silent) = self.stream_addons(addons, show, ask);
-        found.silent.extend(silent);
+        let addons = self.stream_addons(addons, show, ask);
         if addons.is_empty() {
             return found;
         }
@@ -1286,7 +1370,9 @@ impl Addons {
         // The address behind the add-on's own may be only for whoever asked, so another device gets the add-on's.
         let here = core.link.in_app();
         let imdb = || details(core, title.show, title.tmdb).and_then(|d| d["imdb"].as_str().map(String::from));
-        self.open(every(core, title.show, title.tmdb), &title, largest(core, title.show), here, &imdb, &look)
+        let opened = self.open(every(core, title.show, title.tmdb), &title, largest(core, title.show), here, &imdb, &look);
+        self.remember(core);
+        opened
     }
 
     /// `look`: how a link is looked at; a test has its own.
@@ -1535,9 +1621,6 @@ pub(super) fn episodes_here(core: &Core, tmdb: i64) -> bool {
 }
 
 pub(super) fn episodes(core: &Core, tmdb: i64, positions: &serde_json::Map<String, Value>, follow: Option<&Key>, policy: SourcePolicy) -> Vec<Value> {
-    if !core.api.addons.has_streams(core, true) {
-        return vec![];
-    }
     let Some(show) = super::tmdb(core, &format!("tv/{tmdb}"), SHOW_QUERY) else { return vec![] };
     let (seasons, asks) = season_asks(&show);
     let answers: Vec<Value> = std::thread::scope(|scope| {
@@ -1546,7 +1629,13 @@ pub(super) fn episodes(core: &Core, tmdb: i64, positions: &serde_json::Map<Strin
     });
     let today = time::OffsetDateTime::from_unix_timestamp(now_ms() / 1000).map(|t| t.date().to_string()).unwrap_or_default();
     let lists: Vec<(i64, &Value)> = seasons.iter().filter_map(|n| Some((*n, answers.iter().find_map(|a| a.get(format!("season/{n}")))?))).collect();
-    list_episodes(tmdb, &lists, &positions_of(positions, true, tmdb), follow, policy, &today)
+    let rows = list_episodes(tmdb, &lists, &positions_of(positions, true, tmdb), follow, policy, &today);
+    only_torrents_unless(rows, core.api.addons.has_streams(core, true))
+}
+
+/// The rows a torrent plays from need no add-on; the others only make sense where one may have streams.
+fn only_torrents_unless(rows: Vec<Value>, streams: bool) -> Vec<Value> {
+    if streams { rows } else { rows.into_iter().filter(|e| e["origin"] == "torrent").collect() }
 }
 
 fn list_episodes(tmdb: i64, seasons: &[(i64, &Value)], known: &HashMap<Option<(i64, i64)>, (Key, Value)>, follow: Option<&Key>, policy: SourcePolicy, today: &str) -> Vec<Value> {

@@ -4,6 +4,11 @@ fn key(text: &str) -> Key {
     Key::parse(text).expect(text)
 }
 
+/// The name of the add-on a manifest describes, when it is one that has something to use.
+fn named(manifest: &Value) -> Result<String, String> {
+    parse_manifest(manifest).map(|m| m.name)
+}
+
 #[test]
 fn an_address_is_read_however_it_was_copied() {
     let want = "https://a.example/keys=1|x/manifest.json";
@@ -309,17 +314,21 @@ fn fake(status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
 #[test]
 fn addons_are_asked_once_and_a_broken_one_hides_nothing() {
     let (good, asked) = fake(200);
-    let (broken, _) = fake(500);
-    let (none, _) = fake(404);
+    let (broken, broken_asked) = fake(500);
+    let (none, none_asked) = fake(404);
     let all = || [(&good, "Good"), (&broken, "Broken"), (&none, "None")].iter().map(|(b, n)| Addon::new(&format!("{b}/k/manifest.json?t=1"), n).unwrap()).collect::<Vec<_>>();
     let addons = Addons::default();
     let find = |ask: bool| addons.find_in(all(), true, 7, Some((1, 2)), ask, || Some("tt77".into()));
     let before = find(false);
     assert!(!before.whole && before.streams.is_empty(), "nothing is asked unless wanted");
     let found = find(true);
-    assert_eq!(found.streams.iter().map(|(a, s)| (a.name.as_str(), s.len())).collect::<Vec<_>>(), [("Good", 4)]);
-    assert_eq!(found.silent, ["Broken", "None"]);
-    assert_eq!(*asked.lock().unwrap(), ["/k/manifest.json?t=1", "/k/stream/series/tt77:1:2.json?t=1"]);
+    // A manifest that is down or missing doesn't stop an add-on being asked: only its streams' own answer says if it is silent.
+    assert_eq!(found.streams.iter().map(|(a, s)| (a.name.as_str(), s.len())).collect::<Vec<_>>(), [("Good", 4), ("None", 0)]);
+    assert_eq!(found.silent, ["Broken"]);
+    let both = ["/k/manifest.json?t=1", "/k/stream/series/tt77:1:2.json?t=1"];
+    assert_eq!(*asked.lock().unwrap(), both);
+    assert_eq!(*broken_asked.lock().unwrap(), both, "its streams were asked for though its manifest failed");
+    assert_eq!(*none_asked.lock().unwrap(), both);
     assert_eq!(find(true).streams[0].1[0].url.as_deref(), Some("https://d.example/n2/1"), "its answer is kept");
     assert_eq!(asked.lock().unwrap().len(), 2);
     assert!(addons.find_in(all(), false, 7, None, true, || None).streams.is_empty(), "without an IMDb id there is nothing to ask");
@@ -488,24 +497,26 @@ fn adding_and_removing_addons_keeps_the_old_setting_shape() {
     act(&mut list, "add", json!({ "address": format!("{base}/one/configure?k=1") })).unwrap();
     act(&mut list, "add", json!({ "address": format!("{base}/two/manifest.json") })).unwrap();
     let err = act(&mut list, "add", json!({ "address": format!("{base}/none/manifest.json") })).unwrap_err();
-    assert!(err.contains("nothing in it to use"), "{err}");
+    assert_eq!(err, "This add-on has no lists, pages, subtitles or streams, so there’s nothing in it to use.", "one sentence, as it is");
     assert_eq!(list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
     act(&mut list, "add", json!({ "address": format!("{base}/two/manifest.json") })).unwrap();
     assert_eq!(list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"], "adding the same add-on replaces it");
     let rows = setting_rows(&list);
     assert_eq!(rows, json!([
-        { "manifestUrl": format!("{base}/one/manifest.json?k=1"), "name": "One" },
-        { "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two" }
+        { "manifestUrl": format!("{base}/one/manifest.json?k=1"), "name": "One", "can": ["catalog"] },
+        { "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two", "can": ["subtitles"] }
     ]));
     for row in rows.as_array().unwrap() {
         let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["manifestUrl", "name"], "only the old fields");
+        assert_eq!(keys, ["can", "manifestUrl", "name"], "the old fields and ours");
     }
     let again = read_list(&rows);
-    assert_eq!(again.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), "the old shape reads back");
+    assert_eq!(again, list, "it reads back whole, what each can do too");
+    let old: Vec<Value> = rows.as_array().unwrap().iter().map(|r| json!({ "manifestUrl": r["manifestUrl"], "name": r["name"] })).collect();
+    assert!(read_list(&json!(old)).iter().all(|a| a.can.is_none()), "a list written by another app has no `can`: unknown until read");
     act(&mut list, "remove", json!({ "id": again[0].id.as_str() })).unwrap();
-    assert_eq!(setting_rows(&list), json!([{ "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two" }]));
+    assert_eq!(setting_rows(&list), json!([{ "manifestUrl": format!("{base}/two/manifest.json"), "name": "Two", "can": ["subtitles"] }]));
     let asked = asked.lock().unwrap();
     assert_eq!(asked.iter().filter(|p| p.as_str() == "/one/manifest.json?k=1").count(), 1);
     assert_eq!(asked.iter().filter(|p| p.as_str() == "/two/manifest.json").count(), 1, "the cached manifest answers a re-add");
@@ -572,6 +583,7 @@ fn an_addons_name_never_repeats_its_address_or_key() {
     assert_eq!(list.iter().find(|a| a.id == short(&format!("{base}/key/manifest.json?key=secret123"))).unwrap().name, "Add-on");
     let err = addons.apply(&mut list, "add", &json!({ "address": format!("{base}/reject/manifest.json?key=secret456") })).unwrap_err();
     assert!(err.contains("nothing in it to use") && !err.contains("secret456") && !err.contains(&base), "{err}");
+    assert!(!err.contains("..") && !err.contains(": This"), "one sentence: {err}");
     let why = named(&json!({ "id": "x", "name": "secret456 at an address", "resources": [] })).unwrap_err();
     assert!(!why.contains("secret456"), "{why}");
 }
@@ -608,10 +620,10 @@ fn a_malformed_answer_is_a_failure_that_expires_and_retries() {
     let key = format!("{base}/r/catalog/movie/top.json");
     assert!(addons.resource_at(&r, "catalog", "movie", "top", &[]).is_err());
     assert!(addons.resource_at(&r, "catalog", "movie", "top", &[]).is_err());
-    assert_eq!(count(&key), 1, "a malformed envelope is cached as a failure");
+    assert_eq!(count("/r/catalog/movie/top.json"), 1, "a malformed envelope is cached as a failure");
     age_cache(&addons.resources, &key);
     assert_eq!(addons.resource_at(&r, "catalog", "movie", "top", &[]).unwrap(), json!({ "metas": [] }));
-    assert_eq!(count(&key), 2);
+    assert_eq!(count("/r/catalog/movie/top.json"), 2);
     assert!(addons.resource_at(&r, "catalog", "movie", "null", &[]).is_err(), "HTTP 200 null is malformed");
     assert_eq!(addons.resource_at(&r, "catalog", "movie", "gone", &[]), Ok::<Value, String>(Value::Null), "a 404 stays empty");
 }
@@ -797,14 +809,94 @@ fn only_addons_declaring_streams_are_asked_for_them() {
 }
 
 #[test]
-fn a_quick_lookup_that_blocks_is_left_behind_at_the_deadline() {
-    let started = Instant::now();
-    let got = bounded(Instant::now() + Duration::from_millis(60), || {
+fn a_quick_lookup_that_blocks_is_left_behind_at_its_deadline() {
+    let began = Arc::new(Mutex::new(None));
+    let mark = began.clone();
+    let got = bounded(Instant::now() + Duration::from_secs(3), Duration::from_millis(60), move |_| {
+        *mark.lock().unwrap() = Some(Instant::now());
         std::thread::sleep(Duration::from_millis(250));
         7
     });
-    assert_eq!(got, None, "a blocked name lookup or connection does not hold the caller");
-    assert!(started.elapsed() < Duration::from_millis(220), "it returned near its deadline: {:?}", started.elapsed());
+    assert!(matches!(got, Bounded::Late), "a blocked name lookup or connection does not hold the caller");
+    let began = began.lock().unwrap().expect("it started");
+    assert!(began.elapsed() < Duration::from_millis(220), "it returned near its deadline, counted from its start: {:?}", began.elapsed());
+}
+
+/// Takes every worker of the pool until `release` and says when each has one.
+fn hold_workers() -> Arc<(Mutex<bool>, std::sync::Condvar)> {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (began, heard) = std::sync::mpsc::channel();
+    for _ in 0..WORKERS {
+        let (gate, began) = (gate.clone(), began.clone());
+        workers().lock().unwrap().send(Box::new(move || {
+            let _ = began.send(());
+            let (open, change) = &*gate;
+            let _ = change.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(3), |open| !*open).unwrap();
+        })).unwrap();
+    }
+    for _ in 0..WORKERS {
+        heard.recv_timeout(Duration::from_secs(5)).expect("every worker was taken");
+    }
+    gate
+}
+
+fn release(gate: &(Mutex<bool>, std::sync::Condvar)) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
+
+#[test]
+fn a_lookup_that_found_no_worker_is_never_run() {
+    let gate = hold_workers();
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    let got = bounded(Instant::now() + Duration::from_millis(50), Duration::from_secs(1), move |_| flag.store(true, std::sync::atomic::Ordering::Relaxed));
+    assert!(matches!(got, Bounded::Unsent));
+    release(&gate);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!ran.load(std::sync::atomic::Ordering::Relaxed), "nobody waits for it, so it doesn’t go and ask");
+}
+
+#[test]
+fn a_wait_for_a_worker_is_no_failure_of_the_addon() {
+    let (base, asked) = serve(|url| match url {
+        "/q/manifest.json" => (200, json!({ "id": "q", "name": "Q", "resources": ["catalog"] }).to_string()),
+        _ => (200, json!({ "metas": [] }).to_string()),
+    });
+    let addons = Addons { queued: Duration::from_millis(100), ..Default::default() };
+    let at = format!("{base}/q/manifest.json");
+    let a = Addon::new(&at, "Q").unwrap();
+    let gate = hold_workers();
+    assert_eq!(addons.manifest_json(&a).unwrap_err(), BUSY);
+    assert_eq!(addons.resource_at(&a, "catalog", "movie", "top", &[]).unwrap_err(), BUSY);
+    let err = addons.apply(&mut Vec::new(), "add", &json!({ "address": at.as_str() })).unwrap_err();
+    assert_eq!(err, "Couldn’t add that add-on: too many lookups were waiting.");
+    assert!(asked.lock().unwrap().is_empty(), "nothing was sent");
+    release(&gate);
+    assert_eq!(addons.manifest_json(&a).unwrap().name, "Q", "not kept as its failure: the next ask goes through");
+    assert_eq!(addons.resource_at(&a, "catalog", "movie", "top", &[]), Ok(json!({ "metas": [] })));
+    assert_eq!(asked.lock().unwrap().len(), 2, "each asked once, only now");
+}
+
+#[test]
+fn a_deadline_starts_when_its_request_starts() {
+    let (base, _) = serve(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        (200, json!({ "metas": [] }).to_string())
+    });
+    let addons = Addons { wait: Duration::from_millis(350), queued: Duration::from_secs(3), ..Default::default() };
+    let a = Addon::new(&format!("{base}/s/manifest.json"), "S").unwrap();
+    let gate = hold_workers();
+    let opener = std::thread::spawn({
+        let gate = gate.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(250));
+            release(&gate);
+        }
+    });
+    // 250 ms in the queue and 200 ms to answer: more than the 350 ms in all, less than that for the request itself.
+    assert_eq!(addons.resource_at(&a, "catalog", "movie", "top", &[]), Ok(json!({ "metas": [] })));
+    opener.join().unwrap();
 }
 
 #[test]
@@ -844,4 +936,143 @@ fn a_redirect_gets_only_the_time_left() {
     assert_eq!(err.as_str(), "it didn’t answer");
     assert!(started.elapsed() < Duration::from_millis(500), "redirect kept the one deadline: {:?}", started.elapsed());
     assert!(asked.lock().unwrap().iter().any(|u| u.as_str() == "/a/catalog/movie/late.json"), "the redirect was followed");
+}
+
+#[test]
+fn a_key_anywhere_in_an_address_is_kept_out_of_what_the_addon_says() {
+    let caught = |manifest: &str, name: &str| safe_name(name, manifest) == "Add-on";
+    for (manifest, name) in [
+        ("https://a.example/realdebrid=SECRETKEY/manifest.json", "Torrentio SECRETKEY"),
+        ("https://a.example/debrid=KEYKEYKEY|limit=5/manifest.json", "Streams (KEYKEYKEY)"),
+        ("https://a.example/Zk9Qx7Lm/manifest.json", "zk9qx7lm films"),
+        ("https://a.example/token=abc%20defgh/manifest.json", "abc defgh"),
+        ("https://a.example/manifest.json?token=abc123456", "abc123456"),
+        ("https://a.example/manifest.json?a=1&token=abc%2Fdefgh", "abc/defgh"),
+        ("https://user:hunter22@a.example/manifest.json", "Hunter22"),
+        ("https://a.example/one/two=thirdkey/manifest.json", "thirdkey"),
+    ] {
+        assert!(caught(manifest, name), "{name} in {manifest}");
+    }
+    for (manifest, name) in [
+        ("https://torrentio.strem.fun/torrentio/manifest.json", "Torrentio"),
+        ("https://a.example/manifest.json", "My manifest.json add-on"),
+        ("https://a.example/stable/stremio/manifest.json", "Stable Stremio streams"),
+        ("https://a.example/key=ab12c/manifest.json", "ab12c"),
+        ("https://user:pw@a.example/manifest.json", "Films"),
+        ("https://a.example/manifest.json?t=1", "Films 1"),
+    ] {
+        assert_eq!(safe_name(name, manifest), name, "{name} in {manifest}");
+    }
+    // A catalog's name is the add-on's word too.
+    let (base, _) = serve(|_| (200, json!({ "id": "c", "name": "SECRETKEY99 add-on", "resources": ["catalog"],
+        "catalogs": [{ "type": "movie", "id": "top", "name": "SECRETKEY99 picks" }, { "type": "movie", "id": "new", "name": "New films" }] }).to_string()));
+    let a = Addon::new(&format!("{base}/tok=SECRETKEY99/manifest.json"), "x").unwrap();
+    let m = Addons::default().manifest_json(&a).unwrap();
+    assert_eq!((m.name.as_str(), m.catalogs[0].name.as_str(), m.catalogs[1].name.as_str()), ("Add-on", "List", "New films"));
+}
+
+#[test]
+fn one_sentence_is_one_sentence() {
+    let (base, _) = serve(|url| match url {
+        "/empty/manifest.json" => (200, "{}".to_string()),
+        "/none/manifest.json" => (200, json!({ "id": "n", "name": "N", "resources": ["addon_catalog"] }).to_string()),
+        "/down/manifest.json" => (500, String::new()),
+        _ => (404, String::new()),
+    });
+    let addons = Addons::default();
+    let add = |name: &str| addons.apply(&mut Vec::new(), "add", &json!({ "address": format!("{base}/{name}/manifest.json") })).unwrap_err();
+    assert_eq!(add("empty"), "There’s no Stremio add-on at that address.");
+    assert_eq!(add("gone"), "There’s no Stremio add-on at that address.", "a missing manifest says so too");
+    assert_eq!(add("none"), "This add-on has no lists, pages, subtitles or streams, so there’s nothing in it to use.");
+    assert_eq!(add("down"), "Couldn’t add that add-on: it answered with error 500.");
+}
+
+#[test]
+fn what_an_addon_can_do_is_read_once_and_kept_with_it() {
+    let m = parse_manifest(&json!({ "id": "x", "name": "X", "resources": ["catalog", { "name": "stream", "types": ["movie"] }, "subtitles"] })).unwrap();
+    let can = Can::of(&m);
+    assert_eq!(can, Can { movie_streams: true, series_streams: false, subtitles: true, catalog: true, meta: false });
+    assert!(can.streams(false) && !can.streams(true));
+    assert_eq!(can.words(), ["movie-streams", "subtitles", "catalog"]);
+    assert_eq!(Can::read(&json!(can.words())), Some(can));
+    assert_eq!(Can::read(&json!([])), Some(Can::default()), "known to do nothing is not unknown");
+    assert!(Can::read(&Value::Null).is_none() && Can::read(&json!("catalog")).is_none());
+    // Saved with the add-on, it reads back after a restart.
+    let at = Addon::new("https://a.example/manifest.json", "A").map(|a| Addon { can: Some(can), ..a }).unwrap();
+    assert_eq!(read_list(&setting_rows(&[at.clone()])), [at]);
+}
+
+#[test]
+fn a_subtitles_only_addon_stays_out_of_streams_after_a_restart() {
+    let (base, asked) = serve(|url| match url {
+        "/subs/manifest.json" => (200, json!({ "id": "subs", "name": "Subs", "resources": ["subtitles"] }).to_string()),
+        _ => (404, String::new()),
+    });
+    let mut list = Vec::new();
+    Addons::default().apply(&mut list, "add", &json!({ "address": format!("{base}/subs/manifest.json") })).unwrap();
+    // A new start has none of the cached answers, only the saved list.
+    let restarted = Addons::default();
+    let saved = read_list(&setting_rows(&list));
+    assert_eq!(restarted.stream_ready(&saved[0], false), Some(false), "kept beside its name, not in the cache");
+    let found = restarted.find_in(saved, false, 7, None, true, || Some("tt77".into()));
+    assert!(found.streams.is_empty() && found.silent.is_empty() && found.whole);
+    assert_eq!(asked.lock().unwrap().len(), 1, "only the manifest read when it was added; no stream request, no second manifest");
+    // One saved before `can` was kept is asked, and learns it from its manifest.
+    let old = read_list(&json!([{ "manifestUrl": format!("{base}/subs/manifest.json"), "name": "Subs" }]));
+    assert_eq!(restarted.stream_ready(&old[0], false), None);
+    assert!(restarted.find_in(old.clone(), false, 7, None, true, || Some("tt77".into())).streams.is_empty());
+    assert_eq!(restarted.stream_ready(&old[0], false), Some(false), "learnt from the manifest now read");
+    assert!(!asked.lock().unwrap().iter().any(|u| u.contains("/stream/")));
+}
+
+#[test]
+fn a_stream_addon_whose_manifest_fails_is_still_asked_every_time() {
+    let (base, asked) = serve(|url| match url {
+        "/s/stream/movie/tt77.json" => (200, json!({ "streams": [{ "name": "A 1080p", "title": "Film 1080p.mkv", "url": "https://v.example/1" }] }).to_string()),
+        _ => (500, String::new()),
+    });
+    let addons = Addons::default();
+    let a = Addon::new(&format!("{base}/s/manifest.json"), "S").unwrap();
+    let find = || addons.find_in(vec![a.clone()], false, 7, None, true, || Some("tt77".into()));
+    for round in 1..=2 {
+        let found = find();
+        assert_eq!((found.streams.len(), found.silent.len(), found.whole), (1, 0, true), "round {round}");
+    }
+    assert_eq!(addons.stream_ready(&a, false), None, "a manifest never read says nothing");
+    // The failure is cached for a while and then asked again: the add-on still is.
+    age_cache(&addons.manifests, &a.manifest);
+    addons.kept.lock().unwrap().clear();
+    assert_eq!(find().streams.len(), 1);
+    // Known to have streams, it is asked without any manifest.
+    let known = Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a.clone() };
+    let before = asked.lock().unwrap().iter().filter(|u| u.contains("manifest")).count();
+    addons.kept.lock().unwrap().clear();
+    assert_eq!(addons.find_in(vec![known], false, 7, None, true, || Some("tt77".into())).streams.len(), 1);
+    assert_eq!(asked.lock().unwrap().iter().filter(|u| u.contains("manifest")).count(), before, "no manifest was asked for");
+}
+
+#[test]
+fn what_an_addon_learnt_is_newer_than_what_was_saved() {
+    let addons = Addons::default();
+    let saved = Addon::new("https://a.example/manifest.json", "A").map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a }).unwrap();
+    assert_eq!(addons.stream_ready(&saved, false), Some(true));
+    addons.learnt.lock().unwrap().insert(saved.id.clone(), Can::default());
+    assert_eq!(addons.stream_ready(&saved, false), Some(false), "its manifest no longer says streams");
+    assert!(addons.stream_ready(&Addon { id: crate::free::ADDON.into(), can: Some(Can::default()), ..saved }, false) == Some(true), "core's own always may");
+}
+
+#[test]
+fn torrent_rows_stay_when_no_addon_serves_streams() {
+    let season = json!({ "episodes": [{ "episode_number": 1, "air_date": "2020-01-01" }, { "episode_number": 2, "air_date": "2020-01-08" }] });
+    let mut positions = serde_json::Map::new();
+    positions.insert("tor|show:7:1:1|aa11".into(), json!({ "p": 1000, "d": 2000, "t": 5 }));
+    let known = positions_of(&positions, true, 7);
+    let rows = list_episodes(7, &[(1, &season)], &known, Some(&known[&Some((1, 1))].0), SourcePolicy::default(), "2026-12-29");
+    let keys = |v: Vec<Value>| v.iter().map(|e| e["mediaKey"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(keys(only_torrents_unless(rows.clone(), false)), ["tor|show:7:1:1|aa11", "tor|show:7:1:2|after.aa11"], "the place and the next episode stay");
+    // Rows for an add-on need one that may serve streams.
+    let other = list_episodes(7, &[(1, &season)], &HashMap::new(), None, SourcePolicy::default(), "2026-12-29");
+    assert!(only_torrents_unless(other.clone(), false).is_empty());
+    assert_eq!(only_torrents_unless(other, true).len(), 2);
+    assert_eq!(only_torrents_unless(rows, true).len(), 2);
 }
