@@ -109,10 +109,19 @@ struct Shared {
     sync_wakes: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     wait_wakes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    rest_checks: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Stops the recorder under the wait lock, so a recorder between its check and its wait cannot sleep through the stop.
+fn stop_wait(shared: &Shared) {
+    let _wait = lock(&shared.wait);
+    shared.stop.store(true, Ordering::SeqCst);
+    shared.wake.notify_all();
 }
 
 impl Shared {
@@ -129,6 +138,8 @@ impl Shared {
             sync_wakes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             wait_wakes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rest_checks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -155,8 +166,7 @@ pub struct Capture {
 impl Capture {
     /// Ask the recording to stop, and wake it if it is between tries.
     pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.wake.notify_all();
+        stop_wait(&self.shared);
         self.shared.done_cv.notify_all();
     }
 
@@ -658,25 +668,34 @@ fn host_of(url: &str) -> String {
     auth.rsplit('@').next().unwrap_or(auth).to_ascii_lowercase()
 }
 
+/// Waits up to `d` for `asked` to say stop, woken at once by [stop_wait] instead of checking every fifty milliseconds.
+fn wait_rest(shared: &Shared, asked: impl Fn() -> bool, d: Duration) -> bool {
+    let end = Instant::now() + d;
+    let mut guard = lock(&shared.wait);
+    loop {
+        #[cfg(test)]
+        shared.rest_checks.fetch_add(1, Ordering::Relaxed);
+        if asked() {
+            return true;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = shared.wake.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
 impl Recorder {
     fn asked(&self) -> bool {
         self.shared.stop.load(Ordering::Acquire) || (self.until)()
     }
 
-    /// Wait, waking early for stop and looking at `until` often enough.
+    /// Wait for `d`, waking early only when stop is asked; [stop_wait] holds the lock while it says so.
     fn rest(&mut self, d: Duration) -> bool {
-        let end = Instant::now() + d;
-        loop {
-            if self.asked() {
-                return true;
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            let guard = lock(&self.shared.wait);
-            let _ = self.shared.wake.wait_timeout(guard, left.min(Duration::from_millis(50)));
-        }
+        let shared = self.shared.clone();
+        let until = &self.until;
+        wait_rest(&shared, || shared.stop.load(Ordering::Acquire) || until(), d)
     }
 
     fn tell(&mut self, state: State) {
@@ -3296,6 +3315,45 @@ mod tests {
         let mut head = [0u8; 8];
         f.read_exact(&mut head).unwrap();
         assert_eq!(&head[4..], b"ftyp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_recorder_rests_until_its_deadline_instead_of_checking_every_fifty_milliseconds() {
+        let dir = temp("rest");
+        let shared = Shared::new(dir.join("unused.ts"));
+        let make: Make = Box::new(|path| open_file(path));
+        let mut rec = Recorder {
+            url: "http://unused".into(),
+            home: "unused".into(),
+            headers: Vec::new(),
+            agent: ureq::AgentBuilder::new().build(),
+            shared: shared.clone(),
+            until: Box::new(|| false),
+            on: Box::new(|_| {}),
+            out: Out::new(&dir, "unused", make, shared.clone()),
+            kind: Kind::Auto,
+            pl: Playlist::default(),
+            shown: None,
+            tries: 0,
+            missing: 0,
+            bad: 0,
+        };
+        let started = Instant::now();
+        assert!(!rec.rest(Duration::from_millis(400)), "a wait without a stop ended early");
+        assert!(started.elapsed() >= Duration::from_millis(300), "the recorder did not rest for its deadline");
+        let checks = shared.rest_checks.load(Ordering::Relaxed);
+        assert!(checks >= 1 && checks <= 3, "the recorder checked {checks} times in 400 ms instead of resting until its deadline");
+
+        let waker = shared.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            stop_wait(&waker);
+        });
+        let started = Instant::now();
+        assert!(rec.rest(Duration::from_secs(5)), "stop did not reach the wait");
+        assert!(started.elapsed() < Duration::from_secs(1), "a stop took too long to wake the wait");
+        stopper.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
