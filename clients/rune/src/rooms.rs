@@ -146,6 +146,22 @@ pub(crate) enum Own {
     Looking,
 }
 
+/// Where the host's timeline put playback when this playback sequence was first seen or last reported, on this
+/// device's clock. Kept across polls so a steady film is not mistaken for a seek.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Anchor {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub playing: bool,
+    pub at: f64,
+}
+
+impl Anchor {
+    fn expected(&self, now: f64) -> i64 {
+        if self.playing { self.at_ms.saturating_add(((now - self.at).max(0.0) * 1000.0) as i64) } else { self.at_ms }
+    }
+}
+
 /// The screen's own memory: what core last said and what the person has open or half typed.
 #[derive(Default)]
 pub(crate) struct Ui {
@@ -165,6 +181,12 @@ pub(crate) struct Ui {
     pub polling: bool,
     pub poll_gen: u64,
     pub snap_at: f64,
+    /// Where the host's timeline is expected to be, for the playback sequence currently shown.
+    pub anchor: Option<Anchor>,
+    /// The last playback sequence the host's player has followed from someone else's command.
+    pub host_seen: u64,
+    /// One host report is out; no second one until its answer lands.
+    pub report_in_flight: bool,
     pub toast: Option<(String, f64)>,
     pub reaction_at: Option<f64>,
     pub reaction: Option<Reaction>,
@@ -318,27 +340,22 @@ fn close_panel(s: &mut State) {
 /// Closing the sheet alone. The room, if any, stays open and keeps following core.
 pub(crate) fn close(s: &mut State) { close_panel(s); }
 
+/// Back closes the room sheet only; the page or player keeps its usual Back. Leaving or ending the room is the
+/// room's own button, so backing out of a film or page never destroys a host's room for everyone.
 pub(crate) fn back(s: &mut State, tx: &mut Tx) -> bool {
     let (open, join, in_room) = ui(|u| (u.open, u.join_form, u.snapshot.open || u.made_up && u.snapshot.view.is_some()));
-    if open {
-        if join && !in_room {
-            ui(|u| { u.join_form = false; u.notice = None; });
-            if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-join-open", true); }
-        } else {
-            close_panel(s);
-            if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown(if s.play.is_some() { "player-room" } else { "watch-together" }, true); }
-        }
-        return true;
+    if !open { return false; }
+    if join && !in_room {
+        ui(|u| { u.join_form = false; u.notice = None; });
+        if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-join-open", true); }
+    } else {
+        close_panel(s);
+        if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown(if s.play.is_some() { "player-room" } else { "watch-together" }, true); }
     }
-    let active = ui(|u| (u.snapshot.open || u.made_up && u.snapshot.view.is_some()) && !u.made_up && u.snapshot.state != "ended");
-    if active {
-        leave_room(s, tx);
-        return true;
-    }
-    false
+    true
 }
 
-/// The room's own key handling: Back closes the sheet, then leaves the room. Other keys go on to the screen.
+/// The room's own key handling: Back closes the sheet and otherwise goes on to the screen. Other keys go on too.
 pub(crate) fn key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         rune::Key::Escape => back(s, tx),
@@ -368,6 +385,27 @@ fn snapshot_of(v: &Value) -> Option<Snapshot> {
     serde_json::from_value(v.clone()).ok()
 }
 
+/// Short plain words for a room call that came back as an HTTP failure, so a wrong or expired code, being signed
+/// out and a room already open do not all read as a network failure. Never shows an address, key or raw error.
+fn room_failure(why: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(why) {
+        if let Some(e) = v["error"].as_str().filter(|e| !e.is_empty()) { return e.chars().take(120).collect(); }
+    }
+    let code = why.split(|c: char| !c.is_ascii_digit()).filter(|s| s.len() == 3)
+        .find_map(|s| s.parse::<u16>().ok()).filter(|c| (400..=599).contains(c));
+    match code.unwrap_or(0) {
+        400 => "The room request wasn't understood.".into(),
+        401 => "Sign in to use watch together.".into(),
+        403 => "Only the host can do that.".into(),
+        404 => "That room code has expired or doesn't exist.".into(),
+        409 => "A room is already open, or this one has ended.".into(),
+        413 => "That message is too long.".into(),
+        429 => "Too many requests. Try again shortly.".into(),
+        c if (500..=599).contains(&c) => "The room service had a problem. Try again.".into(),
+        _ => "Can't reach the room service.".into(),
+    }
+}
+
 /// Takes core's answer to any room call. A snapshot replaces what is shown; `{ok:true}` finishes leaving.
 pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
     match r {
@@ -388,11 +426,14 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
                     u.reaction = None;
                     u.reaction_at = None;
                     u.made_up = false;
+                    u.anchor = None;
+                    u.host_seen = 0;
+                    u.report_in_flight = false;
                 });
                 close_panel(s);
             }
         }
-        Err(_) => fault(s, "Can't reach the room service."),
+        Err(why) => fault(s, room_failure(&why)),
     }
 }
 
@@ -404,6 +445,16 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
         let old = std::mem::replace(&mut u.snapshot, snap.clone());
         u.polling = false;
         u.snap_at = now;
+        let same_room = old.open && old.code == snap.code && old.state == snap.state;
+        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; }
+        match snap.view.as_ref().map(|v| &v.playback) {
+            Some(p) if p.media.is_some() => {
+                if u.anchor.is_none_or(|a| a.seq != p.seq) {
+                    u.anchor = Some(Anchor { seq: p.seq, at_ms: p.at_ms, playing: p.playing, at: now });
+                }
+            }
+            _ => u.anchor = None,
+        }
         let old_seq = old.view.as_ref().map_or(0, |v| v.playback.seq);
         let new_seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
         if old_seq > 0 && new_seq > old_seq {
@@ -502,6 +553,25 @@ fn same_ids(a: &Media, b: &Media) -> bool {
     a.ids.iter().any(|(k, v)| b.ids.iter().any(|(k2, v2)| k == k2 && v == v2 && !v.is_empty()))
 }
 
+/// Whether this device's item is the same work the room watches: live by channel, episodes by season and episode,
+/// and films or episodes by shared id or title.
+fn same_media(own: &Media, room: &Media) -> bool {
+    if own.kind != room.kind { return false; }
+    match room.kind.as_str() {
+        "live" => own.channel.is_some() && own.channel == room.channel,
+        "episode" => own.season == room.season && own.episode == room.episode
+            && (same_ids(own, room) || !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title)),
+        _ => same_ids(own, room) || !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title),
+    }
+}
+
+/// Whether a title-only match is another cut of the same film or the same episode, not another episode or channel.
+fn same_cut(own: &Media, room: &Media) -> bool {
+    if own.kind != room.kind || own.kind == "live" { return false; }
+    if own.kind == "episode" { return own.season == room.season && own.episode == room.episode; }
+    true
+}
+
 pub(crate) fn version_nudge(own_runtime_ms: i64, room_runtime_ms: i64) -> Option<String> {
     if own_runtime_ms <= 0 || room_runtime_ms <= 0 { return None; }
     let diff = room_runtime_ms.saturating_sub(own_runtime_ms);
@@ -536,16 +606,16 @@ pub(crate) fn situation(s: &State) -> Own {
     }
     let Some(play) = &s.play else {
         if made_up(s) { return Own::Missing; }
-        return Own::Missing;
+        return Own::Looking;
     };
     let own = media_of(&play.item, play.duration);
-    if own.kind == room.kind && same_ids(&own, room) || own.kind == room.kind && own.title.eq_ignore_ascii_case(&room.title) {
+    if same_media(&own, room) {
         if let Some(words) = version_nudge(own.runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
         }
         return Own::Own;
     }
-    if !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title) {
+    if same_cut(&own, room) && !own.title.is_empty() && own.title.eq_ignore_ascii_case(&room.title) {
         if let Some(words) = version_nudge(own.runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
         }
@@ -749,6 +819,41 @@ pub(crate) fn share_live(s: &mut State, tx: &mut Tx) {
     let _ = tx;
 }
 
+/// The host's own player follows a command someone else made, so the host's player never looks out of step and
+/// reports the guest's pause or seek back over it. Only a newer sequence made by another member is applied.
+pub(crate) fn follow_host(s: &mut State, snap: &Snapshot, now: f64) -> bool {
+    if snap.role != "host" || snap.state != "joined" { return false; }
+    let Some(v) = &snap.view else { return false; };
+    let p = &v.playback;
+    let Some(room) = p.media.as_ref() else { return false; };
+    if p.by.is_empty() || p.by == snap.you { return false; }
+    if ui(|u| u.host_seen >= p.seq) { return false; }
+    ui(|u| u.host_seen = p.seq);
+    let Some(play) = s.play.as_ref() else { return false; };
+    if play.error.is_some() { return false; }
+    let own = media_of(&play.item, play.duration);
+    if !same_media(&own, room) { return false; }
+    let room_ms = match ui(|u| u.anchor) {
+        Some(a) if a.seq == p.seq => a.expected(now),
+        _ => p.at_ms,
+    };
+    let own_dur = if play.duration > 0.0 { (play.duration * 1000.0) as i64 } else { 0 };
+    let target = sync_target_ms(room_ms.max(0), room.runtime_ms, own_dur);
+    let want_playing = p.playing;
+    let live = room.kind == "live";
+    let now_ms = (play.time() * 1000.0) as i64;
+    let seek = (!live && (now_ms - target).abs() > JUMP_MS).then_some(target);
+    let mut changed = seek.is_some();
+    if let Some(target) = seek { s.seek_to(target as f64 / 1000.0); }
+    if let Some(play) = s.play.as_mut() {
+        if play.playing() != want_playing {
+            play.toggle();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Follows core's Follower through the snapshot: `sync` is where the room wants this player, already measured
 /// against this device's clock by core. The player is only asked to play, pause or seek; small drift is left alone.
 pub(crate) fn follow_guest(s: &mut State, snap: &Snapshot) -> bool {
@@ -758,6 +863,8 @@ pub(crate) fn follow_guest(s: &mut State, snap: &Snapshot) -> bool {
     let (changed, seek) = {
         let Some(p) = s.play.as_mut() else { return false; };
         if p.error.is_some() { return false; }
+        let own = media_of(&p.item, p.duration);
+        if !same_media(&own, room) { return false; }
         let mut changed = false;
         if p.playing() != sync.playing {
             p.toggle();
@@ -795,27 +902,40 @@ fn tell_has(s: &mut State, snap: &Snapshot) {
 }
 
 /// Tells the host what this player is doing when it changes: a new title, play/pause, or a seek the host's
-/// timeline doesn't know about. Core ignores small repeats of the same timeline itself.
+/// timeline doesn't know about. The expectation is anchored where this sequence was first seen or last reported,
+/// not on the last poll; one report is out at a time, and a guest's change is followed rather than echoed back.
 fn report_host(s: &mut State, now: f64, snap: &Snapshot) {
     if snap.role != "host" || snap.state != "joined" { return; }
     let Some(v) = &snap.view else { return; };
     let Some(p) = &s.play else { return; };
+    if ui(|u| u.report_in_flight) { return; }
     let media = media_of(&p.item, p.duration);
     let playing = p.playing();
     let at = (p.time() * 1000.0).max(0.0) as i64;
     let old = &v.playback;
     let new_title = old.media.as_ref() != Some(&media);
     let toggled = old.media.is_some() && old.playing != playing;
-    let snap_at = ui(|u| u.snap_at);
-    let elapsed = ((now - snap_at).max(0.0) * 1000.0) as i64;
-    let expected = if old.playing { old.at_ms.saturating_add(elapsed) } else { old.at_ms };
+    let foreign = !old.by.is_empty() && old.by != snap.you;
+    if foreign && !new_title { return; }
+    let anchor = ui(|u| u.anchor);
+    let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
     let jumped = old.media.is_some() && media.kind != "live" && (at - expected).abs() > JUMP_MS;
     if !(new_title || toggled || jumped) { return; }
+    ui(|u| {
+        u.report_in_flight = true;
+        u.anchor = Some(Anchor { seq: old.seq, at_ms: at, playing, at: now });
+    });
     if new_title || toggled {
-        post(s, "/api/room/play", json!({ "media": media, "playing": playing, "atMs": at }), apply_reply);
+        post(s, "/api/room/play", json!({ "media": media, "playing": playing, "atMs": at }), report_reply);
     } else {
-        post(s, "/api/room/jump", json!({ "atMs": at, "media": media }), apply_reply);
+        post(s, "/api/room/jump", json!({ "atMs": at, "media": media }), report_reply);
     }
+}
+
+/// Clears the in-flight mark before taking the host report's answer.
+fn report_reply(s: &mut State, r: Result<Value, String>) {
+    ui(|u| u.report_in_flight = false);
+    apply_reply(s, r);
 }
 
 fn expire(s: &mut State, now: f64) -> bool {
@@ -832,10 +952,10 @@ fn expire(s: &mut State, now: f64) -> bool {
 /// it does nothing at all, and the join/start sheet itself asks nothing until a button is pressed.
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = expire(s, now);
-    let (made_up_now, open, polling, due, turn) = ui(|u| {
+    let (made_up_now, open, due, turn) = ui(|u| {
         let active = u.snapshot.open || (u.made_up && u.snapshot.view.is_some());
         if u.made_up || !active {
-            return (u.made_up, false, false, false, 0);
+            return (u.made_up, false, false, 0);
         }
         let due = !u.polling && now >= u.next_poll;
         if due {
@@ -843,11 +963,12 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             u.next_poll = now + 0.75;
             u.poll_gen = u.poll_gen.wrapping_add(1);
         }
-        (false, u.snapshot.open, u.polling, due, u.poll_gen)
+        (false, u.snapshot.open, due, u.poll_gen)
     });
     if made_up_now { return changed; }
     if open {
         let snap = snapshot(s);
+        changed |= follow_host(s, &snap, now);
         changed |= follow_guest(s, &snap);
         tell_has(s, &snap);
         report_host(s, now, &snap);
@@ -858,12 +979,19 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     ui(|u| u.polling = false);
                     match r {
                         Ok(snap) => { adopt(s, snap); }
-                        Err(_) => ui(|u| { u.notice = Some("Can't reach the room service.".into()); }),
+                        Err(why) => ui(|u| { u.notice = Some(room_failure(&why)); }),
                     }
                 }
             });
         }
-        if polling || due { tx.wake_after(std::time::Duration::from_millis(250)); }
+        // Keep a wake for the next ask even when a reply landed early: an idle phone or TV would otherwise stop
+        // polling until touched. While a request is out, a short floor wakes it without spinning.
+        let wait = ui(|u| {
+            let left = ((u.next_poll - now).max(0.0) * 1000.0).ceil();
+            let left = if u.polling { left.max(100.0) } else { left.max(1.0) };
+            left.clamp(1.0, 60_000.0) as u64
+        });
+        tx.wake_after(std::time::Duration::from_millis(wait));
     }
     changed
 }
@@ -983,6 +1111,25 @@ mod tests {
         s
     }
 
+    fn view_of(media: Media) -> View {
+        View {
+            id: "r".into(), title: media.title.clone(), code: "ABCD2345".into(),
+            members: vec![
+                Member { id: "h".into(), name: "Sam".into(), host: true, here: true, has: "own".into(), device: "pc".into() },
+                Member { id: "g".into(), name: "Ada".into(), host: false, here: true, has: "own".into(), device: "phone".into() },
+            ],
+            playback: Playback { media: Some(media), playing: true, at_ms: 0, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() },
+            host_only: false, sharing: Sharing::default(), seq: 2,
+        }
+    }
+
+    fn guest_snap(view: View, playing: bool, at_ms: i64) -> Snapshot {
+        Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            view: Some(view), sync: Some(Sync { playing, at_ms }), ..Default::default()
+        }
+    }
+
     fn line_view() -> View {
         View {
             members: vec![
@@ -1096,4 +1243,192 @@ mod tests {
         assert_eq!(name_of(&v.members, "h"), "Sam");
         assert_eq!(name_of(&v.members, "nobody"), "Someone");
     }
+    #[test]
+    fn a_guest_command_is_applied_to_the_host_and_not_reported_back() {
+        let mut s = state();
+        let item = crate::Playing { media_key: "live|game|1".into(), title: "Final".into(), ..Default::default() };
+        s.play(item.clone(), vec![]);
+        let media = media_of(&item, 0.0);
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
+            view: Some(view_of(media.clone())), ..Default::default()
+        };
+        let before = s.play.as_ref().unwrap().playing();
+        let want = !before;
+        if let Some(v) = &mut snap.view {
+            v.playback = Playback { media: Some(media), playing: want, at_ms: 10_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() };
+        }
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        clear_sent();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 1.0, &mut tx), "the host's player is asked to follow the guest's pause");
+        assert_eq!(s.play.as_ref().unwrap().playing(), want, "the host's own player follows the room");
+        assert!(sent_log().is_empty(), "the guest's own command is not reported back over it");
+        clear_sent();
+        assert!(!poll(&mut s, 1.1, &mut tx), "the same guest sequence is applied only once");
+        assert!(sent_log().is_empty());
+    }
+
+    #[test]
+    fn the_host_follows_a_guest_seek_in_its_own_player() {
+        let mut s = state();
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        if let Some(p) = s.play.as_mut() {
+            #[cfg(engine)]
+            { p.video = None; }
+            p.duration = 3_600.0;
+            p.offset = 1_200.0;
+        }
+        let media = media_of(&s.play.as_ref().unwrap().item, 3_600.0);
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
+            view: Some(view_of(media.clone())), ..Default::default()
+        };
+        if let Some(v) = &mut snap.view {
+            v.playback = Playback { media: Some(media), playing: false, at_ms: 600_000, host_ms: 0, seq: 3, by: "g".into(), what: "jumped".into() };
+        }
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        clear_sent();
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 1.0, &mut tx));
+        assert_eq!(s.play.as_ref().unwrap().offset, 600.0, "the guest's seek moves the host's own player");
+        assert!(sent_log().is_empty(), "and is not sent back as the host's jump");
+    }
+
+    #[test]
+    fn the_host_reports_one_change_at_a_time() {
+        let mut s = state();
+        let item = crate::Playing { media_key: "movie|tmdb|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let other = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "2".into())], title: "Other".into(), ..Default::default() };
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
+            view: Some(view_of(other.clone())), ..Default::default()
+        };
+        if let Some(v) = &mut snap.view {
+            v.playback = Playback { media: Some(other), playing: true, at_ms: 0, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() };
+        }
+        s.clock = 1.0;
+        adopt(&mut s, snap.clone());
+        clear_sent();
+        report_host(&mut s, 1.0, &snap);
+        assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room/play"), "a player on another title is sent once");
+        assert_eq!(sent_log().len(), 1);
+        report_host(&mut s, 1.1, &snap);
+        assert_eq!(sent_log().len(), 1, "no second report while the first is in flight");
+        report_reply(&mut s, Ok(Value::Null));
+        report_host(&mut s, 1.2, &snap);
+        assert_eq!(sent_log().len(), 2, "after the answer lands a still-different player may report again");
+    }
+
+    #[test]
+    fn the_host_expectation_stays_anchored_across_polls_for_one_playback_sequence() {
+        let mut s = state();
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            view: Some(View::default()), ..Default::default()
+        };
+        if let Some(v) = &mut snap.view {
+            v.playback = Playback { media: Some(Media::default()), playing: true, at_ms: 1_000, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() };
+        }
+        s.clock = 10.0;
+        adopt(&mut s, snap.clone());
+        s.clock = 12.0;
+        snap.rev = 2;
+        adopt(&mut s, snap.clone());
+        let a = ui(|u| u.anchor).unwrap();
+        assert_eq!(a.expected(15.0), 6_000, "five seconds after first seen, not three after the last poll");
+        s.clock = 14.0;
+        snap.rev = 3;
+        if let Some(v) = &mut snap.view {
+            v.playback.seq = 3;
+            v.playback.at_ms = 500;
+            v.playback.playing = false;
+        }
+        adopt(&mut s, snap);
+        assert_eq!(ui(|u| u.anchor).unwrap().expected(20.0), 500, "a new sequence re-anchors");
+    }
+
+    #[test]
+    fn a_guest_with_no_player_is_still_looking_until_a_player_is_checked() {
+        let mut s = state();
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 100_000, ..Default::default() };
+        let snap = guest_snap(view_of(media), false, 0);
+        s.clock = 1.0;
+        adopt(&mut s, snap.clone());
+        assert_eq!(situation(&s), Own::Looking, "no player open is not the same as checked and missing");
+        clear_sent();
+        tell_has(&mut s, &snap);
+        let log = sent_log();
+        assert!(log.iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"looking\"")), "the host hears looking, not none");
+        assert!(!log.iter().any(|(_, b)| b.contains("\"none\"")));
+        s.play(crate::Playing { media_key: "movie|none|2".into(), title: "Other".into(), ..Default::default() }, vec![]);
+        assert_eq!(situation(&s), Own::Missing);
+    }
+
+    #[test]
+    fn a_guest_only_follows_the_rooms_film_episode_or_channel() {
+        let mut s = state();
+        s.play(crate::Playing { media_key: "movie|none|2".into(), title: "Other Film".into(), ..Default::default() }, vec![]);
+        let film = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 100_000, ..Default::default() };
+        assert!(!follow_guest(&mut s, &guest_snap(view_of(film), true, 0)), "a guest playing another film is left alone");
+        s.play(crate::Playing { media_key: "ep|p|9/1-1".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(1), ..Default::default() }, vec![]);
+        let episode = Media {
+            kind: "episode".into(), ids: vec![("tmdb".into(), "9".into())], title: "Show".into(),
+            season: Some(1), episode: Some(5), runtime_ms: 100_000, ..Default::default()
+        };
+        let ep_snap = guest_snap(view_of(episode), true, 0);
+        adopt(&mut s, ep_snap.clone());
+        assert!(!follow_guest(&mut s, &ep_snap), "S1E1 is not S1E5");
+        assert_eq!(situation(&s), Own::Missing, "another episode is not has this copy");
+        s.play(crate::Playing { media_key: "ep|p|9/1-5".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(5), ..Default::default() }, vec![]);
+        assert_eq!(situation(&s), Own::Own);
+        assert!(follow_guest(&mut s, &ep_snap), "the same episode follows the room");
+        s.play(crate::Playing { media_key: "live|game|2".into(), title: "Other Game".into(), ..Default::default() }, vec![]);
+        let game = Media { kind: "live".into(), title: "Final".into(), channel: Some("live|game|1".into()), ..Default::default() };
+        assert!(!follow_guest(&mut s, &guest_snap(view_of(game), true, 0)), "another channel is not the room's game");
+    }
+
+    #[test]
+    fn poll_keeps_one_wake_scheduled_while_a_room_is_open() {
+        let mut s = state();
+        let media = Media { kind: "movie".into(), title: "Dune".into(), ..Default::default() };
+        let snap = guest_snap(view_of(media), false, 0);
+        s.clock = 10.0;
+        adopt(&mut s, snap.clone());
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 10.0, &mut tx);
+        assert!(sent_log().iter().any(|x| x.0 == "/api/room"), "the due poll asks core for the room");
+        assert!(!tx.wakes.is_empty(), "the due poll asks for a wake");
+        s.clock = 10.2;
+        adopt(&mut s, snap);
+        clear_sent();
+        let mut tx = Tx::default();
+        assert!(!poll(&mut s, 10.2, &mut tx));
+        assert!(sent_log().is_empty(), "the next poll is not due yet");
+        let wait = *tx.wakes.last().expect("a wake is still asked for");
+        assert!(wait >= std::time::Duration::from_millis(500) && wait <= std::time::Duration::from_millis(600), "about the 550 ms left: {wait:?}");
+    }
+
+    #[test]
+    fn a_refused_room_call_shows_its_reason() {
+        let mut s = state();
+        apply_reply(&mut s, Err("http status: 404".into()));
+        assert_eq!(notice(&s).as_deref(), Some("That room code has expired or doesn't exist."));
+        apply_reply(&mut s, Err("HTTP 401".into()));
+        assert_eq!(notice(&s).as_deref(), Some("Sign in to use watch together."));
+        apply_reply(&mut s, Err("http status: 409".into()));
+        assert!(notice(&s).is_some_and(|n| n.contains("already open")));
+        apply_reply(&mut s, Err("connection refused".into()));
+        assert_eq!(notice(&s).as_deref(), Some("Can't reach the room service."));
+        apply_reply(&mut s, Ok(json!({ "error": "The room has ended." })));
+        assert_eq!(notice(&s).as_deref(), Some("The room has ended."));
+    }
+
 }

@@ -390,6 +390,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     let snap = rooms::snapshot(s);
     let in_room = (snap.open || rooms::made_up(s) && snap.view.is_some()) && snap.view.is_some();
     let layer_open = rooms::is_open(s);
+    let shown = s.play.as_ref().is_some_and(|p| p.controls_shown(s.clock, playing));
     let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
     let top = (safe[0] + 12.0).max(16.0);
     let right = (safe[1] + 14.0).max(16.0);
@@ -401,7 +402,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
         .on_press(move |s: &mut State, tx: &mut Tx| open_room(s, tx))
         .child(icon(&icons::DEVICES, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
         .child(label(words, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate());
-    root = root.child(button);
+    if shown { root = root.child(button); }
     if let Some(text) = rooms::toast(s) {
         root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
             .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
@@ -440,16 +441,19 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
         }
         if let Some(r) = rooms::reaction(s) {
             let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
-            let at_right = tv || !phone;
-            let bubble = row().key("room-reaction-bubble").pin(if phone { Some((safe[3] + 16.0).max(16.0)) } else { Some(right + 8.0) },
-                if phone { Some(top + 46.0) } else { None }, if phone { None } else { Some(right + 8.0) }, if phone { None } else { Some((h * 0.5).max(90.0)) })
+            // On a phone it pins to the left edge near the top; beside a TV or computer picture it pins to the right
+            // edge only, so its width is its own label and not a bar across the picture.
+            let bubble = row().key("room-reaction-bubble").pin(
+                if phone { Some((safe[3] + 16.0).max(16.0)) } else { None },
+                if phone { Some(top + 46.0) } else { None },
+                if phone { None } else { Some(right + 8.0) },
+                if phone { None } else { Some((h * 0.5).max(90.0)) })
                 .px(10.0).py(6.0).radius(12.0).fill(black(0.62)).border(1.0, white(0.16))
                 .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::CAPTION } else { 12.5 }, 600.0, Color::WHITE));
-            let _ = at_right;
             root = root.child(bubble);
         }
     }
-    let _ = (playing, live);
+    let _ = live;
     Some(root)
 }
 
@@ -673,8 +677,11 @@ mod tests {
         let snap = room_snapshot("guest", "joined", false, false, false);
         rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, snap); });
         settle(&mut rt);
-        // A guest whose player is absent has no copy; the nudge says so without leaving the room.
-        assert!(says(&rt, "Not in your sources. Stay in the room?"));
+        // A guest with no player open is still looking; only a player on another title says the copy is missing.
+        assert!(!says(&rt, "Not in your sources. Stay in the room?"));
+        rt.update(|s, _| { s.play(crate::Playing { title: "Other Film".into(), media_key: "movie|none|2".into(), ..Default::default() }, vec![]); });
+        settle(&mut rt);
+        assert!(says(&rt, "Not in your sources. Stay in the room?"), "a checked player on another title says missing");
         assert_eq!(rooms::version_nudge(7_200_000, 7_680_000).unwrap().contains("8 min"), true);
     }
 
@@ -743,20 +750,19 @@ mod tests {
         assert!(!has(&rt, "room-panel") && rooms::sent_log().is_empty());
     }
 
-    /// Back closes the sheet first, then leaves the room; on no room it does nothing.
+    /// Back closes the sheet only; the room stays open and leaves or ends by its own button, and no room does nothing.
     #[test]
-    fn back_closes_the_sheet_then_leaves_the_room() {
+    fn back_closes_the_sheet_and_leaves_the_room_to_its_own_button() {
         let mut rt = runtime(|s| shown(s, room_snapshot("guest", "joined", false, false, false)));
         assert!(has(&rt, "room-panel"));
         press_back(&mut rt);
         assert!(!has(&rt, "room-panel") && !rooms::is_open(&rt.state), "the first Back closes the sheet");
         assert!(rooms::sent_log().is_empty(), "closing the sheet does not leave core's room");
+        assert_eq!(rooms::stage(&rt.state), Stage::InRoom);
         rooms::clear_sent();
         press_back(&mut rt);
-        assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/leave"), "the second Back leaves the room");
-        rt.update(|s, _| rooms::apply_reply(s, Ok(json!({ "ok": true }))));
-        settle(&mut rt);
-        assert_eq!(rooms::stage(&rt.state), Stage::Off);
+        assert!(rooms::sent_log().is_empty(), "Back on the player or page does not leave or end the room");
+        assert_eq!(rooms::stage(&rt.state), Stage::InRoom, "the room stays open");
         // With no room the key is left to the page.
         rooms::clear_sent();
         let mut quiet = runtime(|_| {});
@@ -821,6 +827,7 @@ mod tests {
             rooms::reset();
             let mut snap = room_snapshot("guest", "joined", false, false, false);
             snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
             rooms::adopt(s, snap);
         });
         assert!(has(&rt, "player-room"));
@@ -837,4 +844,29 @@ mod tests {
         settle(&mut rt);
         assert!(has(&rt, "room-toast") && says(&rt, "Sam paused"));
     }
+    /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
+    /// while the player's controls are shown, so a hidden or absent player layer stays clear.
+    #[test]
+    fn the_players_reaction_bubble_stays_narrow_and_the_button_follows_controls() {
+        let mut rt = runtime(|s| {
+            rooms::reset();
+            let mut snap = room_snapshot("guest", "joined", false, false, false);
+            snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+            rooms::adopt(s, snap);
+        });
+        assert!(has(&rt, "room-reaction-bubble"));
+        assert!(has(&rt, "player-room"));
+        if on_tv() || !phone_layout() {
+            let w = size().0;
+            let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("room-reaction-bubble")).expect("reaction bubble");
+            assert!(bubble.rect[2] < w * 0.5, "the bubble has its own width at the right, not a bar across the picture: {:?}", bubble.rect);
+        }
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
+        settle(&mut rt);
+        assert!(!has(&rt, "player-room"), "the button hides with the player's controls");
+        let quiet = runtime(|_| {});
+        assert!(!has(&quiet, "player-room"), "no player means no Watch together button over anything");
+    }
+
 }
