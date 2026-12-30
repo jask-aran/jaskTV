@@ -166,6 +166,7 @@ pub fn another_reads(core: &Core) -> bool {
 }
 
 pub fn start(core: &Arc<Core>) {
+    crate::away::begin(core);
     let _ = CORE.set(Arc::downgrade(core));
     let weak = Arc::downgrade(core);
     core.lan.on_ask(move |path, body| answer(&*weak.upgrade()?, path, body));
@@ -272,6 +273,7 @@ fn asked(path: &str) -> Option<Asked> {
 
 /// This device's answer to a linked one that takes it for the keeper.
 fn answer(core: &Core, path: &str, body: Option<&Value>) -> Option<Got> {
+    if path == "/away" { return Some(Got { body: crate::away::asked(body)?.to_string().into_bytes(), ..Got::default() }); }
     if path.starts_with("/api/logins") {
         return Some(Got { body: crate::logins::answer_link(core, path, body)?.to_string().into_bytes(), ..Got::default() });
     }

@@ -48,6 +48,8 @@ struct State {
     got: HashMap<String, (String, u64)>,
     queue: Vec<String>,
     greet: bool,
+    /// When it's said again with nobody linked, and which time that is.
+    again: Option<(Instant, usize)>,
     in_use: bool,
     said: Value,
     said_at: Option<Instant>,
@@ -55,9 +57,12 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { mine: random_hex(16), peers: HashMap::new(), sent: 0, got: HashMap::new(), queue: Vec::new(), greet: false, in_use: false, said: Value::Null, said_at: None }
+        State { mine: random_hex(16), peers: HashMap::new(), sent: 0, got: HashMap::new(), queue: Vec::new(), greet: false, in_use: false, said: Value::Null, said_at: None, again: None }
     }
 }
+
+/// When a greeting nobody answered is said again.
+const AGAIN: [Duration; 3] = [Duration::from_secs(7), Duration::from_secs(20), Duration::from_secs(60)];
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -136,6 +141,12 @@ impl State {
         let now = in_use(presence);
         self.greet |= now && !self.in_use;
         self.in_use = now;
+        // One that didn't know this device yet drops its greeting: with nobody linked it's said again, a few times.
+        if self.greet { self.again = now.then(|| (Instant::now() + AGAIN[0], 1)); }
+        if let Some((_, n)) = self.again.filter(|(at, _)| *at <= Instant::now()) {
+            self.greet |= now && !self.peers.values().any(|p| p.proven);
+            self.again = AGAIN.get(n).filter(|_| self.greet).map(|t| (Instant::now() + *t, n + 1));
+        }
         if std::mem::take(&mut self.greet) { self.queue.extend(State::wrap(me, key, &json!({ "hello": self.mine }))); }
         let due = crate::relay::differs(&self.said, presence) || (self.active() && self.said_at.is_none_or(|at| at.elapsed() >= BEAT));
         let to: Vec<String> = self.peers.iter().filter(|(_, p)| p.proven && (due || p.new)).map(|(id, _)| id.clone()).collect();
@@ -188,7 +199,7 @@ pub(crate) fn until_next() -> Duration {
         if !s.queue.is_empty() || s.greet || s.peers.values().any(|p| p.proven && p.new) { return Duration::ZERO; }
         let beat = s.said_at.filter(|_| s.active() && !s.peers.is_empty()).map(|at| at + BEAT);
         let lapse = s.peers.values().map(|p| p.heard + LAPSE).min();
-        [beat, lapse].into_iter().flatten().min().map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20))
+        [beat, lapse, s.again.map(|(at, _)| at)].into_iter().flatten().min().map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(20))
     })
 }
 
@@ -200,7 +211,7 @@ pub(crate) fn received(core: &Core, me: &str, key: &AccountKey, from: &str, seal
         Heard::Nothing => {}
         Heard::Send => crate::relay::wake(),
         Heard::Frame(f, server) => {
-            if server { crate::logins::server_changed(); }
+            if server { crate::away::offer(from); crate::logins::server_changed(); }
             core.lan.take(me, from, &f, true);
             if with(|s| s.peers.get(from).is_some_and(|p| p.new)) { crate::relay::wake(); }
         }
@@ -252,6 +263,22 @@ mod tests {
         t.pa = json!({ "remote": true });
         let (to_a, to_b) = t.run();
         assert!(t.b.peers["a"].proven && !to_a.is_empty() && !to_b.is_empty(), "it comes back by itself, though it had lapsed on one side only");
+    }
+
+    #[test]
+    fn a_greeting_nobody_heard_is_said_again() {
+        let mut a = State::default();
+        let on = json!({ "remote": true });
+        let mut said = |a: &mut State, p: &Value| { a.next("a", &KEY, p, || json!({})); std::mem::take(&mut a.queue).len() };
+        assert_eq!((said(&mut a, &on), said(&mut a, &on)), (1, 0));
+        for n in 1..=3 {
+            assert_eq!(a.again.map(|x| x.1), Some(n));
+            a.again = Some((Instant::now(), n));
+            assert_eq!((said(&mut a, &on), said(&mut a, &on)), (1, 0), "time {n}");
+        }
+        assert_eq!(a.again, None, "and then no more");
+        a.again = Some((Instant::now(), 1));
+        assert_eq!((said(&mut a, &json!({})), a.again), (0, None), "nobody uses it any more");
     }
 
     #[test]

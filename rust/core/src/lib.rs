@@ -12,6 +12,7 @@
 mod access;
 mod anime;
 mod api;
+mod away;
 mod cache;
 mod deltas;
 mod discovery;

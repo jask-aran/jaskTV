@@ -25,6 +25,9 @@ tract-onnx = "0.21"
 mdns-sd = { version = "0.13", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 base64 = "0.22"
+# Straight to the home server from somewhere else (away.rs). Without its public directory of addresses: ours are told in secret.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
 flate2 = "1"
 # A Chromecast is spoken to over TLS (tv/castv2.rs); the same one ureq brings.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

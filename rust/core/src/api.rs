@@ -1529,6 +1529,8 @@ impl Api {
             }
             // What is going on in the background, and whether this device is still getting its library (jobs.rs).
             ["syncing"] => return Some((200, json!({"jobs": crate::jobs::list(Duration::from_millis(1200)), "settling": self.settling(core), "late": self.late.load(Ordering::SeqCst), "bare": bare(core)}))),
+            // The home server from somewhere else: how it is reached.
+            ["away"] => return Some((200, json!({ "lines": crate::away::state() }))),
             ["devices"] => {
                 // This device's own TV receivers, then the account's devices.
                 let mut rows = core.lan.devices();
@@ -4767,6 +4769,7 @@ fn play_from_here(base: &str) -> tiny_http::Response<std::io::Empty> {
 /// Whether an address is on the home network, so playing from it needs no internet. A Tailscale address (100.64/10)
 /// may be next door too, but it can't be told from here.
 pub(crate) fn at_home(base: &str) -> bool {
+    if crate::away::is_door(base) { return false; }
     let host = base.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
     let host = match host.strip_prefix('[') { Some(v6) => v6.split(']').next().unwrap_or(""), None => host.rsplit_once(':').map_or(host, |(h, _)| h) };
     match host.parse::<std::net::IpAddr>() {

@@ -1718,6 +1718,8 @@ impl Link {
                     format!("http://{a}:{port}")
                 });
             }
+            // The way there from somewhere else (away.rs).
+            far.extend(crate::away::base(id));
             for u in rec["urls"]
                 .as_array()
                 .into_iter()
