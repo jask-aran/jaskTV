@@ -20,7 +20,16 @@ const JUMP_MS: i64 = 1_500;
 /// A runtime difference above this makes a copy another version, with the room position nudged to match.
 const VERSION_MS: i64 = 2_000;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+thread_local! { static SNAPSHOT_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn snapshot_clones() -> usize { SNAPSHOT_CLONES.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_snapshot_clones() { SNAPSHOT_CLONES.with(|c| c.set(0)); }
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     pub open: bool,
@@ -37,6 +46,29 @@ pub(crate) struct Snapshot {
     pub refusal: Option<String>,
     pub error: Option<String>,
     pub rev: u64,
+}
+
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        SNAPSHOT_CLONES.with(|c| c.set(c.get() + 1));
+        Snapshot {
+            open: self.open,
+            ended: self.ended,
+            role: self.role.clone(),
+            you: self.you.clone(),
+            code: self.code.clone(),
+            state: self.state.clone(),
+            view: self.view.clone(),
+            knocks: self.knocks.clone(),
+            chat: self.chat.clone(),
+            reaction: self.reaction.clone(),
+            sync: self.sync.clone(),
+            refusal: self.refusal.clone(),
+            error: self.error.clone(),
+            rev: self.rev,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -265,6 +297,11 @@ pub(crate) fn is_open(s: &State) -> bool { ui(|u| u.open) }
 
 pub(crate) fn snapshot(s: &State) -> Snapshot { ui(|u| u.snapshot.clone()) }
 
+/// Reads the last snapshot without copying it; `f` must not call back into the room's state.
+pub(crate) fn with_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> R {
+    ROOM.with(|r| f(&r.borrow().snapshot))
+}
+
 pub(crate) fn made_up(s: &State) -> bool { ui(|u| u.made_up) }
 
 pub(crate) fn notice(s: &State) -> Option<String> { ui(|u| u.notice.clone()) }
@@ -292,28 +329,30 @@ pub(crate) fn reaction(s: &State) -> Option<Reaction> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage { Off, Join, Starting, Waiting, Connecting, Reconnecting, InRoom, Refused, Ended, Failed }
 
-pub(crate) fn stage(s: &State) -> Stage {
-    let snap = snapshot(s);
-    if ui(|u| u.made_up) {
-        if snap.state == "ended" { return Stage::Ended; }
-        if snap.open && snap.role == "guest" && snap.state == "waiting" { return Stage::Waiting; }
-        if snap.open && snap.role == "guest" && snap.state == "connecting" { return Stage::Connecting; }
-        if snap.open && snap.role == "guest" && snap.state == "reconnecting" { return Stage::Reconnecting; }
-        if snap.open && snap.view.is_some() { return Stage::InRoom; }
-        if join_form(s) { return Stage::Join; }
-        return Stage::Off;
-    }
-    match snap.state.as_str() {
-        "waiting" => Stage::Waiting,
-        "connecting" => Stage::Connecting,
-        "reconnecting" => Stage::Reconnecting,
-        "refused" => Stage::Refused,
-        "failed" => Stage::Failed,
-        "ended" => Stage::Ended,
-        _ if snap.open && snap.view.is_some() => Stage::InRoom,
-        _ if snap.ended => Stage::Ended,
-        _ => if join_form(s) { Stage::Join } else { Stage::Off },
-    }
+pub(crate) fn stage(_s: &State) -> Stage {
+    ui(|u| {
+        let snap = &u.snapshot;
+        if u.made_up {
+            if snap.state == "ended" { return Stage::Ended; }
+            if snap.open && snap.role == "guest" && snap.state == "waiting" { return Stage::Waiting; }
+            if snap.open && snap.role == "guest" && snap.state == "connecting" { return Stage::Connecting; }
+            if snap.open && snap.role == "guest" && snap.state == "reconnecting" { return Stage::Reconnecting; }
+            if snap.open && snap.view.is_some() { return Stage::InRoom; }
+            if u.join_form { return Stage::Join; }
+            return Stage::Off;
+        }
+        match snap.state.as_str() {
+            "waiting" => Stage::Waiting,
+            "connecting" => Stage::Connecting,
+            "reconnecting" => Stage::Reconnecting,
+            "refused" => Stage::Refused,
+            "failed" => Stage::Failed,
+            "ended" => Stage::Ended,
+            _ if snap.open && snap.view.is_some() => Stage::InRoom,
+            _ if snap.ended => Stage::Ended,
+            _ => if u.join_form { Stage::Join } else { Stage::Off },
+        }
+    })
 }
 
 /// Opening the panel keeps what was in the pairing fields and gives the sheet its own empty ones.
@@ -600,20 +639,18 @@ pub(crate) fn sync_target_ms(room_ms: i64, room_runtime_ms: i64, own_runtime_ms:
     scaled as i64
 }
 
-pub(crate) fn situation(s: &State) -> Own {
-    let snap = snapshot(s);
+fn situation_in(u: &Ui, s: &State) -> Own {
+    let snap = &u.snapshot;
     let Some(v) = &snap.view else { return Own::Looking; };
     let Some(room) = &v.playback.media else { return Own::Looking; };
-    if let Some(sample) = ui(|u| u.sample_own.clone()) {
-        if made_up(s) { return sample; }
+    if let Some(sample) = &u.sample_own {
+        if u.made_up { return sample.clone(); }
     }
-    if let Some(me) = v.members.iter().find(|m| m.id == snap.you && m.has == "host_stream") {
-        let _ = me;
+    if v.members.iter().any(|m| m.id == snap.you && m.has == "host_stream") {
         return Own::HostStream;
     }
     let Some(play) = &s.play else {
-        if made_up(s) { return Own::Missing; }
-        return Own::Looking;
+        return if u.made_up { Own::Missing } else { Own::Looking };
     };
     let own = media_of(&play.item, play.duration);
     if same_media(&own, room) {
@@ -629,6 +666,36 @@ pub(crate) fn situation(s: &State) -> Own {
         return Own::OtherVersion("Different version. Time is nudged to match.".into());
     }
     Own::Missing
+}
+
+pub(crate) fn situation(s: &State) -> Own { ui(|u| situation_in(u, s)) }
+
+/// What the player's room layer draws from, copied small: not the chat or members.
+pub(crate) struct Chrome {
+    pub in_room: bool,
+    pub code: String,
+    pub toast: Option<String>,
+    pub reaction: Option<Reaction>,
+    pub situation: Own,
+    pub live_title: Option<String>,
+}
+
+pub(crate) fn chrome(s: &State) -> Chrome {
+    let now = s.clock;
+    ui(|u| {
+        let snap = &u.snapshot;
+        let in_room = (snap.open || u.made_up && snap.view.is_some()) && snap.view.is_some();
+        Chrome {
+            in_room,
+            code: if in_room { snap.code.clone() } else { String::new() },
+            toast: u.toast.as_ref().filter(|(_, until)| *until > now).map(|(text, _)| text.clone()),
+            reaction: u.reaction.clone().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
+            situation: situation_in(&*u, s),
+            live_title: snap.view.as_ref()
+                .filter(|v| v.playback.media.as_ref().is_some_and(|m| m.kind == "live"))
+                .map(|v| v.title.clone()),
+        }
+    })
 }
 
 pub(crate) fn has_word(has: &str) -> &'static str {

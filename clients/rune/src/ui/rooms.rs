@@ -10,10 +10,12 @@ use rune::{Cx, ScrollSpec};
 
 /// The title page's Watch together pill. It opens the sheet without asking core anything.
 pub(crate) fn title_button(s: &State) -> El {
-    let snap = rooms::snapshot(s);
-    let words = if snap.open && !snap.code.is_empty() { format!("Room · {}", snap.code) } else { "Watch together".into() };
+    let (words, open) = rooms::with_snapshot(|snap| {
+        let words = if snap.open && !snap.code.is_empty() { format!("Room · {}", snap.code) } else { "Watch together".into() };
+        (words, snap.open)
+    });
     let est = 70.0 + words.chars().count() as f32 * 9.0;
-    let base = super::title_action(s, "watch-together", &words, &icons::DEVICES, snap.open)
+    let base = super::title_action(s, "watch-together", &words, &icons::DEVICES, open)
         .on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx));
     super::title_growth_slot(s, "watch-together", est.min(if on_tv() { 230.0 } else { 260.0 }), base)
 }
@@ -387,14 +389,14 @@ fn pill_with(key: String, words: &str, glyph: &'static rune::Icon, primary: bool
 pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
-    let snap = rooms::snapshot(s);
-    let in_room = (snap.open || rooms::made_up(s) && snap.view.is_some()) && snap.view.is_some();
+    let chrome = rooms::chrome(s);
+    let in_room = chrome.in_room;
     let layer_open = rooms::is_open(s);
     let shown = s.play.as_ref().is_some_and(|p| p.controls_shown(s.clock, playing));
     let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
     let top = (safe[0] + 12.0).max(16.0);
     let right = (safe[1] + 14.0).max(16.0);
-    let words = if in_room && !snap.code.is_empty() { format!("Room · {}", snap.code) } else { "Watch together".into() };
+    let words = if in_room && !chrome.code.is_empty() { format!("Room · {}", chrome.code) } else { "Watch together".into() };
     let button = row().key("player-room").pin(None, Some(top), Some(right), None).h(if tv { 38.0 } else { 40.0 }).px(if tv { 11.0 } else { 13.0 })
         .gap(7.0).radius(20.0).items_center().fill(white(0.18)).hover_fill(white(0.30)).border(1.0, white(0.20))
         .cursor(Cursor::Pointer).focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.34))
@@ -403,14 +405,14 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
         .child(icon(&icons::DEVICES, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
         .child(label(words, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate());
     if shown { root = root.child(button); }
-    if let Some(text) = rooms::toast(s) {
+    if let Some(text) = chrome.toast {
         root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
             .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
             .child(icon(&icons::PAUSE, 14.0).color(Color::WHITE))
             .child(label(text, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate()));
     }
     if in_room && !layer_open {
-        match rooms::situation(s) {
+        match chrome.situation {
             Own::OtherVersion(words) => {
                 let nudge = words;
                 root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
@@ -424,8 +426,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
             }
             _ => {}
         }
-        if snap.view.as_ref().and_then(|v| v.playback.media.as_ref()).is_some_and(|m| m.kind == "live") {
-            let title = snap.view.as_ref().map(|v| v.title.clone()).unwrap_or_default();
+        if let Some(title) = chrome.live_title {
             root = root.child(row().key("room-live-badge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
                 .px(11.0).py(6.0).radius(10.0).gap(6.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
                 .child(icon(&icons::LIVE, 14.0).color(Color::WHITE))
@@ -434,12 +435,14 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
         if tv || !phone {
             // At the side on a TV and a computer: a narrow column that keeps the picture whole.
             let side_w = if tv { (w * 0.29).clamp(240.0, 300.0) } else { 288.0 };
-            root = root.child(side_chat(s, &snap, side_w, h, tv).pin(None, Some(top + 52.0), Some(right), Some(90.0)));
+            let side = rooms::with_snapshot(|snap| side_chat(snap, side_w, h, tv));
+            root = root.child(side.pin(None, Some(top + 52.0), Some(right), Some(90.0)));
         } else {
             // Over the lower edge of a phone's picture, with a drag handle; the sheet opens for more.
-            root = root.child(bottom_chat(s, &snap, w, h, safe).pin(Some(12.0), None, Some(12.0), Some((safe[2] + 86.0).max(86.0))));
+            let over = rooms::with_snapshot(|snap| bottom_chat(snap, w, h, safe));
+            root = root.child(over.pin(Some(12.0), None, Some(12.0), Some((safe[2] + 86.0).max(86.0))));
         }
-        if let Some(r) = rooms::reaction(s) {
+        if let Some(r) = chrome.reaction {
             let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
             // On a phone it pins to the left edge near the top; beside a TV or computer picture it pins to the right
             // edge only, so its width is its own label and not a bar across the picture.
@@ -457,8 +460,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     Some(root)
 }
 
-fn side_chat(s: &State, snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
-    let _ = s;
+fn side_chat(snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
     let mut c0 = col().key("room-side").w(width).max_h((h * 0.62).max(150.0)).gap(7.0).px(10.0).py(9.0).radius(14.0)
         .fill(black(0.55)).border(1.0, white(0.14));
     if let Some(v) = &snap.view {
@@ -505,7 +507,7 @@ fn side_chat(s: &State, snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
     c0
 }
 
-fn bottom_chat(s: &State, snap: &Snapshot, w: f32, h: f32, safe: [f32; 4]) -> El {
+fn bottom_chat(snap: &Snapshot, w: f32, h: f32, safe: [f32; 4]) -> El {
     let mut c0 = col().key("room-over").w((w - 24.0).max(200.0)).max_h((h * 0.42).max(110.0)).gap(6.0).px(12.0).py(8.0)
         .radius(16.0).fill(black(0.58)).border(1.0, white(0.16));
     c0 = c0.child(row().w_full().center().child(el().w(36.0).h(4.0).radius(2.0).fill(white(0.40))));
@@ -529,7 +531,7 @@ fn bottom_chat(s: &State, snap: &Snapshot, w: f32, h: f32, safe: [f32; 4]) -> El
         let name = if l.name.is_empty() { "Someone" } else { l.name.as_str() };
         c0 = c0.child(label(format!("{name}: {}", l.text), 12.0, 400.0, white(0.86)).truncate().w_full().key("room-over-last"));
     }
-    let _ = (safe, s);
+    let _ = safe;
     c0
 }
 
@@ -944,6 +946,22 @@ mod tests {
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(has(&rt, "room-panel"));
         assert!(rooms::sent_log().is_empty(), "an open sheet without start or join asks nothing: {:?}", rooms::sent_log());
+    }
+
+    /// Watching a film in a room copies no room snapshot per frame: the player's room layer reads it in place.
+    #[test]
+    fn drawing_the_player_in_a_room_copies_no_snapshot_per_frame() {
+        let mut rt = full_runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            let mut snap = room_snapshot("guest", "joined", false, false, false);
+            snap.chat = (0..100).map(|i| Line { from: "g".into(), name: "Ada".into(), text: format!("line {i}"), at: i }).collect();
+            rooms::adopt(s, snap);
+        }, false);
+        assert!(has(&rt, "player") && (has(&rt, "room-side") || has(&rt, "room-over")), "the player is drawn with the room's chat");
+        assert!(says(&rt, "line 99"), "the latest chat line is drawn");
+        rooms::clear_snapshot_clones();
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rooms::snapshot_clones(), 0, "the player copied the room snapshot on each frame");
     }
 
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
