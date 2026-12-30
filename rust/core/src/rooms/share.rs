@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ const FRESH: Duration = Duration::from_secs(300);
 const MOST_GUESTS: u8 = 7;
 /// How much of a live channel waits for a guest that reads slowly before it is dropped for that guest.
 const QUEUE: usize = 64;
+/// How many read chunks a guest joining a live pull is given from before it joined, so it starts on the same stream.
+const HISTORY: usize = QUEUE / 2;
 
 /// The host's upload pace: the best sustained rate of the recent transfers that were big enough to measure.
 #[derive(Default)]
@@ -255,8 +258,18 @@ type Chunks = Arc<Mutex<Vec<SyncSender<Vec<u8>>>>>;
 /// One live channel being pulled from the provider once for all the guests watching it.
 struct Pass {
     channel: String,
+    /// The guests and the short backlog are guarded together, so a new guest gets the backlog and then every chunk
+    /// after it without a gap.
+    inner: Mutex<PassInner>,
+    /// Set when the last guest leaves, so the reader stops instead of reading on for nobody.
+    stopped: AtomicBool,
+}
+
+struct PassInner {
     /// Kept so that a second guest joins this pull instead of opening another upstream connection.
-    guests: Mutex<HashMap<String, SyncSender<Vec<u8>>>>,
+    guests: HashMap<String, SyncSender<Vec<u8>>>,
+    /// The last chunks read, replayed to a guest that joins just after the pull started.
+    history: Vec<Vec<u8>>,
 }
 
 /// Live pulls keyed by channel. Each channel has at most one upstream reader until its last guest leaves.
@@ -280,32 +293,45 @@ impl Taps {
         channel: &str,
         source: impl FnOnce() -> io::Result<Box<dyn Read + Send>>,
     ) -> io::Result<Receiver<Vec<u8>>> {
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
         let pass = match self.open.get(channel) {
             Some(p) => p.clone(),
             None => {
                 let mut reader = source()?;
-                let pass = Arc::new(Pass { channel: channel.to_string(), guests: Mutex::new(HashMap::new()) });
+                let pass = Arc::new(Pass {
+                    channel: channel.to_string(),
+                    inner: Mutex::new(PassInner { guests: HashMap::new(), history: Vec::new() }),
+                    stopped: AtomicBool::new(false),
+                });
+                // Subscribe the first guest before the pull starts so it cannot miss the opening bytes.
+                pass.inner.lock().unwrap_or_else(|e| e.into_inner()).guests.insert(guest.to_string(), tx);
                 let held = pass.clone();
                 std::thread::Builder::new()
                     .name("room-live".into())
                     .spawn(move || pump(&mut *reader, &held))?;
                 self.open.insert(channel.to_string(), pass.clone());
-                pass
+                return Ok(rx);
             }
         };
-        let (tx, rx) = mpsc::sync_channel(QUEUE);
-        pass.guests.lock().unwrap_or_else(|e| e.into_inner()).insert(guest.to_string(), tx);
+        let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.history {
+            let _ = tx.try_send(chunk.clone());
+        }
+        inner.guests.insert(guest.to_string(), tx);
         Ok(rx)
     }
 
-    /// `guest` stops watching `channel`. When the last guest goes the pull is forgotten and closes its source; a
-    /// later guest opens a new one.
+    /// `guest` stops watching `channel`. When the last guest goes the pull is forgotten and its reader is told to
+    /// stop; a later guest opens a new one.
     pub fn leave(&mut self, guest: &str, channel: &str) {
         let mut last = false;
         if let Some(pass) = self.open.get(channel) {
-            let mut guests = pass.guests.lock().unwrap_or_else(|e| e.into_inner());
-            guests.remove(guest);
-            last = guests.is_empty();
+            let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.guests.remove(guest);
+            last = inner.guests.is_empty();
+            if last {
+                pass.stopped.store(true, Ordering::Release);
+            }
         }
         if last {
             self.open.remove(channel);
@@ -323,15 +349,25 @@ impl Taps {
 fn pump(reader: &mut dyn Read, pass: &Arc<Pass>) {
     let mut buf = vec![0u8; 64 << 10];
     loop {
+        if pass.stopped.load(Ordering::Acquire) {
+            return;
+        }
         let n = match reader.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
+        if pass.stopped.load(Ordering::Acquire) {
+            return;
+        }
         let chunk = buf[..n].to_vec();
-        let mut guests = pass.guests.lock().unwrap_or_else(|e| e.into_inner());
-        guests.retain(|_, tx| tx.try_send(chunk.clone()).is_ok());
+        let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.history.len() >= HISTORY {
+            inner.history.remove(0);
+        }
+        inner.history.push(chunk.clone());
+        inner.guests.retain(|_, tx| tx.try_send(chunk.clone()).is_ok());
     }
 }
 
