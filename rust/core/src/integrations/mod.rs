@@ -8,7 +8,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod simkl;
 pub(crate) mod state;
+pub(crate) mod trakt;
 
 /// How a service adapter is opened for one profile's stored connection. J9 registers Trakt and Simkl here once at
 /// startup; with none registered a trigger still returns before spawning anything when nothing is connected.

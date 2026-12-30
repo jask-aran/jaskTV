@@ -324,13 +324,15 @@ impl ExtTitles {
     /// Runs `f` on this device's stored title for `show` without copying its metadata; `local` must be one of ours.
     fn with_stored<R>(&self, show: bool, local: i64, f: impl FnOnce(&ExtTitle) -> R) -> Option<R> {
         if !is_local(local) { return None; }
-        self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).map(f)
+        let store = self.store.lock().unwrap();
+        store.titles.get(&local).or_else(|| store.previews.get(&local)).filter(|t| t.show == show).map(f)
     }
 
     /// The same for a caller that doesn't mind which kind the stored title is (episodes look up by their id alone).
     fn with_stored_any<R>(&self, local: i64, f: impl FnOnce(&ExtTitle) -> R) -> Option<R> {
         if !is_local(local) { return None; }
-        self.titles.lock().unwrap().get(&local).map(f)
+        let store = self.store.lock().unwrap();
+        store.titles.get(&local).or_else(|| store.previews.get(&local)).map(f)
     }
 
     fn from_xp(&self, show: bool, local: i64) -> Option<ExtTitle> {
