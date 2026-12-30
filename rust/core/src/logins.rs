@@ -476,15 +476,20 @@ fn players(p: &Value) -> Vec<Open> {
     pane_views(p).into_iter().filter_map(|(v, id)| open_of(p, v, id)).collect()
 }
 
-/// The local presence's media keys once each: (playlist, key, live).
-fn present_keys(p: &Value) -> Vec<(String, String, bool)> {
-    let mut seen = HashSet::new();
-    pane_views(p).into_iter().filter_map(|(v, _)| present_key(v)).filter(|(_, key, _)| seen.insert(key.clone())).collect()
+/// The local presence's rows, one per pane: (row id, playlist, key, live).
+fn present_keys(p: &Value) -> Vec<(String, String, String, bool)> {
+    pane_views(p).into_iter().filter_map(|(v, id)| {
+        let (playlist, key, live) = present_key(v)?;
+        Some((id, playlist, key, live))
+    }).collect()
 }
 
-/// The local player's keys with their login: one per pane, or the old single player's.
-fn local_keys(core: &Core, p: &Value) -> Vec<(String, String, bool)> {
-    present_keys(p).into_iter().filter_map(|(playlist, key, live)| Some((core.api.login_of_playlist(core, &playlist)?, key, live))).collect()
+/// One local row: its row id (`player` or `mv:<id>`), its login, its media key, and whether it is live.
+type LocalRow = (String, String, String, bool);
+
+/// The local player's rows with their login: one per pane, or the old single player's.
+fn local_keys(core: &Core, p: &Value) -> Vec<LocalRow> {
+    present_keys(p).into_iter().filter_map(|(id, playlist, key, live)| Some((id, core.api.login_of_playlist(core, &playlist)?, key, live))).collect()
 }
 
 /// Keep the rows whose playlist belongs to a login; free channels, own files and unknown playlists have none.
@@ -492,23 +497,32 @@ fn with_login(open: Vec<Open>, login_of: impl Fn(&str) -> Option<String>) -> Vec
     open.into_iter().filter_map(|o| Some((login_of(&o.playlist)?, o))).collect()
 }
 
-/// One played key's hold: its login, when this core first heard it, whether it was live.
-type PlayingKey = (String, Instant, bool);
+/// One played row's hold: its login, media key, when this core first heard it, whether it was live.
+type PlayingRow = (String, String, Instant, bool);
+/// A row that ended: its login, media key, how long it was open, whether it was live, and whether no remaining row
+/// plays that login and key, so the gate may be told it ended.
+type Gone = (String, String, Duration, bool, bool);
 
-/// Add `now`'s keys and return those that left, with their login and how long they were open. Pure.
-fn track_keys(playing: &mut HashMap<String, PlayingKey>, now: &[(String, String, bool)], at: Instant) -> Vec<(String, String, Duration, bool)> {
+/// Add `now`'s rows and return each row that left or changed key, with its login, key, how long it was open and
+/// whether it was live, and whether no remaining row plays that login and key. Pure.
+fn track_keys(playing: &mut HashMap<String, PlayingRow>, now: &[LocalRow], at: Instant) -> Vec<Gone> {
     let mut gone = Vec::new();
-    playing.retain(|key, (login, since, live)| {
-        if now.iter().any(|(_, k, _)| k == key) {
-            return true;
+    playing.retain(|id, (login, key, since, live)| {
+        let stays = now.iter().any(|(i, l, k, _)| i == id && l.as_str() == login.as_str() && k.as_str() == key.as_str());
+        if !stays {
+            gone.push((login.clone(), key.clone(), at.saturating_duration_since(*since), *live));
         }
-        gone.push((login.clone(), key.clone(), at.saturating_duration_since(*since), *live));
-        false
+        stays
     });
-    for (login, key, live) in now {
-        playing.entry(key.clone()).or_insert_with(|| (login.clone(), at, *live));
+    for (id, login, key, live) in now {
+        playing.entry(id.clone()).or_insert_with(|| (login.clone(), key.clone(), at, *live));
     }
-    gone
+    let mut told = HashSet::new();
+    gone.into_iter().map(|(login, key, held, live)| {
+        let last = !playing.values().any(|(l, k, ..)| l.as_str() == login.as_str() && k.as_str() == key.as_str())
+            && told.insert((login.clone(), key.clone()));
+        (login, key, held, live, last)
+    }).collect()
 }
 
 /// A linked device's presence.
@@ -999,7 +1013,7 @@ pub(crate) fn passed(core: &Core, key: &str) -> Option<String> {
 
 /// Whether one of the devices, or this one, plays on `login`, or stands still in what it plays.
 pub(crate) fn plays_on(core: &Core, login: &str) -> bool {
-    watching(login) > 0 || local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(l, ..)| l.as_str() == login)
+    watching(login) > 0 || local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(_, l, ..)| l.as_str() == login)
 }
 
 /// The connection this server had for all of them is closed: the provider counts it from now (pass.rs).
@@ -1014,17 +1028,19 @@ fn tell(core: &Core) {
     // With no server to tell, it is looked for again after a while; the player is followed all the same.
     let mut again = Instant::now();
     let mut server = 0;
-    let mut playing = HashMap::<String, PlayingKey>::new();
+    let mut playing = HashMap::<String, PlayingRow>::new();
     loop {
         {
             let n = LOGINS.news.lock().unwrap();
             seen = *LOGINS.changed.wait_timeout_while(n, TELL, |n| *n == seen).unwrap().0;
         }
-        // Each pane that closed: the gate only knew that it was sent there.
+        // Each pane that closed or moved on: the gate only knew that it was sent there, and hears once per key.
         let at_now = Instant::now();
         let now = local_keys(core, &crate::lanpeer::local_presence());
-        for (login, key, held, live) in track_keys(&mut playing, &now, at_now) {
-            GATE.heard(&login, &key, true);
+        for (login, key, held, live, last) in track_keys(&mut playing, &now, at_now) {
+            if last {
+                GATE.heard(&login, &key, true);
+            }
             // This device's own is in no row, but it is counted as long as any other's.
             let e = Ended { name: core.link.name(), live, at: at_now, held, told: true, read: false };
             ended(&mut LOGINS.state.lock().unwrap().ended, &login, e);
@@ -1763,19 +1779,59 @@ mod tests {
     fn a_pane_that_leaves_is_ended_with_its_own_hold_and_the_others_keep_theirs() {
         let t = Instant::now();
         let mut playing = HashMap::new();
-        let key = |k: &str, live: bool| ("a".to_string(), k.to_string(), live);
-        assert!(track_keys(&mut playing, &[key("live|a|1", true), key("live|a|2", true)], t).is_empty());
+        let row = |id: &str, k: &str, live: bool| (id.to_string(), "a".to_string(), k.to_string(), live);
+        assert!(track_keys(&mut playing, &[row("p0", "live|a|1", true), row("p1", "live|a|2", true)], t).is_empty());
         let later = t + Duration::from_secs(5);
-        let gone = track_keys(&mut playing, &[key("live|a|2", true), key("movie|a|3", false)], later);
-        assert_eq!(gone, vec![("a".to_string(), "live|a|1".to_string(), Duration::from_secs(5), true)]);
+        let gone = track_keys(&mut playing, &[row("p1", "live|a|2", true), row("p2", "movie|a|3", false)], later);
+        assert_eq!(gone, vec![("a".to_string(), "live|a|1".to_string(), Duration::from_secs(5), true, true)]);
         assert_eq!(playing.len(), 2, "the pane that stayed and the one added");
-        assert_eq!(playing["live|a|2"], ("a".to_string(), t, true), "its hold started when it was first heard");
-        assert_eq!(playing["movie|a|3"], ("a".to_string(), later, false));
+        assert_eq!(playing["p1"], ("a".to_string(), "live|a|2".to_string(), t, true), "its hold started when it was first heard");
+        assert_eq!(playing["p2"], ("a".to_string(), "movie|a|3".to_string(), later, false));
         let gone = track_keys(&mut playing, &[], later + Duration::from_secs(1));
         assert_eq!(gone.len(), 2, "closing everything ends each pane once");
-        assert!(gone.contains(&("a".to_string(), "live|a|2".to_string(), Duration::from_secs(6), true)));
-        assert!(gone.contains(&("a".to_string(), "movie|a|3".to_string(), Duration::from_secs(1), false)));
+        assert!(gone.contains(&("a".to_string(), "live|a|2".to_string(), Duration::from_secs(6), true, true)));
+        assert!(gone.contains(&("a".to_string(), "movie|a|3".to_string(), Duration::from_secs(1), false, true)));
         assert!(playing.is_empty());
+    }
+
+    #[test]
+    fn two_panes_with_one_key_are_ended_one_row_at_a_time() {
+        let t = Instant::now();
+        let rows = |p: &Value| -> Vec<LocalRow> {
+            present_keys(p).into_iter().filter_map(|(id, playlist, key, live)| (playlist == "p1").then(|| (id, "a".to_string(), key, live))).collect()
+        };
+        let both = presence(json!([pane("p0", live("Same", "p1", "7"), true), pane("p1", live("Same", "p1", "7"), true)]));
+        let mut playing = HashMap::new();
+        assert_eq!(rows(&both).len(), 2, "two panes with one key are two rows");
+        assert!(track_keys(&mut playing, &rows(&both), t).is_empty());
+        let later = t + Duration::from_secs(5);
+        let one = presence(json!([pane("p1", live("Same", "p1", "7"), true)]));
+        assert_eq!(
+            track_keys(&mut playing, &rows(&one), later),
+            vec![("a".to_string(), "live|p1|7".to_string(), Duration::from_secs(5), true, false)],
+            "the closed pane ends, but the gate still holds the key for the open one"
+        );
+        assert_eq!(playing.len(), 1, "the open pane keeps its hold");
+        assert_eq!(playing["mv:p1"], ("a".to_string(), "live|p1|7".to_string(), t, true));
+        assert_eq!(
+            track_keys(&mut playing, &[], later + Duration::from_secs(1)),
+            vec![("a".to_string(), "live|p1|7".to_string(), Duration::from_secs(6), true, true)],
+            "the last pane on the key tells the gate"
+        );
+    }
+
+    #[test]
+    fn a_row_that_changes_key_ends_its_old_stream_first() {
+        let t = Instant::now();
+        let mut playing = HashMap::new();
+        let row = |k: &str| vec![("mv:p0".to_string(), "a".to_string(), k.to_string(), true)];
+        assert!(track_keys(&mut playing, &row("live|a|1"), t).is_empty());
+        let later = t + Duration::from_secs(7);
+        assert_eq!(
+            track_keys(&mut playing, &row("live|a|2"), later),
+            vec![("a".to_string(), "live|a|1".to_string(), Duration::from_secs(7), true, true)]
+        );
+        assert_eq!(playing["mv:p0"], ("a".to_string(), "live|a|2".to_string(), later, true), "the new key starts its own hold");
     }
 
     #[test]
