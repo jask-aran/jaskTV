@@ -321,6 +321,13 @@ impl Provider {
         self.vod_moved();
     }
 
+    /// A condvar wake that moves nothing: a wait must rest again rather than count it as the lists moving.
+    #[cfg(test)]
+    pub(crate) fn spurious_vod_wake_for_test(&self) {
+        let _wait = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
+        self.vod_cv.notify_all();
+    }
+
     /// A stamp of the provider's VOD lists (source, bytes, items and fetch time), for a waiter to notice a copy
     /// finished without serialising the whole status on every look.
     pub fn vod_stamp(&self) -> String {
@@ -728,9 +735,12 @@ impl Provider {
     /// A look only wakes it when the slots are due; looking sooner changes nothing.
     fn wait_for_slots(&self) {
         let mut guard = self.slots_wake.lock().unwrap_or_else(|e| e.into_inner());
+        if self.slots_due() {
+            return;
+        }
+        #[cfg(test)]
+        self.slot_rests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while !self.slots_due() {
-            #[cfg(test)]
-            self.slot_rests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             guard = self.slots_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1609,13 +1619,23 @@ impl Provider {
 
     /// Waits up to `timeout` for the VOD lists to move past `seen`, returning the version now. One wait, not a check every half second.
     pub fn wait_vod(&self, seen: u64, timeout: Duration) -> u64 {
-        let guard = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
+        let end = Instant::now() + timeout;
+        let mut guard = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
         if self.vod_version() == seen {
-            #[cfg(test)]
             self.vod_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = self.vod_cv.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
         }
-        self.vod_version()
+        loop {
+            let now = self.vod_version();
+            if now != seen {
+                return now;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return now;
+            }
+            guard = self.vod_cv.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
     /// Downloads one list to a temporary file and keeps it only if it's a JSON array that hasn't collapsed.
@@ -2399,8 +2419,14 @@ mod tests {
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
         let p = Provider::new(dir.join("provider"), link, true);
         let seen = p.vod_version();
+        let noisy = p.clone();
+        let noise = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            noisy.spurious_vod_wake_for_test();
+        });
         let at = Instant::now();
         assert_eq!(p.wait_vod(seen, Duration::from_millis(1200)), seen);
+        noise.join().unwrap();
         assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
         assert_eq!(p.vod_checks(), 1, "a quiet wait checked more than once");
         let other = p.clone();

@@ -629,7 +629,7 @@ mod tests {
         assert!(!woke, "nothing changed during the quiet wait");
         assert!(quiet >= Duration::from_millis(1100), "the shared loop's wait ended early after {quiet:?}");
         assert_eq!(link.sign_in_epoch(), epoch, "nothing moved the epoch during the quiet wait");
-        assert!((1..=2).contains(&checks), "the shared loop's quiet wait checked {checks} times in 1.2 s");
+        assert_eq!(checks, 1, "the shared loop's quiet wait checked {checks} times in 1.2 s");
         match rx.recv_timeout(Duration::from_secs(1)).expect("the shared loop rested again") {
             RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_secs(5)),
             RestEvent::Done(..) => panic!("the shared loop stopped before its second rest"),

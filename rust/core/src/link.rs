@@ -568,6 +568,11 @@ impl Link {
         self.path.with_file_name("synced.json")
     }
 
+    /// Core's own data folder: the folder holding its state file (the app's data folder, or a test's own).
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+    }
+
     fn load_synced(&self, signed_in: bool) {
         let Some(mut v) = read_kept::<serde_json::Value>(&self.synced_path()) else {
             return;
@@ -738,13 +743,20 @@ impl Link {
     }
 
     /// Waits up to `timeout` for a [Link::wake_data] after `epoch`; the epoch is rechecked under the lock so a
-    /// wake landing between the caller's check and this wait returns at once.
+    /// wake landing between the caller's check and this wait returns at once, and a spurious wake rests again.
     pub(crate) fn wait_data_change(&self, epoch: u64, timeout: Duration) {
-        let guard = self.data_wake.lock().unwrap();
-        if self.data_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-            return;
+        let end = Instant::now() + timeout;
+        let mut guard = self.data_wake.lock().unwrap();
+        loop {
+            if self.data_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            guard = self.data_wake_cv.wait_timeout(guard, left).unwrap().0;
         }
-        let _ = self.data_wake_cv.wait_timeout(guard, timeout);
     }
 
     /// Whether a [Link::wake_run] landed since `epoch` was read (a sign-in state change:
@@ -759,11 +771,18 @@ impl Link {
     /// epoch only here). The epoch is rechecked under the lock, closing the window between
     /// that check and the wait itself: a wake in between changes it, so this returns at once.
     fn wait_run_since(&self, epoch: u64, timeout: Duration) {
-        let guard = self.run_wake.lock().unwrap();
-        if self.woke_since(epoch) {
-            return;
+        let end = Instant::now() + timeout;
+        let mut guard = self.run_wake.lock().unwrap();
+        loop {
+            if self.woke_since(epoch) {
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            guard = self.run_wake_cv.wait_timeout(guard, left).unwrap().0;
         }
-        let _ = self.run_wake_cv.wait_timeout(guard, timeout).unwrap();
     }
 
     /// Waits up to `timeout` for a [Link::wake_run] from now.
@@ -779,9 +798,9 @@ impl Link {
     pub(crate) fn wait_sign_in_change(&self, epoch: u64, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         let mut seen = self.run_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        self.rest_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         loop {
-            #[cfg(test)]
-            self.rest_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.sign_in_epoch() != epoch {
                 return true;
             }
@@ -814,6 +833,18 @@ impl Link {
     pub(crate) fn sign_in_moved_for_test(&self) {
         self.sign_in_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.wake_run();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spurious_data_wake_for_test(&self) {
+        let _guard = self.data_wake.lock().unwrap();
+        self.data_wake_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn spurious_run_wake_for_test(&self) {
+        let _guard = self.run_wake.lock().unwrap();
+        self.run_wake_cv.notify_all();
     }
 
     /// The current sign-in epoch (see the `sign_in_epoch` field): background
@@ -4545,11 +4576,17 @@ mod tests {
         let (dir, link) = load_saved("sign-in-rest", Saved::default(), "");
         let epoch = link.sign_in_epoch();
         link.reset_rest_checks();
+        let noisy = link.clone();
+        let noise = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            noisy.wake_run();
+        });
         let at = Instant::now();
         assert!(!link.wait_sign_in_change(epoch, Duration::from_millis(1200)), "nothing changed");
+        noise.join().unwrap();
         assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
         let checks = link.rest_checks();
-        assert!(checks <= 2, "a quiet wait checked {checks} times in 1.2 s");
+        assert_eq!(checks, 1, "a quiet wait checked {checks} times in 1.2 s");
         let other = link.clone();
         let mover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
@@ -4561,6 +4598,40 @@ mod tests {
         let elapsed = at.elapsed();
         mover.join().unwrap();
         assert!(elapsed < Duration::from_millis(200), "a sign-in took {elapsed:?} to wake the wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_data_wait_rests_through_a_spurious_wake() {
+        let (dir, link) = load_saved("data-spurious", Saved::default(), "");
+        let seen = link.data_epoch();
+        let noisy = link.clone();
+        let noise = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            noisy.spurious_data_wake_for_test();
+        });
+        let at = Instant::now();
+        link.wait_data_change(seen, Duration::from_millis(900));
+        noise.join().unwrap();
+        assert!(at.elapsed() >= Duration::from_millis(850), "a spurious data wake ended the wait early");
+        assert_eq!(link.data_epoch(), seen, "nothing moved the data epoch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_wait_rests_through_a_spurious_wake() {
+        let (dir, link) = load_saved("run-spurious", Saved::default(), "");
+        let seen = link.run_epoch.load(Ordering::SeqCst);
+        let noisy = link.clone();
+        let noise = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            noisy.spurious_run_wake_for_test();
+        });
+        let at = Instant::now();
+        link.wait_run_since(seen, Duration::from_millis(900));
+        noise.join().unwrap();
+        assert!(at.elapsed() >= Duration::from_millis(850), "a spurious run wake ended the wait early");
+        assert_eq!(link.run_epoch.load(Ordering::SeqCst), seen, "nothing moved the run epoch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

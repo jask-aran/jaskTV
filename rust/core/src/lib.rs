@@ -1964,7 +1964,7 @@ impl Core {
             (["media", id, _name], true) => {
                 match self.media.as_ref().and_then(|m| m.file(id)) {
                     Some(file) => {
-                        if recordings_routes::is_growing(&file) {
+                        if recordings_routes::is_growing(self, &file) {
                             recordings_routes::media_growing(self, request, &file);
                         } else {
                             library::serve(request, &file);

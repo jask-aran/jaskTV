@@ -255,7 +255,7 @@ impl Matcher {
     fn pass_at(&self) -> Pass {
         Pass {
             epoch: self.link.sign_in_epoch(),
-            sources: self.provider.vod_sources(),
+            sources: self.provider.sources(),
             key: self.tmdb_key(),
             stamp: self.provider_stamp(),
         }
@@ -263,7 +263,7 @@ impl Matcher {
 
     fn pass_changed(&self, at: &Pass) -> bool {
         self.link.sign_in_epoch() != at.epoch
-            || self.provider.vod_sources() != at.sources
+            || self.provider.sources() != at.sources
             || self.provider_stamp() != at.stamp
             || (at.key.is_none() && self.tmdb_key().is_some())
     }

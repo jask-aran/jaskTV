@@ -941,14 +941,7 @@ enum RestEvent {
 
 /// Rests the catalogue loop until the VOD lists move past `seen` or `wait` ends, returning the version then.
 fn wait_for_vod(provider: &crate::provider::Provider, seen: u64, wait: Duration) -> u64 {
-    let end = Instant::now() + wait;
-    let mut now = seen;
-    while now == seen {
-        let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() { break; }
-        now = provider.wait_vod(now, left);
-    }
-    now
+    provider.wait_vod(seen, wait)
 }
 
 impl Api {
@@ -7734,10 +7727,16 @@ mod catalogue_wait_tests {
             RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_millis(1200)),
             RestEvent::Done(..) => panic!("the catalogue loop finished before entering its quiet wait"),
         }
+        let noisy = p.clone();
+        let noise = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            noisy.spurious_vod_wake_for_test();
+        });
         let (quiet, quiet_now) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
             RestEvent::Done(elapsed, now) => (elapsed, now),
             RestEvent::Entered(_) => panic!("the catalogue loop entered another wait before the first ended"),
         };
+        noise.join().unwrap();
         assert_eq!(quiet_now, seen, "nothing changed during the quiet wait");
         assert!(quiet >= Duration::from_millis(1100), "the catalogue loop's wait ended early after {quiet:?}");
         let checks = p.vod_checks();

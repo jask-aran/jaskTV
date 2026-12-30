@@ -25,10 +25,6 @@ const SOON: i64 = 5 * 60_000;
 const NOW: i64 = 60_000;
 const FRESH: u64 = 30;
 
-/// Tests that touch the one active.json beside core serialize on it.
-#[cfg(test)]
-pub(crate) static ACTIVE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 // ---- records, names and safe JSON ----------------------------------------------------------------------------------
 
 fn rec_map(core: &Core) -> BTreeMap<String, Value> {
@@ -266,8 +262,14 @@ fn folder_of(core: &Core) -> PathBuf {
     core.library.as_ref().map(|l| l.folder()).unwrap_or_else(|| crate::base_dir().join("recordings"))
 }
 
-fn active_path() -> PathBuf {
-    crate::base_dir().join("recordings").join("active.json")
+/// Where this core keeps the marker of its running recordings: in its data folder, beside its state.
+pub(crate) fn active_path(core: &Core) -> PathBuf {
+    core.link.data_dir().join("active.json")
+}
+
+/// The marker's old place inside the data folder; read once so a recording running through an update is still found.
+fn old_active_path(core: &Core) -> PathBuf {
+    core.link.data_dir().join("recordings").join("active.json")
 }
 
 #[derive(Clone, Deserialize)]
@@ -282,8 +284,32 @@ struct ActiveEntry {
     started: i64,
 }
 
-fn active_entries() -> Vec<ActiveEntry> {
-    crate::link::read_kept::<Vec<ActiveEntry>>(&active_path()).unwrap_or_default()
+/// The running recordings of this core, taking over a pre-update marker from its old place once.
+pub(crate) fn read_active<T: DeserializeOwned>(core: &Core) -> Option<T> {
+    let new = active_path(core);
+    if let Some(entries) = crate::link::read_kept::<T>(&new) {
+        return Some(entries);
+    }
+    let old = old_active_path(core);
+    let bytes = std::fs::read(&old).ok()?;
+    let entries: T = serde_json::from_slice(&bytes).ok()?;
+    if let Some(parent) = new.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Move, not copy: the old place is read once. If a new marker was written meanwhile, it stays the truth.
+    if std::fs::hard_link(&old, &new).is_ok() || new.exists() {
+        let _ = std::fs::remove_file(&old);
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        if crate::link::write_kept(&new, text.as_ref()).is_ok() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    Some(entries)
+}
+
+fn active_entries(core: &Core) -> Vec<ActiveEntry> {
+    read_active::<Vec<ActiveEntry>>(core).unwrap_or_default()
 }
 
 fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
@@ -309,8 +335,8 @@ fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn active_for_job(job: &str) -> Option<(ActiveEntry, PathBuf)> {
-    active_entries().into_iter().find_map(|e| {
+fn active_for_job(core: &Core, job: &str) -> Option<(ActiveEntry, PathBuf)> {
+    active_entries(core).into_iter().find_map(|e| {
         if e.job == job {
             active_file(&e).map(|p| (e, p))
         } else {
@@ -405,7 +431,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
     let (jobs, rules) = planned_jobs(&rec, now);
     let leases = leases_of(&rec);
     let done = done_set(&rec);
-    let active = active_entries();
+    let active = active_entries(core);
     let mut upcoming: Vec<Value> = jobs
         .values()
         .filter(|j| !done.contains(&j.id))
@@ -708,7 +734,7 @@ fn action_reply(core: &Core, job: &Job, action: &str, by: &Who, rec: &BTreeMap<S
     let (_, rules) = planned_jobs(rec, now);
     let leases = leases_of(rec);
     let done = done_set(rec);
-    let active = active_entries();
+    let active = active_entries(core);
     let run = run_json(core, job, &fleet, &rules, &leases, &active, rec, now);
     (200, json!({
         "job": job.id,
@@ -751,9 +777,9 @@ fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn is_growing(path: &Path) -> bool {
+pub(crate) fn is_growing(core: &Core, path: &Path) -> bool {
     let Ok(path) = path.canonicalize() else { return false };
-    active_entries().iter().any(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path))
+    active_entries(core).iter().any(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path))
 }
 
 fn serve_closed(request: tiny_http::Request, path: &Path) {
@@ -803,10 +829,11 @@ fn growth(asked: Option<&str>, current: u64) -> Growth {
     Growth::Bytes { start, count: end.min(len - 1) - start + 1 }
 }
 
-fn serve_growing(request: tiny_http::Request, path: &Path, job: &str) {
+fn serve_growing(request: tiny_http::Request, path: &Path, job: &str, active: &Path) {
     let p = path.to_path_buf();
     let job = job.to_string();
-    crate::library::on_its_own(request, move |request| stream_growing(request, &p, &job));
+    let active = active.to_path_buf();
+    crate::library::on_its_own(request, move |request| stream_growing(request, &p, &job, &active));
 }
 
 /// A growing file read by the response's own thread: while it waits at the end for more it checks, on the reader's
@@ -820,10 +847,10 @@ struct Growing {
 }
 
 impl Growing {
-    fn open(path: &Path, start: u64, job: &str) -> std::io::Result<Growing> {
+    fn open(path: &Path, start: u64, job: &str, active: &Path) -> std::io::Result<Growing> {
         let mut file = std::fs::File::open(path)?;
         file.seek(SeekFrom::Start(start))?;
-        Ok(Growing { file, job: job.to_string(), active: active_path(), checked: Instant::now(), done: false })
+        Ok(Growing { file, job: job.to_string(), active: active.to_path_buf(), checked: Instant::now(), done: false })
     }
 }
 
@@ -862,7 +889,7 @@ impl Read for Growing {
 
 /// Writes headers and each piece as it arrives. tiny_http's response buffers a small first piece and flushes only when
 /// the reader ends, which would hold both headers and every pause's packets while the recording goes on.
-fn stream_growing(request: tiny_http::Request, path: &Path, job: &str) {
+fn stream_growing(request: tiny_http::Request, path: &Path, job: &str, active: &Path) {
     let head_only = request.method() == &tiny_http::Method::Head;
     let (major, minor) = {
         let v = request.http_version();
@@ -880,7 +907,7 @@ fn stream_growing(request: tiny_http::Request, path: &Path, job: &str) {
             return;
         }
     };
-    let Ok(mut reader) = Growing::open(path, start, job) else {
+    let Ok(mut reader) = Growing::open(path, start, job, active) else {
         let _ = request.respond(tiny_http::Response::empty(500));
         return;
     };
@@ -942,16 +969,16 @@ fn stream_growing(request: tiny_http::Request, path: &Path, job: &str) {
 }
 
 pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
-    if let Some((entry, path)) = active_for_job(id) {
-        serve_growing(request, &path, &entry.job);
+    if let Some((entry, path)) = active_for_job(core, id) {
+        serve_growing(request, &path, &entry.job, &active_path(core));
         return;
     }
     let Some(path) = done_path(core, id, query) else {
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
-    if is_growing(&path) {
-        serve_growing(request, &path, id);
+    if is_growing(core, &path) {
+        serve_growing(request, &path, id, &active_path(core));
     } else {
         serve_closed(request, &path);
     }
@@ -959,21 +986,20 @@ pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Q
 
 /// Serves a media-library file that is a recording growing right now, from the same stream as `/api/recordings/file`.
 pub(crate) fn media_growing(core: &Core, request: tiny_http::Request, path: &Path) -> bool {
-    let _ = core;
-    if !is_growing(path) {
+    if !is_growing(core, path) {
         return false;
     }
-    let job = active_entries()
+    let job = active_entries(core)
         .into_iter()
         .find(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path.canonicalize().unwrap_or_default()))
         .map(|e| e.job)
         .unwrap_or_default();
-    serve_growing(request, path, &job);
+    serve_growing(request, path, &job, &active_path(core));
     true
 }
 
 fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
-    if active_for_job(id).is_some() {
+    if active_for_job(core, id).is_some() {
         return (400, json!({ "error": "the recording is still running" }));
     }
     let Some(v) = rec.get(&format!("done|{}", id)) else {
@@ -1184,7 +1210,7 @@ pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
             },
         });
     };
-    for e in active_entries() {
+    for e in active_entries(core) {
         let Some(path) = active_file(&e) else { continue };
         let meta = std::fs::metadata(&path).ok();
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1650,14 +1676,13 @@ mod tests {
 
     #[test]
     fn a_recording_being_written_streams_past_its_first_end_and_waits_for_more() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188 * 2]).unwrap();
         let job_id = format!("grow-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
@@ -1744,14 +1769,13 @@ mod tests {
 
     #[test]
     fn a_growing_finite_range_uses_chunked_framing_and_ends_at_eof() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-finite");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188]).unwrap();
         let job_id = format!("growf-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
@@ -1828,7 +1852,6 @@ mod tests {
 
     #[test]
     fn a_suffix_range_on_a_growing_recording_starts_at_its_last_bytes_and_names_no_total() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-suffix");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1836,7 +1859,7 @@ mod tests {
         let data: Vec<u8> = (0..400u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
         let job_id = format!("grow-suffix-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
@@ -1857,14 +1880,13 @@ mod tests {
 
     #[test]
     fn a_growing_recording_sends_its_headers_before_any_media_arrives() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-empty");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, Vec::<u8>::new()).unwrap();
         let job_id = format!("grow-empty-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
@@ -1923,19 +1945,18 @@ mod tests {
 
     #[test]
     fn a_growing_reader_stops_when_its_job_leaves_the_active_marker() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-reader");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188]).unwrap();
         let job_id = format!("grow-reader-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
         crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
-        let mut reader = Growing::open(&path, 0, &job_id).unwrap();
+        let mut reader = Growing::open(&path, 0, &job_id, &dir.join("active.json")).unwrap();
         let mut buf = [0u8; 256];
         assert_eq!(reader.read(&mut buf).unwrap(), 188);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2043,19 +2064,62 @@ mod tests {
     }
 
     #[test]
+    fn two_cores_keep_their_own_active_markers() {
+        let dir1 = temp("own-one");
+        let dir2 = temp("own-two");
+        let mut bodies = Vec::new();
+        for (dir, tag, byte) in [(&dir1, "one", 0x11u8), (&dir2, "two", 0x22u8)] {
+            let folder = dir.join("library");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("grow.ts"), vec![byte; 188]).unwrap();
+            let job = format!("grow-own-{tag}-{}", std::process::id());
+            let entry = json!({ "job": job, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+            crate::link::write_kept(&dir.join("active.json"), &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
+            let core = core_at(dir, false, vec![], None);
+            let (head, body) = ask_file(&core, &job, Some("bytes=0-187"));
+            assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+            bodies.push(body);
+        }
+        assert!(bodies[0].windows(188).any(|w| w.iter().all(|b| *b == 0x11)), "the first core served another core's marker");
+        assert!(bodies[1].windows(188).any(|w| w.iter().all(|b| *b == 0x22)), "the second core served another core's marker");
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn an_active_marker_in_the_old_place_is_read_once_and_moved() {
+        let dir = temp("old-marker");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let data: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(folder.join("grow.ts"), &data).unwrap();
+        let job = format!("grow-old-{}", std::process::id());
+        let old = dir.join("recordings").join("active.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let entry = json!({ "job": job, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        crate::link::write_kept(&old, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let (head, body) = ask_file(&core, &job, Some("bytes=-100"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(body.windows(100).any(|w| w == &data[200..]), "the old marker's bytes did not stream");
+        assert!(!old.exists(), "the old marker was left to be read again");
+        assert!(dir.join("active.json").exists(), "the old marker was not taken over by this core");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_growing_reader_leaves_a_damaged_active_marker_for_the_recorder() {
-        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-bad-marker");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188]).unwrap();
         let job_id = format!("grow-bad-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let ap = active_path();
+        let ap = dir.join("active.json");
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         std::fs::write(&ap, b"{broken").unwrap();
-        let mut reader = Growing::open(&path, 0, &job_id).unwrap();
+        let mut reader = Growing::open(&path, 0, &job_id, &dir.join("active.json")).unwrap();
         let mut buf = [0u8; 256];
         assert_eq!(reader.read(&mut buf).unwrap(), 188);
         assert_eq!(reader.read(&mut buf).unwrap(), 0, "the damaged marker ended the stream");

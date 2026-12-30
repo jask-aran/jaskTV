@@ -2105,12 +2105,12 @@ fn run_loop(core: Arc<crate::Core>) {
     let me = me_of(&core);
     let folder = folder_of(&core);
     let _ = std::fs::create_dir_all(&folder);
-    let active_path = crate::base_dir().join("recordings").join("active.json");
+    let active_path = crate::recordings_routes::active_path(&core);
     let mut coord = Coordinator::new(&me);
     // Recover parts left by an earlier run, after the first records load so rules/jobs are known: inside a job's
     // window they are mended and a new part starts; expired or unknown jobs are finished and their marker cleared.
     let mut recovered: Vec<Input> = Vec::new();
-    if let Some(entries) = crate::link::read_kept::<Vec<ActiveEntry>>(&active_path) {
+    if let Some(entries) = crate::recordings_routes::read_active::<Vec<ActiveEntry>>(&core) {
         let now = crate::link::now_ms();
         for e in entries {
             let mut parts = Vec::new();
@@ -3238,9 +3238,33 @@ mod tests {
     }
 
     #[test]
+    fn the_runner_takes_over_a_marker_in_its_cores_old_place_once() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-old-marker-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = dir.join("recordings").join("active.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let entry = ActiveEntry {
+            job: "j1".into(), lease: Lease { job: "j1".into(), holder: me_of(&core), epoch: 1, until: None },
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: crate::link::now_ms(),
+        };
+        crate::link::write_kept(&old, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
+        let entries: Vec<ActiveEntry> = crate::recordings_routes::read_active(&core).expect("the old marker is read once");
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].job.as_str(), entries[0].lease.epoch), ("j1", 1));
+        assert!(!old.exists(), "the old marker was left to be read again");
+        assert!(dir.join("active.json").exists(), "the old marker was not taken over by this core");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn starting_a_part_or_finishing_a_recording_tells_the_media_library_about_it() {
         let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let _active = crate::recordings_routes::ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("jasktv-run-library-{}-{}", std::process::id(), crate::link::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
@@ -3251,9 +3275,8 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let now = crate::link::now_ms();
         let me = me_of(&core);
-        let active_path = crate::base_dir().join("recordings").join("active.json");
+        let active_path = crate::recordings_routes::active_path(&core);
         let _ = std::fs::create_dir_all(active_path.parent().unwrap());
-        let old = std::fs::read_to_string(&active_path).unwrap_or_default();
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
             active_path: active_path.clone(), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
@@ -3285,11 +3308,6 @@ mod tests {
             ..Default::default()
         }));
         let finished = in_list("Done.ts");
-        if old.is_empty() {
-            let _ = std::fs::remove_file(&active_path);
-        } else {
-            let _ = std::fs::write(&active_path, old);
-        }
         drop(in_list);
         drop(machine);
         drop(core);
