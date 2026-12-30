@@ -67,12 +67,22 @@ fn done_set(rec: &BTreeMap<String, Value>) -> BTreeSet<String> {
     rec.keys().filter_map(|k| k.strip_prefix("done|").map(str::to_string)).collect()
 }
 
+/// Both records are `#[serde(default)]`, so an older `Done` would parse as a `Finished` with no parts. Its parts list
+/// is what tells them apart; an older one names its single file directly.
+fn finished_of(v: &Value) -> Option<Finished> {
+    v.get("parts").is_some_and(Value::is_array).then(|| serde_json::from_value(v.clone()).ok()).flatten()
+}
+
+fn old_done_of(v: &Value) -> Option<Done> {
+    (!v.get("parts").is_some_and(Value::is_array)).then(|| serde_json::from_value(v.clone()).ok()).flatten()
+}
+
 fn done_models(rec: &BTreeMap<String, Value>) -> Vec<Done> {
     let mut out = Vec::new();
     for v in rec.iter().filter(|(k, _)| k.starts_with("done|")).map(|(_, v)| v) {
-        if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+        if let Some(f) = finished_of(v) {
             out.push(Done { job: f.job, title: f.title, episode: f.episode, at: f.at, end: f.end, device: f.device, file: String::new(), bytes: f.bytes, state: f.state, why: f.why, by: f.by });
-        } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+        } else if let Some(d) = old_done_of(v) {
             out.push(d);
         }
     }
@@ -191,7 +201,7 @@ fn part_json(p: &Part) -> Value {
 }
 
 fn done_row(v: &Value) -> Value {
-    if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+    if let Some(f) = finished_of(v) {
         return json!({
             "id": f.job,
             "job": f.job,
@@ -207,7 +217,7 @@ fn done_row(v: &Value) -> Value {
             "parts": f.parts.iter().map(part_json).collect::<Vec<_>>(),
         });
     }
-    if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+    if let Some(d) = old_done_of(v) {
         let state = serde_json::to_value(d.state).unwrap_or(Value::Null);
         return json!({
             "id": d.job,
@@ -367,8 +377,9 @@ fn run_json(core: &Core, job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule
     parts.sort_by(|a, b| (a.started, a.epoch, a.index).cmp(&(b.started, b.epoch, b.index)));
     parts.dedup_by(|a, b| !a.file.is_empty() && a.file == b.file);
     let bytes: u64 = parts.iter().map(|p| p.bytes).sum();
-    let percent = if job.until > job.from && now >= job.from {
-        ((now.saturating_sub(job.from)).saturating_mul(100) / (job.until - job.from)).clamp(0, 99)
+    let span = job.until.saturating_sub(job.from);
+    let percent = if span > 0 && now >= job.from {
+        (now.saturating_sub(job.from).saturating_mul(100) / span).clamp(0, 99)
     } else {
         0
     };
@@ -708,13 +719,13 @@ fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
     let rec = rec_map(core);
     let v = rec.get(&format!("done|{}", id))?;
     let folder = folder_of(core);
-    if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+    if let Some(f) = finished_of(v) {
         if let Some(n) = query.get("part").and_then(|p| p.parse::<u32>().ok()) {
             return f.parts.iter().find(|p| p.index == n).and_then(|p| safe_join(&folder, &p.file)).filter(|p| p.is_file());
         }
         return f.parts.iter().filter(|p| !p.file.is_empty()).find_map(|p| safe_join(&folder, &p.file).filter(|x| x.is_file()));
     }
-    if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+    if let Some(d) = old_done_of(v) {
         return safe_join(&folder, &d.file).filter(|p| p.is_file());
     }
     None
@@ -737,26 +748,146 @@ fn serve_closed(request: tiny_http::Request, path: &Path) {
     });
 }
 
+enum Growth {
+    Whole,
+    Bytes { start: u64, count: u64 },
+    Outside,
+}
+
+/// What a Range header asks of a recording still being written. Its end is unknown, so len is u64::MAX as in
+/// `serve_from`; a suffix range starts at the current end's last bytes and follows the rest.
+fn growth(asked: Option<&str>, current: u64) -> Growth {
+    let len = u64::MAX;
+    let Some(range) = asked else { return Growth::Whole };
+    let number = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().unwrap_or(u64::MAX));
+    let Some((first, last)) = range
+        .trim()
+        .split_once('=')
+        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+        .and_then(|(_, r)| r.trim().split_once('-'))
+    else {
+        return Growth::Whole;
+    };
+    let (start, end) = match (first, number(first), last, number(last)) {
+        ("", _, _, Some(0)) => return Growth::Outside,
+        ("", _, _, Some(n)) => (current.saturating_sub(n), u64::MAX),
+        (_, Some(a), "", _) => (a, u64::MAX),
+        (_, Some(a), _, Some(b)) if b >= a => (a, b),
+        _ => return Growth::Whole,
+    };
+    if start >= len {
+        return Growth::Outside;
+    }
+    Growth::Bytes { start, count: end.min(len - 1) - start + 1 }
+}
+
 fn serve_growing(request: tiny_http::Request, path: &Path, job: &str) {
     let going = Arc::new(AtomicBool::new(true));
-    let monitor_going = going.clone();
+    // The monitor must not keep the stream alive after the client has gone.
+    let watch = Arc::downgrade(&going);
     let monitor_job = job.to_string();
     let active = active_path();
-    std::thread::spawn(move || {
-        while monitor_going.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(100));
-            let still = crate::link::read_kept::<Vec<ActiveEntry>>(&active).unwrap_or_default().iter().any(|e| e.job == monitor_job);
-            if !still {
-                monitor_going.store(false, Ordering::Release);
-                break;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        if watch.upgrade().is_none() {
+            break;
+        }
+        let still = crate::link::read_kept::<Vec<ActiveEntry>>(&active).unwrap_or_default().iter().any(|e| e.job == monitor_job);
+        if !still {
+            if let Some(going) = watch.upgrade() {
+                going.store(false, Ordering::Release);
             }
+            break;
         }
     });
     let p = path.to_path_buf();
-    let g = going.clone();
-    // From the start with no known end: the player waits at the end for the next packets. Range starts are followed by
-    // serve_from's open(start), and every read waits while the active marker is still there.
-    crate::library::serve_from(request, path, u64::MAX, move |start| capture::follow(&p, Some(start), g.clone()).ok());
+    crate::library::on_its_own(request, move |request| stream_growing(request, &p, going));
+}
+
+/// Writes headers and each piece as it arrives. tiny_http's response buffers a small first piece and flushes only when
+/// the reader ends, which would hold both headers and every pause's packets while the recording goes on.
+fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBool>) {
+    use std::io::{Read, Write};
+    let head_only = request.method() == &tiny_http::Method::Head;
+    let (major, minor) = {
+        let v = request.http_version();
+        (v.0, v.1)
+    };
+    let asked = request.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str().to_string());
+    let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (status, start, count) = match growth(asked.as_deref(), current) {
+        Growth::Whole => (200u16, 0, u64::MAX),
+        Growth::Bytes { start, count } => (206, start, count),
+        Growth::Outside => {
+            let value = format!("bytes */{}", u64::MAX);
+            let h = tiny_http::Header::from_bytes(b"Content-Range", value.as_bytes()).unwrap();
+            let _ = request.respond(tiny_http::Response::empty(416).with_header(h));
+            return;
+        }
+    };
+    let Ok(mut reader) = capture::follow(path, Some(start), going) else {
+        let _ = request.respond(tiny_http::Response::empty(500));
+        return;
+    };
+    let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "mkv" => "video/x-matroska",
+        "ts" => "video/mp2t",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        _ => "video/mp4",
+    };
+    // Match tiny_http's framing: short known ranges get a length, others go in chunks.
+    let small = usize::try_from(count).ok().filter(|&n| n < 32_768);
+    let chunked = (major, minor) > (1, 0) && small.is_none();
+    let length = if chunked { None } else { small };
+    let last = start.saturating_add(count).saturating_sub(1);
+    let mut head = format!("HTTP/{major}.{minor} {status} {}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\n", if status == 206 { "Partial Content" } else { "OK" });
+    if status == 206 {
+        head.push_str(&format!("Content-Range: bytes {start}-{last}/{}\r\n", u64::MAX));
+    }
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else if let Some(n) = length {
+        head.push_str(&format!("Content-Length: {n}\r\n"));
+    } else {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    let mut out = request.into_writer();
+    if out.write_all(head.as_bytes()).is_err() || out.flush().is_err() {
+        return;
+    }
+    if head_only {
+        return;
+    }
+    let mut left = count;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut ok = true;
+    while left > 0 {
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        };
+        let wrote = if chunked {
+            write!(out, "{n:x}\r\n").is_ok() && out.write_all(&buf[..n]).is_ok() && out.write_all(b"\r\n").is_ok() && out.flush().is_ok()
+        } else {
+            out.write_all(&buf[..n]).is_ok() && out.flush().is_ok()
+        };
+        if !wrote {
+            ok = false;
+            break;
+        }
+        left -= n as u64;
+    }
+    if ok && chunked {
+        let _ = out.write_all(b"0\r\n\r\n");
+        let _ = out.flush();
+    }
 }
 
 pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
@@ -799,7 +930,7 @@ fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>
     let folder = folder_of(core);
     let me = me_of(core);
     let mut deleted = 0u32;
-    let done = if let Ok(mut f) = serde_json::from_value::<Finished>(v.clone()) {
+    let done = if let Some(mut f) = finished_of(v) {
         let mut remaining = Vec::new();
         for p in f.parts.drain(..) {
             let local = p.device.is_empty() || p.device == me;
@@ -827,7 +958,7 @@ fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>
             core.link.keep("rec", &format!("done|{}", id), Some(value.clone()));
             done_row(&value)
         }
-    } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+    } else if let Some(d) = old_done_of(v) {
         if d.device.is_empty() || d.device == me {
             if let Some(path) = safe_join(&folder, &d.file) {
                 match std::fs::remove_file(&path) {
@@ -967,13 +1098,13 @@ pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
         add(path, PathBuf::from(&e.folder), title, None, e.started, size, format!("rec:{}:active", e.job));
     }
     for v in rec.iter().filter(|(k, _)| k.starts_with("done|")).map(|(_, v)| v) {
-        if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+        if let Some(f) = finished_of(v) {
             for p in f.parts {
                 let Some(path) = safe_join(&folder, &p.file).filter(|x| x.is_file()) else { continue };
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(p.bytes);
                 add(path, folder.clone(), f.title.clone(), f.episode.clone(), p.started.max(f.at), size, format!("rec:{}:{}", f.job, p.index));
             }
-        } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+        } else if let Some(d) = old_done_of(v) {
             let Some(path) = safe_join(&folder, &d.file).filter(|x| x.is_file()) else { continue };
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(d.bytes);
             add(path, folder.clone(), d.title.clone(), d.episode.clone(), d.at, size, format!("rec:{}", d.job));
@@ -1365,6 +1496,39 @@ mod tests {
         let head = String::from_utf8_lossy(&all[..head_end]);
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert!(all.windows(extra.len()).any(|w| w == extra.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_done_record_still_plays_and_removes_its_file() {
+        let dir = temp("done-old");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let bytes: Vec<u8> = (0..50u8).collect();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, &bytes).unwrap();
+        let old = serde_json::to_value(Done {
+            job: "d1".into(), title: "Show".into(), episode: None, at: now - 7_200_000, end: now - 3_600_000,
+            device: "device-1".into(), file: "Show.ts".into(), bytes: 50, state: crate::recordings::State::Whole,
+            why: None, by: who("Sam"),
+        }).unwrap();
+        let shared = vec![
+            json!(["rec", "job|d1", job("d1", "Show", now - 7_200_000, now - 3_600_000, "p1", "s1")]),
+            json!(["rec", "done|d1", old]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        core.keep_downloads();
+        let list = core.media.as_ref().unwrap().list();
+        assert!(list["files"].as_array().is_some_and(|fs| fs.iter().any(|f| f["filename"] == "Show.ts")), "legacy recording not in the library: {list}");
+        let (head, body) = ask_file(&core, "d1", None);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, bytes);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["removed"].as_u64(), Some(1));
+        assert!(v["done"].is_null());
+        assert!(!file.exists(), "the file was kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
