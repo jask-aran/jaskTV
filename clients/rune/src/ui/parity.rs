@@ -808,3 +808,21 @@ fn a_tv_has_no_second_way_to_devices_in_settings() {
     assert!(rt.presented("nav-settings").is_some() || rt.presented("settings-list").is_some(), "Settings is up");
     assert!(rt.presented("open-devices").is_none(), "only the header's Devices opens them");
 }
+
+/// A phone shows a title's genres only when they fit on its facts line; long ones would wrap, so they stay off.
+#[test]
+fn a_phones_title_page_shows_genres_only_when_they_fit_one_line() {
+    if !phone_layout() { return; }
+    let mut rt = runtime(|s| {
+        let mut open = library_title(false);
+        open.card.year = Some(2020);
+        let page = open.page.as_mut().unwrap();
+        page.details = Some(Details { runtime: Some(100), age_rating: Some("PG".into()), genres: vec!["Drama".into(), "Comedy".into()], ..Default::default() });
+        s.open.push(open);
+    });
+    frames(&mut rt, 20);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Drama, Comedy")), "short genres are on the facts line");
+    rt.update(|s, _| { s.open[0].page.as_mut().unwrap().details.as_mut().unwrap().genres = vec!["Science Fiction".into(), "Documentary".into(), "Thriller".into()]; });
+    frames(&mut rt, 20);
+    assert!(!rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Science Fiction"))), "long genres would wrap the line");
+}

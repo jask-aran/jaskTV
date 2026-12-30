@@ -5467,7 +5467,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                 title_art(s, Some(logo), &card.title, width.min(250.0), 45.0)
             } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
             // As high as they are once TMDB’s are among them: a show’s are two lines, and the ratings one more.
-            .child(title_badges(s, card, page, d).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 45.0, _ => 72.0 }));
+            .child(title_badges(s, card, page, d, width).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 45.0, _ => 72.0 }));
         info = info.child(match files_known { Some(p) => play_buttons(s, p, card, &eps, width), None => actions_room(s, page, width) });
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
@@ -5495,7 +5495,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             let tag_size = if on_tv() { 13.0 } else { 15.5 };
             head = head.child(label("\u{a0}", tag_size, 400.0, white(0.0)).font(TextStyle::new(tag_size, 400.0).italic()));
         }
-        head = head.child(title_badges(s, card, page, d).key("title-facts"));
+        head = head.child(title_badges(s, card, page, d, width).key("title-facts"));
 
         let wash = c(CANVAS);
         let hero = el().key("title-hero").w_full().h(height)
@@ -5584,9 +5584,17 @@ fn of_this_library(page: &TitlePage) -> bool {
     page.own.iter().any(|e| e.media_key.starts_with("own:") && !e.media_key.starts_with("own:jf-"))
 }
 
+/// Whether a phone's facts, with the genres after them, fit on one line at `width`. Rune measures text as it draws it,
+/// so this goes by a wide letter's width, as `title_size` does.
+fn phone_facts_fit(facts: &[String], genres: &str, width: f32) -> bool {
+    let chars: usize = facts.iter().map(|f| f.chars().count()).sum::<usize>() + genres.chars().count();
+    chars as f32 * 13.0 * 0.6 + 10.0 * facts.len() as f32 <= width
+}
+
 /// Title metadata: one balanced, wrapping line of network/quality marks, facts and ratings
-/// (ratings sit inline with the facts instead of taking a line of their own).
-fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Details>) -> El {
+/// (ratings sit inline with the facts instead of taking a line of their own). On a phone the genres join the facts only
+/// when the line fits without wrapping.
+fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Details>, width: f32) -> El {
     let info = page.map(|p| &p.card).unwrap_or(card);
     let phone = compact();
     let mut line = row().w_full().items_center().gap(10.0).flex_wrap();
@@ -5621,10 +5629,12 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
         else if m >= 60 { format!("{}h {}m", m / 60, m % 60) } else { format!("{m}m") });
     let seasons = d.and_then(|d| d.seasons).filter(|_| card.show).map(|n| format!("{n} season{}", if n == 1 { "" } else { "s" }));
     let genres = d.map(|d| &d.genres).filter(|g| !g.is_empty()).unwrap_or(&card.genres);
-    let facts: Vec<String> = [card.year.or(info.year).or(d.and_then(|d| d.year)).map(|y| y.to_string()), d.and_then(|d| d.age_rating.clone()),
+    let genre_text = genres[..genres.len().min(3)].join(", ");
+    let mut facts: Vec<String> = [card.year.or(info.year).or(d.and_then(|d| d.year)).map(|y| y.to_string()), d.and_then(|d| d.age_rating.clone()),
         runtime, seasons, d.and_then(|d| d.status.clone()).or_else(|| info.status.clone()),
-        (!phone && !genres.is_empty()).then(|| genres[..genres.len().min(3)].join(", "))]
+        (!phone && !genre_text.is_empty()).then(|| genre_text.clone())]
         .into_iter().flatten().filter(|f| !f.is_empty()).collect();
+    if phone && !genre_text.is_empty() && phone_facts_fit(&facts, &genre_text, width) { facts.push(genre_text); }
     if phone {
         for fact in &facts { line = line.child(label(fact.clone(), 13.0, 500.0, c(0xEDEDED))); }
     } else if !facts.is_empty() {
@@ -8803,7 +8813,7 @@ mod network_logo_tests {
     /// The first title found, as its page and as a card have it.
     fn both(s: &State, _: &mut Cx<State>) -> El {
         let card = &s.results.as_ref().unwrap()[0];
-        col().size(400.0, 200.0).gap(60.0).child(title_badges(s, card, None, None)).child(el().size(200.0, 60.0).child(network_quality_pill(s, card, 0.0, "t").unwrap()))
+        col().size(400.0, 200.0).gap(60.0).child(title_badges(s, card, None, None, 400.0)).child(el().size(200.0, 60.0).child(network_quality_pill(s, card, 0.0, "t").unwrap()))
     }
 
     /// In white, a logo with nothing see-through in it is a plain white box: it shows as it is, on a card and on its title's page.
