@@ -1056,6 +1056,8 @@ pub(super) struct Addons {
     editing: Mutex<()>,
     /// What each add-on's manifest last said it can do, by id: newer than what the saved list has, and written into it.
     learnt: Mutex<HashMap<String, Can>>,
+    /// Whether a manifest taught something not yet written into the saved list.
+    changed: AtomicBool,
     /// How long a quick answer may take once its request starts, and how long it may wait for a worker first.
     wait: Duration,
     queued: Duration,
@@ -1073,6 +1075,7 @@ impl Default for Addons {
             inflight: Mutex::new(HashMap::new()),
             editing: Mutex::new(()),
             learnt: Mutex::new(HashMap::new()),
+            changed: AtomicBool::new(false),
             wait: QUICK,
             queued: QUEUED,
             file: None,
@@ -1109,7 +1112,11 @@ impl Addons {
                     c.name = "List".into();
                 }
             }
-            self.learnt.lock().unwrap().insert(a.id.clone(), Can::of(&m));
+            let can = Can::of(&m);
+            let mut learnt = self.learnt.lock().unwrap();
+            if learnt.insert(a.id.clone(), can) != Some(can) {
+                self.changed.store(true, Ordering::Relaxed);
+            }
             m
         })
     }
@@ -1136,9 +1143,22 @@ impl Addons {
     /// Writes what manifests have said into the account's list, beside each name, where it differs. The list is read again
     /// under the lock: a change made meanwhile is kept.
     fn remember(&self, core: &Core) {
-        let learnt = self.learnt.lock().unwrap().clone();
+        self.remember_into(|| list(core), |addons| {
+            core.link.put_and_share("st", SETTING, setting_rows(addons), |r| core.lan.share(r)).is_ok()
+        });
+    }
+
+    /// Only reads the list when a manifest has taught something new; a failed write is tried again next time.
+    fn remember_into(&self, read: impl FnOnce() -> Vec<Addon>, write: impl FnOnce(&[Addon]) -> bool) {
+        let learnt = {
+            let learnt = self.learnt.lock().unwrap();
+            if !self.changed.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            learnt.clone()
+        };
         let _one = self.editing.lock().unwrap();
-        let mut addons = list(core);
+        let mut addons = read();
         let mut changed = false;
         for a in &mut addons {
             if let Some(can) = learnt.get(&a.id).filter(|c| a.can != Some(**c)) {
@@ -1146,8 +1166,8 @@ impl Addons {
                 changed = true;
             }
         }
-        if changed {
-            let _ = core.link.put_and_share("st", SETTING, setting_rows(&addons), |r| core.lan.share(r));
+        if changed && !write(&addons) {
+            self.changed.store(true, Ordering::Relaxed);
         }
     }
 

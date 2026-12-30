@@ -1095,3 +1095,36 @@ fn an_opening_handed_out_again_does_not_build_the_addon_list_again() {
     assert_eq!(open().map(|(url, _)| url).as_deref(), Some("https://x/film"), "the second ask uses the opening at hand");
     assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1, "the add-on list is built once, not for every ask");
 }
+
+
+#[test]
+fn what_a_manifest_taught_is_written_once_and_only_when_new() {
+    let (base, _) = serve(|url| match url {
+        "/a/manifest.json" => (200, json!({ "id": "a", "name": "A", "resources": ["meta"] }).to_string()),
+        "/b/manifest.json" => (200, json!({ "id": "b", "name": "B", "resources": ["catalog"] }).to_string()),
+        _ => (404, String::new()),
+    });
+    let addons = Addons::default();
+    let a = Addon::new(&format!("{base}/a/manifest.json"), "A").unwrap();
+    let b = Addon::new(&format!("{base}/b/manifest.json"), "B").unwrap();
+    let (reads, writes) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    let remember = || addons.remember_into(
+        || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![a.clone(), b.clone()]
+        },
+        |rows| {
+            writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            rows.iter().any(|r| r.can.is_some())
+        },
+    );
+    addons.manifest_json(&a).unwrap();
+    remember();
+    assert_eq!((reads.load(std::sync::atomic::Ordering::SeqCst), writes.load(std::sync::atomic::Ordering::SeqCst)), (1, 1));
+    addons.manifest_json(&a).unwrap();
+    remember();
+    assert_eq!((reads.load(std::sync::atomic::Ordering::SeqCst), writes.load(std::sync::atomic::Ordering::SeqCst)), (1, 1), "nothing new was learnt, so the list isn't read again");
+    addons.manifest_json(&b).unwrap();
+    remember();
+    assert_eq!((reads.load(std::sync::atomic::Ordering::SeqCst), writes.load(std::sync::atomic::Ordering::SeqCst)), (2, 2), "a new manifest is written");
+}
