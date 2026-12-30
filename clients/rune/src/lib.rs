@@ -4754,6 +4754,16 @@ impl State {
     /// The Library, saved or live, in place of the one there was.
     fn library_came(&mut self, lib: Library) {
         let saved = lib.cached;
+        // The live answer usually repeats the saved one already painted: nothing a listing reads
+        // changed, so keep the painted cards and only run the non-listing side effects.
+        if self.watching == lib.watching
+            && self.library.as_ref().is_some_and(|old| old.watching == lib.watching
+                && old.owned == lib.owned && old.watchlist == lib.watchlist) {
+            if let Some(old) = &mut self.library { old.cached = saved; }
+            app_icon::tell(self);
+            if !saved { self.show_jump_list(); }
+            return;
+        }
         self.watching = lib.watching.clone();
         self.library = Some(lib);
         app_icon::tell(self);
@@ -12639,6 +12649,35 @@ mod tests {
         assert_eq!(preload_order(None), [None, Some(0), Some(1)]);
         assert_eq!(preload_order(Some(0)), [Some(0), None, Some(1)]);
         assert_eq!(preload_order(Some(1)), [Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn a_live_library_equal_to_the_saved_one_does_not_relist() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let saved = Library {
+            watching: vec![Watching { key: "w1".into(), ..Default::default() }],
+            owned: vec![Card { key: "m1".into(), title: "Film".into(), ..Default::default() }],
+            watchlist: vec![Card { key: "m2".into(), title: "Later".into(), ..Default::default() }],
+            cached: true,
+        };
+        s.library_came(saved.clone());
+        let rev = s.listing_rev;
+        let mut live = saved;
+        live.cached = false;
+        s.library_came(live);
+        assert_eq!(s.listing_rev, rev, "same library: no listing revision bump");
+        assert!(!s.library.as_ref().unwrap().cached, "the live cached flag is kept");
+        let mut changed = s.library.as_ref().unwrap().clone();
+        changed.watchlist.push(Card { key: "m3".into(), title: "New".into(), ..Default::default() });
+        s.library_came(changed);
+        assert_eq!(s.listing_rev, rev + 1, "a changed library still relists");
+        // A library whose watching rows differ from the state's still takes the normal path.
+        s.watching.clear();
+        let (rev, same) = (s.listing_rev, s.library.as_ref().unwrap().clone());
+        s.library_came(same);
+        assert_eq!(s.listing_rev, rev + 1);
+        assert_eq!(s.watching.len(), 1);
     }
 
     #[test]
