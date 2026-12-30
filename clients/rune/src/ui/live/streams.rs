@@ -385,6 +385,7 @@ mod tests {
     /// A game's list is there at once, then says what each stream is: as it last played, else as it's named.
     #[test]
     fn a_games_streams_say_what_they_are() {
+        let _locale = crate::i18n::lock_locale();
         let offer = Offer { title: "Scorchers v Stars".into(), ways: vec![("Fox Cricket".into(), vec!["p|1".into(), "p|2".into()]), ("Event stream".into(), vec!["p|3".into(), "p|1".into()])], ..Default::default() };
         assert!(offer.many());
         let at_once = offer.rows(&[], None);
@@ -405,6 +406,7 @@ mod tests {
     /// A channel's list is every stream core has for it, not only those its card carries.
     #[test]
     fn a_channels_streams_are_all_there() {
+        let _locale = crate::i18n::lock_locale();
         let offer = Offer::channel("GB:bbc one", "BBC One", &["p|1".into()]);
         assert!(offer.many() && offer.path().starts_with("/api/live/channel?key="));
         assert_eq!(offer.rows(&[], None).len(), 1);

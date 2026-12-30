@@ -1986,6 +1986,7 @@ mod tests {
     /// A game with one stream and nothing on it: the player says so, when the game began, and what else there is to do.
     #[test]
     fn a_game_whose_only_stream_has_nothing_on_says_so() {
+        let _locale = crate::i18n::lock_locale();
         for (w, h) in [(390.0, 780.0), (960.0, 540.0)] {
             let mut rt = runtime(View::Sport, (w, h), |g| { g.sport.events = vec![a_game(vec![a_way("Event stream", &["p|1"])])]; g.sport_at = f64::MAX; });
             rt.update(|s, _| { let offer = s.live.event("a").and_then(sport::best_offer).unwrap(); s.watch_offer(&offer); });
@@ -2008,6 +2009,7 @@ mod tests {
     /// Each stream is tried once, the sound stays as it was, and Retry begins with the first again.
     #[test]
     fn a_game_goes_through_all_its_streams() {
+        let _locale = crate::i18n::lock_locale();
         let ways = vec![a_way("NBA", &["p|1", "p|2"]), a_way("TSN", &["p|3", "p|1"])];
         let mut rt = runtime(View::Sport, (960.0, 540.0), |g| { g.sport.events = vec![a_game(ways)]; g.sport_at = f64::MAX; });
         rt.update(|s, _| { let offer = s.live.event("a").and_then(sport::best_offer).unwrap(); s.watch_offer(&offer); s.play.as_mut().unwrap().muted = true; });
@@ -2029,6 +2031,7 @@ mod tests {
     /// A channel pressed in the guide is one stream. Its others follow once core has listed them, and nothing is said before.
     #[test]
     fn a_guides_channel_has_its_other_streams_behind_it() {
+        let _locale = crate::i18n::lock_locale();
         let mut rt = runtime(View::Guide, (960.0, 540.0), |g| g.data.channels = vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: None, saved_order: None, group: None, header: false }]);
         rt.update(|s, tx| {
             s.tune_channel(0);

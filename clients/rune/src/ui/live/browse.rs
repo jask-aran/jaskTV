@@ -333,8 +333,8 @@ fn order_panel(s: &State, p: Page, order: &[Mark], w: f32) -> El {
             .child(label((n + 1).to_string(), 13.0, 400.0, c(DIM)).w(20.0));
         if has_mark(s, &m.logo) { r = r.child(row().w(46.0).child(mark(s, &m.logo, &m.name, 46.0, 30.0, 12.0))); }
         r = r.child(label(m.name.clone(), 15.0, 600.0, c(INK)).truncate().grow(1.0).shrink());
-        if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, t!("Move up")).icon_turn().on_choose(move |s: &mut State| move_to(s, &up, n - 1))); }
-        if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, t!("Move down")).icon_turn().on_choose(move |s: &mut State| move_to(s, &down, n + 1))); }
+        if n > 0 { r = r.child(round(format!("up-{key}"), &icons::CHEVRON_LEFT, t!("live.moveUp")).icon_turn().on_choose(move |s: &mut State| move_to(s, &up, n - 1))); }
+        if n + 1 < order.len() { r = r.child(round(format!("down-{key}"), &icons::CHEVRON_RIGHT, t!("live.moveDown")).icon_turn().on_choose(move |s: &mut State| move_to(s, &down, n + 1))); }
         r = r.child(round(format!("off-{key}"), &icons::CLOSE, t!("Remove")).on_switch(true, move |s: &mut State| if let Some(o) = &mut s.live.order { o.retain(|x| x.key != off); }));
         b = b.child(r.drag_payload(Moved(drag)).accepts_payload(|_: &State, x| x.is::<Moved>())
             .on_payload_drag_start(|_: &mut State, _, _: &mut Tx| haptics::say(Feel::Hold))

@@ -205,3 +205,45 @@ fn an_unlabelled_icon_only_sport_button_is_caught() {
     let bad: Vec<_> = rt.a11y_audit().into_iter().filter(|i| i.rule == A11yAuditRule::UnnamedControl && i.key.as_deref() == Some("sport-unlabelled")).collect();
     assert!(!bad.is_empty(), "an icon-only sport button with no name is an UnnamedControl");
 }
+
+/// Rune's busy label keeps meta's words, and a stream checked as working says so under its own key.
+#[test]
+fn the_stream_verdict_leaves_runes_working_label_to_meta() {
+    let _locale = lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _restore = English::new();
+    let cases = [
+        (LanguagePref::En, "Working", "Working"),
+        (LanguagePref::Es, "Trabajando", "Funciona"),
+        (LanguagePref::Fr, "En cours", "Fonctionne"),
+        (LanguagePref::De, "Arbeitet", "Funktioniert"),
+        (LanguagePref::PtBr, "Trabalhando", "Funcionando"),
+    ];
+    for (pref, busy, verdict) in cases {
+        install(pref);
+        assert_eq!(rune::labels::label(rune::Label::Working), busy, "{pref:?}: Rune's busy label is meta's");
+        assert_eq!(crate::i18n::rune_label(rune::Label::Working).as_deref(), Some(busy), "{pref:?}: the app names Rune's busy label from meta");
+        let working = Way { title: "Channel".into(), keys: vec!["p|1".into()], count: 1, checked: Some(true), ..Default::default() };
+        assert_eq!(sport::way_note(&working).as_deref(), Some(verdict), "{pref:?}: a checked stream says it works");
+    }
+}
+
+/// Reordering channels in Live TV doesn't rename Rune's own Move Up and Move Down labels.
+#[test]
+fn the_channel_order_controls_leave_runes_move_labels_to_meta() {
+    let _locale = lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _restore = English::new();
+    let cases = [
+        (LanguagePref::En, "Move up", "Move down"),
+        (LanguagePref::Es, "Subir", "Bajar"),
+        (LanguagePref::Fr, "Monter", "Descendre"),
+        (LanguagePref::De, "Nach oben", "Nach unten"),
+        (LanguagePref::PtBr, "Mover para cima", "Mover para baixo"),
+    ];
+    for (pref, up, down) in cases {
+        install(pref);
+        assert_eq!(rune::labels::label(rune::Label::MoveUp), up, "{pref:?}: Rune's move-up label is meta's");
+        assert_eq!(rune::labels::label(rune::Label::MoveDown), down, "{pref:?}: Rune's move-down label is meta's");
+    }
+}

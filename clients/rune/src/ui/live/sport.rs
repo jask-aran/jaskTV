@@ -1295,10 +1295,10 @@ fn weekend_card(s: &State, e: Ev, w: f32) -> El {
 // ---- ways to watch ---------------------------------------------------------------------------------------------------------
 
 /// "4K, 3 streams": the sharpest of them, and how many.
-fn way_note(w: &Way) -> Option<String> {
+pub(super) fn way_note(w: &Way) -> Option<String> {
     if !w.stations.is_empty() { return Some(t!("Choose city").into()); }
     // Looked at a moment ago: worth more than what its name promises.
-    match w.checked { Some(false) => return Some(t!("Nothing on right now").into()), Some(true) => return Some([Some(t!("Working").to_string()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(", ")), None => {} }
+    match w.checked { Some(false) => return Some(t!("Nothing on right now").into()), Some(true) => return Some([Some(t!("live.working").to_string()), super::super::quality(w.quality).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(", ")), None => {} }
     let all = [super::super::quality(w.quality).map(str::to_string), (w.count > 1).then(|| plural(w.count, Count::Stream))];
     Some(all.into_iter().flatten().collect::<Vec<_>>().join(", ")).filter(|n| !n.is_empty())
 }
