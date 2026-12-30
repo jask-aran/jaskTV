@@ -265,3 +265,20 @@ fn a_card_is_made_from_stored_metadata_without_copying_it() {
     assert_eq!(card["originalTitle"].as_str(), Some("Card Original"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+
+#[test]
+fn stored_titles_are_read_for_details_streams_and_episodes_without_copying_the_title() {
+    let d = dir("stored-reads");
+    let titles = ExtTitles::at(&d);
+    let local = titles.put(true, "tt1234567", json!({
+        "id": "tt1234567", "type": "series", "name": "Stored", "imdb_id": "tt1234567",
+        "videos": [{ "season": 1, "episode": 1, "name": "One" }]
+    })).unwrap();
+    let _ = count_title_clones(true);
+    assert_eq!(titles.details(true, local).expect("details in place")["title"], "Stored");
+    assert_eq!(titles.stream_ref(true, local), Some(("tt1234567".to_string(), Some("tt1234567".to_string()))));
+    assert_eq!(titles.episodes(local).len(), 1);
+    assert_eq!(count_title_clones(false), 0, "details, stream_ref and episodes copied the stored title");
+    let _ = std::fs::remove_dir_all(&d);
+}

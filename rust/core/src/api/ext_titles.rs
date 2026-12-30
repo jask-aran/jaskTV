@@ -192,6 +192,18 @@ impl ExtTitles {
         self.get(show, local).or_else(|| self.from_xp(show, local))
     }
 
+    /// Runs `f` on this device's stored title for `show` without copying its metadata; `local` must be one of ours.
+    fn with_stored<R>(&self, show: bool, local: i64, f: impl FnOnce(&ExtTitle) -> R) -> Option<R> {
+        if !is_local(local) { return None; }
+        self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).map(f)
+    }
+
+    /// The same for a caller that doesn't mind which kind the stored title is (episodes look up by their id alone).
+    fn with_stored_any<R>(&self, local: i64, f: impl FnOnce(&ExtTitle) -> R) -> Option<R> {
+        if !is_local(local) { return None; }
+        self.titles.lock().unwrap().get(&local).map(f)
+    }
+
     fn from_xp(&self, show: bool, local: i64) -> Option<ExtTitle> {
         self.from_xp_for(local, Some(show))
     }
@@ -225,19 +237,20 @@ impl ExtTitles {
 
     /// The title page's metadata in TMDB's shape, made from the stored Stremio metadata (no key or network).
     pub(crate) fn details(&self, show: bool, local: i64) -> Option<Value> {
-        self.found(show, local).map(|t| details_of(&t))
+        if let Some(page) = self.with_stored(show, local, details_of) { return Some(page); }
+        self.from_xp(show, local).map(|t| details_of(&t))
     }
 
     /// A show's episodes from the stored metadata, each with its `season` and `episode`; empty when none are known.
     pub(crate) fn episodes(&self, local: i64) -> Vec<Value> {
-        let t = self.get(false, local).or_else(|| self.get(true, local))
-            .or_else(|| self.from_xp_for(local, None));
-        t.map(|t| episodes_of(&t.meta)).unwrap_or_default()
+        if let Some(eps) = self.with_stored_any(local, |t| episodes_of(&t.meta)) { return eps; }
+        self.from_xp_for(local, None).map(|t| episodes_of(&t.meta)).unwrap_or_default()
     }
 
     /// What an add-on stream or subtitle request needs: the external id, and its IMDb id when known.
     pub(crate) fn stream_ref(&self, show: bool, local: i64) -> Option<(String, Option<String>)> {
-        let t = self.found(show, local)?;
+        if let Some(r) = self.with_stored(show, local, |t| (t.item.clone(), t.imdb.clone())) { return Some(r); }
+        let t = self.from_xp(show, local)?;
         Some((t.item, t.imdb))
     }
 
