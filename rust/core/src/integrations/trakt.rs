@@ -1357,7 +1357,7 @@ mod tests {
         let (link, dir) = signed_folder("refresh-catch-up", &account.url, "device-a");
         connect(&link, "main", "a1", "r1", 1_800_000_000_000 + 30_000);
         // Another device refreshed the grant and saved the newer pair in the account.
-        let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000 + 604_800_000, "user": "sam" });
+        let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000i64 + 604_800_000, "user": "sam" });
         account.has("st", &Service::Trakt.connection_key("main"), newer, &future_stamp());
         let trakt = client(&fake.base, link.clone());
         let got = trakt.pull("main", None).unwrap();
@@ -1378,7 +1378,7 @@ mod tests {
         let fake = Fake::start(move |method, path, body, headers| match (method, path) {
             ("POST", "/oauth/token") => {
                 if body["refresh_token"] == json!("r1") {
-                    let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000 + 604_800_000, "user": "sam" });
+                    let newer = json!({ "token": "a2", "refresh": "r2", "expiresAt": 1_800_000_000_000i64 + 604_800_000, "user": "sam" });
                     account_for_fake.has("st", &Service::Trakt.connection_key("main"), newer, &future_stamp());
                 }
                 (400, json!({ "error": "invalid_grant" }), vec![])
