@@ -165,6 +165,8 @@ impl Api {
 
         // Your files.
         {
+            // On this device itself, or on its media server.
+            let near = downloads::Whose::new(core);
             for f in media_files(core) {
                 if f.tmdb != Some(tmdb) || (f.kind == "episode") != show {
                     continue;
@@ -188,7 +190,12 @@ impl Api {
                     Some(f.size),
                 );
                 if jellyfin {
-                    r["server"] = json!(false);
+                    r["server"] = json!(core.link.in_app());
+                } else {
+                    // Which copies are here is known by their path; what is at the server needn't be sent there.
+                    let (on, here) = near.of(&f.id);
+                    (r["on"], r["here"], r["device"]) = (json!(on), json!(here), json!(!here));
+                    if here { r["path"] = json!(f.path); }
                 }
                 r["file"] = json!(name);
                 r["container"] = json!(name.rsplit('.').next().unwrap_or("").to_uppercase());
@@ -319,7 +326,7 @@ impl Api {
                 r["did"] = json!(self.addons.did(&key).map(|d| d.word()));
                 r["over"] = json!(addons::over(s, largest));
                 r["container"] = json!(s.file.rsplit_once('.').map(|(_, e)| e.to_uppercase()).filter(|e| (2..=4).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())));
-                if s.pieces {
+                if s.unsaved {
                     r["server"] = json!(false);
                     r["device"] = json!(false);
                 }
@@ -1045,17 +1052,9 @@ impl Api {
     pub(super) fn save(&self, core: &Core, ix: &Index, v: &Value) -> Result<String, String> {
         let library = core.library.as_ref().ok_or("this server has no library")?;
         let key = v["key"].as_str().ok_or("no key")?;
-        let url = if key.starts_with("tor|") {
-            let to = self.torrent_url(core, key, "127.0.0.1").ok_or("That torrent couldn't be opened")?;
-            // Kept on disk, so without core's token, as a copy of your own is (saved_address).
-            match to.strip_prefix(&core.link.local_url()) {
-                Some(own) => format!("{}{own}", core.link.local_address()),
-                None => to,
-            }
-        } else {
-            let (u, _) = self.source(core, ix, key).ok_or("can't find that copy")?;
-            saved_address(key, u, &core.link.local_address())
-        };
+        if key.strip_prefix("own:").is_some_and(|id| core.media.as_ref().is_some_and(|m| m.file(id).is_some())) { return Err("It’s there already.".into()); }
+        if key.starts_with("tor|") && !core.search.can_play() { return Err("This device can’t fetch torrents. Send it to your media server instead.".into()); }
+        let (url, agent) = self.fetched_from(core, Some(ix), key)?;
         let show = v["show"].as_bool().unwrap_or(false);
         let tmdb = v["tmdb"].as_i64().ok_or("no tmdb")?;
         let info = ix.info(show, tmdb);
@@ -1072,7 +1071,20 @@ impl Api {
         let label = v["version"].as_str().unwrap_or("").to_string();
         library.add(&json!({ "kind": if show { "episode" } else { "movie" }, "tmdb": tmdb, "title": title, "key": key,
             "year": info.as_ref().and_then(|i| i.year), "season": season, "episode": episode, "episode_title": v["episodeTitle"],
-            "label": label, "poster": info.and_then(|i| i.poster.clone()), "url": url }))
+            "label": label, "poster": info.and_then(|i| i.poster.clone()), "url": url, "agent": agent }))
+    }
+
+    /// Where the library fetches a copy from now, and how the playlist wants its player to call itself.
+    pub(super) fn fetched_from(&self, core: &Core, ix: Option<&Index>, key: &str) -> Result<(String, Option<String>), String> {
+        // Kept on disk, so without core's token.
+        let own = |to: String| match to.strip_prefix(&core.link.local_url()) { Some(rest) => format!("{}{rest}", core.link.local_address()), None => to };
+        if key.starts_with("tor|") {
+            return Ok((own(self.torrent_url(core, key, "127.0.0.1").ok_or("That torrent couldn't be opened")?), None));
+        }
+        // These are asked for anew by /api/direct each time.
+        if key.starts_with("own:") || addons::opens_for_play_only(key) { return Ok((saved_address(key, String::new(), &core.link.local_address()), None)); }
+        let (url, agent) = ix.and_then(|ix| self.source(core, ix, key)).ok_or("can't find that copy")?;
+        Ok((own(url), agent))
     }
 
     /// POST /api/save-batch: save each item in turn (at most 100), reporting the queued ids and per-item errors

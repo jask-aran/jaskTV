@@ -54,6 +54,7 @@ mod torrents;
 pub mod typing;
 mod tv;
 pub use library::{on_saving, Saved, Saving};
+pub use api::downloads::set_storages;
 pub use tv::{offer_screens, on_feeding, screen_page, set_sound_maker, stop_feeding, toggle_feeding, Feeding, Maker as SoundMaker};
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.
@@ -1098,9 +1099,20 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         let weak = Arc::downgrade(&core);
         *l.on_done.lock().unwrap() = Some(Box::new(move || {
             if let Some(c) = weak.upgrade() {
-                std::thread::spawn(move || c.scan_media());
+                std::thread::spawn(move || { c.keep_downloads(); c.scan_media() });
             }
         }));
+        let weak = Arc::downgrade(&core);
+        *l.address.lock().unwrap() = Some(Box::new(move |item| api::downloads::address(&*weak.upgrade()?, item)));
+        let weak = Arc::downgrade(&core);
+        *l.servers.lock().unwrap() = Some(Box::new(move || weak.upgrade().map(|c| api::downloads::servers(&c)).unwrap_or_default()));
+        {
+            // Those from before are among your files from the start.
+            let core = core.clone();
+            std::thread::spawn(move || core.keep_downloads());
+            let l = l.clone();
+            let _ = std::thread::Builder::new().name("core-copy".into()).spawn(move || l.send_all());
+        }
         let weak = Arc::downgrade(&core);
         *l.may.lock().unwrap() = Some(Box::new(move |item| match weak.upgrade() {
             Some(core) => api::may_save(&core, item.source_key.as_deref(), &item.source),
@@ -1345,7 +1357,7 @@ impl Core {
         // A device let in by a code shown on this server may use it, but isn't the account's: with its token it could
         // otherwise put itself on the account.
         let mut first = path.trim_start_matches('/').split('/');
-        if matches!((first.next(), first.next()), (Some("account" | "admin"), _) | (Some("api"), Some("manage")))
+        if matches!((first.next(), first.next(), first.next()), (Some("account" | "admin"), ..) | (Some("api"), Some("manage" | "receive"), _) | (Some("api"), Some("downloads"), Some("set")))
             && presented.is_some_and(|p| self.link.paired_client_ok(p))
         {
             let _ = request.respond(
@@ -1767,11 +1779,30 @@ impl Core {
                 let _ = request.respond(json_response(v).with_status_code(code));
                 return;
             }
+            // Another of the account's devices sends a copy here (library/receive.rs): in parts too large for the rest of the API.
+            (["api", "receive", rest @ ..], true) if *request.method() == tiny_http::Method::Post => {
+                static RECEIVING: library::Room = library::Room::new(6);
+                let Some(l) = self.library.clone().filter(|_| self.link.serves()) else {
+                    let _ = request.respond(json_response(json!({ "error": "This isn’t a media server." })).with_status_code(400));
+                    return;
+                };
+                let (rest, query): (Vec<String>, _) = (rest.iter().map(|r| r.to_string()).collect(), query.clone());
+                library::in_room(&RECEIVING, request, move |mut request| {
+                    let mut body = Vec::new();
+                    let read = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), library::RECEIVE_MOST), &mut body);
+                    // A part that broke off is less than was meant: the next begins where this one would have.
+                    let (code, v) = if read.is_err() { (400, json!({ "error": "It broke off." })) } else {
+                        l.receive(&rest.iter().map(String::as_str).collect::<Vec<_>>(), &query, &body)
+                    };
+                    let _ = request.respond(json_response(v).with_status_code(code));
+                });
+                return;
+            }
             (["api", rest @ ..], true) => {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"manage"))
+                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"manage" | &"downloads"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
@@ -2158,7 +2189,7 @@ impl Core {
                 None => Response::from_string("this core has no library").with_status_code(404),
             },
             (["library", id, "remove"], true) => match &self.library {
-                Some(l) if l.remove(id) => json_response(json!({ "ok": true })),
+                Some(l) if l.remove(id) => { self.keep_downloads(); json_response(json!({ "ok": true })) }
                 _ => Response::from_string("not found").with_status_code(404),
             },
             (["library", id, _name], true) => {
@@ -2239,6 +2270,11 @@ impl Core {
                 .trim()
                 .to_string()
         })
+    }
+
+    /// Tells the media library which downloads there are: they are your files too.
+    pub(crate) fn keep_downloads(&self) {
+        if let (Some(m), Some(l)) = (&self.media, &self.library) { m.keep(l.kept()); }
     }
 
     fn scan_media(&self) {
@@ -2343,6 +2379,7 @@ impl Core {
             ["download", "remove"] => match &self.library {
                 Some(l) if l.remove(get("id")) => {
                     // It was one of your files too.
+                    self.keep_downloads();
                     self.spawn_scan();
                     Ok("Removed".into())
                 }
@@ -2781,6 +2818,8 @@ impl Core {
                     size as f64 / 1e9
                 ),
                 "running" => format!("Saving · {:.1} GB", got as f64 / 1e9),
+                "incoming" => format!("Coming from {} · {:.1} of {:.1} GB", e(i["from"].as_str().unwrap_or("another device")), got as f64 / 1e9, size as f64 / 1e9),
+                "paused" => format!("Paused · {:.1} GB", got as f64 / 1e9),
                 "failed" => format!(
                     "<span class=warn>{}</span>",
                     e(i["error"].as_str().unwrap_or("Failed"))

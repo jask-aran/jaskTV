@@ -119,8 +119,10 @@ pub(super) struct Stream {
     pub seeders: Option<u64>,
     /// The add-on's service hasn't got the file yet: playing it starts the fetching.
     pub waiting: bool,
-    /// A playlist of pieces, which can be played but not saved.
+    /// A playlist of pieces.
     pub pieces: bool,
+    /// Of a kind that can be played but not saved.
+    pub unsaved: bool,
 }
 
 impl Stream {
@@ -417,7 +419,7 @@ fn read_streams(answer: &Value) -> Vec<Stream> {
             size: hints["videoSize"].as_f64().filter(|n| *n > 0.0).map(|n| n as u64).or_else(|| jasktv_engine::release::size_in(&about)),
             seeders: jasktv_engine::release::seeders_in(&about),
             waiting: name.to_ascii_lowercase().contains("download]") || name.contains(['⏳', '⬇']),
-            file, quality, pieces,
+            file, quality, pieces, unsaved: path.ends_with(".mpd"),
         });
     }
     out

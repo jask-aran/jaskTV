@@ -1272,7 +1272,7 @@ pub struct State {
     pub search_type: u8,
     pub homes: [Option<Home>; 2],
     pub library: Option<Library>,
-    /// Core's saved copies (/api/saves), for the Library page's downloads area and the sidebar/popover.
+    /// Core's saved copies (/api/downloads), for the Library page's downloads area and the sidebar/popover.
     pub downloads: Vec<DownloadItem>,
     /// Precomputed badge lookups over `downloads` + `library.watchlist` (see
     /// `build_title_lookups`): rebuilt wherever either list is replaced, so a card build
@@ -1287,16 +1287,18 @@ pub struct State {
     /// Bumped wherever a listing source (`library` incl. its watchlist, `server_owned`,
     /// `homes`, `results`, `watching`) is replaced; part of every listing cache key.
     listing_rev: u64,
-    /// Free bytes on the server's download volume (/api/saves), when core reported it.
+    /// Free bytes on the server's download volume (/api/downloads), when core reported it.
     pub downloads_free: f64,
-    /// When /api/saves was last asked for (on `clock`), to pace the poll's 1 s refresh while one runs.
+    /// When /api/downloads was last asked for (on `clock`), to pace the poll's 1 s refresh while one runs.
     pub downloads_at: f64,
-    /// Generation of the latest /api/saves ask: a slower older answer landing later must not
+    /// Generation of the latest /api/downloads ask: a slower older answer landing later must not
     /// overwrite a newer list (every ask bumps it, whichever page asked).
     downloads_request: u64,
     /// The reusable downloads popover is open (from the sidebar indicator or mobile Downloads button).
     pub downloads_open: bool,
-    /// Aggregate download speed (MB/s), one sample per /api/saves refresh, for the sidebar's bars.
+    /// What the other places have, and what is open in the panel (ui/downloads.rs).
+    pub(crate) dl: ui::downloads::Panel,
+    /// Aggregate download speed (MB/s), one sample per /api/downloads refresh, for the sidebar's bars.
     pub download_hist: Vec<f32>,
     /// Focused leaf key captured by `open_card`, restored by `back` when the title stack pops.
     pub focus_back: Option<String>,
@@ -3106,7 +3108,7 @@ struct TitleLookups {
 fn build_title_lookups(downloads: &[DownloadItem], watchlist: &[Card]) -> TitleLookups {
     let mut lookups = TitleLookups::default();
     for d in downloads {
-        let done = d.state == "done";
+        let done = d.state == "done" && d.missing.is_none();
         let busy = d.state == "running" || d.state == "queued";
         if done { lookups.any_done = true; }
         let Some(tmdb) = d.tmdb else { continue };
@@ -4755,25 +4757,28 @@ impl State {
 
     /// Toggle the reusable downloads popover and refresh its live list when opening.
     pub fn toggle_downloads(&mut self) {
-        self.downloads_open = !self.downloads_open;
-        if self.downloads_open { self.load_downloads(); }
+        let open = !self.downloads_open;
+        self.close_downloads();
+        self.downloads_open = open;
+        if open { self.load_downloads(); }
         // An open popover counts as engaged for the TV bar dim (see `sync_header_opacity`).
         self.sync_desktop_header();
     }
 
-    /// Refreshes core's saved copies (/api/saves): the Library downloads area, the sidebar
+    /// Refreshes core's saved copies (/api/downloads): the Library downloads area, the sidebar
     /// indicator/popover and the Sources sheet's per-copy state all read these.
     pub fn load_downloads(&mut self) {
+        if self.dl.made_up { return; }
         self.downloads_at = self.clock;
         self.downloads_request += 1;
         let request = self.downloads_request;
-        net::get(&self.handle, "/api/saves", move |s: &mut State, r: Result<Downloads, String>, tx| {
+        net::get(&self.handle, "/api/downloads", move |s: &mut State, r: Result<AllDownloads, String>, tx| {
             // Stale: a newer ask superseded this one (poll, Library, a retry); applying it would
             // resurrect an older list and sample a speed that no longer holds.
             if s.downloads_request != request { return; }
             if let Ok(d) = r {
-                s.downloads_free = d.free;
-                s.downloads = d.items;
+                // Nothing new: nothing is drawn again for it.
+                if !s.downloads_came(d) { s.note_downloads_refreshed(tx); tx.live_only(); return; }
                 s.refresh_title_lookups();
                 // Drop a stale Downloaded-only episodes filter once this title has no finished
                 // copies left, so it cannot silently re-apply when a new download completes later.
@@ -4791,47 +4796,23 @@ impl State {
         });
     }
 
-    /// A fresh /api/saves list just landed: sample its aggregate speed for the sidebar bars (one
+    /// A fresh /api/downloads list just landed: sample its aggregate speed for the sidebar bars (one
     /// sample per refresh, taken from the list just applied), drop the bars when nothing is
     /// running or queued, and keep the poll coming every second while something is — so a
     /// download started or retried anywhere resumes the 1 s refresh as soon as it is seen,
     /// without the poll having to notice first. Failed/done lists keep no wake.
     fn note_downloads_refreshed(&mut self, tx: &mut Tx) {
-        if self.downloads.iter().any(|d| d.state == "running" || d.state == "queued") {
+        if let Some(every) = ui::downloads::pace(&self.downloads) {
             let speed: u64 = self.downloads.iter().filter(|d| d.state == "running").map(|d| d.speed).sum();
             self.download_hist.push(speed as f32 / 1_000_000.0);
             if self.download_hist.len() > 30 {
                 let drop = self.download_hist.len() - 30;
                 self.download_hist.drain(..drop);
             }
-            tx.wake_after(std::time::Duration::from_secs(1));
+            tx.wake_after(std::time::Duration::from_secs_f64(every));
         } else {
             self.download_hist.clear();
         }
-    }
-
-    /// Re-queues a failed download (/api/saves/<id>/retry), then refreshes the list (and the open
-    /// Sources sheet, whose row follows the same item).
-    pub fn retry_download(&mut self, id: String) {
-        let path = format!("/api/saves/{}/retry", enc(&id));
-        net::post_then(&self.handle, &path, "{}".into(), |s, _, _| {
-            s.load_downloads();
-            if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
-        });
-    }
-
-    /// Deletes a downloaded (or cancels a downloading) copy (/api/saves/<id>/remove), then refreshes
-    /// the library, this device's downloads and the server's owned cards so every surface agrees.
-    pub fn remove_download(&mut self, id: String) {
-        let path = format!("/api/saves/{}/remove", enc(&id));
-        net::post_then(&self.handle, &path, "{}".into(), |s, r, _| {
-            if r.is_ok() {
-                s.load_library();
-                s.load_downloads();
-                s.load_owned();
-                if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
-            }
-        });
     }
 
     /// Rebuilds the badge lookup sets from the current `downloads` and
@@ -6028,14 +6009,11 @@ impl State {
                 s.show_quick_note = Some("No downloadable source for this episode.".into());
                 return;
             };
-            let mut body = serde_json::json!({ "key": def.key, "tmdb": asked_tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
+            let mut body = serde_json::json!({ "key": &def.key, "tmdb": asked_tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
             if let Some(title) = def.episode_title.clone() { body["episodeTitle"] = title.into(); }
-            net::post_then(&s.handle, "/api/save", body.to_string(), |s: &mut State, r, _| {
-                s.show_quick_note = Some(match r {
-                    Ok(v) if v["ok"] == true => "Download queued. It plays from your library when it's done.".into(),
-                    Ok(v) => v["error"].as_str().unwrap_or("The server couldn't start that download.").to_string(),
-                    Err(_) => "The server couldn't start that download.".into(),
-                });
+            let (body, place) = s.save_body(body, &def.key);
+            net::post_then(&s.handle, "/api/save", body, move |s: &mut State, r, _| {
+                s.show_quick_note = Some(s.saved(&r, &place, None));
                 s.load_downloads();
             });
         });
@@ -6582,7 +6560,7 @@ impl State {
             self.source_expanded = None;
         self.source_copies = None;
             self.source_note = None;
-            // Done copies live only in /api/saves (the sheet's saving list drops them), so ask for them too.
+            // Done copies live only in /api/downloads (the sheet's saving list drops them), so ask for them too.
             self.load_downloads();
             self.fetch_sources(&path, false);
             // Then again with Prowlarr's torrents and the playlists' file sizes (seconds the first time).
@@ -6680,11 +6658,11 @@ impl State {
             (o.card.tmdb, o.card.show, episode)
         };
         let body = serde_json::json!({ "key": src.key, "tmdb": tmdb, "show": show,
-            "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "version": src.version }).to_string();
+            "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "version": src.version });
+        let (body, place) = self.save_body(body, &src.key);
         self.source_note = Some("Starting download…".into());
-        net::post_then(&self.handle, "/api/save", body, |s: &mut State, r, _| {
-            s.source_note = Some(match r { Ok(v) if v["ok"] == true => "Download queued. It plays from your library when it's done.".into(),
-                Ok(v) => v["error"].as_str().unwrap_or("The server couldn't start that download.").to_string(), Err(_) => "The server couldn't start that download.".into() });
+        net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
+            s.source_note = Some(s.saved(&r, &place, None));
             s.load_downloads();
             if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
         });
@@ -6718,7 +6696,7 @@ impl State {
         let path = format!("/api/show-sources/{tmdb}");
         self.show_sources_target = Some(path.clone());
         self.show_sources_season = season;
-        // Done copies live only in /api/saves (the overview's counts drop them), so ask for them too.
+        // Done copies live only in /api/downloads (the overview's counts drop them), so ask for them too.
         self.load_downloads();
         self.fetch_show_sources(&path);
     }
@@ -6777,12 +6755,12 @@ impl State {
             .and_then(|list| list.seasons.iter().flat_map(|s| s.episodes.iter()).find(|e| e.season == season && e.episode == episode)) else { return missing(self) };
         let Some(def) = ep.default.as_ref().filter(|d| !d.key.is_empty()) else { return missing(self) };
         let title = def.episode_title.clone().or_else(|| ep.name.clone());
-        let mut body = serde_json::json!({ "key": def.key, "tmdb": tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
+        let mut body = serde_json::json!({ "key": &def.key, "tmdb": tmdb, "show": true, "season": season, "episode": episode, "version": def.version });
         if let Some(title) = title { body["episodeTitle"] = title.into(); }
+        let (body, place) = self.save_body(body, &def.key);
         self.show_quick_note = Some("Starting download…".into());
-        net::post_then(&self.handle, "/api/save", body.to_string(), |s: &mut State, r, _| {
-            s.show_quick_note = Some(match r { Ok(v) if v["ok"] == true => "Download queued. It plays from your library when it's done.".into(),
-                Ok(v) => v["error"].as_str().unwrap_or("The server couldn't start that download.").to_string(), Err(_) => "The server couldn't start that download.".into() });
+        net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
+            s.show_quick_note = Some(s.saved(&r, &place, None));
             s.load_downloads();
         });
     }
@@ -6918,8 +6896,9 @@ impl State {
         let Some(src) = list.sources.iter().find(|x| x.id == source).cloned() else { return nothing(self) };
         let mut items: Vec<serde_json::Value> = Vec::new();
         let mut skipped_done = 0usize;
+        let there = self.saves_to_server("");
         for file in src.files.iter().filter(|f| f.downloadable && self.show_season_episodes.contains(&f.episode)) {
-            if self.downloads.iter().any(|d| d.state == "done" && d.source_key.as_deref() == Some(file.key.as_str())) {
+            if self.saves_at(there).iter().any(|d| d.state == "done" && d.missing.is_none() && d.source_key.as_deref() == Some(file.key.as_str())) {
                 skipped_done += 1;
                 continue;
             }
@@ -6929,21 +6908,13 @@ impl State {
             items.push(item);
         }
         if items.is_empty() {
-            self.show_season_note = Some(if skipped_done > 0 { "Already in your library".into() } else { "Nothing selected".into() });
+            self.show_season_note = Some(if skipped_done > 0 { "Already downloaded".into() } else { "Nothing selected".into() });
             return;
         }
         let sent = items.len();
-        let body = serde_json::json!({ "items": items }).to_string();
+        let (body, place) = self.save_body(serde_json::json!({ "items": items }), "");
         net::post_then(&self.handle, "/api/save-batch", body, move |s: &mut State, r, _| {
-            s.show_season_note = Some(match r {
-                Ok(v) if v["ok"] == true => {
-                    let n = v["queued"].as_u64().unwrap_or(sent as u64);
-                    format!("Queued {n} episode{}", if n == 1 { "" } else { "s" })
-                }
-                Ok(v) => v["errors"].as_array().and_then(|a| a.first()).and_then(|e| e["error"].as_str())
-                    .map(str::to_string).unwrap_or_else(|| "The server couldn't start those downloads.".into()),
-                Err(e) => format!("Couldn't start those downloads ({e})"),
-            });
+            s.show_season_note = Some(s.saved(&r, &place, Some(sent)));
             s.load_downloads();
         });
     }
@@ -7071,7 +7042,7 @@ impl State {
         self.source_note = None;
         let path = self.sources_path(tmdb, show, ep);
         self.sources_target = Some(path.clone());
-        // Done copies live only in /api/saves (the sheet's saving list drops them), so ask for them too.
+        // Done copies live only in /api/downloads (the sheet's saving list drops them), so ask for them too.
         self.load_downloads();
         self.fetch_sources(&path, false);
         self.fetch_sources(&path, true);
@@ -8835,7 +8806,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     // While any download is running or queued anywhere — not just on the Library page or in an
-    // open Sources sheet — refresh /api/saves about once a second, so the sidebar indicator, an
+    // open Sources sheet — refresh /api/downloads about once a second, so the sidebar indicator, an
     // open popover and a copy finishing (its row flips to Downloaded without a reopen) all follow.
     // The speed bars are sampled in load_downloads, on the refresh itself. Failed or done copies
     // alone keep no wake: nothing is coming that a fetch would change.
@@ -8847,10 +8818,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if saving_active || downloads_active { s.fetch_sources(&path, false); }
         }
     }
-    if downloads_active || (sources_open && saving_active) {
-        tx.wake_after(std::time::Duration::from_secs(1));
-        if now - s.downloads_at >= 1.0 { s.load_downloads(); }
-    }
+    if sources_open && saving_active { tx.wake_after(std::time::Duration::from_secs(1)); }
+    s.follow_downloads(now, s.downloads_open || sources_open || s.show_sources_open, tx);
     if let Some((jcode, _, deadline)) = s.join_showing.clone() {
         if now > deadline {
             s.join_showing = None;
@@ -10318,6 +10287,8 @@ fn fill(s: &mut State) {
         // asking shows someone signing in elsewhere.
         if start == "asking" { s.prefs.welcomed = true; s.asks = vec![Ask { code: "ABCD2345".into(), name: "Chrome on Windows".into(), choices: vec!["482913".into(), "105577".into(), "930264".into()], until: net::wall_ms() as f64 + 600_000.0 }]; }
         // live:<page> opens Live TV on one of its pages ("sport", "tv", "guide", "channels", "choose", "picker", "month:<ahead>:<day>").
+        // downloads opens their panel with made-up ones.
+        if start == "downloads" { ui::downloads::sample(s); s.dl.made_up = true; }
         // library, or settings:<page's place in the list>.
         if start == "library" { s.dest = Dest::Library; }
         // search:<words> has them typed.
@@ -10345,7 +10316,7 @@ fn fill(s: &mut State) {
     // saturated core/network before Home could paint on Fire TV. A preloaded saved
     // home still paints instantly when its tab is visited, live refresh following.
     // `load_library` asks for downloads itself; asking again here fired a duplicate
-    // /api/saves at startup (§9.1 — the async preload leaves the library absent at
+    // /api/downloads at startup (§9.1 — the async preload leaves the library absent at
     // this point, so the old unconditional ask always doubled). Ask directly only
     // when the library was already present, keeping exactly one ask on every path.
     // `/api/library` already returns the watching rows (and the cached-view preload
@@ -10386,7 +10357,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         results: None, found: Found::default(), search_scope: 0, search_type: 0,
         homes: [None, None],
         library: None, downloads: vec![], title_lookups: TitleLookups::default(), listing_cache: RefCell::new(ListingCache::default()), listing_rev: 0, downloads_free: 0.0, downloads_at: 0.0,
-        downloads_open: false, download_hist: Vec::new(), downloads_request: 0, focus_back: None,
+        downloads_open: false, dl: Default::default(), download_hist: Vec::new(), downloads_request: 0, focus_back: None,
         server_owned: None, owned_request: 0,
         watchlist_pending: false,
         personal_collection: None, personal_kind: 0, personal_sort: 0, personal_scroll: 0.0,

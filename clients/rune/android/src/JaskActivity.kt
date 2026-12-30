@@ -12,8 +12,10 @@ import android.content.res.Configuration
 import android.database.ContentObserver
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.storage.StorageManager
 import android.util.DisplayMetrics
 import android.util.Log
 import android.util.Rational
@@ -43,6 +45,24 @@ private external fun nativeDisplayLines(lines: Int)
 
 /** What this device is and whether it is on power and on mobile data (android.rs). */
 private external fun nativeDeviceState(tv: Boolean, power: Boolean, metered: Boolean)
+
+/** Where downloads can be kept (android.rs): a line each, its name and its folder with a tab between. */
+private external fun nativeStorages(all: String)
+
+/** This device's own storage, and a card or drive in it: an app may write in its own folder there without asking. */
+private fun tellStorages(context: Context) {
+    val app = context.applicationContext
+    // The folders are made as they are asked for.
+    kotlin.concurrent.thread {
+        runCatching {
+            val volumes = app.getSystemService(Context.STORAGE_SERVICE) as StorageManager
+            val cards = app.getExternalFilesDirs(null).filterNotNull()
+                .filter { runCatching { Environment.isExternalStorageRemovable(it) && Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED }.getOrDefault(false) }
+                .map { (volumes.getStorageVolume(it)?.getDescription(app) ?: "SD card") to it.absolutePath }
+            nativeStorages((listOf("Internal storage" to "") + cards).joinToString("\n") { (name, path) -> "${name.replace('\t', ' ').replace('\n', ' ')}\t$path" })
+        }.onFailure { Log.w("jaskTV", "the storages can't be read", it) }
+    }
+}
 
 /**
  * Tells the native side, at the start and whenever it changes, what decides if this device does background work for the
@@ -255,6 +275,7 @@ class JaskActivity : RuneActivity() {
         current = WeakReference(this)
         display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }
         DeviceState.start(this, isTv())
+        tellStorages(this)
         // RuneActivity set RuneView (or a splash wrapper) as the content view. Re-parent
         // RuneView into our own frame and add the Exo host at index 0 underneath it. RuneView's
         // surface lifecycle is built for detach/reattach across recreation, and focus is

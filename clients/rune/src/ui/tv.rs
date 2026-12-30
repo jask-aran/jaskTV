@@ -20,7 +20,7 @@ fn downloads_pill(s: &State) -> El {
             "running" => { pending = true; running.push(d); }
             "queued" => { pending = true; queued += 1; }
             "failed" => { pending = true; failed += 1; }
-            "done" => {}
+            "done" | "paused" => {}
             _ => { pending = true; }
         }
     }

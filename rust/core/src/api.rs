@@ -37,6 +37,7 @@ pub(crate) mod gate;
 mod addons;
 mod catalogue;
 pub(crate) mod coming;
+pub(crate) mod downloads;
 mod files;
 mod find;
 mod jellyfin;
@@ -1286,6 +1287,9 @@ impl Api {
                 let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or_default();
                 return Some((200, crate::reminders::answer(&core.link, &v, now_ms())));
             }
+            ["downloads", rest @ ..] => return Some(downloads::answer(core, rest, query, body)),
+            // For the media server to fetch, which has the lists for it too.
+            [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
             ["addons"] => return Some((200, self.addons.status(core))),
@@ -1703,7 +1707,8 @@ impl Api {
             ["save"] => match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
                 Some(v) => match self.save(core, &ix, &v) {
                     Ok(id) => (200, json!({ "ok": true, "id": id })),
-                    Err(e) => (400, json!({ "error": e })),
+                    // Said in words, which the page shows: a refusal's own don't reach it.
+                    Err(e) => (200, json!({ "error": e })),
                 },
                 None => (
                     400,
@@ -1722,7 +1727,7 @@ impl Api {
                 None => (404, json!({ "error": "this server has no library" })),
             },
             ["saves", id, "remove"] => match &core.library {
-                Some(l) if l.remove(id) => (200, json!({ "ok": true })),
+                Some(l) if l.remove(id) => { downloads::changed(core); (200, json!({ "ok": true })) }
                 _ => (404, json!({ "error": "not found" })),
             },
             ["saves", id, "retry"] => match &core.library {
