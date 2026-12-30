@@ -430,6 +430,11 @@ pub struct Link {
     run_wake: Mutex<()>,
     run_wake_cv: Condvar,
     run_epoch: std::sync::atomic::AtomicU64,
+    /// Wakes the provider's deferral and list-rest waits on sign-in, a playlist write or a refresh asked for,
+    /// without waking [Link::run] to ask the account again.
+    data_wake: Mutex<()>,
+    data_wake_cv: Condvar,
+    data_epoch: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     rest_checks: std::sync::atomic::AtomicUsize,
     /// Bumped on every transition into a signed-in account (login, pair approval):
@@ -537,6 +542,9 @@ impl Link {
             run_wake: Mutex::new(()),
             run_wake_cv: Condvar::new(),
             run_epoch: std::sync::atomic::AtomicU64::new(0),
+            data_wake: Mutex::new(()),
+            data_wake_cv: Condvar::new(),
+            data_epoch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             rest_checks: std::sync::atomic::AtomicUsize::new(0),
             sign_in_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -700,8 +708,32 @@ impl Link {
     fn wake_run(&self) {
         self.run_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _guard = self.run_wake.lock().unwrap();
-        self.run_wake_cv.notify_all();
+        {
+            let _guard = self.run_wake.lock().unwrap();
+            self.run_wake_cv.notify_all();
+        }
+        self.wake_data();
+    }
+
+    /// Wakes the provider's waits now (a playlist was written, a sign-in moved, or a refresh was asked for).
+    pub(crate) fn wake_data(&self) {
+        self.data_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _guard = self.data_wake.lock().unwrap();
+        self.data_wake_cv.notify_all();
+    }
+
+    pub(crate) fn data_epoch(&self) -> u64 {
+        self.data_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits up to `timeout` for a [Link::wake_data] after `epoch`; the epoch is rechecked under the lock so a
+    /// wake landing between the caller's check and this wait returns at once.
+    pub(crate) fn wait_data_change(&self, epoch: u64, timeout: Duration) {
+        let guard = self.data_wake.lock().unwrap();
+        if self.data_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return;
+        }
+        let _ = self.data_wake_cv.wait_timeout(guard, timeout);
     }
 
     /// Whether a [Link::wake_run] landed since `epoch` was read (a sign-in state change:
@@ -2143,6 +2175,7 @@ impl Link {
         synced.pending = pending;
         drop(synced);
         self.save_synced();
+        self.wake_data();
         if had_rec { crate::recordings::run::wake(self); }
         crate::notices::look();
     }
@@ -2166,6 +2199,7 @@ impl Link {
             w.own = before.and_then(|b| b.own);
         }
         synced.pending.insert(at, w);
+        if coll == "pl" { self.wake_data(); }
     }
 
     fn stamp_of(&self, w: &Unsent) -> String { self.time.at(w.at, &w.after) }
@@ -2183,6 +2217,7 @@ impl Link {
     /// still counts here. (Positions have [Synced::pending_positions].)
     fn keep_newer(&self, synced: &mut Synced) {
         let mut pending = std::mem::take(&mut synced.pending);
+        let mut playlists = false;
         for (at, w) in &mut pending {
             // A signed-out xp write that reaches the account keeps the account's saved and watched marks too,
             // as remember_with does for two writes here.
@@ -2208,8 +2243,10 @@ impl Link {
                 w.seed = false;
             }
             Self::apply_local(synced, &at.0, &at.1, &w.value);
+            playlists |= at.0 == "pl";
         }
         synced.pending = pending;
+        if playlists { self.wake_data(); }
     }
 
     /// Uploads what the account hasn't got, once it has been read. Of what was written while signed out, a value only
@@ -2468,6 +2505,7 @@ impl Link {
             }
             changed = true;
         }
+        if changed { self.wake_data(); }
         changed
     }
 
@@ -3088,6 +3126,7 @@ impl Link {
             }
             return;
         }
+        let playlists = r.coll == "pl";
         let map = match r.coll.as_str() {
             "pl" => &mut synced.playlists,
             "st" => &mut synced.settings,
@@ -3105,6 +3144,9 @@ impl Link {
             None => {
                 map.remove(&r.key);
             }
+        }
+        if playlists {
+            if let Some(link) = link { link.wake_data(); }
         }
     }
 

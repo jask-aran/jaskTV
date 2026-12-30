@@ -162,6 +162,10 @@ pub struct Provider {
     stamp_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     playlist_copies: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    list_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    deferral_checks: std::sync::atomic::AtomicUsize,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -250,6 +254,10 @@ impl Provider {
             stamp_calls: Default::default(),
             #[cfg(test)]
             playlist_copies: Default::default(),
+            #[cfg(test)]
+            list_checks: Default::default(),
+            #[cfg(test)]
+            deferral_checks: Default::default(),
             slots_from: Default::default(),
         })
     }
@@ -278,6 +286,16 @@ impl Provider {
     #[cfg(test)]
     fn playlist_copies(&self) -> usize {
         self.playlist_copies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn list_checks(&self) -> usize {
+        self.list_checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn deferral_checks(&self) -> usize {
+        self.deferral_checks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -436,6 +454,8 @@ impl Provider {
 
     /// Whether the enabled playlists are still the ones `keys` names, read without copying their credentials.
     fn same_playlists(&self, keys: &[String]) -> bool {
+        #[cfg(test)]
+        self.list_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.link.synced(|s| {
             let mut n = 0;
             for p in s.every_playlist().values() {
@@ -502,17 +522,29 @@ impl Provider {
     /// An ordinary relaunch (already signed in, epoch never moves) waits in full.
     fn wait_out_deferral(&self, epoch: u64, span: Duration) {
         let started = Instant::now();
-        while !crate::link::deferral_over(
-            epoch,
-            self.link.sign_in_epoch(),
-            started.elapsed(),
-            span,
-        ) {
-            // Lists that aren't here at all are what the person is waiting for.
-            if self.link.in_app() && self.awaited() {
+        loop {
+            let seen = self.link.data_epoch();
+            if crate::link::deferral_over(
+                epoch,
+                self.link.sign_in_epoch(),
+                started.elapsed(),
+                span,
+            ) {
                 break;
             }
-            self.link.wait_sign_in_change(epoch, Duration::from_millis(500));
+            // Lists that aren't here at all are what the person is waiting for.
+            if self.link.in_app() {
+                #[cfg(test)]
+                self.deferral_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.awaited() {
+                    break;
+                }
+            }
+            let left = span.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            self.link.wait_data_change(seen, left);
         }
     }
 
@@ -596,17 +628,30 @@ impl Provider {
                 }
             }
             self.forget_removed();
-            // Sleeps until the next list is due, waking early for "refresh now", a sign-in
+            // Rests until the next list is due, waking early for "refresh now", a sign-in
             // transition, or when the account's lists change (a core that just signed in
             // had none when it last looked).
             let until = std::time::Instant::now() + wait.max(Duration::from_secs(60));
-            while std::time::Instant::now() < until
-                && self.link.sign_in_epoch() == epoch
-                && !self.force.load(std::sync::atomic::Ordering::SeqCst)
-                && self.same_playlists(&keys)
+            self.rest_until_lists_change(epoch, &keys, until);
+        }
+    }
+
+    /// Rests until the next list is due, a sign-in or playlist write wakes it, or "refresh now" is asked for.
+    fn rest_until_lists_change(&self, epoch: u64, keys: &[String], until: Instant) {
+        loop {
+            let seen = self.link.data_epoch();
+            if Instant::now() >= until
+                || self.link.sign_in_epoch() != epoch
+                || self.force.load(std::sync::atomic::Ordering::SeqCst)
+                || !self.same_playlists(keys)
             {
-                std::thread::sleep(Duration::from_millis(500));
+                break;
             }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.link.wait_data_change(seen, left);
         }
     }
 
@@ -922,6 +967,7 @@ impl Provider {
     /// Fetches every list of every playlist now (the provider's busy check still applies).
     pub fn refresh_now(&self) {
         self.force.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.link.wake_data();
     }
 
     fn agent(&self, p: &Playlist, total: Duration) -> (ureq::Agent, String) {
@@ -2158,6 +2204,79 @@ mod tests {
         link.remove_and_share("pl", "one", |_| {}).unwrap();
         assert!(!p.same_playlists(&keys), "a removed playlist is noticed");
         assert_eq!(p.playlist_copies(), 0, "the wait copied the playlists each half second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_provider_deferral_rests_until_a_missing_playlist_comes_or_its_span_ends() {
+        let dir = temp_dir("deferral-rest");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        let p = Provider::new(dir.join("provider"), link.clone(), true);
+        let at = Instant::now();
+        p.wait_out_deferral(link.sign_in_epoch(), Duration::from_millis(900));
+        assert!(at.elapsed() >= Duration::from_millis(850), "the deferral ended early");
+        assert_eq!(p.deferral_checks(), 1, "a quiet deferral checked the lists again");
+        let other = link.clone();
+        let adder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.put_record("pl", "one", serde_json::json!({ "kind": "M3U", "url": "http://made.up", "username": "u" })).unwrap();
+        });
+        let at = Instant::now();
+        p.wait_out_deferral(link.sign_in_epoch(), Duration::from_secs(5));
+        let took = at.elapsed();
+        adder.join().unwrap();
+        assert!(took < Duration::from_secs(2), "adding a playlist took {took:?} to wake the deferral");
+        assert!(p.awaited(), "the added playlist still waited for its first lists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_list_loop_rests_until_lists_change_or_a_refresh_is_asked() {
+        let dir = temp_dir("list-rest");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        link.put_record("pl", "one", serde_json::json!({ "kind": "M3U", "url": "http://made.up", "username": "u" })).unwrap();
+        let p = Provider::new(dir.join("provider"), link.clone(), true);
+        let keys: Vec<String> = p.playlists().iter().map(|p| p.key.clone()).collect();
+        let epoch = link.sign_in_epoch();
+        p.list_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+        let at = Instant::now();
+        p.rest_until_lists_change(epoch, &keys, Instant::now() + Duration::from_millis(900));
+        assert!(at.elapsed() >= Duration::from_millis(850), "the list rest ended early");
+        assert_eq!(p.list_checks(), 1, "a quiet list wait checked the playlists again");
+        let p2 = p.clone();
+        let asker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            p2.refresh_now();
+        });
+        let at = Instant::now();
+        p.rest_until_lists_change(epoch, &keys, Instant::now() + Duration::from_secs(5));
+        let took = at.elapsed();
+        asker.join().unwrap();
+        assert!(took < Duration::from_secs(2), "refresh_now took {took:?} to wake the list rest");
+        p.force.store(false, std::sync::atomic::Ordering::SeqCst);
+        let other = link.clone();
+        let adder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.put_record("pl", "two", serde_json::json!({ "kind": "M3U", "url": "http://other.up", "username": "u" })).unwrap();
+        });
+        let at = Instant::now();
+        p.rest_until_lists_change(epoch, &keys, Instant::now() + Duration::from_secs(5));
+        let took = at.elapsed();
+        adder.join().unwrap();
+        assert!(took < Duration::from_secs(2), "adding a playlist took {took:?} to wake the list rest");
+        let keys: Vec<String> = p.playlists().iter().map(|p| p.key.clone()).collect();
+        let other = link.clone();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.sign_in_moved_for_test();
+        });
+        let at = Instant::now();
+        p.rest_until_lists_change(epoch, &keys, Instant::now() + Duration::from_secs(5));
+        let took = at.elapsed();
+        mover.join().unwrap();
+        assert!(took < Duration::from_secs(2), "a sign-in took {took:?} to wake the list rest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
