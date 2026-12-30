@@ -7649,4 +7649,5 @@ mod multiview_route_tests {
 
 #[cfg(test)]
 #[path = "plus_tests.rs"]
+#[path = "api/plus_tests.rs"]
 mod plus_tests;
