@@ -274,6 +274,10 @@ impl Matcher {
         let started = Instant::now();
         loop {
             let seen = self.link.data_epoch();
+            let left = most.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
             #[cfg(test)]
             self.pass_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if (!building && self.may_match.load(std::sync::atomic::Ordering::SeqCst)) || self.pass_changed(pass) {
@@ -284,6 +288,9 @@ impl Matcher {
                 return;
             }
             self.link.wait_data_change(seen, left);
+            if self.link.data_epoch() != seen {
+                return;
+            }
         }
     }
 
