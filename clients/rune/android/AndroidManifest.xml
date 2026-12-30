@@ -80,8 +80,10 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
             <!-- A /pair link scanned with the phone's camera opens this app, on Settings, Account &amp;
-                 devices, with the code checked. An email's /open/123456 link fills its sign-in code in. The account server's
-                 /.well-known/assetlinks.json lists this package and the debug signing key. -->
+                 devices, with the code checked. /open is the button of the email about a new account, and of the page that let this
+                 phone in: it brings the app forward. /open/123456 is left to the browser, which shows the code in it: this app
+                 has nowhere to type one. The account server's /.well-known/assetlinks.json lists this package and the debug
+                 signing key. -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -91,7 +93,6 @@
                 <data android:host="jasktv.jask-aran.com" />
                 <data android:path="/pair" />
                 <data android:path="/open" />
-                <data android:pathPrefix="/open/" />
             </intent-filter>
         </activity>
         <service
