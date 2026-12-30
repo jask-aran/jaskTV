@@ -68,6 +68,13 @@ impl Figure {
         while self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) >= FIGURE) { self.samples.pop_front(); }
         self.samples.iter().map(|s| s.bps).max()
     }
+
+    fn fresh(&self, at: Instant) -> bool { self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) < FIGURE) }
+}
+
+/// Keeps only figures for lines that are still here and recent.
+fn prune_rates(rates: &mut HashMap<String, Arc<Mutex<Figure>>>, live: impl Fn(&str) -> bool, now: Instant) {
+    rates.retain(|device, figure| live(device) && figure.lock().unwrap_or_else(|e| e.into_inner()).fresh(now));
 }
 
 /// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
@@ -86,6 +93,7 @@ impl Activity {
 struct Meter {
     bytes: u64,
     waited: Duration,
+    wrote: Duration,
     figure: Arc<Mutex<Figure>>,
     activity: Option<Arc<Activity>>,
     seen: u64,
@@ -96,13 +104,13 @@ struct Meter {
 
 impl Meter {
     fn new(figure: Arc<Mutex<Figure>>, activity: Option<Arc<Activity>>) -> Self {
-        Self { bytes: 0, waited: Duration::ZERO, figure, activity, seen: 0, underway: false, draining: false }
+        Self { bytes: 0, waited: Duration::ZERO, wrote: Duration::ZERO, figure, activity, seen: 0, underway: false, draining: false }
     }
 
-    fn reset(&mut self) { (self.bytes, self.waited) = (0, Duration::ZERO); }
+    fn reset(&mut self) { self.bytes = 0; self.waited = Duration::ZERO; self.wrote = Duration::ZERO; }
 
-    /// A read returned `bytes` after waiting `wait`. Quick reads are normal on a bursty line: only a held write
-    /// says the player is full.
+    /// A read returned `bytes` after waiting `wait`. Quick reads are normal on a bursty line: only writes that
+    /// keep the reader waiting say the player is full.
     fn read(&mut self, bytes: u64, wait: Duration) {
         let asked = match &self.activity { Some(a) => a.changed(&mut self.seen), None => false };
         if asked || !self.underway {
@@ -122,19 +130,27 @@ impl Meter {
             self.draining = false;
             self.reset();
         }
+        if self.wrote >= BUFFERED && self.wrote > self.waited / 16 {
+            self.draining = true;
+            self.reset();
+            return;
+        }
         if bytes == 0 { return; }
         self.bytes = self.bytes.saturating_add(bytes);
         self.waited = self.waited.saturating_add(wait);
         if self.bytes >= FEW && self.waited >= LEAST {
-            self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
+            if self.wrote <= self.waited / 16 {
+                self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited);
+            }
             self.reset();
         }
     }
 
-    /// A held write means the reader is full: drop the partial stretch and ignore what was already buffered until
-    /// a read has to wait on the line again.
-    fn wrote(&mut self, took: Duration) {
-        if took >= HELD {
+    /// A busy write means the reader, not the line, is holding things up: drop the partial stretch and ignore what
+    /// was already buffered until a read has to wait on the line again.
+    fn wrote(&mut self, took: Duration, wait: Duration) {
+        self.wrote = self.wrote.saturating_add(took);
+        if took >= HELD || (took >= BUFFERED && took > wait) || self.wrote > self.waited / 16 && self.wrote >= BUFFERED {
             self.draining = true;
             self.reset();
         }
@@ -158,7 +174,7 @@ where R: AsyncRead + Unpin, W: AsyncWrite + Unpin {
         total += n as u64;
         if let Some(m) = meter.as_mut() {
             m.read(n as u64, wait);
-            m.wrote(took);
+            m.wrote(took, wait);
         }
     }
 }
@@ -295,8 +311,11 @@ async fn rest(end: Endpoint) {
     loop {
         tokio::time::sleep(STILL / 4).await;
         let over = with(|s| {
-            s.lines.retain(|_, (c, at)| c.close_reason().is_none() && { let busy = at.elapsed() < STILL; if !busy { c.close(0u8.into(), b"still"); } busy });
-            s.known.retain(|_, at| at.elapsed() < KNOWN);
+            let now = Instant::now();
+            s.lines.retain(|_, (c, at)| c.close_reason().is_none() && { let busy = now.saturating_duration_since(*at) < STILL; if !busy { c.close(0u8.into(), b"still"); } busy });
+            s.known.retain(|_, at| now.saturating_duration_since(*at) < KNOWN);
+            let live: Vec<String> = s.lines.keys().cloned().collect();
+            prune_rates(&mut s.rates, |d| live.iter().any(|l| l == d), now);
             (s.lines.is_empty() && s.known.is_empty()).then(|| s.end = None).is_some()
         });
         if over { return end.close().await; }
@@ -322,19 +341,15 @@ fn introduced(c: &Connection) -> bool {
 /// Each stream of `c` is a request to the server on this device's `port`. `used`: called with every one.
 async fn carry(c: Connection, port: u16, used: impl Fn()) {
     let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
-    let key = format!("from:{}", c.remote_id());
     while let Ok((mut send, mut recv)) = c.accept_bi().await {
         used();
-        let (room, key) = (room.clone(), key.clone());
+        let room = room.clone();
         tokio::spawn(async move {
             let Ok(_seat) = room.acquire_owned().await else { return };
             let Ok(mut web) = TcpStream::connect(("127.0.0.1", port)).await else { return };
             let _ = web.set_nodelay(true);
-            let figure = with(|s| s.rates.entry(key).or_default().clone());
-            let activity = Arc::new(Activity::default());
             let (mut web_r, mut web_w) = tokio::io::split(web);
-            let (up, down) = (pump(&mut recv, &mut web_w, READ, None, Some(activity.clone())),
-                pump(&mut web_r, &mut send, CHUNK, Some(Meter::new(figure, Some(activity))), None));
+            let (up, down) = (pump(&mut recv, &mut web_w, READ, None, None), pump(&mut web_r, &mut send, CHUNK, None, None));
             let _ = both(up, down).await;
         });
     }
@@ -489,7 +504,7 @@ mod tests {
                 while let Ok(n) = drained.read(&mut b).await {
                     if n == 0 { break; }
                     seen += n;
-                    if seen % (64 << 10) == 0 { tokio::time::sleep(Duration::from_millis(2)).await; }
+                    if seen % (64 << 10) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
                 }
             });
             pump(from, to, CHUNK, Some(Meter::new(full.clone(), None)), None).await.unwrap();
@@ -535,6 +550,48 @@ mod tests {
             feed.await.unwrap(); drain.await.unwrap();
             assert_eq!(short.lock().unwrap().bps(Instant::now()), None, "176 KB is not a sustained figure");
         });
+    }
+
+    /// A reader draining buffered data with writes under HELD still holds up the player, not the line.
+    #[test]
+    fn a_buffered_drain_with_short_writes_is_not_a_fast_line() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fig = Arc::new(Mutex::new(Figure::default()));
+            let (mut src, from) = tokio::io::duplex(1 << 20);
+            let (to, mut drained) = tokio::io::duplex(16 << 10);
+            let writer = tokio::spawn(async move {
+                src.write_all(&vec![b'x'; 700 << 10]).await.unwrap();
+                for _ in 0..10 { src.write_all(&[b'y'; 8 << 10]).await.unwrap(); tokio::time::sleep(Duration::from_millis(30)).await; }
+                src.shutdown().await.unwrap();
+            });
+            let reader = tokio::spawn(async move {
+                let mut b = [0u8; 16 << 10];
+                let mut seen = 0usize;
+                while let Ok(n) = drained.read(&mut b).await {
+                    if n == 0 { break; }
+                    seen += n;
+                    if seen % (64 << 10) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }
+            });
+            pump(from, to, CHUNK, Some(Meter::new(fig.clone(), None)), None).await.unwrap();
+            writer.await.unwrap(); reader.await.unwrap();
+            let got = fig.lock().unwrap().bps(Instant::now());
+            assert!(got.is_none_or(|b| b < 5_000_000), "short buffered writes are not a fast line: {got:?}");
+        });
+    }
+
+    /// Unreachable and stale rates are pruned; live recent ones stay.
+    #[test]
+    fn only_live_recent_rates_are_kept() {
+        let now = Instant::now();
+        let mk = || { let f = Arc::new(Mutex::new(Figure::default())); f.lock().unwrap().add(now, 1_000_000, Duration::from_secs(1)); f };
+        let mut rates = HashMap::from([("home".to_string(), mk()), ("from:old".to_string(), mk()), ("gone".to_string(), mk())]);
+        prune_rates(&mut rates, |d| d == "home", now + Duration::from_secs(1));
+        assert_eq!(rates.keys().collect::<Vec<_>>(), ["home"], "unreachable figures go");
+
+        prune_rates(&mut rates, |d| d == "home", now + FIGURE);
+        assert!(rates.is_empty(), "a stale figure goes");
     }
 
     /// Small packets in quick bursts still add up to the real rate.

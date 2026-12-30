@@ -77,13 +77,13 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
         let about = if let Some(why) = x["problem"].as_str() { why.to_string() }
             else if from_here { format!("Playing from {}", crate::ui::this_computer(false)) }
             else if serves && near { "Your server".into() } else { idle_words(x) };
-        let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten();
+        let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0).or_else(|| crate::ui::downloads::away_el(s, None, 12.0))).flatten();
         let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near, away));
         return Some(if sends.is_some() { pressed(one.child(act(format!("play-on-{key}"), &icons::PLAY, "Play", false, None)), move |s, _| sending(s)) }
             else if near && !receiver { pressed(one.child(act(format!("remote-{key}"), &icons::REMOTE, "Remote", false, None)), move |s, _| remote(s)) } else { one });
     };
     let phone = phone_layout();
-    let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0)).flatten();
+    let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0).or_else(|| crate::ui::downloads::away_el(s, None, 12.0))).flatten();
     let what = words(&on.title, on.line(name), true, away)
         .children(on.done.map(|done| el().w_full().h(3.0).mt(4.0).radius(1.5).fill(white(0.16)).child(el().h_full().w_frac(done).radius(1.5).fill(white(0.85)))));
     // Someone else's film isn't stopped by one press.
@@ -260,6 +260,7 @@ mod tests {
     fn a_serving_row_with_something_on_still_shows_the_line() {
         let mut rt = runtime(|s| {
             away(s);
+            s.dl.away[0].device = "pc1".into();
             s.devices.rows = Some(vec![json!({ "id": "pc1", "name": "DESKTOP", "kind": "desktop", "near": false,
                 "presence": { "title": "Dune", "playing": true, "positionMs": 0, "durationMs": 1000 } })]);
             s.devices.open = true;
