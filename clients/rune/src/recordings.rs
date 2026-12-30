@@ -25,7 +25,7 @@ impl Tab {
 pub(crate) struct Who { pub device: String, pub name: String, pub profile: String }
 
 /// One scheduled job (`job_json`, routes.rs:150).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct JobRow {
     pub id: String,
@@ -61,7 +61,7 @@ pub(crate) struct PartRow {
 }
 
 /// A running job (`run_json`, routes.rs:276).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RunRow {
     pub job: String,
@@ -80,7 +80,7 @@ pub(crate) struct RunRow {
 pub(crate) struct Clash { pub at: i64, pub watchers: Vec<Who> }
 
 /// A finished job (`done_row`, routes.rs:200).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct DoneRow {
     pub id: String,
@@ -103,7 +103,10 @@ pub(crate) struct DoneRow {
 pub(crate) struct Fleet { pub main: String, pub order: Vec<String>, pub low_bytes: u64 }
 
 #[cfg(test)]
-thread_local! { static FLEET_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static FLEET_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Clone for Fleet {
     fn clone(&self) -> Self {
@@ -119,7 +122,7 @@ impl Fleet {
 }
 
 /// A device that may record (routes.rs:419).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct DeviceRow {
     pub id: String,
@@ -130,6 +133,23 @@ pub(crate) struct DeviceRow {
     pub free: u64,
     pub main: bool,
 }
+
+macro_rules! counted_clone {
+    ($name:ident { $($field:ident),* $(,)? }) => {
+        impl Clone for $name {
+            fn clone(&self) -> Self {
+                #[cfg(test)]
+                ROW_CLONES.with(|c| c.set(c.get() + 1));
+                $name { $($field: self.$field.clone()),* }
+            }
+        }
+    };
+}
+
+counted_clone!(JobRow { id, rule, title, episode, kind, source, channel, at, end, from, until, by, state, main, to, sport, archive });
+counted_clone!(RunRow { job, state, device, parts, bytes, percent, clash, why });
+counted_clone!(DoneRow { id, job, title, episode, at, end, device, state, why, bytes, by, parts });
+counted_clone!(DeviceRow { id, name, kind, can_record, place, free, main });
 
 /// A provider login as `/api/recordings/logins` lists it (routes.rs:466).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -679,13 +699,28 @@ mod tests {
         let mut rec = Recordings::default();
         rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
         FLEET_CLONES.with(|c| c.set(0));
+        ROW_CLONES.with(|c| c.set(0));
         rec.came(serde_json::from_value(snap_json()).unwrap(), 2.0);
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "an unchanged snapshot copied its rows");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "an unchanged snapshot copied its row lists");
+        let mut changed = snap_json();
+        changed["upcoming"][0]["title"] = serde_json::json!("Blue Planet II");
+        rec.came(serde_json::from_value(changed).unwrap(), 3.0);
+        assert_eq!(rec.upcoming[0].title, "Blue Planet II");
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
+        let mut changed = snap_json();
+        changed["done"][0]["state"] = serde_json::json!("whole");
+        rec.came(serde_json::from_value(changed).unwrap(), 4.0);
+        assert_eq!(rec.done[0].state, "whole");
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
         let mut changed = snap_json();
         changed["fleet"]["lowBytes"] = serde_json::json!(9000);
-        rec.came(serde_json::from_value(changed).unwrap(), 3.0);
+        rec.came(serde_json::from_value(changed).unwrap(), 5.0);
         assert_eq!(rec.fleet.low_bytes, 9000);
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
     }
 
     #[test]
