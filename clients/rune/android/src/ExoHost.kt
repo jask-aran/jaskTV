@@ -87,7 +87,7 @@ import java.util.concurrent.atomic.AtomicLong
  * never release, between tunes) so channel changes reuse the codec.
  */
 @OptIn(UnstableApi::class)
-class ExoHost(
+class ExoHost internal constructor(
     context: Context,
     private val onOverlay: (Boolean) -> Unit,
     private val fence: PaneFence = PaneFence(),
@@ -245,7 +245,9 @@ class ExoHost(
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.CONTENT_TYPE_MOVIE)
         .build()
-    private var audible = true
+    // A new host is silent until an open or a sound change says otherwise, so a silent open in a fresh slot
+    // never clears another slot's subtitle (Subtitles.show is process-wide).
+    private var audible = false
     private var focusHandled = false
     private var volume = 1f
     // The slot's generation fence lives in JaskActivity so a close before the first open is kept.
@@ -477,7 +479,7 @@ class ExoHost(
         startPublisher()
     }
 
-    /** Closes [gen] if it is the open generation; returns whether it was, so bounds reset only on a matching close. */
+    /** Closes [gen] if it is the open generation; returns whether it was. Bounds belong to the layout, not here. */
     fun close(gen: Int): Boolean {
         // Tombstone first, even when stale: a late open(gen) must never resurrect this item.
         // Pruned against the watermark: below-highest generations are rejected regardless.

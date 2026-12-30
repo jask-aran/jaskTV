@@ -131,9 +131,14 @@ class JaskActivity : RuneActivity() {
     private val exoBounds = Array(EXO_SLOTS) { PaneBounds() }
     // Slot whose video surface is raised on the media layer for full screen; -1 for none.
     private var raisedSlot = -1
-    // Multiview holds: picture in picture, and the app going out of sight (single playback keeps its policy).
-    private var heldForPicture = false
-    private var heldForAway = false
+    // Standing state: the app is out of sight, or in the little window, whatever is open. Multiview holds on these;
+    // one pane keeps the single-player policy (Sound only goes on).
+    private var away = false
+    private var inPicture = false
+    // True once Multiview was seen while out of sight; kept until the app is back in sight.
+    private var heldMulti = false
+    // Slots asked to open since their last close (counted from exoOpen, before the first frame); main thread only.
+    private val exoAsked = BooleanArray(EXO_SLOTS)
 
     /**
      * The Exo host for [slot], created on the main thread under RuneView (just below it, so
@@ -164,7 +169,7 @@ class JaskActivity : RuneActivity() {
         }.getOrNull()
     }
 
-    private fun activeHosts(): Int = (0 until EXO_SLOTS).count { exoHosts.get(it)?.hasItem() == true }
+    private fun askedPanes(): Int = (0 until EXO_SLOTS).count { exoAsked[it] || exoHosts.get(it)?.hasItem() == true }
 
     private fun soleActiveHost(): ExoHost? {
         val active = BooleanArray(EXO_SLOTS) { exoHosts.get(it)?.hasItem() == true }
@@ -192,6 +197,7 @@ class JaskActivity : RuneActivity() {
                 )
             }
             if (raisedSlot == slot) lowerSurface(slot)
+            hideOthersForFull(frame)
             return
         }
         val fw = frame.width
@@ -212,6 +218,13 @@ class JaskActivity : RuneActivity() {
         // Raise the actual SurfaceView sublayer for a full-frame pane, not just the view order:
         // Android stacks equal media layers by creation order. RuneView stays on top in its panel layer.
         if (exoBounds[slot].full) raiseSurface(slot) else if (raisedSlot == slot) lowerSurface(slot)
+        hideOthersForFull(frame)
+    }
+
+    // The raised pane's picture is aspect-fitted, so its bars would show the other panes' surfaces; while one pane is
+    // full the others stay attached and playing but are moved out of the frame, and slide back without a new surface.
+    private fun hideOthersForFull(frame: FrameLayout) {
+        for (i in 0 until EXO_SLOTS) exoHosts.get(i)?.translationX = hiddenOffsetX(raisedSlot, i, frame.width)
     }
 
     private fun applyAllBounds() {
@@ -232,22 +245,19 @@ class JaskActivity : RuneActivity() {
         for (i in 0 until EXO_SLOTS) exoHosts.get(i)?.setSurfaceOverlay(flags[i])
     }
 
-    /** A matching close or session end forgets the slot's bounds so a plain single open fills the frame again. */
+    /** Forgets the slot's bounds (the app says so: Multiview ended, or a plain single open) so the host fills the frame again. */
     private fun resetBounds(slot: Int) {
-        exoBounds[slot].closed()
-        val host = exoHosts.get(slot)
-        if (host != null) {
-            host.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-        }
-        if (raisedSlot == slot) lowerSurface(slot)
+        exoBounds[slot].reset()
+        applyBounds(slot)
+        exoFrame?.let { hideOthersForFull(it) }
     }
 
-    private fun refreshHold() {
-        val held = heldForPicture || heldForAway
-        for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.setHeld(held)
+    /** Works the hold out again from the standing state; called at every change of sight and at every open. */
+    private fun syncHold() {
+        val sight = away || inPicture
+        if (!sight) heldMulti = false
+        else if (holdsPanes(true, askedPanes(), heldMulti)) heldMulti = true
+        for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.setHeld(heldMulti)
     }
 
     /**
@@ -429,11 +439,9 @@ class JaskActivity : RuneActivity() {
     override fun onStart() {
         super.onStart()
         started = true
-        // Back in sight: release the away hold, restoring each pane's own play/pause intent.
-        if (heldForAway) {
-            heldForAway = false
-            refreshHold()
-        }
+        // Back in sight: release the hold, restoring each pane's own play/pause intent.
+        away = false
+        syncHold()
         TvVoice.here()
         PlayerService.back(this)
         diagLine("onStart")
@@ -469,13 +477,15 @@ class JaskActivity : RuneActivity() {
         for (slot in 0 until EXO_SLOTS) {
             exoHosts.get(slot)?.release()
             exoHosts.set(slot, null)
-            exoBounds[slot].closed()
+            exoBounds[slot].reset()
+            exoAsked[slot] = false
             exoFences[slot] = PaneFence()
         }
         exoErrors = List(EXO_SLOTS) { "" }
         raisedSlot = -1
-        heldForPicture = false
-        heldForAway = false
+        away = false
+        inPicture = false
+        heldMulti = false
         exoFrame = null
         soundEffectsObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         soundEffectsObserver = null
@@ -650,15 +660,13 @@ class JaskActivity : RuneActivity() {
         if (isInPictureInPictureMode) {
             // Several panes don't play on in the little window; hold them all and keep the hosts
             // and session for the return. One pane keeps playing as before.
-            if (holdsMultiview(activeHosts())) heldForPicture = true
-            refreshHold()
+            inPicture = true
+            syncHold()
             runeView.onResume()
         } else {
             applySystemBars(hidden = playing)
-            if (heldForPicture) {
-                heldForPicture = false
-                refreshHold()
-            }
+            inPicture = false
+            syncHold()
             if (started) leftPicture = true else PlayerService.gone(isTv(), closed = true)
         }
     }
@@ -678,10 +686,8 @@ class JaskActivity : RuneActivity() {
         if (!isChangingConfigurations) {
             // Multiview is held on going out of sight even under Sound only, where outside.rs keeps
             // the service and skips pause_now. Single playback keeps its existing policy.
-            if (holdsMultiview(activeHosts())) {
-                heldForAway = true
-                refreshHold()
-            }
+            away = true
+            syncHold()
             PlayerService.gone(isTv(), closed = leftPicture)
         }
         leftPicture = false
@@ -973,8 +979,10 @@ class JaskActivity : RuneActivity() {
                 val opened = if (host == null) {
                     false
                 } else {
-                    // Carry an active PiP/background hold into a late open before preparing it.
-                    host.setHeld(a.heldForPicture || a.heldForAway)
+                    // Count this slot from now, then work the hold out again: a second pane opening while the app
+                    // is away holds every pane, this one before it prepares.
+                    a.exoAsked[slot] = true
+                    a.syncHold()
                     // An audible open releases the old chosen pane's focus before the new one asks for it.
                     for (i in slotsToMuteBefore(EXO_SLOTS, slot, audible)) a.exoHosts.get(i)?.muteForOther()
                     runCatching {
@@ -993,8 +1001,11 @@ class JaskActivity : RuneActivity() {
                     if (slot !in 0 until EXO_SLOTS) return@runCatching
                     // Record the tombstone even when this slot has no host yet (close racing first open).
                     a.exoFences[slot].close(gen)
+                    // Bounds stay: a retry closes the old generation and opens a new one in the same place.
                     val host = a.exoHosts.get(slot)
-                    if (host != null && host.close(gen)) a.resetBounds(slot)
+                    host?.close(gen)
+                    // The slot stops counting once it has nothing open; a stale close of an older generation leaves a newer open counted.
+                    if (host == null || !host.hasItem()) a.exoAsked[slot] = false
                 }.onFailure { Log.e("jasktv-exo", "exoClose slot=$slot failed", it) }
             }
         }
@@ -1007,6 +1018,7 @@ class JaskActivity : RuneActivity() {
                     val a = current.get() ?: return@runCatching
                     for (slot in 0 until EXO_SLOTS) {
                         a.exoHosts.get(slot)?.closeCurrent()
+                        a.exoAsked[slot] = false
                         a.resetBounds(slot)
                     }
                     exoErrors = List(EXO_SLOTS) { "" }
@@ -1051,6 +1063,21 @@ class JaskActivity : RuneActivity() {
                     }
                     host?.setAudible(gen, on, volume)
                 }.onFailure { Log.e("jasktv-exo", "exoSetAudible slot=$slot failed", it) }
+            }
+        }
+
+        /**
+         * Forgets one slot's bounds so its host fills the frame. Rust calls this before a plain single open (no bounds
+         * given), in order with [exoOpen]; [exoCloseAll] does it for every slot when Multiview ends. A retry never calls it.
+         */
+        @JvmStatic
+        fun exoResetBounds(slot: Int) {
+            main.post {
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    if (slot !in 0 until EXO_SLOTS) return@runCatching
+                    a.resetBounds(slot)
+                }.onFailure { Log.e("jasktv-exo", "exoResetBounds slot=$slot failed", it) }
             }
         }
 
@@ -1099,8 +1126,8 @@ internal class PaneBounds {
         bounds = floatArrayOf(bx, by, bw, bh)
     }
 
-    /** Matching close or session end forgets the slot's bounds so the next single open fills the frame. */
-    fun closed() { bounds = null }
+    /** Forgets the bounds when the app says so (Multiview ended, or a plain single open); a close or retry never does. */
+    fun reset() { bounds = null }
 
     fun fractions(): FloatArray? = bounds?.copyOf()
 
@@ -1125,8 +1152,11 @@ internal fun soleActiveSlot(active: BooleanArray): Int {
     return found
 }
 
-/** Multiview (two or more panes) holds on leaving; one pane keeps the existing single-player policy. */
-internal fun holdsMultiview(activePanes: Int): Boolean = activePanes > 1
+/** While out of sight: hold once two or more panes are asked for, and keep holding until back in sight; one pane keeps the single-player policy. */
+internal fun holdsPanes(outOfSight: Boolean, askedPanes: Int, alreadyHeld: Boolean): Boolean = outOfSight && (alreadyHeld || askedPanes > 1)
+
+/** How far a host moves sideways: out of the frame while another slot is full screen, else in place. */
+internal fun hiddenOffsetX(raised: Int, slot: Int, frameWidth: Int): Float = if (raised >= 0 && raised != slot) frameWidth.toFloat() else 0f
 
 /** Slots whose sound must be released before [chosen] takes audio focus; none when muting. */
 internal fun slotsToMuteBefore(slots: Int, chosen: Int, on: Boolean): IntArray =
@@ -1134,18 +1164,18 @@ internal fun slotsToMuteBefore(slots: Int, chosen: Int, on: Boolean): IntArray =
 
 /** Checks for the JaskActivity multiview rules above; no device needed. */
 internal object JaskActivityRulesTest {
-    fun matchingCloseResetsStaleBoundsForTheNextSingleOpen() {
+    fun onlyAnExplicitResetForgetsBoundsForTheNextSingleOpen() {
         val bounds = PaneBounds()
         bounds.set(0f, 0f, 0.5f, 1f)
         check(bounds.fractions() != null && !bounds.full)
-        bounds.closed()
+        bounds.reset()
         check(bounds.fractions() == null && bounds.full)
     }
 
     fun explicitBoundsForTheNextOpenSurviveAfterClose() {
         val bounds = PaneBounds()
         bounds.set(0f, 0f, 0.5f, 1f)
-        bounds.closed()
+        bounds.reset()
         bounds.set(0f, 0f, 1f, 0.5f) // supplied for the next open
         check(bounds.fractions()?.get(3) == 0.5f)
     }
@@ -1163,10 +1193,19 @@ internal object JaskActivityRulesTest {
     }
 
     fun multiviewHoldsAwayAndInPictureButSingleDoesNot() {
-        check(holdsMultiview(2))
-        check(holdsMultiview(3))
-        check(!holdsMultiview(1))
-        check(!holdsMultiview(0))
+        check(holdsPanes(true, 2, false))
+        check(holdsPanes(true, 3, false))
+        check(!holdsPanes(true, 1, false))
+        check(!holdsPanes(true, 0, false))
+        // A second pane asked for while away holds them all, and the hold stays until back in sight.
+        check(holdsPanes(true, 1, true))
+        check(!holdsPanes(false, 2, true))
+    }
+
+    fun otherPanesLeaveTheFrameWhileOneIsFullScreen() {
+        check(hiddenOffsetX(1, 0, 1000) == 1000f)
+        check(hiddenOffsetX(1, 1, 1000) == 0f)
+        check(hiddenOffsetX(-1, 0, 1000) == 0f)
     }
 
     fun soundChangeMutesOldPanesBeforeTheNewChosenOne() {
