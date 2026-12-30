@@ -9400,6 +9400,18 @@ fn skip_offer(p: &Play, t: f64) -> Option<(String, Option<f64>)> {
     }
 }
 
+/// A volume button's words: what it does and how loud. Keyboard keys are named only on a computer, and the
+/// arrows only where a volume slider stands beside it.
+fn volume_help(muted: bool, percent: f32, desktop: bool, arrows: bool) -> String {
+    let words = if muted { "Unmute" } else { "Mute" };
+    let mute = if desktop { format!("{words} ({})", shortcuts::key_of(shortcuts::Do::Mute)) } else { words.to_string() };
+    if desktop && arrows {
+        format!("{mute} · {percent}% ({}/{})", shortcuts::key_of(shortcuts::Do::Volume(1)), shortcuts::key_of(shortcuts::Do::Volume(-1)))
+    } else {
+        format!("{mute} · {percent}%")
+    }
+}
+
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
     let (t, dur) = (p.time(), p.duration);
     // A phone turned sideways is short (about 360-430 pt tall): the desktop chrome at desktop sizes
@@ -9996,10 +10008,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             ))) };
     if !centre && dense_plan.skips {
         for (image, help, key, delta) in [
-            (&icons::REWIND, "Back 10 s (←)", "rewind", -10.0),
-            (&icons::FORWARD, "Forward 10 s (→)", "forward", 10.0),
+            (&icons::REWIND, shortcuts::hint("Back 10 s", shortcuts::Do::Seek(-10)), "rewind", -10.0),
+            (&icons::FORWARD, shortcuts::hint("Forward 10 s", shortcuts::Do::Seek(10)), "forward", 10.0),
         ] {
-            buttons = buttons.child(player_circle(image, help, btn).key(key).tv().on_act(
+            buttons = buttons.child(player_circle(image, &help, btn).key(key).tv().on_act(
                 move |s: &mut State| {
                     if let Some(p) = &s.play {
                         s.seek_to(p.time() + delta);
@@ -10016,11 +10028,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         );
     }
     let volume_max = p.volume_max();
-    let volume = format!(
-        "{} (M) · {}% (↑/↓)",
-        if p.muted { "Unmute" } else { "Mute" },
-        (p.volume.min(volume_max) * 100.0).round()
-    );
+    let volume = volume_help(p.muted, (p.volume.min(volume_max) * 100.0).round(), desktop_layout(), true);
     // Inline volume slider beside the mute button, spanning the active engine's real
     // range (0..200% past the midpoint tick where boost exists as software gain in the
     // audio worker; 0..100% on Android exo/mpv, whose ceiling is 1.0 — no dead boost
@@ -10541,11 +10549,11 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     let mut body = col().w_full().gap(2.0).px(if tv { 4.0 } else { 6.0 }).pb(if tv { 6.0 } else { 8.0 });
     let live = p.is_live();
     if live {
-        body = body.child(row_btn("more-on-now", &icons::LIBRARY, "On now", None, "On now")
+        body = body.child(row_btn("more-on-now", &icons::LIBRARY, "On now", None, &shortcuts::hint("On now", shortcuts::Do::OnNow))
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-more", tx)));
     }
     if live && s.can_choose_stream() {
-        body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, "Streams")
+        body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, &shortcuts::hint("Streams", shortcuts::Do::Streams))
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
     }
     #[cfg(engine)]
@@ -10573,7 +10581,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     .unwrap_or(1.0)
             );
             body = body.child(
-                row_btn("more-tracks", &icons::CAPTIONS, words, None, words)
+                row_btn("more-tracks", &icons::CAPTIONS, words, None, &shortcuts::hint(words, shortcuts::Do::Tracks))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(p) = &mut s.play {
                             p.player_more = false;
@@ -10606,7 +10614,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     if p.item.tmdb.is_some() && !live {
         body = body.child(
-            row_btn("more-sources", &icons::LAYERS, "Sources", None, "Sources")
+            row_btn("more-sources", &icons::LAYERS, "Sources", None, &shortcuts::hint("Sources", shortcuts::Do::Copies))
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     s.open_player_sources();
@@ -10615,7 +10623,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         );
         if p.item.show {
             body = body.child(
-                row_btn("more-episodes", &icons::LIBRARY, "Episodes", None, "Episodes")
+                row_btn("more-episodes", &icons::LIBRARY, "Episodes", None, &shortcuts::hint("Episodes", shortcuts::Do::Episodes))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                         s.open_player_episodes();
@@ -10626,7 +10634,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     if !p.queue.is_empty() {
         body = body.child(
-            row_btn("more-next", &icons::NEXT, "Next episode", None, "Next episode")
+            row_btn("more-next", &icons::NEXT, "Next episode", None, &shortcuts::hint("Next episode", shortcuts::Do::Next))
                 .on_act(|s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     s.next(tx);
@@ -10655,16 +10663,13 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     // Mute + volume slider: the slider and mute button moved off the primary bottom row.
     {
         let volume_max = p.volume_max();
-        let volume = format!(
-            "{} (M) · {}%",
-            if p.muted { "Unmute" } else { "Mute" },
-            (p.volume.min(volume_max) * 100.0).round()
-        );
+        let volume = volume_help(p.muted, (p.volume.min(volume_max) * 100.0).round(), desktop_layout(), false);
         let mute_btn = player_circle(
             if p.muted || p.volume == 0.0 { &icons::MUTE } else { &icons::SOUND },
             &volume,
             if tv { tv_metrics::PLAYER_BTN } else { PHONE_BTN },
         )
+        .key("more-volume-mute")
         .tv()
         .on_press(|s: &mut State| {
             if let Some(p) = &mut s.play {
@@ -10728,7 +10733,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     #[cfg(linked)]
     if crate::devices::linked() {
         body = body.child(
-            row_btn("more-devices", &icons::DEVICES, "Play on another device", None, "Play on another device")
+            row_btn("more-devices", &icons::DEVICES, "Play on another device", None, &shortcuts::hint("Play on another device", shortcuts::Do::Devices))
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     crate::devices::show(s, None);
@@ -10773,7 +10778,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     #[cfg(not(target_os = "android"))]
     if crate::small::possible() {
-        body = body.child(row_btn("more-small", &icons::PIP, "Small player", None, "Small player, over your other windows")
+        body = body.child(row_btn("more-small", &icons::PIP, "Small player", None, &shortcuts::hint("Small player, over your other windows", shortcuts::Do::Small))
             .on_press(|s: &mut State, tx: &mut Tx| s.set_small(true, tx)));
     }
     // Real Android picture-in-picture, phone/tablet only (non-TV) and only while playing:

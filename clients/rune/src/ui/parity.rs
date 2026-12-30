@@ -859,10 +859,15 @@ fn keys_are_named_only_where_there_is_one() {
     let wants = |words: &str, key: &str| Some(if desktop_layout() { format!("{words} ({key})") } else { words.to_string() });
     let mut rt = film();
     assert_eq!(help(&rt, "player-back"), wants("Back", "Esc"));
+    assert_eq!(help(&rt, "rewind"), wants("Back 10 s", "←"));
+    assert_eq!(help(&rt, "forward"), wants("Forward 10 s", "→"));
+    if desktop_layout() { assert_eq!(help(&rt, "player-mute"), Some("Mute (M) · 100% (↑/↓)".to_string())); }
     if !phone_layout() { assert_eq!(help(&rt, "pause"), wants("Play or pause", "Space")); }
     rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
     frames(&mut rt, 5);
     assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", "F"));
+    let mute = if desktop_layout() { "Mute (M) · 100%" } else { "Mute · 100%" };
+    assert_eq!(help(&rt, "more-volume-mute"), Some(mute.to_string()));
     if phone_layout() {
         // Upright, the sound button is behind More and opens its sheet instead; on its side the volume menu still hangs over it.
         let mut rt = runtime_of((800.0, 450.0), |s| {
@@ -885,6 +890,24 @@ fn keys_are_named_only_where_there_is_one() {
     });
     frames(&mut rt, 20);
     assert_eq!(help(&rt, "close-show-sources"), wants("Close", "Esc"));
+}
+
+/// The More sheet's buttons are the row's buttons: the same words and the same keys where there is a keyboard.
+#[test]
+fn the_more_sheet_names_the_same_keys_as_the_row() {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| {
+        let item = crate::Playing { media_key: "ep|p|1".into(), title: "An episode".into(), tmdb: Some(7), show: true, season: Some(1), episode: Some(1), ..Default::default() };
+        let next = crate::Playing { media_key: "ep|p|2".into(), title: "Another".into(), tmdb: Some(7), show: true, season: Some(1), episode: Some(2), ..Default::default() };
+        s.play(item, vec![next]);
+        s.play.as_mut().unwrap().player_more = true;
+    });
+    frames(&mut rt, 10);
+    let help = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some(key) { e.help } else { None });
+    let wants = |words: &str, key: &str| Some(if desktop_layout() { format!("{words} ({key})") } else { words.to_string() });
+    assert_eq!(help(&rt, "more-next"), wants("Next episode", "N"));
+    assert_eq!(help(&rt, "more-sources"), wants("Sources", "S"));
+    assert_eq!(help(&rt, "more-episodes"), wants("Episodes", "E"));
 }
 
 /// Add-ons with torrents only say where they play without calling this computer a PC on a Mac or Linux.
