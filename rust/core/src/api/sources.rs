@@ -84,6 +84,10 @@ fn info_hash(hash: &str) -> bool {
     hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// How long an opened debrid link is shared with the play that follows the play probe.
+const TORRENT_LINK_KEPT: Duration = Duration::from_secs(30);
+const TORRENT_LINKS_MOST: usize = 16;
+
 /// Why the last play of a torrent fell back from its debrid service, by media key, only for a short while.
 const NOTE_KEPT: Duration = Duration::from_secs(600);
 const NOTES_MOST: usize = 200;
@@ -1302,6 +1306,15 @@ impl Api {
         if !info_hash(&hash) {
             return self.torrent_url(core, key, host);
         }
+        let active = debrid.status(core)["active"].as_str().map(str::to_string);
+        {
+            // The player probes a torrent with play=1, then asks where to open it: share the provider's link.
+            let mut links = self.torrent_links.lock().unwrap();
+            links.retain(|(_, _, _, at)| at.elapsed() < TORRENT_LINK_KEPT);
+            if let Some((_, _, url, _)) = links.iter().find(|(k, service, _, _)| k.as_str() == key && service.as_str() == active.as_deref().unwrap_or("")) {
+                return Some(url.to_string());
+            }
+        }
         let known = self.known_torrent(key, &hash).unwrap_or_else(|| Torrent {
             link: format!("magnet:?xt=urn:btih:{hash}"),
             hash: hash.clone(),
@@ -1322,7 +1335,6 @@ impl Api {
             _ => known.name.as_str(),
         };
         let r = TorrentRef { hash: &hash, magnet: &magnet, file, size: known.size };
-        let active = debrid.status(core)["active"].as_str().map(str::to_string);
         let try_provider = match active.as_deref() {
             Some("realdebrid") => true,
             Some(_) => debrid.instant_map(core, std::slice::from_ref(&r)).get(&hash).is_some(),
@@ -1332,6 +1344,10 @@ impl Api {
             match open(core, &r, at) {
                 Play::Link { url, .. } => {
                     self.opened_torrent(core, key, known);
+                    let mut links = self.torrent_links.lock().unwrap();
+                    links.retain(|(_, _, _, at)| at.elapsed() < TORRENT_LINK_KEPT);
+                    if links.len() >= TORRENT_LINKS_MOST { links.remove(0); }
+                    links.push((key.to_string(), active.as_deref().unwrap_or("").to_string(), url.clone(), Instant::now()));
                     return Some(url);
                 }
                 Play::Fallback(note) => remember_note(key, note),
@@ -1736,6 +1752,49 @@ mod tests {
         let again = core.api.play_torrent(&core, &key, "127.0.0.1", &Debrid::new()).expect("the engine opens");
         assert!(again.starts_with(&base));
         assert!(torrent_note(&key).is_none(), "an old note doesn't linger into the next play");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torrent_probe_and_the_play_that_follows_open_through_the_service_once() {
+        let (core, dir) = core_at("play-once", config("", ""));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        let key = format!("tor|movie:77|{}", "a".repeat(40));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = opens.clone();
+        let probe = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/film".into(), headers: Vec::new() }
+        }).expect("the probe opens");
+        let play = opens.clone();
+        let play = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            play.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/film".into(), headers: Vec::new() }
+        }).expect("the play opens");
+        assert_eq!((probe.as_str(), play.as_str()), ("https://cdn.example/film", "https://cdn.example/film"));
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1, "the probe and the play that follows asked the service twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_torrent_open_is_not_kept_for_the_next_play() {
+        let (core, dir) = core_at("play-retry", config("", "http://127.0.0.1:1"));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        let key = format!("tor|movie:77|{}", "b".repeat(40));
+        let first = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| Play::Fallback("not ready".into()));
+        assert!(first.is_none(), "nothing to play without the service or engine: {first:?}");
+        let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = tried.clone();
+        let second = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/again".into(), headers: Vec::new() }
+        });
+        assert_eq!(second.as_deref(), Some("https://cdn.example/again"));
+        assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 1, "a failed open was kept instead of asking the service again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

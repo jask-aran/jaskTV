@@ -155,6 +155,8 @@ pub struct Api {
     opened_torrents: Mutex<HashMap<String, sources::Torrent>>,
     /// Torrents that didn't open lately, by hash.
     failed_torrents: Mutex<HashMap<String, Instant>>,
+    /// Debrid links just opened, by torrent key and service, for the play that follows its probe.
+    torrent_links: Mutex<Vec<(String, String, String, Instant)>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
     sizes: Mutex<sources::KeptMap<u64>>,
     /// The derived owned catalogue (see owned_snapshot), keyed by the source revisions it was built
@@ -1016,6 +1018,7 @@ impl Api {
             straight: Mutex::new(HashSet::new()),
             torrents: Mutex::new(HashMap::new()),
             failed_torrents: Mutex::new(HashMap::new()),
+            torrent_links: Mutex::new(Vec::new()),
             sizes: Mutex::new(sources::KeptMap::default()),
             owned_cache: Mutex::new(None),
             owned_build: Mutex::new(()),
