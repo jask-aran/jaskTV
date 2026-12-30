@@ -2,6 +2,7 @@
 // program; site/demo/data.js answers what it asks for.
 import init, * as scenes from "/site/app/app.js";
 import { controlActivatesNatively, releaseForSwitch } from "./keys.js";
+import { t } from "/site/i18n.js";
 const { scene_do: ask, scene_find, scene_hits, scene_open, scene_take, scene_zoom } = scenes;
 
 const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)];
@@ -58,9 +59,9 @@ if (small && hero) { $("#sources").dataset.w = 430; $("#watching").dataset.w = 4
 class Pad {
   constructor(canvas) {
     this.keys = {};
-    const pad = document.createElement("div"); pad.className = "pad"; pad.role = "group"; pad.ariaLabel = "Remote"; pad.inert = true; this.element = pad;
+    const pad = document.createElement("div"); pad.className = "pad"; pad.role = "group"; pad.ariaLabel = t("Remote"); pad.dataset.i18nAriaLabel = "Remote"; pad.inert = true; this.element = pad;
     for (const name of Object.keys(KEYS)) {
-      const b = this.keys[name] = document.createElement("button"); b.className = name.toLowerCase(); b.ariaLabel = name; b.type = "button"; if (name === "OK") b.textContent = "OK"; pad.append(b);
+      const b = this.keys[name] = document.createElement("button"); b.className = name.toLowerCase(); b.ariaLabel = t(name); b.dataset.i18nAriaLabel = name; b.type = "button"; if (name === "OK") { b.textContent = t("OK"); b.dataset.i18n = "OK"; } pad.append(b);
       // Held, it goes on, as a remote's does.
       let again; const up = () => { if (!b.held) return; b.held = false; clearTimeout(again); this.light(name, false); sendKey(canvas, "keyup", name); };
       b.onpointerdown = (e) => { if (e.button) return; e.preventDefault(); b.setPointerCapture(e.pointerId); b.held = true; this.light(name, true); sendKey(canvas, "keydown", name); const on = () => { sendKey(canvas, "keydown", name, true); again = setTimeout(on, 90); }; if (!/OK|Back|Menu/.test(name)) again = setTimeout(on, 450); };
@@ -78,7 +79,8 @@ for (const c of $$('canvas[data-layout="tv"]')) pads.set(c, new Pad(c));
 // until the pointer is at its top edge. What's only a piece of the app has none.
 for (const c of $$('canvas[data-layout="desktop"]:not([data-part])')) {
   const bar = document.createElement("div"), leave = () => c.closest(".taken")?.querySelector(".who button").click();
-  bar.className = "lights"; bar.innerHTML = "<div>" + [["Close", "#ff5f57", "M3 3l6 6M9 3 3 9"], ["Minimise", "#febc2e", "M2.500 6h7"], ["Full screen", "#28c840", "M2.500 6h7M6 2.500v7"]].map(([name, colour, d]) => `<button type="button" tabindex="-1" aria-label="${name}" style="--c:${colour}"><svg viewBox="0 0 12 12"><path d="${d}"/></svg></button>`).join("") + "</div>";
+  bar.className = "lights"; bar.innerHTML = "<div>" + [["Close", "#ff5f57", "M3 3l6 6M9 3 3 9"], ["Minimise", "#febc2e", "M2.500 6h7"], ["Full screen", "#28c840", "M2.500 6h7M6 2.500v7"]].map(([name, colour, d]) => `<button type="button" tabindex="-1" data-key="${name}" style="--c:${colour}"><svg viewBox="0 0 12 12"><path d="${d}"/></svg></button>`).join("") + "</div>";
+  for (const b of bar.querySelectorAll("button")) { b.dataset.i18nAriaLabel = b.dataset.key; b.ariaLabel = t(b.dataset.key); }
   const [close, minimise, full] = bar.querySelectorAll("button"); close.onclick = minimise.onclick = leave; full.onclick = () => { bar.classList.remove("peek"); scene_do(c.id, "full"); c.focus({ preventScroll: true }); };
   c.after(bar);
   // They come where the wordmark is while the pointer is there.
@@ -289,32 +291,32 @@ const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0
     goes to the TV where the movie does. `by`: who does it, or where it happens, and says what it's about. `at`: the page that one has to be on, where someone
     chooses the part; or `after`, the part it can't do without. `s`: about how long it takes. `room`, `lit`: as `lead` has them. */
 const alone = small || !hero, first = alone ? "phone" : "desktop";
-const REAL = "This is the real zedTV app,\nrunning in your browser";
+const REAL = "web.story.real";
 const PARTS = !alone ? [
   // Each moment is one of two things: all three make the same move at once, or one of them acts while the others are dim and
   // still. Only where the phone runs the TV do two take part, one after the other.
-  { id: "home", by: "desktop", at: "home", s: 7, says: "Everything you have,\nwhere you left off" },
-  { id: "discover", by: "tv", at: "movies", s: 11, says: "Discover new\nmovies and shows" },
+  { id: "home", by: "desktop", at: "home", s: 7, says: "web.story.home" },
+  { id: "discover", by: "tv", at: "movies", s: 11, says: "web.story.discover" },
   // One movie, which the room goes to in turn: started on the computer, moved to the TV, run from the phone, and taken along.
-  { id: "play", by: "desktop", at: `title:${FILM}`, s: 6, says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
-  { id: "tv", by: "tv", after: "play", s: 4.4, says: "…move it to\nthe big screen…", room: "tv", lit: ["tv"] },
-  { id: "remote", by: "phone", after: "play", s: 10, says: "…control it from\nyour phone…", room: "phone", lit: ["tv", "phone"] },
+  { id: "play", by: "desktop", at: `title:${FILM}`, s: 6, says: "web.story.play", room: "desktop", lit: ["desktop"] },
+  { id: "tv", by: "tv", after: "play", s: 4.4, says: "web.story.tv", room: "tv", lit: ["tv"] },
+  { id: "remote", by: "phone", after: "play", s: 10, says: "web.story.remote", room: "phone", lit: ["tv", "phone"] },
   // Together for the week's games. Then the computer searches, the phone types for the TV, and the TV opens what it found.
-  { id: "week", by: "tv", at: "home", s: 4, says: "This week’s games,\nwith live scores", game: true },
-  { id: "search", by: "desktop", at: "live", s: 13, says: "One search finds\neverything you have", room: "desktop", lit: ["desktop"] },
-  { id: "game", by: "tv", at: "live", s: 6.4, says: "Open any game for player\nstats and the standings", room: "tv", lit: ["tv"], over: true },
-  { id: "season", by: "desktop", at: "live", s: 10.5, says: "Every league’s season,\nside by side", room: "desktop", lit: ["desktop"], game: true },
-  { id: "reminder", by: "phone", at: "live", s: 7, says: "A game you asked about starts.\nOne tap and you’re there", room: "phone", lit: ["phone"], game: true },
+  { id: "week", by: "tv", at: "home", s: 4, says: "web.story.week", game: true },
+  { id: "search", by: "desktop", at: "live", s: 13, says: "web.story.search", room: "desktop", lit: ["desktop"] },
+  { id: "game", by: "tv", at: "live", s: 6.4, says: "web.story.game", room: "tv", lit: ["tv"], over: true },
+  { id: "season", by: "desktop", at: "live", s: 10.5, says: "web.story.season", room: "desktop", lit: ["desktop"], game: true },
+  { id: "reminder", by: "phone", at: "live", s: 7, says: "web.story.reminder", room: "phone", lit: ["phone"], game: true },
 ] : [
-  { id: "home", by: first, at: "home", s: alone ? 7 : 9, says: "Everything you have,\nwhere you left off" },
-  { id: "search", by: first, at: "home", s: 7, says: "One search for movies,\nshows, channels and games", room: first, lit: [first] },
-  { id: "copies", by: first, at: `title:${FILM}`, s: 5.2, says: "Every copy you have,\nthe best one first", room: first, lit: [first] },
-  alone ? { id: "send", by: "phone", at: `title:${FILM}`, s: 4, says: "Send it\nto your TV…", linked: true }
-    : { id: "play", by: "desktop", at: `sources:${FILM}`, s: 7, says: "Press play\non your computer…", room: "desktop", lit: ["desktop"] },
-  { id: "tv", by: "tv", after: alone ? "send" : "play", s: 4, says: alone ? "…watch it there…" : "…keep going\non your TV…", room: "tv", lit: ["tv"], linked: true },
-  { id: "remote", by: alone ? "phone" : "tv", after: alone ? "send" : "play", s: 8.5, says: "…control it from\nyour phone…", room: "tv", lit: ["tv", "phone"], linked: true },
-  { id: "along", by: "phone", after: alone ? "send" : "play", s: 9, says: "…and take it\nwith you", room: "phone", lit: ["phone"], linked: true },
-  { id: "game", by: first, at: "home", s: 9, says: "Later, a game, and your\nchannels that show it", room: first, lit: [first] },
+  { id: "home", by: first, at: "home", s: alone ? 7 : 9, says: "web.story.home" },
+  { id: "search", by: first, at: "home", s: 7, says: "web.story.phoneSearch", room: first, lit: [first] },
+  { id: "copies", by: first, at: `title:${FILM}`, s: 5.2, says: "web.story.phoneCopies", room: first, lit: [first] },
+  alone ? { id: "send", by: "phone", at: `title:${FILM}`, s: 4, says: "web.story.phoneSend", linked: true }
+    : { id: "play", by: "desktop", at: `sources:${FILM}`, s: 7, says: "web.story.phonePlay", room: "desktop", lit: ["desktop"] },
+  { id: "tv", by: "tv", after: alone ? "send" : "play", s: 4, says: alone ? "web.story.phoneTv" : "web.story.phoneTvTogether", room: "tv", lit: ["tv"], linked: true },
+  { id: "remote", by: alone ? "phone" : "tv", after: alone ? "send" : "play", s: 8.5, says: "web.story.remote", room: "tv", lit: ["tv", "phone"], linked: true },
+  { id: "along", by: "phone", after: alone ? "send" : "play", s: 9, says: "web.story.phoneAlong", room: "phone", lit: ["phone"], linked: true },
+  { id: "game", by: first, at: "home", s: 9, says: "web.story.phoneGame", room: first, lit: [first] },
 ];
 /** What plays the best copy of the movie, and another (data.js, `sources`). */
 const BEST = "play-jellyfin|0|charge", OTHER = "play-playlist|2|charge";
@@ -369,7 +371,7 @@ const STORIES = {
       async remote() {
         await phone.press("nav-devices"); await phone.rest(500); await phone.press(`remote-${tv.id}`); await phone.rest(700);
         await phone.press("remote-playPause-0"); await phone.rest(700); await phone.press("remote-playPause-0"); await phone.rest(400);
-        say("phone", "…and take it\nwith you"); await phone.press("devices-back"); await phone.rest(400); lead("phone", ["phone"]);
+        say("phone", "web.story.phoneAlong"); await phone.press("devices-back"); await phone.rest(400); lead("phone", ["phone"]);
         await phone.press(`watch-here-${tv.id}`); phone.leave(60); await playsOn(phone); await phone.rest(1900);
         // Its buttons go by themselves, also just before they're pressed; a press on the picture brings them.
         for (let i = 0; ; i++) {
@@ -388,7 +390,7 @@ const STORIES = {
       async search() {
         await h.press("search"); await h.rest(250); await h.type("violet"); await h.over(await first1(h, ["search-0-show:75214", "search-1-show:75214"])); await h.rest(1100);
         if (!sought) return;
-        say("tv", "Or type on your phone,\nand find it on your TV"); lead("tv", ["tv", "phone"]); await tv.rest(500); await goes("nav-search"); await tv.rest(500);
+        say("tv", "web.story.typePhone"); lead("tv", ["tv", "phone"]); await tv.rest(500); await goes("nav-search"); await tv.rest(500);
         // The TV asks the phone, which has a box to type in at once.
         await tv.aim(`tv-kb-on-${phone.id}`); await tv.rest(250); await tv.key("OK"); await phone.find("ask-text-input"); phone.board(true); phone.into = "say"; await phone.rest(700);
         try { await phone.type(sought.word); } finally { phone.into = null; }
@@ -403,11 +405,11 @@ const STORIES = {
       async season() {
         if (!(await h.where("sport-span-Season"))) { await h.press(PAGE.live); await h.rest(300); }
         await h.press("sport-span-Season"); await h.rest(1500); await middle(h); await h.scroll(160, 1100); await h.rest(700);
-        say("desktop", "Open one to see\nevery race"); await h.press("lane-f1"); await h.rest(1100); await middle(h); await h.scroll(320, 1600); await h.rest(700);
+        say("desktop", "web.story.races"); await h.press("lane-f1"); await h.rest(1100); await middle(h); await h.scroll(320, 1600); await h.rest(700);
       },
       // The phone by itself: it says so, and one tap is the game. Then all of them go home, where it begins again.
       async reminder() {
-        if (later) { await phone.rest(500); await phone.told(later.title, "Starting now"); await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2300); }
+        if (later) { await phone.rest(500); await phone.told(later.title, t("Starting now")); await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2300); }
         lead(); say(first, REAL); await wait(300); await together(900, () => h.press(PAGE.home), () => goes(PAGE.home), () => phone.press(PAGE.home));
         await h.find(RESUME);
       },
@@ -482,7 +484,7 @@ const STORIES = {
       ...wide,
     };
     // A phone by itself has no other to send a movie to, and without the internet there are channels, but no games.
-    const parts = PARTS.filter((p) => (hero || !p.linked) && (next || !p.game) && (game || !p.over)).map((p) => (p.id === "game" && !next ? { ...p, says: "Later, what’s on now\non your channels" } : p)), from = (id) => Math.max(0, parts.findIndex((p) => p.id === id));
+    const parts = PARTS.filter((p) => (hero || !p.linked) && (next || !p.game) && (game || !p.over)).map((p) => (p.id === "game" && !next ? { ...p, says: "web.story.gameChannels" } : p)), from = (id) => Math.max(0, parts.findIndex((p) => p.id === id));
     bar.has(parts.map((p) => p.id));
     for (let i = 0, slips = 0, went = false; i < parts.length; ) {
       if (chosen) {
@@ -534,22 +536,24 @@ const STORIES = {
   live: { from: "live:tv", async tell({ desktop: h }) { await h.rest(600); await h.to(h.canvas.clientWidth * 0.6, h.canvas.clientHeight * 0.45); await h.scroll(260, 2200); await h.rest(1200); await h.scroll(-260, 1800); await h.rest(1200); } },
 };
 
-/** Says something over one of the three at the top, and nothing over the others. */
-const words = Object.fromEntries($$(".hero .lit").map((t) => [t.querySelector("canvas").dataset.layout, t.querySelector(".say")]));
-let spoken = 0;
-async function say(over, what) {
+/** Says something over one of the three at the top, and nothing over the others. `key` is a message key, so a language
+    change can say the same thing again in the new one. */
+const words = Object.fromEntries($$(".hero .lit").map((tile) => [tile.querySelector("canvas").dataset.layout, tile.querySelector(".say")]));
+let spoken = 0, saying = null;
+const lineOf = (key) => { let what = t(key); if (small && /.{30}/.test(what)) what = what.replace("\n", " "); return what; };
+async function say(over, key) {
   // Two lines, broken where it reads well; a line too long for a phone breaks where it has to.
-  if (small && /.{30}/.test(what)) what = what.replace("\n", " ");
-  if (what && words[over].classList.contains("on") && words[over].querySelector("span").textContent === what) return;
+  const before = key ? lineOf(key) : "";
+  if (before && words[over].classList.contains("on") && words[over].querySelector("span").textContent === before) { saying = { over, key }; return; }
   const turn = ++spoken; for (const p of Object.values(words)) p.classList.remove("on");
-  if (!what) return;
+  if (!key) { saying = null; return; }
   // A phone has room for one of them, which is whose turn it is.
   hero.dataset.turn = over;
   await wait(260); if (turn !== spoken) return;
-  const p = words[over];
+  const p = words[over], what = lineOf(key);
   // The button to stop it, and the bar, go with the words, and come and go as they do.
   if (button.parentElement !== p) { const had = document.activeElement; p.prepend(button); p.append(bar.element); if (p.contains(had)) had.focus({ preventScroll: true }); p.offsetWidth; }
-  p.querySelector("span").textContent = what; p.classList.add("on");
+  p.querySelector("span").textContent = what; p.classList.add("on"); saying = { over, key };
 }
 /** Gives one of the three the room for all of it, which the others give up; evens them out again, where none is named. `lit`: the
     ones it's about, where it goes from one to another: the rest dim and keep still. */
@@ -602,11 +606,11 @@ const seen = new IntersectionObserver((all) => {
 const begin = (section) => { if (!(paused && navigator.connection?.saveData)) play(section); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); });
 
-const button = $("#pause") ?? document.createElement("button"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); bar.element.classList.toggle("paused", paused || offstage); };
+const button = $("#pause") ?? document.createElement("button"), told = () => { button.ariaLabel = paused ? t("Play") : t("Pause"); button.classList.toggle("paused", paused); bar.element.classList.toggle("paused", paused || offstage); };
 /** How far along the story is: a piece for each part, as wide as it's long, which goes there when it's pressed. */
 const bar = (() => {
   const element = $("#along") ?? document.createElement("span"), of = new Map(PARTS.map((p) => {
-    const b = document.createElement("button"); b.type = "button"; b.ariaLabel = b.title = p.says.replace("\n", " "); b.style.setProperty("--s", p.s); b.append(document.createElement("i")); element.append(b);
+    const b = document.createElement("button"); b.type = "button"; b.ariaLabel = b.title = t(p.says).replace("\n", " "); b.style.setProperty("--s", p.s); b.append(document.createElement("i")); element.append(b);
     b.onclick = () => { chosen = p.after ?? p.id; paused = false; told(); bar.at(chosen); begin(hero); };
     return [p.id, b];
   }));
@@ -614,10 +618,16 @@ const bar = (() => {
     element,
     has(ids) { for (const [id, b] of of) b.hidden = !ids.includes(id); },
     at(id) { const n = PARTS.findIndex((p) => p.id === id); PARTS.forEach((p, i) => { const b = of.get(p.id); b.className = i < n ? "done" : ""; if (i === n) { b.offsetWidth; b.className = "now"; } b.ariaCurrent = i === n ? "step" : null; }); },
+    relabel() { for (const p of PARTS) { const b = of.get(p.id); b.ariaLabel = b.title = t(p.says).replace("\n", " "); } },
   };
 })();
 button.onclick = () => { paused = !paused; told(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
 told();
+// The static chrome is already translated by /site/i18n.js; lift and bar labels and the caption on show are ours.
+document.addEventListener("i18nchange", () => {
+  told(); bar.relabel();
+  if (saying) { const p = words[saying.over]; if (p?.classList.contains("on")) p.querySelector("span").textContent = lineOf(saying.key); }
+});
 
 /** A narrow window can end above the foot of the phone, where its menu and its search are. Nothing is done there that can't be
     seen: the story waits until the screen it's about is in the window. */
@@ -671,7 +681,7 @@ for (const tile of $$(".hero .lit")) {
     if (taken !== canvas) return;
     document.activeElement?.blur(); taken = null; release = null;
     if (pads.has(canvas)) pads.get(canvas).element.inert = true; scene_take(canvas.id, false);
-    moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.textContent = "Try it yourself";
+    moving(tile, () => { hero.classList.remove("using"); tile.classList.remove("taken"); }); button.dataset.i18n = "Try it yourself"; button.textContent = t("Try it yourself");
     begin(hero);
   };
   button.onclick = async () => {
@@ -682,7 +692,7 @@ for (const tile of $$(".hero .lit")) {
     lead(); open(canvas); taken = canvas; release = giveBack; scene_take(canvas.id, true); if (pads.has(canvas)) pads.get(canvas).element.inert = false;
     // Nothing plays on behind it.
     for (const c of $$(".hero canvas")) if (c !== canvas && opened.has(c)) scene_do(c.id, "home");
-    moving(tile, () => { hero.classList.add("using"); tile.classList.add("taken"); }); button.textContent = "Give it back";
+    moving(tile, () => { hero.classList.add("using"); tile.classList.add("taken"); }); button.dataset.i18n = "Give it back"; button.textContent = t("Give it back");
     // The app gives the focus back to what had it before, and a space there would end this.
     button.blur();
     if (canvas.tabIndex < 0) canvas.tabIndex = 0;
@@ -695,11 +705,12 @@ for (const tile of $$(".hero .lit")) {
 const PAGES = { sources: `sources:${FILM}`, watching: "home" };
 for (const section of $$("[data-play]")) {
   if (section === hero) continue;
-  const canvas = section.querySelector("canvas"), screen = canvas.parentElement, tag = screen.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "yours", textContent: "Try it yourself" }));
+  const canvas = section.querySelector("canvas"), screen = canvas.parentElement, tag = screen.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "yours", textContent: t("Try it yourself") }));
+  tag.dataset.i18n = "Try it yourself";
   const back = () => {
     if (taken !== canvas) return;
     document.activeElement?.blur(); taken = null; release = null; pads.get(canvas)?.element.setAttribute("inert", ""); scene_take(canvas.id, false);
-    section.classList.remove("taken"); tag.textContent = "Try it yourself"; tag.style.translate = ""; begin(section);
+    section.classList.remove("taken"); tag.dataset.i18n = "Try it yourself"; tag.textContent = t("Try it yourself"); tag.style.translate = ""; begin(section);
   };
   // At the pointer, and in its corner where there's none.
   screen.addEventListener("pointermove", (e) => {
@@ -716,7 +727,7 @@ for (const section of $$("[data-play]")) {
     try { await app(); } catch (x) { console.error(x); return screen.classList.add("failed"); }
     if (taken) return;
     open(canvas); taken = canvas; release = back; scene_take(canvas.id, true); pads.get(canvas)?.element.removeAttribute("inert");
-    tag.classList.remove("at"); tag.style.translate = ""; section.classList.add("taken"); tag.textContent = "Give it back"; tag.blur();
+    tag.classList.remove("at"); tag.style.translate = ""; section.classList.add("taken"); tag.dataset.i18n = "Give it back"; tag.textContent = t("Give it back"); tag.blur();
     if (canvas.tabIndex < 0) canvas.tabIndex = 0;
     canvas.focus({ preventScroll: true });
   });
@@ -739,8 +750,8 @@ if (small && hero) { $("#yours").className = "screen whole small"; Object.assign
 if (hero) $("#open").onclick = async ({ target }) => {
   releaseForSwitch(taken, $("#app"), release);
   taken = null; release = null;
-  target.disabled = true; target.textContent = "Starting…";
-  try { await app(); watched = new Set($$(fields)); open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.textContent = "It didn’t start. Try again"; }
+  target.disabled = true; target.dataset.i18n = "Starting…"; target.textContent = t("Starting…");
+  try { await app(); watched = new Set($$(fields)); open($("#app")); target.remove(); } catch (e) { console.error(e); target.disabled = false; target.dataset.i18n = "It didn’t start. Try again"; target.textContent = t("It didn’t start. Try again"); }
 };
 
 for (const s of $$("[data-play]")) s.id ||= s.dataset.play === "hero" ? "hero" : `play-${s.dataset.play}`;

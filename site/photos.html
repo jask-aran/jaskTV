@@ -2,23 +2,33 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Race photos on the zedTV website</title>
+<title data-i18n="Race photos on the zedTV website">Race photos on the zedTV website</title>
 <link rel="stylesheet" href="/site/style.css">
 <style>
   body { max-width: 72ch; margin: 0 auto; padding: 48px 24px 80px; } h1 { font-size: 34px; color: var(--ink); } p { color: var(--soft); margin: 14px 0 34px; }
   li { display: grid; grid-template-columns: 128px 1fr; gap: 18px; align-items: center; padding: 12px 0; border-top: 1px solid rgb(255 255 255 / .1); font-size: 16px; line-height: 1.35; } ul { padding: 0; margin: 0; list-style: none; }
   img { width: 128px; height: 72px; object-fit: cover; border-radius: 8px; background: #1c1c1c; } small { display: block; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; } a { text-decoration: underline; text-underline-offset: 3px; }
+  .language { margin: -26px 0 22px; font-size: 14px; } .language select { font: inherit; color: var(--ink); background: #1c1c1c; border: 1px solid rgb(255 255 255 / .18); border-radius: 6px; padding: 5px 9px; }
 </style>
-<h1>Race photos</h1>
-<p>From Wikimedia Commons, each used under its own licence. They’re cropped, made smaller, and darkened behind the words. The photographers have no part in zedTV. <a href="/">Back to zedTV</a></p>
+<h1 data-i18n="Race photos">Race photos</h1>
+<p class="language"><select id="language" data-language aria-label="Language" data-i18n-aria-label="Language"></select></p>
+<p data-i18n-html="web.photos.intro">From Wikimedia Commons, each used under its own licence. They’re cropped, made smaller, and darkened behind the words. The photographers have no part in zedTV. <a href="/">Back to zedTV</a></p>
 <ul></ul>
 <script type="module">
+  import { t } from "/site/i18n.js";
   const link = (text, href) => { if (!href) return text; const a = document.createElement("a"); a.href = href; a.textContent = text; return a; };
-  for (const [race, p] of Object.entries(await (await fetch("/site/demo/races.json")).json())) {
-    const li = document.createElement("li"), img = new Image(), words = document.createElement("div"), about = document.createElement("small"), by = document.createElement("bdi");
-    img.src = p.photo.replace("/img/", "/site/demo/art/"); img.alt = ""; img.loading = "lazy";
-    by.textContent = p.by;
-    about.append(link(p.title, p.page), " by ", by, ", ", link(p.licence, p.licenceUrl)); words.append(race, about); li.append(img, words); document.querySelector("ul").append(li);
-  }
+  const races = await (await fetch("/site/demo/races.json")).json(), list = document.querySelector("ul");
+  const render = () => {
+    const rows = [];
+    for (const [race, p] of Object.entries(races)) {
+      const li = document.createElement("li"), img = new Image(), words = document.createElement("div"), about = document.createElement("small"), by = document.createElement("bdi");
+      img.src = p.photo.replace("/img/", "/site/demo/art/"); img.alt = ""; img.loading = "lazy";
+      by.textContent = p.by;
+      about.append(link(p.title, p.page), ` ${t("by")} `, by, ", ", link(p.licence, p.licenceUrl)); words.append(race, about); li.append(img, words); rows.push(li);
+    }
+    list.replaceChildren(...rows);
+  };
+  render();
+  document.addEventListener("i18nchange", render);
 </script>
 </html>

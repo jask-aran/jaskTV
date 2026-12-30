@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex">
 <title>zedTV</title>
 <link rel="stylesheet" href="/site/style.css">
+<script type="module" src="/site/i18n.js"></script>
 <!-- A phone by itself, going through what the one at the top of the website does. It's in the account pages
      (~/jask-accounts/web), over their own light, and is only looked at. They open it with no address of its own, so everything
      here has to be readable from anywhere (_headers). -->
@@ -13,6 +14,7 @@
   html, body { background: none; } body { padding: 0; } section { height: 100svh; border-radius: 0 !important; background: none !important; }
   .screen { --h: min(84svh, 860px, (100vw - 56px) * 892 / 412); height: var(--h); left: 50%; top: 50%; translate: -50% -50%; } .screen canvas { pointer-events: none !important; }
   .screen:not(.drawn) { background: #000 url(/site/devices/first-phone.webp) 0 0 / 100% 100% no-repeat; }
+  .screen.failed::after { content: var(--web-failed, "The app couldn’t start in this browser."); }
 </style>
 </head>
 <body>

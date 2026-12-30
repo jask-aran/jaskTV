@@ -3,16 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>zedTV, the one personal media app to rule them all</title>
-<meta name="description" content="One app for your movies, shows and live TV, on your computer, TV and phone.">
+<title data-i18n="zedTV, the one personal media app to rule them all">zedTV, the one personal media app to rule them all</title>
+<meta name="description" content="One app for your movies, shows and live TV, on your computer, TV and phone." data-i18n-content="One app for your movies, shows and live TV, on your computer, TV and phone.">
 <meta name="theme-color" content="#0c0d0f">
 <link rel="icon" href="/site/icon.png">
 <link rel="preload" href="/site/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site/style.css">
+<style>
+  .words nav { align-items: center; flex-wrap: wrap; row-gap: 8px; } .words nav select { font: inherit; color: var(--soft); background: none; border: 0; padding: 0; cursor: pointer; max-width: 100%; }
+  .screen.failed::after { content: var(--web-failed, "The app couldn’t start in this browser."); }
+</style>
 <link rel="preload" href="/site/devices/first-desktop.webp" as="image" fetchpriority="high" media="(min-width: 801px)">
 <link rel="preload" href="/site/devices/first-tv.webp" as="image" fetchpriority="high">
 <link rel="preload" href="/site/devices/first-phone.webp" as="image" fetchpriority="high">
 <link rel="modulepreload" href="/site/app/app.js">
+<script type="module" src="/site/i18n.js"></script>
 <script>/* The app is a big download: at once, but not for someone saving data. */ if (!navigator.connection?.saveData) document.head.append(Object.assign(document.createElement("link"), { rel: "preload", as: "fetch", crossOrigin: "", href: "/site/app/app_bg.wasm" }));</script>
 </head>
 <body>
@@ -23,11 +28,11 @@
 <main>
   <section class="hero" data-play="hero">
     <div class="tile words">
-      <nav><a href="https://zedtv.jask-aran.com/panel/">Log in</a><a href="https://github.com/jask-aran/jaskTV">GitHub</a></nav>
+      <nav><a href="https://zedtv.jask-aran.com/panel/" data-i18n="Log in">Log in</a><a href="https://github.com/jask-aran/jaskTV">GitHub</a><select id="language" data-language aria-label="Language" data-i18n-aria-label="Language"></select></nav>
       <img src="/site/icon.png" width="64" height="64" alt="">
-      <h1><b>zedTV,</b> the one personal media app to rule them all</h1>
-      <div class="ways"><a class="button" href="#download"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11M3.5 8.5 8 13l4.5-4.5"/></svg>Download</a><a class="button quiet" href="https://zedtv.jask-aran.com/join">Sign up</a></div>
-      <ul class="runs" aria-label="Runs on">
+      <h1 data-i18n-html="web.hero.title"><b>zedTV,</b> the one personal media app to rule them all</h1>
+      <div class="ways"><a class="button" href="#download"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11M3.5 8.5 8 13l4.5-4.5"/></svg><span data-i18n="Download">Download</span></a><a class="button quiet" href="https://zedtv.jask-aran.com/join" data-i18n="Sign up">Sign up</a></div>
+      <ul class="runs" aria-label="Runs on" data-i18n-aria-label="Runs on">
         <li><a href="#get-android" title="Android" aria-label="Android"><svg aria-hidden="true" style="--w:1.160;--h:0.850"><use href="#m-android"/></svg></a></li>
         <li><a href="#get-firetv" title="Fire TV" aria-label="Fire TV"><svg aria-hidden="true" style="--w:1.366;--h:0.732"><use href="#m-firetv"/></svg></a></li>
         <li><a href="#get-googletv" title="Google TV" aria-label="Google TV"><svg aria-hidden="true" style="--w:1.171;--h:0.854"><use href="#m-googletv"/></svg></a></li>
@@ -35,86 +40,86 @@
         <li><a href="#get-mac" title="Mac" aria-label="Mac"><svg aria-hidden="true" style="--w:0.980;--h:0.900"><use href="#m-mac"/></svg></a></li>
         <li><a href="#get-linux" title="Linux" aria-label="Linux"><svg aria-hidden="true" style="--w:0.920;--h:1.000"><use href="#m-linux"/></svg></a></li>
       </ul>
-      <p class="soon">Coming soon</p>
-      <ul class="runs soon" aria-label="Coming soon">
+      <p class="soon" data-i18n="Coming soon">Coming soon</p>
+      <ul class="runs soon" aria-label="Coming soon" data-i18n-aria-label="Coming soon">
         <li><a href="#get-ios" title="iPhone and iPad" aria-label="iPhone and iPad"><svg aria-hidden="true" style="--w:1.100;--h:0.900"><use href="#m-ios"/></svg></a></li>
         <li><a href="#get-appletv" title="Apple TV" aria-label="Apple TV"><svg aria-hidden="true" style="--w:1.429;--h:0.700"><use href="#m-appletv"/></svg></a></li>
         <li><a href="#get-samsung" title="Samsung TV" aria-label="Samsung TV"><svg aria-hidden="true" style="--w:2.864;--h:0.438"><use href="#m-samsung"/></svg></a></li>
         <li><a href="#get-lg" title="LG TV" aria-label="LG TV"><svg aria-hidden="true" style="--w:1.506;--h:0.664"><use href="#m-lg"/></svg></a></li>
       </ul>
     </div>
-    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240" data-name="MacBook"></canvas></div><p class="say"><button id="pause" aria-label="Pause"></button><span></span><span id="along" role="group" aria-label="Parts of the story"></span></p><div class="who"><span>The real app, on a computer</span><button>Try it yourself</button></div></div>
-    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960" data-name="Living room TV"></canvas></div><p class="say"><span></span></p><div class="who"><span>The real app, on a TV</span><button>Try it yourself</button><small>Use the remote, or your arrow keys, Enter and Esc</small></div></div>
-    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412" data-name="Phone"></canvas><div class="bar" aria-hidden="true"><time></time><svg viewBox="0 0 52 14"><path d="M1 13 13 1v12z"/><path d="M24.500 13 17.200 5.600a10.400 10.400 0 0 1 14.600 0z"/><rect x="38" y="2.500" width="12.500" height="9" rx="2.600"/></svg></div></div><p class="say"><span></span></p><div class="who"><span>The real app, on a phone</span><button>Try it yourself</button></div></div>
+    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240" data-name="MacBook"></canvas></div><p class="say"><button id="pause" aria-label="Pause" data-i18n-aria-label="Pause"></button><span></span><span id="along" role="group" aria-label="Parts of the story" data-i18n-aria-label="Parts of the story"></span></p><div class="who"><span data-i18n="The real app, on a computer">The real app, on a computer</span><button data-i18n="Try it yourself">Try it yourself</button></div></div>
+    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960" data-name="Living room TV"></canvas></div><p class="say"><span></span></p><div class="who"><span data-i18n="The real app, on a TV">The real app, on a TV</span><button data-i18n="Try it yourself">Try it yourself</button><small data-i18n="Use the remote, or your arrow keys, Enter and Esc">Use the remote, or your arrow keys, Enter and Esc</small></div></div>
+    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412" data-name="Phone"></canvas><div class="bar" aria-hidden="true"><time></time><svg viewBox="0 0 52 14"><path d="M1 13 13 1v12z"/><path d="M24.500 13 17.200 5.600a10.400 10.400 0 0 1 14.600 0z"/><rect x="38" y="2.500" width="12.500" height="9" rx="2.600"/></svg></div></div><p class="say"><span></span></p><div class="who"><span data-i18n="The real app, on a phone">The real app, on a phone</span><button data-i18n="Try it yourself">Try it yourself</button></div></div>
   </section>
 
   <section class="tile films" data-play="films">
-    <div class="copy"><h2>All your movies, shows and channels, in one library.</h2> <p>zedTV brings together your playlists, your Stremio add-ons and your Jellyfin server. One search finds any movie or show, wherever it’s kept.</p></div>
+    <div class="copy"><h2 data-i18n="All your movies, shows and channels, in one library.">All your movies, shows and channels, in one library.</h2> <p data-i18n="zedTV brings together your playlists, your Stremio add-ons and your Jellyfin server. One search finds any movie or show, wherever it’s kept.">zedTV brings together your playlists, your Stremio add-ons and your Jellyfin server. One search finds any movie or show, wherever it’s kept.</p></div>
     <div class="slab"><div class="screen"><canvas id="films" data-layout="desktop" data-w="1240"></canvas></div></div>
   </section>
 
   <div class="half">
     <section class="tile lit show" data-play="sport" style="--wall:url(/site/walls/sport.webp)"><div class="screen tv"><canvas id="sport" data-layout="tv" data-w="960"></canvas></div></section>
     <section class="tile beside">
-      <div class="copy"><h2>Know what’s on, and where to watch it.</h2> <p>Live sport and live TV, in the same app as everything else. Games come first, then the channels showing them.</p></div>
-      <ul class="parts"><li><h3>Your teams</h3><p>Follow the teams you care about, and their games come to the top.</p></li><li><h3>Reminders</h3><p>Set one for a game or a whole team. It tells you while zedTV is open.</p></li></ul>
+      <div class="copy"><h2 data-i18n="Know what’s on, and where to watch it.">Know what’s on, and where to watch it.</h2> <p data-i18n="Live sport and live TV, in the same app as everything else. Games come first, then the channels showing them.">Live sport and live TV, in the same app as everything else. Games come first, then the channels showing them.</p></div>
+      <ul class="parts"><li><h3 data-i18n="Your teams">Your teams</h3><p data-i18n="Follow the teams you care about, and their games come to the top.">Follow the teams you care about, and their games come to the top.</p></li><li><h3 data-i18n="Reminders">Reminders</h3><p data-i18n="Set one for a game or a whole team. It tells you while zedTV is open.">Set one for a game or a whole team. It tells you while zedTV is open.</p></li></ul>
     </section>
   </div>
 
   <div class="half">
     <section class="tile pair" data-play="sources"><div class="visual"><div class="screen piece"><canvas id="sources" data-layout="desktop" data-part="sources" data-w="860"></canvas></div></div>
-      <div class="copy"><h2>Every copy, best first.</h2> <p>Watch now takes the best one it can find. Open Sources to pick your own, or keep a copy on your server for next time.</p></div></section>
+      <div class="copy"><h2 data-i18n="Every copy, best first.">Every copy, best first.</h2> <p data-i18n="Watch now takes the best one it can find. Open Sources to pick your own, or keep a copy on your server for next time.">Watch now takes the best one it can find. Open Sources to pick your own, or keep a copy on your server for next time.</p></div></section>
     <section class="tile pair" data-play="watching"><div class="visual"><div class="screen piece"><canvas id="watching" data-layout="desktop" data-part="watching" data-w="620"></canvas></div></div>
-      <div class="copy"><h2>Carry on from the same minute.</h2> <p>Stop on the TV and pick it up on your phone.</p></div></section>
+      <div class="copy"><h2 data-i18n="Carry on from the same minute.">Carry on from the same minute.</h2> <p data-i18n="Stop on the TV and pick it up on your phone.">Stop on the TV and pick it up on your phone.</p></div></section>
   </div>
 
   <div class="half">
     <section class="tile beside">
-      <div class="copy"><h2>What’s on, right now.</h2> <p>Every channel you have, with what’s next. Your own come first, and the rest are a search away.</p></div>
+      <div class="copy"><h2 data-i18n="What’s on, right now.">What’s on, right now.</h2> <p data-i18n="Every channel you have, with what’s next. Your own come first, and the rest are a search away.">Every channel you have, with what’s next. Your own come first, and the rest are a search away.</p></div>
     </section>
     <section class="tile lit show" data-play="live" style="--wall:url(/site/walls/guide.webp)"><div class="screen window"><canvas id="live" data-layout="desktop" data-w="1240"></canvas></div></section>
   </div>
 
   <section class="tile features">
     <ul>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2.5" width="8" height="19" rx="4"/><circle cx="12" cy="8" r="2"/><path d="M11 14h2M11 17h2"/></svg><h3>Made for a remote</h3><p>Every page works with four arrows and OK.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5v13l9-6.5zM13 5.5v13l7-6.5zM20.5 5v14"/></svg><h3>Skip intros</h3><p>Straight to the episode, and past the credits.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4 20h16"/></svg><h3>Downloads</h3><p>Save a movie or a season to your library.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6 15h6m2.5 0H18M6 11.5h3m2.5 0H18"/></svg><h3>Subtitles</h3><p>Pick the track that suits you.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4 7 7 0 0 0 20 14.5z"/></svg><h3>Sleep timer</h3><p>Stops by itself when you have drifted off.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><rect x="12" y="11.5" width="7" height="5.5" rx="1.2"/></svg><h3>Picture in picture</h3><p>Keep watching while you do something else.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2"/></svg><h3>Family PIN</h3><p>Keep some channels out of sight.</p></li>
-      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5"/></svg><h3>No server needed</h3><p>The app does it all. Add a home server if you want one.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2.5" width="8" height="19" rx="4"/><circle cx="12" cy="8" r="2"/><path d="M11 14h2M11 17h2"/></svg><h3 data-i18n="Made for a remote">Made for a remote</h3><p data-i18n="Every page works with four arrows and OK.">Every page works with four arrows and OK.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5v13l9-6.5zM13 5.5v13l7-6.5zM20.5 5v14"/></svg><h3 data-i18n="Skip intros">Skip intros</h3><p data-i18n="Straight to the episode, and past the credits.">Straight to the episode, and past the credits.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4 20h16"/></svg><h3 data-i18n="Downloads">Downloads</h3><p data-i18n="Save a movie or a season to your library.">Save a movie or a season to your library.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6 15h6m2.5 0H18M6 11.5h3m2.5 0H18"/></svg><h3 data-i18n="Subtitles">Subtitles</h3><p data-i18n="Pick the track that suits you.">Pick the track that suits you.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4 7 7 0 0 0 20 14.5z"/></svg><h3 data-i18n="Sleep timer">Sleep timer</h3><p data-i18n="Stops by itself when you have drifted off.">Stops by itself when you have drifted off.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><rect x="12" y="11.5" width="7" height="5.5" rx="1.2"/></svg><h3 data-i18n="Picture in picture">Picture in picture</h3><p data-i18n="Keep watching while you do something else.">Keep watching while you do something else.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3M12 14.5v2"/></svg><h3 data-i18n="Family PIN">Family PIN</h3><p data-i18n="Keep some channels out of sight.">Keep some channels out of sight.</p></li>
+      <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 9.5V20h13V9.5"/></svg><h3 data-i18n="No server needed">No server needed</h3><p data-i18n="The app does it all. Add a home server if you want one.">The app does it all. Add a home server if you want one.</p></li>
     </ul>
   </section>
 
   <section class="tile try" id="try">
-    <div class="copy"><h2>Now you.</h2> <p>This is the app itself, with a few movies to play with.</p></div>
-    <div class="screen whole" id="yours"><canvas id="app" data-layout="desktop" data-w="1240" data-live></canvas><button class="button" id="open">Try the app</button></div>
+    <div class="copy"><h2 data-i18n="Now you.">Now you.</h2> <p data-i18n="This is the app itself, with a few movies to play with.">This is the app itself, with a few movies to play with.</p></div>
+    <div class="screen whole" id="yours"><canvas id="app" data-layout="desktop" data-w="1240" data-live></canvas><button class="button" id="open" data-i18n="Try the app">Try the app</button></div>
   </section>
 
   <section class="tile get" id="download">
     <img src="/site/icon.png" width="64" height="64" alt="">
-    <h2>Get zedTV</h2>
+    <h2 data-i18n="Get zedTV">Get zedTV</h2>
     <ul class="apps">
-      <li id="get-android"><svg aria-hidden="true" style="--w:1.160;--h:0.850"><use href="#m-android"/></svg><h3>Android</h3><p>Phones and tablets</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk">Download</a><a class="other" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk">Older phones (32-bit)</a></li>
-      <li id="get-firetv"><svg aria-hidden="true" style="--w:1.366;--h:0.732"><use href="#m-firetv"/></svg><h3>Fire TV</h3><p>Sticks, cubes and TVs</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk">Download</a></li>
-      <li id="get-googletv"><svg aria-hidden="true" style="--w:1.171;--h:0.854"><use href="#m-googletv"/></svg><h3>Google TV</h3><p>And Android TV</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk">Download</a><a class="other" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk">If it won’t install (64-bit)</a></li>
-      <li id="get-windows"><svg aria-hidden="true" style="--w:0.880;--h:0.880"><use href="#m-windows"/></svg><h3>Windows</h3><p>Unzip it and open zedTV</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip">Download</a></li>
-      <li id="get-mac"><svg aria-hidden="true" style="--w:0.980;--h:0.900"><use href="#m-mac"/></svg><h3>Mac</h3><p>Apple silicon, macOS 15</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip">Download</a></li>
-      <li id="get-linux"><svg aria-hidden="true" style="--w:0.920;--h:1.000"><use href="#m-linux"/></svg><h3>Linux</h3><p>Allow it to run, then open it</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-linux.AppImage">Download</a></li>
-      <li id="get-ios" class="soon"><svg aria-hidden="true" style="--w:1.100;--h:0.900"><use href="#m-ios"/></svg><h3>iPhone and iPad</h3><p>Coming soon</p></li>
-      <li id="get-appletv" class="soon"><svg aria-hidden="true" style="--w:1.429;--h:0.700"><use href="#m-appletv"/></svg><h3>Apple TV</h3><p>Coming soon</p></li>
-      <li id="get-samsung" class="soon"><svg aria-hidden="true" style="--w:2.864;--h:0.438"><use href="#m-samsung"/></svg><h3>Samsung TV</h3><p>Coming soon</p></li>
-      <li id="get-lg" class="soon"><svg aria-hidden="true" style="--w:1.506;--h:0.664"><use href="#m-lg"/></svg><h3>LG TV</h3><p>Coming soon</p></li>
+      <li id="get-android"><svg aria-hidden="true" style="--w:1.160;--h:0.850"><use href="#m-android"/></svg><h3>Android</h3><p data-i18n="Phones and tablets">Phones and tablets</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk" data-i18n="Download">Download</a><a class="other" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk" data-i18n="Older phones (32-bit)">Older phones (32-bit)</a></li>
+      <li id="get-firetv"><svg aria-hidden="true" style="--w:1.366;--h:0.732"><use href="#m-firetv"/></svg><h3>Fire TV</h3><p data-i18n="Sticks, cubes and TVs">Sticks, cubes and TVs</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk" data-i18n="Download">Download</a></li>
+      <li id="get-googletv"><svg aria-hidden="true" style="--w:1.171;--h:0.854"><use href="#m-googletv"/></svg><h3>Google TV</h3><p data-i18n="And Android TV">And Android TV</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-32bit.apk" data-i18n="Download">Download</a><a class="other" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android-64bit.apk" data-i18n="If it won’t install (64-bit)">If it won’t install (64-bit)</a></li>
+      <li id="get-windows"><svg aria-hidden="true" style="--w:0.880;--h:0.880"><use href="#m-windows"/></svg><h3>Windows</h3><p data-i18n="Unzip it and open zedTV">Unzip it and open zedTV</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip" data-i18n="Download">Download</a></li>
+      <li id="get-mac"><svg aria-hidden="true" style="--w:0.980;--h:0.900"><use href="#m-mac"/></svg><h3>Mac</h3><p data-i18n="Apple silicon, macOS 15">Apple silicon, macOS 15</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip" data-i18n="Download">Download</a></li>
+      <li id="get-linux"><svg aria-hidden="true" style="--w:0.920;--h:1.000"><use href="#m-linux"/></svg><h3>Linux</h3><p data-i18n="Allow it to run, then open it">Allow it to run, then open it</p><a class="button" href="https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-linux.AppImage" data-i18n="Download">Download</a></li>
+      <li id="get-ios" class="soon"><svg aria-hidden="true" style="--w:1.100;--h:0.900"><use href="#m-ios"/></svg><h3>iPhone and iPad</h3><p data-i18n="Coming soon">Coming soon</p></li>
+      <li id="get-appletv" class="soon"><svg aria-hidden="true" style="--w:1.429;--h:0.700"><use href="#m-appletv"/></svg><h3>Apple TV</h3><p data-i18n="Coming soon">Coming soon</p></li>
+      <li id="get-samsung" class="soon"><svg aria-hidden="true" style="--w:2.864;--h:0.438"><use href="#m-samsung"/></svg><h3>Samsung TV</h3><p data-i18n="Coming soon">Coming soon</p></li>
+      <li id="get-lg" class="soon"><svg aria-hidden="true" style="--w:1.506;--h:0.664"><use href="#m-lg"/></svg><h3>LG TV</h3><p data-i18n="Coming soon">Coming soon</p></li>
     </ul>
-    <div class="ways"><a class="button quiet" href="https://zedtv.jask-aran.com/join">Sign up</a><a class="button quiet" href="https://github.com/jask-aran/jaskTV"><svg aria-hidden="true"><use href="#m-github"/></svg>Source on GitHub</a></div>
-    <p>On a TV, enter <b>zedtv.jask-aran.com/app</b> in the Downloader app. If it won’t install, your TV needs <b>zedtv.jask-aran.com/app64</b>. Windows may warn you about a new app: choose More info, then Run anyway. Your Mac won’t open it the first time: go to System Settings, then Privacy &amp; Security, and choose Open Anyway.</p>
-    <p>zedTV comes with no movies or channels of its own.</p>
+    <div class="ways"><a class="button quiet" href="https://zedtv.jask-aran.com/join" data-i18n="Sign up">Sign up</a><a class="button quiet" href="https://github.com/jask-aran/jaskTV"><svg aria-hidden="true"><use href="#m-github"/></svg><span data-i18n="Source on GitHub">Source on GitHub</span></a></div>
+    <p data-i18n-html="web.get.note">On a TV, enter <b>zedtv.jask-aran.com/app</b> in the Downloader app. If it won’t install, your TV needs <b>zedtv.jask-aran.com/app64</b>. Windows may warn you about a new app: choose More info, then Run anyway. Your Mac won’t open it the first time: go to System Settings, then Privacy &amp; Security, and choose Open Anyway.</p>
+    <p data-i18n="zedTV comes with no movies or channels of its own.">zedTV comes with no movies or channels of its own.</p>
   </section>
 </main>
 
-<footer>Not affiliated with Jellyfin or Stremio. Uses the TMDB API but is not endorsed or certified by TMDB. The movie playing is a piece of <a href="https://studio.blender.org/projects/charge/">Charge</a> by Blender Studio, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. The other open films © Blender Foundation, CC BY. Scores come from ESPN, Formula 1 results from <a href="https://jolpi.ca/">Jolpica</a> (<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>), circuit shapes from <a href="https://github.com/bacinger/f1-circuits">f1-circuits</a> (MIT), and the race photos are <a href="/site/photos.html">their photographers’</a>. Team names and badges belong to their owners. The channels here are made up. <a href="https://github.com/jask-aran/jaskTV">Source code</a></footer>
+<footer data-i18n-html="web.footer">Not affiliated with Jellyfin or Stremio. Uses the TMDB API but is not endorsed or certified by TMDB. The movie playing is a piece of <a href="https://studio.blender.org/projects/charge/">Charge</a> by Blender Studio, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. The other open films © Blender Foundation, CC BY. Scores come from ESPN, Formula 1 results from <a href="https://jolpi.ca/">Jolpica</a> (<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>), circuit shapes from <a href="https://github.com/bacinger/f1-circuits">f1-circuits</a> (MIT), and the race photos are <a href="/site/photos.html">their photographers’</a>. Team names and badges belong to their owners. The channels here are made up. <a href="https://github.com/jask-aran/jaskTV">Source code</a></footer>
 <script src="/site/demo/titles.js" defer></script>
 <script src="/site/demo/data.js" defer></script>
 <script type="module" src="/site/script.js"></script>
