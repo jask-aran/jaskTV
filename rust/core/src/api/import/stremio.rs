@@ -76,20 +76,16 @@ fn fetch_at(base: &str, email: &str, password: &str) -> Result<RawStremio, Strin
     let list = collection["addons"].as_array().or_else(|| collection.as_array()).ok_or("Stremio’s add-ons weren’t what was expected.")?;
     let mut addons = Vec::new();
     for a in list {
-        let url = a["transportUrl"].as_str().or_else(|| a["manifestUrl"].as_str()).or_else(|| a.as_str()).map(str::trim).filter(|u| !u.is_empty());
-        if let Some(url) = url {
-            addons.push(url.to_string());
-        }
+        let url = a["transportUrl"].as_str().or_else(|| a["manifestUrl"].as_str()).or_else(|| a.as_str()).map(str::trim).unwrap_or("");
+        // Missing or bad addresses stay as empty/bad entries so the preview counts them and apply reports each failure.
+        addons.push(url.to_string());
     }
     let library = post(agent, base, "datastoreGet", json!({ "type": "DatastoreGet", "authKey": key, "collection": "libraryItem", "ids": [], "all": true }))?;
     let items = library.as_array().ok_or("Stremio’s library wasn’t what was expected.")?;
-    let mut out = Vec::with_capacity(items.len().min(MOST_ITEMS));
-    for item in items.iter().take(MOST_ITEMS) {
-        if item.is_object() {
-            out.push(item.clone());
-        }
+    if items.len() > MOST_ITEMS {
+        return Err(format!("Stremio’s library has more than {MOST_ITEMS} items, so it wasn’t imported."));
     }
-    Ok(RawStremio { addons, items: out })
+    Ok(RawStremio { addons, items: items.clone() })
 }
 
 /// Signs in once and reads both the add-on collection and the library. The password is only sent in the
@@ -190,5 +186,35 @@ mod tests {
         let raw = RawStremio { addons: vec!["https://private.example/keys=1/manifest.json".into()], items: vec![json!({ "_id": "tt1" })] };
         let text = format!("{raw:?}");
         assert!(!text.contains("private.example") && !text.contains("keys=1") && text.contains("addons: 1"));
+    }
+
+    #[test]
+    fn an_oversized_library_is_refused_not_truncated() {
+        let items: Vec<Value> = (0..=MOST_ITEMS).map(|i| json!({ "_id": format!("tt{i}"), "type": "movie" })).collect();
+        let answer = json!({
+            "login": { "result": { "authKey": "account-key" } },
+            "addons": { "result": { "addons": [] } },
+            "items": { "result": items }
+        });
+        let (base, _) = pretend(200, answer);
+        let err = fetch_at(&base, "sam@example.test", "correct horse battery staple").unwrap_err();
+        assert_eq!(err, format!("Stremio’s library has more than {MOST_ITEMS} items, so it wasn’t imported."));
+        assert!(!err.contains("correct horse") && !err.contains("account-key"));
+    }
+
+    #[test]
+    fn descriptors_without_a_good_address_are_kept_for_the_apply_report() {
+        let answer = json!({
+            "login": { "result": { "authKey": "account-key" } },
+            "addons": { "result": { "addons": [
+                { "transportUrl": "https://one.example/manifest.json" },
+                { "manifest": { "id": "missing" } },
+                { "transportUrl": "not a url" }
+            ] } },
+            "items": { "result": [] }
+        });
+        let (base, _) = pretend(200, answer);
+        let raw = fetch_at(&base, "sam@example.test", "correct horse battery staple").unwrap();
+        assert_eq!(raw.addons, ["https://one.example/manifest.json", "", "not a url"]);
     }
 }

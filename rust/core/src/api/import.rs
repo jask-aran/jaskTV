@@ -6,12 +6,15 @@
 //! Every apply is additive and safe to repeat: existing add-ons, playlists and imported rows stay, and
 //! a failure is reported per item rather than undoing what already succeeded.
 
-use super::ext_titles::ImportedRow;
 use super::*;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,7 +27,10 @@ const PLAN_LIFE: Duration = Duration::from_secs(600);
 const MOST_PLANS: usize = 32;
 const MOST_SAMPLES: usize = 12;
 const MOST_WARNINGS: usize = 20;
+const MOST_PROFILES: usize = 8;
+const MOST_WATCHED: usize = 20_000;
 const STREMIO_SETTING: &str = "stremioAddons";
+static PLAYLIST_ADD: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PlanId(pub(super) String);
@@ -114,16 +120,60 @@ impl fmt::Debug for Plan {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    core: usize,
+    epoch: u64,
+    account: [u8; 8],
+}
+
 #[derive(Clone)]
 struct Pending {
     plan: Plan,
     preview: Preview,
     expires: i64,
+    origin: Option<Origin>,
 }
 
 fn plans() -> &'static Mutex<HashMap<String, Pending>> {
     static PLANS: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
     PLANS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static BINDING: RefCell<Option<Origin>> = const { RefCell::new(None) };
+}
+
+fn oracle(core: &Core) -> Origin {
+    let mut h = Sha256::new();
+    match core.link.status() {
+        crate::link::Status::SignedIn { email } => { h.update(b"account"); h.update(email.as_bytes()); }
+        crate::link::Status::Pairing { .. } => h.update(b"pairing"),
+        crate::link::Status::Waiting(_) => h.update(b"waiting"),
+        crate::link::Status::Standalone => h.update(b"standalone"),
+    }
+    if let Some((device, key)) = core.link.identity() {
+        h.update(device.as_bytes());
+        h.update(jasktv_engine::crypto::key_to_text(&key).as_bytes());
+    }
+    let out = h.finalize();
+    let mut account = [0u8; 8];
+    account.copy_from_slice(&out[..8]);
+    Origin { core: core as *const Core as usize, epoch: core.link.sign_in_epoch(), account }
+}
+
+fn current_origin() -> Option<Origin> {
+    BINDING.with(|b| b.borrow().clone()).or_else(|| crate::share::core().map(|c| oracle(&c)))
+}
+
+fn with_origin<R>(origin: Option<Origin>, f: impl FnOnce() -> R) -> R {
+    struct Put(Option<Option<Origin>>);
+    impl Drop for Put {
+        fn drop(&mut self) { BINDING.with(|b| *b.borrow_mut() = self.0.take()); }
+    }
+    let old = BINDING.with(|b| b.replace(origin));
+    let _put = Put(Some(old));
+    f()
 }
 
 fn sweep(map: &mut HashMap<String, Pending>) {
@@ -137,7 +187,11 @@ fn reap() {
 }
 
 /// Keeps a plan in memory and hands back its id, stamped on the preview. No network or disk is touched.
-pub(super) fn store(plan: Plan, mut preview: Preview) -> Result<Preview, String> {
+pub(super) fn store(plan: Plan, preview: Preview) -> Result<Preview, String> {
+    store_with_origin(plan, preview, current_origin())
+}
+
+fn store_with_origin(plan: Plan, mut preview: Preview, origin: Option<Origin>) -> Result<Preview, String> {
     let mut map = plans().lock().unwrap();
     sweep(&mut map);
     if map.len() >= MOST_PLANS {
@@ -153,7 +207,7 @@ pub(super) fn store(plan: Plan, mut preview: Preview) -> Result<Preview, String>
     };
     preview.plan = PlanId(id.clone());
     let expires = crate::link::now_ms().saturating_add(PLAN_LIFE.as_millis() as i64);
-    map.insert(id, Pending { plan, preview: preview.clone(), expires });
+    map.insert(id, Pending { plan, preview: preview.clone(), expires, origin });
     Ok(preview)
 }
 
@@ -161,6 +215,25 @@ fn pending(id: &str) -> Result<Pending, String> {
     let mut map = plans().lock().unwrap();
     sweep(&mut map);
     map.get(id).cloned().ok_or_else(|| "That import plan is no longer here. Preview it again.".into())
+}
+
+fn claim_pending(id: &str, current: Option<&Origin>) -> Result<Pending, String> {
+    let stale = || "That import plan belongs to another account. Preview it again.".to_string();
+    let not_here = || "That import plan is no longer here. Preview it again.".to_string();
+    let mut map = plans().lock().unwrap();
+    sweep(&mut map);
+    let before = map.get(id).cloned();
+    if let Some(now) = current {
+        if before.as_ref().is_some_and(|p| p.origin.as_ref().is_some_and(|o| o != now)) {
+            map.remove(id);
+            return Err(stale());
+        }
+        map.retain(|_, p| p.origin.as_ref().is_none_or(|o| o == now));
+        return before.filter(|p| p.origin.as_ref().is_none_or(|o| o == now)).ok_or_else(not_here);
+    }
+    let Some(p) = before else { return Err(not_here()); };
+    if p.origin.is_some() { return Err(stale()); }
+    Ok(p)
 }
 
 fn zero_summary() -> Value {
@@ -181,7 +254,18 @@ fn choose_target(active: &str, wanted: Option<&str>, known: &[String]) -> Result
 
 /// A preview of a JSON import request. It may ask a provider or Stremio, but writes nothing durable.
 pub(super) fn preview(core: &Core, req: &Value) -> Result<Preview, String> {
-    reap();
+    let origin = oracle(core);
+    with_origin(Some(origin), || preview_for(core, req))
+}
+
+fn preview_for(core: &Core, req: &Value) -> Result<Preview, String> {
+    if let Some(now) = current_origin() {
+        let mut map = plans().lock().unwrap();
+        sweep(&mut map);
+        map.retain(|_, p| p.origin.as_ref().is_none_or(|o| o == &now));
+    } else {
+        reap();
+    }
     if !req.is_object() {
         return Err("Expected an import request.".into());
     }
@@ -205,7 +289,7 @@ pub(super) fn preview(core: &Core, req: &Value) -> Result<Preview, String> {
         "iptv" => {
             let draft = iptv::detect(core, req)?;
             let secrets = draft_secrets(&draft);
-            let name = safe_label(&draft.name, "Playlist");
+            let name = draft_label(&draft);
             let plan = Plan { source: Source::Iptv(draft), include_secrets, target };
             let preview = Preview {
                 plan: PlanId(String::new()),
@@ -236,7 +320,7 @@ fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>,
             },
         ),
         Ok(raw) => {
-            let (addons, mut skipped) = candidate_addons(&raw.addons);
+            let (plan_addons, valid_addons, mut skipped) = split_addons(&raw.addons);
             let (rows, mut warnings, item_skips) = map_items(&raw.items);
             skipped += item_skips;
             if skipped > 0 && warnings.len() < MOST_WARNINGS {
@@ -245,20 +329,20 @@ fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>,
             let saved = rows.iter().filter(|r| r.saved).map(|r| (r.show, r.item.as_str())).collect::<HashSet<_>>().len() as u32;
             let watched = rows.iter().filter(|r| r.watched).count() as u32;
             let progress = rows.iter().filter(|r| r.p > 0).count() as u32;
-            let summary = json!({ "addons": addons.len(), "playlists": 0, "saved": saved, "watched": watched,
+            let summary = json!({ "addons": valid_addons.len(), "playlists": 0, "saved": saved, "watched": watched,
                 "progress": progress, "secrets": 0, "skipped": skipped });
             let mut samples = Vec::new();
-            for url in &addons {
+            for url in &valid_addons {
                 if samples.len() >= MOST_SAMPLES { break; }
                 push_sample(&mut samples, "addon", &host_of(url));
             }
             for row in &rows {
                 if samples.len() >= MOST_SAMPLES { break; }
                 let what = if row.p > 0 { "progress" } else if row.watched { "watched" } else { "saved" };
-                push_sample(&mut samples, what, &safe_label(&row.name, "Item"));
+                push_sample(&mut samples, what, &row.label);
             }
             (
-                Plan { source: Source::Stremio { addons, items: raw.items }, include_secrets, target },
+                Plan { source: Source::Stremio { addons: plan_addons, items: raw.items }, include_secrets, target },
                 Preview {
                     plan: PlanId(String::new()),
                     source: "stremio",
@@ -279,33 +363,69 @@ fn push_sample(samples: &mut Vec<Value>, what: &str, name: &str) {
     }
 }
 
-fn candidate_addons(raw: &[String]) -> (Vec<String>, u32) {
-    let mut out = Vec::new();
+fn valid_addon_url(url: &str) -> bool {
+    let url = url.trim();
+    (url.starts_with("http://") || url.starts_with("https://")) && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Split a Stremio collection into valid unique URLs to import and entries kept for per-item failures.
+fn split_addons(raw: &[String]) -> (Vec<String>, Vec<String>, u32) {
+    let mut plan = Vec::new();
+    let mut valid = Vec::new();
     let mut seen = HashSet::new();
     let mut skipped = 0;
     for raw in raw {
         let url = raw.trim();
-        let ok = (url.starts_with("http://") || url.starts_with("https://")) && !url.contains(|c: char| c.is_whitespace() || c.is_control());
-        if !ok || !seen.insert(norm_addon(url)) {
+        if !valid_addon_url(url) {
+            plan.push(raw.clone());
             skipped += 1;
             continue;
         }
-        out.push(url.to_string());
+        if !seen.insert(norm_addon(url)) {
+            skipped += 1;
+            continue;
+        }
+        plan.push(url.to_string());
+        valid.push(url.to_string());
     }
-    (out, skipped)
+    (plan, valid, skipped)
 }
 
 fn host_of(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("");
     let host: String = host.chars().filter(|c| !c.is_control()).take(80).collect();
-    if host.is_empty() { "Add-on".into() } else { host }
+    safe_label(&host, "Add-on", &[])
 }
 
-fn safe_label(text: &str, fallback: &str) -> String {
+fn opaque_id(text: &str) -> bool {
+    let text = text.trim();
+    let tt = text.strip_prefix("tt").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    let hex = text.len() >= 16 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    tt || hex
+}
+
+/// A label for a person to read. IDs, links, query strings and anything holding a known secret become
+/// the fallback rather than being echoed into previews or reports.
+fn safe_label(text: &str, fallback: &str, secrets: &[&str]) -> String {
     let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
     let clean = clean.trim();
-    if clean.is_empty() { fallback.into() } else { clean.to_string() }
+    if clean.is_empty() || secrets.iter().any(|s| !s.is_empty() && clean.contains(*s)) {
+        return fallback.into();
+    }
+    let lower = clean.to_ascii_lowercase();
+    if clean.contains("://") || clean.contains('@') || clean.contains('?') || lower.contains("token=")
+        || lower.contains("password=") || lower.contains("passwd=") || opaque_id(clean)
+    {
+        return fallback.into();
+    }
+    clean.to_string()
+}
+
+fn draft_label(draft: &PlaylistDraft) -> String {
+    let mac = draft.mac.as_deref().unwrap_or("");
+    let agent = draft.agent.as_deref().unwrap_or("");
+    safe_label(&draft.name, "Playlist", &[&draft.url, &draft.username, &draft.password, mac, agent])
 }
 
 fn norm_addon(input: &str) -> String {
@@ -357,15 +477,70 @@ fn parse_at(item: &str, video: &str) -> Option<(i64, i64)> {
     (parts.next().is_none() && season >= 0 && episode >= 0).then_some((season, episode))
 }
 
-/// The last-watched video id from Stremio's `{videoId}:{length}:{packed}` watched bitfield.
-fn watched_anchor(bitfield: &str) -> Option<String> {
+/// Decode Stremio's `{videoId}:{length}:{base64(zlib(bits))}` watched bitfield, bounded in both bits and bytes.
+fn decode_watched(bitfield: &str) -> Result<Option<(String, usize, Vec<bool>)>, String> {
     let bitfield = bitfield.trim();
     if bitfield.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (head, _) = bitfield.rsplit_once(':')?;
-    let (id, _) = head.rsplit_once(':')?;
-    (!id.is_empty()).then(|| id.to_string())
+    let bad = || "watched history isn’t in a form this import can read".to_string();
+    let (head, packed) = bitfield.rsplit_once(':').ok_or_else(bad)?;
+    let (anchor, len) = head.rsplit_once(':').ok_or_else(bad)?;
+    if anchor.is_empty() || packed.len() > 200_000 {
+        return Err(bad());
+    }
+    let len: usize = len.parse().map_err(|_| bad())?;
+    if len == 0 || len > MOST_WATCHED {
+        return Err(bad());
+    }
+    let packed = base64::engine::general_purpose::STANDARD.decode(packed.trim()).map_err(|_| bad())?;
+    let want = (len + 7) / 8;
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&packed[..]).take(want as u64 + 1).read_to_end(&mut raw).map_err(|_| bad())?;
+    if raw.len() > want {
+        return Err(bad());
+    }
+    let mut bits = Vec::with_capacity(len);
+    for i in 0..len {
+        let byte = raw.get(i / 8).copied().unwrap_or(0);
+        bits.push(byte & (1u8 << (i % 8)) != 0);
+    }
+    Ok(Some((anchor.to_string(), len, bits)))
+}
+
+fn ordered_episodes(item: &Value, item_id: &str, anchor: &str, len: usize) -> Option<Vec<Option<(i64, i64)>>> {
+    let videos = item["videos"].as_array().or_else(|| item["meta"]["videos"].as_array());
+    if let Some(videos) = videos.filter(|v| v.len() >= len) {
+        let id_ok = videos[len - 1]["id"].as_str().is_none_or(|id| id == anchor);
+        if id_ok {
+            return Some(videos[..len].iter().map(|v| {
+                match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64())) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => v["id"].as_str().and_then(|id| parse_at(item_id, id)),
+                }
+            }).collect());
+        }
+    }
+    // Without Stremio's meta list, Stremio's video IDs count a season's episodes from one in order.
+    let (season, episode) = parse_at(item_id, anchor)?;
+    Some((0..len).map(|i| {
+        let back = (len - 1 - i) as i64;
+        let ep = episode - back;
+        (ep >= 1).then_some((season, ep))
+    }).collect())
+}
+
+fn watched_episodes(item: &Value, item_id: &str, anchor: &str, len: usize, bits: &[bool]) -> (BTreeSet<(i64, i64)>, usize) {
+    let slots = ordered_episodes(item, item_id, anchor, len);
+    let mut watched = BTreeSet::new();
+    let mut unresolved = 0;
+    for i in (0..len).filter(|i| bits[*i]) {
+        match slots.as_ref().and_then(|s| s.get(i).copied().flatten()) {
+            Some(at) => { watched.insert(at); }
+            None => unresolved += 1,
+        }
+    }
+    (watched, unresolved)
 }
 
 #[derive(Clone, Debug)]
@@ -380,12 +555,18 @@ struct PlannedRow {
     watched: bool,
     meta: Value,
     name: String,
+    label: String,
 }
 
 fn map_items(items: &[Value]) -> (Vec<PlannedRow>, Vec<String>, u32) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
     let mut skipped = 0u32;
+    let mut warn = |text: &str| {
+        if warnings.len() < MOST_WARNINGS {
+            warnings.push(text.to_string());
+        }
+    };
     for item in items {
         if !item.is_object() {
             skipped += 1;
@@ -395,15 +576,14 @@ fn map_items(items: &[Value]) -> (Vec<PlannedRow>, Vec<String>, u32) {
         let kind = item["type"].as_str().unwrap_or("").trim();
         if id.is_empty() || !matches!(kind, "movie" | "series") {
             skipped += 1;
-            if warnings.len() < MOST_WARNINGS {
-                warnings.push("Skipped a library item that isn’t a film or show.".into());
-            }
+            warn("Skipped a library item that isn’t a film or show.");
             continue;
         }
         let show = kind == "series";
         let raw_name = item["name"].as_str().unwrap_or("").trim();
-        let name = if raw_name.is_empty() { id } else { raw_name }.to_string();
-        let mut meta = json!({ "id": id, "type": kind, "name": name });
+        let label = safe_label(raw_name, if show { "Show" } else { "Film" }, &[id]);
+        let meta_name = label.clone();
+        let mut meta = json!({ "id": id, "type": kind, "name": meta_name.clone() });
         for key in ["poster", "background", "logo"] {
             if let Some(url) = item[key].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
                 meta[key] = json!(url);
@@ -420,8 +600,7 @@ fn map_items(items: &[Value]) -> (Vec<PlannedRow>, Vec<String>, u32) {
         let flagged = whole(&st["flaggedWatched"]);
         let times = whole(&st["timesWatched"]);
         let t = stamp(&st["lastWatched"]).or_else(|| stamp(&item["_mtime"])).unwrap_or(0);
-        let watched_raw = st["watched"].as_str().unwrap_or("").trim();
-        let anchor = watched_anchor(watched_raw);
+        let watched_raw = st["watched"].as_str().unwrap_or("");
         let video = st["video_id"].as_str().or_else(|| st["videoId"].as_str()).unwrap_or("").trim();
         let row = |at: Option<(i64, i64)>, p: i64, d: i64, watched: bool| PlannedRow {
             show,
@@ -433,26 +612,55 @@ fn map_items(items: &[Value]) -> (Vec<PlannedRow>, Vec<String>, u32) {
             saved,
             watched,
             meta: meta.clone(),
-            name: name.clone(),
+            name: meta_name.to_string(),
+            label: label.clone(),
+        };
+        let keep = |p: i64, watched: bool| saved || p > 0 || watched;
+        let mut push = |at: Option<(i64, i64)>, p: i64, d: i64, watched: bool| {
+            if keep(p, watched) {
+                out.push(row(at, p, d, watched));
+            }
+        };
+        let decoded = match decode_watched(watched_raw) {
+            Ok(bits) => bits,
+            Err(_) => {
+                skipped += 1;
+                warn("Skipped watched history in a title that couldn’t be read.");
+                None
+            }
         };
         if !show {
-            let done = flagged > 0 || times > 0 || (d > 0 && time_watched >= d) || anchor.is_some();
-            out.push(row(None, p, d, done));
+            let done = match &decoded {
+                Some((anchor, _, bits)) => anchor.as_str() == id && bits.iter().any(|b| *b),
+                None => flagged > 0 || times > 0 || (d > 0 && time_watched >= d),
+            };
+            push(None, p, d, done);
         } else {
             let current_at = parse_at(id, video);
-            let anchor_at = anchor.as_deref().and_then(|v| parse_at(id, v));
+            let (watched, unresolved) = match &decoded {
+                Some((anchor, len, bits)) => watched_episodes(item, id, anchor, *len, bits),
+                None => (BTreeSet::new(), 0),
+            };
+            if unresolved > 0 {
+                skipped = skipped.saturating_add(unresolved.min(u32::MAX as usize) as u32);
+                warn("Skipped watched episodes that couldn’t be matched to a season and episode.");
+            }
+            let completed = d > 0 && time_watched >= d;
             match current_at {
                 Some(at) => {
-                    let done = anchor_at == Some(at) || (anchor_at.is_none() && (flagged > 0 || times > 0)) || (d > 0 && time_watched >= d);
-                    out.push(row(Some(at), p, d, done));
-                    if let Some(anchor_at) = anchor_at.filter(|a| *a != at) {
-                        out.push(row(Some(anchor_at), 0, 0, true));
+                    let done = watched.contains(&at) || completed;
+                    push(Some(at), p, d, done);
+                    for ep in watched.iter().filter(|ep| **ep != at) {
+                        push(Some(*ep), 0, 0, true);
                     }
                 }
                 None => {
-                    let at = anchor_at;
-                    let done = anchor.is_some() || flagged > 0 || times > 0 || (d > 0 && time_watched >= d);
-                    out.push(row(at, p, d, done));
+                    for ep in &watched {
+                        push(Some(*ep), 0, 0, true);
+                    }
+                    if p > 0 || watched.is_empty() {
+                        push(None, p, d, false);
+                    }
                 }
             }
         }
@@ -466,11 +674,19 @@ pub(super) trait PlaylistSink {
     fn add(&self, item: PlaylistDraft) -> Result<String, String>;
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct XpChange {
+    changed: bool,
+    saved: bool,
+    watched: bool,
+    progress: bool,
+}
+
 trait Target {
     fn has_addon(&self, normalized: &str) -> bool;
     fn add_addon(&self, url: &str) -> Result<(), String>;
-    fn xp_time(&self, profile: &str, row: &PlannedRow) -> Option<i64>;
-    fn remember(&self, profile: &str, row: &PlannedRow) -> Result<(), String>;
+    fn profile_exists(&self, profile: &str) -> bool;
+    fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String>;
     fn draft_exists(&self, draft: &PlaylistDraft) -> bool;
     fn profile_for(&self, name: &str) -> Result<String, String>;
 }
@@ -481,12 +697,67 @@ fn xp_key(profile: &str, row: &PlannedRow) -> String {
     format!("p:{profile}|ext|{kind}|{}|{at}", row.item)
 }
 
+fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
+    let old = existing.filter(|v| v.is_object());
+    let old_p = old.map_or(0, |v| whole(&v["p"]));
+    let old_d = old.map_or(0, |v| whole(&v["d"]));
+    let old_t = old.and_then(|v| v["t"].as_i64()).unwrap_or(0);
+    let old_saved = old.is_some_and(|v| v["saved"].as_bool().unwrap_or(false));
+    let old_watched = old.is_some_and(|v| v["watched"].as_bool().unwrap_or(false));
+    let old_meta = old.map(|v| v["meta"].clone()).unwrap_or(Value::Null);
+    let newer = old.is_none() || row.t > old_t;
+    let (p, d, t) = if newer { (row.p, row.d, row.t) } else { (old_p, old_d, old_t) };
+    let saved = old_saved || row.saved;
+    let watched = old_watched || row.watched;
+    let meta = if old.is_none() || old_meta.is_null() || newer { row.meta.clone() } else { old_meta };
+    let saved_changed = row.saved && !old_saved;
+    let watched_changed = row.watched && !old_watched;
+    let progress_changed = if old.is_none() {
+        row.p > 0
+    } else {
+        row.t > old_t && row.p > 0 && (row.p != old_p || row.d != old_d || row.t != old_t)
+    };
+    let changed = saved_changed || watched_changed || progress_changed || (old.is_none() && (row.saved || row.watched || row.p > 0));
+    (json!({ "p": p, "d": d, "t": t, "saved": saved, "watched": watched, "meta": meta }),
+        XpChange { changed, saved: saved_changed, watched: watched_changed, progress: progress_changed })
+}
+
 fn addon_urls(core: &Core) -> Vec<String> {
     let setting = core.link.synced(|s| s.settings.get(STREMIO_SETTING).cloned());
     let parsed = setting.and_then(|v| if let Some(text) = v.as_str() { serde_json::from_str::<Value>(text).ok() } else { Some(v) });
     parsed.and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().filter_map(|a| {
         a["manifestUrl"].as_str().or_else(|| a.as_str()).map(norm_addon)
     }).collect()
+}
+
+fn playlist_identity(kind: &str, url: &str, username: &str, mac: &str) -> String {
+    let kind = kind.trim().to_ascii_uppercase();
+    let url = url.trim().trim_end_matches('/');
+    match kind.as_str() {
+        "STALKER" => format!("STALKER|{url}|{}", mac.trim().to_ascii_lowercase()),
+        "XTREAM" => format!("XTREAM|{url}|{}", username.trim()),
+        "M3U" => format!("M3U|{url}"),
+        _ => format!("{kind}|{url}|{}", username.trim()),
+    }
+}
+
+fn draft_identity(draft: &PlaylistDraft) -> String {
+    playlist_identity(&draft.kind, &draft.url, &draft.username, draft.mac.as_deref().unwrap_or(""))
+}
+
+fn stored_playlist_identity(v: &Value) -> String {
+    let t = |k: &str| v[k].as_str().unwrap_or("");
+    let mac = if t("macAddress").is_empty() { t("mac") } else { t("macAddress") };
+    playlist_identity(t("kind"), t("url"), t("username"), mac)
+}
+
+/// The name a profile is stored under: trimmed and cut to 24 characters, as profiles.rs does.
+pub(super) fn profile_name(raw: &str) -> String {
+    raw.trim().chars().take(24).collect()
+}
+
+fn profile_exists(core: &Core, id: &str) -> bool {
+    id == "main" || core.link.shared("pr", id).is_some()
 }
 
 struct CoreTarget<'a> {
@@ -502,53 +773,52 @@ impl Target for CoreTarget<'_> {
         self.core.api.addons.add_any(self.core, url)
     }
 
-    fn xp_time(&self, profile: &str, row: &PlannedRow) -> Option<i64> {
-        self.core.link.shared("xp", &xp_key(profile, row)).and_then(|v| v["t"].as_i64())
+    fn profile_exists(&self, profile: &str) -> bool {
+        profile_exists(self.core, profile)
     }
 
-    fn remember(&self, profile: &str, row: &PlannedRow) -> Result<(), String> {
-        let imported = ImportedRow {
-            show: row.show,
-            item: row.item.clone(),
-            at: row.at,
-            p: row.p,
-            d: row.d,
-            t: row.t,
-            saved: row.saved,
-            watched: row.watched,
-            meta: row.meta.clone(),
-        };
-        // ExtTitles::remember keys xp by the active profile; a chosen target is made active for this write and put back.
-        let active = self.core.link.profile();
-        if active == profile {
-            return self.core.api.titles.remember(self.core, imported);
+    fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String> {
+        if !profile_exists(self.core, profile) {
+            return Err("That profile isn’t here any more.".into());
         }
-        self.core.link.set_profile(profile);
-        let done = self.core.api.titles.remember(self.core, imported);
-        self.core.link.set_profile(&active);
-        done
+        // The key names the destination profile explicitly: importing never switches the active one.
+        let key = xp_key(profile, row);
+        let existing = self.core.link.shared("xp", &key);
+        let (value, change) = merge_xp(existing.as_ref(), row);
+        if !change.changed {
+            return Ok(change);
+        }
+        self.core.api.titles.put(row.show, &row.item, row.meta.clone())?;
+        self.core.link.put_and_share("xp", &key, value, |r| self.core.lan.share(r))?;
+        Ok(change)
     }
 
     fn draft_exists(&self, draft: &PlaylistDraft) -> bool {
-        let want_url = draft.url.trim().trim_end_matches('/');
-        self.core.link.synced(|s| s.playlists.values().any(|p| {
-            let t = |k: &str| p[k].as_str().unwrap_or("").trim();
-            t("kind").eq_ignore_ascii_case(&draft.kind)
-                && t("url").trim_end_matches('/') == want_url
-                && t("username") == draft.username.trim()
-        }))
+        let want = draft_identity(draft);
+        self.core.link.synced(|s| s.playlists.values().any(|p| stored_playlist_identity(p) == want))
     }
 
     fn profile_for(&self, name: &str) -> Result<String, String> {
-        let name = name.trim();
-        let found = |v: &Value| v["profiles"].as_array().into_iter().flatten().find_map(|p| {
-            (p["name"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(name)).then(|| p["id"].as_str().map(str::to_string))?
-        });
-        if let Some(id) = found(&self.core.api.profiles(self.core)) {
-            return Ok(id);
+        let name = profile_name(name);
+        if name.is_empty() {
+            return Err("Give it a name.".into());
         }
-        let made = self.core.api.set_profile(self.core, &json!({ "name": name }))?;
-        found(&made).ok_or_else(|| "That profile couldn’t be made.".into())
+        let records: Vec<(String, Value)> = self.core.link.synced(|s| {
+            s.shared.iter().filter(|((c, _), _)| c == "pr").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+        });
+        if let Some((id, _)) = records.iter().find(|(_, v)| v["name"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(&name)) {
+            return Ok(id.clone());
+        }
+        if records.len() >= MOST_PROFILES {
+            return Err(format!("There can be {MOST_PROFILES} profiles."));
+        }
+        let id: String = loop {
+            let id: String = jasktv_engine::crypto::random_secret(9).chars().filter(char::is_ascii_alphanumeric).collect();
+            if id != "main" && !records.iter().any(|(k, _)| *k == id) { break id; }
+        };
+        let record = json!({ "at": crate::link::now_ms(), "name": name, "c": 0 });
+        self.core.link.put_and_share("pr", &id, record, |r| self.core.lan.share(r))?;
+        Ok(id)
     }
 }
 
@@ -579,6 +849,10 @@ impl Tally {
 
 fn apply_stremio(plan: &Plan, addons: &[String], items: &[Value], target: &dyn Target, tally: &mut Tally, unchanged: &mut u32, failed: &mut Vec<Value>) {
     for url in addons {
+        if !valid_addon_url(url) {
+            failed.push(json!({ "what": "addon", "name": "Add-on", "why": "That add-on’s address isn’t usable." }));
+            continue;
+        }
         let normalized = norm_addon(url);
         if target.has_addon(&normalized) {
             *unchanged += 1;
@@ -592,33 +866,38 @@ fn apply_stremio(plan: &Plan, addons: &[String], items: &[Value], target: &dyn T
     let (rows, _, _) = map_items(items);
     let mut saved_seen: HashSet<(bool, String)> = HashSet::new();
     for row in rows {
-        let old = target.xp_time(&plan.target, &row);
-        if old.is_some_and(|t| row.t <= t) {
-            *unchanged += 1;
-            continue;
-        }
         match target.remember(&plan.target, &row) {
-            Ok(()) => {
-                if row.saved && saved_seen.insert((row.show, row.item.clone())) {
+            Ok(change) => {
+                if !change.changed {
+                    *unchanged += 1;
+                    continue;
+                }
+                if change.saved && saved_seen.insert((row.show, row.item.clone())) {
                     tally.saved += 1;
                 }
-                if row.watched {
+                if change.watched {
                     tally.watched += 1;
                 }
-                if row.p > 0 {
+                if change.progress {
                     tally.progress += 1;
                 }
             }
-            Err(why) => failed.push(json!({ "what": "item", "name": safe_label(&row.name, "Item"), "why": redact(&why, &[]) })),
+            Err(why) => {
+                let label = safe_label(&row.label, "Item", &[row.item.as_str()]);
+                failed.push(json!({ "what": "item", "name": label, "why": redact(&why, &[row.item.as_str()]) }));
+            }
         }
     }
 }
 
 fn apply_iptv(draft: &PlaylistDraft, sink: &dyn PlaylistSink, target: &dyn Target, tally: &mut Tally, unchanged: &mut u32, failed: &mut Vec<Value>) {
+    // Checking and adding under one lock makes two confirmations of the same login leave one playlist.
+    let _one_at_a_time = PLAYLIST_ADD.lock().unwrap_or_else(|e| e.into_inner());
     if target.draft_exists(draft) {
         *unchanged += 1;
         return;
     }
+    let label = draft_label(draft);
     match sink.add(draft.clone()) {
         Ok(_) => {
             tally.playlists += 1;
@@ -626,8 +905,9 @@ fn apply_iptv(draft: &PlaylistDraft, sink: &dyn PlaylistSink, target: &dyn Targe
         }
         Err(why) => {
             let mac = draft.mac.as_deref().unwrap_or("");
-            failed.push(json!({ "what": "playlist", "name": safe_label(&draft.name, "Playlist"),
-                "why": redact(&why, &[draft.url.as_str(), draft.password.as_str(), mac]) }));
+            let agent = draft.agent.as_deref().unwrap_or("");
+            failed.push(json!({ "what": "playlist", "name": label,
+                "why": redact(&why, &[draft.url.as_str(), draft.username.as_str(), draft.password.as_str(), mac, agent]) }));
         }
     }
 }
@@ -642,10 +922,12 @@ fn planned_of(v: &Value) -> Option<PlannedRow> {
         Value::Array(a) if a.len() == 2 => Some((whole(&a[0]), whole(&a[1]))),
         _ => None,
     };
-    let name = v["meta"]["name"].as_str().or_else(|| v["name"].as_str()).unwrap_or(item).trim().to_string();
+    let raw_name = v["name"].as_str().or_else(|| v["meta"]["name"].as_str()).unwrap_or("").trim();
+    let meta_name = if raw_name.is_empty() { item } else { raw_name };
+    let label = safe_label(raw_name, "Item", &[item]);
     let mut meta = v["meta"].clone();
     if !meta.is_object() {
-        meta = json!({ "id": item, "type": if show { "series" } else { "movie" }, "name": name });
+        meta = json!({ "id": item, "type": if show { "series" } else { "movie" }, "name": meta_name });
     }
     Some(PlannedRow {
         show,
@@ -657,7 +939,8 @@ fn planned_of(v: &Value) -> Option<PlannedRow> {
         saved: v["saved"].as_bool().unwrap_or(false),
         watched: v["watched"].as_bool().unwrap_or(false),
         meta,
-        name,
+        name: meta_name.to_string(),
+        label,
     })
 }
 
@@ -668,41 +951,49 @@ fn apply_nuvio(value: &Value, include_secrets: bool, target: &dyn Target, tally:
     for entry in entries {
         let name = entry["name"].as_str().unwrap_or("").trim();
         let target_id = match entry["target"].as_str().or_else(|| entry["id"].as_str()) {
-            Some(id) if !id.is_empty() => id.to_string(),
+            Some(id) if !id.is_empty() => {
+                if !target.profile_exists(id) {
+                    failed.push(json!({ "what": "profile", "name": safe_label(name, "Profile", &[]), "why": "That profile isn’t here any more." }));
+                    continue;
+                }
+                id.to_string()
+            }
             _ if !name.is_empty() => match target.profile_for(name) {
                 Ok(id) => id,
                 Err(why) => {
-                    failed.push(json!({ "what": "profile", "name": safe_label(name, "Profile"), "why": redact(&why, &[]) }));
+                    failed.push(json!({ "what": "profile", "name": safe_label(name, "Profile", &[]), "why": redact(&why, &[]) }));
                     continue;
                 }
             },
             _ => continue,
         };
-        let addons: Vec<String> = entry["addons"].as_array().into_iter().flatten().filter_map(|a| {
-            a.as_str().or_else(|| a["url"].as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        let addons: Vec<String> = entry["addons"].as_array().into_iter().flatten().map(|a| {
+            a.as_str().or_else(|| a["url"].as_str()).map(|s| s.trim().to_string()).unwrap_or_default()
         }).collect();
         apply_stremio(&Plan { source: Source::Stremio { addons: Vec::new(), items: Vec::new() }, include_secrets, target: target_id.clone() }, &addons, &[], target, tally, unchanged, failed);
         let rows: Vec<PlannedRow> = entry["rows"].as_array().or_else(|| entry["items"].as_array()).into_iter().flatten().filter_map(planned_of).collect();
         let mut saved_seen: HashSet<(bool, String)> = HashSet::new();
         for row in rows {
-            let old = target.xp_time(&target_id, &row);
-            if old.is_some_and(|t| row.t <= t) {
-                *unchanged += 1;
-                continue;
-            }
             match target.remember(&target_id, &row) {
-                Ok(()) => {
-                    if row.saved && saved_seen.insert((row.show, row.item.clone())) {
+                Ok(change) => {
+                    if !change.changed {
+                        *unchanged += 1;
+                        continue;
+                    }
+                    if change.saved && saved_seen.insert((row.show, row.item.clone())) {
                         tally.saved += 1;
                     }
-                    if row.watched {
+                    if change.watched {
                         tally.watched += 1;
                     }
-                    if row.p > 0 {
+                    if change.progress {
                         tally.progress += 1;
                     }
                 }
-                Err(why) => failed.push(json!({ "what": "item", "name": safe_label(&row.name, "Item"), "why": redact(&why, &[]) })),
+                Err(why) => {
+                    let label = safe_label(&row.label, "Item", &[row.item.as_str()]);
+                    failed.push(json!({ "what": "item", "name": label, "why": redact(&why, &[row.item.as_str()]) }));
+                }
             }
         }
         if include_secrets {
@@ -712,6 +1003,9 @@ fn apply_nuvio(value: &Value, include_secrets: bool, target: &dyn Target, tally:
 }
 
 fn run_apply(plan: &Plan, target: &dyn Target, sink: &dyn PlaylistSink) -> Result<Report, String> {
+    if matches!(&plan.source, Source::Stremio { .. }) && !target.profile_exists(&plan.target) {
+        return Err("That profile isn’t here any more.".into());
+    }
     let mut tally = Tally::default();
     let mut unchanged = 0u32;
     let mut failed = Vec::new();
@@ -727,7 +1021,8 @@ fn run_apply(plan: &Plan, target: &dyn Target, sink: &dyn PlaylistSink) -> Resul
 /// and never roll back what succeeded. The plan stays until it expires or is cancelled, so a retry is
 /// another apply of the same id.
 pub(super) fn apply(core: &Core, plan: &str, sink: &dyn PlaylistSink) -> Result<Report, String> {
-    let pending = pending(plan)?;
+    let origin = oracle(core);
+    let pending = claim_pending(plan, Some(&origin))?;
     if !pending.preview.apply {
         return Err("That import can’t be applied. Check the preview warnings.".into());
     }
@@ -754,30 +1049,32 @@ fn preview_expired_for_test_after(id: &str, ms: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier, Mutex};
 
     struct FakeSink {
-        items: Mutex<Vec<PlaylistDraft>>,
+        own: Mutex<Vec<PlaylistDraft>>,
+        shared: Option<Arc<Mutex<FakeState>>>,
         fail: Option<String>,
+        delay_ms: u64,
     }
 
     impl FakeSink {
-        fn new() -> Self {
-            FakeSink { items: Mutex::new(Vec::new()), fail: None }
-        }
-        fn failing(why: &str) -> Self {
-            FakeSink { items: Mutex::new(Vec::new()), fail: Some(why.into()) }
+        fn new() -> Self { FakeSink { own: Mutex::new(Vec::new()), shared: None, fail: None, delay_ms: 0 } }
+        fn failing(why: &str) -> Self { FakeSink { own: Mutex::new(Vec::new()), shared: None, fail: Some(why.into()), delay_ms: 0 } }
+        fn shared(state: Arc<Mutex<FakeState>>, delay_ms: u64) -> Self {
+            FakeSink { own: Mutex::new(Vec::new()), shared: Some(state), fail: None, delay_ms }
         }
     }
 
     impl PlaylistSink for FakeSink {
         fn add(&self, item: PlaylistDraft) -> Result<String, String> {
-            if let Some(why) = &self.fail {
-                return Err(why.clone());
+            if let Some(why) = &self.fail { return Err(why.clone()); }
+            if self.delay_ms > 0 { std::thread::sleep(Duration::from_millis(self.delay_ms)); }
+            if let Some(shared) = &self.shared {
+                shared.lock().unwrap().playlists.push(item);
+            } else {
+                self.own.lock().unwrap().push(item);
             }
-            if self.items.lock().unwrap().iter().any(|d| d.url == item.url && d.username == item.username) {
-                return Err("There is one of those already.".into());
-            }
-            self.items.lock().unwrap().push(item);
             Ok("uid".into())
         }
     }
@@ -785,32 +1082,40 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         addons: HashSet<String>,
-        xp: HashMap<String, i64>,
+        xp: HashMap<String, Value>,
         playlists: Vec<PlaylistDraft>,
-        profiles: HashMap<String, String>,
+        profiles: Vec<(String, String)>,
+        active: String,
+        positions: Vec<(String, i64)>,
         remembered: usize,
     }
 
     struct FakeTarget {
-        state: Mutex<FakeState>,
+        state: Arc<Mutex<FakeState>>,
         bad_addon: Option<String>,
+        hook: Mutex<Option<Box<dyn Fn(&mut FakeState) + Send>>>,
     }
 
     impl FakeTarget {
         fn new() -> Self {
-            FakeTarget { state: Mutex::new(FakeState { profiles: [("main".to_string(), "main".to_string())].into_iter().collect(), ..Default::default() }), bad_addon: None }
+            let state = FakeState {
+                profiles: vec![("main".into(), "main".into()), ("sam".into(), "sam".into())],
+                active: "main".into(),
+                ..Default::default()
+            };
+            FakeTarget { state: Arc::new(Mutex::new(state)), bad_addon: None, hook: Mutex::new(None) }
         }
         fn with_addon(url: &str) -> Self {
             let t = Self::new();
             t.state.lock().unwrap().addons.insert(norm_addon(url));
             t
         }
+        fn sink(&self) -> FakeSink { FakeSink::shared(self.state.clone(), 0) }
+        fn sink_slow(&self, ms: u64) -> FakeSink { FakeSink::shared(self.state.clone(), ms) }
     }
 
     impl Target for FakeTarget {
-        fn has_addon(&self, normalized: &str) -> bool {
-            self.state.lock().unwrap().addons.contains(normalized)
-        }
+        fn has_addon(&self, normalized: &str) -> bool { self.state.lock().unwrap().addons.contains(normalized) }
         fn add_addon(&self, url: &str) -> Result<(), String> {
             if self.bad_addon.as_deref() == Some(url) {
                 return Err(format!("Couldn’t add that add-on: it didn’t answer at {url}"));
@@ -818,29 +1123,37 @@ mod tests {
             self.state.lock().unwrap().addons.insert(norm_addon(url));
             Ok(())
         }
-        fn xp_time(&self, profile: &str, row: &PlannedRow) -> Option<i64> {
-            self.state.lock().unwrap().xp.get(&xp_key(profile, row)).copied()
+        fn profile_exists(&self, profile: &str) -> bool {
+            self.state.lock().unwrap().profiles.iter().any(|(id, _)| id == profile)
         }
-        fn remember(&self, profile: &str, row: &PlannedRow) -> Result<(), String> {
+        fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String> {
             let mut s = self.state.lock().unwrap();
-            let key = xp_key(profile, row);
-            if s.xp.get(&key).is_some_and(|old| row.t <= *old) {
-                return Ok(());
+            if !s.profiles.iter().any(|(id, _)| id == profile) {
+                return Err("That profile isn’t here any more.".into());
             }
-            s.xp.insert(key, row.t);
-            s.remembered += 1;
-            Ok(())
+            if let Some(hook) = self.hook.lock().unwrap().take() { hook(&mut *s); }
+            let key = xp_key(profile, row);
+            let (value, change) = merge_xp(s.xp.get(&key), row);
+            if change.changed {
+                s.xp.insert(key, value);
+                s.remembered += 1;
+            }
+            Ok(change)
         }
         fn draft_exists(&self, draft: &PlaylistDraft) -> bool {
-            self.state.lock().unwrap().playlists.iter().any(|d| d.url == draft.url && d.username == draft.username)
+            let want = draft_identity(draft);
+            self.state.lock().unwrap().playlists.iter().any(|d| draft_identity(d) == want)
         }
         fn profile_for(&self, name: &str) -> Result<String, String> {
+            let name = profile_name(name);
+            if name.is_empty() { return Err("Give it a name.".into()); }
             let mut s = self.state.lock().unwrap();
-            if let Some(id) = s.profiles.get(&name.to_lowercase()) {
+            if let Some((id, _)) = s.profiles.iter().find(|(_, n)| n.eq_ignore_ascii_case(&name)) {
                 return Ok(id.clone());
             }
+            if s.profiles.len() >= MOST_PROFILES { return Err(format!("There can be {MOST_PROFILES} profiles.")); }
             let id = format!("p{}", s.profiles.len());
-            s.profiles.insert(name.to_lowercase(), id.clone());
+            s.profiles.push((id.clone(), name));
             Ok(id)
         }
     }
@@ -858,7 +1171,16 @@ mod tests {
             "_id": "tt0944947", "name": "Game of Thrones", "type": "series", "removed": removed,
             "_mtime": "2026-01-03T00:00:00Z",
             "state": { "timeOffset": 60000, "duration": 3600000, "timeWatched": 3000000, "lastWatched": "2026-01-03T00:00:00Z",
-                "video_id": "tt0944947:1:2", "watched": "tt0944947:1:1:1:AAAA", "flaggedWatched": 0, "timesWatched": 0 }
+                "video_id": "tt0944947:1:2", "watched": "tt0944947:1:1:1:eJxjBAAAAgAC", "flaggedWatched": 0, "timesWatched": 0 }
+        })
+    }
+
+    fn show_bitmap(watched: &str, video: &str) -> Value {
+        json!({
+            "_id": "tt2934286", "name": "A Show", "type": "series", "removed": false,
+            "_mtime": "2026-01-03T00:00:00Z",
+            "state": { "timeOffset": 60000, "duration": 3600000, "timeWatched": 60000, "lastWatched": "2026-01-03T00:00:00Z",
+                "video_id": video, "watched": watched, "flaggedWatched": 0, "timesWatched": 1 }
         })
     }
 
@@ -878,7 +1200,7 @@ mod tests {
         let p = stremio_preview("main".into(), Err("Stremio didn’t take that email and password.".into()), false).unwrap();
         assert!(!p.apply);
         assert!(p.summary["addons"] == 0 && p.summary["saved"] == 0 && p.summary["watched"] == 0 && p.summary["progress"] == 0);
-        assert_eq!(p.warnings, ["Stremio didn’t take that email and password."]);
+        assert_eq!(p.warnings, vec!["Stremio didn’t take that email and password.".to_string()]);
         assert!(p.samples.is_empty());
         assert!(!p.plan.as_str().is_empty());
         assert_eq!(status_of(&pending(p.plan.as_str()).unwrap().plan.source), "stremio");
@@ -898,10 +1220,29 @@ mod tests {
     }
 
     #[test]
+    fn malformed_addon_entries_are_counted_and_fail_individually_without_echoes() {
+        let (plan_addons, valid, skipped) = split_addons(&raw().addons);
+        assert_eq!((valid.len(), skipped, plan_addons.len()), (1, 1, 2));
+        let good = "https://good.example/manifest.json?token=secret-path-token".to_string();
+        let (plan_addons, valid, skipped) = split_addons(&["".into(), "not a url".into(), good.clone(), good]);
+        assert_eq!((valid.len(), skipped, plan_addons.len()), (1, 3, 3));
+        let target = FakeTarget::new();
+        let report = run_apply(&stremio_plan(vec![], plan_addons), &target, &FakeSink::new()).unwrap();
+        assert_eq!(report.added["addons"], 1);
+        assert_eq!(report.failed.len(), 2, "each unusable address is its own failed addition");
+        for f in &report.failed {
+            assert_eq!((f["what"].as_str(), f["name"].as_str()), (Some("addon"), Some("Add-on")));
+            assert_eq!(f["why"].as_str(), Some("That add-on’s address isn’t usable."));
+        }
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("not a url") && !text.contains("secret-path-token"), "{text}");
+    }
+
+    #[test]
     fn stremio_addons_progress_watched_and_library_map_to_rows() {
-        let (addons, skipped_addons) = candidate_addons(&raw().addons);
-        assert_eq!((addons.len(), skipped_addons), (1, 1));
-        assert_eq!(host_of(&addons[0]), "good.example");
+        let (plan_addons, valid, skipped_addons) = split_addons(&raw().addons);
+        assert_eq!((plan_addons.len(), valid.len(), skipped_addons), (2, 1, 1));
+        assert_eq!(host_of(&valid[0]), "good.example");
         let (rows, warnings, skipped) = map_items(&raw().items);
         assert_eq!(skipped, 1);
         assert_eq!(warnings.len(), 1);
@@ -911,19 +1252,68 @@ mod tests {
         assert_eq!((movie.meta["name"].as_str(), movie.meta["poster"].as_str()), (Some("The Matrix"), Some("https://img.example/matrix.jpg")));
         let ep = rows.iter().find(|r| r.item == "tt0944947" && r.saved && r.at == Some((1, 2))).unwrap();
         assert_eq!((ep.p, ep.d, ep.watched), (60_000, 3_600_000, false));
-        let watched = rows.iter().find(|r| r.item == "tt0944947" && r.at == Some((1, 1))).unwrap();
+        let watched = rows.iter().find(|r| r.item == "tt0944947" && r.saved && r.at == Some((1, 1))).unwrap();
         assert!(watched.watched && watched.saved);
+        assert_eq!(rows.iter().filter(|r| r.item == "tt0944947" && r.watched).count(), 2, "one per version, not timesWatched");
+    }
+
+    #[test]
+    fn a_stremio_watched_bitmap_marks_every_watched_episode_and_not_the_partial_one() {
+        let (rows, warnings, skipped) = map_items(&[show_bitmap("tt2934286:1:5:5:eJyTZwAAAEAAIA==", "tt2934286:1:6")]);
+        assert_eq!((skipped, warnings.len()), (0, 0));
+        let watched: Vec<Option<(i64, i64)>> = rows.iter().filter(|r| r.watched).map(|r| r.at).collect();
+        assert_eq!(watched, vec![Some((1, 1)), Some((1, 2)), Some((1, 3)), Some((1, 4)), Some((1, 5))]);
+        let partial = rows.iter().find(|r| r.at == Some((1, 6))).unwrap();
+        assert_eq!((partial.p, partial.watched), (60_000, false));
+        let (rows, _, _) = map_items(&[show_bitmap("tt2934286:1:5:5:eJwTBQAAFgAW", "tt2934286:1:6")]);
+        assert_eq!(rows.iter().filter(|r| r.watched).map(|r| r.at).collect::<Vec<_>>(), vec![Some((1, 1)), Some((1, 3)), Some((1, 5))], "gaps stay unwatched");
+        let (rows, _, _) = map_items(&[show_bitmap("tt2934286:1:5:5:eJxjAAAAAQAB", "tt2934286:1:6")]);
+        assert!(rows.iter().all(|r| !r.watched), "an empty bitmap marks nothing watched");
+        let mut no_bitmap = show_bitmap("", "tt2934286:1:2");
+        no_bitmap["state"]["timesWatched"] = json!(1);
+        no_bitmap["state"]["flaggedWatched"] = json!(0);
+        let (rows, _, _) = map_items(&[no_bitmap]);
+        assert!(rows.iter().all(|r| !r.watched), "a series-wide count does not mark the current episode watched");
+    }
+
+    #[test]
+    fn unreadable_or_unresolved_watched_history_is_reported() {
+        let (rows, warnings, skipped) = map_items(&[show_bitmap("tt2934286:1:2:2:AAAA", "tt2934286:1:3")]);
+        assert_eq!(skipped, 1);
+        assert!(warnings.iter().any(|w| w.contains("couldn’t be read")), "{warnings:?}");
+        assert!(rows.iter().all(|r| !r.watched));
+        let (_, warnings, skipped) = map_items(&[show_bitmap("tt2934286:1:1:3:eJxjBwAACAAI", "tt2934286:1:2")]);
+        assert_eq!(skipped, 2);
+        assert!(warnings.iter().any(|w| w.contains("couldn’t be matched")), "{warnings:?}");
     }
 
     #[test]
     fn a_removed_stremio_item_keeps_history_but_is_not_saved() {
-        let (rows, _, _) = map_items(&[show_item(true)]);
+        let (rows, _, skipped) = map_items(&[show_item(true)]);
+        assert_eq!(skipped, 0);
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|r| !r.saved), "a removed item never returns to the library");
-        assert!(rows.iter().any(|r| r.at == Some((1, 2)) && r.p == 60_000), "its progress stays as history");
+        assert!(rows.iter().any(|r| r.at == Some((1, 2)) && r.p == 60_000 && !r.watched), "its progress stays as history");
         assert!(rows.iter().any(|r| r.at == Some((1, 1)) && r.watched), "and what was watched stays watched");
+        assert_eq!(rows.iter().filter(|r| r.watched).count(), 1, "only the bitmap's episode is watched");
         let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![show_item(true)] }), false).unwrap();
-        assert_eq!((p.summary["saved"].as_u64(), p.summary["watched"].as_u64(), p.summary["progress"].as_u64()), (Some(0), Some(2), Some(1)));
+        assert_eq!((p.summary["saved"].as_u64(), p.summary["watched"].as_u64(), p.summary["progress"].as_u64()), (Some(0), Some(1), Some(1)));
+        cancel(p.plan.as_str());
+    }
+
+    #[test]
+    fn an_empty_removed_item_makes_no_row_sample_or_write() {
+        let gone = json!({ "_id": "tt777", "name": "Gone", "type": "movie", "removed": true, "state": {} });
+        let (rows, warnings, skipped) = map_items(&[gone.clone()]);
+        assert!(rows.is_empty() && warnings.is_empty() && skipped == 0);
+        let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![gone] }), false).unwrap();
+        assert!(p.samples.is_empty());
+        assert_eq!((p.summary["saved"].as_u64(), p.summary["watched"].as_u64(), p.summary["progress"].as_u64()), (Some(0), Some(0), Some(0)));
+        let stored = pending(p.plan.as_str()).unwrap();
+        let target = FakeTarget::new();
+        let report = run_apply(&stored.plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!((report.added["saved"].as_u64(), report.unchanged), (Some(0), 0));
+        assert_eq!(target.state.lock().unwrap().remembered, 0);
         cancel(p.plan.as_str());
     }
 
@@ -937,6 +1327,35 @@ mod tests {
         let pending = pending(p.plan.as_str()).unwrap();
         assert_eq!(pending.plan.target, "sam");
         cancel(p.plan.as_str());
+    }
+
+    #[test]
+    fn a_deleted_target_is_refused_at_apply_not_sent_to_main() {
+        let target = FakeTarget::new();
+        target.state.lock().unwrap().profiles.retain(|(id, _)| id.as_str() != "sam");
+        let plan = Plan { target: "sam".into(), ..stremio_plan(vec![movie_item()], vec!["https://one.example/manifest.json".into()]) };
+        let err = run_apply(&plan, &target, &FakeSink::new()).unwrap_err();
+        assert_eq!(err, "That profile isn’t here any more.");
+        let s = target.state.lock().unwrap();
+        assert!(s.xp.is_empty() && s.addons.is_empty() && s.remembered == 0, "nothing was written, least of all into main");
+    }
+
+    #[test]
+    fn importing_into_another_profile_leaves_a_position_save_and_profile_switch_alone() {
+        let target = FakeTarget::new();
+        *target.hook.lock().unwrap() = Some(Box::new(|s| {
+            let playing = s.active.clone();
+            s.positions.push((playing, 123_000));
+            s.active = "third".into();
+        }));
+        let plan = Plan { target: "sam".into(), ..stremio_plan(vec![movie_item()], vec![]) };
+        let report = run_apply(&plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!(report.added["saved"], 1);
+        let s = target.state.lock().unwrap();
+        assert_eq!(s.active, "third", "the profile selected during the import stays selected");
+        assert_eq!(s.positions, vec![("main".to_string(), 123_000)], "the playing profile's position stays its own");
+        assert!(s.xp.contains_key("p:sam|ext|movie|tt0133093|0:0"));
+        assert!(!s.xp.contains_key("p:main|ext|movie|tt0133093|0:0"));
     }
 
     #[test]
@@ -967,23 +1386,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_saved_and_watched_flags_merge_without_overwriting_newer_progress() {
+        let mut old = movie_item();
+        old["removed"] = json!(true);
+        old["state"]["lastWatched"] = json!("2026-01-01T00:00:00Z");
+        let target = FakeTarget::new();
+        let first = run_apply(&stremio_plan(vec![old], vec![]), &target, &FakeSink::new()).unwrap();
+        assert_eq!((first.added["saved"].as_u64(), first.added["progress"].as_u64()), (Some(0), Some(1)));
+        let key = "p:main|ext|movie|tt0133093|0:0";
+        let before = target.state.lock().unwrap().xp.get(key).cloned().unwrap();
+        assert_eq!((before["saved"].as_bool(), before["p"].as_i64()), (Some(false), Some(120_000)));
+        let mut saved = movie_item();
+        saved["state"]["lastWatched"] = json!("2026-01-01T00:00:00Z");
+        saved["_mtime"] = json!("2026-06-01T00:00:00Z");
+        saved["state"]["timeOffset"] = json!(50_000);
+        let second = run_apply(&stremio_plan(vec![saved], vec![]), &target, &FakeSink::new()).unwrap();
+        assert_eq!((second.added["saved"].as_u64(), second.added["progress"].as_u64(), second.unchanged), (Some(1), Some(0), 0));
+        let after = target.state.lock().unwrap().xp.get(key).cloned().unwrap();
+        assert_eq!((after["saved"].as_bool(), after["p"].as_i64()), (Some(true), Some(120_000)), "saved is added while older progress stays put");
+    }
+
+    #[test]
+    fn nuvio_flags_merge_independently_and_only_newer_progress_advances() {
+        let row = |p: i64, t: i64, saved: bool, watched: bool| json!({
+            "show": false, "item": "tt777", "at": null, "p": p, "d": 1000, "t": t, "saved": saved, "watched": watched,
+            "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
+        });
+        let plan = |r: Value| Plan {
+            source: Source::Nuvio(json!({ "profiles": [{ "target": "main", "name": "Main", "addons": [], "rows": [r] }] })),
+            include_secrets: false, target: "main".into(),
+        };
+        let target = FakeTarget::new();
+        let _ = run_apply(&plan(row(500, 100, false, false)), &target, &FakeSink::new()).unwrap();
+        let second = run_apply(&plan(row(900, 50, true, true)), &target, &FakeSink::new()).unwrap();
+        assert_eq!((second.added["saved"].as_u64(), second.added["watched"].as_u64(), second.added["progress"].as_u64()), (Some(1), Some(1), Some(0)));
+        let key = "p:main|ext|movie|tt777|0:0";
+        let s = target.state.lock().unwrap();
+        let v = s.xp.get(key).unwrap();
+        assert_eq!((v["p"].as_i64(), v["t"].as_i64(), v["saved"].as_bool(), v["watched"].as_bool()), (Some(500), Some(100), Some(true), Some(true)));
+        drop(s);
+        let third = run_apply(&plan(row(900, 200, true, true)), &target, &FakeSink::new()).unwrap();
+        assert_eq!(third.added["progress"], 1);
+        let v = target.state.lock().unwrap().xp.get(key).cloned().unwrap();
+        assert_eq!((v["p"].as_i64(), v["t"].as_i64()), (Some(900), Some(200)));
+    }
+
+    #[test]
     fn an_older_import_does_not_replace_newer_progress() {
         let mut item = movie_item();
         item["_mtime"] = json!("2025-01-01T00:00:00Z");
         item["state"]["lastWatched"] = json!("2025-01-01T00:00:00Z");
-        let mut newer = movie_item();
-        newer["state"]["timeOffset"] = json!(900000);
+        let newer = movie_item();
         let (rows, _, _) = map_items(&[newer]);
         let newer_row = rows[0].clone();
         let target = FakeTarget::new();
         {
-            let mut s = target.state.lock().unwrap();
-            s.xp.insert(xp_key("main", &newer_row), 9_999_999_999_999);
+            let (value, _) = merge_xp(None, &newer_row);
+            let mut value = value;
+            value["p"] = json!(900_000);
+            value["t"] = json!(9_999_999_999_999i64);
+            target.state.lock().unwrap().xp.insert(xp_key("main", &newer_row), value);
         }
         let older_plan = stremio_plan(vec![item], vec![]);
         let report = run_apply(&older_plan, &target, &FakeSink::new()).unwrap();
         assert_eq!((report.added["progress"].as_u64(), report.unchanged), (Some(0), 1));
-        assert_eq!(target.state.lock().unwrap().xp[&xp_key("main", &newer_row)], 9_999_999_999_999);
+        let v = target.state.lock().unwrap().xp.get(&xp_key("main", &newer_row)).cloned().unwrap();
+        assert_eq!((v["p"].as_i64(), v["t"].as_i64()), (Some(900_000), Some(9_999_999_999_999)));
     }
 
     #[test]
@@ -991,12 +1459,10 @@ mod tests {
         let good = "https://good.example/manifest.json?token=secret-path-token";
         let bad = "https://bad.example/private-key/manifest.json?token=secret-bad";
         let old = "https://old.example/manifest.json";
-        let target = FakeTarget::with_addon(old);
-        target.state.lock().unwrap().addons.insert(norm_addon(old));
+        let mut target = FakeTarget::with_addon(old);
+        target.bad_addon = Some(bad.into());
         let sink = FakeSink::new();
         let plan = stremio_plan(vec![movie_item()], vec![old.into(), good.into(), bad.into()]);
-        let mut target = target;
-        target.bad_addon = Some("https://bad.example/private-key/manifest.json?token=secret-bad".into());
         let report = run_apply(&plan, &target, &sink).unwrap();
         assert_eq!(report.added["addons"], 1);
         assert_eq!(report.added["saved"], 1);
@@ -1013,32 +1479,96 @@ mod tests {
     #[test]
     fn an_iptv_plan_is_added_once_and_its_credentials_stay_out_of_the_report() {
         let draft = PlaylistDraft {
-            name: "Home TV".into(),
-            kind: "XTREAM".into(),
-            url: "http://tv.example".into(),
-            username: "sam".into(),
-            password: "very-secret-tv-pass".into(),
-            mac: Some("test-mac-credential".into()),
-            agent: None,
+            name: "Home TV".into(), kind: "XTREAM".into(), url: "http://tv.example".into(), username: "sam".into(),
+            password: "very-secret-tv-pass".into(), mac: Some("test-mac-credential".into()), agent: None,
         };
         let target = FakeTarget::new();
-        let sink = FakeSink::new();
-        let plan = Plan { source: Source::Iptv(draft.clone()), include_secrets: true, target: "main".into() };
+        let sink = target.sink();
+        let plan = Plan { source: Source::Iptv(draft), include_secrets: true, target: "main".into() };
         let first = run_apply(&plan, &target, &sink).unwrap();
         assert_eq!((first.added["playlists"].as_u64(), first.added["secrets"].as_u64()), (Some(1), Some(2)));
-        assert_eq!(sink.items.lock().unwrap().len(), 1);
-        {
-            target.state.lock().unwrap().playlists.push(draft.clone());
-        }
+        assert_eq!(target.state.lock().unwrap().playlists.len(), 1);
         let second = run_apply(&plan, &target, &sink).unwrap();
         assert_eq!((second.added["playlists"].as_u64(), second.unchanged), (Some(0), 1));
-        assert_eq!(sink.items.lock().unwrap().len(), 1);
-        let failing = FakeSink::failing("The provider refused very-secret-tv-pass at http://tv.example");
-        let target2 = FakeTarget::new();
-        let report = run_apply(&plan, &target2, &failing).unwrap();
+        assert_eq!(target.state.lock().unwrap().playlists.len(), 1);
+        let failing = FakeSink::failing("The provider refused very-secret-tv-pass at http://tv.example for sam");
+        let report = run_apply(&plan, &FakeTarget::new(), &failing).unwrap();
         assert_eq!(report.failed.len(), 1);
         let why = report.failed[0]["why"].as_str().unwrap();
-        assert!(!why.contains("very-secret-tv-pass") && !why.contains("http://tv.example"), "{why}");
+        assert!(!why.contains("very-secret-tv-pass") && !why.contains("http://tv.example") && !why.contains("sam"), "{why}");
+    }
+
+    #[test]
+    fn stalker_logins_with_different_macs_are_different_playlists() {
+        let target = FakeTarget::new();
+        let sink = target.sink();
+        let make = |mac: &str| PlaylistDraft {
+            name: "Portal".into(), kind: "STALKER".into(), url: "http://portal.example/c/".into(), username: String::new(),
+            password: String::new(), mac: Some(mac.into()), agent: None,
+        };
+        let one = Plan { source: Source::Iptv(make("mac-one")), include_secrets: true, target: "main".into() };
+        let two = Plan { source: Source::Iptv(make("mac-two")), include_secrets: true, target: "main".into() };
+        assert_eq!(run_apply(&one, &target, &sink).unwrap().added["playlists"], 1);
+        let second = run_apply(&two, &target, &sink).unwrap();
+        assert_eq!(second.added["playlists"], 1, "another MAC is another login");
+        assert_eq!(target.state.lock().unwrap().playlists.len(), 2);
+        let duplicate = run_apply(&one, &target, &sink).unwrap();
+        assert_eq!(duplicate.unchanged, 1);
+        assert_eq!(target.state.lock().unwrap().playlists.len(), 2);
+    }
+
+    #[test]
+    fn concurrent_confirmations_add_one_playlist_to_one_store() {
+        let target = Arc::new(FakeTarget::new());
+        let plan = Arc::new(Plan {
+            source: Source::Iptv(PlaylistDraft {
+                name: "Home TV".into(), kind: "XTREAM".into(), url: "http://tv.example".into(), username: "sam".into(),
+                password: "secret".into(), mac: None, agent: None,
+            }),
+            include_secrets: true, target: "main".into(),
+        });
+        let gate = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let (target, plan, gate) = (target.clone(), plan.clone(), gate.clone());
+            let sink = target.sink_slow(20);
+            threads.push(std::thread::spawn(move || {
+                gate.wait();
+                let report = run_apply(&plan, &*target, &sink).unwrap();
+                (report.added["playlists"].as_u64().unwrap(), report.unchanged)
+            }));
+        }
+        let results: Vec<(u64, u32)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().map(|(a, _)| *a).sum::<u64>(), 1, "{results:?}");
+        assert_eq!(results.iter().map(|(_, u)| *u).sum::<u32>(), 1, "{results:?}");
+        assert_eq!(target.state.lock().unwrap().playlists.len(), 1);
+    }
+
+    #[test]
+    fn a_new_nuvio_profile_is_made_inactive_and_keeps_the_long_name_rule() {
+        let long = "1234567890123456789012345";
+        assert_eq!(profile_name(long).as_str(), "123456789012345678901234");
+        assert_eq!(profile_name("  short  ").as_str(), "short");
+        let target = FakeTarget::new();
+        let plan = Plan {
+            source: Source::Nuvio(json!({ "profiles": [{
+                "name": long, "addons": [],
+                "rows": [{ "show": false, "item": "tt5", "p": 10, "d": 100, "t": 5, "saved": true, "watched": false,
+                    "meta": { "id": "tt5", "type": "movie", "name": "A Film" } }]
+            }] })),
+            include_secrets: false, target: "main".into(),
+        };
+        let report = run_apply(&plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!(report.added["saved"], 1);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let s = target.state.lock().unwrap();
+        assert_eq!(s.active, "main", "making an import profile does not select it");
+        assert!(s.profiles.iter().any(|(_, name)| name == "123456789012345678901234"));
+        assert!(s.xp.keys().any(|k| k.contains("|ext|movie|tt5|")));
+        drop(s);
+        let again = run_apply(&plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!((again.added["saved"].as_u64(), again.unchanged), (Some(0), 1));
+        assert_eq!(target.state.lock().unwrap().profiles.len(), 3, "no second profile with the same shortened name");
     }
 
     #[test]
@@ -1058,15 +1588,58 @@ mod tests {
     }
 
     #[test]
+    fn opaque_ids_and_credential_names_become_generic_labels() {
+        let mut item = movie_item();
+        item["_id"] = json!("https://private.example/film?token=private-id");
+        item["name"] = json!("");
+        let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![item] }), false).unwrap();
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(!text.contains("private-id") && !text.contains("private.example") && !text.contains("token="), "{text}");
+        assert!(p.samples.iter().any(|s| s["name"] == "Film"), "{:?}", p.samples);
+        cancel(p.plan.as_str());
+        let mut item = movie_item();
+        item["name"] = json!("Watch http://u:secret@private.example/x?token=private-name");
+        let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![item] }), false).unwrap();
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(!text.contains("secret") && !text.contains("private-name") && !text.contains("private.example"), "{text}");
+        assert!(p.samples.iter().any(|s| s["name"] == "Film"));
+        cancel(p.plan.as_str());
+        let draft = PlaylistDraft {
+            name: "http://u:secretpass@tv.example/login?token=private".into(), kind: "XTREAM".into(),
+            url: "http://u:secretpass@tv.example".into(), username: "sam".into(), password: "secretpass".into(),
+            mac: None, agent: None,
+        };
+        assert_eq!(draft_label(&draft).as_str(), "Playlist");
+        let sink = FakeSink::failing("failed at http://u:secretpass@tv.example with secretpass");
+        let report = run_apply(&Plan { source: Source::Iptv(draft), include_secrets: true, target: "main".into() }, &FakeTarget::new(), &sink).unwrap();
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("secretpass") && !text.contains("tv.example") && !text.contains("token=private"), "{text}");
+        assert_eq!(report.failed[0]["name"], "Playlist");
+    }
+
+    #[test]
+    fn a_pending_plan_is_bound_to_the_core_and_account_that_previewed_it() {
+        let a = Origin { core: 1, epoch: 7, account: [1; 8] };
+        let b = Origin { core: 1, epoch: 8, account: [2; 8] };
+        let make = |origin: &Origin| with_origin(Some(origin.clone()), || {
+            stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![movie_item()] }), false).unwrap()
+        });
+        let p = make(&a);
+        let err = claim_pending(p.plan.as_str(), Some(&b)).unwrap_err();
+        assert_eq!(err, "That import plan belongs to another account. Preview it again.");
+        assert!(plans().lock().unwrap().get(p.plan.as_str()).is_none(), "a stale plan is discarded before any write");
+        let p2 = make(&a);
+        assert!(claim_pending(p2.plan.as_str(), Some(&a)).is_ok());
+        cancel(p2.plan.as_str());
+        let p3 = make(&b);
+        cancel(p3.plan.as_str());
+    }
+
+    #[test]
     fn a_password_never_appears_in_debug_or_an_error() {
         let draft = PlaylistDraft {
-            name: "TV".into(),
-            kind: "XTREAM".into(),
-            url: "http://u:pass@tv.example".into(),
-            username: "sam".into(),
-            password: "hunter2-secret".into(),
-            mac: Some("other-test-mac".into()),
-            agent: None,
+            name: "TV".into(), kind: "XTREAM".into(), url: "http://u:pass@tv.example".into(), username: "sam".into(),
+            password: "hunter2-secret".into(), mac: Some("other-test-mac".into()), agent: None,
         };
         let plan = Plan { source: Source::Iptv(draft), include_secrets: true, target: "main".into() };
         let text = format!("{plan:?}");
