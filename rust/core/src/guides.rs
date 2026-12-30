@@ -426,8 +426,9 @@ impl Guides {
         // programmes is the build's long CPU stretch, so it yields to the UI and
         // pauses outright while something is playing through this core.
         let pace = self.link.in_app() && cfg!(target_os = "android");
+        let mut marks = crate::guide_marks::Writer::new(&self.dir, source);
         for path in &downloaded {
-            copy_programmes(path, &keep, from, to, &mut w, pace)?;
+            copy_programmes(path, &keep, from, to, &mut w, pace, &mut marks)?;
         }
         wr(&mut w, Event::End(BytesEnd::new("tv")))?;
         let gz = w.into_inner();
@@ -437,6 +438,7 @@ impl Guides {
             .map_err(|e| e.to_string())?;
         let final_path = self.dir.join(format!("{source}.xml.gz"));
         std::fs::rename(&out_path, &final_path).map_err(|e| e.to_string())?;
+        marks.commit()?;
         // Record what this file is (source/regions/format/when) beside it, so a restarted
         // core can tell a genuinely fresh guide from a same-age file built for other regions.
         if let Err(e) = self.write_guide_meta(source, regions, now_ms()) {
@@ -500,6 +502,7 @@ impl Guides {
         let tmp = path.with_extension("part");
         std::fs::write(&tmp, &plain).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        let _ = crate::guide_marks::remove(&self.dir, source);
         // Carry the builder's region/format fingerprint into the local record, so this
         // core's embedded seeding can trust the copied file the same way. A record from
         // an older builder has neither field: write nothing, and seeding refuses the file.
@@ -812,6 +815,7 @@ pub(crate) fn xmltv_ms(t: &str) -> Option<i64> {
 /// Copies the programmes of [keep]'s channels in [from, to) into [w], as written.
 /// [pace] (embedded Android): briefly pause every few thousand events and wait out
 /// playback, so a multi-minute rebuild never pins a UI core.
+/// While copying, each kept programme's episode/new/repeat marks go to [marks], streamed straight to the side file.
 fn copy_programmes<W: Write>(
     path: &std::path::Path,
     keep: &HashSet<&str>,
@@ -819,11 +823,15 @@ fn copy_programmes<W: Write>(
     to: i64,
     w: &mut quick_xml::Writer<W>,
     pace: bool,
+    marks: &mut crate::guide_marks::Writer,
 ) -> Result<(), String> {
     let mut r = gz_reader(path)?;
     let mut buf = Vec::new();
     let mut depth = 0usize; // > 0 while copying a programme
     let mut events = 0usize;
+    let mut programme: Option<(String, i64)> = None;
+    let mut mark = crate::guide_marks::Mark::default();
+    let mut episode: Option<(String, String)> = None; // system attr and text of the <episode-num> being read
     loop {
         let ev = r
             .read_event_into(&mut buf)
@@ -836,6 +844,9 @@ fn copy_programmes<W: Write>(
                 let stop = attr(e, b"stop").and_then(|t| xmltv_ms(&t)).unwrap_or(start);
                 if keep.contains(ch.as_str()) && stop > from && start < to {
                     depth = 1;
+                    programme = Some((ch, start));
+                    mark = crate::guide_marks::Mark::default();
+                    episode = None;
                     w.write_event(ev.borrow()).map_err(|e| e.to_string())?;
                 } else {
                     r.read_to_end_into(e.name().to_owned(), &mut Vec::new())
@@ -844,8 +855,46 @@ fn copy_programmes<W: Write>(
             }
             _ if depth > 0 => {
                 match &ev {
-                    Event::Start(_) => depth += 1,
-                    Event::End(_) => depth -= 1,
+                    Event::Start(e) => {
+                        match e.name().as_ref() {
+                            b"episode-num" => episode = Some((attr(e, b"system").unwrap_or_default(), String::new())),
+                            b"new" | b"premiere" => mark.new = Some(true),
+                            b"previously-shown" => mark.repeat = Some(true),
+                            _ => {}
+                        }
+                        depth += 1;
+                    }
+                    Event::Empty(e) => match e.name().as_ref() {
+                        b"new" | b"premiere" => mark.new = Some(true),
+                        b"previously-shown" => mark.repeat = Some(true),
+                        _ => {}
+                    },
+                    Event::Text(t) => {
+                        if let Some((_, text)) = episode.as_mut() {
+                            text.push_str(&t.unescape().unwrap_or_else(|_| String::from_utf8_lossy(&t)));
+                        }
+                    }
+                    Event::CData(t) => {
+                        if let Some((_, text)) = episode.as_mut() {
+                            text.push_str(&String::from_utf8_lossy(&t));
+                        }
+                    }
+                    Event::End(e) => {
+                        if e.name().as_ref() == b"episode-num" {
+                            if let Some((system, text)) = episode.take() {
+                                if mark.episode.is_none() {
+                                    mark.episode = crate::guide_marks::episode_num(&system, &text);
+                                }
+                            }
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            if let Some((ch, start)) = programme.take() {
+                                marks.add(&ch, start, &mark)?;
+                            }
+                            mark = crate::guide_marks::Mark::default();
+                        }
+                    }
                     _ => {}
                 }
                 w.write_event(ev.borrow()).map_err(|e| e.to_string())?;
@@ -868,8 +917,31 @@ fn copy_programmes<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{guide_fresh, guide_meta_fresh, GUIDE_FORMAT_VERSION};
+    use super::{copy_programmes, guide_fresh, guide_meta_fresh, xmltv_ms, GUIDE_FORMAT_VERSION};
+    use crate::guide_marks::{self, Mark};
     use serde_json::json;
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    fn marks_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-guide-marks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Trims [xml] through `copy_programmes`, returning the kept XML and its uncommitted marks.
+    fn copy_marks(dir: &std::path::Path, source: &str, xml: &str, keep: &[&str]) -> (String, guide_marks::Writer) {
+        let path = dir.join("raw.xml.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(xml.as_bytes()).unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let keep: HashSet<&str> = keep.iter().copied().collect();
+        let mut out = quick_xml::Writer::new(Vec::new());
+        let mut marks = guide_marks::Writer::new(dir, source);
+        copy_programmes(&path, &keep, 0, i64::MAX, &mut out, false, &mut marks).unwrap();
+        (String::from_utf8(out.into_inner()).unwrap(), marks)
+    }
 
     #[test]
     fn guide_fresh_within_a_day() {
@@ -941,5 +1013,77 @@ mod tests {
             now - 48 * 3_600_000,
             now
         ));
+    }
+
+    #[test]
+    fn trimming_a_guide_keeps_episode_new_and_repeat_marks_beside_it() {
+        let dir = marks_dir("trim");
+        let xml = r#"<tv>
+            <programme channel="a.uk" start="20261119180000 +0000" stop="20261119190000 +0000"><title>Show</title><episode-num system="xmltv_ns">1.4.</episode-num><new/></programme>
+            <programme channel="a.uk" start="20261119200000 +0000" stop="20261119210000 +0000"><title>Old</title>
+                <episode-num system="onscreen">S02E05</episode-num><previously-shown start="20200101000000 +0000"/></programme>
+            <programme channel="a.uk" start="20261119210000 +0000" stop="20261119220000 +0000"><title>Plain</title></programme>
+            <programme channel="b.uk" start="20261119200000 +0000" stop="20261119210000 +0000"><title>Film</title><premiere/></programme>
+        </tv>"#;
+        let (trimmed, writer) = copy_marks(&dir, "s", xml, &["a.uk", "b.uk"]);
+        assert!(trimmed.contains(r#"<episode-num system="xmltv_ns">1.4.</episode-num>"#), "the guide is copied as written");
+        writer.commit().unwrap();
+        let marks = guide_marks::read(&dir, "s");
+        let at = |h: &str| xmltv_ms(&format!("20261119{h}0000 +0000")).unwrap();
+        let ep = || Some("S2 E5".to_string());
+        assert_eq!(marks.of("a.uk", at("18")), Some(Mark { episode: ep(), new: Some(true), repeat: None }));
+        assert_eq!(marks.of("a.uk", at("20")), Some(Mark { episode: ep(), new: None, repeat: Some(true) }));
+        assert_eq!(marks.of("a.uk", at("21")), None, "a programme with no marks is not listed");
+        assert_eq!(marks.of("b.uk", at("20")), Some(Mark { episode: None, new: Some(true), repeat: None }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guide_with_no_marks_writes_no_side_file() {
+        let dir = marks_dir("none");
+        let xml = r#"<tv><programme channel="a.uk" start="20261119180000 +0000" stop="20261119190000 +0000"><title>Plain</title></programme></tv>"#;
+        let (_, writer) = copy_marks(&dir, "s", xml, &["a.uk"]);
+        writer.commit().unwrap();
+        assert!(!dir.join("s.marks").exists() && !dir.join("s.marks.part").exists());
+        assert_eq!(guide_marks::read(&dir, "s").of("a.uk", xmltv_ms("20261119180000 +0000").unwrap()), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_guide_trimmed_again_replaces_its_marks() {
+        let dir = marks_dir("again");
+        let first = r#"<tv><programme channel="a.uk" start="20261119180000 +0000" stop="20261119190000 +0000"><new/></programme></tv>"#;
+        let (_, writer) = copy_marks(&dir, "s", first, &["a.uk"]);
+        writer.commit().unwrap();
+        let at = |h: &str| xmltv_ms(&format!("20261119{h}0000 +0000")).unwrap();
+        assert_eq!(guide_marks::read(&dir, "s").of("a.uk", at("18")).and_then(|m| m.new), Some(true));
+        let second = r#"<tv><programme channel="b.uk" start="20261119200000 +0000" stop="20261119210000 +0000"><previously-shown/></programme></tv>"#;
+        let (_, writer) = copy_marks(&dir, "s", second, &["b.uk"]);
+        writer.commit().unwrap();
+        let marks = guide_marks::read(&dir, "s");
+        assert_eq!(marks.of("a.uk", at("18")), None, "the old guide's marks are gone");
+        assert_eq!(marks.of("b.uk", at("20")).and_then(|m| m.repeat), Some(true));
+        let (_, writer) = copy_marks(&dir, "s", "<tv></tv>", &[]);
+        writer.commit().unwrap();
+        assert!(!dir.join("s.marks").exists(), "a rebuild with no marks leaves no side file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guide_marks_use_programme_starts_with_their_time_zone() {
+        let dir = marks_dir("zones");
+        let xml = r#"<tv>
+            <programme channel="plus" start="20261119180000 +0200" stop="20261119190000 +0200"><episode-num system="onscreen">S1 E2</episode-num><new/></programme>
+            <programme channel="minus" start="20261119110000 -0500" stop="20261119120000 -0500"><episode-num system="xmltv_ns">0.1.</episode-num><previously-shown/></programme>
+        </tv>"#;
+        let (_, writer) = copy_marks(&dir, "s", xml, &["plus", "minus"]);
+        writer.commit().unwrap();
+        let marks = guide_marks::read(&dir, "s");
+        let utc = xmltv_ms("20261119160000 +0000").unwrap();
+        assert_ne!(utc, xmltv_ms("20261119180000 +0000").unwrap());
+        assert_eq!(marks.of("plus", utc), Some(Mark { episode: Some("S1 E2".into()), new: Some(true), repeat: None }));
+        assert_eq!(marks.of("minus", utc), Some(Mark { episode: Some("S1 E2".into()), new: None, repeat: Some(true) }));
+        assert_eq!(marks.of("plus", xmltv_ms("20261119180000 +0000").unwrap()), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -226,6 +226,7 @@ pub fn audio_prints(pcm: &[f32]) -> Vec<u32> {
 }
 
 mod guides;
+pub mod guide_marks;
 mod meta;
 
 use link::{Link, Status};
