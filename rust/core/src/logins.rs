@@ -1689,6 +1689,13 @@ pub(crate) fn snapshot_local(core: &Core) -> Value {
     table_view(core, false, false)
 }
 
+/// The same local table for a caller that already read the provider logins.
+pub(crate) fn snapshot_local_with(core: &Core, logins: &[(String, String, Vec<String>)]) -> Value {
+    #[cfg(test)]
+    SNAPSHOT_LOCAL_CALLS.with(|n| n.set(n.get() + 1));
+    table_mode_with(core, false, logins)
+}
+
 #[cfg(test)]
 thread_local! { static SNAPSHOT_LOCAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
@@ -1999,6 +2006,12 @@ pub(crate) fn refresh_counts(refresh: bool, count_soon: impl FnOnce()) {
 
 /// `refresh`: ask the provider to count again in the background. Never when only a holder is being looked up.
 fn table_mode(core: &Core, refresh: bool) -> Value {
+    let logins = core.provider.logins();
+    table_mode_with(core, refresh, &logins)
+}
+
+/// The table for provider logins the caller has already read, so a reply need not read and sort them twice.
+fn table_mode_with(core: &Core, refresh: bool, logins: &[(String, String, Vec<String>)]) -> Value {
     let now = Instant::now();
     let own = here(core);
     let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
@@ -2007,27 +2020,25 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
     state.sweep(now);
     state.sweep_reserved(now);
     let new = STARTED.elapsed() < SILENT.max(state.linger(false));
-    let logins: Vec<Value> = core
-        .provider
-        .logins()
-        .into_iter()
+    let logins: Vec<Value> = logins
+        .iter()
         .map(|(login, name, playlists)| {
             let mut ours: Vec<Value> = Vec::new();
-            for r in state.rows.get(&login).into_iter().flatten() {
+            for r in state.rows.get(login).into_iter().flatten() {
                 ours.push(json!({ "device": r.device, "name": crate::device::playback_name(&r.name, &r.device), "kind": r.open.kind, "title": r.open.title, "detail": r.open.detail, "key": r.open.key, "who": r.open.who, "art": r.open.art,
                     "seconds": now.saturating_duration_since(r.since).as_secs(), "heard": now.saturating_duration_since(r.heard).as_secs(),
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
                     "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
             }
-            for (_, o) in own.iter().filter(|(l, _)| *l == login) {
+            for (_, o) in own.iter().filter(|(l, _)| l == login) {
                 // A browser playing through this server isn't a device of the account.
                 let name = if o.kind.watched() && !core.link.in_app() { "A web player".into() } else { core.link.name() };
                 ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "key": o.key, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
-                    "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": o.kind.watched() && own_stoppable(core, &login, &o.key) }));
+                    "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": o.kind.watched() && own_stoppable(core, login, &o.key) }));
             }
-            let (streams, allowed, age) = core.provider.last_count(&login);
-            let (just_ended, lately) = (state.just_ended(&login, now), state.lately(&login, now));
-            let reserved: Vec<Value> = state.reserved.get(&login).map_or_else(Vec::new, |rs| rs.iter()
+            let (streams, allowed, age) = core.provider.last_count(login);
+            let (just_ended, lately) = (state.just_ended(login, now), state.lately(login, now));
+            let reserved: Vec<Value> = state.reserved.get(login).map_or_else(Vec::new, |rs| rs.iter()
                 .map(|r| json!({ "device": r.device, "id": r.id, "key": r.key })).collect());
             json!({
                 "playlists": playlists, "name": name, "ours": ours, "allowed": allowed, "streams": streams, "asked": age,

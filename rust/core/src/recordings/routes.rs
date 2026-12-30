@@ -540,14 +540,15 @@ fn logins_view(core: &Core, now: i64) -> Value {
     let (jobs, _) = planned_jobs(&rec, now);
     let leases = leases_of(&rec);
     let done = done_set(&rec);
-    let table = crate::logins::snapshot_local(core);
-    let rows = table["logins"].as_array().cloned().unwrap_or_default();
+    let logins = core.provider.logins();
+    let table = crate::logins::snapshot_local_with(core, &logins);
+    let rows = table["logins"].as_array();
     let mut out = Vec::new();
     let me = me_of(core);
-    for (key, name, uids) in core.provider.logins() {
-        let row = rows.iter().find(|r| {
+    for (key, name, uids) in logins {
+        let row = rows.and_then(|rows| rows.iter().find(|r| {
             r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|p| uids.iter().any(|u| u == p))))
-        });
+        }));
         let due: Vec<Value> = {
             let mut list: Vec<&Job> = jobs
                 .values()
@@ -562,9 +563,9 @@ fn logins_view(core: &Core, now: i64) -> Value {
                 .collect()
         };
         let uses: Vec<Value> = row
-            .and_then(|r| r["ours"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
+            .and_then(|r| r["ours"].as_array())
+            .into_iter()
+            .flatten()
             .map(|r| {
                 let device = r["device"].as_str().unwrap_or("").to_string();
                 let job = due.iter().find(|d| d["device"].as_str() == Some(device.as_str())).map(|d| d["job"].clone()).unwrap_or(Value::Null);
@@ -1598,6 +1599,25 @@ mod tests {
         for bad in ["provider.example", "user:pass", "bob", "secret-pw", "stream-secret"] {
             assert!(!text.contains(bad), "{bad} leaked in {text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A logins reply reads the provider's playlists once, not once for its table and once for its rows.
+    #[test]
+    fn a_logins_view_reads_the_provider_logins_once() {
+        let dir = temp("logins-once");
+        let now = crate::link::now_ms();
+        let t0 = now + 3_600_000;
+        let playlists = json!({
+            "p1": { "kind": "XTREAM", "url": "http://127.0.0.1:9", "username": "u", "password": "p", "name": "Home TV", "enabled": true }
+        });
+        let shared = vec![json!(["rec", "job|j1", job("j1", "Show", t0, t0 + 3_600_000, "p1", "s1")])];
+        let core = core_at(&dir, true, shared, Some(playlists));
+        crate::provider::reset_login_reads();
+        let (code, v) = call(&core, &["logins"], &Query::new(), None);
+        assert_eq!(code, 200);
+        assert_eq!(v["logins"].as_array().map(Vec::len), Some(1), "the login row is still listed");
+        assert_eq!(crate::provider::login_reads(), 1, "the logins reply read the provider's playlists more than once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
