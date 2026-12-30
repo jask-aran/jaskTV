@@ -2199,7 +2199,7 @@ impl Link {
             w.own = before.and_then(|b| b.own);
         }
         synced.pending.insert(at, w);
-        if coll == "pl" { self.wake_data(); }
+        if matches!(coll, "pl" | "st") { self.wake_data(); }
     }
 
     fn stamp_of(&self, w: &Unsent) -> String { self.time.at(w.at, &w.after) }
@@ -2243,7 +2243,7 @@ impl Link {
                 w.seed = false;
             }
             Self::apply_local(synced, &at.0, &at.1, &w.value);
-            playlists |= at.0 == "pl";
+            playlists |= matches!(at.0.as_str(), "pl" | "st");
         }
         synced.pending = pending;
         if playlists { self.wake_data(); }
@@ -3126,7 +3126,7 @@ impl Link {
             }
             return;
         }
-        let playlists = r.coll == "pl";
+        let settings = matches!(r.coll.as_str(), "pl" | "st");
         let map = match r.coll.as_str() {
             "pl" => &mut synced.playlists,
             "st" => &mut synced.settings,
@@ -3145,7 +3145,7 @@ impl Link {
                 map.remove(&r.key);
             }
         }
-        if playlists {
+        if settings {
             if let Some(link) = link { link.wake_data(); }
         }
     }

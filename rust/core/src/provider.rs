@@ -1596,6 +1596,8 @@ impl Provider {
         let _wait = self.vod_wait.lock().unwrap_or_else(|e| e.into_inner());
         self.vod_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.vod_cv.notify_all();
+        drop(_wait);
+        self.link.wake_data();
     }
 
     /// Waits up to `timeout` for the VOD lists to move past `seen`, returning the version now. One wait, not a check every half second.

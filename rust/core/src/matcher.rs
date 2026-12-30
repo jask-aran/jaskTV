@@ -50,6 +50,8 @@ pub struct Matcher {
     state: Mutex<Value>,
     /// The last counts, and what the database stood at then.
     counted: Mutex<Option<((i64, i64), MatchResults, MatchResults)>>,
+    #[cfg(test)]
+    deferral_checks: std::sync::atomic::AtomicUsize,
 }
 
 struct Title {
@@ -133,6 +135,8 @@ impl Matcher {
             gate: Mutex::new((now, now)),
             state: Mutex::new(json!({})),
             counted: Mutex::new(None),
+            #[cfg(test)]
+            deferral_checks: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -260,6 +264,37 @@ impl Matcher {
             || (at.key.is_none() && self.tmdb_key().is_some())
     }
 
+    /// Rests out the startup deferral, waking for a sign-in, a playlist write or new VOD lists.
+    fn rest_out_deferral(&self, span: Duration) {
+        let epoch = self.link.sign_in_epoch();
+        let started = Instant::now();
+        let mut looked = String::new();
+        loop {
+            let seen = self.link.data_epoch();
+            if crate::link::deferral_over(
+                epoch,
+                self.link.sign_in_epoch(),
+                started.elapsed(),
+                span,
+            ) {
+                return;
+            }
+            #[cfg(test)]
+            self.deferral_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A first playlist, added with nobody signed in, is as new as an account's: nothing of it is known yet.
+            let stamp = self.provider_stamp();
+            if self.link.in_app() && looked != stamp && self.tmdb_key().is_some() {
+                looked = stamp;
+                if self.a_new_playlist() { return; }
+            }
+            let left = span.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            self.link.wait_data_change(seen, left);
+        }
+    }
+
     /// Runs for the life of core: after each provider refresh (and every half hour), matches what's new.
     pub fn run(self: Arc<Self>) {
         // On embedded Android the first pass (parsing both provider lists and asking
@@ -275,23 +310,7 @@ impl Matcher {
         } else {
             Duration::from_secs(60)
         };
-        let epoch = self.link.sign_in_epoch();
-        let started = Instant::now();
-        let mut looked = String::new();
-        while !crate::link::deferral_over(
-            epoch,
-            self.link.sign_in_epoch(),
-            started.elapsed(),
-            span,
-        ) {
-            std::thread::sleep(Duration::from_secs(2));
-            // A first playlist, added with nobody signed in, is as new as an account's: nothing of it is known yet.
-            let stamp = self.provider_stamp();
-            if self.link.in_app() && looked != stamp && self.tmdb_key().is_some() {
-                looked = stamp;
-                if self.a_new_playlist() { break; }
-            }
-        }
+        self.rest_out_deferral(span);
         let mut copied_at: Option<Instant> = None;
         loop {
             // First what devices on the home network matched already (a TV or phone that's been matching for days),
@@ -1336,6 +1355,32 @@ mod tests {
         assert!(m.a_new_playlist());
         m.may_match.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!m.a_new_playlist(), "another device does the account's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_matcher_deferral_rests_until_a_sign_in_moves_the_epoch() {
+        let dir = std::env::temp_dir().join(format!("jasktv-matcher-deferral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        let m = Matcher::new(dir.join("core.db"), link.clone(), provider, false).unwrap();
+        let at = Instant::now();
+        m.rest_out_deferral(Duration::from_millis(900));
+        assert!(at.elapsed() >= Duration::from_millis(850), "the matcher deferral ended early");
+        assert_eq!(m.deferral_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet matcher deferral checked again");
+        let other = link.clone();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.sign_in_moved_for_test();
+        });
+        let at = Instant::now();
+        m.rest_out_deferral(Duration::from_secs(5));
+        let took = at.elapsed();
+        mover.join().unwrap();
+        assert!(took < Duration::from_secs(2), "a sign-in took {took:?} to wake the matcher deferral");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

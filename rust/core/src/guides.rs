@@ -46,6 +46,8 @@ pub struct Guides {
     dir: PathBuf,
     /// Live TV is open: see `want`.
     wanted: AtomicBool,
+    #[cfg(test)]
+    deferral_checks: std::sync::atomic::AtomicUsize,
 }
 
 fn now_ms() -> i64 {
@@ -115,6 +117,8 @@ impl Guides {
             provider,
             dir,
             wanted: AtomicBool::new(false),
+            #[cfg(test)]
+            deferral_checks: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -176,6 +180,7 @@ impl Guides {
     /// `DeferredJob::Guides`. An app used for less than that at a time kept its old one until every programme was over.
     pub fn want(&self) {
         self.wanted.store(true, Ordering::Release);
+        self.link.wake_data();
     }
 
     pub fn run(self: Arc<Self>) {
@@ -192,26 +197,8 @@ impl Guides {
         } else {
             Duration::from_secs(120)
         };
-        let epoch = self.link.sign_in_epoch();
-        let started = std::time::Instant::now();
         let mut failed = false; // the pass after the wait tries again
-        while !crate::link::deferral_over(
-            epoch,
-            self.link.sign_in_epoch(),
-            started.elapsed(),
-            span,
-        ) {
-            std::thread::sleep(Duration::from_secs(2));
-            // Building one is heavy and waits its turn; a copy is one download, and none at all when it's no newer.
-            if self.wanted.swap(false, Ordering::AcqRel) && !failed && !self.matcher.may_match.load(Ordering::SeqCst) {
-                for source in self.provider.sources() {
-                    if let Err(e) = self.follow(&source) {
-                        eprintln!("guides: {e}");
-                        failed = true;
-                    }
-                }
-            }
-        }
+        self.rest_out_deferral(span, &mut failed);
         let mut built: HashMap<String, i64> = HashMap::new();
         loop {
             let building = self.matcher.may_match.load(Ordering::SeqCst);
@@ -251,6 +238,39 @@ impl Guides {
                 }
             }
             std::thread::sleep(Duration::from_secs(10 * 60));
+        }
+    }
+
+    /// Rests out the startup deferral, waking for a sign-in, a playlist write or Live TV asking (`want`).
+    fn rest_out_deferral(&self, span: Duration, failed: &mut bool) {
+        let epoch = self.link.sign_in_epoch();
+        let started = std::time::Instant::now();
+        loop {
+            let seen = self.link.data_epoch();
+            if crate::link::deferral_over(
+                epoch,
+                self.link.sign_in_epoch(),
+                started.elapsed(),
+                span,
+            ) {
+                return;
+            }
+            #[cfg(test)]
+            self.deferral_checks.fetch_add(1, Ordering::Relaxed);
+            // Building one is heavy and waits its turn; a copy is one download, and none at all when it's no newer.
+            if self.wanted.swap(false, Ordering::AcqRel) && !*failed && !self.matcher.may_match.load(Ordering::SeqCst) {
+                for source in self.provider.sources() {
+                    if let Err(e) = self.follow(&source) {
+                        eprintln!("guides: {e}");
+                        *failed = true;
+                    }
+                }
+            }
+            let left = span.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            self.link.wait_data_change(seen, left);
         }
     }
 
@@ -942,6 +962,32 @@ mod tests {
         let mut marks = guide_marks::Writer::new(dir, source);
         copy_programmes(&path, &keep, 0, i64::MAX, &mut out, false, &mut marks).unwrap();
         (String::from_utf8(out.into_inner()).unwrap(), marks)
+    }
+
+    #[test]
+    fn the_guide_deferral_rests_until_a_sign_in_moves_the_epoch() {
+        let dir = marks_dir("deferral");
+        let link = crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), true);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let g = super::Guides::new(link.clone(), matcher, provider, dir.join("guides"));
+        let mut failed = false;
+        let at = std::time::Instant::now();
+        g.rest_out_deferral(std::time::Duration::from_millis(900), &mut failed);
+        assert!(at.elapsed() >= std::time::Duration::from_millis(850), "the guide deferral ended early");
+        assert_eq!(g.deferral_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet guide deferral checked again");
+        let other = link.clone();
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.sign_in_moved_for_test();
+        });
+        let at = std::time::Instant::now();
+        g.rest_out_deferral(std::time::Duration::from_secs(5), &mut failed);
+        let took = at.elapsed();
+        mover.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(2), "a sign-in took {took:?} to wake the guide deferral");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
