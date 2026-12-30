@@ -113,6 +113,10 @@ pub(crate) trait Store: Send + Sync {
     fn target(&self, _key: &str) -> Option<Target> {
         None
     }
+    /// Resolve many keys in one pass so a cached provider list is parsed once, not once per position.
+    fn resolve_all(&self, keys: &[String]) -> BTreeMap<String, Target> {
+        keys.iter().filter_map(|k| self.target(k).map(|t| (k.clone(), t))).collect()
+    }
     /// Put confirmed removals back as unfinished positions, never older than a later local watch.
     fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String>;
 }
@@ -287,6 +291,12 @@ impl Store for LinkStore {
         resolve_media(self.core.as_deref()?, key, &self.base)
     }
 
+    fn resolve_all(&self, keys: &[String]) -> BTreeMap<String, Target> {
+        let Some(core) = self.core.as_deref() else { return BTreeMap::new(); };
+        let mut cache = MediaCache::default();
+        keys.iter().filter_map(|k| cache.resolve(core, k, &self.base).map(|t| (k.clone(), t))).collect()
+    }
+
     fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String> {
         let batch: Vec<(String, Value)> = plays.iter().filter_map(|play| {
             let full = format!("{profile}|{}", wp_key(play));
@@ -325,6 +335,16 @@ fn parse_play(part: &str, at_ms: i64) -> Option<Play> {
         _ => return None,
     };
     (play.tmdb > 0 && play.at_ms >= 0).then_some(play)
+}
+
+/// Whether a position key falls through to [Store::target] rather than naming its TMDB id inline.
+fn needs_resolve(key: &str) -> bool {
+    let parts: Vec<&str> = key.split('|').collect();
+    let inline = parts.iter().any(|p| {
+        let p = p.strip_prefix("add|").or_else(|| p.strip_prefix("tor|")).map_or(*p, |rest| rest);
+        (p.starts_with("movie:") || p.starts_with("show:")) && parse_play(p, 0).is_some()
+    });
+    !inline && (key.starts_with("own:") || matches!(parts.as_slice(), ["movie", _, _] | ["ep", _, _]))
 }
 
 fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -> Option<Play> {
@@ -372,8 +392,14 @@ fn local_plays(store: &dyn Store, profile: &str, state: &State) -> Vec<Play> {
     let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
     let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
-    let resolve = |key: &str| store.target(key);
-    for (key, value) in store.wp_for(profile) {
+    let positions = store.wp_for(profile);
+    // Resolve every position that needs the catalogue in one pass, so each cached provider list is parsed once.
+    let needs: Vec<String> = positions.iter().filter_map(|(key, value)| {
+        (finished(value) && value["t"].as_i64().is_some_and(|t| t >= 0) && needs_resolve(key)).then(|| key.clone())
+    }).collect();
+    let resolved = store.resolve_all(&needs);
+    let resolve = |key: &str| resolved.get(key).copied();
+    for (key, value) in positions {
         let Some(play) = wp_play(&key, &value, &resolve) else { continue };
         let hidden = removed.contains(play.identity().as_str())
             || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
@@ -404,7 +430,34 @@ fn target_of_cached_file(f: &Value, id: &str) -> Option<Target> {
     Some((show, tmdb, if show { season } else { None }, if show { episode } else { None }))
 }
 
+/// Every provider episode id in a cached `get_series_info` answer, with its season and episode number.
+fn episodes_in_answer(answer: &Value) -> BTreeMap<String, (i32, i32)> {
+    let mut out = BTreeMap::new();
+    let seasons: Vec<(i32, &Value)> = match &answer["episodes"] {
+        Value::Object(m) => m.iter().map(|(k, v)| (k.parse::<i32>().unwrap_or(0), v)).collect(),
+        Value::Array(a) => a.iter().enumerate().map(|(i, v)| (i as i32 + 1, v)).collect(),
+        _ => return out,
+    };
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+    for (season, list) in seasons {
+        for e in list.as_array().into_iter().flatten() {
+            let id = match &e["id"] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            let s = e["season"].as_i64().filter(|n| *n > 0).or_else(|| number(&e["season"]).filter(|n| *n > 0)).unwrap_or(i64::from(season));
+            let Some(n) = number(&e["episode_num"]) else { continue };
+            if let (Ok(s), Ok(n)) = (i32::try_from(s), i32::try_from(n)) {
+                out.entry(id).or_insert((s, n));
+            }
+        }
+    }
+    out
+}
+
 /// The season and episode number of provider episode [id] in a cached `get_series_info` answer.
+#[cfg(test)]
 fn episode_in_answer(answer: &Value, id: &str) -> Option<(i32, i32)> {
     let seasons: Vec<(i32, &Value)> = match &answer["episodes"] {
         Value::Object(m) => m.iter().map(|(k, v)| (k.parse::<i32>().unwrap_or(0), v)).collect(),
@@ -469,72 +522,137 @@ fn reset_list_bytes_read() { LIST_BYTES_READ.with(|c| c.set(0)); }
 #[cfg(test)]
 fn list_bytes_read() -> usize { LIST_BYTES_READ.with(|c| c.get()) }
 
-/// A film's TMDB id from the provider's cached `get_vod_streams` list, for when the matcher has no row yet.
-fn vod_tmdb(core: &Core, source: &str, stream: &str) -> Option<i64> {
-    let file = core.provider.cached_file(source, crate::provider::ACTIONS[3])?;
+/// A cached provider list's map from stream/series id to positive TMDB id, and a stamp that changes when the file
+/// does, so one sync pass parses each list once and reads each series side file once.
+#[derive(Default)]
+struct MediaCache {
+    vod: BTreeMap<String, (Option<(u64, u64)>, BTreeMap<String, i64>)>,
+    series: BTreeMap<String, (Option<(u64, u64)>, BTreeMap<String, i64>)>,
+    episodes: BTreeMap<(String, String), BTreeMap<String, (i32, i32)>>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((meta.len(), mtime))
+}
+
+fn open_counted(path: &std::path::Path) -> Option<Box<dyn std::io::Read>> {
+    let file = std::fs::File::open(path).ok()?;
     #[cfg(test)]
-    let reader = CountedList(std::fs::File::open(file).ok()?);
+    {
+        Some(Box::new(CountedList(file)))
+    }
     #[cfg(not(test))]
-    let reader = std::fs::File::open(file).ok()?;
-    let hint = jasktv_engine::xtream::lookup_vod_tmdb(reader, stream).ok()?;
-    positive_tmdb(hint)
+    {
+        Some(Box::new(file))
+    }
+}
+
+fn list_map(path: &std::path::Path, series_list: bool) -> BTreeMap<String, i64> {
+    let Some(reader) = open_counted(path) else { return BTreeMap::new(); };
+    if series_list {
+        match jasktv_engine::xtream::series_rows(reader) {
+            Ok(rows) => rows.into_iter().filter_map(|r| Some((r.series_id, positive_tmdb(r.tmdb_id)?))).collect(),
+            Err(_) => BTreeMap::new(),
+        }
+    } else {
+        match jasktv_engine::xtream::vod_rows(reader) {
+            Ok(rows) => rows.into_iter().filter_map(|r| Some((r.stream_id, positive_tmdb(r.tmdb_id)?))).collect(),
+            Err(_) => BTreeMap::new(),
+        }
+    }
+}
+
+impl MediaCache {
+    fn vod_tmdb(&mut self, core: &Core, source: &str, stream: &str) -> Option<i64> {
+        let file = core.provider.cached_file(source, crate::provider::ACTIONS[3])?;
+        let stamp = file_stamp(&file);
+        let entry = self.vod.entry(source.to_string()).or_insert_with(|| (stamp, list_map(&file, false)));
+        if entry.0 != stamp {
+            *entry = (stamp, list_map(&file, false));
+        }
+        entry.1.get(stream).copied()
+    }
+
+    fn series_tmdb(&mut self, core: &Core, source: &str, series: &str) -> Option<i64> {
+        let file = core.provider.cached_file(source, crate::provider::ACTIONS[1])?;
+        let stamp = file_stamp(&file);
+        let entry = self.series.entry(source.to_string()).or_insert_with(|| (stamp, list_map(&file, true)));
+        if entry.0 != stamp {
+            *entry = (stamp, list_map(&file, true));
+        }
+        entry.1.get(series).copied()
+    }
+
+    fn episodes_in(&mut self, source: &str, series: &str, base: &std::path::Path) -> Option<&BTreeMap<String, (i32, i32)>> {
+        let key = (source.to_string(), series.to_string());
+        if !self.episodes.contains_key(&key) {
+            let mut map = BTreeMap::new();
+            if let Some(cached) = side_file(source, series, base) {
+                if let Some(answer) = std::fs::read(&cached).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                    map = episodes_in_answer(&answer);
+                }
+            }
+            self.episodes.insert(key.clone(), map);
+        }
+        self.episodes.get(&key)
+    }
+
+    /// Resolve a finished position key the services can't read directly: an owned file or a playlist copy.
+    fn resolve(&mut self, core: &Core, key: &str, base: &std::path::Path) -> Option<Target> {
+        if let Some(id) = key.strip_prefix("own:") {
+            if let Some(media) = core.media.as_ref() {
+                let files = media.list_full();
+                if let Some(f) = files.iter().find(|f| f.id == id) {
+                    return target_of_file(f);
+                }
+            }
+            let dir = base.join("cache").join("api");
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !(name.ends_with(".json") && ["jellyfin-", "emby-", "silo-", "plex-"].iter().any(|p| name.starts_with(*p))) {
+                    continue;
+                }
+                let Some(saved) = std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+                for f in saved["files"].as_array().into_iter().flatten() {
+                    if let Some(target) = target_of_cached_file(f, id) {
+                        return Some(target);
+                    }
+                }
+            }
+            return None;
+        }
+        let parts: Vec<&str> = key.split('|').collect();
+        match parts.as_slice() {
+            ["movie", uid, stream] => {
+                let source = playlist_source(core, *uid)?;
+                let matched = core.matcher.with_db(|db| {
+                    db.query_row(
+                        "SELECT tmdbId FROM movie_identity_matches WHERE source = ? AND streamId = ? AND tmdbId IS NOT NULL AND confidence >= 0.95",
+                        [source.as_str(), *stream],
+                        |r| r.get::<_, i64>(0),
+                    ).ok()
+                }).filter(|tmdb| *tmdb > 0);
+                let tmdb = matched.or_else(|| self.vod_tmdb(core, &source, *stream))?;
+                (tmdb > 0).then_some((false, tmdb, None, None))
+            }
+            ["ep", uid, rest] => {
+                let (series, episode_id) = rest.split_once('/')?;
+                let source = playlist_source(core, *uid)?;
+                let episodes = self.episodes_in(&source, series, base)?;
+                let (season, episode) = *episodes.get(episode_id)?;
+                let tmdb = self.series_tmdb(core, &source, series)?;
+                (tmdb > 0).then_some((true, tmdb, Some(season), Some(episode)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Resolve a finished position key the services can't read directly: an owned file or a playlist copy.
 fn resolve_media(core: &Core, key: &str, base: &std::path::Path) -> Option<Target> {
-    if let Some(id) = key.strip_prefix("own:") {
-        if let Some(media) = core.media.as_ref() {
-            let files = media.list_full();
-            if let Some(f) = files.iter().find(|f| f.id == id) {
-                return target_of_file(f);
-            }
-        }
-        let dir = base.join("cache").join("api");
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.ends_with(".json") && ["jellyfin-", "emby-", "silo-", "plex-"].iter().any(|p| name.starts_with(*p))) {
-                continue;
-            }
-            let Some(saved) = std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-            for f in saved["files"].as_array().into_iter().flatten() {
-                if let Some(target) = target_of_cached_file(f, id) {
-                    return Some(target);
-                }
-            }
-        }
-        return None;
-    }
-    let parts: Vec<&str> = key.split('|').collect();
-    match parts.as_slice() {
-        ["movie", uid, stream] => {
-            let source = playlist_source(core, *uid)?;
-            let matched = core.matcher.with_db(|db| {
-                db.query_row(
-                    "SELECT tmdbId FROM movie_identity_matches WHERE source = ? AND streamId = ? AND tmdbId IS NOT NULL AND confidence >= 0.95",
-                    [source.as_str(), *stream],
-                    |r| r.get::<_, i64>(0),
-                ).ok()
-            }).filter(|tmdb| *tmdb > 0);
-            let tmdb = matched.or_else(|| vod_tmdb(core, &source, *stream))?;
-            (tmdb > 0).then_some((false, tmdb, None, None))
-        }
-        ["ep", uid, rest] => {
-            let (series, episode_id) = rest.split_once('/')?;
-            let source = playlist_source(core, *uid)?;
-            let cached = side_file(&source, series, base)?;
-            let answer: Value = serde_json::from_slice(&std::fs::read(cached).ok()?).ok()?;
-            let (season, episode) = episode_in_answer(&answer, episode_id)?;
-            let file = core.provider.cached_file(&source, crate::provider::ACTIONS[1])?;
-            #[cfg(test)]
-            let reader = CountedList(std::fs::File::open(file).ok()?);
-            #[cfg(not(test))]
-            let reader = std::fs::File::open(file).ok()?;
-            let hint = jasktv_engine::xtream::lookup_series_tmdb(reader, series).ok()?;
-            let tmdb = positive_tmdb(hint)?;
-            (tmdb > 0).then_some((true, tmdb, Some(season), Some(episode)))
-        }
-        _ => None,
-    }
+    MediaCache::default().resolve(core, key, base)
 }
 
 /// The API's cached provider series answer, if it is there.
@@ -2317,6 +2435,8 @@ mod tests {
             vod.push(json!({ "stream_id": 10_000 + i, "name": format!("Unrelated Film {i}"), "tmdb_id": format!("{}", 800_000 + i) }));
             series_rows.push(json!({ "series_id": format!("{}", 20_000 + i), "name": format!("Unrelated Show {i}"), "tmdb_id": format!("{}", 900_000 + i) }));
         }
+        vod.push(json!({ "stream_id": 12401, "name": "Later Hint Film", "tmdb_id": "551" }));
+        series_rows.push(json!({ "series_id": "8801", "name": "Later Show", "tmdb_id": "778" }));
         let vod_text = serde_json::to_vec(&vod).unwrap();
         let series_text = serde_json::to_vec(&series_rows).unwrap();
         let list_bytes = vod_text.len() + series_text.len();
@@ -2325,6 +2445,9 @@ mod tests {
         std::fs::write(src_dir.join("get_series.json"), &series_text).unwrap();
         std::fs::write(base.join("cache/api/series").join(format!("{}-88.json", &source[..16])), json!({
             "episodes": { "1": [ { "id": "7", "episode_num": "2" } ] }
+        }).to_string()).unwrap();
+        std::fs::write(base.join("cache/api/series").join(format!("{}-8801.json", &source[..16])), json!({
+            "episodes": { "1": [ { "id": "7", "episode_num": "3" } ] }
         }).to_string()).unwrap();
         matcher.with_db(|db| {
             db.execute(
@@ -2344,7 +2467,9 @@ mod tests {
         for (key, value) in [
             (format!("main|movie|{uid}|123"), json!({ "p": 100, "d": 100, "t": 500 })),
             (format!("main|movie|{uid}|124"), json!({ "p": 100, "d": 100, "t": 600 })),
+            (format!("main|movie|{uid}|12401"), json!({ "p": 100, "d": 100, "t": 610 })),
             (format!("main|ep|{uid}|88/7"), json!({ "p": 100, "d": 100, "t": 700 })),
+            (format!("main|ep|{uid}|8801/7"), json!({ "p": 100, "d": 100, "t": 710 })),
             ("main|own:jf-1".into(), json!({ "p": 100, "d": 100, "t": 800 })),
             ("main|own:f1".into(), json!({ "p": 100, "d": 100, "t": 900 })),
         ] {
@@ -2355,12 +2480,16 @@ mod tests {
         sync_job(&store, Service::Trakt, "main", &svc).unwrap();
         let read = list_bytes_read();
         sync_job(&store, Service::Trakt, "main", &svc).unwrap();
-        assert!(read > 0 && read < list_bytes / 2, "resolving two provider hints read {read} of {list_bytes} bytes in cached lists");
+        let read_again = list_bytes_read() - read;
+        assert_eq!(read, list_bytes, "each cached list is parsed once per sync pass, not once per position: read {read} of {list_bytes}");
+        assert_eq!(read_again, 0, "the second sync has the sent marks and reads no cached list");
         let pushes = svc.pushes.lock().unwrap();
         assert_eq!(pushes.len(), 1, "resolved plays are pushed once, not again on the second sync");
         assert!(pushes[0].contains(&film(42, 500)), "matcher DB row resolves the playlist film");
         assert!(pushes[0].contains(&film(550, 600)), "cached provider VOD row resolves without a matcher row or key");
+        assert!(pushes[0].contains(&film(551, 610)), "a later cached provider VOD row resolves from the same map");
         assert!(pushes[0].contains(&Play { tmdb: 777, show: true, season: Some(1), episode: Some(2), at_ms: 700 }), "series hint resolves without canonical_shows");
+        assert!(pushes[0].contains(&Play { tmdb: 778, show: true, season: Some(1), episode: Some(3), at_ms: 710 }), "later series hint resolves from the same map");
         assert!(pushes[0].contains(&Play { tmdb: 9, show: true, season: Some(1), episode: Some(2), at_ms: 800 }), "cached media-server catalogue resolves own keys");
         assert!(pushes[0].contains(&film(43, 900)), "owned media.json resolves own keys");
         drop(pushes);
