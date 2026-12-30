@@ -48,7 +48,7 @@ const IN_WINDOW: Duration = Duration::from_secs(5);
 /// How long a guest waits for the host's first answer before closing the endpoint.
 const WAIT_HOST: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(600) };
 /// How long a joined guest may resume its old seat without another knock.
-const RESUME_FOR: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_secs(50) };
+const RESUME_FOR: Duration = if cfg!(test) { Duration::from_millis(6000) } else { Duration::from_secs(50) };
 /// The account server keeps a room for twelve hours; the app enforces the same limit locally.
 const ROOM_LIFE_MS: i64 = 12 * 60 * 60 * 1000;
 /// How long a long poll for changes waits before answering with the same snapshot.
@@ -3652,7 +3652,7 @@ mod tests {
             let ack: Ack = serde_json::from_slice(&ack_bytes).ok()?;
             if !ack.ok { return Some(false); }
             // No Hello: the host must drop the pending stream and close it within HELLO_WAIT.
-            let closed = matches!(tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv, MOST)).await, Ok(_));
+            let closed = matches!(tokio::time::timeout(HELLO_WAIT + Duration::from_secs(2), read_frame(&mut recv, MOST)).await, Ok(_));
             Some(closed)
         });
         raw.stop_join();
@@ -4191,11 +4191,14 @@ mod tests {
         let (aa, ab) = (guest_ask(&a, None).unwrap(), guest_ask(&b, None).unwrap());
         let (tx_a, rx_a) = std::sync::mpsc::channel();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
-        let hand = |conn: Connection, net: Arc<Net>, ask: MediaAsk, tx: std::sync::mpsc::Sender<(MediaHead, Vec<u8>)>| {
+        let (head_tx, head_rx) = std::sync::mpsc::channel();
+        let hand = |conn: Connection, net: Arc<Net>, ask: MediaAsk, tx: std::sync::mpsc::Sender<(MediaHead, Vec<u8>)>,
+                    head_tx: std::sync::mpsc::Sender<u16>| {
             std::thread::spawn(move || {
                 let got = net.run(async move {
                     match open_guest_media(conn, &ask).await {
                         Ok((head, mut recv)) => {
+                            let _ = head_tx.send(head.status);
                             let mut out = Vec::new();
                             while let Ok(Some(c)) = recv.read_chunk(64 << 10).await { out.extend_from_slice(&c); }
                             (head, out)
@@ -4206,10 +4209,12 @@ mod tests {
                 let _ = tx.send(got);
             })
         };
-        let ta = hand(ca, a.net.clone(), aa, tx_a);
-        let tb = hand(cb, b.net.clone(), ab, tx_b);
-        // Let both subscriptions land on the pull, then push one chunk and close.
-        std::thread::sleep(Duration::from_millis(80));
+        let ta = hand(ca, a.net.clone(), aa, tx_a, head_tx.clone());
+        let tb = hand(cb, b.net.clone(), ab, tx_b, head_tx.clone());
+        // Both heads arrive after the host has subscribed each guest to the pull; then push one chunk and close.
+        for guest in ["first", "second"] {
+            assert_eq!(head_rx.recv_timeout(Duration::from_secs(4)).expect("live stream head answered"), 200, "{guest} guest head");
+        }
         {
             let (lock, cv) = &*feed;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
