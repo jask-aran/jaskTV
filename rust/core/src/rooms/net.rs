@@ -1784,10 +1784,14 @@ fn rejoin(node: Arc<Node>) {
         if status != GuestStatus::Reconnecting { node.clear_rejoining(); return; }
         if Instant::now() >= deadline { node.give_up_rejoin("Couldn't get back into the room."); return; }
         if let Some((addr, resume)) = direct {
+            // Set before the wake, and checked under the lock the wake takes, so a waiter never sleeps through the dial's end.
+            let done = Arc::new(AtomicBool::new(false));
             let n2 = node.clone();
             let wake = node.clone();
+            let dialed = done.clone();
             let handle = node.net.handle.spawn(async move {
                 guest_dial_with(n2, addr, String::new(), String::new(), Some(resume)).await;
+                dialed.store(true, Ordering::SeqCst);
                 wake.wake_waiters();
             });
             loop {
@@ -1801,7 +1805,7 @@ fn rejoin(node: Arc<Node>) {
                     node.give_up_rejoin("Couldn't get back into the room.");
                     return;
                 }
-                if handle.is_finished() {
+                if done.load(Ordering::SeqCst) || handle.is_finished() {
                     drop(s);
                     let wait = REJOIN_RETRY.min(left);
                     if !wait.is_zero() { std::thread::sleep(wait); }

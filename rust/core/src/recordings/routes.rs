@@ -1461,6 +1461,8 @@ mod tests {
 
     #[test]
     fn a_rule_post_rejects_a_spoofed_actor_and_returns_the_rule_and_planned_jobs_without_urls() {
+        let _one = crate::recordings::run::test_serial();
+        crate::recordings::run::test_drain();
         let dir = temp("rule");
         let core = core_at(&dir, false, vec![], None);
         let now = crate::link::now_ms();
@@ -1490,6 +1492,16 @@ mod tests {
             assert!(!text.contains(bad), "{bad} leaked in {text}");
         }
         assert!(v["rule"].get("stream").is_none() && jobs[0].get("stream").is_none());
+        let keys: Vec<String> = rec_map(&core).into_keys().filter(|k| k.starts_with("rule|") || k.starts_with("job|")).collect();
+        for key in keys {
+            core.link.keep("rec", &key, None);
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while crate::recordings::run::test_running() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!crate::recordings::run::test_running(), "the runner did not rest after its rule was removed");
+        crate::recordings::run::test_drain();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1546,6 +1558,8 @@ mod tests {
 
     #[test]
     fn a_lease_with_a_higher_epoch_is_kept_a_stale_one_is_refused_and_a_tie_uses_the_fleet_order() {
+        let _one = crate::recordings::run::test_serial();
+        crate::recordings::run::test_drain();
         let dir = temp("lease-old");
         let now = crate::link::now_ms();
         let shared = vec![
@@ -1571,6 +1585,7 @@ mod tests {
         assert_eq!(v["lease"]["holder"].as_str(), Some("phone"));
         assert_eq!(v["lease"]["epoch"].as_u64(), Some(1));
         assert!(!v.to_string().contains("Mallory"));
+        crate::recordings::run::test_drain();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
