@@ -125,7 +125,7 @@ fn join_body(s: &State, tv: bool) -> Vec<El> {
     // A remote can't type into an inline field: on a TV, OK opens the TV keyboard for the room code, as every other field does.
     let code = s.pair_code_edit.text.as_str();
     let field: El = if tv {
-        row().key("room-code-input").grow(1.0).shrink().min_w(0.0).h(44.0).items_center().cursor(Cursor::Pointer)
+        row().key("room-code-input").label("Room code").grow(1.0).shrink().min_w(0.0).h(44.0).items_center().cursor(Cursor::Pointer)
             .help("Edit with the on-screen keyboard").tv()
             .on_press(|s: &mut State| s.open_tv_keyboard("room-code-input"))
             .child(label(if code.is_empty() { "ABCD23".to_string() } else { code.to_string() }, 15.0, 600.0,
@@ -806,6 +806,8 @@ mod tests {
         rt.update(|s, tx| { rooms::reset(); rooms::open(s); rooms::show_join(s, tx); });
         settle(&mut rt);
         assert!(has(&rt, "room-code-input"), "the join form has a room code field");
+        let input = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("room-code-input")).expect("the room code field");
+        assert_eq!(input.label.as_deref(), Some("Room code"), "the room code field is named for a screen reader");
         if !on_tv() { return; }
         // OK on the field opens the TV keyboard bound to the room code; its keys edit the code Join sends.
         press_key(&mut rt, "room-code-input");

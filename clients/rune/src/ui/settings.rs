@@ -805,7 +805,7 @@ mod tests {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     #[test]
     fn the_sharing_row_renders_the_effective_choice_and_forces() {
-        for (chosen, forced) in [(true, None), (false, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
+        for (chosen, forced) in [(true, None), (false, None), (true, Some(true)), (false, Some(true)), (true, Some(false)), (false, Some(false))] {
             FORCED_IN_ROW.with(|f| f.set(Some(forced)));
             let app = rune::App::new(rune::AppSpec::without_init("t", (520.0, 420.0), crate::ui::view));
             let prefs = crate::prefs::Prefs { welcomed: true, share: chosen, ..Default::default() };
