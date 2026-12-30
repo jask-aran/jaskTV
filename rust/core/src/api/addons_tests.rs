@@ -629,7 +629,7 @@ fn a_malformed_answer_is_a_failure_that_expires_and_retries() {
 }
 
 #[test]
-fn manifests_are_fetched_together_bounded_by_workers_and_in_order() {
+fn manifests_are_fetched_together_and_in_order() {
     let hit = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let waiter = hit.clone();
     let (slow_base, _) = serve(move |url| {
@@ -661,6 +661,23 @@ fn manifests_are_fetched_together_bounded_by_workers_and_in_order() {
     let took = started.elapsed();
     assert_eq!(listed.iter().map(|(a, _)| a.name.as_str()).collect::<Vec<_>>(), ["Slow", "Fast"]);
     assert!(took < Duration::from_millis(600), "fetched together, not one by one: {took:?}");
+}
+
+#[test]
+fn slow_manifests_are_all_fetched_together_in_one_wait() {
+    let (base, asked) = serve(|url| {
+        std::thread::sleep(Duration::from_millis(250));
+        let id = url.trim_start_matches('/').trim_end_matches("/manifest.json");
+        (200, json!({ "id": id, "name": id, "resources": ["meta"] }).to_string())
+    });
+    let addons = Addons { wait: Duration::from_secs(2), queued: Duration::from_secs(2), ..Default::default() };
+    let list: Vec<Addon> = (0..10).map(|i| Addon::new(&format!("{base}/a{i}/manifest.json"), &format!("A{i}")).unwrap()).collect();
+    let started = Instant::now();
+    let listed = addons.manifests_of(list);
+    let took = started.elapsed();
+    assert_eq!(listed.len(), 10);
+    assert_eq!(asked.lock().unwrap().len(), 10, "each manifest is asked once");
+    assert!(took < Duration::from_millis(600), "ten slow manifests were fetched together, not in waves of four: {took:?}");
 }
 
 #[test]

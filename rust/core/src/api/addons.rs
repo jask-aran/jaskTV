@@ -537,6 +537,21 @@ enum Bounded<T> {
 /// deadline, which the job is given, starts then and not before. What is still blocked afterwards is left behind, and a job
 /// given up before it started is never run.
 fn bounded<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(Instant) -> T + Send + 'static) -> Bounded<T> {
+    bounded_with(|work| workers().lock().unwrap().send(work).is_ok(), queue, run, job)
+}
+
+/// Like [`bounded`], on a thread of its own, so lookups asked together all start at once instead of queueing for one of
+/// the shared pool's workers. A blocked thread is left behind until its own deadline ends it.
+fn bounded_spawn<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(Instant) -> T + Send + 'static) -> Bounded<T> {
+    bounded_with(|work| std::thread::Builder::new().name("addon-quick".into()).spawn(work).is_ok(), queue, run, job)
+}
+
+fn bounded_with<T: Send + 'static>(
+    launch: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> bool,
+    queue: Instant,
+    run: Duration,
+    job: impl FnOnce(Instant) -> T + Send + 'static,
+) -> Bounded<T> {
     enum Msg<T> {
         Began,
         Done(T),
@@ -544,14 +559,14 @@ fn bounded<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(In
     let (tx, rx) = std::sync::mpsc::channel();
     let given_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let off = given_up.clone();
-    let sent = workers().lock().unwrap().send(Box::new(move || {
+    let started = launch(Box::new(move || {
         if off.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let _ = tx.send(Msg::Began);
         let _ = tx.send(Msg::Done(job(Instant::now() + run)));
     }));
-    if sent.is_err() || !matches!(rx.recv_timeout(queue.saturating_duration_since(Instant::now())), Ok(Msg::Began)) {
+    if !started || !matches!(rx.recv_timeout(queue.saturating_duration_since(Instant::now())), Ok(Msg::Began)) {
         given_up.store(true, std::sync::atomic::Ordering::Relaxed);
         return Bounded::Unsent;
     }
@@ -593,10 +608,13 @@ fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String>
 }
 
 /// A manifest or catalog answer, with the short time a page can wait for it, counted from when its request starts. None:
-/// no worker was free, so it wasn't asked.
-fn ask_quick(url: &str, wait: Duration, queued: Duration) -> Option<Result<Option<Value>, String>> {
+/// no worker was free, so it wasn't asked. `wide`: ask on a thread of its own, for a page asking every add-on together.
+fn ask_quick(url: &str, wait: Duration, queued: Duration, wide: bool) -> Option<Result<Option<Value>, String>> {
     let url = url.to_string();
-    match bounded(Instant::now() + queued, wait, move |deadline| quick_answer(&url, deadline)) {
+    let queue = Instant::now() + queued;
+    let job = move |deadline| quick_answer(&url, deadline);
+    let got = if wide { bounded_spawn(queue, wait, job) } else { bounded(queue, wait, job) };
+    match got {
         Bounded::Done(got) => Some(got),
         Bounded::Late => Some(Err("it didn’t answer".into())),
         Bounded::Unsent => None,
@@ -778,6 +796,29 @@ pub(super) fn each_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -
         }
     });
     slots.into_iter().map(|s| s.into_inner().unwrap().expect("each item was run")).collect()
+}
+
+/// Runs every job at once, on a thread of its own, keeping the order of `items`. A page waiting for its add-ons must
+/// not wait in waves: each lookup has its own short deadline, so all of them together cost one.
+pub(super) fn all_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if let [item] = items {
+        return vec![job(item)];
+    }
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let slots = &slots;
+    let job = &job;
+    std::thread::scope(|scope| {
+        for (i, item) in items.iter().enumerate() {
+            scope.spawn(move || {
+                let got = job(item);
+                *slots[i].lock().unwrap() = Some(got);
+            });
+        }
+    });
+    slots.iter().map(|s| s.lock().unwrap().take().expect("each item was run")).collect()
 }
 
 /// What an add-on's answer has that can be played, each with a pick of its own.
@@ -1098,9 +1139,9 @@ pub(super) struct Found {
 
 impl Addons {
     /// The manifest at an address, validated before it is cached: an empty `{}` is a failure for 20 seconds, not ten minutes.
-    fn manifest_answer(&self, url: &str) -> Result<Value, String> {
+    fn manifest_answer(&self, url: &str, wide: bool) -> Result<Value, String> {
         let (wait, queued) = (self.wait, self.queued);
-        cached(&self.manifests, &self.inflight, url, || ask_quick(url, wait, queued).map(|got| got.and_then(|answer| match answer {
+        cached(&self.manifests, &self.inflight, url, || ask_quick(url, wait, queued, wide).map(|got| got.and_then(|answer| match answer {
             None => Ok(Value::Null),
             Some(v) => parse_manifest(&v).map(|_| v),
         })))
@@ -1108,7 +1149,16 @@ impl Addons {
 
     /// What an add-on's manifest says it offers, with names that can't repeat its address. What it says it can do is kept.
     pub(super) fn manifest_json(&self, a: &Addon) -> Result<Manifest, String> {
-        self.manifest_answer(&a.manifest).and_then(|v| parse_manifest(&v)).map(|mut m| {
+        self.manifest_json_with(a, false)
+    }
+
+    /// The same on a thread of its own, for a page asking every add-on at once.
+    fn manifest_json_wide(&self, a: &Addon) -> Result<Manifest, String> {
+        self.manifest_json_with(a, true)
+    }
+
+    fn manifest_json_with(&self, a: &Addon, wide: bool) -> Result<Manifest, String> {
+        self.manifest_answer(&a.manifest, wide).and_then(|v| parse_manifest(&v)).map(|mut m| {
             m.name = safe_name(&m.name, &a.manifest);
             for c in &mut m.catalogs {
                 if echoes_address(&c.name, &a.manifest) {
@@ -1129,10 +1179,19 @@ impl Addons {
         self.resource_at(a, res, kind, id, extra)
     }
 
+    /// The same on a thread of its own, for a page asking every add-on at once.
+    pub(super) fn resource_json_wide(&self, _core: &Core, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
+        self.resource_at_with(a, res, kind, id, extra, true)
+    }
+
     fn resource_at(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
+        self.resource_at_with(a, res, kind, id, extra, false)
+    }
+
+    fn resource_at_with(&self, a: &Addon, res: &str, kind: &str, id: &str, extra: &[(&str, &str)], wide: bool) -> Result<Value, String> {
         let url = resource_url(a, res, kind, id, extra);
         let (wait, queued) = (self.wait, self.queued);
-        cached(&self.resources, &self.inflight, &url, || ask_quick(&url, wait, queued).map(|got| got.and_then(|answer| match answer {
+        cached(&self.resources, &self.inflight, &url, || ask_quick(&url, wait, queued, wide).map(|got| got.and_then(|answer| match answer {
             None => Ok(Value::Null),
             Some(v) => valid_resource(res, &v).map(|_| v),
         })))
@@ -1182,7 +1241,7 @@ impl Addons {
     }
 
     fn manifests_of(&self, addons: Vec<Addon>) -> Vec<(Addon, Manifest)> {
-        let got = each_in_parallel(&addons, |a| self.manifest_json(a));
+        let got = all_in_parallel(&addons, |a| self.manifest_json_wide(a));
         addons.into_iter().zip(got).filter_map(|(a, got)| match got {
             Ok(m) => Some((a, m)),
             Err(why) => {
@@ -1204,7 +1263,7 @@ impl Addons {
             "add" => {
                 let manifest = address(v["address"].as_str().unwrap_or(""))?;
                 // What it says of itself is a sentence already; what went wrong on the way is not.
-                let answer = self.manifest_answer(&manifest).map_err(|e| if e.ends_with('.') { e } else { format!("Couldn’t add that add-on: {e}.") })?;
+                let answer = self.manifest_answer(&manifest, false).map_err(|e| if e.ends_with('.') { e } else { format!("Couldn’t add that add-on: {e}.") })?;
                 let m = parse_manifest(&answer)?;
                 let addon = Addon::new(&manifest, &m.name).ok_or("That address can’t be used.")?;
                 Ok(Edit::Add(Addon { can: Some(Can::of(&m)), ..addon }))
@@ -1304,7 +1363,7 @@ impl Addons {
     fn stream_addons(&self, addons: Vec<Addon>, show: bool, ask: bool) -> Vec<Addon> {
         if ask {
             let unknown: Vec<&Addon> = addons.iter().filter(|a| self.stream_ready(a, show).is_none()).collect();
-            for (a, got) in unknown.iter().zip(each_in_parallel(&unknown, |a| self.manifest_json(a))) {
+            for (a, got) in unknown.iter().zip(all_in_parallel(&unknown, |a| self.manifest_json_wide(a))) {
                 if let Err(why) = got {
                     eprintln!("api: add-on {}: {why}", a.id);
                 }

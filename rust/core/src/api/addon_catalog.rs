@@ -16,7 +16,7 @@
 
 use super::addons::Addons;
 use super::*;
-use super::addons::{each_in_parallel, Addon, Catalog, Manifest, ManifestResource};
+use super::addons::{all_in_parallel, Addon, Catalog, Manifest, ManifestResource};
 use super::ext_titles::{local_id, ExtTitle, ExtTitles};
 use std::io::Read;
 
@@ -336,7 +336,7 @@ impl Addons {
         let setting = row_setting(&core.link);
         let all: Vec<(Addon, String, String, Manifest)> = self.manifests(core).into_iter()
             .map(|(a, m)| { let (id, name) = (a.id.clone(), a.name.clone()); (a, id, name, m) }).collect();
-        self.rows_from(all, &setting, show, titles, |a, res, kind, id, extra| self.resource_json(core, a, res, kind, id, extra))
+        self.rows_from(all, &setting, show, titles, |a, res, kind, id, extra| self.resource_json_wide(core, a, res, kind, id, extra))
     }
 
     fn rows_from<T: Sync>(
@@ -370,7 +370,7 @@ impl Addons {
         if jobs.is_empty() {
             return Vec::new();
         }
-        let answers: Vec<Result<Value, String>> = each_in_parallel(&jobs, |job| {
+        let answers: Vec<Result<Value, String>> = all_in_parallel(&jobs, |job| {
             let (item, _, _, catalog_id, _) = *job;
             ask(item, "catalog", kind, catalog_id, &[])
         });
@@ -466,7 +466,7 @@ impl Addons {
     /// the catalog preview or import stored. Nothing is asked for an id not in the registry, and TMDB is never asked.
     pub(super) fn load_title(&self, core: &Core, titles: &ExtTitles, show: bool, local: i64) -> Option<ExtTitle> {
         let all = self.manifests(core);
-        self.load_title_from(titles, show, local, &all, |a, kind, id| self.resource_json(core, a, "meta", kind, id, &[]), |show, imdb| cinemeta_saved(show, imdb))
+        self.load_title_from(titles, show, local, &all, |a, kind, id| self.resource_json_wide(core, a, "meta", kind, id, &[]), |show, imdb| cinemeta_saved(show, imdb))
     }
 
     fn load_title_from<T: Sync>(
@@ -483,7 +483,7 @@ impl Addons {
         let jobs: Vec<&T> = all.iter().filter(|entry| declares_meta(&entry.1, kind, &known.item)).map(|entry| &entry.0).collect();
         if !jobs.is_empty() {
             let wanted = known.item.as_str();
-            let answers: Vec<Result<Value, String>> = each_in_parallel(&jobs, |item| {
+            let answers: Vec<Result<Value, String>> = all_in_parallel(&jobs, |item| {
                 let item = *item;
                 ask(item, kind, wanted)
             });
@@ -1164,9 +1164,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_and_title_meta_ask_at_most_four_addons_at_once() {
+    fn catalog_rows_and_title_meta_ask_every_addon_together_in_one_wait() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let d = dir("bounded-asks");
+        let d = dir("all-at-once");
         let titles = ExtTitles::at(&d);
         let addons = Addons::default();
         let all: Vec<(String, String, String, Manifest)> = (0..10).map(|i| {
@@ -1174,35 +1174,36 @@ mod tests {
             (id.clone(), id.clone(), format!("Addon {i}"),
                 manifest(vec![catalog("movie", "top", "Top")], vec![ManifestResource::Short("catalog".into()), ManifestResource::Short("meta".into())], &["movie"], &[]))
         }).collect();
-        let active = AtomicUsize::new(0);
-        let most = AtomicUsize::new(0);
         let calls = AtomicUsize::new(0);
+        let slow = Duration::from_millis(300);
         let ask = |who: &String, res: &str, kind: &str, id: &str, _extra: &[(&str, &str)]| -> Result<Value, String> {
             calls.fetch_add(1, Ordering::Relaxed);
-            let now = active.fetch_add(1, Ordering::Relaxed) + 1;
-            most.fetch_max(now, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
-            active.fetch_sub(1, Ordering::Relaxed);
+            // Slow add-ons all wait out their 4 s quick-lookup deadline in real life; the first one answers at once.
+            if who != "a0" {
+                std::thread::sleep(slow);
+            }
             if res == "catalog" {
                 Ok(json!({ "metas": [meta(&format!("tt{who}"), kind, who)] }))
             } else {
                 Ok(json!({ "meta": meta(id, kind, "Loaded") }))
             }
         };
+        let started = Instant::now();
         let rows = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let took = started.elapsed();
         assert_eq!(rows.len(), 10, "every shelf is kept");
         assert_eq!(calls.load(Ordering::Relaxed), 10, "each catalog is asked once");
-        let seen = most.load(Ordering::Relaxed);
-        assert!(seen >= 2 && seen <= 4, "catalog asks run in parallel, at most four at once: {seen}");
+        assert!(took < Duration::from_millis(600), "ten slow catalogs cost one wait, not waves of four: {took:?}");
 
         let local = titles.put(false, "ttcustom", json!({ "id": "ttcustom", "type": "movie", "name": "Known" })).unwrap();
-        for n in [&active, &most, &calls] { n.store(0, Ordering::Relaxed); }
+        calls.store(0, Ordering::Relaxed);
         let named: Vec<(String, Manifest)> = all.iter().map(|x| (x.0.clone(), x.3.clone())).collect();
+        let started = Instant::now();
         let loaded = addons.load_title_from(&titles, false, local, &named, |who, kind, id| ask(who, "meta", kind, id, &[]), |_, _| None).expect("title loaded from add-ons");
-        assert_eq!(loaded.meta["name"].as_str(), Some("Loaded"));
+        let took = started.elapsed();
+        assert_eq!(loaded.meta["name"].as_str(), Some("Loaded"), "the first add-on's valid answer is used");
         assert_eq!(calls.load(Ordering::Relaxed), 10, "each add-on with meta is asked once");
-        let seen = most.load(Ordering::Relaxed);
-        assert!(seen >= 2 && seen <= 4, "meta asks run in parallel, at most four at once: {seen}");
+        assert!(took < Duration::from_millis(600), "ten slow meta asks cost one wait, not waves of four: {took:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
