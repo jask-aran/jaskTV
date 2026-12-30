@@ -53,7 +53,13 @@ main, .half { display: grid; gap: var(--gap); }
 /* Whoever is at the screen: their pointer, or where their finger is. */
 .cursor, .finger { position: absolute; z-index: 3; left: 0; top: 0; pointer-events: none; will-change: transform; }
 .cursor::before { content: ""; position: absolute; width: 20px; height: 28px; background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 28'%3E%3Cpath d='M3 2.200v18.600l4.300-4.100 2.700 6.300 3.500-1.500-2.700-6.200h6z' fill='%23000' stroke='%23fff' stroke-width='1.600' stroke-linejoin='round'/%3E%3C/svg%3E"); filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / .45)); margin: -2px -3px; transition: scale .12s; transform-origin: 3px 2px; } .cursor.down::before { scale: .86; }
-.finger::before { content: ""; position: absolute; width: 38px; height: 38px; margin: -19px; border-radius: 50%; background: rgb(255 255 255 / .34); box-shadow: 0 0 0 1px rgb(255 255 255 / .5), 0 2px 10px rgb(0 0 0 / .35); opacity: 0; scale: 1.5; transition: opacity .22s, scale .22s; } .finger.down::before { opacity: 1; scale: 1; }
+.finger::before { content: ""; position: absolute; width: 38px; height: 38px; margin: -19px; border-radius: 50%; background: rgb(255 255 255 / .3); box-shadow: 0 0 0 1.5px rgb(255 255 255 / .75), 0 2px 12px rgb(0 0 0 / .5); opacity: 0; scale: 1.25; transition: opacity .16s, scale .14s, background .14s; } .finger.near::before { opacity: .9; } .finger.down::before { opacity: 1; scale: .86; background: rgb(255 255 255 / .62); }
+/* The arrow a phone shows while a finger comes in from its edge to go back. */
+.backward { position: absolute; z-index: 2; left: 0; width: 30px; height: 30px; margin-top: -15px; border-radius: 50%; background: #e8eaed; opacity: var(--in, 0); translate: calc(-30px + 38px * var(--in, 0)) 0; pointer-events: none; } .backward::before { content: ""; position: absolute; left: 12px; top: 10px; width: 8px; height: 8px; border: solid #202124; border-width: 0 0 2px 2px; rotate: 45deg; }
+/* A phone's keyboard (script.js, `keyboard`), as high as the app leaves for it. */
+.glass { position: absolute; z-index: 1; inset: 0; overflow: clip; border-radius: inherit; pointer-events: none; }
+.keys { position: absolute; inset: auto 0 0; height: calc(100cqw * 272 / 412); padding: 1.6cqw 1cqw 7cqw; display: grid; grid-auto-rows: 1fr; gap: 1.6cqw; background: #1f2023; translate: 0 102%; visibility: hidden; transition: translate .24s cubic-bezier(.2, 0, .1, 1), visibility 0s .24s; pointer-events: none; font: 500 5cqw/1 Archivo, sans-serif; letter-spacing: 0; color: #e8eaed; }
+.keys.up { translate: 0; visibility: visible; transition-delay: 0s; } .keys p { display: flex; justify-content: center; gap: 1.25cqw; } .keys i { flex: 0 0 8.6cqw; display: grid; place-content: center; font-style: normal; border-radius: 1.6cqw; background: #37393e; transition: background .15s; } .keys .wide { flex-basis: 13.2cqw; font-size: 3.6cqw; background: #2b2c30; } .keys .space { flex: 1 0 0; } .keys i.on { background: #8ab4f8; color: #101112; transition: none; }
 
 /* One row: the words, the computer, the TV, the phone. The lid, the TV and the phone begin on one line and end on another, by the
    edges that are seen; the laptop's base and the TV's foot hang below. --d: from the one line to the other. --edge: from a
@@ -107,6 +113,8 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 /* Each one's first page, as a picture, until the app has drawn it (tools/site-stills.mjs). */
 .hero .screen:not(.drawn) { background: #000 0 0 / 100% 100% no-repeat; } .hero .window:not(.drawn) { background-image: url(devices/first-desktop.webp); } .hero .tv:not(.drawn) { background-image: url(devices/first-tv.webp); } .hero .phone:not(.drawn) { background-image: url(devices/first-phone.webp); }
 .hero .screen canvas { transition: opacity .7s .15s; } .hero .aside canvas { opacity: .34; transition: opacity .6s; }
+/* Dark while they are put on another page (script.js, `curtain`). */
+.hero .screen.dark canvas { opacity: 0; transition: opacity .32s; }
 /* Which device it is, and the way in to it. */
 .who { position: absolute; z-index: 2; left: var(--edge); right: 10px; bottom: 57px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
 .who button { padding: 7px 16px 8px; border-radius: 99px; font-size: 16px; line-height: 1.25; white-space: nowrap; background: rgb(255 255 255 / .15); transition: background .15s; } .who button:hover { background: rgb(255 255 255 / .26); }
@@ -136,7 +144,7 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 .pad button.on { background: rgb(255 255 255 / .94); color: #101112; box-shadow: 0 0 22px rgb(255 255 255 / .35); transition: none; }
 /* Taken over, it keeps its place under the TV, which leaves it the room. */
 .hero .taken .screen.tv { --d: min(var(--room) * .72, (var(--all) - 96px) / var(--shape)); --mid: 42%; }
-.taken .cursor, .taken .finger, .using .say { display: none; }
+.taken .cursor, .taken .finger, .taken .glass, .using .say { display: none; }
 .taken .who { bottom: 20px; } .taken .who button { background: var(--ink); color: #101112; } .taken .who small { display: block; }
 
 /* The library close up, lying back into the dark. */
@@ -186,10 +194,12 @@ footer { padding: 28px var(--inset) 40px; font-size: 13px; line-height: 19px; co
 /* On a phone, one device at a time, whoever's turn it is (script.js, `turn`), and everything in one column with the picture first. */
 @media (max-width: 800px) {
   .half { display: flex; flex-direction: column; min-height: 0; }
-  .hero { --edge: 22px; --d: min(116cqw, 500px); --room: calc(var(--d) + 200px); --at: 0; grid-template: auto var(--room) / 100%; overflow: clip; border-radius: var(--r); }
+  /* Few words over it, so that the whole phone is in the window with them. */
+  .words { position: relative; padding: 18px var(--edge) 22px; } .words img { position: absolute; right: var(--edge); top: 16px; margin: 0; width: 44px; height: 44px; border-radius: 11px; } h1 { margin-top: 26px; font-size: clamp(26px, 7cqw, 34px); } .words .ways { margin-top: 16px; } .words .button { padding-block: 9px; } .runs { margin-top: 18px; }
+  .hero { --edge: 22px; --d: min(116cqw, 500px); --room: calc(var(--d) + 170px); --at: 2; grid-template: auto var(--room) / 100%; overflow: clip; border-radius: var(--r); }
   .hero > .lit { grid-area: 2 / 1; background-size: 300% 100%; translate: calc((var(--n) - var(--at)) * (100% + var(--gap))); transition: translate .7s cubic-bezier(.4, 0, .1, 1); }
   .hero > .lit.computer { --n: 0; background-position: 0 50%; } .hero > .lit.telly { --n: 1; background-position: 50% 50%; } .hero > .lit.handset { --n: 2; background-position: 100% 50%; }
-  .hero[data-turn=tv] { --at: 1; } .hero[data-turn=phone] { --at: 2; }
+  .hero[data-turn=tv] { --at: 1; } .hero[data-turn=desktop] { --at: 0; }
   .hero .screen { --mid: calc(50% + 14px); } .hero .window { --d: calc((100cqw - 2 * var(--edge) - 24px) * 780 / 1240 + 31px); } .hero .tv { --d: calc((100cqw - 2 * var(--edge) - 12px) * 9 / 16 + 12px); }
   .hero .phone:not(.turned) { left: calc(50% - var(--h) * 412 / 892 / 2); } .hero .phone.turned { --d: calc(100cqw - 2 * var(--edge)); top: calc(var(--mid) - var(--h) * 412 / 892 / 2); }
   .hero .lit .say { top: 12px; right: 22px; font-size: 20px; } #along { order: -1; max-width: none; margin: 0 0 2px; } .hero .lit .who { flex-direction: row; align-items: center; gap: 12px; bottom: 18px; } .show .pad { display: none; } .hero .pad { --p: 88px; right: 22px; }
