@@ -1877,15 +1877,15 @@ impl Api {
         }
     }
 
-    /// Idle detection work: while nothing is playing, fingerprint head/tail audio for episodes of
-    /// shows in Continue Watching / the Watchlist so ranges are ready before anyone presses play.
+    /// Idle detection work: while nothing is playing, fingerprint head/tail audio for every episode of
+    /// the shows on the watchlist so ranges are ready before anyone presses play.
     /// One episode at a time, only when the provider reports no stream open (its one connection is
     /// never contended), and prints are cached so each episode costs this once.
     fn idle_skips(self: &Arc<Self>, core: &Arc<Core>) {
         if crate::skips::idle_rests() {
             return;
         }
-        // Looking costs too: it reads the saved prints of every episode of six shows and asks the provider whether
+        // Looking costs too: it reads the saved prints of every episode of those shows and asks the provider whether
         // it is busy. So after a pass with nothing to do it rests, until something was played or a while went by.
         let played = crate::skips::last_play_ms();
         let resting = |&(until, seen): &(Instant, u64)| seen == played && Instant::now() < until;
@@ -1923,11 +1923,12 @@ impl Api {
         });
     }
 
+    /// The shows on the watchlist, every one, and no others.
     fn idle_targets(&self, core: &Core) -> Vec<i64> {
         let Some(ix) = self.index() else {
             return Vec::new();
         };
-        // Most-recently-watched shows first: they are the ones whose next episodes are about to play.
+        // Those watched lately first: their next episodes are about to play.
         let mut by_recency: Vec<(i64, i64)> = Vec::new();
         for (k, v) in self.positions(core) {
             if meaningful(&v) {
@@ -1940,19 +1941,8 @@ impl Api {
                 }
             }
         }
-        by_recency.sort_by_key(|&(_, t)| -t);
-        let mut ids: Vec<i64> = by_recency.into_iter().map(|(id, _)| id).collect();
-        let activity = self.activity(core, &ix, SourcePolicy::default());
-        for card in self.watchlist(core, &ix, &activity) {
-            if card["show"] == true {
-                if let Some(id) = card["tmdb"].as_i64() {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
-        ids.truncate(6);
+        let mut ids: Vec<i64> = self.watchlisted(core, &ix).into_iter().filter(|&(show, _)| show).map(|(_, id)| id).collect();
+        ids.sort_by_key(|id| by_recency.iter().find(|(x, _)| x == id).map_or(0, |&(_, t)| -t));
         ids
     }
 
