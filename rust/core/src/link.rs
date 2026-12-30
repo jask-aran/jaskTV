@@ -2170,9 +2170,13 @@ impl Link {
             // as remember_with does for two writes here.
             if w.seed && at.0 == "xp" {
                 if let (Some(h), Some(v)) = (Self::held(synced, at), w.value.as_mut()) {
-                    if v.is_object() {
+                    if v.is_object() && h.is_object() {
                         let saved = v["saved"] == true || h["saved"] == true;
                         let watched = v["watched"] == true || h["watched"] == true;
+                        let tv = v["t"].as_i64().unwrap_or(0);
+                        let th = h["t"].as_i64().unwrap_or(0);
+                        // The account's newer progress and metadata stay; marks made here join them.
+                        if tv <= th { *v = h.clone(); }
                         v["saved"] = json!(saved);
                         v["watched"] = json!(watched);
                     }
@@ -2257,7 +2261,12 @@ impl Link {
             None => there.is_none_or(|s| *s < stamp).then_some(stamp),
             // This very one: the account has it if it was read from there.
             Some(h) if h == *v => there.is_none().then_some(stamp),
-            Some(h) => (matches!(at.0.as_str(), "wp" | "cw" | "xp") && t(v) > t(&h)).then(|| self.time.next_after(there.map_or("", String::as_str))),
+            Some(h) => {
+                let newer = matches!(at.0.as_str(), "wp" | "cw" | "xp") && t(v) > t(&h);
+                // An imported mark made signed out goes to the account even when its progress is older.
+                let marks = at.0 == "xp" && ((v["saved"] == true && h["saved"] != true) || (v["watched"] == true && h["watched"] != true));
+                (newer || marks).then(|| self.time.next_after(there.map_or("", String::as_str)))
+            }
         }
     }
 
@@ -4681,6 +4690,39 @@ mod tests {
         let value = opened.value.expect("a value, not a removal");
         assert_eq!((value["p"].as_i64(), value["t"].as_i64()), (Some(1800), Some(6000)));
         assert_eq!((value["saved"].as_bool(), value["watched"].as_bool()), (Some(true), Some(true)), "the account's saved mark and the local watched mark both stay");
+        assert!(link.synced(|s| s.pending.is_empty()), "nothing left to send");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_imported_mark_written_signed_out_joins_a_newer_account_row() {
+        let (url, sent) = account_server(1);
+        let (dir, link) = load_saved("xp-mark-seed", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        let key = "p:main|ext|movie|tt5|";
+        let account_id: AccountKey = [7u8; 32];
+        let account = json!({ "p": 5000, "d": 10000, "t": 6000, "saved": false, "watched": false, "meta": { "id": "tt5", "type": "movie", "name": "Film" } });
+        let local = json!({ "p": 0, "d": 0, "t": 1000, "saved": true, "watched": false, "meta": { "id": "tt5", "type": "movie", "name": "Film" } });
+        {
+            let mut s = link.synced.lock().unwrap();
+            s.read = true;
+            s.pending.insert(("xp".into(), key.into()), Unsent { value: Some(local), at: now_ms(), seed: true, ..Default::default() });
+        }
+        let old_stamp = format!("{:013}-{:04x}-otherdev", now_ms() - 60_000, 1);
+        let wire = serde_json::to_value(records::seal(&account_id, "xp", key, &old_stamp, Some(account))).unwrap();
+        link.receive_records(&account_id, &[wire]);
+        link.flush_pending();
+        let pushed = sent.recv_timeout(Duration::from_secs(2)).expect("the saved mark is sent with the account's newer progress");
+        let wire: records::WireRecord = serde_json::from_value(pushed["records"][0].clone()).unwrap();
+        let opened = records::open(&account_id, &wire).expect("opened with the account key");
+        let value = opened.value.expect("a value, not a removal");
+        assert_eq!(
+            (value["p"].as_i64(), value["d"].as_i64(), value["t"].as_i64()),
+            (Some(5000), Some(10000), Some(6000)),
+            "the account's newer progress stays"
+        );
+        assert_eq!((value["saved"].as_bool(), value["watched"].as_bool()), (Some(true), Some(false)), "the saved mark made signed out is kept");
+        let kept = link.shared("xp", key).unwrap();
+        assert_eq!((kept["saved"].as_bool(), kept["p"].as_i64()), (Some(true), Some(5000)), "this device has the merged row too");
         assert!(link.synced(|s| s.pending.is_empty()), "nothing left to send");
         let _ = std::fs::remove_dir_all(&dir);
     }
