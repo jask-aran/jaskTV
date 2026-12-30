@@ -87,6 +87,10 @@ fn process_age() -> Duration {
     }
 }
 
+/// macOS has no /proc: the first marks read from zero.
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn process_age() -> Duration { Duration::ZERO }
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_age() -> Duration {
     // Field 22 of /proc/self/stat (after the name, which can hold spaces): when it started, in 1/100 s since boot.

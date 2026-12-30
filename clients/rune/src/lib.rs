@@ -32,6 +32,8 @@ mod live_store;
 mod backend;
 #[cfg(target_os = "android")]
 mod exo;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(target_os = "android")]
 pub mod android;
 mod ui;
@@ -10088,6 +10090,8 @@ pub fn start() {
 }
 
 pub(crate) fn launch() {
+    #[cfg(target_os = "macos")]
+    mac::init();
     startup::begin();
     #[cfg(windows)]
     if !tray::first() { return; }
