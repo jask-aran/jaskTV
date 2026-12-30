@@ -782,12 +782,12 @@ mod tests {
         let ids: Vec<String> = cat.files.iter().map(|f| f.id.clone()).collect();
         assert_eq!(ids, vec!["plex-101", "plex-201"], "only movie and show sections produce files");
         let seen = fake.requests();
-        assert!(seen.iter().any(|(_, url)| url == "/library/sections/all"));
+        assert!(seen.iter().any(|(_, url, _)| url == "/library/sections/all"));
         for bad in ["/library/sections/3/all", "/library/sections/4/all", "/library/sections/5/all", "/library/sections/6/all"] {
-            assert!(!seen.iter().any(|(_, url)| url.starts_with(bad)), "{bad} must not be read");
+            assert!(!seen.iter().any(|(_, url, _)| url.starts_with(bad)), "{bad} must not be read");
         }
         assert!(
-            !seen.iter().any(|(_, url)| url.contains("/livetv") || url.contains("/media/providers") || url.starts_with("/:/")),
+            !seen.iter().any(|(_, url, _)| url.contains("/livetv") || url.contains("/media/providers") || url.starts_with("/:/")),
             "live TV, free providers and playback endpoints are never asked during a catalogue refresh"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -967,7 +967,7 @@ mod tests {
         });
         let (link, dir) = link("offset");
         let c = conn(&fake.base, "tok");
-        link.remember_position("main|own:plex-101", json!({"p": 9000, "d": 60000, "t": 2_000_000})).unwrap();
+        link.remember_position("main|own:plex-101", json!({"p": 9000, "d": 60000, "t": 2_000_000}));
         let p = Plex::default();
         let first = p.refresh_link(&link, "client", &c).expect("first refresh");
         assert_eq!(first.positions["own:plex-101"], json!({"p": 9000, "d": 60000, "t": 2_000_000}), "older server offset keeps the local place");
