@@ -58,7 +58,7 @@ export function watch({ Hand, hero, inView }) {
   function gesture(canvas, what, may) {
     const s = of(canvas); if (s.open) nothing(s);
     const entry = add(canvas, { gesture: what.gesture, ...what });
-    s.cause = now(); if (/^(play-on|watch-here|remote-|src-|play$|way-)/.test(what.target ?? "")) s.sends = now();
+    s.cause = now(); if (/^(play-on|device-|watch-here|remote-|src-|play$|way-)/.test(what.target ?? "")) s.sends = now();
     if (inView(canvas) && !may && !("playing" in canvas.dataset && !/^(player|pause)/.test(what.target ?? ""))) s.open = { entry, before: s.last ?? look(s) };
     return entry;
   }
@@ -66,7 +66,7 @@ export function watch({ Hand, hero, inView }) {
   const visible = (h) => !h.mark || (getComputedStyle(h.mark, "::before").opacity > 0.6 && !h.mark.hidden);
   p.put = function () {
     const out = !inView(this.canvas), late = !visible(this);
-    const e = gesture(this.canvas, { gesture: this.moving ? "drag" : "tap", target: this.moving ? this.moving : [this.on].flat()[0] });
+    const e = gesture(this.canvas, { gesture: this.moving ? "drag" : "tap", target: this.moving ? this.moving : [this.on].flat()[0] }, `${this.on}`.startsWith("the key "));
     if (out) e.unseen = true; else if (late) add(this.canvas, { ghost: `${e.gesture} ${e.target ?? ""}: the finger wasn't to be seen before it pressed` });
     return was.put.call(this);
   };
@@ -78,7 +78,7 @@ export function watch({ Hand, hero, inView }) {
   };
   p.find = async function (key, ...more) { const at = await was.find.call(this, key, ...more); if (!at && inView(this.canvas)) add(this.canvas, { ghost: `${[key].flat()[0]} wasn't there` }); return at; };
 
-  // On a phone each letter is a key pressed.
+  // On a phone each letter is a key pressed. As at a computer, one thin letter is too little to be told from nothing.
   let typed = false;
   if (p.letter) { const letter = p.letter; p.letter = function (so) { if (!this.touch) gesture(this.canvas, { gesture: "type", target: so }, true); typed = true; try { return letter.call(this, so); } finally { typed = false; } }; }
 

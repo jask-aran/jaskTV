@@ -3436,11 +3436,11 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                 .child(label(facts, if tv { tv_metrics::CONTINUE_FACTS } else { 12.0 }, 500.0, c(0xE2E2E2)).truncate()));
         }
         CardKind::Discover(..) => {}
-        CardKind::Poster | CardKind::PosterBare => if poster_from_still(card) {
+        CardKind::Poster | CardKind::PosterBare => if poster_from_still(card) && !titles_under(s) {
             let size = if width < 125.0 { 13.0 } else { 15.0 };
             art = art.child(el().pin(Some(0.0), Some(height * 0.3), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.88)))
                 .child(el().pin(Some(10.0), None, Some(10.0), Some(12.0))
-                    .child(label(card.title.clone(), size, 700.0, Color::WHITE).font(TextStyle::new(size, 700.0).lh(size * 1.2)).wrap().max_lines(5)));
+                    .child(label(card.title.clone(), size, 700.0, Color::WHITE).font(TextStyle::new(size, 700.0).lh(size * 1.2)).wrap().max_lines(5).w(width - 20.0 - if can_save { 18.0 } else { 0.0 })));
         },
     }
     // TV focus on a card is an explicit inner ring on the art itself (Compose's poster ring):
