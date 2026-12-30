@@ -4442,7 +4442,7 @@ mod tests {
                 if length == 0 { continue; }
                 let mut body = vec![0; length];
                 if reader.read_exact(&mut body).is_err() { continue; }
-                let sent: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let mut s = at.lock().unwrap();
                 s.requests += 1;
                 if s.down {
@@ -4476,7 +4476,7 @@ mod tests {
         let key: AccountKey = [7u8; 32];
         let (dir, link) = load_saved("put-many", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
         let shared = Mutex::new(Vec::new());
-        let rows = |pairs: &[(&str, Value)]| pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>();
+        let rows = |pairs: &[(&str, serde_json::Value)]| pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>();
 
         link.put_many("xp", rows(&[("old", json!(1))]), |r| shared.lock().unwrap().push(r.clone())).unwrap();
         { let s = state.lock().unwrap(); assert_eq!((s.records.len(), s.requests), (1, 1)); }
