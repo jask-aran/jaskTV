@@ -11247,6 +11247,8 @@ pub(crate) fn launch() {
         #[cfg(all(target_arch = "wasm32", feature = "demo"))]
         demo::enter(scene);
         let (prefs, prefs_note) = prefs::Prefs::load_checked();
+        // The last active profile's cached language, or this device's choice, before the first view builds any string.
+        crate::i18n::install(prefs.startup_language());
         startup::mark("app.prefs");
         let anime_default = prefs.anime_default;
         let nsfw_default = prefs.nsfw_default;

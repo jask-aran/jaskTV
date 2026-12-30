@@ -1,6 +1,7 @@
 //! The app's side of the language choice: a profile's language comes from core with the other profile fields and wins
-//! while that profile is active, while this device's own choice stays in Prefs.language (written only by set_language).
-//! A change applies at once and is sent to the profile through the existing /api/profiles route.
+//! while that profile is active. This device's own choice stays in Prefs.language (written only by set_language), while
+//! profile languages are cached by id in Prefs for first paint and offline use. A change applies at once and is sent to
+//! the profile through the existing /api/profiles route.
 
 use serde_json::Value;
 
@@ -8,16 +9,31 @@ use crate::i18n::{self, Key, LanguagePref};
 use crate::State;
 
 impl State {
-    /// Applies the active profile's language from an /api/profiles answer. An explicit profile choice wins while it is
-    /// active; Auto, an old core and a dropped profile record resolve from this device's own choice in Prefs, which a
-    /// profile never overwrites, so switching back to an Auto profile returns to it.
+    /// Applies the active profile's language from an /api/profiles answer, caching an explicit choice by profile id
+    /// for startup; Auto, an old core and a dropped profile record clear that entry and resolve from this device's own
+    /// choice in Prefs, which a profile never overwrites. Deleted profiles' cached entries are dropped too.
     pub(crate) fn apply_profile_language(&mut self, v: &Value, tx: &mut rune::Tx) {
-        let explicit = v["profiles"]
-            .as_array()
-            .and_then(|all| all.iter().find(|p| p["active"] == true))
+        let active = v["profiles"].as_array().and_then(|all| all.iter().find(|p| p["active"] == true));
+        let explicit = active
             .and_then(|p| p["language"].as_str())
             .and_then(LanguagePref::parse)
             .filter(|pref| *pref != LanguagePref::Auto);
+        let id = active.and_then(|p| p["id"].as_str()).unwrap_or("main");
+        let mut changed = false;
+        if let Some(all) = v["profiles"].as_array() {
+            let ids: Vec<&str> = all.iter().filter_map(|p| p["id"].as_str()).collect();
+            if ids.len() == all.len() && !ids.is_empty() {
+                let before = self.prefs.profile_languages.len();
+                self.prefs.profile_languages.retain(|profile, _| ids.contains(&profile.as_str()));
+                changed |= self.prefs.profile_languages.len() != before;
+            }
+        }
+        if active.is_some() {
+            changed |= self.prefs.remember_profile_language(id, explicit.unwrap_or(LanguagePref::Auto));
+        }
+        if changed {
+            self.save_prefs_checked();
+        }
         let pref = explicit.unwrap_or_else(|| LanguagePref::parse(&self.prefs.language).unwrap_or_default());
         if i18n::install(pref) {
             tx.instant();
@@ -27,10 +43,11 @@ impl State {
     /// Chooses the language at once for this device, caches it in Prefs and writes it to the active profile in core.
     /// Older cores refuse the new body: the local choice stays and a short note says it did not reach the profile.
     pub(crate) fn set_language(&mut self, pref: LanguagePref, tx: &mut rune::Tx) {
+        let id = self.profile().map_or_else(|| "main".to_owned(), |p| p.id.clone());
         self.prefs.language = pref.code().to_owned();
+        self.prefs.remember_profile_language(&id, pref);
         self.save_prefs_checked();
         i18n::install(pref);
-        let id = self.profile().map_or_else(|| "main".to_owned(), |p| p.id.clone());
         let body = serde_json::json!({ "id": id, "language": pref.code() }).to_string();
         crate::net::post_then(&self.handle, "/api/profiles", body, |s: &mut State, r, tx| {
             s.take_language_reply(r);
@@ -107,6 +124,14 @@ mod tests {
         rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0))
     }
 
+    fn fresh_runtime(prefs: Prefs) -> rune::Runtime<State> {
+        crate::i18n::install(prefs.startup_language());
+        let size = (900.0, 700.0);
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let s = crate::first_state(app.handle(), prefs, None, true, true);
+        rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0))
+    }
+
     #[test]
     fn an_explicit_profile_language_wins_while_active_and_a_dropped_record_falls_back_to_device_prefs() {
         let _locale = crate::i18n::lock_locale();
@@ -178,6 +203,61 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_profile_language_survives_an_offline_restart_while_auto_returns_to_the_device_choice() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = RestoreEnglish::new();
+        let saved = std::sync::Arc::new(std::sync::Mutex::new(None::<Prefs>));
+        let mut rt = runtime("de", |_| {});
+        let out = saved.clone();
+        rt.update(move |s, tx| {
+            s.apply_profile_language(&serde_json::json!({ "profiles": [
+                { "id": "a", "active": true, "language": "fr" },
+                { "id": "b", "active": false, "language": "auto" }
+            ] }), tx);
+            *out.lock().unwrap() = Some(s.prefs.clone());
+        });
+        drop(rt);
+        let saved = saved.lock().unwrap().take().unwrap();
+        assert_eq!((saved.language.as_str(), saved.active_profile.as_str()), ("de", "a"));
+        assert_eq!(saved.profile_languages.get("a").map(String::as_str), Some("fr"));
+        let round_trip = |p: &Prefs| {
+            let mut restored: Prefs = serde_json::from_slice(&serde_json::to_vec_pretty(p).unwrap()).unwrap();
+            restored.normalize();
+            restored
+        };
+        let restored = round_trip(&saved);
+        assert_eq!(restored.startup_language(), LanguagePref::Fr);
+        // Core is unreachable at startup: a fresh State comes up in profile A's cached language.
+        let mut rt = fresh_runtime(restored);
+        assert_eq!((crate::i18n::tag(), crate::t!("Close")), ("fr", "Fermer"));
+        let next = std::sync::Arc::new(std::sync::Mutex::new(None::<Prefs>));
+        let out = next.clone();
+        rt.update(move |s, tx| {
+            s.apply_profile_language(&serde_json::json!({ "profiles": [
+                { "id": "a", "active": false, "language": "fr" },
+                { "id": "b", "active": true, "language": "auto" }
+            ] }), tx);
+            *out.lock().unwrap() = Some(s.prefs.clone());
+        });
+        drop(rt);
+        assert_eq!(crate::i18n::tag(), "de", "Auto profile B resolves to the device choice");
+        let next = next.lock().unwrap().take().unwrap();
+        assert_eq!((next.language.as_str(), next.active_profile.as_str()), ("de", "b"));
+        assert_eq!(next.profile_languages.get("a").map(String::as_str), Some("fr"), "A stays cached for when it returns");
+        assert_eq!(next.profile_languages.get("b"), None, "Auto clears profile B's cache entry");
+        let restored = round_trip(&next);
+        assert_eq!(restored.startup_language(), LanguagePref::De);
+        let mut rt = fresh_runtime(restored);
+        assert_eq!((crate::i18n::tag(), crate::t!("Close")), ("de", "Schließen"));
+        rt.update(|s, tx| {
+            // A deleted profile's cached language goes with it.
+            s.apply_profile_language(&serde_json::json!({ "profiles": [{ "id": "b", "active": true, "language": "auto" }] }), tx);
+            assert_eq!(s.prefs.profile_languages.get("a"), None);
+        });
+    }
+
+    #[test]
     fn set_language_updates_prefs_and_the_catalogue_at_once() {
         let _locale = crate::i18n::lock_locale();
         let _rune = rune::labels::test_lock();
@@ -187,11 +267,15 @@ mod tests {
         rt.update(|s, tx| {
             s.set_language(LanguagePref::De, tx);
             assert_eq!((s.prefs.language.as_str(), crate::i18n::tag()), ("de", "de"));
+            assert_eq!(s.prefs.profile_languages.get("main").map(String::as_str), Some("de"));
         });
         assert_eq!(crate::t!("Close"), "Schließen");
         rt.update(|s, tx| {
+            s.set_language(LanguagePref::Auto, tx);
+            assert_eq!((s.prefs.startup_language(), s.prefs.profile_languages.get("main").map(String::as_str)), (LanguagePref::Auto, None));
             s.set_language(LanguagePref::En, tx);
             assert_eq!((s.prefs.language.as_str(), crate::i18n::tag()), ("en", "en"));
+            assert_eq!(s.prefs.profile_languages.get("main").map(String::as_str), Some("en"));
         });
         assert_eq!(crate::t!("Close"), "Close");
     }

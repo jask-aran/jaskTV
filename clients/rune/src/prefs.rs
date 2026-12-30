@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -55,9 +55,14 @@ pub struct Prefs {
     pub subtitle_style: crate::subs::Style,
     /// How much later or earlier they are, of the copies it was set for.
     pub subtitle_timing: Vec<crate::subs::Timing>,
-    /// Language chosen on this device: "auto" or en/es/fr/de/pt-BR, written only by set_language, for first paint and
-    /// when the active profile is on Auto (a profile's own language never overwrites it).
+    /// Language chosen on this device: "auto" or en/es/fr/de/pt-BR, written only by set_language and used at startup
+    /// when the last active profile had no explicit language.
     pub language: String,
+    /// Explicit profile languages by profile id, cached from core for first paint and offline use; Auto removes the
+    /// profile's entry. `active_profile` says which key startup should read.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_languages: BTreeMap<String, String>,
+    pub active_profile: String,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
     /// What a playing film does when a phone leaves the app or is locked (`outside::Leaving`): picture in picture, sound only, pause.
@@ -356,7 +361,36 @@ impl Prefs {
         self.subtitle_height = self.subtitle_height.min(crate::subs::HEIGHTS.len() as u8 - 1);
         self.subtitle_style = self.subtitle_style.sane();
         self.language = crate::i18n::LanguagePref::parse(&self.language).unwrap_or_default().code().to_owned();
+        if self.active_profile.is_empty() { self.active_profile = "main".into(); }
+        self.profile_languages = std::mem::take(&mut self.profile_languages).into_iter().filter_map(|(id, code)| {
+            let pref = crate::i18n::LanguagePref::parse(&code)?;
+            (pref != crate::i18n::LanguagePref::Auto && !id.is_empty()).then(|| (id, pref.code().to_owned()))
+        }).collect();
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
+    }
+
+    /// The language to install before core answers: the last active profile's cached explicit language, or this
+    /// device's own choice when that profile is on Auto or has no valid cache entry.
+    pub fn startup_language(&self) -> crate::i18n::LanguagePref {
+        self.profile_languages.get(&self.active_profile)
+            .and_then(|code| crate::i18n::LanguagePref::parse(code))
+            .filter(|pref| *pref != crate::i18n::LanguagePref::Auto)
+            .unwrap_or_else(|| crate::i18n::LanguagePref::parse(&self.language).unwrap_or_default())
+    }
+
+    /// Caches the active profile's language by its id: explicit choices are stored, Auto removes that profile's entry.
+    /// Returns whether anything in the cache changed, so callers save only then.
+    pub(crate) fn remember_profile_language(&mut self, id: &str, pref: crate::i18n::LanguagePref) -> bool {
+        let id = if id.is_empty() { "main" } else { id };
+        let mut changed = self.active_profile != id;
+        self.active_profile = id.to_owned();
+        if pref == crate::i18n::LanguagePref::Auto {
+            changed |= self.profile_languages.remove(id).is_some();
+        } else {
+            let old = self.profile_languages.insert(id.to_owned(), pref.code().to_owned());
+            changed |= old.as_deref() != Some(pref.code());
+        }
+        changed
     }
 
     /// The memory a film may take here, in MB: the choice made, or what suits the device. Multiview's split override
@@ -593,7 +627,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), language: "auto".into(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), language: "auto".into(), profile_languages: BTreeMap::new(), active_profile: "main".into(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
 }
 
 #[cfg(test)]
@@ -759,6 +793,27 @@ mod tests {
         let read: Prefs = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(read, next);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_profile_languages_are_cleaned_and_startup_falls_back_when_invalid() {
+        let mut p = Prefs { language: "de".into(), active_profile: "a".into(), ..Default::default() };
+        p.profile_languages.insert("a".into(), "fr".into());
+        p.profile_languages.insert("b".into(), "klingon".into());
+        p.profile_languages.insert("c".into(), "auto".into());
+        p.profile_languages.insert("d".into(), " PT_br ".into());
+        p.normalize();
+        assert_eq!(p.startup_language(), crate::i18n::LanguagePref::Fr);
+        assert_eq!(p.profile_languages.get("a").map(String::as_str), Some("fr"));
+        assert_eq!(p.profile_languages.get("d").map(String::as_str), Some("pt-BR"));
+        assert_eq!(p.profile_languages.len(), 2, "invalid or Auto entries are dropped");
+        p.active_profile = "b".into();
+        assert_eq!(p.startup_language(), crate::i18n::LanguagePref::De, "a pruned entry falls back to the device choice");
+        p.remember_profile_language("b", crate::i18n::LanguagePref::Es);
+        assert_eq!(p.startup_language(), crate::i18n::LanguagePref::Es);
+        assert!(p.remember_profile_language("b", crate::i18n::LanguagePref::Auto));
+        assert_eq!(p.profile_languages.get("b"), None);
+        assert_eq!(p.startup_language(), crate::i18n::LanguagePref::De);
     }
 
     #[test]
