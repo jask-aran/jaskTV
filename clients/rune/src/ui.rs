@@ -9653,7 +9653,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if let Some(offer) = &p.slow_line {
         // One quiet line over the picture: the way out is a control a remote can reach.
         let h = if phone { TOUCH } else if tv { tv_metrics::SHEET_CHIP_H } else { 34.0 };
-        let action = |key: &str, glyph: &'static rune::Icon, name: &str, src: model::Source, go: fn(&mut State, &model::Source)| {
+        let action = |key: &str, glyph: &'static rune::Icon, name: &str, src: crate::model::Source, go: fn(&mut State, &crate::model::Source)| {
             row().key(key).h(h).px(14.0).gap(7.0).radius(h / 2.0).items_center().shrink().cursor(Cursor::Pointer)
                 .fill(white(0.92)).hover_fill(Color::WHITE).focusable(true).press_on_return().tv().focus_fill(black(0.12))
                 .on_act(move |s: &mut State| go(s, &src))
@@ -9666,10 +9666,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .child(icon(&icons::INFO, if tv { 14.0 } else { 16.0 }).color(Color::WHITE))
                 .child(label(SLOW_LINE, if tv { tv_metrics::CAPTION } else if phone { 13.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().shrink()));
         if let Some(smaller) = &offer.smaller {
-            line = line.child(action("away-smaller", &icons::PLAY, "Play smaller copy", smaller.clone(), |s: &mut State, src: &model::Source| s.play_smaller_copy(src)));
+            line = line.child(action("away-smaller", &icons::PLAY, "Play smaller copy", smaller.clone(), |s: &mut State, src: &crate::model::Source| s.play_smaller_copy(src)));
         }
         if let Some(save) = &offer.save {
-            line = line.child(action("away-save", &icons::DOWNLOAD, "Save for later", save.clone(), |s: &mut State, src: &model::Source| s.save_slow_copy(src)));
+            line = line.child(action("away-save", &icons::DOWNLOAD, "Save for later", save.clone(), |s: &mut State, src: &crate::model::Source| s.save_slow_copy(src)));
         }
         root = root.child(line);
     }
