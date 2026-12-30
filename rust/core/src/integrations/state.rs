@@ -340,11 +340,22 @@ fn parse_play(part: &str, at_ms: i64) -> Option<Play> {
 /// Whether a position key falls through to [Store::target] rather than naming its TMDB id inline.
 fn needs_resolve(key: &str) -> bool {
     let parts: Vec<&str> = key.split('|').collect();
-    let inline = parts.iter().any(|p| {
-        let p = p.strip_prefix("add|").or_else(|| p.strip_prefix("tor|")).map_or(*p, |rest| rest);
-        (p.starts_with("movie:") || p.starts_with("show:")) && parse_play(p, 0).is_some()
-    });
+    let inline = matches!(parts.as_slice(), ["movie", "tmdb", _])
+        || parts.iter().any(|p| {
+            let p = p.strip_prefix("add|").or_else(|| p.strip_prefix("tor|")).map_or(*p, |rest| rest);
+            (p.starts_with("movie:") || p.starts_with("show:")) && parse_play(p, 0).is_some()
+        });
     !inline && (key.starts_with("own:") || matches!(parts.as_slice(), ["movie", _, _] | ["ep", _, _]))
+}
+
+/// The sent-mark identity remembering that a finished position key was resolved at a time; `pos|` keeps it apart from play identities.
+fn position_id(key: &str) -> String {
+    format!("pos|{key}")
+}
+
+/// The sent mark written once a resolved position is in the local union, so the next sync skips the catalogue.
+fn position_mark(key: &str, at_ms: i64) -> String {
+    format!("{}|{at_ms}", position_id(key))
 }
 
 fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -> Option<Play> {
@@ -388,19 +399,25 @@ fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -
     }
 }
 
-fn local_plays(store: &dyn Store, profile: &str, state: &State) -> Vec<Play> {
+fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, BTreeSet<String>) {
     let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
     let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
     let positions = store.wp_for(profile);
-    // Resolve every position that needs the catalogue in one pass, so each cached provider list is parsed once.
+    // Resolve each position that needs the catalogue once per sync pass; marks from a previous pass skip the rest.
     let needs: Vec<String> = positions.iter().filter_map(|(key, value)| {
-        (finished(value) && value["t"].as_i64().is_some_and(|t| t >= 0) && needs_resolve(key)).then(|| key.clone())
+        let at = value["t"].as_i64()?;
+        let marked = marks.watermark(&position_id(key)).is_some_and(|t| t >= at);
+        (finished(value) && at >= 0 && !marked && needs_resolve(key)).then(|| key.clone())
     }).collect();
     let resolved = store.resolve_all(&needs);
     let resolve = |key: &str| resolved.get(key).copied();
+    let mut fresh = BTreeSet::new();
     for (key, value) in positions {
         let Some(play) = wp_play(&key, &value, &resolve) else { continue };
+        if resolved.contains_key(&key) {
+            fresh.insert(position_mark(&key, play.at_ms));
+        }
         let hidden = removed.contains(play.identity().as_str())
             || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
         if !hidden {
@@ -409,7 +426,7 @@ fn local_plays(store: &dyn Store, profile: &str, state: &State) -> Vec<Play> {
     }
     // Pending plays covered by a tombstone are stale too.
     out.retain(|play| !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t));
-    out
+    (out, fresh)
 }
 
 fn target_of_file(f: &crate::media::MediaFile) -> Option<Target> {
@@ -1088,7 +1105,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
-    let local = local_plays(store, profile, &state);
+    let (local, resolved) = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
     let marks = super::Marks::of(&sent);
     let mut confirmed: BTreeSet<String> = BTreeSet::new();
@@ -1168,6 +1185,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         .chain(pulled.plays.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .chain(local.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .map(Play::key)
+        .chain(resolved)
         .collect();
     commit(store, service, profile, &done, &commit_removed, cursor)
 }
