@@ -571,6 +571,8 @@ struct Node {
     fail_hello: AtomicBool,
     #[cfg(test)]
     resumed: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    rejoin_waits: std::sync::atomic::AtomicUsize,
 }
 
 struct AnswerPlan {
@@ -636,6 +638,8 @@ impl Node {
             fail_hello: AtomicBool::new(false),
             #[cfg(test)]
             resumed: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
         });
         node.start_accept();
         node.schedule_expiry();
@@ -681,11 +685,19 @@ impl Node {
             fail_hello: AtomicBool::new(false),
             #[cfg(test)]
             resumed: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rejoin_waits: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     fn bump_locked(&self, s: &mut Shared) {
         s.rev = s.rev.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Wakes anything resting on the room's state, without counting as a change.
+    fn wake_waiters(&self) {
+        let _s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
@@ -1617,28 +1629,31 @@ fn rejoin(node: Arc<Node>) {
         if Instant::now() >= deadline { node.give_up_rejoin("Couldn't get back into the room."); return; }
         if let Some((addr, resume)) = direct {
             let n2 = node.clone();
-            let handle = node.net.handle.spawn(async move { guest_dial_with(n2, addr, String::new(), String::new(), Some(resume)).await; });
+            let wake = node.clone();
+            let handle = node.net.handle.spawn(async move {
+                guest_dial_with(n2, addr, String::new(), String::new(), Some(resume)).await;
+                wake.wake_waiters();
+            });
             loop {
-                {
-                    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = node.cv.wait_timeout(s, Duration::from_millis(15)).unwrap_or_else(|e| e.into_inner());
-                }
-                let status = {
-                    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    match &s.me { Me::Guest(g) => g.status, _ => GuestStatus::Ended }
-                };
-                if status != GuestStatus::Reconnecting { node.clear_rejoining(); return; }
-                if Instant::now() >= deadline {
+                let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let status = match &s.me { Me::Guest(g) => g.status, _ => GuestStatus::Ended };
+                if status != GuestStatus::Reconnecting { drop(s); node.clear_rejoining(); return; }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    drop(s);
                     handle.abort();
                     node.give_up_rejoin("Couldn't get back into the room.");
                     return;
                 }
                 if handle.is_finished() {
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    drop(s);
                     let wait = REJOIN_RETRY.min(left);
                     if !wait.is_zero() { std::thread::sleep(wait); }
                     break;
                 }
+                #[cfg(test)]
+                node.rejoin_waits.fetch_add(1, Ordering::SeqCst);
+                let _ = node.cv.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner());
             }
             continue;
         }
@@ -3169,6 +3184,42 @@ mod tests {
         g.net.handle.spawn(async move { guest_dial(g2, addr2, "x".repeat(16), "y".repeat(16)).await; });
         wait_for(&g, "the guest notices the silent host", |s| s["state"] == "reconnecting");
         assert!(pings.load(Ordering::SeqCst) <= PING_KEEP + 2, "only a bounded set of pings was sent: {}", pings.load(Ordering::SeqCst));
+        g.leave_guest();
+        g.shutdown_for_test();
+        fake.stop_join();
+    }
+
+    #[test]
+    fn a_rejoining_guest_rests_until_its_dial_answers_instead_of_looking_every_15ms() {
+        let fake = Net::start(RelayMode::Disabled, false).unwrap();
+        let addr = fake.end.addr();
+        let fake_end = fake.end.clone();
+        fake.handle.spawn(async move {
+            if let Some(incoming) = fake_end.accept().await {
+                if let Ok(Ok(_conn)) = tokio::time::timeout(Duration::from_secs(4), async { incoming.await }).await {
+                    // Keep the dial unanswered and open, so the rejoin stays in its wait meanwhile.
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            }
+        });
+        let g = guest("g0000104", "Ada");
+        {
+            let mut s = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(gu) = &mut s.me else { panic!("a guest node") };
+            gu.status = GuestStatus::Reconnecting;
+            gu.host_addr = Some(addr);
+            gu.resume = Some("r-104".into());
+        }
+        g.begin_rejoin();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while g.rejoin_waits.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the rejoin never came to rest");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = g.rejoin_waits.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        let after = g.rejoin_waits.load(Ordering::SeqCst);
+        assert!(after <= before + 1, "the rejoin woke {} times in 100 ms while its dial was in flight", after - before);
         g.leave_guest();
         g.shutdown_for_test();
         fake.stop_join();
