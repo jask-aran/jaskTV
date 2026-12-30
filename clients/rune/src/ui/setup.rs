@@ -286,17 +286,20 @@ impl State {
         if !fresh && now - self.phone_form_at < 1.0 { return; }
         self.phone_form_at = now;
         let generation = self.phone_form_gen;
-        crate::net::post_then(&self.handle, &format!("/api/phone-form/{form}"), "{}".into(), move |s: &mut State, r, tx| {
-            s.phone_form_reply(form, generation, r, tx);
+        crate::net::post_then_if(&self.handle, &format!("/api/phone-form/{form}"), "{}".into(), move |s: &mut State, r, tx| {
+            s.phone_form_reply(form, generation, r, tx)
         });
     }
 
     /// Takes a phone-form answer only while it is for the form still on screen and the request is current.
-    pub(crate) fn phone_form_reply(&mut self, form: &'static str, generation: u64, r: Result<serde_json::Value, String>, tx: &mut Tx) {
-        let Ok(v) = r else { return };
-        if generation != self.phone_form_gen || self.phone_form_name() != form { return; }
+    /// True when the page or the screen it leads to changed; a poll bringing the same page changes nothing.
+    pub(crate) fn phone_form_reply(&mut self, form: &'static str, generation: u64, r: Result<serde_json::Value, String>, tx: &mut Tx) -> bool {
+        let Ok(v) = r else { return false };
+        if generation != self.phone_form_gen || self.phone_form_name() != form { return false; }
+        let changed = self.phone_form_tag != Some((form, generation)) || self.phone_form.as_ref() != Some(&v) || !v["added"].is_null();
         self.phone_form_tag = Some((form, generation));
         self.phone_form_came(v, tx);
+        changed
     }
 
     fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
@@ -706,7 +709,7 @@ mod tests {
         assert_eq!(jelly.len(), 1, "the Jellyfin page is asked for once");
         assert_eq!(jelly[0].0, "/api/phone-form/jellyfin");
         let jelly = jelly.remove(0).1;
-        rt.update(|s, tx| jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null })), tx));
+        rt.update(|s, tx| { let _ = jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null })), tx); });
         settle(&mut rt);
         assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("jellyfin"));
         assert!(rt.presented("setup-phone").is_some());
@@ -727,14 +730,14 @@ mod tests {
         assert_eq!(emby.len(), 1, "the Emby page is asked for");
         assert_eq!(emby[0].0, "/api/phone-form/emby");
         let emby = emby.remove(0).1;
-        rt.update(|s, tx| emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["20".repeat(17); 33], "added": null })), tx));
+        rt.update(|s, tx| { let _ = emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["20".repeat(17); 33], "added": null })), tx); });
         settle(&mut rt);
         assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
         assert!(rt.presented("setup-phone").is_some());
         let _ = crate::net::take_test_phone_posts();
 
         // A late Jellyfin reply cannot put its code back or advance Emby.
-        rt.update(|s, tx| late_jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["30".repeat(17); 33], "added": { "what": "jellyfin" } })), tx));
+        rt.update(|s, tx| { let _ = late_jelly(s, Ok(serde_json::json!({ "open": true, "qr": vec!["30".repeat(17); 33], "added": { "what": "jellyfin" } })), tx); });
         settle(&mut rt);
         assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
         assert_eq!(rt.state.setup, Some(Step::Server(ServerKind::Emby)), "the late reply neither closes nor advances Emby");
@@ -752,8 +755,40 @@ mod tests {
         assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none());
         let closed = crate::net::take_test_phone_posts();
         assert!(closed.iter().any(|(path, _)| path == "/api/phone-form/close"), "{:?}", closed.iter().map(|(path, _)| path).collect::<Vec<_>>());
-        rt.update(|s, tx| late_emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["40".repeat(17); 33], "added": null })), tx));
+        rt.update(|s, tx| { let _ = late_emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["40".repeat(17); 33], "added": null })), tx); });
         settle(&mut rt);
         assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none(), "a reply after close is dropped");
+    }
+
+    /// A TV polls its open phone form every second; the same page back changes nothing, so the view stays as it is.
+    #[test]
+    fn an_unchanged_phone_form_poll_reply_does_not_change_the_view() {
+        use crate::model::ServerKind;
+        if !on_tv() { return; }
+        let _ = crate::net::take_test_phone_posts();
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(ServerKind::Jellyfin));
+            s.server_kind = ServerKind::Jellyfin;
+        });
+        let first = crate::net::take_test_phone_posts().remove(0).1;
+        let page = serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null });
+        assert!(rt.update_if(|s, tx| first(s, Ok(page.clone()), tx)), "the first reply fills the page");
+        settle(&mut rt);
+        assert!(rt.presented("setup-phone").is_some());
+
+        rt.update(|s, tx| { let now = tx.clock() + 2.0; s.follow_phone_form(now, tx); });
+        let poll = crate::net::take_test_phone_posts().remove(0).1;
+        let before = rt.state.phone_form.clone();
+        assert!(!rt.update_if(|s, tx| poll(s, Ok(page.clone()), tx)), "an unchanged poll reply redrew the view");
+        assert_eq!(rt.state.phone_form, before);
+
+        rt.update(|s, tx| { let now = tx.clock() + 3.0; s.follow_phone_form(now, tx); });
+        let poll = crate::net::take_test_phone_posts().remove(0).1;
+        let changed = serde_json::json!({ "open": true, "qr": vec!["20".repeat(17); 33], "added": null });
+        assert!(rt.update_if(|s, tx| poll(s, Ok(changed), tx)), "a changed page is drawn");
+        let want = "20".repeat(17);
+        assert_eq!(rt.state.phone_form.as_ref().unwrap()["qr"][0].as_str(), Some(want.as_str()));
+        assert!(include_str!("../net.rs").contains("handle.update_if(move |s, tx| { s.enter(); apply(s, result, tx) })"), "the POST path uses update_if's answer");
+        let _ = crate::net::take_test_phone_posts();
     }
 }
