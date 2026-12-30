@@ -232,16 +232,53 @@ fn showing(s: &State, what: Do) -> bool {
     }
 }
 
+/// The More sheet alone is the open panel, not the list of shortcuts or another device's screen over it.
+fn more_sheet_open(s: &State) -> bool {
+    #[cfg(linked)]
+    if s.devices.covers() { return false; }
+    !s.keys.list && s.play.as_ref().is_some_and(|p| p.player_more && p.player_menu.is_none() && !p.stats_open_active() && !p.streams_open && !s.player_sources && !s.player_episodes)
+}
+
+/// Whether `what` is a row of the open More sheet, so its key can do what the row does from there.
+fn more_sheet_key(s: &State, what: Do) -> bool {
+    let Some(p) = s.play.as_ref().filter(|p| p.player_more) else { return false };
+    let live = p.is_live();
+    match what {
+        Do::OnNow => live,
+        Do::Streams => live && s.can_choose_stream(),
+        Do::Tracks => {
+            #[cfg(engine)]
+            { video(p).is_some_and(|v| !live || v.tracks().iter().any(|t| t.kind == 2 && t.readable)) }
+            #[cfg(not(engine))]
+            { false }
+        }
+        Do::Copies => !live && p.item.tmdb.is_some(),
+        Do::Episodes => !live && p.item.tmdb.is_some() && p.item.show,
+        Do::Next => !p.queue.is_empty(),
+        Do::Devices => {
+            #[cfg(linked)]
+            { crate::devices::linked() }
+            #[cfg(not(linked))]
+            { false }
+        }
+        Do::FullScreen => cfg!(not(target_os = "android")),
+        Do::Small => cfg!(not(target_os = "android")) && crate::small::possible(),
+        Do::Mute => true,
+        _ => false,
+    }
+}
+
 /// A key going down, before anything else has it. None: it isn't a shortcut here, or only what comes after can do it.
 pub(crate) fn press(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let desktop = desktop_layout();
     // Whatever was waited for, something else is wanted now.
     (s.keys.play, s.keys.results) = (None, false);
     let place = if desktop { place(s, tx) } else { Place::Page };
+    let more = place == Place::Panel && more_sheet_open(s);
     let found = TABLE.iter().find_map(|(k, keys)| {
         let holds = |chord: &Chord| match place {
             _ if !desktop => k.everywhere,
-            Place::Panel => showing(s, k.does) && !(types(chord) && tx.text_focused()),
+            Place::Panel => (showing(s, k.does) || more && more_sheet_key(s, k.does)) && !(types(chord) && tx.text_focused()),
             Place::Search | Place::Field => k.holds.contains(&place) || k.holds.contains(&Place::Page) && !types(chord),
             _ => k.holds.contains(&place),
         };
@@ -251,7 +288,15 @@ pub(crate) fn press(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     let Some((k, nth)) = found else { return s.keys.list.then_some(false) };
     // Held down, it's done once; the rest of the presses are no one else's either.
     if tx.key_repeat() && !k.repeats { return desktop.then_some(true); }
-    let done = if place == Place::Panel && !matches!(k.does, Do::Timing | Do::Letters) { close(s, k.does, tx); Some(true) } else { act(s, k.does, nth, ev, tx) };
+    let done = if place == Place::Panel && !matches!(k.does, Do::Timing | Do::Letters) {
+        if more && more_sheet_key(s, k.does) {
+            // Do the row's work, closing the sheet as the row does (Mute leaves it open).
+            if k.does != Do::Mute {
+                if let Some(p) = &mut s.play { p.close_panels(); }
+            }
+            act(s, k.does, nth, ev, tx)
+        } else { close(s, k.does, tx); Some(true) }
+    } else { act(s, k.does, nth, ev, tx) };
     if done == Some(true) && desktop {
         let clock = s.clock;
         if let Some(p) = &mut s.play { p.shown_until = clock + 3.0; } else { s.title_entry_touched = true; s.stir(tx); }

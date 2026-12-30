@@ -986,6 +986,99 @@ fn the_more_sheet_names_the_same_keys_as_the_row() {
     assert_eq!(help(&rt, "more-episodes"), wants("Episodes", "E"));
 }
 
+/// The More sheet's keys do its rows' work: the sheet closes and the thing the row names opens, or the setting changes.
+#[test]
+fn the_more_sheets_keys_do_what_its_rows_do() {
+    if !on_computer() { return; }
+    let key = |rt: &mut Runtime<State>, text: &str| {
+        let ev = rune::KeyEvent { key: rune::Key::Text(text.to_string()), mods: Default::default() };
+        rt.key(ev.clone());
+        rt.key_up(ev);
+        frames(rt, 5);
+    };
+    let film = |rt: &mut Runtime<State>, tmdb: Option<i64>, show: bool, queue: Vec<crate::Playing>| {
+        rt.update(move |s, _| {
+            s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), tmdb, show, ..Default::default() }, queue);
+            if let Some(p) = &mut s.play { p.player_more = true; }
+        });
+        frames(rt, 5);
+    };
+    let sheet_closed = |rt: &Runtime<State>| !rt.state.play.as_ref().unwrap().player_more;
+
+    let mut rt = runtime(|_| {});
+    film(&mut rt, Some(7), false, vec![]);
+    key(&mut rt, "s");
+    assert!(rt.state.player_sources && sheet_closed(&rt), "Sources (S)");
+
+    let mut rt = runtime(|_| {});
+    film(&mut rt, Some(7), true, vec![]);
+    key(&mut rt, "e");
+    assert!(rt.state.player_episodes && sheet_closed(&rt), "Episodes (E)");
+
+    let mut rt = runtime(|_| {});
+    let next = crate::Playing { media_key: "movie|p|2".into(), title: "Another".into(), ..Default::default() };
+    film(&mut rt, Some(7), true, vec![next]);
+    key(&mut rt, "n");
+    assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "movie|p|2", "Next episode (N)");
+    assert!(!rt.state.play.as_ref().unwrap().player_more, "Next episode closes the sheet");
+
+    let mut rt = runtime(|_| {});
+    film(&mut rt, Some(7), true, vec![]);
+    key(&mut rt, "m");
+    assert!(rt.state.play.as_ref().unwrap().muted, "Mute (M)");
+
+    let mut rt = runtime(|_| {});
+    film(&mut rt, Some(7), true, vec![]);
+    key(&mut rt, "f");
+    assert!(rt.state.fullscreen && sheet_closed(&rt), "Fullscreen (F)");
+
+    if crate::small::possible() {
+        let mut rt = runtime(|_| {});
+        film(&mut rt, Some(7), true, vec![]);
+        key(&mut rt, "p");
+        assert!(rt.state.small && sheet_closed(&rt), "Small player (P)");
+    }
+
+    #[cfg(linked)]
+    {
+        crate::devices::pretend();
+        let mut rt = runtime(|_| {});
+        film(&mut rt, Some(7), true, vec![]);
+        key(&mut rt, "d");
+        assert!(rt.state.devices.open && sheet_closed(&rt), "Play on another device (D)");
+    }
+
+    #[cfg(engine)]
+    {
+        let mut rt = runtime(|_| {});
+        film(&mut rt, Some(7), true, vec![]);
+        assert!(rt.state.play.as_ref().is_some_and(|p| p.video.is_some()), "the engine is open");
+        key(&mut rt, "a");
+        assert!(matches!(rt.state.play.as_ref().unwrap().player_menu, Some(crate::PlayerMenu::Tracks)), "Audio & subtitles (A)");
+        assert!(sheet_closed(&rt), "Tracks closes the sheet");
+    }
+
+    crate::HELD.set(Some((100.0, 400.0)));
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| {
+        live::watch_these(s, live::Offer { title: "A game".into(), ways: vec![("One".into(), vec!["p|1".into(), "p|2".into()])], ..Default::default() });
+        if let Some(p) = &mut s.play { p.player_more = true; }
+    });
+    frames(&mut rt, 5);
+    key(&mut rt, "c");
+    assert!(rt.state.play.as_ref().is_some_and(|p| p.streams_open && !p.player_more) && live::on_now_open(&rt.state), "On now (C)");
+
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| {
+        live::watch_these(s, live::Offer { title: "A game".into(), ways: vec![("One".into(), vec!["p|1".into(), "p|2".into()])], ..Default::default() });
+        if let Some(p) = &mut s.play { p.player_more = true; }
+    });
+    frames(&mut rt, 5);
+    key(&mut rt, "s");
+    assert!(rt.state.play.as_ref().is_some_and(|p| p.streams_open && !p.player_more) && !live::on_now_open(&rt.state), "Streams (S)");
+    crate::HELD.set(None);
+}
+
 /// A TV's keyboard edits a folder path in the folder field, on its keys and from another device, and not in search.
 #[test]
 fn a_tv_types_a_folder_path_into_the_folder_field() {
