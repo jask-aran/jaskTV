@@ -1161,6 +1161,18 @@ impl Api {
     /// pressed play, as it has no cache check), else through this machine's TorrServer. A service that was tried and
     /// couldn't give a link falls back to the usual engine, with a note saying why.
     pub(super) fn play_torrent(&self, core: &Core, key: &str, host: &str, debrid: &Debrid) -> Option<String> {
+        self.play_torrent_run(core, key, host, debrid, |core, r, at| debrid.open(core, r, at))
+    }
+
+    /// The play itself; `open` is the debrid open call, passed in so tests can see what the provider is asked for.
+    fn play_torrent_run(
+        &self,
+        core: &Core,
+        key: &str,
+        host: &str,
+        debrid: &Debrid,
+        open: impl FnOnce(&Core, &TorrentRef, Option<(u32, u32)>) -> Play,
+    ) -> Option<String> {
         let title = addons::Key::parse(key).filter(addons::Key::torrent)?;
         forget_note(key);
         let (hash, _) = title.hash();
@@ -1175,13 +1187,19 @@ impl Api {
         });
         let magnet = known.link.trim();
         let magnet = if magnet.starts_with("magnet:") { magnet.to_string() } else { String::new() };
-        let r = TorrentRef { hash: &hash, magnet: &magnet, file: &known.name, size: known.size };
         let at = title.at.map(|(s, e)| {
             (
                 s.clamp(0, i64::from(u32::MAX)) as u32,
                 e.clamp(0, i64::from(u32::MAX)) as u32,
             )
         });
+        // A torrent found by hash under another episode's key carries that episode's name. Passing it on would make
+        // pick() prefer that exact name over the season and episode asked for, so an episode ask leaves it to pick().
+        let file = match at {
+            Some((s, e)) if !jasktv_engine::release::is_episode_file(&known.name, s, e) => "",
+            _ => known.name.as_str(),
+        };
+        let r = TorrentRef { hash: &hash, magnet: &magnet, file, size: known.size };
         let active = debrid.status(core)["active"].as_str().map(str::to_string);
         let try_provider = match active.as_deref() {
             Some("realdebrid") => true,
@@ -1189,7 +1207,7 @@ impl Api {
             None => false,
         };
         if try_provider {
-            match debrid.open(core, &r, at) {
+            match open(core, &r, at) {
                 Play::Link { url, .. } => {
                     self.opened_torrent(core, key, known);
                     return Some(url);
@@ -1531,6 +1549,90 @@ mod tests {
         let out = core.api.sources_run(&core, &ix, false, id, None, true, false, SourcePolicy::default(), &titles, |_, _| HashMap::new());
         let rows = out["sources"].as_array().unwrap();
         assert!(rows.iter().any(|r| r["origin"] == "torrent" && r["from"] == "Test"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_episode_asked_after_another_leaves_the_file_to_the_episode_not_the_old_name() {
+        let (core, dir) = core_at("after", config("", ""));
+        let hash = "d".repeat(40);
+        let after = format!("tor|show:77:1:2|after.{hash}");
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        core.api.opened_torrents.lock().unwrap().insert(
+            format!("tor|show:77:1:1|{hash}"),
+            Torrent {
+                link: format!("magnet:?xt=urn:btih:{hash}"),
+                name: "Show.S01E01.mkv".into(),
+                hash: hash.clone(),
+                from: "Add-on".into(),
+                size: Some(100),
+                at: 0,
+            },
+        );
+        let asked = Arc::new(Mutex::new(Vec::<(String, Option<(u32, u32)>)>::new()));
+        let seen = asked.clone();
+        let url = core
+            .api
+            .play_torrent_run(&core, &after, "127.0.0.1", &Debrid::new(), move |_, r, at| {
+                seen.lock().unwrap().push((r.file.to_string(), at));
+                Play::Link { url: "https://cdn.example/episode".into(), headers: Vec::new() }
+            })
+            .expect("the service plays it");
+        assert_eq!(url, "https://cdn.example/episode");
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [("".to_string(), Some((1, 2)))],
+            "E01's file name must not be handed over for an E02 ask"
+        );
+
+        // A remembered name that really is this episode stays, and a film's file name stays too.
+        let second_hash = "e".repeat(40);
+        let second = format!("tor|show:77:1:2|after.{second_hash}");
+        core.api.opened_torrents.lock().unwrap().insert(
+            second.clone(),
+            Torrent {
+                link: format!("magnet:?xt=urn:btih:{second_hash}"),
+                name: "Show.S01E02.mkv".into(),
+                hash: second_hash,
+                from: "Add-on".into(),
+                size: Some(100),
+                at: 0,
+            },
+        );
+        let kept = Arc::new(Mutex::new(String::new()));
+        let seen = kept.clone();
+        core.api
+            .play_torrent_run(&core, &second, "127.0.0.1", &Debrid::new(), move |_, r, _| {
+                *seen.lock().unwrap() = r.file.to_string();
+                Play::Link { url: "https://cdn.example/second".into(), headers: Vec::new() }
+            })
+            .expect("the service plays it");
+        assert_eq!(kept.lock().unwrap().as_str(), "Show.S01E02.mkv");
+
+        let film_hash = "f".repeat(40);
+        let film = format!("tor|movie:77|{film_hash}");
+        core.api.opened_torrents.lock().unwrap().insert(
+            film.clone(),
+            Torrent {
+                link: format!("magnet:?xt=urn:btih:{film_hash}"),
+                name: "Film.2020.mkv".into(),
+                hash: film_hash,
+                from: "Add-on".into(),
+                size: Some(100),
+                at: 0,
+            },
+        );
+        let kept = Arc::new(Mutex::new(String::new()));
+        let seen = kept.clone();
+        core.api
+            .play_torrent_run(&core, &film, "127.0.0.1", &Debrid::new(), move |_, r, _| {
+                *seen.lock().unwrap() = r.file.to_string();
+                Play::Link { url: "https://cdn.example/film".into(), headers: Vec::new() }
+            })
+            .expect("the service plays it");
+        assert_eq!(kept.lock().unwrap().as_str(), "Film.2020.mkv");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
