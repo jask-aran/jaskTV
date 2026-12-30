@@ -36,7 +36,7 @@ const TOKEN: Duration = Duration::from_secs(23 * 3600);
 const FOUND: Duration = Duration::from_secs(1800);
 /// How many languages are looked for, each with a question of its own: together one language would crowd out the others.
 const LANGUAGES: usize = 5;
-const SHOWN: usize = 40;
+const SHOWN: usize = 25;
 /// How many copies' choices are remembered, and how large a file of subtitles may be.
 const COPIES: usize = 500;
 const LARGEST: u64 = 4 << 20;
@@ -492,7 +492,11 @@ impl Subtitles {
         let Some(body) = body else {
             return Some(match what {
                 "" => self.status(&account),
-                "kept" => self.kept(q("k")),
+                "kept" => {
+                    let mut kept = self.kept(q("k"));
+                    kept["status"] = self.status(&account);
+                    kept
+                }
                 "find" => {
                     let title = Title { tmdb: n("tmdb"), show: q("show") == "1", at: n("s").zip(n("e")), name: q("title").chars().take(120).collect() };
                     let hash = if account.on && !self.key.is_empty() { self.hash(core, q("k")) } else { None };
