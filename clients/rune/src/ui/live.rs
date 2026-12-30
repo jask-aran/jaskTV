@@ -3206,6 +3206,47 @@ mod tests {
         assert!(rt.presented(&format!("rec-guide-p|1-{past}")).is_none(), "a past programme offers no recording");
         assert!(rt.presented(&format!("rec-guide-p|1-{}", rt.state.live.now - 5 * MIN)).is_some(), "a programme on now offers recording");
     }
+
+    /// A guide rebuild checks an unset and a set programme rule without formatting marks.
+    #[test]
+    fn guide_record_icons_check_their_rules_without_formatting_a_mark_per_frame() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Guide, size, |g| {
+            g.refresh = f64::MAX; g.sport_at = f64::MAX; g.tv_at = f64::MAX; g.browse_at = f64::MAX; g.now_at = f64::MAX;
+        });
+        let (mut unset, mut set) = (0i64, 0i64);
+        rt.update(|s, _| {
+            s.rec.made_up = true;
+            unset = s.live.now + MIN;
+            set = unset;
+            s.rec.rules.insert(format!("programme|p|2|{set}"));
+            let ch = |key: &str, name: &str, schedule: usize| Channel { key: key.into(), name: name.into(), category: "News".into(), logo: None, favourite: false, schedule: Some(schedule), saved_order: None, group: None, header: false };
+            s.live.data = Window {
+                channels: vec![ch("p|1", "One", 0), ch("p|2", "Two", 1)],
+                groups: vec![],
+                schedules: vec![vec![(unset, unset + 35 * MIN, "Unset Show".into())], vec![(set, set + 25 * MIN, "Set Show".into())]],
+                from: unset - DAY, until: unset + DAY, stale: false, preferred_regions: vec![], guide_loading: false, sorting: false, cached: false, categories: Default::default(),
+            };
+            s.live.origin = unset;
+            s.live.x = 0.0;
+            s.live.group = Group::All;
+            s.live.filter();
+        });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        let unset_key = format!("rec-guide-p|1-{unset}");
+        let set_key = format!("rec-guide-p|2-{set}");
+        let help_of = |rt: &rune::Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.help);
+        assert_eq!(help_of(&rt, &unset_key).as_deref(), Some("Record · Starts 2 min early · Ends 5 min late"), "an unset guide icon is drawn");
+        assert_eq!(help_of(&rt, &set_key).as_deref(), Some("Recording set"), "a set guide icon is drawn");
+        crate::recordings::clear_mark_calls();
+        // Rename the first channel so the counted window is known to rebuild the guide cells, not keep the old frame.
+        rt.update(|s, _| { s.live.data.channels[0].name = "Renamed One".into(); s.live.version += 1; });
+        for _ in 0..6 { rt.frame(1.0 / 60.0); }
+        assert!(text(&rt, "Renamed One"), "the guide was rebuilt during the counted frames");
+        assert_eq!(help_of(&rt, &unset_key).as_deref(), Some("Record · Starts 2 min early · Ends 5 min late"), "the rebuilt guide keeps its unset icon");
+        assert_eq!(help_of(&rt, &set_key).as_deref(), Some("Recording set"), "the rebuilt guide keeps its set icon");
+        assert_eq!(crate::recordings::mark_calls(), 0, "drawing guide record icons formatted marks");
+    }
 }
 
 #[cfg(test)]
