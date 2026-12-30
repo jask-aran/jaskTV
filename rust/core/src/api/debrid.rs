@@ -206,7 +206,8 @@ impl Debrid {
                 if let Some(i) = pending.iter().position(|(h, _)| *h == norm) {
                     if pending[i].1.is_empty() { pending[i].1 = magnet_of(r, &norm); }
                 } else {
-                    pending.push((norm, magnet_of(r, &norm)));
+                    let magnet = magnet_of(r, &norm);
+                    pending.push((norm, magnet));
                 }
             }
         }
