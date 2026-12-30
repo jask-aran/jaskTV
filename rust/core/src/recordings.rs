@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod capture;
 pub mod plan;
+pub mod run;
 pub use plan::{clash, decide, jobs, turn};
 
 /// The kind of rule: one programme, a series' new episodes, or every game a team plays.

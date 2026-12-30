@@ -11122,7 +11122,7 @@ mod torrent_stats_tests {
         ];
         for (name, overlay) in [("PC", false), ("phone", false), ("TV", false)] {
             let view = stats_view(vec![("Video", "HEVC".to_string())], &st, duration, 10.0, false, true, 1.0, overlay);
-            assert_eq!(view.rows, want, "{name}");
+            assert_eq!(view.rows.iter().map(|(a, b)| (a.to_string(), b.clone())).collect::<Vec<_>>(), want, "{name}");
             assert_eq!((view.health, view.show_disk, view.down_label, view.torrent), ("Smooth", false, "Download", true), "{name}");
             assert!((view.bitrate as f64 - expected_bitrate).abs() < 1000.0, "{name}: the measured start rate gives way to size over length");
             assert!(!view.rows.iter().any(|(k, _)| k.contains("RAM") || k.contains("Disk")), "{name}: rows that mean nothing for a torrent are left out");
