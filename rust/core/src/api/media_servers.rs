@@ -1547,7 +1547,7 @@ mod tests {
         let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
         assert_eq!((kind, got.key.as_str(), item.as_str()), (Kind::Jellyfin, Kind::Jellyfin.setting(), "item123"));
         let scanned = SETTINGS_SCANNED.with(|c| c.get());
-        assert!(scanned <= 8, "resolving one id scanned {scanned} of 600 unrelated settings");
+        assert_eq!(scanned, 8, "resolving one id scanned {scanned} settings instead of the 8 media-server keys among 600");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1596,7 +1596,7 @@ mod tests {
         SETTINGS_SCANNED.with(|c| c.set(0));
         let rev = servers.revision_for(&link);
         let scanned = SETTINGS_SCANNED.with(|c| c.get());
-        assert!(scanned <= 16, "hashing a revision scanned {scanned} of 800 unrelated settings");
+        assert_eq!(scanned, 8, "hashing a revision scanned {scanned} settings instead of the 8 media-server keys among 800");
         link.put_record("st", "a-other-0000", json!({ "kept": false })).unwrap();
         assert_eq!(servers.revision_for(&link), rev, "an unrelated setting does not move the revision");
         link.put_record("st", Kind::Plex.setting(), json!({ "base": "http://changed.test", "token": "t", "user": "u", "name": "Plex" }))
