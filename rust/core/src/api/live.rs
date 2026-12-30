@@ -743,7 +743,7 @@ pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
             let source = crate::provider::source_key(&kind, &copied.0, &copied.1);
             let link = core.api.live.link(&source, id)?;
             if kind == "M3U" {
-                return Some(link);
+                return Some(crate::free::playing(link));
             }
             return core
                 .provider
