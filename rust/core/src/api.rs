@@ -3742,7 +3742,12 @@ impl Api {
     }
 
     fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
-        let (input, agent) = self.source(core, ix, key)?;
+        // The player's play probe goes through the active debrid service first, as playing the torrent does.
+        let (input, agent) = if key.starts_with("tor|") && matches!(ask, Ask::Play) {
+            self.play_torrent(core, key, "127.0.0.1", &self.debrid).map(|u| (u, None))?
+        } else {
+            self.source(core, ix, key)?
+        };
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
         c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language:chapter=start_time,end_time:chapter_tags=title", "-of", "json"]);
@@ -5201,17 +5206,17 @@ impl Api {
             shown += usize::from(core.link.synced(|s| still_watching(s, &profile, &item)));
             out.push(item);
         }
-        // Imported progress, history and saved titles come after positions, newest first like the rest.
+        // Imported places join by time after the positions; saved-only and finished titles aren't Continue watching.
+        // They aren't cut by the positions' cap either: the sort below and visible_watching's take decide the 24.
         for show in [false, true] {
             for row in self.titles.imported(core, show) {
+                if row["completed"] == true || row["p"].as_i64().unwrap_or(0) <= 0 {
+                    continue;
+                }
                 let identity = row["identity"].as_str().unwrap_or("").to_string();
                 if identity.is_empty() || !seen_titles.insert(identity.clone()) {
                     continue;
                 }
-                if shown >= WATCHING_SHOWN && only.as_ref().is_some_and(|o| !o.contains(&identity)) {
-                    continue;
-                }
-                shown += usize::from(core.link.synced(|s| still_watching(s, &profile, &row)));
                 out.push(row);
             }
         }

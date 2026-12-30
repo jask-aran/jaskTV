@@ -918,7 +918,7 @@ trait Target {
 
 fn xp_key(profile: &str, row: &PlannedRow) -> String {
     let kind = if row.show { "series" } else { "movie" };
-    let at = row.at.map_or_else(|| "0:0".to_string(), |(s, e)| format!("{s}:{e}"));
+    let at = row.at.map(|(s, e)| format!("{s}:{e}")).unwrap_or_default();
     format!("p:{profile}|ext|{kind}|{}|{at}", row.item)
 }
 
@@ -1619,8 +1619,8 @@ mod tests {
         let s = target.state.lock().unwrap();
         assert_eq!(s.active, "third", "the profile selected during the import stays selected");
         assert_eq!(s.positions, vec![("main".to_string(), 123_000)], "the playing profile's position stays its own");
-        assert!(s.xp.contains_key("p:sam|ext|movie|tt0133093|0:0"));
-        assert!(!s.xp.contains_key("p:main|ext|movie|tt0133093|0:0"));
+        assert!(s.xp.contains_key("p:sam|ext|movie|tt0133093|"));
+        assert!(!s.xp.contains_key("p:main|ext|movie|tt0133093|"));
     }
 
     #[test]
@@ -1658,7 +1658,7 @@ mod tests {
         let target = FakeTarget::new();
         let first = run_apply(&stremio_plan(vec![old], vec![]), &target, &FakeSink::new()).unwrap();
         assert_eq!((first.added["saved"].as_u64(), first.added["progress"].as_u64()), (Some(0), Some(1)));
-        let key = "p:main|ext|movie|tt0133093|0:0";
+        let key = "p:main|ext|movie|tt0133093|";
         let before = target.state.lock().unwrap().xp.get(key).cloned().unwrap();
         assert_eq!((before["saved"].as_bool(), before["p"].as_i64()), (Some(false), Some(120_000)));
         let mut saved = movie_item();
@@ -1685,7 +1685,7 @@ mod tests {
         let _ = run_apply(&plan(row(500, 100, false, false)), &target, &FakeSink::new()).unwrap();
         let second = run_apply(&plan(row(900, 50, true, true)), &target, &FakeSink::new()).unwrap();
         assert_eq!((second.added["saved"].as_u64(), second.added["watched"].as_u64(), second.added["progress"].as_u64()), (Some(1), Some(1), Some(0)));
-        let key = "p:main|ext|movie|tt777|0:0";
+        let key = "p:main|ext|movie|tt777|";
         let s = target.state.lock().unwrap();
         let v = s.xp.get(key).unwrap();
         assert_eq!((v["p"].as_i64(), v["t"].as_i64(), v["saved"].as_bool(), v["watched"].as_bool()), (Some(500), Some(100), Some(true), Some(true)));
@@ -2095,7 +2095,7 @@ mod tests {
     #[test]
     fn a_newer_stremio_completion_clears_the_old_resume_position() {
         let target = FakeTarget::new();
-        let key = "p:main|ext|movie|tt777|0:0";
+        let key = "p:main|ext|movie|tt777|";
         target.state.lock().unwrap().xp.insert(key.into(), json!({
             "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": true, "watched": false,
             "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
@@ -2117,7 +2117,7 @@ mod tests {
     #[test]
     fn a_newer_completion_without_a_duration_keeps_the_old_one() {
         let target = FakeTarget::new();
-        let key = "p:main|ext|movie|tt777|0:0";
+        let key = "p:main|ext|movie|tt777|";
         target.state.lock().unwrap().xp.insert(key.into(), json!({
             "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": true, "watched": false,
             "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
@@ -2160,7 +2160,7 @@ mod tests {
     #[test]
     fn a_newer_saved_row_without_a_position_keeps_existing_progress() {
         let target = FakeTarget::new();
-        let key = "p:main|ext|movie|tt777|0:0";
+        let key = "p:main|ext|movie|tt777|";
         target.state.lock().unwrap().xp.insert(key.into(), json!({
             "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": false, "watched": false,
             "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
@@ -2210,13 +2210,13 @@ mod tests {
         assert!(change.changed && change.saved);
         assert_eq!(link.profile().as_str(), "third", "a profile switch made during the write stays");
         assert_eq!(link.synced(|s| s.positions.get("main|movie|playing").cloned()).unwrap()["p"].as_i64(), Some(1000));
-        assert!(link.shared("xp", "p:sam|ext|movie|tt0133093|0:0").is_some());
-        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
+        assert!(link.shared("xp", "p:sam|ext|movie|tt0133093|").is_some());
+        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|").is_none());
         assert_eq!(link.synced(|s| s.shared.keys().filter(|(c, _)| c == "xp").count()), 1, "one record for one profile");
         assert_eq!(shared.get(), 0, "signed out: there is no sealed record to share");
         let err = link_remember(&link, "deleted", &row, || Ok(()), |_| {}).unwrap_err();
         assert_eq!(err, "That profile isn’t here any more.");
-        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
+        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|").is_none());
         drop(link);
         let _ = std::fs::remove_dir_all(dir);
     }

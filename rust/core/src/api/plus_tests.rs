@@ -322,3 +322,173 @@ fn subtitle_offers_and_fetch_work_through_addons_and_keep_urls_in_core() {
     assert_eq!((code, v["error"].as_str()), (400, Some("Expected {k, offer}.")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_nuvio_series_progress_takes_its_name_from_the_same_titles_library_row() {
+    let dir = temp_dir("nuvio-name");
+    let core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    let bytes = json!({ "format": "nuvio-backup", "version": 1, "profiles": [{ "profile": { "profile_index": 1, "name": "Sam" },
+        "data": {
+            "progress": [{ "content_id": "tt0903747", "content_type": "series", "season": 1, "episode": 1,
+                "position": 120000, "duration": 600000, "last_watched": 1700000000000i64 }],
+            "library": [{ "content_id": "tt0903747", "content_type": "series", "name": "Saved Show", "added_at": 1700000001000i64 }]
+        } }] }).to_string().into_bytes();
+    let q = HashMap::from([
+        ("source".to_string(), "nuvio".to_string()),
+        ("targets".to_string(), json!({ "profiles": { "sam": "main" } }).to_string()),
+    ]);
+    let (code, preview) = core.api.handle(&core, &["import", "file"], &q, Some(&bytes[..])).unwrap();
+    assert_eq!(code, 200, "{preview}");
+    let plan = preview["plan"].as_str().unwrap().to_string();
+    let body = json_body(json!({ "plan": plan }));
+    let (code, report) = core.api.handle(&core, &["import", "apply"], &HashMap::new(), Some(&body[..])).unwrap();
+    assert_eq!(code, 200, "{report}");
+    assert_eq!((report["added"]["saved"].as_u64(), report["added"]["progress"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(report["failed"], json!([]), "{report}");
+    let stored = core.link.shared("xp", "p:main|ext|series|tt0903747|1:1").expect("the episode row is stored");
+    assert_eq!(stored["meta"]["name"].as_str(), Some("Saved Show"), "the progress row borrows the library row's name");
+    let rows = core.api.titles.imported(&core, true);
+    assert!(rows.iter().any(|r| r["card"]["title"] == "Saved Show"), "{rows:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_only_imported_title_stays_out_of_continue_watching_and_on_the_watchlist() {
+    let dir = temp_dir("saved-only");
+    let core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    let local = core.api.titles.put(false, "ttsavedonly", json!({ "id": "ttsavedonly", "type": "movie", "name": "Only Saved" })).unwrap();
+    let row = ext_titles::ImportedRow { show: false, item: "ttsavedonly".into(), at: None, p: 0, d: 0, t: 4_000_000_000_000,
+        saved: true, watched: false, meta: json!({ "id": "ttsavedonly", "type": "movie", "name": "Only Saved" }) };
+    core.api.titles.remember(&core, row).unwrap();
+    let (code, v) = core.api.handle(&core, &["library"], &HashMap::new(), None).unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert!(v["watching"].as_array().unwrap().iter().all(|r| r["card"]["tmdb"].as_i64() != Some(local)), "saved only is not continue watching: {v}");
+    assert!(v["watchlist"].as_array().unwrap().iter().any(|c| c["tmdb"].as_i64() == Some(local)), "it stays on the watchlist: {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_newer_imported_place_joins_continue_watching_ahead_of_older_positions_past_the_cap() {
+    let dir = temp_dir("cap");
+    let core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    for i in 0..24 {
+        let item = format!("ttold{i}");
+        let local = core.api.titles.put(false, &item, json!({ "id": item, "type": "movie", "name": format!("Old {i}") })).unwrap();
+        let key = format!("add|some|movie:{local}|p{i}");
+        core.link.remember_position(&format!("main|{key}"), json!({ "p": 50_000, "d": 100_000, "t": 1_000_000_000_000i64 + i }));
+    }
+    let fresh = "ttfreshplace";
+    let local = core.api.titles.put(false, fresh, json!({ "id": fresh, "type": "movie", "name": "Fresh Place" })).unwrap();
+    let row = ext_titles::ImportedRow { show: false, item: fresh.into(), at: None, p: 60_000, d: 120_000, t: 2_000_000_000_000,
+        saved: false, watched: false, meta: json!({ "id": fresh, "type": "movie", "name": "Fresh Place" }) };
+    core.api.titles.remember(&core, row).unwrap();
+    let (code, v) = core.api.handle(&core, &["watching"], &HashMap::new(), None).unwrap();
+    assert_eq!(code, 200, "{v}");
+    let rows = v.as_array().expect("watching is a list");
+    assert_eq!(rows.len(), 24, "the cap still holds: {v}");
+    assert_eq!(rows[0]["card"]["tmdb"].as_i64(), Some(local), "the newer imported place comes first: {v}");
+    assert!(rows.iter().any(|r| r["card"]["tmdb"].as_i64() == Some(local)), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imported_films_and_series_without_an_episode_never_show_season_zero() {
+    let dir = temp_dir("no-season-zero");
+    let core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    core.link.put_record("xp", "p:main|ext|movie|ttlegacy|0:0", json!({
+        "p": 60_000, "d": 120_000, "t": 5_000, "saved": true, "watched": false,
+        "meta": { "id": "ttlegacy", "type": "movie", "name": "Legacy Film" }
+    })).unwrap();
+    let legacy = core.api.titles.imported(&core, false);
+    let legacy = legacy.iter().find(|r| r["tmdb"].as_i64() == Some(ext_titles::local_id(false, "ttlegacy"))).expect("legacy row");
+    assert_eq!((legacy["season"].as_i64(), legacy["episode"].as_i64(), legacy["detail"].as_str()), (None, None, None), "{legacy}");
+
+    let bytes = json!({ "format": "nuvio-backup", "version": 1, "profiles": [{ "profile": { "profile_index": 1, "name": "Sam" },
+        "data": {
+            "progress": [{ "content_id": "ttfilm", "content_type": "movie", "position": 120000, "duration": 600000, "last_watched": 1700000000000i64 }],
+            "library": [{ "content_id": "ttshow", "content_type": "series", "name": "Whole Show", "added_at": 1700000001000i64 }]
+        } }] }).to_string().into_bytes();
+    let q = HashMap::from([
+        ("source".to_string(), "nuvio".to_string()),
+        ("targets".to_string(), json!({ "profiles": { "sam": "main" } }).to_string()),
+    ]);
+    let (code, preview) = core.api.handle(&core, &["import", "file"], &q, Some(&bytes[..])).unwrap();
+    assert_eq!(code, 200, "{preview}");
+    let plan = preview["plan"].as_str().unwrap().to_string();
+    let body = json_body(json!({ "plan": plan }));
+    let (code, report) = core.api.handle(&core, &["import", "apply"], &HashMap::new(), Some(&body[..])).unwrap();
+    assert_eq!(code, 200, "{report}");
+    assert_eq!(report["failed"], json!([]), "{report}");
+    assert!(core.link.shared("xp", "p:main|ext|movie|ttfilm|").is_some(), "a film is stored without an episode suffix");
+    assert!(core.link.shared("xp", "p:main|ext|series|ttshow|").is_some(), "a whole series is stored without an episode suffix");
+    assert!(core.link.shared("xp", "p:main|ext|movie|ttfilm|0:0").is_none());
+    assert!(core.link.shared("xp", "p:main|ext|series|ttshow|0:0").is_none());
+    let films = core.api.titles.imported(&core, false);
+    let film = films.iter().find(|r| r["tmdb"].as_i64() == Some(ext_titles::local_id(false, "ttfilm"))).expect("imported film");
+    assert_eq!((film["season"].as_i64(), film["episode"].as_i64(), film["detail"].as_str()), (None, None, None), "{film}");
+    let shows = core.api.titles.imported(&core, true);
+    let show = shows.iter().find(|r| r["tmdb"].as_i64() == Some(ext_titles::local_id(true, "ttshow"))).expect("imported series");
+    assert_eq!((show["season"].as_i64(), show["episode"].as_i64(), show["detail"].as_str()), (None, None, None), "{show}");
+
+    let (code, lib) = core.api.handle(&core, &["library"], &HashMap::new(), None).unwrap();
+    assert_eq!(code, 200, "{lib}");
+    let watching = lib["watching"].as_array().unwrap().iter()
+        .find(|r| r["card"]["tmdb"].as_i64() == Some(ext_titles::local_id(false, "ttfilm"))).expect("film in continue watching");
+    assert_eq!((watching["season"].as_i64(), watching["episode"].as_i64(), watching["detail"].as_str()), (None, None, None), "{watching}");
+    let card = lib["watchlist"].as_array().unwrap().iter()
+        .find(|c| c["tmdb"].as_i64() == Some(ext_titles::local_id(true, "ttshow"))).expect("series on the watchlist");
+    assert_ne!(card["activity"]["detail"].as_str(), Some("S0 E0"), "{card}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_playing_probe_of_a_torrent_asks_the_debrid_service_before_the_local_engine() {
+    let dir = temp_dir("probe-debrid");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        for mut r in server.incoming_requests() {
+            let method = r.method().to_string();
+            let url = r.url().to_string();
+            let path = url.split('?').next().unwrap_or(&url).to_string();
+            let mut sink = String::new();
+            let _ = r.as_reader().read_to_string(&mut sink);
+            log.lock().unwrap().push((method.clone(), path.clone()));
+            let (code, body) = match (method.as_str(), path.as_str()) {
+                ("POST", "/torrents/addMagnet") => (201, json!({ "id": "rd1" })),
+                ("GET", "/torrents/info/rd1") => (200, json!({ "status": "downloading",
+                    "files": [{ "id": 4, "path": "Film.mkv", "bytes": 100, "selected": 0 }] })),
+                ("DELETE", "/torrents/delete/rd1") => (204, Value::Null),
+                _ => (404, json!({ "error": "no" })),
+            };
+            let bytes = if code == 204 { Vec::new() } else { body.to_string().into_bytes() };
+            let _ = r.respond(tiny_http::Response::from_data(bytes).with_status_code(code));
+        }
+    });
+    let mut core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    core.link.put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {}).unwrap();
+    {
+        let core_mut = Arc::get_mut(&mut core).expect("the test owns the only core");
+        let api_mut = Arc::get_mut(&mut core_mut.api).expect("the test owns the only api");
+        api_mut.debrid = debrid::Debrid::at(&base);
+    }
+    let hash = "a".repeat(40);
+    let key = format!("tor|movie:77|{hash}");
+    let q = HashMap::from([("k".to_string(), key), ("play".to_string(), "1".to_string())]);
+    let (code, v) = core.api.handle(&core, &["probe"], &q, None).unwrap();
+    assert_eq!(code, 404, "{v}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|(m, p)| m.as_str() == "POST" && p.as_str() == "/torrents/addMagnet"), "the play probe asks the provider: {seen:?}");
+    assert!(seen.iter().any(|(m, p)| m.as_str() == "GET" && p.as_str() == "/torrents/info/rd1"), "the play probe follows the torrent: {seen:?}");
+    assert!(seen.iter().any(|(m, p)| m.as_str() == "DELETE" && p.as_str() == "/torrents/delete/rd1"), "a torrent not ready is deleted: {seen:?}");
+    assert!(!seen.iter().any(|(_, p)| p.starts_with("/stream/")), "the local engine is not asked before the provider answers: {seen:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

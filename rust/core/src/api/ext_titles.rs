@@ -498,7 +498,8 @@ impl ExtTitles {
                 let Some((s, e)) = se.split_once(':') else { continue };
                 let (Ok(s), Ok(e)) = (s.parse::<i64>(), e.parse::<i64>()) else { continue };
                 if s < 0 || e < 0 { continue; }
-                Some((s, e))
+                // Earlier imports wrote 0:0 for a film or a whole show: no episode, not season zero.
+                (s != 0 || e != 0).then_some((s, e))
             };
             let stored = &v["meta"];
             if check_meta(stored).is_err() { continue; }
@@ -539,6 +540,7 @@ impl ExtTitles {
             row["art"] = art;
             row["identity"] = json!(identity);
             row["updated_at"] = json!(s.t);
+            row["p"] = json!(s.p);
             row["progress"] = json!(progress);
             row["left"] = json!(left_text(s.p, s.d));
             row["completed"] = json!(s.completed);

@@ -414,14 +414,30 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
 
     let mut profiles: Vec<Value> = Vec::new();
     for (slot, rows) in planned {
+        // A progress entry carries no title: borrow the name its library or watched row has for the same title.
+        let names: HashMap<(bool, &str), &str> = rows
+            .iter()
+            .filter_map(|r| {
+                let name = r.meta["name"].as_str().map(str::trim).filter(|n| !n.is_empty())?;
+                Some(((r.show, r.item.as_str()), name))
+            })
+            .collect();
         let items: Vec<Value> = rows
             .iter()
             .filter(|r| r.saved || r.watched || r.has_progress)
-            .map(|r| json!({
-                "show": r.show, "item": r.item, "at": r.at.map(|(s, e)| json!([s, e])),
-                "p": r.p, "d": r.d, "t": if r.has_progress { r.progress_t } else { r.other_t },
-                "saved": r.saved, "watched": r.watched, "meta": r.meta,
-            }))
+            .map(|r| {
+                let mut meta = r.meta.clone();
+                if meta["name"].as_str().is_none_or(|n| n.trim().is_empty()) {
+                    if let Some(&name) = names.get(&(r.show, r.item.as_str())) {
+                        meta["name"] = json!(name);
+                    }
+                }
+                json!({
+                    "show": r.show, "item": r.item, "at": r.at.map(|(s, e)| json!([s, e])),
+                    "p": r.p, "d": r.d, "t": if r.has_progress { r.progress_t } else { r.other_t },
+                    "saved": r.saved, "watched": r.watched, "meta": meta,
+                })
+            })
             .collect();
         if items.is_empty() {
             continue;

@@ -117,6 +117,16 @@ impl Debrid {
         }
     }
 
+    /// All three services at a fake address, for tests of routes that use the API's own Debrid.
+    #[cfg(test)]
+    pub(super) fn at(base: &str) -> Debrid {
+        Debrid {
+            bases: Bases { torbox: base.into(), premiumize: base.into(), realdebrid: base.into() },
+            checks: Mutex::new(HashMap::new()),
+            wait: Duration::from_secs(2),
+        }
+    }
+
     pub(super) fn status(&self, core: &Core) -> Value { status_json(active(core).as_ref()) }
 
     /// Verifies the key with the service first; only then replaces the account's one setting.
@@ -668,13 +678,7 @@ mod tests {
         }
     }
 
-    fn on(base: &str) -> Debrid {
-        Debrid {
-            bases: Bases { torbox: base.into(), premiumize: base.into(), realdebrid: base.into() },
-            checks: Mutex::new(HashMap::new()),
-            wait: Duration::from_secs(2),
-        }
-    }
+    fn on(base: &str) -> Debrid { Debrid::at(base) }
 
     fn key(service: Service, secret: &str) -> Key { Key { service, key: secret.into() } }
 
