@@ -297,8 +297,8 @@ fn samples_el(samples: &[crate::model::ImportSample]) -> El {
 
 fn failure_el(f: &Value) -> El {
     let what = f.get("what").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("Item");
-    let name = f.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    let why = f.get("why").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("It didn’t work.");
+    let name = f.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("");
+    let why = f.get("why").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("It didn’t work.");
     let words = if name.is_empty() { format!("{what}: {why}") } else { format!("{what} · {name}: {why}") };
     label(words, if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 400.0, c(0xFF9A8A)).wrap()
 }

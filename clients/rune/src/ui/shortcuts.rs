@@ -95,7 +95,8 @@ pub(crate) static GROUPS: [(&str, &[Shortcut]); 3] = [
         on(PAGE, Do::Search, "Search", "/"),
         on(PAGE, Do::Guide, "Live TV’s Guide", "g"),
         on(PAGE, Do::Resume, "Resume what you watched last", "mod+r"),
-        on(ANYWHERE, Do::Devices, "Devices", "mod+d"),
+        // D is the More sheet's row key; Ctrl+D still opens devices everywhere.
+        on(ANYWHERE, Do::Devices, "Devices", "d, mod+d"),
         on(PAGE, Do::Downloads, "Downloads", "mod+j"),
         on(PAGE, Do::Account, "Profiles and account", "mod+p"),
         on(PAGE, Do::Back, "Back", "alt+left, browserback"),

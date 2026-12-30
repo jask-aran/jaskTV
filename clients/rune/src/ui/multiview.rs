@@ -524,7 +524,7 @@ mod tests {
         let phone = phone_layout();
         s.multiview = Some(Multiview::new_for("s-test".into(), phone));
         s.mv_max = crate::multiview::max_panes(phone);
-        s.mv_seq = 0;
+        s.mv_seq = keys.len() as u32;
         s.mv_volume = 1.0;
         s.mv_chooser = false;
         s.mv_capacity = None;
@@ -1244,7 +1244,7 @@ mod tests {
         assert!(has(&rt, "mv-holder") && has(&rt, "in-use-take") && has(&rt, "in-use-leave"), "the holder card and its actions stay");
         let added = Probe::new(false);
         crate::test_login_stop_reply(Ok(serde_json::json!({ "ok": true })));
-        crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p1".into(), k: "movie|u|b".into(), source: "login".into() }], ..Default::default() }));
+        crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p2".into(), k: "movie|u|b".into(), source: "login".into() }], ..Default::default() }));
         crate::test_backend(Box::new(PaneProbe(added)));
         focus(&mut rt, "in-use-take");
         press(&mut rt, Key::Enter);

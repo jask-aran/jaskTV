@@ -12049,7 +12049,7 @@ fn section(title: &str, rows: Vec<El>) -> El {
     let mut card = glass_flat(card_el);
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(r);
-        if i + 1 < n { card = card.child(el().mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
+        if i + 1 < n { card = card.child(el().key(format!("section-rule-{i}")).mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
     }
     col().w_full().gap(if on_tv() { 9.0 } else { 10.0 }).child(label(title, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 600.0, white(0.6)).pl(if on_tv() { 3.5 } else { 4.0 })).child(card)
 }

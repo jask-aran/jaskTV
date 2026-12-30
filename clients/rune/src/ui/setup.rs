@@ -628,8 +628,11 @@ mod tests {
         let rt = runtime(false, |s| s.setup = Some(Step::Playlist));
         let texts = |rt: &Rt| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>();
         let words = texts(&rt);
-        assert!(words.iter().any(|w| w == "Ajouter votre fournisseur IPTV"), "{words:?}");
-        assert!(words.iter().any(|w| w == "Ajouter"), "{words:?}");
+        let (heading, add) = (crate::t!("Add your IPTV provider"), crate::t!("Add"));
+        assert_ne!(heading, "Add your IPTV provider", "the heading has a French translation");
+        assert_ne!(add, "Add", "the button has a French translation");
+        assert!(words.iter().any(|w| w == heading), "{words:?}");
+        assert!(words.iter().any(|w| w == add), "{words:?}");
         assert!(!words.iter().any(|w| w == "Add your IPTV provider"), "English was left in the table");
         crate::i18n::install(crate::i18n::LanguagePref::En);
         let rt = runtime(false, |s| s.setup = Some(Step::Playlist));

@@ -212,7 +212,7 @@ pub(super) fn card(rows: Vec<El>) -> El {
     let mut card = glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }).clip_rounded(if on_tv() { 15.0 } else { 18.0 }));
     for (i, r) in rows.into_iter().enumerate() {
         card = card.child(r);
-        if i + 1 < n { card = card.child(el().mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
+        if i + 1 < n { card = card.child(el().key(format!("card-rule-{i}")).mx(if on_tv() { 14.0 } else { 16.0 }).h(1.0).fill(white(0.07))); }
     }
     card
 }
@@ -455,21 +455,23 @@ fn servers(s: &State) -> Vec<El> {
         let state = server["catalogError"].as_str().map_or_else(|| if server["refreshed"].is_null() { crate::t!("Loading its library…").to_string() }
             else { crate::tp!("settings.files", server["count"].as_u64().unwrap_or(0)) }, str::to_string);
         let name = server["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(kind.label());
+        let row_key = format!("server-{key}");
         rows.push(setting(name, Some(&format!("{} · {state}", kind.label())),
-            button(format!("disconnect-{key}"), crate::t!("Disconnect"), move |s, _| s.server_action_for(kind, "disconnect", Some(key.clone())))));
+            button(format!("disconnect-{key}"), crate::t!("Disconnect"), move |s, _| s.server_action_for(kind, "disconnect", Some(key.clone())))).key(row_key));
     }
     if let Some((kind, v)) = &s.server_pending {
         if let Some(code) = v["code"].as_str() {
             let sub = v["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
                 .unwrap_or_else(|| crate::tf!("settings.enterInServer", "server" => kind.label()));
             let kind = *kind;
+            let origin = kind.origin();
             rows.push(setting(&crate::tf!("settings.quickConnectCode", "kind" => kind.label(), "code" => code), Some(&sub),
-                button(format!("{}-cancel", kind.origin()), crate::t!("Cancel"), move |s, _| s.server_action(kind, "quick-cancel"))));
+                button(format!("{origin}-cancel"), crate::t!("Cancel"), move |s, _| s.server_action(kind, "quick-cancel"))).key(format!("{origin}-quick-row")));
             if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
-                rows.push(inset(small(crate::tf!("settings.openAndEnterCode", "url" => url))));
+                rows.push(inset(small(crate::tf!("settings.openAndEnterCode", "url" => url))).key(format!("{origin}-quick-note")));
                 if on_tv() {
                     let qr = qr_rows_cached(url);
-                    if !qr.is_empty() { rows.push(inset(row().w_full().justify_center().child(qr_block_sized(qr.as_slice(), 120.0)))); }
+                    if !qr.is_empty() { rows.push(inset(row().w_full().justify_center().child(qr_block_sized(qr.as_slice(), 120.0))).key(format!("{origin}-quick-qr"))); }
                 }
             }
         }
@@ -483,10 +485,10 @@ fn servers(s: &State) -> Vec<El> {
             add = add.child(button(format!("{origin}-refresh"), crate::t!("Refresh"), move |s, _| s.server_action(kind, "refresh")));
         }
         let title = if count == 0 { crate::tf!("settings.yourServer", "kind" => kind.label()) } else { crate::tf!("settings.anotherServer", "kind" => kind.label()) };
-        rows.push(setting(&title, Some(crate::t!("Its movies and shows join your library")), add.child(opener(origin, s, crate::t!("Connect")))));
+        rows.push(setting(&title, Some(crate::t!("Its movies and shows join your library")), add.child(opener(origin, s, crate::t!("Connect")))).key(format!("server-kind-{origin}")));
         if open { rows.extend(server_form(s, kind)); }
     }
-    if let Some(note) = &s.server_note { rows.push(inset(small(note.clone()))); }
+    if let Some(note) = &s.server_note { rows.push(inset(small(note.clone())).key("server-note")); }
     rows
 }
 
@@ -494,12 +496,12 @@ fn server_form(s: &State, kind: crate::model::ServerKind) -> Vec<El> {
     let origin = kind.origin();
     let mut rows = Vec::new();
     if kind == crate::model::ServerKind::Jellyfin {
-        rows.push(setting(crate::t!("Look on this network"), None, button("jellyfin-discover", crate::t!("Find servers"), |s, _| s.discover_servers())));
+        rows.push(setting(crate::t!("Look on this network"), None, button("jellyfin-discover", crate::t!("Find servers"), |s, _| s.discover_servers())).key("jellyfin-discover-row"));
         for (i, found) in s.server_found.iter().enumerate() {
             let address = found["address"].as_str().unwrap_or("").to_string();
             let pick = address.clone();
             rows.push(setting(found["name"].as_str().unwrap_or("Jellyfin"), Some(&address),
-                button(format!("jellyfin-found-{i}"), crate::t!("Choose"), move |s, _| s.server_address = rune::TextEdit::new(pick.clone()))));
+                button(format!("jellyfin-found-{i}"), crate::t!("Choose"), move |s, _| s.server_address = rune::TextEdit::new(pick.clone()))).key(format!("jellyfin-found-{i}")));
         }
     }
     let line = |f: El| row().w_full().child(f);
@@ -525,8 +527,8 @@ fn server_form(s: &State, kind: crate::model::ServerKind) -> Vec<El> {
             go = go.child(button(format!("{origin}-quick"), crate::t!("Quick Connect"), move |s, _| s.server_action(kind, "quick-start")));
         }
     }
-    rows.push(inset(fields.child(go)));
-    if let Some(qr) = phone_qr(s, origin) { rows.push(qr); }
+    rows.push(inset(fields.child(go)).key(format!("{origin}-form")));
+    if let Some(qr) = phone_qr(s, origin) { rows.push(qr.key(format!("{origin}-qr"))); }
     rows
 }
 
@@ -593,42 +595,42 @@ fn keys(s: &State) -> Vec<El> {
         None => crate::t!("Better posters, casts and descriptions. Free at themoviedb.org").to_string(),
     };
     let mut rows = vec![setting(crate::t!("TMDB key"), Some(&tmdb_sub),
-        opener("tmdb", s, if s.tmdb_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") }))];
+        opener("tmdb", s, if s.tmdb_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") })).key("setting-tmdb")];
     if s.settings_form == Some("tmdb") {
-        rows.push(entry(text_field(&s.tmdb_key_edit, "tmdb-key", crate::t!("Paste your TMDB key"), |s| &mut s.tmdb_key_edit), main_button("save-tmdb", if s.tmdb_key_edit.text.trim().is_empty() && s.tmdb_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_tmdb_key())));
+        rows.push(entry(text_field(&s.tmdb_key_edit, "tmdb-key", crate::t!("Paste your TMDB key"), |s| &mut s.tmdb_key_edit), main_button("save-tmdb", if s.tmdb_key_edit.text.trim().is_empty() && s.tmdb_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_tmdb_key())).key("tmdb-form"));
     }
     let omdb_sub = match &s.omdb_hint {
         Some(h) => crate::tf!("settings.omdbHintSet", "hint" => h),
         None => crate::t!("Adds IMDb, Rotten Tomatoes and Metacritic scores. Free at omdbapi.com").to_string(),
     };
     rows.push(setting(crate::t!("OMDb key"), Some(&omdb_sub),
-        opener("omdb", s, if s.omdb_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") })));
+        opener("omdb", s, if s.omdb_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") })).key("setting-omdb"));
     if s.settings_form == Some("omdb") {
-        rows.push(entry(text_field(&s.omdb_key_edit, "omdb-key", crate::t!("Paste your OMDb key"), |s| &mut s.omdb_key_edit), main_button("save-omdb", if s.omdb_key_edit.text.trim().is_empty() && s.omdb_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_omdb_key())));
+        rows.push(entry(text_field(&s.omdb_key_edit, "omdb-key", crate::t!("Paste your OMDb key"), |s| &mut s.omdb_key_edit), main_button("save-omdb", if s.omdb_key_edit.text.trim().is_empty() && s.omdb_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_omdb_key())).key("omdb-form"));
     }
     let mdblist_sub = match &s.mdblist_hint {
         Some(h) => crate::tf!("settings.mdblistHintSet", "hint" => h),
         None => crate::t!("Adds ratings and your lists on Home. Free at mdblist.com").to_string(),
     };
-    rows.push(setting(crate::t!("MDBList key"), Some(&mdblist_sub), opener("mdblist", s, if s.mdblist_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") })));
+    rows.push(setting(crate::t!("MDBList key"), Some(&mdblist_sub), opener("mdblist", s, if s.mdblist_hint.is_some() { crate::t!("Change") } else { crate::t!("Add") })).key("setting-mdblist"));
     if s.settings_form == Some("mdblist") {
         rows.push(entry(text_field(&s.mdblist_key_edit, "mdblist-key", crate::t!("Paste your MDBList key"), |s| &mut s.mdblist_key_edit),
-            main_button("save-mdblist", if s.mdblist_key_edit.text.trim().is_empty() && s.mdblist_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_mdblist_key())));
-        if let Some(qr) = phone_qr(s, "mdblist") { rows.push(qr); }
+            main_button("save-mdblist", if s.mdblist_key_edit.text.trim().is_empty() && s.mdblist_hint.is_some() { crate::t!("Remove key") } else { crate::t!("Save") }, |s, _| s.save_mdblist_key())).key("mdblist-form"));
+        if let Some(qr) = phone_qr(s, "mdblist") { rows.push(qr.key("mdblist-qr")); }
     }
-    if let Some(note) = &s.mdblist_note { rows.push(inset(small(note.clone()))); }
+    if let Some(note) = &s.mdblist_note { rows.push(inset(small(note.clone())).key("mdblist-note")); }
     if let Some(v) = &s.mdblist {
-        if let Some(err) = v["error"].as_str().filter(|e| !e.trim().is_empty()) { rows.push(inset(small(err.to_string()))); }
+        if let Some(err) = v["error"].as_str().filter(|e| !e.trim().is_empty()) { rows.push(inset(small(err.to_string())).key("mdblist-error")); }
         if s.mdblist_hint.is_some() {
             let lists = v["lists"].as_array().map_or(&[][..], |l| l.as_slice());
-            if lists.is_empty() { rows.push(inset(small(crate::t!("No lists yet.")))); }
+            if lists.is_empty() { rows.push(inset(small(crate::t!("No lists yet."))).key("mdblist-none")); }
             for l in lists {
                 let Some(id) = l["id"].as_i64() else { continue };
                 let name = l["name"].as_str().unwrap_or(crate::t!("List"));
                 let items = l["items"].as_u64().unwrap_or(0);
                 let on = l["on"] == true;
                 let sub = crate::tp!("settings.mdblistItems", items);
-                rows.push(setting(name, Some(&sub), toggle(format!("mdblist-list-{id}"), crate::t!("Show on Home"), on, move |s, _| s.set_mdblist_row(id, !on))));
+                rows.push(setting(name, Some(&sub), toggle(format!("mdblist-list-{id}"), crate::t!("Show on Home"), on, move |s, _| s.set_mdblist_row(id, !on))).key(format!("mdblist-row-{id}")));
             }
         }
     }

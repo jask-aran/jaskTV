@@ -81,7 +81,7 @@ pub(super) fn debrid(s: &State) -> Vec<El> {
     if s.ext.debrid_failed {
         let note = s.ext.debrid_note.as_deref().unwrap_or("Couldn’t read your debrid services. Try again.");
         rows.push(inset(row().w_full().gap(10.0).items_center().child(small(note).grow(1.0).shrink())
-            .child(button("debrid-retry", "Try again", |s, _| s.load_debrid()))));
+            .child(button("debrid-retry", "Try again", |s, tx| { s.load_debrid(); tx.instant(); }))));
     } else if let Some(note) = &s.ext.debrid_note {
         rows.push(inset(small(note.clone())));
     }

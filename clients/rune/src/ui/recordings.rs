@@ -129,9 +129,9 @@ fn warn_box(s: &State, ask: &Ask, prefix: &str) -> El {
     let words = col().w_full().gap(6.0)
         .child(label(ask.warning.clone(), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 500.0, c(INK)).wrap());
     let mut buttons = row().w_full().gap(8.0).flex_wrap().items_center();
-    buttons = buttons.child(button(format!("{prefix}-cancel"), "Cancel", |s, _| { s.rec.ask = None; }));
+    buttons = buttons.child(button(format!("{prefix}-cancel"), "Cancel", |s, tx| { s.rec.ask = None; tx.instant(); }));
     let (job, action, to, confirm) = (ask.job.clone(), ask.action.clone(), ask.to.clone(), ask.confirm);
-    buttons = buttons.child(main_button(format!("{prefix}-confirm"), confirm, move |s, _| s.record_act(&job, &action, to.as_deref())));
+    buttons = buttons.child(main_button(format!("{prefix}-confirm"), confirm, move |s, tx| { s.record_act(&job, &action, to.as_deref()); tx.instant(); }));
     words.child(buttons)
 }
 
@@ -324,7 +324,8 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
     let where_ = if !clash.channel.is_empty() { format!("{} on {}", clash.channel, s.rec.device_name(clash.device)) } else { s.rec.device_name(clash.device) };
     let when = format!("{} · starts in {}", hm(clash.at), left);
     let asking_keep = s.rec.ask.as_ref().filter(|a| a.job == clash.job && a.action == "keep");
-    let mut card = col().gap(8.0);
+    // Fill the glass row's content width so long titles wrap inside the card instead of running wide.
+    let mut card = col().grow(1.0).shrink().min_w(0.0).gap(8.0);
     if let Some(ask) = asking_keep {
         card = card.child(warn_box(s, ask, "clash-warn").key("clash-warn-box"));
     } else {
@@ -338,7 +339,7 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
             if on_tv() { tx.focus_when_shown("clash-warn-cancel", true); }
         });
         let j = job.clone();
-        let mut record = main_button("clash-record", "Let it record", move |s, _| s.record_act(&j, "record", None));
+        let mut record = main_button("clash-record", "Let it record", move |s, tx| { s.record_act(&j, "record", None); tx.instant(); });
         if on_tv() { record = record.autofocus(); }
         buttons = buttons.child(keep).child(record);
         card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().max_lines(2).key("clash-title"))
@@ -984,7 +985,7 @@ mod tests {
     fn the_recordings_tabs_and_rows_share_their_right_edge_on_every_layout() {
         let sz = layout_size();
         let (w, h) = sz;
-        let rt = runtime_at(sz, "", |_| {});
+        let rt = runtime_at(sz, "", |s| rec::sample(s, ""));
         let (tabs, _) = rt.presented("rec-tab-done").expect("the Done tab");
         let (row, _) = rt.presented("rec-upcoming-0-box").expect("the first recording row");
         assert!(inside(tabs, w, h) && inside(row, w, h), "tabs {tabs:?} and row {row:?} inside {w}x{h}");
