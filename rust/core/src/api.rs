@@ -1747,6 +1747,9 @@ impl Api {
                 });
             }
             ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
+            ["logins", "reserve"] => return Some(crate::logins::reserved(core, body)),
+            ["logins", "release"] => return Some(crate::logins::released(core, body)),
+            ["logins", "bind"] => return Some(crate::logins::bound(core, body)),
             // Several panes on this device (multiview.rs): GET reads cached accounts and local rows; POST claims panes.
             ["multiview"] => {
                 return Some(match body {
@@ -3654,7 +3657,8 @@ impl Api {
         if again {
             self.redirects.lock().unwrap().remove(&input);
         }
-        Some((self.redirected(&input, agent.as_deref()), agent.unwrap_or_default()))
+        let login = login_of(core, key);
+        Some((self.redirected_counted(core, &input, agent.as_deref(), login.as_deref()), agent.unwrap_or_default()))
     }
 
     /// Whether cached playlists, catalogue, channels or own files can play `key`; asks no provider and opens nothing.
@@ -3918,14 +3922,15 @@ impl Api {
     }
 
     /// The URL a provider URL redirects to (followed once, kept 5 minutes), or the URL itself. Asking is a connection
-    /// to the provider: it is closed again when this returns, and the login must be the caller's (gate.rs).
-    fn redirected(&self, input: &str, agent: Option<&str>) -> String {
+    /// to the provider: it is closed again when this returns, and the login must be the caller's (gate.rs). `Some`
+    /// with how long a media connection was really open when the provider answered with the file itself.
+    fn redirect_look(&self, input: &str, agent: Option<&str>) -> (String, Option<Duration>) {
         if let Some(to) = self.known_redirect(input) {
-            return to;
+            return (to, None);
         }
         let host = input.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
         if self.straight.lock().unwrap().contains(&host) {
-            return input.to_string();
+            return (input.to_string(), None);
         }
         let mut b = ureq::AgentBuilder::new()
             .redirects(0)
@@ -3935,6 +3940,7 @@ impl Api {
             b = b.user_agent(a);
         }
         let agent = b.build();
+        let started = Instant::now();
         let reply = agent.get(input).set("Range", "bytes=0-0").call();
         let to = match &reply {
             Ok(r) if (300..400).contains(&r.status()) => r
@@ -3947,19 +3953,49 @@ impl Api {
         // Both hold the connection open; the player's own comes next.
         drop(reply);
         drop(agent);
+        let held = started.elapsed();
         if sent {
             // That was a stream to this provider. Once per provider, it gets a moment to notice the end of it.
             self.straight.lock().unwrap().insert(host);
             std::thread::sleep(Duration::from_millis(400));
         }
+        let opened = sent.then_some(held);
         let Some(to) = to else {
-            return input.to_string();
+            return (input.to_string(), opened);
         };
         self.redirects
             .lock()
             .unwrap()
             .insert(input.to_string(), (Instant::now(), to.clone()));
-        to
+        (to, opened)
+    }
+
+    /// [`Self::redirect_look`] as the client API asks it: a media connection it opened is told to `logins` on
+    /// `login`, so the provider counting it for minutes is not forgotten.
+    fn redirected(&self, input: &str, agent: Option<&str>) -> String {
+        self.redirect_look(input, agent).0
+    }
+
+    fn redirected_counted(&self, core: &Core, input: &str, agent: Option<&str>, login: Option<&str>) -> String {
+        self.resolved_url(input, agent, login, true, usize::MAX, |login, held| crate::logins::read_closed(core, login, held))
+    }
+
+    /// Where to send a player or ffmpeg: the known redirect, or a fresh look only when the login allows another
+    /// stream. On a one-stream login the look itself would be the provider's stream, so the address is passed on as
+    /// it is and the player follows its redirect. `opened` is told of any media connection the look really opened.
+    fn resolved_url(&self, input: &str, agent: Option<&str>, login: Option<&str>, free: bool, allowed: usize, opened: impl FnOnce(&str, Duration)) -> String {
+        if !input.starts_with("http") {
+            return input.to_string();
+        }
+        if free && allowed > 1 {
+            let (to, was_open) = self.redirect_look(input, agent);
+            if let (Some(login), Some(held)) = (login, was_open) {
+                opened(login, held);
+            }
+            to
+        } else {
+            self.known_redirect(input).unwrap_or_else(|| input.to_string())
+        }
     }
 
     /// Sends a player straight to a media key's file (a redirect to where the provider keeps it, or this PC's
@@ -3974,8 +4010,10 @@ impl Api {
             return;
         }
         let by = player(&request);
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
         // What core itself runs on this login ends here, before the player is told where to go.
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login), beside_request(&request)));
+        let free = login.as_ref().is_none_or(|login| GATE.play(login, key, by, allowed, beside_request(&request)));
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if self.servers.contains(core, id) {
@@ -4010,6 +4048,9 @@ impl Api {
         }
         // The home server has the provider's connection for all of them, when that is on.
         if let Some(to) = crate::pass::way(core, key).and_then(|to| location(&crate::located(prefix, &to))) {
+            if let (Some(login), false) = (login.as_deref(), resolve_only) {
+                crate::logins::bound_opening(core, login, key);
+            }
             let _ = request.respond(tiny_http::Response::empty(302).with_header(to));
             return;
         }
@@ -4058,13 +4099,16 @@ impl Api {
             self.index()
                 .and_then(|ix| self.source(core, &ix, key))
                 .map(|(input, agent)| {
-                    if free {
-                        self.redirected(&input, agent.as_deref())
-                    } else {
-                        self.known_redirect(&input).unwrap_or(input)
-                    }
+                    self.resolved_url(&input, agent.as_deref(), login.as_deref(), free, allowed, |login, held| {
+                        crate::logins::read_closed(core, login, held)
+                    })
                 })
         };
+        if let Some(login) = login.as_deref() {
+            if !resolve_only && to.as_deref().is_some_and(|t| t.starts_with("http")) {
+                crate::logins::bound_opening(core, login, key);
+            }
+        }
         let reply = match to.and_then(|to| location(&crate::located(prefix, &to))) {
             Some(to) => tiny_http::Response::from_string("")
                 .with_status_code(302)
@@ -4088,6 +4132,20 @@ impl Api {
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
     /// A new play or a seek ends the same player's one before it (gate.rs).
     pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
+        let by = player(&request);
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+        // Admission before any provider connection: an occupied login is refused, not opened alongside the other.
+        let Some(playing) = GATE.stream(login.as_deref(), key, by, allowed, beside_request(&request)) else {
+            if let Some(holder) = login.as_ref().and_then(|_| crate::logins::holder(core, key)) {
+                let body = json!({ "error": "in use", "holder": holder }).to_string();
+                let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+                let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
+            } else {
+                let _ = request.respond(tiny_http::Response::from_string("too many streams").with_status_code(503));
+            }
+            return;
+        };
         let source = if key.starts_with("tor|") {
             self.play_torrent(core, key, "127.0.0.1", &self.debrid).map(|u| (u, None))
         } else {
@@ -4098,15 +4156,7 @@ impl Api {
                 .respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
             return;
         };
-        let by = player(&request);
-        let login = login_of(core, key);
-        let allowed = login.as_deref().map_or(1, |l| core.provider.streams_allowed(l));
-        let playing = GATE.stream(login.as_deref(), key, by, allowed, beside_request(&request));
         crate::skips::note_playback();
-        let Some(playing) = playing else {
-            let _ = request.respond(tiny_http::Response::from_string("too many streams").with_status_code(503));
-            return;
-        };
         let mut c = std::process::Command::new(ffmpeg);
         c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         if input.starts_with("http") {
@@ -4122,13 +4172,9 @@ impl Api {
                 c.args(["-user_agent", a]);
             }
         }
-        let input = if !input.starts_with("http") {
-            input
-        } else if playing.look {
-            self.redirected(&input, agent.as_deref())
-        } else {
-            self.known_redirect(&input).unwrap_or(input)
-        };
+        let input = self.resolved_url(&input, agent.as_deref(), login.as_deref(), playing.look, allowed, |login, held| {
+            crate::logins::read_closed(core, login, held)
+        });
         if start.is_finite() && start > 0.5 {
             c.args(["-ss", &format!("{start:.3}")]);
         }
@@ -4174,6 +4220,9 @@ impl Api {
             );
             return;
         };
+        if let Some(login) = login.as_deref() {
+            crate::logins::bound_opening(core, login, key);
+        }
         crate::library::on_its_own(request, move |request| {
             // Killed when this ends: the client went away, or the film did. A client that left while the provider was
             // sending nothing is only noticed at the next byte, so an ffmpeg that stays silent ends too.
@@ -4807,18 +4856,21 @@ impl Api {
     /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
     pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
         let ix = self.index()?;
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, Player::Near(None), core.provider.streams_allowed(&login), false));
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+        let free = login.as_ref().is_none_or(|login| GATE.play(login, key, Player::Near(None), allowed, false));
         crate::skips::note_playback();
         let (url, agent) = if key.starts_with("tor|") {
             (self.play_torrent(core, key, "127.0.0.1", &self.debrid)?, None)
         } else {
             self.source(core, &ix, key)?
         };
-        let url = match url.starts_with("http") {
-            true if free => self.redirected(&url, agent.as_deref()),
-            true => self.known_redirect(&url).unwrap_or(url),
-            false => url,
-        };
+        let url = self.resolved_url(&url, agent.as_deref(), login.as_deref(), free, allowed, |login, held| {
+            crate::logins::read_closed(core, login, held)
+        });
+        if let Some(login) = login.as_deref() {
+            crate::logins::bound_opening(core, login, key);
+        }
         Some((url, agent))
     }
 
@@ -7509,6 +7561,69 @@ mod playback_tests {
         let started = Instant::now();
         assert_eq!(api.redirected(&format!("{address}?again"), None), format!("{address}?again"));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_one_stream_login_lets_the_player_follow_the_redirect_without_a_probe() {
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let address = format!("http://{}/movie/u/p/1.mkv", provider.local_addr().unwrap());
+        let api = Api::new(std::env::temp_dir().join(format!("jasktv-redirect-limit-{}", std::process::id())));
+        let touched = std::sync::atomic::AtomicBool::new(false);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok((mut c, _)) = provider.accept() {
+                        touched.store(true, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut c, &mut buf);
+                        let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\n\r\n");
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let to = api.resolved_url(&address, None, Some("login-a"), true, 1, |_, _| panic!("a one-stream login must not probe"));
+            stop.store(true, Ordering::SeqCst);
+            assert_eq!(to, address, "the player gets the provider URL and follows its redirect itself");
+        });
+        assert!(!touched.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst), "no provider connection was opened");
+        assert!(api.known_redirect(&address).is_none());
+    }
+
+    #[test]
+    fn a_look_that_really_opens_media_is_told_and_not_asked_again() {
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let address = format!("http://{}/movie/u/p/1.mkv", provider.local_addr().unwrap());
+        let api = Api::new(std::env::temp_dir().join(format!("jasktv-redirect-count-{}", std::process::id())));
+        let connections = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let told = std::cell::RefCell::new(Vec::<(String, Duration)>::new());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok((mut c, _)) = provider.accept() {
+                        connections.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut c, &mut buf);
+                        let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\n\r\n.");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let first = api.resolved_url(&address, None, Some("login-a"), true, 2, |login, held| told.borrow_mut().push((login.to_string(), held)));
+            assert_eq!(first, address);
+            let second = api.resolved_url(&address, None, Some("login-a"), true, 2, |login, held| told.borrow_mut().push((login.to_string(), held)));
+            assert_eq!(second, address);
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "the straight host is remembered");
+        let told = told.into_inner();
+        assert_eq!(told.len(), 1, "the one media connection that opened is accounted once");
+        assert_eq!(told[0].0, "login-a");
     }
 }
 

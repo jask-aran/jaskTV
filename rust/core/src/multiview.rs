@@ -1,7 +1,8 @@
 //! Several streams at once on one device: how many its playlists' accounts allow, who already has them, and which panes
-//! this device has claimed. The session lives only in this process (no file, no account table): claiming reserves a slot
-//! and opens nothing, so GET makes no provider request and POST starts no decoder. `/api/direct` still opens each pane,
-//! and the existing gate and logins rows go on counting what plays.
+//! this device has claimed. The session lives only in this process (no file): claiming reserves a slot and opens nothing,
+//! so GET makes no provider request and POST starts no decoder. When the account's home server answers, the claim is
+//! reserved there too so two devices can't both take one login's last stream; without that authority a new paid slot is
+//! refused. `/api/direct` still opens each pane, and the gate and logins rows go on counting what plays.
 //!
 //! A login is `provider::source_key`, as in provider.rs and logins.rs. Free channels and your own files have no login
 //! and take no slot; they fill whatever panes are left under the device's cap (four on a PC or TV, two on a phone).
@@ -14,13 +15,15 @@ use crate::logins::{Open, Use};
 use crate::Core;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// The most panes any device may claim at once.
 const MAX_PANES: usize = 4;
 const ONE_STREAM: &str = "This playlist allows one stream at a time. Close one, or add a free channel or your own file.";
 const ALL_USED: &str = "No playlist stream is free right now. Close one, or add a free channel or your own file.";
+const RELEASING: &str = "Your provider is still releasing a stream that just closed. This starts by itself in a few minutes.";
+const UNRESERVED: &str = "No playlist stream can be reserved right now. Try again in a moment.";
 
 /// Where a claimed pane's stream comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -117,9 +120,16 @@ struct Login {
     remote: usize,
     /// The first of those, as the in-use card expects it.
     blocker: Option<Value>,
-    /// Streams counted on the login. The world gives the other devices' count; `with_claims` adds what plays here and
-    /// what other sessions claimed.
+    /// Other devices' reservations not yet opened.
+    reserved: usize,
+    /// The provider's fresh count of open streams, when it is fresh.
+    counted: Option<usize>,
+    /// Streams of ours that ended and may still be counted by the provider.
+    ended: usize,
+    /// Slots used on the login: rows, reservations, ended streams and the provider count reconciled together.
     used: usize,
+    /// One of those slots is a closed stream the provider is still letting go.
+    releasing: bool,
 }
 
 /// A pane resolved against this core's cached playlists, catalogue, channels and library.
@@ -164,6 +174,11 @@ trait World: Lookup {
     fn view(&self, remote: bool, refresh: bool) -> Value;
     /// The enabled paid logins with their cached allowances; `used` is the other devices' count alone.
     fn accounts(&self, view: &Value) -> Vec<Login>;
+    /// Asks the account-wide authority to replace this session's reservations with `panes`, returning the ids it
+    /// allowed. None: the authority couldn't be reached, or its answer was not a proper list.
+    fn reserve(&self, _session: &str, _panes: &[crate::logins::Reserving]) -> Option<Vec<String>> { None }
+    /// Releases this session's reservations on the authority.
+    fn release(&self, _session: &str) {}
 }
 
 struct CoreLookup<'a>(&'a Core);
@@ -293,10 +308,22 @@ impl World for CoreLookup<'_> {
             .map(|(key, name, uids)| {
                 let allowed = core.provider.streams_allowed(&key).max(1);
                 let uid = uids.first().map(String::as_str).unwrap_or_default();
-                let (remote, blocker) = crate::logins::watchers(view, core, uid).map(|(n, first)| (n, first.map(|row| holder_row(core, row)))).unwrap_or((0, None));
-                Login { key, name, allowed, remote, blocker, used: remote }
+                let reading = crate::logins::reading(view, core, uid).unwrap_or_default();
+                let blocker = reading.blocker.map(|row| holder_row(core, row));
+                Login {
+                    key, name, allowed, remote: reading.watching, blocker, reserved: reading.reserved,
+                    counted: reading.counted, ended: reading.ended, used: reading.watching + reading.reserved, releasing: false,
+                }
             })
             .collect()
+    }
+
+    fn reserve(&self, session: &str, panes: &[crate::logins::Reserving]) -> Option<Vec<String>> {
+        crate::logins::reserve(self.0, session, panes)
+    }
+
+    fn release(&self, session: &str) {
+        crate::logins::release_reserved(self.0, session);
     }
 }
 
@@ -347,7 +374,11 @@ fn with_claims(logins: &[Login], sessions: &BTreeMap<String, Vec<Held>>, except:
         .iter()
         .map(|l| {
             let here = playing.iter().filter(|(login, _)| *login == l.key).count();
-            Login { used: l.remote + here + extra.get(l.key.as_str()).copied().unwrap_or(0), ..l.clone() }
+            let active = l.remote + l.reserved + here + extra.get(l.key.as_str()).copied().unwrap_or(0);
+            let ended = if l.counted == Some(0) { 0 } else { l.ended };
+            let used = (active + ended).max(l.counted.unwrap_or(0));
+            let releasing = ended > 0 && used > active;
+            Login { used, releasing, ..l.clone() }
         })
         .collect();
     (out, left)
@@ -387,6 +418,7 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
     let mut used: Vec<usize> = logins.iter().map(|l| l.used).collect();
     let mut took = vec![false; logins.len()];
     let mut limited = vec![false; logins.len()];
+    let mut releasing_stop = false;
     let (mut accepted, mut held, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
     let mut ids = HashSet::new();
     for p in panes {
@@ -421,6 +453,7 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
                         }
                     }
                     limited[ix] = true;
+                    releasing_stop |= logins[ix].releasing;
                     rejected.push((id, Why::Limit));
                     continue;
                 }
@@ -453,8 +486,11 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
     let spaces = device_max.saturating_sub(kept + accepted.len());
     let panes_left = spaces.min(free);
     let one = logins.iter().enumerate().any(|(i, l)| l.allowed.max(1) <= 1 && (took[i] || limited[i]));
+    let releasing = releasing_stop || (free == 0 && logins.iter().any(|l| l.releasing));
     let note = if panes.is_empty() {
         None
+    } else if releasing_stop {
+        Some(RELEASING.to_string())
     } else if one {
         Some(ONE_STREAM.to_string())
     } else if limited.iter().any(|b| *b) || (took.iter().any(|b| *b) && free == 0) {
@@ -462,7 +498,8 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
     } else {
         room_note(&limits)
     };
-    let capacity = Capacity { panes: panes_left, device_max, note: room_note(&limits), limits };
+    let capacity_note = if releasing && free == 0 { Some(RELEASING.to_string()) } else { room_note(&limits) };
+    let capacity = Capacity { panes: panes_left, device_max, note: capacity_note, limits };
     Decision { accepted, held, rejected, capacity, note }
 }
 
@@ -481,7 +518,9 @@ fn capacity_in(world: &dyn World, sessions: &Mutex<BTreeMap<String, Vec<Held>>>,
 
 /// Replace `session`'s claimed panes with the accepted ones, releasing what is left out. Claiming opens nothing.
 pub fn claim(core: &Core, session: &str, device_max: usize, panes: Vec<Asked>) -> Claimed {
-    claim_in(&CoreLookup(core), &SESSIONS, session, device_max, panes)
+    let got = claim_in(&CoreLookup(core), &SESSIONS, session, device_max, panes);
+    crate::logins::news();
+    got
 }
 
 fn claim_in(world: &dyn World, sessions: &Mutex<BTreeMap<String, Vec<Held>>>, session: &str, device_max: usize, panes: Vec<Asked>) -> Claimed {
@@ -495,8 +534,60 @@ fn claim_in(world: &dyn World, sessions: &Mutex<BTreeMap<String, Vec<Held>>>, se
         })
         .collect();
     let mut sessions = sessions.lock().unwrap();
-    claim_into(&mut sessions, &logins, device_max, session, &playing, &candidates)
+    let kept = retained(&sessions, Some(session));
+    let (tally, left) = with_claims(&logins, &sessions, Some(session), &playing);
+    let Decision { accepted: _, held, rejected, capacity: _, note } = decide(&tally, device_max, kept, &left, &candidates);
+    let paid: Vec<crate::logins::Reserving> = held.iter().filter(|h| h.source == Source::Login && h.login.is_some()).map(|h| crate::logins::Reserving {
+        id: h.id.clone(), key: h.key.clone(), playlist: h.key.split('|').nth(1).unwrap_or_default().to_string(),
+        title: h.title.clone(), detail: h.detail.clone(), live: h.live,
+    }).collect();
+    let mut keep = HashSet::new();
+    let mut note = note;
+    let mut authority_refused = false;
+    match world.reserve(session, &paid) {
+        Some(ids) => {
+            keep.extend(ids);
+            authority_refused = paid.iter().any(|p| !keep.contains(&p.id));
+        }
+        None => {
+            // No authority to serialize with another device: take only a stream that already plays here, and
+            // refuse any new paid slot rather than let two devices both take the last one.
+            let mut cover = left.clone();
+            for p in &paid {
+                let Some(login) = held.iter().find(|x| x.id == p.id).and_then(|x| x.login.as_deref()) else { continue };
+                if let Some(at) = cover.iter().position(|(l, k)| l.as_str() == login && k == &p.key) {
+                    cover.remove(at);
+                    keep.insert(p.id.clone());
+                }
+            }
+            if paid.iter().any(|p| !keep.contains(&p.id)) { note = Some(UNRESERVED.to_string()); }
+        }
+    }
+    if authority_refused {
+        let one = paid.iter().any(|p| {
+            let login = held.iter().find(|x| x.id == p.id).and_then(|x| x.login.as_deref());
+            login.is_some_and(|l| logins.iter().any(|x| x.key == l && x.allowed.max(1) <= 1))
+        });
+        note = Some(if one { ONE_STREAM } else { ALL_USED }.to_string());
+    }
+    let mut next_accepted = Vec::new();
+    let mut next_held = Vec::new();
+    let mut next_rejected = rejected;
+    for h in held {
+        if h.source != Source::Login || keep.contains(&h.id) {
+            next_accepted.push(Accepted { id: h.id.clone(), key: h.key.clone(), source: h.source });
+            next_held.push(h);
+        } else {
+            next_rejected.push((h.id.clone(), Why::Limit));
+        }
+    }
+    remember(&mut sessions, session, next_held);
+    let all_kept = retained(&sessions, None);
+    let (tally_now, left_now) = with_claims(&logins, &sessions, None, &playing);
+    let capacity = decide(&tally_now, device_max, all_kept, &left_now, &[]).capacity;
+    Claimed { accepted: next_accepted, rejected: next_rejected, note: note.or_else(|| capacity.note.clone()), capacity }
 }
+
 
 fn claim_into(
     sessions: &mut BTreeMap<String, Vec<Held>>,
@@ -514,9 +605,13 @@ fn claim_into(
 }
 
 /// Release a session's claims. Unknown or already empty sessions are a no-op.
-pub fn release(_core: &Core, session: &str) {
-    let mut sessions = SESSIONS.lock().unwrap();
-    forget(&mut sessions, session);
+pub fn release(core: &Core, session: &str) {
+    {
+        let mut sessions = SESSIONS.lock().unwrap();
+        forget(&mut sessions, session);
+    }
+    CoreLookup(core).release(session);
+    crate::logins::news();
 }
 
 /// One claimed pane as the logins table rows take it (the id is prefixed `mv:`), or None for free and own things.
@@ -553,9 +648,10 @@ pub fn opens(core: &Core) -> Vec<Open> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn login(key: &str, name: &str, allowed: usize, used: usize) -> Login {
-        Login { key: key.into(), name: name.into(), allowed, remote: used, blocker: None, used }
+        Login { key: key.into(), name: name.into(), allowed, remote: used, blocker: None, reserved: 0, counted: None, ended: 0, used, releasing: false }
     }
 
     fn asked(id: &str, key: &str) -> Asked {
@@ -707,11 +803,11 @@ mod tests {
     #[test]
     fn a_remote_watcher_blocks_the_pane_it_fills_and_is_shown_as_the_holder() {
         let holder = json!({ "device": "tv-1", "name": "Living room TV", "title": "Dune", "paused": false, "canStop": true });
-        let logins = vec![Login { key: "a".into(), name: "Playlist A".into(), allowed: 2, remote: 1, blocker: Some(holder.clone()), used: 1 }];
+        let logins = vec![Login { key: "a".into(), name: "Playlist A".into(), allowed: 2, remote: 1, blocker: Some(holder.clone()), reserved: 0, counted: None, ended: 0, used: 1, releasing: false }];
         let got = decide(&logins, 4, 0, &[], &[paid("p0", "a"), paid("p1", "a")]);
         assert_eq!(got.accepted.len(), 1);
         assert_eq!(got.rejected, vec![("p1".to_string(), Why::Holder(holder))], "the second pane needs the TV's slot");
-        let one = vec![Login { key: "a".into(), name: "Playlist A".into(), allowed: 1, remote: 1, blocker: Some(json!({ "device": "tv-1" })), used: 1 }];
+        let one = vec![Login { key: "a".into(), name: "Playlist A".into(), allowed: 1, remote: 1, blocker: Some(json!({ "device": "tv-1" })), reserved: 0, counted: None, ended: 0, used: 1, releasing: false }];
         let got = decide(&one, 4, 0, &[], &[paid("p0", "a")]);
         assert!(got.accepted.is_empty());
         assert!(matches!(&got.rejected[..], [(id, Why::Holder(_))] if id == "p0"), "a home-server holder missing from local rows is used");
@@ -800,6 +896,9 @@ mod tests {
             Value::Null
         }
         fn accounts(&self, _view: &Value) -> Vec<Login> { self.logins.clone() }
+        fn reserve(&self, _session: &str, panes: &[crate::logins::Reserving]) -> Option<Vec<String>> {
+            Some(panes.iter().map(|p| p.id.clone()).collect())
+        }
     }
 
     #[test]
@@ -861,5 +960,86 @@ mod tests {
         assert_eq!((open.id.as_str(), open.playlist.as_str(), open.kind), ("mv:p0", "a", Use::Play));
         assert_eq!(open.key, held[0].key, "the row keeps the playing key for same-channel checks");
         assert!(open_row(&Held { source: Source::Free, ..held[0].clone() }, Value::Null).is_none());
+    }
+    #[test]
+    fn a_stream_the_provider_is_still_releasing_blocks_a_paid_pane_and_says_so() {
+        let releasing = Login { counted: Some(1), ended: 1, used: 1, releasing: true, ..login("a", "Playlist A", 1, 0) };
+        let logins = vec![releasing];
+        let got = decide(&logins, 4, 0, &[], &[paid("p0", "a")]);
+        assert!(got.accepted.is_empty(), "the cached provider count and closed stream hold the one slot");
+        assert_eq!(got.rejected, vec![("p0".to_string(), Why::Limit)]);
+        assert_eq!(got.note.as_deref(), Some(RELEASING));
+        let active = Login { counted: Some(1), ended: 0, used: 1, ..login("a", "Playlist A", 1, 1) };
+        assert_eq!(decide(&[active], 4, 0, &[], &[paid("p0", "a")]).note.as_deref(), Some(ONE_STREAM), "a live holder keeps the ordinary note");
+    }
+
+    struct Shared {
+        logins: Vec<Login>,
+        known: HashSet<String>,
+        authority: Option<Arc<Mutex<HashMap<String, usize>>>>,
+        slots: usize,
+    }
+
+    impl Lookup for Shared {
+        fn playlist(&self, _uid: &str) -> Option<String> { Some("XTREAM".into()) }
+        fn known(&self, key: &str) -> bool { self.known.contains(key) }
+        fn free_channel(&self, id: &str) -> bool { id == "nasa" }
+        fn own(&self, _key: &str, id: &str) -> bool { id == "film" }
+        fn login(&self, key: &str) -> Option<String> { key.split('|').nth(1).map(str::to_string) }
+    }
+
+    impl World for Shared {
+        fn playing(&self) -> Vec<(String, String)> { Vec::new() }
+        fn view(&self, _remote: bool, _refresh: bool) -> Value { Value::Null }
+        fn accounts(&self, _view: &Value) -> Vec<Login> { self.logins.clone() }
+        fn reserve(&self, session: &str, panes: &[crate::logins::Reserving]) -> Option<Vec<String>> {
+            let auth = self.authority.as_ref()?;
+            let mut used = auth.lock().unwrap();
+            used.remove(session);
+            let mut free = self.slots.saturating_sub(used.values().sum::<usize>());
+            let mut n = 0;
+            let mut allow = Vec::new();
+            for p in panes {
+                if free > 0 {
+                    free -= 1;
+                    n += 1;
+                    allow.push(p.id.clone());
+                }
+            }
+            if n > 0 { used.insert(session.to_string(), n); }
+            Some(allow)
+        }
+        fn release(&self, session: &str) {
+            if let Some(a) = &self.authority { a.lock().unwrap().remove(session); }
+        }
+    }
+
+    #[test]
+    fn two_devices_serialise_their_reservation_at_the_account_authority() {
+        let auth = Arc::new(Mutex::new(HashMap::new()));
+        let known = HashSet::from(["movie|a|1".to_string(), "movie|a|2".to_string()]);
+        let a = Shared { logins: vec![login("a", "Playlist A", 1, 0)], known: known.clone(), authority: Some(auth.clone()), slots: 1 };
+        let b = Shared { logins: vec![login("a", "Playlist A", 1, 0)], known, authority: Some(auth), slots: 1 };
+        let sa = Mutex::new(BTreeMap::new());
+        let sb = Mutex::new(BTreeMap::new());
+        let first = claim_in(&a, &sa, "s1", 4, vec![asked("p0", "movie|a|1")]);
+        assert_eq!(first.accepted.len(), 1, "the first device reserves the one stream");
+        let second = claim_in(&b, &sb, "s2", 4, vec![asked("p0", "movie|a|2")]);
+        assert!(second.accepted.is_empty(), "the second may not take it before the first has played");
+        assert_eq!(second.rejected, vec![("p0".to_string(), Why::Limit)]);
+        assert!(sb.lock().unwrap().is_empty());
+        a.release("s1");
+        let after = claim_in(&b, &sb, "s3", 4, vec![asked("p1", "movie|a|2")]);
+        assert_eq!(after.accepted.len(), 1, "released reservations free the slot");
+    }
+
+    #[test]
+    fn without_an_authority_no_new_paid_pane_is_claimed_over_the_air() {
+        let world = Shared { logins: vec![login("a", "Playlist A", 1, 0)], known: HashSet::from(["movie|a|1".to_string(), "live|free|nasa".to_string()]), authority: None, slots: 1 };
+        let sessions = Mutex::new(BTreeMap::new());
+        let got = claim_in(&world, &sessions, "s1", 4, vec![asked("p0", "movie|a|1"), asked("p1", "live|free|nasa")]);
+        assert_eq!(got.accepted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["p1"], "a free pane needs no authority");
+        assert_eq!(got.rejected, vec![("p0".to_string(), Why::Limit)]);
+        assert_eq!(got.note.as_deref(), Some(UNRESERVED), "the fallback refuses a paid slot rather than risk a second device");
     }
 }

@@ -37,6 +37,10 @@ const GIVE_UP: Duration = Duration::from_secs(15 * 60);
 const LATELY: Duration = Duration::from_secs(660);
 /// A count older than this says nothing about now (seconds).
 const FRESH_COUNT: u64 = 30;
+/// How long an unopened Multiview reservation holds a stream before it is taken as abandoned.
+const RESERVE_HOLD: Duration = Duration::from_secs(20);
+/// How long a bound reservation stays when no row from the device has arrived yet.
+const RESERVE_OPENED: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -126,11 +130,53 @@ struct Ended {
     read: bool,
 }
 
+/// A Multiview pane the account's authority let this device claim: one stream held until it opens or is abandoned.
+#[derive(Clone)]
+struct Reservation {
+    device: String,
+    session: String,
+    id: String,
+    key: String,
+    at: Instant,
+    /// The actual opening happened (`/api/direct` or `/api/stream`), not just the claim.
+    bound: bool,
+}
+
+/// A pane a device asks the account's authority to reserve, as `POST /api/logins/reserve` takes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Reserving {
+    pub id: String,
+    #[serde(rename = "k", alias = "key")]
+    pub key: String,
+    pub playlist: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub live: bool,
+}
+
+/// What one playlist login is using, reconciled from device rows, the provider's count and streams still releasing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reading {
+    /// Fresh other-device players in the table.
+    pub watching: usize,
+    pub blocker: Option<Value>,
+    /// Other devices' reservations not yet opened.
+    pub reserved: usize,
+    /// The provider's latest count, only while it is fresh.
+    pub counted: Option<usize>,
+    /// Streams of ours that ended and may still be counted.
+    pub ended: usize,
+}
+
 #[derive(Default)]
 struct State {
     /// By login (`provider::source_key`).
     rows: HashMap<String, Vec<Row>>,
     ended: HashMap<String, Vec<Ended>>,
+    reserved: HashMap<String, Vec<Reservation>>,
     /// How long the provider went on counting the last streams that ended here: files', and live channels'.
     lags: [Vec<Duration>; 2],
 }
@@ -253,6 +299,114 @@ impl State {
             all.retain(|e| now.saturating_duration_since(e.at) < GIVE_UP);
             !all.is_empty()
         });
+    }
+
+    /// Removes expired or superseded reservations. Unopened ones are abandoned after `RESERVE_HOLD`; a bound one
+    /// stays until its device's row appears, or `RESERVE_OPENED` when the row never came.
+    fn sweep_reserved(&mut self, now: Instant) {
+        let rows = &self.rows;
+        self.reserved.retain(|login, list| {
+            list.retain(|r| {
+                let age = now.saturating_duration_since(r.at);
+                if r.bound {
+                    let row = rows.get(login).is_some_and(|rs| rs.iter().any(|row| {
+                        row.device == r.device && (row.open.id == format!("{PANE}{}", r.id) || row.open.key == r.key)
+                    }));
+                    age < RESERVE_OPENED && !row
+                } else {
+                    age < RESERVE_HOLD
+                }
+            });
+            !list.is_empty()
+        });
+    }
+
+    /// Fresh device rows and reservations for `login`, with each reservation matching an existing row for the same
+    /// device and key counted once, not twice.
+    fn active(&self, login: &str, now: Instant) -> usize {
+        let rows = self.rows.get(login).map_or(0, |rs| rs.iter().filter(|r| r.open.kind.watched() && !r.released && r.blocks(now)).count());
+        let mut matched: HashMap<(&str, &str), usize> = HashMap::new();
+        for r in self.rows.get(login).into_iter().flatten().filter(|r| r.open.kind.watched() && !r.released && r.blocks(now)) {
+            *matched.entry((r.device.as_str(), r.open.key.as_str())).or_default() += 1;
+        }
+        let mut extra = 0;
+        for r in self.reserved.get(login).into_iter().flatten() {
+            let slot = matched.get_mut(&(r.device.as_str(), r.key.as_str()));
+            match slot {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => extra += 1,
+            }
+        }
+        rows + extra
+    }
+
+    /// Slots used on `login`: active rows and reservations plus ended streams still possibly counted, reconciled with
+    /// the provider's fresh count. `releasing` means one of the used slots is a stream the provider is still letting go.
+    fn slots(&self, login: &str, now: Instant, counted: Option<usize>) -> (usize, bool) {
+        let active = self.active(login, now);
+        let ended = if counted == Some(0) {
+            0
+        } else if counted.is_some() {
+            self.just_ended(login, now).len()
+        } else {
+            self.lately(login, now).len().max(self.just_ended(login, now).len())
+        };
+        let used = (active + ended).max(counted.unwrap_or(0));
+        (used, ended > 0 && used > active)
+    }
+
+    /// Replaces the reservations of `device`/`session` with as many of `panes` as their logins allow, in order.
+    /// One login's account-wide limit is checked in the lock, so two devices cannot both take its last stream.
+    fn reserve_panes(
+        &mut self,
+        now: Instant,
+        device: &str,
+        session: &str,
+        panes: &[Reserving],
+        login_of: impl Fn(&str) -> Option<String>,
+        limit: impl Fn(&str) -> (usize, Option<usize>),
+    ) -> Vec<String> {
+        self.sweep(now);
+        self.sweep_reserved(now);
+        for list in self.reserved.values_mut() {
+            list.retain(|r| !(r.device == device && r.session == session));
+        }
+        let mut allow = Vec::new();
+        for pane in panes {
+            let Some(login) = login_of(&pane.playlist) else { continue };
+            let (allowed, counted) = limit(&login);
+            let allowed = allowed.max(1);
+            let res = Reservation { device: device.to_string(), session: session.to_string(), id: pane.id.clone(), key: pane.key.clone(), at: now, bound: false };
+            self.reserved.entry(login.clone()).or_default().push(res);
+            let (used, _) = self.slots(&login, now, counted);
+            if used > allowed {
+                if let Some(list) = self.reserved.get_mut(&login) {
+                    list.pop();
+                }
+            } else {
+                allow.push(pane.id.clone());
+            }
+        }
+        self.reserved.retain(|_, list| !list.is_empty());
+        allow
+    }
+
+    /// Marks one unopened reservation of `device` on `login` for `key` as bound to its actual opening.
+    fn bind_reservation(&mut self, login: &str, device: &str, key: &str, now: Instant) {
+        if let Some(list) = self.reserved.get_mut(login) {
+            if let Some(r) = list.iter_mut().find(|r| r.device == device && r.key == key && !r.bound) {
+                r.bound = true;
+                r.at = now;
+            }
+        }
+    }
+
+    /// Removes every reservation of `device`/`session`.
+    fn release_reservations(&mut self, device: &str, session: &str) {
+        for list in self.reserved.values_mut() {
+            list.retain(|r| !(r.device == device && r.session == session));
+        }
+        self.reserved.retain(|_, list| !list.is_empty());
     }
 
     /// The stop button asks about a play, just like in_the_way. The gate can still
@@ -779,6 +933,124 @@ pub(crate) fn claim(core: &Core, login: &str, kind: Kind) -> Option<bool> {
     v["leave"].as_bool()
 }
 
+/// Reserves `panes` on the account's authority for `session`, replacing what that session held there. Some: the ids
+/// the authority allowed; None: it couldn't be reached (or gave no proper answer), so the caller must fall back
+/// conservatively. On the home server itself the lock here is the authority.
+pub(crate) fn reserve(core: &Core, session: &str, panes: &[Reserving]) -> Option<Vec<String>> {
+    let device = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let name = core.link.name();
+    if core.link.serves() {
+        let login_of = |pl: &str| core.api.login_of_playlist(core, pl);
+        let limit = |login: &str| {
+            let (streams, allowed, age) = core.provider.last_count(login);
+            (allowed.max(core.provider.streams_allowed(login)), streams.filter(|_| age.is_none_or(|s| s <= FRESH_COUNT)))
+        };
+        let allow = LOGINS.state.lock().unwrap().reserve_panes(Instant::now(), &device, session, panes, login_of, limit);
+        news();
+        return Some(allow);
+    }
+    if !core.link.in_app() { return None; }
+    let v = post(core, "reserve", &json!({ "device": device, "name": name, "session": session, "panes": panes }), Duration::from_secs(2))?;
+    v["allow"].as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect()
+}
+
+/// Releases `session`'s reservations on the account's authority.
+pub(crate) fn release_reserved(core: &Core, session: &str) {
+    let device = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    if core.link.serves() {
+        LOGINS.state.lock().unwrap().release_reservations(&device, session);
+        news();
+        return;
+    }
+    if core.link.in_app() {
+        let _ = post(core, "release", &json!({ "device": device, "session": session }), Duration::from_millis(800));
+    }
+}
+
+/// Binds a reservation to the actual provider opening on `login` for `key`; no reservation means this is an ordinary
+/// play and nothing changes.
+pub(crate) fn bound_opening(core: &Core, login: &str, key: &str) {
+    let device = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    if core.link.serves() {
+        let now = Instant::now();
+        let mut state = LOGINS.state.lock().unwrap();
+        state.sweep_reserved(now);
+        state.bind_reservation(login, &device, key, now);
+        return;
+    }
+    if core.link.in_app() {
+        let Some(playlist) = core.api.playlist_of_login(core, login) else { return };
+        let _ = post(core, "bind", &json!({ "device": device, "playlist": playlist, "k": key }), Duration::from_millis(800));
+    }
+}
+
+/// POST /api/logins/reserve on the server: {device, session, panes}: the panes this device claims for a Multiview
+/// session. Replaces that session's old reservations and answers which ids fit the logins now.
+pub(crate) fn reserved(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    #[derive(Deserialize)]
+    struct Ask {
+        device: String,
+        session: String,
+        #[serde(default)]
+        panes: Vec<Reserving>,
+    }
+    let Some(a) = body.and_then(|b| serde_json::from_slice::<Ask>(b).ok()) else {
+        return (400, json!({ "error": "expected {device, name, session, panes}" }));
+    };
+    let valid = |s: &str, most: usize| !s.is_empty() && s.len() <= most && !s.chars().any(char::is_control);
+    if !valid(&a.device, 80) || !valid(&a.session, 80) || a.panes.len() > 4 || !core.link.serves() {
+        return if !core.link.serves() { (404, json!({ "error": "only a server keeps this" })) } else { (400, json!({ "error": "expected {device, session, panes}" })) };
+    }
+    let (device, session) = (clip(&a.device, 80), clip(&a.session, 80));
+    let panes: Vec<Reserving> = a.panes.into_iter().filter_map(|p| {
+        let (id, key, playlist) = (clip(&p.id, 64), clip(&p.key, 300), clip(&p.playlist, 80));
+        (!id.is_empty() && !key.is_empty() && !playlist.is_empty()).then(|| Reserving {
+            id, key, playlist, title: clip(&p.title, 120), detail: clip(&p.detail, 120), live: p.live,
+        })
+    }).collect();
+    let login_of = |pl: &str| core.api.login_of_playlist(core, pl);
+    let limit = |login: &str| {
+        let (streams, allowed, age) = core.provider.last_count(login);
+        (allowed.max(core.provider.streams_allowed(login)), streams.filter(|_| age.is_none_or(|s| s <= FRESH_COUNT)))
+    };
+    let allow = LOGINS.state.lock().unwrap().reserve_panes(Instant::now(), &device, &session, &panes, login_of, limit);
+    (200, json!({ "allow": allow }))
+}
+
+/// POST /api/logins/release on the server: {device, session}: drops that session's reservations.
+pub(crate) fn released(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+    let (Some(device), Some(session)) = (v["device"].as_str(), v["session"].as_str()) else {
+        return (400, json!({ "error": "expected {device, session}" }));
+    };
+    let valid = |s: &str| !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control);
+    if !valid(device) || !valid(session) || !core.link.serves() {
+        return if !core.link.serves() { (404, json!({ "error": "only a server keeps this" })) } else { (400, json!({ "error": "expected {device, session}" })) };
+    }
+    LOGINS.state.lock().unwrap().release_reservations(&clip(device, 80), &clip(session, 80));
+    news();
+    (200, json!({ "ok": true }))
+}
+
+/// POST /api/logins/bind on the server: {device, playlist, k}: the reservation became an actual provider opening.
+pub(crate) fn bound(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+    let (Some(device), Some(playlist), Some(key)) = (v["device"].as_str(), v["playlist"].as_str(), v["k"].as_str()) else {
+        return (400, json!({ "error": "expected {device, playlist, k}" }));
+    };
+    if device.is_empty() || playlist.is_empty() || key.is_empty() || device.len() > 80 || key.len() > 300 || !core.link.serves() {
+        return if !core.link.serves() { (404, json!({ "error": "only a server keeps this" })) } else { (400, json!({ "error": "expected {device, playlist, k}" })) };
+    }
+    let Some(login) = core.api.login_of_playlist(core, playlist) else { return (200, json!({ "bound": false })) };
+    let now = Instant::now();
+    let mut state = LOGINS.state.lock().unwrap();
+    state.sweep_reserved(now);
+    let device = clip(device, 80);
+    let found = state.reserved.get(&login).is_some_and(|l| l.iter().any(|r| r.device == device && r.key == key && !r.bound));
+    if found { state.bind_reservation(&login, &device, key, now); }
+    (200, json!({ "bound": found }))
+}
+
 /// What a file is, from the home server, which reads it once for every device, or with none from the device that reads
 /// for the others (home.rs). None: it doesn't know, or not soon.
 pub fn details(key: &str) -> Option<Value> {
@@ -1007,6 +1279,9 @@ pub(crate) fn answer_link(core: &Core, path: &str, body: Option<&Value>) -> Opti
         "/api/logins/use" => used(core, body.as_deref()).1,
         "/api/logins/claim" => claimed(core, body.as_deref()).1,
         "/api/logins/stop" => stop(core, body.as_deref()).1,
+        "/api/logins/reserve" => reserved(core, body.as_deref()).1,
+        "/api/logins/release" => released(core, body.as_deref()).1,
+        "/api/logins/bind" => bound(core, body.as_deref()).1,
         _ => return None,
     })
 }
@@ -1040,6 +1315,13 @@ pub(crate) fn plays_on(core: &Core, login: &str) -> bool {
 /// The connection this server had for all of them is closed: the provider counts it from now (pass.rs).
 pub(crate) fn line_ended(core: &Core, login: &str, live: bool, held: Duration) {
     let e = Ended { name: core.link.name(), live, at: Instant::now(), held, told: true, read: false };
+    ended(&mut LOGINS.state.lock().unwrap().ended, login, e);
+}
+
+/// Core opened a provider connection just to learn where a media URL leads, and closed it. It is still a stream
+/// the provider may count for minutes.
+pub(crate) fn read_closed(core: &Core, login: &str, held: Duration) {
+    let e = Ended { name: core.link.name(), live: false, at: Instant::now(), held, told: true, read: true };
     ended(&mut LOGINS.state.lock().unwrap().ended, login, e);
 }
 
@@ -1261,17 +1543,64 @@ pub(crate) fn hold_counts(core: &Core, h: &crate::api::gate::Held, claimed: bool
     h.kind != Use::Play || h.said || h.since.elapsed() <= ASKED
 }
 
-/// How many fresh other-device watchers `playlist` has in `table`, and the first row (the holder card, before its name).
-pub(crate) fn watchers(table: &Value, core: &Core, playlist: &str) -> Option<(usize, Option<Value>)> {
-    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+/// One playlist's login row in `table`, with devices this core had stopped taken out of `ours`.
+fn playlist_login(table: &Value, core: &Core, playlist: &str) -> Option<Value> {
     let mut login = table["logins"].as_array()?.iter().find(|l| l["playlists"].as_array().is_some_and(|p| p.iter().any(|u| u.as_str() == Some(playlist))))?.clone();
     // One that this device had stopped itself is out of the way, whatever the server still says.
     let ours = login["ours"].as_array_mut()?;
     let state = LOGINS.state.lock().unwrap();
     ours.retain(|o| !state.rows.values().flatten().any(|r| r.released && o["device"] == r.device));
     drop(state);
+    Some(login)
+}
+
+/// How many fresh other-device watchers `playlist` has in `table`, and the first row (the holder card, before its name).
+pub(crate) fn watchers(table: &Value, core: &Core, playlist: &str) -> Option<(usize, Option<Value>)> {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let login = playlist_login(table, core, playlist)?;
     let watching = fresh_watchers(&login, &me);
     Some((watching.len(), watching.first().map(|r| (**r).clone())))
+}
+
+/// What `playlist`'s login is using in `table`: device rows, other devices' reservations, the provider's fresh count
+/// and streams of ours it may still be releasing. None: the table has no such login.
+fn reading_of(login: &Value, me: &str) -> Reading {
+    let watching = fresh_watchers(login, me);
+    let blocker = watching.first().map(|r| (**r).clone());
+    let mut matched: HashMap<(String, String), usize> = HashMap::new();
+    for o in &watching {
+        if let (Some(d), Some(k)) = (o["device"].as_str(), o["key"].as_str()) {
+            *matched.entry((d.to_string(), k.to_string())).or_default() += 1;
+        }
+    }
+    let mut reserved = 0;
+    for r in login["reserved"].as_array().into_iter().flatten() {
+        let Some(d) = r["device"].as_str() else { continue };
+        if d == me { continue; }
+        let k = r["key"].as_str().unwrap_or("");
+        if !k.is_empty() {
+            if let Some(n) = matched.get_mut(&(d.to_string(), k.to_string())) {
+                if *n > 0 {
+                    *n -= 1;
+                    continue;
+                }
+            }
+        }
+        reserved += 1;
+    }
+    let counted = login["streams"].as_u64()
+        .filter(|_| login["asked"].as_u64().is_none_or(|s| s <= FRESH_COUNT)).map(|n| n as usize);
+    let just = login["justEnded"].as_u64().or_else(|| login["lately"].as_u64())
+        .unwrap_or(u64::from(login["ended"].is_object())) as usize;
+    let lately = login["lately"].as_u64().map_or(just, |n| n as usize);
+    let ended = if counted == Some(0) { 0 } else if counted.is_some() { just } else { lately.max(just) };
+    Reading { watching: watching.len(), blocker, reserved, counted, ended }
+}
+
+pub(crate) fn reading(table: &Value, core: &Core, playlist: &str) -> Option<Reading> {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let login = playlist_login(table, core, playlist)?;
+    Some(reading_of(&login, &me))
 }
 
 /// The login `key` is played on, as the home server or this core has it, and who is in the way there.
@@ -1337,7 +1666,14 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let linked = core.lan.linked().iter().any(|d| d == device);
     if core.link.in_app() && !linked && !crate::relay::can_stop(device) {
         return match post(core, "stop", &v, LET_GO + Duration::from_secs(4)) {
-            Some(answer) => (200, answer),
+            Some(answer) => {
+                if answer["ok"] == true {
+                    if let Some(login) = core.api.login_of_playlist(core, playlist) {
+                        if core.provider.streams_allowed(&login) <= 1 { GATE.took_over(&login); }
+                    }
+                }
+                (200, answer)
+            }
             None => failed("That device can't be reached from here."),
         };
     }
@@ -1351,7 +1687,10 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         let row = state.play_on(&login, device)?;
         Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
     };
-    let Some((name, was_paused)) = state_of() else { return (200, json!({ "ok": true })) };
+    let Some((name, was_paused)) = state_of() else {
+        if core.provider.streams_allowed(&login) <= 1 { GATE.took_over(&login); }
+        return (200, json!({ "ok": true }));
+    };
     if !core.lan.command(device, json!({ "type": "release", "by": v["by"] })) && (linked || !crate::relay::stop(core, device, &v["by"])) {
         return failed(&format!("{name} can't be reached from here."));
     }
@@ -1359,19 +1698,24 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     loop {
         std::thread::sleep(Duration::from_millis(100));
         match state_of() {
-            None => return (200, json!({ "ok": true })),
+            None => {
+                if core.provider.streams_allowed(&login) <= 1 { GATE.took_over(&login); }
+                return (200, json!({ "ok": true }));
+            }
             // The older app keeps the title, paused, with its stream closed. One that was paused before can't show that
             // it closed it, so it gets the time to.
             Some((_, true)) if !was_paused || told.elapsed() > Duration::from_secs(2) => {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
+                if core.provider.streams_allowed(&login) <= 1 { GATE.took_over(&login); }
                 return (200, json!({ "ok": true }));
             }
             Some(_) if v["mine"] == true && told.elapsed() > LET_GO_MINE => {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
+                if core.provider.streams_allowed(&login) <= 1 { GATE.took_over(&login); }
                 return (200, json!({ "ok": true }));
             }
             _ if told.elapsed() > LET_GO => return failed(&format!("{name} didn't stop.")),
@@ -1429,6 +1773,7 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
     let near = core.lan.linked();
     let mut state = LOGINS.state.lock().unwrap();
     state.sweep(now);
+    state.sweep_reserved(now);
     let new = STARTED.elapsed() < SILENT.max(state.linger(false));
     let logins: Vec<Value> = core
         .provider
@@ -1450,10 +1795,12 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
             }
             let (streams, allowed, age) = core.provider.last_count(&login);
             let (just_ended, lately) = (state.just_ended(&login, now), state.lately(&login, now));
+            let reserved: Vec<Value> = state.reserved.get(&login).map_or_else(Vec::new, |rs| rs.iter()
+                .map(|r| json!({ "device": r.device, "id": r.id, "key": r.key })).collect());
             json!({
                 "playlists": playlists, "name": name, "ours": ours, "allowed": allowed, "streams": streams, "asked": age,
                 "ended": lately.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs(), "usual": state.usual(e.live).map(|d| d.as_secs()), "live": e.live, "read": e.read })),
-                "justEnded": just_ended.len(), "lately": lately.len(), "new": new,
+                "justEnded": just_ended.len(), "lately": lately.len(), "new": new, "reserved": reserved,
                 "verdict": verdict(ours.len(), lately.len(), streams.filter(|_| age.is_some_and(|s| s <= FRESH_COUNT)), new),
             })
         })
@@ -1933,5 +2280,56 @@ mod tests {
         assert!(o.live);
         let no_key = crate::api::gate::Held { id: 8, login: "a".into(), kind: Use::Idle, key: None, live: false, since: Instant::now(), said: false };
         assert!(held_open(&no_key, Use::Idle, "p1".into()).key.is_empty());
+    }
+    #[test]
+    fn a_released_stream_is_reconciled_with_rows_the_provider_and_the_ending() {
+        let (mut s, t) = (State::default(), Instant::now());
+        s.set("tv", "TV", vec![open(PLAYER, Use::Play, "X")], |_| true, t);
+        assert_eq!(s.slots("a", t, Some(1)), (1, false), "the row is the one upstream");
+        s.set("tv", "TV", vec![], |_| true, t);
+        assert_eq!(s.slots("a", t, Some(1)), (1, true), "closed, still counted by the provider");
+        assert_eq!(s.slots("a", t, Some(0)), (0, false), "a fresh zero means it has let go");
+        assert_eq!(s.slots("a", t, None), (1, true), "an unknown count keeps the closed stream reserved");
+        s.set("tv", "TV", vec![open(PLAYER, Use::Play, "Y")], |_| true, t);
+        assert_eq!(s.slots("a", t, Some(1)), (2, true), "a new film and the old one are two upstreams");
+        let row = json!({ "streams": 1, "asked": 5, "justEnded": 1, "lately": 1, "ours": [] });
+        let r = reading_of(&row, "me");
+        assert_eq!((r.counted, r.ended, r.watching), (Some(1), 1, 0), "rows alone would say free");
+        let old = json!({ "streams": 1, "asked": FRESH_COUNT + 1, "justEnded": 0, "lately": 2, "ours": [] });
+        let r = reading_of(&old, "me");
+        assert_eq!((r.counted, r.ended), (None, 2), "a stale count still leaves what ended reserved");
+        let free = json!({ "streams": 0, "asked": 2, "justEnded": 3, "lately": 3, "ours": [] });
+        assert_eq!(reading_of(&free, "me").ended, 0, "the provider said zero: nothing is being released");
+        let overlap = json!({ "streams": null, "asked": 5, "justEnded": 0, "lately": 0,
+            "reserved": [{ "device": "tv", "key": "live|p|1" }],
+            "ours": [{ "device": "tv", "kind": "play", "blocks": true, "heard": 2, "key": "live|p|1", "seconds": 100, "paused": false }] });
+        let r = reading_of(&overlap, "me");
+        assert_eq!((r.watching, r.reserved), (1, 0), "one upstream with both a row and a reservation counts once");
+    }
+
+    #[test]
+    fn reservations_are_serialised_expire_when_abandoned_and_bind_to_the_opening() {
+        let (mut s, t) = (State::default(), Instant::now());
+        let login_of = |pl: &str| (pl == "p").then(|| "a".to_string());
+        let limit = |_: &str| (1usize, None);
+        let pane = |id: &str, key: &str| Reserving { id: id.into(), key: key.into(), playlist: "p".into(), title: "A title".into(), detail: String::new(), live: false };
+        let tv = s.reserve_panes(t, "tv", "s1", &[pane("p0", "movie|p|1")], login_of, limit);
+        let phone = s.reserve_panes(t, "phone", "s1", &[pane("p0", "movie|p|2")], login_of, limit);
+        assert_eq!(tv, ["p0"]);
+        assert!(phone.is_empty(), "one device gets the last stream");
+        // Abandoned: unopened after the hold, the other device may take it.
+        let later = t + RESERVE_HOLD;
+        let phone = s.reserve_panes(later, "phone", "s1", &[pane("p0", "movie|p|2")], login_of, limit);
+        assert_eq!(phone, ["p0"], "an abandoned reservation expires");
+        // Bound to the actual opening it stays held even after the claim's hold, until its row or window ends.
+        s.release_reservations("phone", "s1");
+        let tv = s.reserve_panes(later, "tv", "s2", &[pane("p1", "movie|p|3")], login_of, limit);
+        assert_eq!(tv, ["p1"], "released slots come back and the bound claim takes one");
+        s.bind_reservation("a", "tv", "movie|p|3", later);
+        let phone = s.reserve_panes(later + RESERVE_HOLD, "phone", "s1", &[pane("p0", "movie|p|4")], login_of, limit);
+        assert!(phone.is_empty(), "an opened reservation holds the stream past the unopened hold");
+        let late = later + RESERVE_HOLD + RESERVE_OPENED;
+        let phone = s.reserve_panes(late, "phone", "s1", &[pane("p0", "movie|p|4")], login_of, limit);
+        assert_eq!(phone, ["p0"], "without a row it is given up after the bound window");
     }
 }
