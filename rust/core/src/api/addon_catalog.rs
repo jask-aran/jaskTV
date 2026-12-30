@@ -11,6 +11,7 @@
 //!
 //! An add-on's address can hold a key, so nothing here puts it in a shelf, a card or an error.
 
+use super::addons::Addons;
 use super::*;
 use super::addons::{Addon, Manifest, ManifestResource};
 use super::ext_titles::{local_id, ExtTitle, ExtTitles};
@@ -592,7 +593,7 @@ mod tests {
         let addons = Addons::default();
         let mut metas = vec![
             json!({ "name": "No id" }), json!({ "id": "", "name": "Empty" }), json!({ "id": "x".repeat(201), "name": "Long" }),
-            json!({ "id": "bad:type", "type": "series", "name": "Wrong kind" }), null,
+            json!({ "id": "bad:type", "type": "series", "name": "Wrong kind" }), Value::Null,
         ];
         for i in 0..MOST_CARDS + 25 {
             metas.push(meta(&format!("tt{i:05}"), "movie", &format!("Film {i}")));

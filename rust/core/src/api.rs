@@ -1716,6 +1716,8 @@ impl Api {
                             query.get("torrents").is_some_and(|t| t == "1"),
                             query.get("addons").is_some_and(|t| t == "1"),
                             policy,
+                            &self.debrid,
+                            &self.titles,
                         ),
                     )
                 }
