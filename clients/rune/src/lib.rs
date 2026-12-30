@@ -4011,6 +4011,8 @@ impl State {
             s.load_profiles();
             s.load_addons();
             s.load_servers();
+            s.load_integrations();
+            s.load_mdblist();
             s.load_reminders();
             // On TV, sign-out goes straight to re-authentication: the sign-in page (QR +
             // 8-digit pairing code), focused on its Back button. Phone/desktop keep the
@@ -4033,6 +4035,12 @@ impl State {
         (self.server_note, self.integration_note, self.mdblist_note) = (None, None, None);
         self.server_password = TextEdit::new("").secure();
         self.server_token = TextEdit::new("").secure();
+        self.server_address = TextEdit::new("");
+        self.server_user = TextEdit::new("");
+        self.server_found.clear();
+        self.server_kind = model::ServerKind::Jellyfin;
+        self.mdblist_key_edit = TextEdit::new("").secure();
+        self.mdblist_hint = None;
         self.watching.clear();
         app_icon::tell(self);
         self.profiles.clear();

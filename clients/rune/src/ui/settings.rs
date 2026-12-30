@@ -1132,6 +1132,28 @@ mod tests {
         }
     }
 
+    /// Signing out forgets the keys and server details typed into forms, not only the saved status.
+    #[test]
+    fn signing_out_clears_the_server_and_mdblist_form_state() {
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.server_address = rune::TextEdit::new("http://home.test:8096");
+            s.server_user = rune::TextEdit::new("sam");
+            s.server_password = rune::TextEdit::new("pw-secret-88").secure();
+            s.server_token = rune::TextEdit::new("plex-secret-77").secure();
+            s.server_found = vec![serde_json::json!({ "address": "http://found.test", "name": "NAS" })];
+            s.server_kind = crate::model::ServerKind::Silo;
+            s.mdblist_key_edit = rune::TextEdit::new("mdb-secret-99").secure();
+            s.mdblist_hint = Some("••••1234".into());
+        });
+        rt.update(|s, _| s.forget_account());
+        assert!(rt.state.server_address.text.is_empty() && rt.state.server_user.text.is_empty());
+        assert!(rt.state.server_password.text.is_empty() && rt.state.server_token.text.is_empty());
+        assert!(rt.state.server_found.is_empty());
+        assert_eq!(rt.state.server_kind, crate::model::ServerKind::Jellyfin);
+        assert!(rt.state.mdblist_key_edit.text.is_empty());
+        assert_eq!(rt.state.mdblist_hint, None);
+    }
+
     /// Switching a list on stores the answer and asks Home for both kinds again; a refusal changes neither.
     #[test]
     fn a_list_toggle_updates_home() {
