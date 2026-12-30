@@ -104,7 +104,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // original authored value, so the bar draws pixel-identically to the counter-scaled
     // preview now that TV rendering is native (no zoom to counter-scale against).
     let wm_w = (tv_metrics::TOPBAR_WORDMARK_W * u);
-    let wm_h = wm_w * 23.3 / 136.3;
+    let wm_h = wm_w * icons::WORDMARK_TALL;
     let wordmark = el().w(wm_w).h(wm_h).shrink().clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, wm_w).color(c(0xF4F4F4))
             .pin(Some(0.0), Some((wm_h - wm_w) / 2.0), None, None));

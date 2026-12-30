@@ -21,7 +21,7 @@ mod imp {
                 let spec = AudioOutputSpec::new(SampleFormat::F32, clip.sample_rate(), clip.channels())
                     .buffer_duration(Duration::from_millis(180))
                     .target_latency(Duration::from_millis(16))
-                    .app_name("jaskTV")
+                    .app_name("zedTV")
                     .stream_name("Navigation");
                 AudioClipPlayer::open_with_spec(clip, spec).ok()
             }

@@ -1,7 +1,7 @@
 [package]
 name = "jasktv-core"
 version = "0.3.0"
-description = "jaskTV's backend logic (provider, lists, matching, catalogue, its local API): run by the server, and inside each client"
+description = "zedTV's backend logic (provider, lists, matching, catalogue, its local API): run by the server, and inside each client"
 edition.workspace = true
 license.workspace = true
 
@@ -21,7 +21,7 @@ sha1 = "0.10"
 # EfficientAT mn04 inference for the intro/credits classifier tier (pure-Rust ONNX runtime).
 tract-onnx = "0.21"
 # Matches and TMDB titles, in the app's column layout. Bundled: no system SQLite needed on Linux or Windows.
-# Finding jaskTV devices on the home network (they announce _jasktv._tcp, as the app's LanDiscovery does).
+# Finding zedTV devices on the home network (they announce _jasktv._tcp, as the app's LanDiscovery does).
 mdns-sd = { version = "0.13", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 base64 = "0.22"

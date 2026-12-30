@@ -1,6 +1,6 @@
-# jaskTV
+# zedTV
 
-An IPTV player for Android phones, tablets and TVs (Google TV, Fire TV). Bring your own provider: jaskTV supplies no channels.
+An IPTV player for Android phones, tablets and TVs (Google TV, Fire TV). Bring your own provider: zedTV supplies no channels.
 
 ## What it does
 
@@ -36,7 +36,7 @@ The account server is a separate project and isn't in this repository.
 
 ## jasktv-core
 
-An optional home server for jaskTV, in Rust (`rust/core`, sharing logic with every client through `rust/engine`). It joins your jaskTV account as its own device (kind `core`) and writes a record to the account's sync (collection `core`): its addresses, port and access secret. Signed-in devices read that record and use core on their own; anything core can't do, or a core that's off, falls back to the device doing the work itself.
+An optional home server for zedTV, in Rust (`rust/core`, sharing logic with every client through `rust/engine`). It joins your zedTV account as its own device (kind `core`) and writes a record to the account's sync (collection `core`): its addresses, port and access secret. Signed-in devices read that record and use core on their own; anything core can't do, or a core that's off, falls back to the device doing the work itself.
 
 What it does today:
 
@@ -82,7 +82,7 @@ None are built automatically until the new app has its first one. The workflow t
 
 ## Licence
 
-GPL-3.0-or-later. jaskTV is derived from [OpenTV Mobile](https://github.com/opentv-mobile/opentv-mobile); see `LICENSE`.
+GPL-3.0-or-later. zedTV is derived from [OpenTV Mobile](https://github.com/opentv-mobile/opentv-mobile); see `LICENSE`.
 
 More about anime comes from [AniList](https://anilist.co). Which of its titles is which of TMDB's comes from [anime-lists](https://github.com/Fribb/anime-lists), made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/).
 

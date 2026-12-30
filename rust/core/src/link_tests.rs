@@ -1,4 +1,4 @@
-//! Using jaskTV without an account, then signing in, up or out: nothing made here is lost, and an account's things don't
+//! Using zedTV without an account, then signing in, up or out: nothing made here is lost, and an account's things don't
 //! reach another. The account server here keeps records as the real one does (jask-accounts, server/account.ts).
 use super::*;
 use jasktv_engine::account::User;
@@ -79,7 +79,7 @@ fn answer(mut stream: std::net::TcpStream, at: &Mutex<Account>) -> std::io::Resu
         list.sort_by_key(|r| r["seq"].as_i64());
         (200, json!({ "seq": a.seq, "records": list, "more": false, "now": now_ms() }))
     } else if let Some(status) = a.ended {
-        (status, json!({ "error": "no_plan", "message": "jaskTV Premium has ended. New changes stay on this device." }))
+        (status, json!({ "error": "no_plan", "message": "zedTV Premium has ended. New changes stay on this device." }))
     } else {
         let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let no: Vec<String> = a.refuses.iter().map(|(c, k)| records::id_of(&KEY, c, k)).collect();

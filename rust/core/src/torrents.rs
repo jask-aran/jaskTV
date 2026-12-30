@@ -1,4 +1,4 @@
-//! Playing a torrent with no other program: core's side of jaskTV's own engine (`rust/torrent`), which runs only while
+//! Playing a torrent with no other program: core's side of zedTV's own engine (`rust/torrent`), which runs only while
 //! something is watched. Here is where a link leads, whether there's room for it, and the answer a player gets.
 use jasktv_torrent::{Options, Torrent};
 use std::collections::{HashMap, HashSet};

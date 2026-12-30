@@ -1,4 +1,4 @@
-# jaskTV in Rune (github.com/anomalyco/rune): a thin client of the jaskTV server's /api, the same code natively on
+# zedTV in Rune (github.com/anomalyco/rune): a thin client of the zedTV server's /api, the same code natively on
 # Windows and in the browser (WebAssembly, served by the server at /web/). Builds as a member of a Rune checkout's
 # workspace (examples/jasktv), sharing its patches, profile and compiled Rune: see tools/rune.sh.
 [package]
@@ -43,7 +43,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The certificates remote.rs trusts, the same list ureq uses.
 webpki-roots = "1"
-# jaskTV's core, run inside the app so it works with no server (net::start). tools/rune.sh points this path at its
+# zedTV's core, run inside the app so it works with no server (net::start). tools/rune.sh points this path at its
 # synced copy of rust/ when it builds inside the Rune checkout.
 jasktv-core = { path = "../../rust/core" }
 

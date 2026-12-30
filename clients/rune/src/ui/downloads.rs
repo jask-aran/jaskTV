@@ -495,7 +495,7 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
         acts = acts.child(act(format!("dl-folder-change-{}", p.id), Some(&icons::PENCIL), "Change", z, move |s, tx| s.change_folder(id.clone(), tx)));
         if !p.own_folder {
             let id = p.id.clone();
-            acts = acts.child(act(format!("dl-folder-own-{}", p.id), None, "Use jaskTV’s own folder", z, move |s, _| s.set_downloads(&id, json!({ "dir": "" }))));
+            acts = acts.child(act(format!("dl-folder-own-{}", p.id), None, "Use zedTV’s own folder", z, move |s, _| s.set_downloads(&id, json!({ "dir": "" }))));
         }
     }
     out = out.child(acts);

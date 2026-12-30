@@ -447,8 +447,8 @@ mod tests {
     #[test]
     fn topbar_tokens_are_the_original_physical_sizes() {
         // The counter-scaled preview drew these exact sizes: at density 2 the
-        // wordmark is 240px, the tabs pill 112px tall, circles 104px.
-        assert_eq!(TOPBAR_WORDMARK_W * PHYS_PER_PT, 216.0);
+        // wordmark was 240px (200 since the name is shorter), the tabs pill 112px tall, circles 104px.
+        assert_eq!(TOPBAR_WORDMARK_W * PHYS_PER_PT, 200.0);
         assert_eq!(TOPBAR_TABS_H * PHYS_PER_PT, 112.0);
         assert_eq!(TOPBAR_TAB_LABEL * PHYS_PER_PT, 32.0);
         assert_eq!(TOPBAR_CIRCLE * PHYS_PER_PT, 104.0);

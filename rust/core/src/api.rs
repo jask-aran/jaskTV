@@ -1,5 +1,5 @@
 //! The client API: everything a thin client (the Rune desktop and web clients, and the desktop app) needs to draw
-//! jaskTV, composed here once so every client shows the same thing.
+//! zedTV, composed here once so every client shows the same thing.
 //!
 //!  - GET  /api/home/movies, /api/home/shows: the featured titles, shelves (TMDB's trending, new and popular lists
 //!    limited to what the account's playlists have, plus "Recently added to your server") and the full list.

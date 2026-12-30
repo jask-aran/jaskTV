@@ -68,7 +68,7 @@ impl Release {
         format!("{res}{hdr}")
     }
 
-    /// Torrentio's layout ("👤 220 💾 12.3 GB ⚙️ indexer"), which jaskTV already reads.
+    /// Torrentio's layout ("👤 220 💾 12.3 GB ⚙️ indexer"), which zedTV already reads.
     pub fn details(&self) -> String {
         let mut parts = Vec::new();
         if self.seeders > 0 { parts.push(format!("👤 {}", self.seeders)); }

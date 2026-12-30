@@ -1,5 +1,5 @@
 //! Logging in and signing up, both on the account server's own page: in a browser here, or on a phone that scans this device's
-//! code. That page lets this device in at the end, so nothing is typed in the app. A jaskTV that's signed in on the same
+//! code. That page lets this device in at the end, so nothing is typed in the app. A zedTV that's signed in on the same
 //! network can let this one in too, by the number it shows.
 use super::*;
 
@@ -27,10 +27,10 @@ fn waiting(s: &State, w: f32) -> El {
     words(s.account.as_ref().map(|a| a.account_message.trim()).filter(|m| !m.is_empty()).unwrap_or("Getting a code…").to_string(), w)
 }
 
-/// A jaskTV that's signed in and open on the same network is asking about this device: which number to pick there.
+/// A zedTV that's signed in and open on the same network is asking about this device: which number to pick there.
 fn pick(s: &State, w: f32) -> El {
     let Some(p) = pairing(s).filter(|p| p.fingerprint.len() == 6) else { return waiting(s, w) };
-    col().key("sign-pick").w(w).items_center().gap(if on_tv() { 3.0 } else { 6.0 }).child(words("Or open jaskTV where you’re signed in, and pick", w))
+    col().key("sign-pick").w(w).items_center().gap(if on_tv() { 3.0 } else { 6.0 }).child(words("Or open zedTV where you’re signed in, and pick", w))
         .child(label(format!("{} {}", &p.fingerprint[..3], &p.fingerprint[3..]), if on_tv() { 18.0 } else { 30.0 }, 700.0, Color::WHITE))
 }
 

@@ -1,5 +1,5 @@
 //! Finding and playing copies: Prowlarr searches, ranking, and TorrServer playback. Answers in the Stremio add-on
-//! shape, which jaskTV's add-on support already reads (and Stremio can use too).
+//! shape, which zedTV's add-on support already reads (and Stremio can use too).
 
 use crate::Config;
 use jasktv_engine::release::{

@@ -1,5 +1,5 @@
-//! jaskTV in Rune: the desktop app's screens (glass sidebar with Keep watching, Movies and Shows homes, Library,
-//! search, title pages, the player) drawn by Rune's GPU renderer, from the jaskTV server's /api. The same code runs
+//! zedTV in Rune: the desktop app's screens (glass sidebar with Keep watching, Movies and Shows homes, Library,
+//! search, title pages, the player) drawn by Rune's GPU renderer, from the zedTV server's /api. The same code runs
 //! natively on Windows and in the browser.
 
 mod app_icon;
@@ -756,7 +756,7 @@ fn refusal(r: Result<serde_json::Value, String>, what: &str) -> Option<String> {
     }
 }
 
-/// Whether a link is the account server's `/open`, which only means "open jaskTV".
+/// Whether a link is the account server's `/open`, which only means "open zedTV".
 fn just_opens(link: &str) -> bool {
     let rest = link.split_once("://").map_or("", |(_, rest)| rest);
     rest.split(['?', '#']).next().and_then(|r| r.split_once('/')).is_some_and(|(_, path)| path == "open")
@@ -1468,6 +1468,7 @@ pub struct State {
     film_full: bool,
     /// Whether a film was on when that was last looked at.
     film_on: bool,
+    pub mac_buttons: MacButtons,
     /// Whether a Mac's window was in full screen when that was last looked at.
     #[cfg(target_os = "macos")]
     window_full: bool,
@@ -7488,6 +7489,23 @@ haptics::answered(&r);
         if self.fullscreen && (self.film_full || !ui::mac()) { self.set_full_screen(false, tx); }
     }
 
+    /// A Mac's buttons go once the pointer isn't at them, asked of the system. After opening they stay a moment, to be known of.
+    #[cfg(target_os = "macos")]
+    fn poll_mac_buttons(&mut self, now: f64, tx: &mut Tx) -> bool {
+        const AT_FIRST: f64 = 4.0;
+        const FADES: f64 = 0.3;
+        let b = &mut self.mac_buttons;
+        if !b.on && !b.fading { return false; }
+        let first = *b.first.get_or_insert(now);
+        let was = (b.on, b.fading);
+        if b.asked { b.asked = false; mac::fade_buttons(true); }
+        if b.on && now - first >= AT_FIRST && !mac::pointer_in(ui::mac_brand()) { (b.on, b.fading, b.at) = (false, true, now); mac::fade_buttons(false); }
+        if b.fading && now - b.at >= FADES { b.fading = false; }
+        if b.on || b.fading { tx.wake_after(std::time::Duration::from_millis(120)); }
+        if was != (b.on, b.fading) { tx.animated(); return true; }
+        false
+    }
+
     /// A Mac's film opens in full screen, as they do there.
     fn mac_film(&mut self, tx: &mut Tx) -> bool {
         // By the window's green button too, which only the window knows of.
@@ -7671,6 +7689,27 @@ const NEVER_PLAYED: &str = "it never began";
 /// or couldn't be reached: any other stream would have failed the same way.
 #[cfg(any(engine, test))]
 fn its_own_doing(why: &str) -> bool { !too_busy(why) && ["4XX", "HTTP 4", "401", "403", "404", "405", NEVER_PLAYED].iter().any(|w| why.contains(w)) }
+
+/// A Mac's window buttons, which stand over the wordmark only now and then.
+#[derive(Default)]
+pub struct MacButtons {
+    pub on: bool,
+    /// Gone from the app's side, and still fading on the window's.
+    pub fading: bool,
+    /// They came just now, and are to fade in once the window has them.
+    asked: bool,
+    at: f64,
+    first: Option<f64>,
+}
+
+impl MacButtons {
+    pub fn show(&mut self, tx: &mut Tx) {
+        if self.on { return; }
+        (self.on, self.fading, self.asked) = (true, false, true);
+        tx.animated();
+        tx.wake_after(std::time::Duration::from_millis(20));
+    }
+}
 
 /// How many of an add-on's copies are tried by themselves before it's left to the viewer. Core tries several for each.
 const MOST_COPIES: u32 = 8;
@@ -8220,6 +8259,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if demo::quiet() { return poll_scene(s, now, tx) || full; }
     }
     crate::trace::poll_begin();
+    #[cfg(target_os = "macos")]
+    let full = s.poll_mac_buttons(now, tx) || full;
     let changed = poll_inner(s, now, tx) || full;
     crate::trace::poll_end(changed);
     changed
@@ -10137,9 +10178,9 @@ pub(crate) fn launch() {
     // minimum would clamp it. Phone keeps its small minimum; otherwise 960x600.
     let tv_test = ui::tv_layout();
     let mut spec = if phone_test {
-        AppSpec::without_init("jaskTV", (412.0, 915.0), ui::view)
+        AppSpec::without_init("zedTV", (412.0, 915.0), ui::view)
     } else {
-        AppSpec::without_init("jaskTV", (1440.0, 900.0), ui::view)
+        AppSpec::without_init("zedTV", (1440.0, 900.0), ui::view)
     };
     spec.min_size = Some(if phone_test { (320.0, 480.0) } else if tv_test { (960.0, 540.0) } else { small::LEAST });
     spec.setup = Some(|s: &mut State, waker: Waker| {
@@ -10476,6 +10517,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         small: false,
         film_full: false,
         film_on: false,
+        mac_buttons: MacButtons { on: cfg!(target_os = "macos"), ..Default::default() },
         #[cfg(target_os = "macos")]
         window_full: false,
         sleep: None,

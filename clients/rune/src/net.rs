@@ -1,4 +1,4 @@
-//! Talking to the jaskTV server: JSON from /api and image bytes from /img. Natively a small pool of threads does the
+//! Talking to the zedTV server: JSON from /api and image bytes from /img. Natively a small pool of threads does the
 //! requests (blocking HTTP, nothing on the UI thread); in the browser, `fetch`. Either way the answer lands in the
 //! app's state through its `AppHandle`.
 

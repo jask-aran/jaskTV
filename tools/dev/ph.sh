@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ph.sh "<step>; ...": drives the phone while it is unlocked and shows jaskTV or its home screen. tap x,y (of the 540-wide picture) | key N | text T | sleep S | shot name
+# ph.sh "<step>; ...": drives the phone while it is unlocked and shows zedTV or its home screen. tap x,y (of the 540-wide picture) | key N | text T | sleep S | shot name
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 A=$ADB; P=$PHONE; S=$ROOT/.local/shots
 IFS=';' read -ra all <<<"$1"

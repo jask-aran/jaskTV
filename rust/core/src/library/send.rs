@@ -47,7 +47,7 @@ enum Out {
 fn sent<T>(r: Result<T, ureq::Error>) -> Result<T, Out> {
     r.map_err(|e| match e {
         ureq::Error::Status(401 | 403, _) => Out::Later("network", "The server didn’t accept this device.".into()),
-        ureq::Error::Status(404, _) => Out::Never("The server has an older version of jaskTV. Update it first.".into()),
+        ureq::Error::Status(404, _) => Out::Never("The server has an older version of zedTV. Update it first.".into()),
         ureq::Error::Status(507, _) => Out::Later("room", "There isn’t enough room on the server.".into()),
         ureq::Error::Status(429 | 500.., _) => Out::Later("network", "The server couldn’t take it just now.".into()),
         ureq::Error::Status(code, r) => {

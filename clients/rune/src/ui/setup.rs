@@ -59,10 +59,10 @@ fn heading(words: &str, z: &Sizes) -> El { label(words, 24.0 * z.k, 700.0, c(INK
 /// Log in (which signs up too), add one of the sources, or go in to what is free to watch.
 fn choose(s: &State, z: &Sizes) -> Vec<El> {
     let k = z.k;
-    // The drawing has empty room above and under the letters.
-    let mark_w = if z.phone { 216.0 } else { 280.0 * k };
-    let mark = el().w(mark_w).h(mark_w * 0.17).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some(-mark_w * 0.414), None, None));
-    let log_in = wide_button("welcome-signin", "Log in to jaskTV", z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });
+    let mark_w = if z.phone { 196.0 } else { 254.0 * k };
+    let mark_h = mark_w * icons::WORDMARK_TALL;
+    let mark = el().w(mark_w).h(mark_h).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some((mark_h - mark_w) / 2.0), None, None));
+    let log_in = wide_button("welcome-signin", "Log in to zedTV", z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });
     // Logged in already, or here to add something: only that is left to choose.
     let again = s.setup == Some(Step::Choose);
     let only_sources = again || s.wants_source() || s.in_account();
@@ -78,7 +78,7 @@ fn choose(s: &State, z: &Sizes) -> Vec<El> {
         source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| s.set_up(Step::Jellyfin, tx)),
         // On a computer, its own films and shows. Elsewhere those are on a server.
         if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Library, tx); }) }
-        else { source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
+        else { source("welcome-server", "zedTV server", &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
     ];
     let mut out = vec![mark.mb(z.gap * 0.6)];
     if !only_sources { out.push(log_in.tv_first()); }
@@ -86,7 +86,7 @@ fn choose(s: &State, z: &Sizes) -> Vec<El> {
     out.push(row().w(z.wide).gap(12.0).flex_wrap().children(sources));
     if !again {
         let free = s.free.as_ref().is_some_and(|f| !f.channels.is_empty() || !f.films.is_empty());
-        out.push(quiet_button("welcome-skip", if free { "Watch what’s free" } else { "Enter jaskTV" }, z, |s, tx| s.set_up_enter(tx)));
+        out.push(quiet_button("welcome-skip", if free { "Watch what’s free" } else { "Enter zedTV" }, z, |s, tx| s.set_up_enter(tx)));
     }
     out
 }
@@ -183,7 +183,7 @@ fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
         Added::Jellyfin => out.push(heading("Jellyfin is connected", z)),
     }
     out.push(lines);
-    if let Some(why) = problem { out.push(label(format!("It didn’t all come: {why}. jaskTV keeps trying."), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
+    if let Some(why) = problem { out.push(label(format!("It didn’t all come: {why}. zedTV keeps trying."), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
     out.push(wide_button("setup-start", "Start watching", z, |s, tx| s.set_up_enter(tx)).tv_first());
     let mut more = row().gap(6.0).flex_wrap().justify_center().child(quiet_button("setup-another", "Add another", z, |s, tx| s.set_up(Step::Choose, tx)));
     if what == Added::Playlist { more = more.child(quiet_button("setup-sports", "Choose your sports", z, |s, tx| { s.set_up_done(); s.select(Dest::Live, tx); live::sport::open_choose(s, tx); })); }

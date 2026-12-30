@@ -99,9 +99,9 @@ mod win {
 
     /// (health, headline, lines for the menu) from core's /health.
     fn read(h: Option<&Value>) -> (Health, String, Vec<String>) {
-        let Some(h) = h else { return (Health::Down, "jaskTV Server isn't running".into(), vec!["It starts with Windows (Task Scheduler: jasktv-core).".into()]) };
+        let Some(h) = h else { return (Health::Down, "zedTV Server isn't running".into(), vec!["It starts with Windows (Task Scheduler: jasktv-core).".into()]) };
         let mut attention = Vec::new();
-        if h["account"].as_str() != Some("signed_in") { attention.push("not signed in to your jaskTV account".to_string()); }
+        if h["account"].as_str() != Some("signed_in") { attention.push("not signed in to your zedTV account".to_string()); }
         let mut lines = Vec::new();
         let m = &h["matching"];
         use jasktv_engine::matching::{CheckProgress, MatchResults};
@@ -148,8 +148,8 @@ mod win {
                 _ => format!("{label}: stopped"),
             });
         }
-        if attention.is_empty() { (Health::Good, "jaskTV Server is running".into(), lines) }
-        else { (Health::Attention, format!("jaskTV Server: {}", attention.join(", ")), lines) }
+        if attention.is_empty() { (Health::Good, "zedTV Server is running".into(), lines) }
+        else { (Health::Attention, format!("zedTV Server: {}", attention.join(", ")), lines) }
     }
 
     /// A 32×32 TV outline in the health's colour.
@@ -196,7 +196,7 @@ mod win {
         let _ = menu.append(&headline);
         for d in &details { let _ = menu.append(d); }
         let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &page, &panel, &PredefinedMenuItem::separator(), &start_srv, &stop_srv, &restart_srv, &PredefinedMenuItem::separator(), &refresh, &r_prowlarr, &r_torr, &PredefinedMenuItem::separator(), &log, &folder, &login, &close]);
-        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("jaskTV server").with_icon(icon(Health::Down)).build().expect("tray icon");
+        let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("zedTV server").with_icon(icon(Health::Down)).build().expect("tray icon");
 
         let mut shown: Option<Health> = None;
         let mut checked = Instant::now() - Duration::from_secs(60);

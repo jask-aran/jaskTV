@@ -44,7 +44,7 @@ pub(super) fn status(core: &crate::Core) -> Value {
     }
     result.extend(rows.into_iter().map(|(_, row)| row));
     // Tailnet peers, for finding a server over the internet without an account: whoever answers
-    // /health on 7000 is a jaskTV server. No secret is held for these (the row is display-only;
+    // /health on 7000 is a zedTV server. No secret is held for these (the row is display-only;
     // connecting still takes its address + secret in Settings), and roster servers are skipped.
     let known: Vec<String> = records
         .iter()
@@ -128,7 +128,7 @@ fn tailnet_candidates() -> Vec<String> {
     ips
 }
 
-/// Is whoever answers on this tailnet address a jaskTV server? (Unauthorised /health: name and
+/// Is whoever answers on this tailnet address a zedTV server? (Unauthorised /health: name and
 /// version only, never library contents.)
 fn probe_tailnet(agent: &ureq::Agent, ip: &str) -> Option<Value> {
     let h = agent
@@ -141,7 +141,7 @@ fn probe_tailnet(agent: &ureq::Agent, ip: &str) -> Option<Value> {
         return None;
     }
     Some(summary(
-        h["name"].as_str().unwrap_or("jaskTV Server"),
+        h["name"].as_str().unwrap_or("zedTV Server"),
         Some(true),
         &h,
         None,

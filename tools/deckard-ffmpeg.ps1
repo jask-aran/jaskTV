@@ -50,7 +50,7 @@ Copy-Item (Join-Path $src "COPYING.LGPLv2.1") (Join-Path $Out "COPYING.LGPLv2.1"
 Set-Content -Path (Join-Path $Out "SOURCE.txt") -Encoding UTF8 -Value @"
 Deckard FFmpeg (deckard-ffmpeg), LGPL-2.1-or-later.
 Source: https://github.com/timsoret/deckard-ffmpeg tag $Tag (commit $commit)
-Built by jaskTV's tools/deckard-ffmpeg.ps1 with Deckard's scripts/build_win64_msvc.ps1, changed to enable the network
+Built by zedTV's tools/deckard-ffmpeg.ps1 with Deckard's scripts/build_win64_msvc.ps1, changed to enable the network
 protocols (http, https, tcp, tls, crypto, httpproxy) and the atempo filter$(if ($Nvdec) { ', with -EnableNvidiaCuda' }).
 "@
 Write-Host "Deckard FFmpeg is in $Out. Build the client with: DECKARD=1 tools/rune.sh"

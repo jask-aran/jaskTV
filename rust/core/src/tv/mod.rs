@@ -1,6 +1,6 @@
-//! TV receivers: Chromecasts, and TVs that take a film as one does. They have no jaskTV of their own, so this device opens
+//! TV receivers: Chromecasts, and TVs that take a film as one does. They have no zedTV of their own, so this device opens
 //! the film, makes it ready part by part (`film.rs`), and the TV fetches it from here (`door.rs`). "Cast" alone means what it
-//! did before, sending a title to another jaskTV device; both are asked for in the same way, by a command to a device.
+//! did before, sending a title to another zedTV device; both are asked for in the same way, by a command to a device.
 mod bytes;
 mod castv2;
 mod door;
@@ -258,7 +258,7 @@ impl Receivers {
             "volume" => Order::Volume(if ms < 0 { -0.05 } else { 0.05 }),
             "stop" | "release" => Order::Stop,
             // It has no app of ours on it that arrows could move about in.
-            _ => return Some((200, json!({ "sent": false, "error": "There’s no jaskTV on this TV for that." }))),
+            _ => return Some((200, json!({ "sent": false, "error": "There’s no zedTV on this TV for that." }))),
         };
         let sent = self.now.lock().unwrap().as_ref().is_some_and(|s| s.id == id && s.orders.send(order).is_ok());
         Some(if sent { (200, json!({ "sent": true })) } else { (200, json!({ "sent": false, "error": "Nothing plays there." })) })

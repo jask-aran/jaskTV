@@ -1,4 +1,4 @@
-//! Your own media: folders of films and shows on this machine that the jaskTV server scans, identifies from file
+//! Your own media: folders of films and shows on this machine that the zedTV server scans, identifies from file
 //! and folder names, matches to TMDB and serves to devices at home, like Plex or Jellyfin's library.
 //!
 //! State lives in media.json beside the server's library: the folders, and every file with what was guessed from

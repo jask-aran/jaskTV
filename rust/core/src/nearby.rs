@@ -1,5 +1,5 @@
-//! Signing in with a jaskTV on the same home network. A device whose sign-in page is open announces its code, its key and its
-//! name (`_jasktv-in._tcp`, TXT c, k, n); every signed-in jaskTV that's open there asks whoever is at it, with three numbers
+//! Signing in with a zedTV on the same home network. A device whose sign-in page is open announces its code, its key and its
+//! name (`_jasktv-in._tcp`, TXT c, k, n); every signed-in zedTV that's open there asks whoever is at it, with three numbers
 //! to pick from (see [Link::asks]). Nothing announced is a way in: the code only lets an account in to that device, and
 //! what's sent back is sealed to its key.
 

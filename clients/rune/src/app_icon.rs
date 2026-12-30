@@ -1,4 +1,4 @@
-//! What a phone offers when jaskTV's icon is held (android/src/AppIcon.kt): the title watched last, Live TV, Search and Remote.
+//! What a phone offers when zedTV's icon is held (android/src/AppIcon.kt): the title watched last, Live TV, Search and Remote.
 //! Android calls them app shortcuts; ui/shortcuts.rs is the keyboard's. Each is a link, `jasktv://open/<page>`, which
 //! notices.rs opens as it does a tapped notification's: it never starts anything.
 use serde_json::{Value, json};

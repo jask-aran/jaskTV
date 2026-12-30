@@ -1,7 +1,7 @@
-//! Core on your jaskTV account. It signs in the way a TV does: it shows a code and QR code (console and setup
+//! Core on your zedTV account. It signs in the way a TV does: it shows a code and QR code (console and setup
 //! page), your phone approves, and the phone seals the account key to core. Then core keeps a record in your account
 //! (kind "core"): its addresses, port, version, what it can do, and the access secret clients use with it. Every
-//! signed-in jaskTV device reads that record through sync, so nobody types an address.
+//! signed-in zedTV device reads that record through sync, so nobody types an address.
 //!
 //! What core keeps (its sign-in, the account key, its access secret) is in a state file beside the binary, readable
 //! only by the account running core.
@@ -393,7 +393,7 @@ pub struct Link {
     advertise: Vec<String>,
     public_url: Mutex<String>,
     /// Core inside an app: it joins the account as that device and only reads it,
-    /// never writing a server record, so no other device takes it for a jaskTV server.
+    /// never writing a server record, so no other device takes it for a zedTV server.
     in_app: std::sync::atomic::AtomicBool,
     /// In an app: the token its own requests carry, made at each start and never saved.
     launch_token: std::sync::OnceLock<String>,
@@ -407,7 +407,7 @@ pub struct Link {
     pairing: Mutex<Option<PairingCode>>,
     /// Who is signing in to the account and could be let in from here: { code, name, choices }, for the app to show.
     asks: Mutex<Vec<serde_json::Value>>,
-    /// jaskTVs on the home network showing a sign-in code of their own (see [crate::nearby]), asked about the same way.
+    /// zedTVs on the home network showing a sign-in code of their own (see [crate::nearby]), asked about the same way.
     nearby: Mutex<Vec<serde_json::Value>>,
     /// Codes that aren't asked about: this device's own, and those someone here turned away.
     not_asked: Mutex<Vec<String>>,
@@ -1512,7 +1512,7 @@ impl Link {
         }
         let link = client.pair_link(&start.code, &public);
         let fingerprint = crypto::pair_fingerprint(&public);
-        eprintln!("\njasktv-core isn't signed in. On a device that is: jaskTV → Settings → Account & devices,");
+        eprintln!("\njasktv-core isn't signed in. On a device that is: zedTV → Settings → Account & devices,");
         eprintln!("scan this code (or enter {} {}), check the same code appears on both screens, and approve.\n", &start.code[..4], &start.code[4..]);
         if let Ok(qr) = qrcode::QrCode::new(link.as_bytes()) {
             eprintln!(
@@ -1535,7 +1535,7 @@ impl Link {
         let mut said = None;
         let started = Instant::now();
         loop {
-            // While its page is open, jaskTVs on the home network are told, and ask whoever is at them.
+            // While its page is open, zedTVs on the home network are told, and ask whoever is at them.
             if said.is_none() && self.code_wanted() {
                 said = crate::nearby::Said::new(&start.code, &public, &self.name());
             }
@@ -1730,7 +1730,7 @@ impl Link {
                 name: rec["name"]
                     .as_str()
                     .filter(|n| !n.is_empty())
-                    .unwrap_or("jaskTV server")
+                    .unwrap_or("zedTV server")
                     .into(),
                 helper: rec["role"] == "helper",
                 secret,
@@ -3274,7 +3274,7 @@ fn replaced<'a>(shared: impl IntoIterator<Item = (&'a (String, String), &'a serd
 }
 
 pub fn device_name() -> String {
-    format!("jaskTV server on {}", hostname().unwrap_or_else(|| "this machine".into()))
+    format!("zedTV server on {}", hostname().unwrap_or_else(|| "this machine".into()))
 }
 
 pub(crate) fn hostname() -> Option<String> {

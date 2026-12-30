@@ -1,4 +1,4 @@
-//! What the jaskTV server's /api answers (rust/core/src/api.rs), as the client reads it.
+//! What the zedTV server's /api answers (rust/core/src/api.rs), as the client reads it.
 use serde::Deserialize;
 
 /// Safe subset of an account server's health. Library counts are grouped films and shows.

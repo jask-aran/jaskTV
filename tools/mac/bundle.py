@@ -5,7 +5,7 @@ there with llvm-install-name-tool. Anything that is not a system path (/usr/lib,
 import os, re, shutil, subprocess, sys
 
 app, brew, llvm = (os.path.abspath(a) for a in sys.argv[1:4])
-fw = f"{app}/Contents/Frameworks"; exe = f"{app}/Contents/MacOS/jaskTV"
+fw = f"{app}/Contents/Frameworks"; exe = f"{app}/Contents/MacOS/zedTV"
 os.makedirs(fw, exist_ok=True)
 NEW = "@executable_path/../Frameworks/"
 

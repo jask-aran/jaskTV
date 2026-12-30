@@ -75,23 +75,23 @@ fn a_phone_and_a_pc_have_a_notifications_page_and_the_bells_say_what_is_so() {
         assert_eq!(ui::settings::Page::has_notifications(), tells());
         assert_eq!(tells(), !ui::on_tv());
         if phone() {
-            assert_eq!(told_where(s, false), "on this phone, even with jaskTV closed");
+            assert_eq!(told_where(s, false), "on this phone, even with zedTV closed");
             s.set_notify(|n| n.games = false, tx);
-            assert_eq!((told_where(s, false), told_where(s, true)), ("while jaskTV is open", "on this phone, even with jaskTV closed"));
+            assert_eq!((told_where(s, false), told_where(s, true)), ("while zedTV is open", "on this phone, even with zedTV closed"));
         } else if tells() {
-            assert_eq!(told_where(s, false), "here, even with jaskTV closed");
+            assert_eq!(told_where(s, false), "here, even with zedTV closed");
             s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
-            assert_eq!(told_where(s, false), "here and on your phone, even with jaskTV closed");
+            assert_eq!(told_where(s, false), "here and on your phone, even with zedTV closed");
             // Closed, it's over.
             s.prefs.stay = false;
-            assert_eq!(told_where(s, false), "here while jaskTV is open, and on your phone");
+            assert_eq!(told_where(s, false), "here while zedTV is open, and on your phone");
             s.prefs.stay = true;
             s.set_notify(|n| n.programmes = false, tx);
-            assert_eq!(told_where(s, true), "here while jaskTV is open, and on your phone");
+            assert_eq!(told_where(s, true), "here while zedTV is open, and on your phone");
         } else {
-            assert_eq!(told_where(s, false), "while jaskTV is open", "without an account it goes nowhere else");
+            assert_eq!(told_where(s, false), "while zedTV is open", "without an account it goes nowhere else");
             s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
-            assert_eq!(told_where(s, false), "here while jaskTV is open, and on your phone");
+            assert_eq!(told_where(s, false), "here while zedTV is open, and on your phone");
         }
     });
     assert!(!crate::prefs::Notify::default().episodes);

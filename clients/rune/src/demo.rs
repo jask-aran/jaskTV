@@ -149,7 +149,7 @@ pub fn scene_take(id: String, taken: bool) {
 /// Does one thing in a scene: goes to a page (`go`), or
 /// "next:<key>" / "previous:<key>", the highlight one along inside that; "focus:<key>", the highlight there;
 /// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "type:<text>", that in the
-/// search field, or nothing; "say:<text>", that in the remote's box; "open:<page>", as a tapped notification; "back"; "full", in and out of full screen.
+/// search field, or nothing; "say:<text>", that in the remote's box; "open:<page>", as a tapped notification; "back"; "buttons:on" and "buttons:off", the wordmark making way for the window's; "full", in and out of full screen.
 #[wasm_bindgen]
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
@@ -171,6 +171,8 @@ pub fn scene_do(id: String, what: String) {
             // As a tapped notification does (notices.rs): "game/<id>".
             "open" => { s.open_notice(&format!("jasktv://open/{rest}"), tx); }
             "back" => s.back(tx),
+            // The page draws the window's buttons, and knows when the pointer is where they are.
+            "buttons" => { if rest == "on" { s.mac_buttons.show(tx); } else { s.mac_buttons.on = false; tx.animated(); } }
             "full" => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }
             _ => go(s, tx, &what),
         }

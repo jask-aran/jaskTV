@@ -56,7 +56,7 @@ impl Sport {
         matches!(self.key, "ufc" | "pfl")
     }
 
-    /// `logo` is a path under [`LOGOS`], one of jaskTV's own ([`drawn`]), or a whole address.
+    /// `logo` is a path under [`LOGOS`], one of zedTV's own ([`drawn`]), or a whole address.
     const fn look(self, logo: &'static str, colour: &'static str) -> Sport {
         Sport { logo: if logo.is_empty() { None } else { Some(logo) }, colour, ..self }
     }
@@ -83,7 +83,7 @@ pub const LOGOS: &str = "https://a.espncdn.com/i/";
 macro_rules! drawn {
     ($name:literal) => { concat!("https://a.espncdn.com/redesign/assets/img/icons/", $name, ".png") };
 }
-/// jaskTV's own marks, by the name after "drawn/": for the sports that are no league's, so have no logo.
+/// zedTV's own marks, by the name after "drawn/": for the sports that are no league's, so have no logo.
 pub fn drawn(name: &str) -> Option<&'static [u8]> {
     Some(match name {
         "cricket.png" => include_bytes!("marks/cricket.png"),

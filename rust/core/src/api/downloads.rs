@@ -23,7 +23,7 @@ type Query = HashMap<String, String>;
 /// Folders a device without a folder picker can keep downloads in, by name: a phone's own storage and its card.
 static STORAGES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-/// The app says which there are, at its start. An empty path is jaskTV's own folder, where they go when nothing was chosen.
+/// The app says which there are, at its start. An empty path is zedTV's own folder, where they go when nothing was chosen.
 pub fn set_storages(all: Vec<(String, String)>) {
     *STORAGES.lock().unwrap() = all.into_iter().map(|(name, path)| (name, PathBuf::from(path))).collect();
 }
@@ -87,7 +87,7 @@ fn set(core: &Core, v: &Value) -> Result<Value, String> {
         Some("") => Some(String::new()),
         Some(dir) => {
             // Android gives an app no other folders than its own.
-            if cfg!(target_os = "android") && !STORAGES.lock().unwrap().iter().any(|(_, p)| p == Path::new(dir)) { return Err("jaskTV can’t use that folder.".into()); }
+            if cfg!(target_os = "android") && !STORAGES.lock().unwrap().iter().any(|(_, p)| p == Path::new(dir)) { return Err("zedTV can’t use that folder.".into()); }
             Library::usable(Path::new(dir))?;
             Some(dir.to_string())
         }
@@ -227,7 +227,7 @@ fn ask(core: &Core, path: &str, body: Option<&Value>, within: Duration) -> Resul
                 *LAST.lock().unwrap() = p.base;
                 return r.into_string().ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| format!("{name}’s answer broke off."));
             }
-            Err(ureq::Error::Status(404, _)) => return Err(format!("{name} has an older version of jaskTV. Update it first.")),
+            Err(ureq::Error::Status(404, _)) => return Err(format!("{name} has an older version of zedTV. Update it first.")),
             Err(ureq::Error::Status(401 | 403, _)) => {}
             Err(ureq::Error::Status(_, r)) => {
                 let v: Value = r.into_string().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -257,7 +257,7 @@ pub(super) fn save_there(core: &Core, what: &str, body: Option<&[u8]>) -> Answer
             let l = core.library.as_ref();
             return match l.and_then(|l| Some((l, l.at(&path)?))) {
                 Some((l, item)) => match l.send(&item, false) { Ok(()) => (200, json!({ "ok": true, "id": item, "sent": true })), Err(e) => (200, json!({ "error": e })) },
-                None => (200, json!({ "error": "Only what jaskTV downloaded can be sent to the server." })),
+                None => (200, json!({ "error": "Only what zedTV downloaded can be sent to the server." })),
             };
         }
         if !id.starts_with("jf-") { return (200, json!({ "error": "It’s on the server already." })); }

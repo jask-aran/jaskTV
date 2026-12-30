@@ -60,7 +60,7 @@ pub(crate) fn client() -> &'static Client {
 
 pub(crate) fn clean(name: &str) -> Option<String> {
     let name = name.trim();
-    let name = name.strip_prefix("jaskTV on ").unwrap_or(name).trim();
+    let name = name.strip_prefix("zedTV on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name).trim();
     if matches!(name, "" | "this machine" | "Device") {
         return None;
     }
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn presence_corrects_old_registrations_without_merging_identical_names() {
         let mut rows = ["ab12", "cd34", "ef56", "7890"]
-            .map(|id| json!({"id":id,"name":"jaskTV on this machine","kind":"desktop"}));
+            .map(|id| json!({"id":id,"name":"zedTV on this machine","kind":"desktop"}));
         let mut p = HashMap::new();
         for id in ["ab12", "cd34"] {
             p.insert(
@@ -143,7 +143,7 @@ mod tests {
         }
         p.insert(
             "ef56".into(),
-            json!({"name":"jaskTV on this machine","deviceKind":"desktop","platform":"Android"}),
+            json!({"name":"zedTV on this machine","deviceKind":"desktop","platform":"Android"}),
         );
         describe(&mut rows, &p);
         assert_eq!(rows[0]["kind"], "tv");
@@ -153,13 +153,13 @@ mod tests {
         assert_eq!(rows[2]["name"], "Android device · EF56");
         assert_eq!(rows[3]["name"], "Device · 7890");
         assert_eq!(
-            playback_name("jaskTV on this machine", "ef56"),
+            playback_name("zedTV on this machine", "ef56"),
             "Device · EF56"
         );
-        assert_eq!(playback_name("jaskTV on OFFICE", "1234"), "OFFICE");
+        assert_eq!(playback_name("zedTV on OFFICE", "1234"), "OFFICE");
         assert_eq!(
-            playback_name("jaskTV server on OFFICE", "5678"),
-            "jaskTV server on OFFICE"
+            playback_name("zedTV server on OFFICE", "5678"),
+            "zedTV server on OFFICE"
         );
     }
 }

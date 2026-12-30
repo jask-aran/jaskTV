@@ -11,7 +11,7 @@
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/rune-android-win.ps1")" -Abi x86_64
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PWD/tools/rune-android-win.ps1")" -Abi arm64-v8a,x86_64 -InstallDeps
 
-  Or from a Windows PowerShell prompt, from the jaskTV checkout:
+  Or from a Windows PowerShell prompt, from the zedTV checkout:
     .\tools\rune-android-win.ps1 -Abi x86
 
   The client is built inside a dedicated Rune checkout (default
@@ -121,7 +121,7 @@ $Repo = $null
 foreach ($cand in $repoCandidates) {
   if ($cand -and (Test-Path -LiteralPath (Join-Path $cand 'clients\rune\Cargo.toml'))) { $Repo = $cand; break }
 }
-if (-not $Repo) { Fail "no jaskTV repo found (looked in: $($repoCandidates -join ', ')); pass -Repo <path>" }
+if (-not $Repo) { Fail "no zedTV repo found (looked in: $($repoCandidates -join ', ')); pass -Repo <path>" }
 Log "repo: $Repo"
 Log "Rune checkout (Windows): $RuneDir @ $RuneRev"
 

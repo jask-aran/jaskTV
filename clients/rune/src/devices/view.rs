@@ -114,7 +114,7 @@ fn list(s: &State, to_send: Option<&Choice>) -> El {
     let mut out = col().w_full();
     let mut rows: Vec<&Value> = d.rows.iter().flatten().filter(|x| x["id"].is_string()).collect();
     let (name, about) = crate::ui::server_labels(s);
-    let name = name.strip_prefix("jaskTV server on ").or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name).to_string();
+    let name = name.strip_prefix("zedTV server on ").or_else(|| name.strip_prefix("zedTV on ")).or_else(|| name.strip_prefix("jaskTV server on ")).or_else(|| name.strip_prefix("jaskTV on ")).unwrap_or(name).to_string();
     // The computer whose app is the home server is one of the devices: it has one row.
     let serving = (!s.keeps_library()).then(|| rows.iter().find(|x| x["name"] == name.as_str() && matches!(x["kind"].as_str(), Some("desktop" | "core"))).and_then(|x| x["id"].as_str())).flatten();
     let known = matches!(s.server, crate::model::ServerState::Connected(_) | crate::model::ServerState::Refused(_));
@@ -136,7 +136,7 @@ fn list(s: &State, to_send: Option<&Choice>) -> El {
         (None, _) => "Looking for devices…",
         (_, Some(c)) if c.item().is_none() => "This copy can only play on a TV with Chromecast or in a browser, and none is on this Wi-Fi.",
         _ if !s.signed_in() => "Sign in to see your TV and phone here. A TV with Chromecast shows up without that.",
-        _ => "Open jaskTV on another device on this Wi-Fi, and it shows up here.",
+        _ => "Open zedTV on another device on this Wi-Fi, and it shows up here.",
     }.to_string())) };
     out.children(word.map(|t| label(t, 13.0, 400.0, white(0.65)).wrap().px(10.0).py(8.0))).children(screens(s, to_send.is_some()))
 }
@@ -170,7 +170,7 @@ static COPY: Icon = Icon {
 fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static> {
     let p = &device["presence"];
     let (target, at) = (id.to_string(), p["positionMs"].as_i64().unwrap_or(0));
-    // A TV without jaskTV only has what was sent to it.
+    // A TV without zedTV only has what was sent to it.
     let sent = p["key"].as_str().filter(|_| device["receiver"] == true).map(|key| (key.to_string(), p["title"].as_str().unwrap_or("").to_string()));
     let item = (device["near"] == true && device["receiver"] != true).then(|| serde_json::from_value::<CastItem>(p["item"].clone()).ok()).flatten().map(|mut item| {
         item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);

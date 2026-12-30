@@ -98,7 +98,7 @@ pub struct Prefs {
     pub hide_scores: bool,
     /// The one-time welcome choice was made (sign in, add a playlist, use a server, or not now): never shown again.
     pub welcomed: bool,
-    /// Windows: closing the window leaves jaskTV running by the clock, and it starts with Windows (tray.rs).
+    /// Windows: closing the window leaves zedTV running by the clock, and it starts with Windows (tray.rs).
     pub stay: bool,
     pub with_windows: bool,
     /// A computer: the account's TV and phone use this one as their server.

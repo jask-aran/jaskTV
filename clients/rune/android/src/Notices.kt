@@ -246,7 +246,7 @@ object Notices {
             0 -> "Sent to $tv"
             1 -> "$tv no longer waits for text"
             2 -> "$tv couldn’t be reached"
-            else -> "jaskTV was closed. Tap to type in the app"
+            else -> "zedTV was closed. Tap to type in the app"
         }
         val time = if (how == 0) 3_000L else 10_000L
         main.post {

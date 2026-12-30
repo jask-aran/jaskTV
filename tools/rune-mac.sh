@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Mac app (clients/rune, Apple Silicon) on macOS: .local/mac/jaskTV.app and jaskTV-mac.zip.
+# Builds the Mac app (clients/rune, Apple Silicon) on macOS: .local/mac/zedTV.app and zedTV-mac.zip.
 # Runs on macOS with bash 3.2 and BSD tools. Needs: rustup (Rust 1.99.1), git, and Homebrew's mpv and dylibbundler.
 #
 #   tools/rune-mac.sh      MPV_DIR=/opt/homebrew (where lib/libmpv.dylib is) is the default
@@ -38,19 +38,19 @@ rustup target list --installed 2>/dev/null | grep -qx "$target" || rustup target
 built=$rune/target/$target/release
 [ -x "$built/jasktv" ] || { echo "cargo built no jasktv in $built" >&2; exit 1; }
 
-# jaskTV.app
-out=$repo/.local/mac; app=$out/jaskTV.app
+# zedTV.app
+out=$repo/.local/mac; app=$out/zedTV.app
 rm -rf "$out"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-cp "$built/jasktv" "$app/Contents/MacOS/jaskTV"
+cp "$built/jasktv" "$app/Contents/MacOS/zedTV"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>jaskTV</string>
-  <key>CFBundleDisplayName</key><string>jaskTV</string>
+  <key>CFBundleName</key><string>zedTV</string>
+  <key>CFBundleDisplayName</key><string>zedTV</string>
   <key>CFBundleIdentifier</key><string>app.jasktv.mac</string>
-  <key>CFBundleExecutable</key><string>jaskTV</string>
-  <key>CFBundleIconFile</key><string>jaskTV</string>
+  <key>CFBundleExecutable</key><string>zedTV</string>
+  <key>CFBundleIconFile</key><string>zedTV</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -60,15 +60,15 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 # The icon: site/icon.png at every size an .icns holds (enlarged where it is smaller; it is the only picture of it here).
-set_dir=$out/jaskTV.iconset; mkdir -p "$set_dir"
+set_dir=$out/zedTV.iconset; mkdir -p "$set_dir"
 for s in 16 32 128 256 512; do
   sips -z $s $s site/icon.png --out "$set_dir/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) site/icon.png --out "$set_dir/icon_${s}x${s}@2x.png" >/dev/null
 done
-iconutil -c icns "$set_dir" -o "$app/Contents/Resources/jaskTV.icns"; rm -rf "$set_dir"
+iconutil -c icns "$set_dir" -o "$app/Contents/Resources/zedTV.icns"; rm -rf "$set_dir"
 
 # libmpv and every dylib it needs, beside the program, with the paths in them pointed there.
-dylibbundler -od -b -x "$app/Contents/MacOS/jaskTV" -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/ -s "$MPV_DIR/lib" >/dev/null
+dylibbundler -od -b -x "$app/Contents/MacOS/zedTV" -d "$app/Contents/Frameworks" -p @executable_path/../Frameworks/ -s "$MPV_DIR/lib" >/dev/null
 codesign --force --deep -s - "$app"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$out/jaskTV-mac.zip"
-echo "Built $app and $out/jaskTV-mac.zip ($(du -h "$out/jaskTV-mac.zip" | cut -f1)). Ad hoc signed: open it with right-click, Open."
+ditto -c -k --sequesterRsrc --keepParent "$app" "$out/zedTV-mac.zip"
+echo "Built $app and $out/zedTV-mac.zip ($(du -h "$out/zedTV-mac.zip" | cut -f1)). Ad hoc signed: open it with right-click, Open."

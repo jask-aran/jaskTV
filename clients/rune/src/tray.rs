@@ -1,4 +1,4 @@
-//! Windows: jaskTV goes on running when its window is closed, with its icon by the clock, so the TV and phone can still get
+//! Windows: zedTV goes on running when its window is closed, with its icon by the clock, so the TV and phone can still get
 //! their lists from this PC and be let in by it. It can start with Windows too, without a window. Both are choices in
 //! Settings → Server. While it's only in the tray there is no interface: no window, no graphics device, and nothing
 //! the pages had loaded. What runs is core, and the next window starts as the first one did.
@@ -32,7 +32,7 @@ fn visiting() -> bool {
     })
 }
 
-/// False when jaskTV is running already: that one shows its window, and this start is over.
+/// False when zedTV is running already: that one shows its window, and this start is over.
 pub fn first() -> bool {
     if visiting() { return true; }
     after_the_last();
@@ -80,9 +80,9 @@ pub fn attach(app: App<State>) -> App<State> {
     follow(app.handle());
     if visiting() { return app; }
     *APP.lock().unwrap() = Some(app.handle());
-    let mut who = rune_notify::Identity::new(ID, "jaskTV");
+    let mut who = rune_notify::Identity::new(ID, "zedTV");
     if let Some(p) = notice_picture() { who = who.icon(p); }
-    // A click comes back as a link, which finds jaskTV after it started anew, or quit. Without that they still come to this one.
+    // A click comes back as a link, which finds zedTV after it started anew, or quit. Without that they still come to this one.
     if let Err(e) = rune_notify::register(&who.clone().activation(NOTICE)) {
         eprintln!("jasktv: notifications reach only the app that showed them: {e}");
         if let Err(e) = rune_notify::register(&who) { eprintln!("jasktv: no notifications: {e}"); }
@@ -140,7 +140,7 @@ pub fn wake(s: &mut State) {
 pub fn tell_of_asks(s: &State) {
     if !asleep() { return; }
     let Some(ask) = s.asks.first() else { rune_notify::remove(&["ask"]); return };
-    let note = rune_notify::Notification::new("ask", format!("Is this you signing in on {}?", ask.name)).body("Open jaskTV to answer").info("key", s.telling.key());
+    let note = rune_notify::Notification::new("ask", format!("Is this you signing in on {}?", ask.name)).body("Open zedTV to answer").info("key", s.telling.key());
     std::thread::spawn(move || rune_notify::post(&note));
 }
 
@@ -275,13 +275,13 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
     let tick = |id: &str, label: &str, checked: bool| TrayItem::Check { id: id.into(), label: label.into(), enabled: true, checked };
     let choices = *CHOICES.lock().unwrap();
     let mut items = Vec::new();
-    let mut tip = String::from("jaskTV");
+    let mut tip = String::from("zedTV");
     if let Some(g) = g {
         let names = |k: &str| g[k].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
         let devices = names("devices");
         let head = if g["account"] != true { "Not signed in".to_string() } else if g["shared"] != true { "Not shared with your other devices".into() }
             else if devices.is_empty() { "Ready for your TV and phone".into() } else { format!("Connected: {devices}") };
-        tip = format!("jaskTV\n{head}");
+        tip = format!("zedTV\n{head}");
         items.push(line(head));
         for p in g["playing"].as_array().into_iter().flatten() { items.push(line(format!("{} is playing {}", p["on"].as_str().unwrap_or("A device"), p["title"].as_str().unwrap_or("something")))); }
         items.push(line(match (g["looking"].as_str(), g["files"].as_i64().unwrap_or(0)) {
@@ -293,10 +293,10 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
         if let Some(at) = g["fetched"].as_i64() { items.push(line(format!("Playlists updated {}{}", crate::ui::manage::since(at), if g["failed"] == true { ", but not all of them" } else { "" }))); }
         items.push(TrayItem::Separator);
     }
-    items.extend([TrayItem::action("open", "Open jaskTV"), TrayItem::action("library", "Library folders"), TrayItem::action("server", "Server settings"), TrayItem::Separator,
+    items.extend([TrayItem::action("open", "Open zedTV"), TrayItem::action("library", "Library folders"), TrayItem::action("server", "Server settings"), TrayItem::Separator,
         TrayItem::action("scan", "Look for new files"), TrayItem::action("refresh-lists", "Update playlists"), TrayItem::Separator,
         tick("share", "Share with your TV and phone", choices.0), tick("with-windows", "Start with Windows", choices.1),
-        TrayItem::Submenu { label: "Files".into(), enabled: true, items: vec![TrayItem::action("log", "Open the log"), TrayItem::action("folder", "Open jaskTV’s folder")] },
+        TrayItem::Submenu { label: "Files".into(), enabled: true, items: vec![TrayItem::action("log", "Open the log"), TrayItem::action("folder", "Open zedTV’s folder")] },
         TrayItem::Separator, TrayItem::action("quit", "Quit")]);
     (items, tip)
 }
@@ -408,7 +408,7 @@ pub fn show(handle: &AppHandle<State>, on: bool) {
     if tray.is_some() { return; }
     let picture = match TrayIcon::from_png(include_bytes!("../assets/tray.png")) { Ok(p) => p, Err(e) => { eprintln!("jasktv: tray picture: {e}"); return; } };
     let app = handle.clone();
-    let spec = TraySpec::new(ID, "jaskTV", picture).tooltip("jaskTV")
+    let spec = TraySpec::new(ID, "zedTV", picture).tooltip("zedTV")
         .menu(menu(jasktv_core::glance().as_ref()).0);
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&app),
@@ -424,7 +424,7 @@ pub fn show(handle: &AppHandle<State>, on: bool) {
 pub fn start_with_windows(on: bool, asked: bool) {
     if visiting() { return; }
     std::thread::spawn(move || {
-        let item = LoginItemOptions::new().app_id(ID).display_name("jaskTV").arg(QUIET);
+        let item = LoginItemOptions::new().app_id(ID).display_name("zedTV").arg(QUIET);
         let now = rune::login_item::status_with(&item);
         let done = match (on, now) {
             (true, LoginItemStatus::RequiresApproval) if !asked => return,

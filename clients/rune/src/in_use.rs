@@ -172,7 +172,7 @@ pub struct Ended {
     pub usual: Option<f64>,
     /// It was a channel.
     pub live: bool,
-    /// Nobody watched it: jaskTV read a file, for its details or its intro.
+    /// Nobody watched it: zedTV read a file, for its details or its intro.
     pub read: bool,
 }
 
@@ -201,10 +201,10 @@ const LOOK_SOONER: f64 = 8.0;
 impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
     pub fn words(&self, now: f64) -> (String, String) {
-        if self.verdict == "others" { return ("Something else is using your playlist".into(), "Not one of your jaskTV devices. This starts when it stops.".into()); }
+        if self.verdict == "others" { return ("Something else is using your playlist".into(), "Not one of your zedTV devices. This starts when it stops.".into()); }
         if self.verdict == "free" { return ("This copy isn’t opening".into(), "Still trying. Another source may work.".into()); }
         let Some(e) = &self.ended else { return ("Your provider has no free stream yet".into(), "This starts by itself.".into()) };
-        let what = match (e.read, e.live) { (true, _) => "a file jaskTV checked", (_, true) => "the channel", _ => "what" };
+        let what = match (e.read, e.live) { (true, _) => "a file zedTV checked", (_, true) => "the channel", _ => "what" };
         let whose = match (e.read, e.here) {
             (true, _) => String::new(),
             (_, true) => " you stopped here".into(),
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(w.words(900.0).1, "This starts by itself.", "past the usual, nothing is promised");
         assert_eq!(of(r#"{"holder":null,"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":null}}"#).words(10.0), ("Your provider is still counting what you stopped here".into(), "This starts by itself.".into()));
         assert_eq!(of(r#"{"verdict":"ended","ended":{"name":"TV","here":false,"seconds":1,"usual":70,"live":true}}"#).words(10.0).0, "Your provider is still counting the channel stopped on TV");
-        assert_eq!(of(r#"{"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":300,"read":true}}"#).words(10.0).0, "Your provider is still counting a file jaskTV checked");
+        assert_eq!(of(r#"{"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":300,"read":true}}"#).words(10.0).0, "Your provider is still counting a file zedTV checked");
         // Minutes to go: a copy from elsewhere is looked for soon. Nearly there, or not known: after half a minute.
         assert!(Waiting { since: 10.0, ..w.clone() }.look_elsewhere(19.0) && !Waiting { since: 10.0, ..w.clone() }.look_elsewhere(15.0));
         assert!(!Waiting { since: 230.0, ..w.clone() }.look_elsewhere(239.0) && Waiting { since: 230.0, ..w.clone() }.look_elsewhere(261.0));

@@ -14,7 +14,7 @@ use rune::{col, el, icon, row, text_input, Color, Cursor, El, Icon, Key, KeyEven
 use serde_json::{json, Value};
 
 /// What is to play somewhere else: a title by its key here, which a TV receiver gets from this device, and as another
-/// jaskTV device knows it, where it can find the same one itself.
+/// zedTV device knows it, where it can find the same one itself.
 #[derive(Clone)]
 pub(crate) struct Choice {
     key: String,

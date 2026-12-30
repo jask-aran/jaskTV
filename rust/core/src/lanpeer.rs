@@ -1232,7 +1232,7 @@ mod once_each_tests {
     fn a_phone_that_signed_in_again_is_there_once() {
         let d = |id: &str, name: &str, kind: &str, seen: i64, near: bool| json!({ "id": id, "name": name, "kind": kind, "lastSeen": seen, "near": near });
         let left = |mut rows: Vec<Value>| { once_each(&mut rows); rows.iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
-        assert_eq!(left(vec![d("old", "Jo's S25", "phone", 1, false), d("new", "Jo's S25", "phone", 2, false), d("?", "jaskTV on this machine", "phone", 3, false), d("??", "Device", "phone", 3, false), d("tv", "TV", "tv", 1, false)]), ["new", "tv"]);
+        assert_eq!(left(vec![d("old", "Jo's S25", "phone", 1, false), d("new", "Jo's S25", "phone", 2, false), d("?", "zedTV on this machine", "phone", 3, false), d("??", "Device", "phone", 3, false), d("tv", "TV", "tv", 1, false)]), ["new", "tv"]);
         assert_eq!(left(vec![d("a", "Phone", "phone", 1, true), d("b", "Phone", "phone", 9, false), d("c", "Phone", "phone", 2, true)]), ["a", "c"], "two that are here are two");
     }
 }

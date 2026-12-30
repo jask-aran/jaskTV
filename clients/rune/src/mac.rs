@@ -319,7 +319,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
-        ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "jaskTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
+        ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "zedTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
         ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::QUEUES.to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
     #[cfg(test)]
     h.option("ao", "null");
@@ -456,6 +456,74 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     }
     drop(film);
     Ok(())
+}
+
+// ---- the window's buttons ----
+
+/// The few questions the window is asked, by the Objective-C runtime's own functions. On an ARM Mac a point and a rectangle
+/// of doubles come back as they are written here.
+#[cfg(target_os = "macos")]
+mod objc {
+    use std::ffi::{c_char, c_void};
+    pub type Id = *mut c_void;
+    #[repr(C)] #[derive(Clone, Copy)] pub struct Point { pub x: f64, pub y: f64 }
+    #[repr(C)] #[derive(Clone, Copy)] pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        pub fn objc_getClass(name: *const c_char) -> Id;
+        pub fn sel_registerName(name: *const c_char) -> *const c_void;
+        pub fn objc_msgSend();
+    }
+    /// `[to what]`, with what comes back as `R`.
+    macro_rules! ask {
+        ($to:expr, $what:literal => $r:ty $(, $arg:expr => $t:ty)*) => {{
+            let f: unsafe extern "C" fn(objc::Id, *const std::ffi::c_void $(, $t)*) -> $r = std::mem::transmute(objc::objc_msgSend as *const ());
+            f($to, objc::sel_registerName($what.as_ptr()) $(, $arg)*)
+        }};
+    }
+    pub(super) use ask;
+}
+
+/// The app's window: null while there is none.
+#[cfg(target_os = "macos")]
+unsafe fn window() -> objc::Id {
+    unsafe {
+        let app = objc::ask!(objc::objc_getClass(c"NSApplication".as_ptr()), c"sharedApplication" => objc::Id);
+        objc::ask!(app, c"mainWindow" => objc::Id)
+    }
+}
+
+/// Whether the pointer is in `[left, top, width, height]` of the window, whoever has it: over the window's buttons the app
+/// itself isn't told of it.
+#[cfg(target_os = "macos")]
+pub fn pointer_in([x, y, w, h]: [f32; 4]) -> bool {
+    // SAFETY: called by the app's poll, on the main thread; the messages are as AppKit declares them.
+    unsafe {
+        let window = window();
+        if window.is_null() { return false; }
+        let at = objc::ask!(objc::objc_getClass(c"NSEvent".as_ptr()), c"mouseLocation" => objc::Point);
+        let f = objc::ask!(window, c"frame" => objc::Rect);
+        // The screen's own points count up from the bottom.
+        let (px, py) = ((at.x - f.x) as f32, (f.y + f.h - at.y) as f32);
+        px >= x && px < x + w && py >= y && py < y + h
+    }
+}
+
+/// Fades the window's three buttons in or out.
+#[cfg(target_os = "macos")]
+pub fn fade_buttons(shown: bool) {
+    // SAFETY: as above.
+    unsafe {
+        let window = window();
+        if window.is_null() { return; }
+        for which in 0..3usize {
+            let button = objc::ask!(window, c"standardWindowButton:" => objc::Id, which => usize);
+            if button.is_null() { continue; }
+            if shown { objc::ask!(button, c"setAlphaValue:" => (), 0.0 => f64); }
+            let slowly = objc::ask!(button, c"animator" => objc::Id);
+            objc::ask!(slowly, c"setAlphaValue:" => (), if shown { 1.0 } else { 0.0 } => f64);
+        }
+    }
 }
 
 /// Minutes since midnight here, `seconds` from now.

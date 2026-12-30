@@ -79,7 +79,7 @@ impl Fail {
     fn words(&self) -> String {
         match self {
             Fail::Off => "OpenSubtitles is off.".into(),
-            Fail::NoKey => "This build of jaskTV can’t use OpenSubtitles.".into(),
+            Fail::NoKey => "This build of zedTV can’t use OpenSubtitles.".into(),
             Fail::Offline => "Couldn’t reach OpenSubtitles. Check your connection and try again.".into(),
             Fail::Busy => "OpenSubtitles is busy. Try again in a minute.".into(),
             Fail::Limit(when, signed) => {
@@ -87,7 +87,7 @@ impl Fail {
                 if *signed { format!("Today’s downloads are used up.{more}") } else { format!("Today’s free downloads are used up.{more} Sign in to OpenSubtitles for more now.") }
             }
             Fail::SignIn => "OpenSubtitles doesn’t take that username and password.".into(),
-            Fail::Key => "OpenSubtitles doesn’t let this version of jaskTV in.".into(),
+            Fail::Key => "OpenSubtitles doesn’t let this version of zedTV in.".into(),
             Fail::Gone => "OpenSubtitles no longer has those. Pick others.".into(),
             Fail::Letters => "The letters in those can’t be read. Pick others.".into(),
             Fail::Broken => "There’s nothing to show in those. Pick others.".into(),

@@ -17,7 +17,7 @@ import java.io.File
 import org.json.JSONObject
 
 /**
- * What the phone offers when jaskTV's icon is held: the title watched last, Live TV, Search and Remote (app_icon.rs says which).
+ * What the phone offers when zedTV's icon is held: the title watched last, Live TV, Search and Remote (app_icon.rs says which).
  * Each opens the app at a page, by the same links as a notification, and starts nothing. All four are set from here rather than
  * in the manifest: those would come before the title, and close the app that is open to start it afresh. Main thread only.
  */
@@ -47,7 +47,7 @@ internal object AppIcon {
     private fun forget(context: Context, manager: ShortcutManager) {
         runCatching {
             if (manager.pinnedShortcuts.none { it.id == TITLE && it.isEnabled }) return
-            manager.updateShortcuts(listOf(entry(context, TITLE, "jaskTV", "home", icon(context, "ic_open_title")).build()))
+            manager.updateShortcuts(listOf(entry(context, TITLE, "zedTV", "home", icon(context, "ic_open_title")).build()))
             manager.disableShortcuts(listOf(TITLE), "Nothing is being watched")
         }.onFailure { Log.w(TAG, "the title may still be on the home screen", it) }
     }
@@ -55,7 +55,7 @@ internal object AppIcon {
     private fun link(open: String): Uri = Uri.parse("jasktv://open/$open")
 
     private fun entry(context: Context, id: String, name: String, open: String, icon: Icon): ShortcutInfo.Builder {
-        val label = name.ifBlank { "jaskTV" }
+        val label = name.ifBlank { "zedTV" }
         return ShortcutInfo.Builder(context, id).setShortLabel(label).setLongLabel(label).setIcon(icon)
             .setIntent(Intent(Intent.ACTION_VIEW, link(open), context, JaskActivity::class.java))
     }

@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>jaskTV screen</title><link rel="icon" href="data:,">
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>zedTV screen</title><link rel="icon" href="data:,">
 <style>html,body{margin:0;height:100%;background:#000;color:#fff;font:20px/1.45 system-ui,sans-serif}#box,video{width:100%;height:100%}video{display:block}
 #say{position:fixed;top:0;left:0;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;box-sizing:border-box;text-align:center;background:#0b1626;border:0;color:#fff;font:inherit;cursor:pointer}
 #say b{font-size:1.7em}#say span{opacity:.72;max-width:32em}</style>
@@ -9,7 +9,7 @@ var me='';try{me=sessionStorage.me||''}catch(e){}
 if(!me){for(var i=0;i<24;i++)me+='abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random()*36)];try{sessionStorage.me=me}catch(e){}}
 var stuck=0,got=0,p=null,id=0,goal=0,began=false,failed='',loading=false,shown=false,ready=false;
 function show(t,s){say.style.display=t?'flex':'none';if(t){say.children[0].textContent=t;say.children[1].textContent=s||''}}
-function idle(){show(ready?'Ready':'Press to get this screen ready',ready?'In jaskTV, open a film, choose Play on, and pick this browser.':'')}
+function idle(){show(ready?'Ready':'Press to get this screen ready',ready?'In zedTV, open a film, choose Play on, and pick this browser.':'')}
 function why(e){return e&&e.category?'Shaka '+e.category+'/'+e.code:String(e)}
 function fail(e){failed=why(e);show('This film can’t play here',failed)}
 function start(){var r=v.play();if(r)r.then(function(){if(id)show('')},function(){if(id)show('Press to play')})}
@@ -26,8 +26,8 @@ function look(){var texts=p&&id&&!loading&&!failed?p.getTextTracks():[];
       if(n.goal!==goal){goal=n.goal;got=0;v.currentTime=n.at}
       if(began&&!v.ended&&n.paused!==v.paused){if(n.paused)v.pause();else start()}
       if(n.words&&!shown&&texts.length){shown=true;p.selectTextTrack(texts[0]);p.setTextTrackVisibility(true)}}
-    else if(!id&&say.children[0].textContent.indexOf('jaskTV')===0)idle();
-    setTimeout(look,id?300:900)},function(){if(!id)show('jaskTV isn’t answering','Open it on your computer, and this screen carries on by itself.');setTimeout(look,2000)})}
+    else if(!id&&say.children[0].textContent.indexOf('zedTV')===0)idle();
+    setTimeout(look,id?300:900)},function(){if(!id)show('zedTV isn’t answering','Open it on your computer, and this screen carries on by itself.');setTimeout(look,2000)})}
 say.onclick=function(){ready=true;
   // Sound needs a press first, in a browser. A silent moment now lets every later film start by itself.
   if(id)start();else{v.muted=true;var r=v.play();if(r)r.catch(function(){});v.muted=false;idle()}

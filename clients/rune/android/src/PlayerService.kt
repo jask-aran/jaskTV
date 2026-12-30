@@ -148,7 +148,7 @@ class PlayerService : Service() {
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(if (small != 0) small else android.R.drawable.ic_media_play)
             .setLargeIcon(picture)
-            .setContentTitle(now.title.ifEmpty { "jaskTV" })
+            .setContentTitle(now.title.ifEmpty { "zedTV" })
             .setContentText(now.detail)
             .setContentIntent(opens())
             .setCategory(Notification.CATEGORY_TRANSPORT)

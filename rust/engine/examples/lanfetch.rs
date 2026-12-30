@@ -1,4 +1,4 @@
-//! Asks a jaskTV device (or core) at <ip:port> for a playlist's TMDB part, as another device would; prints row counts.
+//! Asks a zedTV device (or core) at <ip:port> for a playlist's TMDB part, as another device would; prints row counts.
 //! The account key comes from JASKTV_KEY (base64), never the command line.
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();

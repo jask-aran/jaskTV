@@ -1425,7 +1425,7 @@ impl Provider {
         // M3U and Stalker live lists are synthesised from the playlist/portal (below), unless a server
         // in the account already has them synthesised.
         let synthetic = p.kind != "XTREAM" && LIVE.contains(&action);
-        // Inside a client: the list as a jaskTV server in the account already has it (seconds over the home
+        // Inside a client: the list as a zedTV server in the account already has it (seconds over the home
         // network), else the provider.
         let held = if self.link.in_app() { self.content_stamp(&p.key, action) } else { None };
         let mut server = None;
@@ -1454,7 +1454,7 @@ impl Provider {
                 eprintln!(
                     "provider ({}): {action}: {} at {base}",
                     p.name,
-                    if r.status() == 304 { "unchanged on the jaskTV server" } else { "copying from the jaskTV server" }
+                    if r.status() == 304 { "unchanged on the zedTV server" } else { "copying from the zedTV server" }
                 );
                 Some(r)
             })

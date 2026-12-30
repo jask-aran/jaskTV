@@ -51,7 +51,7 @@ pub fn list(than: Duration) -> Vec<Value> {
 
 /// A server's name as people know it: the computer's.
 pub fn known_as(server: &str) -> &str {
-    ["jasktv-core on ", "jaskTV server on ", "jaskTV on "].iter().find_map(|p| server.strip_prefix(p)).unwrap_or(server)
+    ["jasktv-core on ", "zedTV server on ", "zedTV on ", "jaskTV server on ", "jaskTV on "].iter().find_map(|p| server.strip_prefix(p)).unwrap_or(server)
 }
 
 /// Says how much of a download has come, as it's read.

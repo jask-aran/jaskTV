@@ -1,7 +1,7 @@
-//! The list a right-click on jaskTV's taskbar icon opens (Windows' jump list): Live TV and Search, and under Continue watching
+//! The list a right-click on zedTV's taskbar icon opens (Windows' jump list): Live TV and Search, and under Continue watching
 //! the last few titles of the profile this PC is on. Every entry opens a page and plays nothing.
 //!
-//! Windows keeps the list and shows it with jaskTV closed too, so titles go from it the moment they're no longer this
+//! Windows keeps the list and shows it with zedTV closed too, so titles go from it the moment they're no longer this
 //! person's to see: another profile, signing out, or the switch in Appearance.
 use crate::{enc, model::Watching, State};
 
@@ -11,7 +11,7 @@ const TITLES: usize = 5;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     pub title: String,
-    /// Given to jaskTV as it's started, which hands it to the one that runs (`State::open_notice`).
+    /// Given to zedTV as it's started, which hands it to the one that runs (`State::open_notice`).
     pub link: String,
     pub detail: String,
 }

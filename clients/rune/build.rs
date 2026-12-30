@@ -44,7 +44,7 @@ fn main() {
     <windowsSettings><heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType></windowsSettings>
   </application>
 </assembly>"#)
-        .compile_for("jasktv").expect("embed the jaskTV icon");
+        .compile_for("jasktv").expect("embed the zedTV icon");
     let dir = std::env::var("FFMPEG_DIR").unwrap_or_else(|_| r"C:\Users\jaska\jaskTV-build\ffmpeg\ffmpeg-n8.1-latest-win64-gpl-shared-8.1".into());
     cc::Build::new().file("native/jp.c").file("native/sound.c").include(format!("{dir}/include")).opt_level(2).warnings(false).compile("jp");
     // Loaded by the first film, not by the app that sits by the clock (tray.rs). The import libraries FFmpeg comes with are

@@ -1,4 +1,4 @@
-//! jaskTV's shared engine: logic that core and (later) every client run the same way.
+//! zedTV's shared engine: logic that core and (later) every client run the same way.
 //!
 //! - [`crypto`]: the account's end-to-end encryption, byte-compatible with the Android app's `AccountCrypto`.
 //! - [`account`]: a client for the account server (sign-in by pairing, sync).

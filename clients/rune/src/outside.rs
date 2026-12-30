@@ -67,7 +67,7 @@ pub enum Gone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then { GoesOn, Pauses, Ends }
 
-/// A little window that can't show (the phone is locked, or Android has them off for jaskTV) pauses the film: whoever chose to
+/// A little window that can't show (the phone is locked, or Android has them off for zedTV) pauses the film: whoever chose to
 /// see it doesn't expect to only hear it.
 pub fn then(chosen: Leaving, going: bool, tv: bool, how: Gone) -> Then {
     if tv { return Then::Pauses; }
@@ -95,7 +95,7 @@ mod phone {
     static CHOSEN: AtomicU8 = AtomicU8::new(0);
     static GOING: AtomicBool = AtomicBool::new(false);
     static TV: AtomicBool = AtomicBool::new(false);
-    /// Whether Android lets jaskTV show a picture in picture (the person can turn that off).
+    /// Whether Android lets zedTV show a picture in picture (the person can turn that off).
     static PICTURE: AtomicBool = AtomicBool::new(true);
     static AWAY: AtomicBool = AtomicBool::new(false);
     static APP: Mutex<Option<AppHandle<State>>> = Mutex::new(None);

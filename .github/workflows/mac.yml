@@ -30,9 +30,9 @@ jobs:
           restore-keys: mac-
       - name: Tools
         run: brew install mpv dylibbundler
-      - name: Build jaskTV.app
+      - name: Build zedTV.app
         run: tools/rune-mac.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: jaskTV-mac
-          path: .local/mac/jaskTV-mac.zip
+          name: zedTV-mac
+          path: .local/mac/zedTV-mac.zip

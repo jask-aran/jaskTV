@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The server loop: builds the jaskTV server for Windows, stages it beside the running server on this PC, and has it
+# The server loop: builds the zedTV server for Windows, stages it beside the running server on this PC, and has it
 # update itself through its dashboard (no administrator). Waits until it answers again. Nothing runs in WSL.
 set -euo pipefail
 cd "$(dirname "$0")/../rust"

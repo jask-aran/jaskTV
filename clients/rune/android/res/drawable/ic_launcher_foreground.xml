@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- jaskTV launcher foreground: "TV" in Druk Wide Super, converted to outlines (no font file ships). -->
+<!-- zedTV launcher foreground: "TV" in Druk Wide Super, converted to outlines (no font file ships). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
     <group android:translateX="24.000" android:translateY="63.885" android:scaleX="0.026572" android:scaleY="0.026572">

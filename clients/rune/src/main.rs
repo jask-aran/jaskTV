@@ -13,12 +13,12 @@ fn main() {
     let exe = std::env::current_exe().unwrap_or_default();
     let beside = [exe.with_extension("dll"), exe.with_file_name("jasktv_rune.dll")];
     let Some(path) = beside.iter().find(|p| p.is_file()) else {
-        fail(&format!("jaskTV can't start: {} is missing. Copy it back beside the app.", beside[0].display()));
+        fail(&format!("zedTV can't start: {} is missing. Copy it back beside the app.", beside[0].display()));
     };
     // SAFETY: the library is the app's own, and `jasktv_start` takes and returns nothing (lib.rs).
     unsafe {
-        let app = LoadLibraryW(&HSTRING::from(path.as_path())).unwrap_or_else(|e| fail(&format!("jaskTV can't start: {} didn't load ({e}).", path.display())));
-        let Some(start) = GetProcAddress(app, s!("jasktv_start")) else { fail(&format!("jaskTV can't start: {} is not the app.", path.display())) };
+        let app = LoadLibraryW(&HSTRING::from(path.as_path())).unwrap_or_else(|e| fail(&format!("zedTV can't start: {} didn't load ({e}).", path.display())));
+        let Some(start) = GetProcAddress(app, s!("jasktv_start")) else { fail(&format!("zedTV can't start: {} is not the app.", path.display())) };
         std::mem::transmute::<_, extern "C" fn()>(start)();
     }
 }
@@ -29,6 +29,6 @@ fn fail(why: &str) -> ! {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
     eprintln!("{why}");
     // SAFETY: a plain message box with no owner.
-    unsafe { MessageBoxW(None, &HSTRING::from(why), h!("jaskTV"), MB_ICONERROR); }
+    unsafe { MessageBoxW(None, &HSTRING::from(why), h!("zedTV"), MB_ICONERROR); }
     std::process::exit(1)
 }

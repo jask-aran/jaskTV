@@ -30,9 +30,9 @@ main, .half { display: grid; gap: var(--gap); }
 .window { aspect-ratio: 1240 / 780; border-radius: 6px 6px 2px 2px; box-shadow: 0 0 0 9px #050506, 0 -7px 0 9px #050506, 0 0 0 10px #3a3d41, 0 -7px 0 10px #3a3d41, 0 0 0 12px #a9adb2, 0 -7px 0 12px #a9adb2, 0 50px 80px -20px rgb(0 0 0 / .75); }
 .window::before { content: ""; position: absolute; left: 50%; width: 116%; translate: -50%; top: calc(100% + 11px); aspect-ratio: 1440 / 34; background: url(devices/macbook-base.svg) 50% 0 / 100% 100%; filter: drop-shadow(0 16px 18px rgb(0 0 0 / .5)); }
 /* A window's three buttons. On a Mac's own screen they go with full screen, and come back for a pointer at the top (script.js). */
-.lights { --pt: calc(100cqw / 1240); position: absolute; z-index: 1; left: 0; right: 0; top: 0; height: calc(var(--pt) * 86); pointer-events: none; opacity: 0; transition: opacity .3s; } .screen:has(> .lights) { container-type: inline-size; }
-.open > .lights { opacity: 1; } canvas[data-full] ~ .lights { opacity: 0; transition-duration: .1s; }
-.lights div { position: absolute; left: calc(var(--pt) * 36); top: 50%; translate: 0 -50%; display: flex; gap: calc(var(--pt) * 8.500); }
+.lights { --pt: calc(100cqw / 1240); position: absolute; z-index: 1; left: 0; right: 0; top: 0; height: calc(var(--pt) * 100); pointer-events: none; opacity: 0; transition: opacity .3s; } .screen:has(> .lights) { container-type: inline-size; }
+.open > .lights.near { opacity: 1; } canvas[data-full] ~ .lights { opacity: 0; transition-duration: .1s; }
+.lights div { position: absolute; left: calc(var(--pt) * 42); top: 50%; translate: 0 -50%; display: flex; gap: calc(var(--pt) * 8.500); }
 .lights button { width: calc(var(--pt) * 13); aspect-ratio: 1; border-radius: 50%; background: var(--c); box-shadow: inset 0 0 0 .5px rgb(0 0 0 / .22); display: grid; place-items: center; }
 .lights svg { width: 62%; fill: none; stroke: rgb(0 0 0 / .6); stroke-width: 1.300; stroke-linecap: round; opacity: 0; } .lights div:hover svg { opacity: 1; }
 .taken .lights div, [data-live] ~ .lights div { pointer-events: auto; }

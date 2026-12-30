@@ -104,7 +104,7 @@ impl Keys<'_> {
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().inert().child(icon(&SPEAKER, h * 0.46).color(white(if self.works { 0.6 } else { 0.3 }))))
     }
 
-    /// For another jaskTV.
+    /// For another zedTV.
     fn full(&self) -> (El, El) {
         let ring = self.ring([(&icons::CHEVRON_UP, "Up", press(19)), (&icons::CHEVRON_LEFT, "Left", press(21)), (&icons::CHEVRON_RIGHT, "Right", press(22)), (&icons::CHEVRON_DOWN, "Down", press(20))], (None, "OK", press(23)));
         let face = |glyph, word, name| Face { glyph: Some(glyph), word, name };
@@ -189,7 +189,7 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     let on = On::of(p);
     let status = match &on { Some(On { mine: false, name: Some(n), .. }) => format!("{n} is on it"), _ => idle_words(device) };
     let word = if let Some(why) = device["problem"].as_str() { Some(why.to_string()) } else if !near && !p["textEntry"].is_object() { Some("It’s away. The remote works when both are on the same Wi-Fi.".into()) }
-        else if p["remote"] != true && !receiver { Some(format!("Open jaskTV on {name} to use the arrows.")) } else if on.is_none() && receiver { Some("Nothing is playing on it.".into()) } else { None };
+        else if p["remote"] != true && !receiver { Some(format!("Open zedTV on {name} to use the arrows.")) } else if on.is_none() && receiver { Some("Nothing is playing on it.".into()) } else { None };
 
     let (over, under) = if phone { (crate::ui::status_bar(), nav_bar()) } else { (0.0, 0.0) };
     // What stands over the ring, near enough: what is on, a line of words and the box to type in. A TV that is away says of a

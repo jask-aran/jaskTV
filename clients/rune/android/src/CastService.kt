@@ -84,7 +84,7 @@ class CastService : Service() {
         val small = resources.getIdentifier("ic_launcher_monochrome", "drawable", packageName)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(if (small != 0) small else android.R.drawable.ic_media_play)
-            .setContentTitle(title.ifEmpty { "jaskTV" })
+            .setContentTitle(title.ifEmpty { "zedTV" })
             .setContentText(if (playing) "Playing on $tv" else "Paused on $tv")
             .setContentIntent(opens)
             .setCategory(Notification.CATEGORY_TRANSPORT)

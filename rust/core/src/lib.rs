@@ -1,6 +1,6 @@
-//! jasktv-server: jaskTV Server — core running at home.
+//! jasktv-server: zedTV Server — core running at home.
 //!
-//! It joins your jaskTV account the way a TV does (your phone approves it) and keeps a record there, so every
+//! It joins your zedTV account the way a TV does (your phone approves it) and keeps a record there, so every
 //! signed-in device finds it without typing an address. Today it finds copies of films and episodes through
 //! Prowlarr and streams them through TorrServer; matching and caching for every device come next.
 //!
@@ -242,7 +242,7 @@ use tiny_http::{Header, Request, Response, Server};
 pub struct Config {
     /// Where core listens, e.g. "0.0.0.0:7000".
     pub listen: String,
-    /// The jaskTV account server, to sign core in to your account. Blank: core runs on its own.
+    /// The zedTV account server, to sign core in to your account. Blank: core runs on its own.
     pub account_server: String,
     /// Prowlarr's address and API key (Prowlarr: Settings → General → API Key).
     pub prowlarr_url: String,
@@ -889,7 +889,7 @@ pub fn cli() {
         }
         let result = if command == "login" {
             // Email, then password, one per line on standard input (typed, or piped from a file).
-            eprint!("Email and password for your jaskTV account, one per line:\n");
+            eprint!("Email and password for your zedTV account, one per line:\n");
             let mut lines = std::io::stdin().lines().map_while(Result::ok);
             let email = lines.next().unwrap_or_default();
             let password = lines.next().unwrap_or_default();
@@ -952,7 +952,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         eprintln!("  Prowlarr isn't set (run `jasktv-core setup`, or set prowlarr_url and prowlarr_key): searches will find nothing");
     }
     if cfg.account_server.is_empty() {
-        eprintln!("  account_server isn't set: core won't join your jaskTV account");
+        eprintln!("  account_server isn't set: core won't join your zedTV account");
     }
     {
         let link = link.clone();
@@ -1306,7 +1306,7 @@ impl Core {
             .find(|h| h.field.equiv("Host"))
             .map(|h| h.value.as_str().to_string())
             .unwrap_or_else(|| "localhost:7000".into());
-        // The secret as a path prefix (for players and Stremio) or a Bearer header (for jaskTV).
+        // The secret as a path prefix (for players and Stremio) or a Bearer header (for zedTV).
         // Paired clients (see Link::pair_exchange) authenticate the same two ways with their own token.
         let field = |name: &'static str| {
             request
@@ -2243,7 +2243,7 @@ impl Core {
         };
         let account_message = status.message();
         if !authorised {
-            let mut h = json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account });
+            let mut h = json!({ "name": "zedTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account });
             if let Some(m) = account_message {
                 h["account_message"] = json!(m);
             }
@@ -2259,7 +2259,7 @@ impl Core {
                     .is_some_and(|k| !k.is_empty()),
             )
         });
-        let mut h = json!({ "name": "jaskTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
+        let mut h = json!({ "name": "zedTV Server", "core": true, "version": env!("CARGO_PKG_VERSION"), "account": account,
             "synced": { "playlists": playlists, "tmdbKey": tmdb_key }, "provider": self.provider.status(),
             "prowlarr": prowlarr, "torrserver": torrserver, "matching": self.matcher.status(), "shared": self.shared.status(), "services": self.services.status(), "lan_linked": self.lan.linked(), "capabilities": link::capabilities("full"), "role": "full" });
         if let Some(m) = account_message {
@@ -2426,7 +2426,7 @@ impl Core {
     /// from admin/library.json.
     fn admin_page(&self) -> String {
         let warn = if self.tmdb_key().is_empty() {
-            "<p class=warn>No TMDB key yet: set one in jaskTV on any device (Settings → TMDB); it syncs here.</p>"
+            "<p class=warn>No TMDB key yet: set one in zedTV on any device (Settings → TMDB); it syncs here.</p>"
         } else {
             ""
         };
@@ -2471,8 +2471,8 @@ impl Core {
                 escape(&self.account_panel)
             )
         };
-        format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>jaskTV server</title><base href=\"{}\">\
-            <style>{}</style><header><h1>jaskTV server</h1><nav>{nav}</nav><div class=who>{who}{account}</div></header><main>{note}{body}</main>",
+        format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>zedTV server</title><base href=\"{}\">\
+            <style>{}</style><header><h1>zedTV server</h1><nav>{nav}</nav><div class=who>{who}{account}</div></header><main>{note}{body}</main>",
             if page == "overview" { "./" } else { "../" }, STYLE)
     }
 
@@ -2588,7 +2588,7 @@ impl Core {
         };
         out += "<div class=strip>";
         out += &tile(
-            "jaskTV account",
+            "zedTV account",
             format!("<span class=\"dot {who_dot}\"></span> {who}"),
             &self.account_panel,
         );
@@ -2872,13 +2872,13 @@ impl Core {
     /// What the server's address shows. Anyone on the network can open it, so without the secret ([known]) it gives no
     /// sign-in code (whoever approved it would have the server, and its playlists, on their account) and no email.
     fn setup_page(&self, known: bool) -> String {
-        const OPEN: &str = "<p>To set it up or open its dashboard: the jaskTV icon by the clock on that computer, or \
+        const OPEN: &str = "<p>To set it up or open its dashboard: the zedTV icon by the clock on that computer, or \
             <code>jasktv-core dashboard</code> there.</p>";
         let body = match self.link.status() {
-            Status::Pairing { .. } if !known => format!("<h2>Not signed in</h2><p>This server isn't on a jaskTV account yet.</p>{OPEN}"),
-            Status::SignedIn { .. } if !known => format!("<h2>Signed in</h2><p>Devices on the same jaskTV account find this server on \
+            Status::Pairing { .. } if !known => format!("<h2>Not signed in</h2><p>This server isn't on a zedTV account yet.</p>{OPEN}"),
+            Status::SignedIn { .. } if !known => format!("<h2>Signed in</h2><p>Devices on the same zedTV account find this server on \
                 their own.</p>{OPEN}"),
-            Status::Standalone => "<p>This server isn't connected to a jaskTV account (no <code>account_server</code> in its config). \
+            Status::Standalone => "<p>This server isn't connected to a zedTV account (no <code>account_server</code> in its config). \
                 Devices can still use it by the address printed in its console.</p>".to_string(),
             Status::Waiting(message) => format!("<p>{}</p>", escape(&message)),
             Status::Pairing { code, link, fingerprint } => {
@@ -2886,21 +2886,21 @@ impl Core {
                     .min_dimensions(240, 240).dark_color(qrcode::render::svg::Color("#111"))
                     .light_color(qrcode::render::svg::Color("#fff")).build()).unwrap_or_default();
                 format!("<h2>Sign this server in to your account</h2>\
-                    <p>On a device that’s signed in: jaskTV → Settings → <b>Account &amp; devices</b>, then scan this code.</p>\
+                    <p>On a device that’s signed in: zedTV → Settings → <b>Account &amp; devices</b>, then scan this code.</p>\
                     <div class=qr>{qr}</div>\
                     <p>Or enter <b class=code>{} {}</b>. Your phone should show <b>{}</b>.</p>\
                     <p class=dim>The code changes every few minutes; this page shows the current one when reloaded.</p>",
                     &code[..4], &code[4..], escape(&fingerprint))
             }
-            Status::SignedIn { email } => format!("<h2>Signed in</h2><p>This server is on the jaskTV account <b>{}</b>. \
+            Status::SignedIn { email } => format!("<h2>Signed in</h2><p>This server is on the zedTV account <b>{}</b>. \
                 Your signed-in devices find it on their own.</p>\
-                <p class=dim>To open its dashboard: the jaskTV icon by the clock on that computer, or <code>jasktv-core dashboard</code>.</p>", escape(&email)),
+                <p class=dim>To open its dashboard: the zedTV icon by the clock on that computer, or <code>jasktv-core dashboard</code>.</p>", escape(&email)),
         };
         format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
-            <title>jaskTV server</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;\
+            <title>zedTV server</title><style>body{{font:16px/1.5 system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;\
             background:#141413;color:#ecebe8}}h1{{font-size:22px}}.qr svg{{background:#fff;padding:12px;border-radius:12px}}\
             .code{{font-family:ui-monospace,monospace;letter-spacing:.1em}}.dim{{color:#a19d97;font-size:14px}}code{{color:#a19d97}}</style>\
-            <h1>jaskTV server {}</h1>{body}", env!("CARGO_PKG_VERSION"))
+            <h1>zedTV server {}</h1>{body}", env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -3247,7 +3247,7 @@ fn settings_section(settings: &std::collections::BTreeMap<String, Value>) -> Str
     if cards.is_empty() {
         return "<h2>Settings from your devices</h2><div class=card><div class=sub>None yet.</div></div>".into();
     }
-    format!("<h2>Settings from your devices</h2><div class=masonry>{cards}</div><p class=muted style=\"margin:10px 4px;font-size:12px\">Synced through your jaskTV account. Keys show only their last four characters.</p>")
+    format!("<h2>Settings from your devices</h2><div class=masonry>{cards}</div><p class=muted style=\"margin:10px 4px;font-size:12px\">Synced through your zedTV account. Keys show only their last four characters.</p>")
 }
 
 /// A few bits to keep two exports at once from sharing a file name.
@@ -3660,13 +3660,13 @@ fn install_service(role: &str) {
             );
         }
         // A Start-menu shortcut to the tray, so the server is findable like any app (search
-        // "jaskTV Server"); the tray's Start/Stop items drive the service task above.
+        // "zedTV Server"); the tray's Start/Stop items drive the service task above.
         let tray_exe = dir.join("jasktv-tray.exe");
         if tray_exe.exists() {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 let lnk = std::path::Path::new(&appdata)
                     .join(r"Microsoft\Windows\Start Menu\Programs\jaskTV Server.lnk");
-                let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Description='jaskTV Server tray (status; the server runs as a service)'; $s.Save()", lnk.display(), tray_exe.display(), dir.display());
+                let ps = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.WorkingDirectory='{}'; $s.Description='zedTV Server tray (status; the server runs as a service)'; $s.Save()", lnk.display(), tray_exe.display(), dir.display());
                 let _ = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-Command", &ps])
                     .status();
@@ -3674,7 +3674,7 @@ fn install_service(role: &str) {
         }
         eprintln!("jasktv-core: starts with Windows now (task \"jasktv-core\"), signed in or not.");
         eprintln!("Start it now without restarting: schtasks /Run /TN jasktv-core   (stop any copy already running first)");
-        eprintln!("To undo: schtasks /Delete /TN jasktv-core /F, and remove the three \"jasktv-core\"/\"jaskTV …\" firewall rules.");
+        eprintln!("To undo: schtasks /Delete /TN jasktv-core /F, and remove the three \"jasktv-core\"/\"zedTV …\" firewall rules.");
     }
     let _ = exe;
 }

@@ -1,7 +1,7 @@
 [package]
 name = "jasktv-engine"
 version = "0.1.0"
-description = "jaskTV's shared logic: account encryption and sync, release parsing (more to come: matching, providers, guide)"
+description = "zedTV's shared logic: account encryption and sync, release parsing (more to come: matching, providers, guide)"
 edition.workspace = true
 license.workspace = true
 

@@ -1,6 +1,6 @@
 //! What the Android build needs from Android itself, beyond what Rune gives: the JavaVM (Media3's
 //! MediaCodec/AudioTrack output reaches Java through it), a Wi-Fi multicast lock (so core's mDNS sees
-//! the other jaskTV devices on the network; Android drops multicast without one) and the local time of day.
+//! the other zedTV devices on the network; Android drops multicast without one) and the local time of day.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
@@ -99,7 +99,7 @@ fn allow_count(raw: &str, max: u64) -> Option<String> {
 pub(crate) fn player_engine_exo() -> bool { true }
 
 /// Forwards the `debug.jasktv.*` GPU/log properties above to Rune/wgpu env vars. Call once, first in
-/// `start()`: Rune's Android host invokes that entry before `App::new` and before any jaskTV worker
+/// `start()`: Rune's Android host invokes that entry before `App::new` and before any zedTV worker
 /// threads exist (RuneView binding has already run, and Android framework threads are beyond our
 /// control). Edition 2024 makes `set_var` unsafe; the unsafety is the concurrent-`getenv` caveat,
 /// accepted here at this earliest app-controlled point, before GPU init reads these vars.

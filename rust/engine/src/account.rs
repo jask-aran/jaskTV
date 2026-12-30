@@ -1,4 +1,4 @@
-//! A client for the jaskTV account server: sign-in by pairing (as a TV does), who's signed in, and sync.
+//! A client for the zedTV account server: sign-in by pairing (as a TV does), who's signed in, and sync.
 //! Blocking calls; run them off any thread that serves requests.
 
 use serde::{Deserialize, Serialize};

@@ -1,4 +1,4 @@
-//! jaskTV's own torrent engine. It's made for watching: a film starts, and goes on after a jump, as soon as the people who
+//! zedTV's own torrent engine. It's made for watching: a film starts, and goes on after a jump, as soon as the people who
 //! have it can send that part.
 //!
 //! Give [`Engine::open_magnet`] a magnet, ask the [`Torrent`] for its files, and read one from anywhere in it. Everything

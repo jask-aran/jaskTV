@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Mac app (clients/rune, Apple Silicon) on Linux, no Mac: .local/mac-linux/jaskTV.app and jaskTV-mac.zip.
+# Builds the Mac app (clients/rune, Apple Silicon) on Linux, no Mac: .local/mac-linux/zedTV.app and zedTV-mac.zip.
 # tools/rune-mac.sh is the same build on macOS. Here Zig is the C compiler and linker for aarch64-apple-darwin, Apple's
 # SDK (the stubs of its frameworks) comes from nixpkgs' apple-sdk, libmpv and what it needs are Homebrew's official arm64
 # bottles (sha256 checked), and Linux stand-ins do the Mac-only steps: llvm's install-name-tool and otool instead of
@@ -75,19 +75,19 @@ export PATH=$zig/bin:$zigbuild/bin:$PATH CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTF
 built=$rune/target/$target/release
 [ -x "$built/jasktv" ] || { echo "cargo built no jasktv in $built" >&2; exit 1; }
 
-# jaskTV.app (the same layout and Info.plist as tools/rune-mac.sh, with the minimum macOS from the libraries).
-app=$out/jaskTV.app
-rm -rf "$app" "$out/jaskTV-mac.zip" "$out/jaskTV.iconset"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-cp "$built/jasktv" "$app/Contents/MacOS/jaskTV"
+# zedTV.app (the same layout and Info.plist as tools/rune-mac.sh, with the minimum macOS from the libraries).
+app=$out/zedTV.app
+rm -rf "$app" "$out/zedTV-mac.zip" "$out/zedTV.iconset"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
+cp "$built/jasktv" "$app/Contents/MacOS/zedTV"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>jaskTV</string>
-  <key>CFBundleDisplayName</key><string>jaskTV</string>
+  <key>CFBundleName</key><string>zedTV</string>
+  <key>CFBundleDisplayName</key><string>zedTV</string>
   <key>CFBundleIdentifier</key><string>app.jasktv.mac</string>
-  <key>CFBundleExecutable</key><string>jaskTV</string>
-  <key>CFBundleIconFile</key><string>jaskTV</string>
+  <key>CFBundleExecutable</key><string>zedTV</string>
+  <key>CFBundleIconFile</key><string>zedTV</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -97,15 +97,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 # The icon: site/icon.png enlarged to the sizes png2icns writes (it is the only picture of it here).
-set_dir=$out/jaskTV.iconset; mkdir -p "$set_dir"; pngs=()
+set_dir=$out/zedTV.iconset; mkdir -p "$set_dir"; pngs=()
 for s in 16 32 128 256 512; do "$magick" site/icon.png -filter Lanczos -resize ${s}x${s} "$set_dir/$s.png"; pngs+=("$set_dir/$s.png"); done
-"$icns" "$app/Contents/Resources/jaskTV.icns" "${pngs[@]}" >/dev/null; rm -rf "$set_dir"
+"$icns" "$app/Contents/Resources/zedTV.icns" "${pngs[@]}" >/dev/null; rm -rf "$set_dir"
 
 # libmpv and every dylib it needs, beside the program, with the paths in them pointed there.
 python3 -I tools/mac/bundle.py "$app" "$MPV_DIR" "$llvm"
 # arm64 Macs refuse code with a broken signature, and changing the paths broke them: every dylib again, the app last.
 for f in "$app"/Contents/Frameworks/*.dylib; do "$rcodesign" sign "$f" >/dev/null 2>&1 || { echo "cannot sign $f" >&2; exit 1; }; done
 "$rcodesign" sign "$app" >/dev/null 2>&1 || { echo "cannot sign $app" >&2; exit 1; }
-(cd "$out" && zip -qry jaskTV-mac.zip jaskTV.app)
+(cd "$out" && zip -qry zedTV-mac.zip zedTV.app)
 python3 -I tools/mac/verify.py "$app" "$SDKROOT" "$llvm" "$rcodesign" "$stubs"
-echo "Built $app and $out/jaskTV-mac.zip ($(du -h "$out/jaskTV-mac.zip" | cut -f1)), for macOS $minos or newer, Apple Silicon. Ad hoc signed: open it with right-click, Open."
+echo "Built $app and $out/zedTV-mac.zip ($(du -h "$out/zedTV-mac.zip" | cut -f1)), for macOS $minos or newer, Apple Silicon. Ad hoc signed: open it with right-click, Open."

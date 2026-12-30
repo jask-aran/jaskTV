@@ -1,4 +1,4 @@
-//! What jaskTV has to watch before anything is added: broadcasters' own live streams, and films, each with its owner's
+//! What zedTV has to watch before anything is added: broadcasters' own live streams, and films, each with its owner's
 //! permission written beside it in free/channels.json and free/films.json. Nothing goes in without those words.
 //!
 //! The channels are a playlist of core's own ([`UID`]) and the films an add-on of core's own ([`ADDON`]), so everything

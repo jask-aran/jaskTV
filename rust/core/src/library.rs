@@ -353,7 +353,7 @@ impl Library {
         if !dir.is_absolute() { return Err("Give the folder’s whole address.".into()); }
         if !dir.is_dir() { std::fs::create_dir(dir).map_err(|_| "That folder isn’t there.".to_string())?; }
         let probe = dir.join(".jasktv-try");
-        std::fs::write(&probe, b"").map_err(|_| "jaskTV can’t write in that folder.".to_string())?;
+        std::fs::write(&probe, b"").map_err(|_| "zedTV can’t write in that folder.".to_string())?;
         let _ = std::fs::remove_file(probe);
         Ok(())
     }
@@ -1003,7 +1003,7 @@ impl Meter {
 /// What went wrong on the disk, in words.
 fn said(e: &std::io::Error) -> &'static str {
     match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "jaskTV may not write in that folder.",
+        std::io::ErrorKind::PermissionDenied => "zedTV may not write in that folder.",
         std::io::ErrorKind::NotFound => "the folder isn’t there.",
         _ => "the disk refused it.",
     }

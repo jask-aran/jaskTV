@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# own.sh [test filter]: checks and tests jaskTV's torrent engine on the VPS.
+# own.sh [test filter]: checks and tests zedTV's torrent engine on the VPS.
 . "$(dirname "$(readlink -f "$0")")/../env.sh"
 B=/home/claude/jasktv-build; rsync -a --delete --chown=claude:claude $ROOT/rust/ $VPS:$B/src-next/rust/ --exclude target --exclude dist --exclude .cargo
 ssh -o BatchMode=yes $VPS "cd $B; rm -f own.log; cat > vps-own.sh <<'X'

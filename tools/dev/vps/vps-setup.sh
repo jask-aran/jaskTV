@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Everything for the jaskTV website build, in this one folder: delete it and nothing is left.
+# Everything for the zedTV website build, in this one folder: delete it and nothing is left.
 set -euo pipefail
 cd /home/claude/jasktv-build
 export CARGO_HOME=$PWD/cargo RUSTUP_HOME=$PWD/rustup PATH=$PWD/cargo/bin:$PATH

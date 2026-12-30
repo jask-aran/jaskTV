@@ -204,8 +204,8 @@ fn account(s: &State, w: f32) -> Vec<El> {
     } else {
         setting(email(s).unwrap_or("Signed in"), plan(s).is_none().then_some(SAME), button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
     };
-    let premium = plan(s).map(|(name, has)| if has { setting(&format!("jaskTV {name}"), Some(SAME), premium_pill(if on_tv() { 11.0 } else { 12.0 })) }
-        else { setting(&format!("jaskTV {name} has ended"), Some("Everything here still works. New changes stay on this device."), el()) });
+    let premium = plan(s).map(|(name, has)| if has { setting(&format!("zedTV {name}"), Some(SAME), premium_pill(if on_tv() { 11.0 } else { 12.0 })) }
+        else { setting(&format!("zedTV {name} has ended"), Some("Everything here still works. New changes stay on this device."), el()) });
     let mut out = vec![card(std::iter::once(who).chain(premium).collect())];
     out.push(let_in(s, w));
     if let Some(d) = devices(s) { out.push(d); }
@@ -217,7 +217,7 @@ fn account(s: &State, w: f32) -> Vec<El> {
 }
 
 fn signed_out() -> El {
-    card(vec![setting("Not signed in", Some("With jaskTV Premium your playlists, settings and watch history are on every device. Everything here works without it."),
+    card(vec![setting("Not signed in", Some("With zedTV Premium your playlists, settings and watch history are on every device. Everything here works without it."),
         main_button("open-sign-in", "Log in or sign up", |s, tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } }))])
 }
 
@@ -450,7 +450,7 @@ fn playback(s: &State) -> Vec<El> {
     if (cfg!(target_os = "android") || crate::ui::phone_layout()) && !on_tv() {
         use crate::outside::{Leaving, picture_allowed};
         let hint = match Leaving::of(p.leaving) {
-            Leaving::Picture if !picture_allowed() => "Picture in picture is off for jaskTV in Android’s settings, so what’s playing pauses",
+            Leaving::Picture if !picture_allowed() => "Picture in picture is off for zedTV in Android’s settings, so what’s playing pauses",
             Leaving::Picture => "What’s playing shrinks to a small window. Locking the phone pauses it",
             Leaving::Sound => "You go on hearing what’s playing, with the phone locked too",
             Leaving::Pause => "What’s playing pauses, with the phone locked too",
@@ -493,7 +493,7 @@ fn notifications(s: &State) -> Vec<El> {
     let mut out = Vec::new();
     crate::notices::look_again(s);
     if !crate::notices::allowed() {
-        out.push(card(vec![setting(&format!("{} isn’t letting jaskTV notify you", system()), None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
+        out.push(card(vec![setting(&format!("{} isn’t letting zedTV notify you", system()), None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
     }
     let mut kinds = vec![
         setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
@@ -507,7 +507,7 @@ fn notifications(s: &State) -> Vec<El> {
     out.push(section(&for_whom(s), kinds));
     let downloads = match (n.downloads, phone) {
         (true, true) => "While one runs, and when it’s done",
-        (false, true) => "Off, a download only goes on while jaskTV is open",
+        (false, true) => "Off, a download only goes on while zedTV is open",
         (_, false) => "When one you started is done",
     };
     out.push(section(if phone { "From this phone" } else { "From this PC" }, vec![
@@ -635,7 +635,7 @@ fn server(s: &State) -> Vec<El> {
 
 #[cfg(windows)]
 fn when_closed(s: &State) -> El {
-    section("When jaskTV is closed", vec![
+    section("When zedTV is closed", vec![
         setting("Keep running by the clock", Some("Your TV and phone can go on using this PC"), toggle("stay", s.prefs.stay, |s, _| {
             s.prefs.stay = !s.prefs.stay; s.save_prefs_checked(); crate::tray::show(&s.handle, s.prefs.stay); })),
         setting("Start with Windows", Some("Without opening its window"), toggle("with-windows", s.prefs.with_windows, |s, _| s.set_with_windows(!s.prefs.with_windows))),
@@ -649,7 +649,7 @@ fn about(s: &State) -> Vec<El> {
     let player = if crate::android::player_engine_exo() { "ExoPlayer, with MediaCodec" } else { "mpv, with MediaCodec" };
     #[cfg(not(target_os = "android"))]
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else { "The browser’s" };
-    let mut rows = vec![setting("jaskTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
+    let mut rows = vec![setting("zedTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()), setting("Player", Some(player), el())];
     if desktop_layout() {
         let keys = format!("{} anywhere, or ?", shortcuts::key_of(shortcuts::Do::List));
         rows.push(setting("Keyboard shortcuts", Some(&keys), button("show-shortcuts", "Show", |s, _| s.keys.list = true)).key("about-keys"));
@@ -657,7 +657,7 @@ fn about(s: &State) -> Vec<El> {
     if on_tv() { rows.push(setting("Remote", Some("Hold OK, or press Menu, for what else a movie, episode or channel can do · In a movie, ← → skip 10 s · In live TV, ↓ shows what else is on"), el()).key("about-remote")); }
     else if phone_layout() { rows.push(setting("Touch", Some("Hold a movie, episode or channel for what else it can do · Tap twice at the left or right of a movie to skip 10 s"), el()).key("about-touch")); }
     // TMDB asks for its sentence, the list for its licence.
-    rows.push(setting("Titles and pictures", Some("TMDB. jaskTV uses the TMDB API but is not endorsed or certified by TMDB. More about anime: AniList, and anime-lists by Fribb (Open Database License)"), el()));
+    rows.push(setting("Titles and pictures", Some("TMDB. zedTV uses the TMDB API but is not endorsed or certified by TMDB. More about anime: AniList, and anime-lists by Fribb (Open Database License)"), el()));
     let matching = s.matching.as_ref().map(|m| format!("{}\n{}", m.film_summary, m.show_summary));
     rows.push(setting("Playlist titles matched to TMDB", matching.as_deref(), button("refresh-matching", if matching.is_some() { "Refresh" } else { "Show" }, |s, _| s.load_matching())));
     vec![card(rows)]

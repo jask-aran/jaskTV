@@ -765,7 +765,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     let subtitle_track = backend::first_subtitles(&tracks, prefs.subtitles, english_audio);
     unsafe { jp_select_subtitle(j, subtitle_track) };
     let audio = (info.audio_stream >= 0).then(|| AudioOutput::open(AudioOutputSpec::new(SampleFormat::F32, 48_000, 2)
-        .buffer_duration(Duration::from_millis(400)).app_name("jaskTV"))).and_then(Result::ok);
+        .buffer_duration(Duration::from_millis(400)).app_name("zedTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
         live, _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), subtitles: read_heads(j), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),

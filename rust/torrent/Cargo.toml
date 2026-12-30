@@ -1,7 +1,7 @@
 [package]
 name = "jasktv-torrent"
 version = "0.1.0"
-description = "Plays a torrent while it comes in: jaskTV's own engine, made for watching rather than collecting"
+description = "Plays a torrent while it comes in: zedTV's own engine, made for watching rather than collecting"
 edition.workspace = true
 license.workspace = true
 

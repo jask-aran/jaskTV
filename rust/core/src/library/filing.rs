@@ -1,5 +1,5 @@
 //! Where a copy goes in its folder, and what it is called: `Movies/Title (Year)/Title (Year).mkv` and
-//! `Shows/Title/Season 01/Title S01E02.mkv`, as Jellyfin, Plex and jaskTV's own scan read them. A name comes from outside
+//! `Shows/Title/Season 01/Title S01E02.mkv`, as Jellyfin, Plex and zedTV's own scan read them. A name comes from outside
 //! (a playlist, an add-on, another device), so it never leads out of the folder, and nothing there is ever written over.
 use super::Item;
 use std::collections::HashSet;

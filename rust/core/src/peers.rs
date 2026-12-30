@@ -1,4 +1,4 @@
-//! jaskTV devices on the home network: each announces `_jasktv._tcp` with its device id in TXT "d" (the app's
+//! zedTV devices on the home network: each announces `_jasktv._tcp` with its device id in TXT "d" (the app's
 //! `LanDiscovery`). Core uses them to copy TMDB matches devices already made, before matching anything itself.
 
 use std::net::SocketAddr;

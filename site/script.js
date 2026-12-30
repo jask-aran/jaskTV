@@ -80,7 +80,12 @@ for (const c of $$('canvas[data-layout="desktop"]:not([data-part])')) {
   bar.className = "lights"; bar.innerHTML = "<div>" + [["Close", "#ff5f57", "M3 3l6 6M9 3 3 9"], ["Minimise", "#febc2e", "M2.500 6h7"], ["Full screen", "#28c840", "M2.500 6h7M6 2.500v7"]].map(([name, colour, d]) => `<button type="button" tabindex="-1" aria-label="${name}" style="--c:${colour}"><svg viewBox="0 0 12 12"><path d="${d}"/></svg></button>`).join("") + "</div>";
   const [close, minimise, full] = bar.querySelectorAll("button"); close.onclick = minimise.onclick = leave; full.onclick = () => { bar.classList.remove("peek"); scene_do(c.id, "full"); c.focus({ preventScroll: true }); };
   c.after(bar);
-  c.parentElement.addEventListener("pointermove", (e) => { const r = c.getBoundingClientRect(), y = (e.clientY - r.y) / r.height; bar.classList.toggle("peek", y < (bar.classList.contains("peek") ? 0.075 : 0.012)); });
+  // They come where the wordmark is while the pointer is there.
+  const near = (on) => { if (on === bar.classList.contains("near")) return; bar.classList.toggle("near", on); scene_do(c.id, `buttons:${on ? "on" : "off"}`); };
+  c.parentElement.addEventListener("pointerleave", () => near(false));
+  // As when the app opens on a Mac, to look at it: http://localhost:8791/?opens
+  if (new URLSearchParams(location.search).has("opens")) setTimeout(() => { near(true); setTimeout(() => near(false), 4000); }, 6000);
+  c.parentElement.addEventListener("pointermove", (e) => { const r = c.getBoundingClientRect(), y = (e.clientY - r.y) / r.height; const pt = r.width / 1240, x = (e.clientX - r.x) / pt, down = (e.clientY - r.y) / pt; near(x > 20 && x < 216 && down > 20 && down < 79); bar.classList.toggle("peek", y < (bar.classList.contains("peek") ? 0.075 : 0.012)); });
 }
 
 // The app takes the keyboard when it's pressed. In what's only watched that would be the visitor's, who may be reading or
@@ -206,7 +211,7 @@ class Hand {
   /** What a phone says over whatever is on it, as it says a reminder; a press on it is the phone's to answer. */
   async told(title, text) {
     this.notice ??= this.canvas.parentElement.appendChild(Object.assign(document.createElement("div"), { className: "notice" }));
-    this.notice.replaceChildren(Object.assign(document.createElement("img"), { src: "/site/almanac.png", alt: "" }), Object.assign(document.createElement("b"), { textContent: title }), Object.assign(document.createElement("span"), { textContent: text }));
+    this.notice.replaceChildren(Object.assign(document.createElement("img"), { src: "/site/icon.png", alt: "" }), Object.assign(document.createElement("b"), { textContent: title }), Object.assign(document.createElement("span"), { textContent: text }));
     this.notice.offsetWidth; this.notice.classList.add("on"); await this.rest(2100);
   }
   async answer(page) {

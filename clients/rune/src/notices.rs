@@ -85,10 +85,10 @@ fn tell(what: &'static str, text: String) {
 /// Where a reminder is told, under its bell. `programme`: one, rather than a game.
 pub(crate) fn told_where(s: &State, programme: bool) -> &'static str {
     let on = if programme { s.prefs.notify.programmes } else { s.prefs.notify.games };
-    if phone() { return if on && allowed() { "on this phone, even with jaskTV closed" } else { "while jaskTV is open" } }
+    if phone() { return if on && allowed() { "on this phone, even with zedTV closed" } else { "while zedTV is open" } }
     // Closed, a PC goes on by the clock unless that was turned off.
-    if computer() && on && allowed() && s.prefs.stay { return if s.in_account() { "here and on your phone, even with jaskTV closed" } else { "here, even with jaskTV closed" } }
-    if s.in_account() { "here while jaskTV is open, and on your phone" } else { "while jaskTV is open" }
+    if computer() && on && allowed() && s.prefs.stay { return if s.in_account() { "here and on your phone, even with zedTV closed" } else { "here, even with zedTV closed" } }
+    if s.in_account() { "here while zedTV is open, and on your phone" } else { "while zedTV is open" }
 }
 
 impl State {
