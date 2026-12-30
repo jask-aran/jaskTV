@@ -1265,7 +1265,7 @@ mod tell_tests {
         let dir = std::env::temp_dir().join(format!("jasktv-tell-{}-{}", std::process::id(), now()));
         std::fs::create_dir_all(&dir).unwrap();
         let key: AccountKey = [9u8; 32];
-        let saved = json!({ "access_secret": "test-secret", "device_id": "me-test", "paired_mesh_key": crypto::key_to_text(&key), "tag": "tagtag12" });
+        let saved = json!({ "access_secret": "test-secret", "device_id": "me-test", "record_rev": 0, "paired_mesh_key": crypto::key_to_text(&key), "tag": "tagtag12" });
         std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
         let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);

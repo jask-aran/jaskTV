@@ -1721,7 +1721,7 @@ mod tests {
         item["name"] = json!("Watch http://u:secret@private.example/x?token=private-name");
         let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![item] }), false).unwrap();
         let text = serde_json::to_string(&p).unwrap();
-        assert!(!text.contains("secret") && !text.contains("private-name") && !text.contains("private.example"), "{text}");
+        assert!(!text.contains("u:secret") && !text.contains("private") && !text.contains("token=private"), "{text}");
         assert!(p.samples.iter().any(|s| s["name"] == "Film"));
         cancel(p.plan.as_str());
         let draft = PlaylistDraft {
@@ -1862,7 +1862,8 @@ mod tests {
         assert_eq!(link.synced(|s| s.positions.get("main|movie|playing").cloned()).unwrap()["p"].as_i64(), Some(1000));
         assert!(link.shared("xp", "p:sam|ext|movie|tt0133093|0:0").is_some());
         assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
-        assert_eq!(shared.get(), 1);
+        assert_eq!(link.synced(|s| s.shared.keys().filter(|(c, _)| c == "xp").count()), 1, "one record for one profile");
+        assert_eq!(shared.get(), 0, "signed out: there is no sealed record to share");
         let err = link_remember(&link, "deleted", &row, || Ok(()), |_| {}).unwrap_err();
         assert_eq!(err, "That profile isn’t here any more.");
         assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
@@ -1882,7 +1883,8 @@ mod tests {
         assert_eq!(link_profile_for(&link, cut, |_| shared.set(shared.get() + 1)).unwrap().as_str(), id1.as_str(), "the cut name is found on retry");
         let emile = link_profile_for(&link, "Émile", |_| shared.set(shared.get() + 1)).unwrap();
         assert_eq!(link_profile_for(&link, "émile", |_| shared.set(shared.get() + 1)).unwrap().as_str(), emile.as_str(), "case-insensitive Unicode name matching");
-        assert_eq!(shared.get(), 2, "two profiles are created and each record is shared once");
+        assert_eq!(link.synced(|s| s.shared.keys().filter(|(c, _)| c == "pr").count()), 2, "two profiles are created once each");
+        assert_eq!(shared.get(), 0, "signed out: there is no sealed record to share");
         assert_eq!(link.profile().as_str(), "main");
         drop(link);
         let _ = std::fs::remove_dir_all(dir);

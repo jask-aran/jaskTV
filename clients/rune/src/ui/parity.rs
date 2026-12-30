@@ -807,9 +807,18 @@ fn keys_are_named_only_where_there_is_one() {
     rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
     frames(&mut rt, 5);
     assert_eq!(help(&rt, "more-fullscreen"), wants("Fullscreen", "F"));
-    rt.update(|s, _| if let Some(p) = &mut s.play { (p.player_more, p.player_menu, p.volume, p.muted) = (false, Some(crate::PlayerMenu::Volume), 0.0, true); });
-    frames(&mut rt, 5);
-    if phone_layout() { assert_eq!(help(&rt, "volume-menu-mute"), wants("Unmute", "M")); }
+    if phone_layout() {
+        // Upright, the sound button is behind More and opens its sheet instead; on its side the volume menu still hangs over it.
+        let mut rt = runtime_of((800.0, 450.0), |s| {
+            s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), start: Some(600_000), ..Default::default() }, vec![]);
+            s.play.as_mut().unwrap().duration = 6000.0;
+            s.seek_to(600.0);
+        });
+        frames(&mut rt, 5);
+        rt.update(|s, _| if let Some(p) = &mut s.play { (p.player_menu, p.volume, p.muted) = (Some(crate::PlayerMenu::Volume), 0.0, true); });
+        frames(&mut rt, 5);
+        assert_eq!(help(&rt, "volume-menu-mute"), wants("Unmute", "M"));
+    }
     rt.update(|s, _| { s.play = None; s.open.push(library_title(true)); });
     frames(&mut rt, 20);
     let back = if on_tv() { "title-back" } else if desktop_layout() { "header-back" } else { "back" };
