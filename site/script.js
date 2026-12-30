@@ -366,7 +366,10 @@ const STORIES = {
         await phone.press(`watch-here-${tv.id}`); phone.leave(60); await playsOn(phone); await phone.rest(1900);
         // Its buttons go by themselves, also just before they're pressed; a press on the picture brings them.
         for (let i = 0; ; i++) {
-          try { await phone.press("player-back"); break; } catch (e) { if (!(e instanceof Lost) || i > 2) throw e; }
+          // It can go as it's pressed, too: whether that did anything is seen by the movie being gone.
+          try { await phone.press("player-back"); for (let j = 0; j < 12 && "playing" in phone.canvas.dataset; j++) await phone.rest(50); } catch (e) { if (!(e instanceof Lost)) throw e; }
+          if (!("playing" in phone.canvas.dataset)) break;
+          if (i > 2) throw new Lost(`${phone.id}: out of the movie`);
           await phone.to(phone.canvas.clientWidth * 0.5, phone.canvas.clientHeight * 0.6); phone.on = "the picture"; await phone.rest(120); phone.put(); try { await phone.rest(90); } finally { phone.lift(); }
           await phone.rest(300);
         }
