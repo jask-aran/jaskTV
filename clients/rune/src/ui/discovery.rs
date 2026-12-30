@@ -232,6 +232,24 @@ mod tests {
         assert!(rt.state.search_open && rt.state.search_focus);
     }
 
+    /// What core says of a title while the search is over its page is there when the search is closed again.
+    #[test]
+    fn a_page_under_the_search_gets_its_details() {
+        let mut rt = runtime(|s| s.take_free(all()));
+        rt.update(|s, tx| {
+            let card = Card { key: "movie:9".into(), title: "Runner".into(), tmdb: Some(9), ..Default::default() };
+            let open = crate::Open { card, page: None, season: 1, downloaded_only: false, guide: Vec::new(), late: true, sources: None, person: None };
+            s.titles.push_back((5.0, open.clone()));
+            s.open = vec![open];
+            s.begin_search();
+            assert!(s.open.is_empty());
+            let page = crate::model::TitlePage { details: Some(crate::model::Details { runtime: Some(98), ..Default::default() }), ..Default::default() };
+            s.take_title(5.0, false, 9, false, Ok(page));
+            s.close_search(tx);
+            assert_eq!(s.open.last().and_then(|o| o.page.as_ref()).and_then(|p| p.details.as_ref()).and_then(|d| d.runtime), Some(98));
+        });
+    }
+
     /// A long name in the banner is set smaller and whole, and a title page with nothing more to say has no About.
     #[test]
     fn a_long_title_is_read_whole() {

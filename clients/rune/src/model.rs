@@ -68,16 +68,18 @@ pub struct Card {
     pub spare: i64,
     /// Seen to the end by this profile; of a show, every episode that is in the library.
     pub watched: bool,
+    /// Who made a film that is free to watch ("NASA"), for its poster's corner.
+    pub maker: String,
 }
 
 /// By hand for `rating`. Every field is named, so a new one won't compile until it is here.
 impl std::hash::Hash for Card {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         let Card { key, title, poster, backdrop, year, rating, overview, rank, tmdb, show, network, network_logo, status, quality, genres, owned,
-            playlists, mine, logo, added, activity, original_language, nsfw, spare, watched } = self;
+            playlists, mine, logo, added, activity, original_language, nsfw, spare, watched, maker } = self;
         (key, title, poster, backdrop, year, rating.map(f64::to_bits), overview, rank).hash(h);
         (tmdb, show, network, network_logo, status, quality, genres, owned).hash(h);
-        (playlists, mine, logo, added, activity.as_ref().map(|a| format!("{a:?}")), original_language, nsfw, spare, watched).hash(h);
+        (playlists, mine, logo, added, activity.as_ref().map(|a| format!("{a:?}")), original_language, nsfw, spare, watched, maker).hash(h);
     }
 }
 

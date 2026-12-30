@@ -6230,7 +6230,8 @@ impl State {
             cached.season = season;
             cached.page = Some(page.clone());
         }
-        for o in s.open.iter_mut().filter(|o| matches(o)) {
+        // The one under the search as well: `back` shows it again.
+        for o in s.open.iter_mut().chain(s.search_over.0.iter_mut()).filter(|o| matches(o)) {
             // Its seasons aren't shown before its files are known, so none was chosen yet.
             if o.page.as_ref().is_none_or(|p| p.waits_for("files")) { o.season = season; }
             o.page = Some(page.clone());

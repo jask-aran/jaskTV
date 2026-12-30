@@ -3175,7 +3175,7 @@ fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> O
     let logo = card.network_logo.as_deref().filter(|l| !l.is_empty())
         .map(|l| net::image(l, "w154"))
         .and_then(|u| Some((s.images.visible_image_fb(&s.handle, &art_owner_base(owner, &card.key, "logo"), &u)?, u)));
-    if quality(card.quality).is_none() && logo.is_none() { return None; }
+    if quality(card.quality).is_none() && logo.is_none() && card.maker.is_empty() { return None; }
     let mut pill = frost(row().pin(None, Some(-overhang), Some(-overhang), None).h(tv_metrics::PILL_H).px(tv_metrics::PILL_PX).gap(tv_metrics::PILL_GAP).radius(tv_metrics::PILL_RADIUS).items_center());
     if let Some(q) = quality(card.quality) {
         pill = pill.child(quality_wordmark(q, tv_metrics::PILL_MARK_H));
@@ -3184,6 +3184,8 @@ fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> O
         // Height matched to the wordmark, width capped so wide marks stay inside the pill:
         // Rune takes the width from the image's own aspect ratio within that cap.
         pill = pill.child(network_logo(el().h(tv_metrics::PILL_MARK_H).max_w(tv_metrics::PILL_LOGO_MAX_W), &img2, &url));
+    } else if !card.maker.is_empty() {
+        pill = pill.child(label(card.maker.clone(), if on_tv() { 9.0 } else { 11.0 }, 700.0, Color::WHITE));
     }
     Some(pill)
 }

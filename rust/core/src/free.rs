@@ -278,9 +278,12 @@ pub fn sharpness(height: i32) -> i32 {
     match height { h if h >= 1600 => 400, h if h >= 800 => 300, h if h >= 720 => 200, _ => 100 }
 }
 
+/// Who made it, in a word that fits a poster. In letters: NASA lets nobody use its emblem.
+fn maker(f: &Film) -> &'static str { if f.evidence.contains("nasa.gov") { "NASA" } else if f.evidence.contains("blender.org") { "Blender" } else { "" } }
+
 pub fn card(f: &Film) -> Value {
     json!({ "key": format!("movie:{}", f.tmdb), "title": f.title, "year": f.year, "tmdb": f.tmdb, "show": false, "overview": f.about,
-        "poster": poster(f, "w342"), "backdrop": picture(&f.backdrop, "w1280"), "quality": Some(sharpness(f.height)).filter(|q| *q >= 200).unwrap_or(0), "genres": [], "originalLanguage": null, "nsfw": false, "owned": false })
+        "poster": poster(f, "w342"), "backdrop": picture(&f.backdrop, "w1280"), "quality": Some(sharpness(f.height)).filter(|q| *q >= 200).unwrap_or(0), "genres": [], "originalLanguage": null, "nsfw": false, "owned": false, "maker": maker(f) })
 }
 
 /// What a title page has of a film when nobody else can be asked about it.
