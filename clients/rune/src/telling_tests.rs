@@ -8,10 +8,10 @@ const NOON: i64 = 1_798_632_000_000;
 const HERE: Here = Here { front: false, quiet: false };
 
 fn game(id: &str, at: i64) -> Entry {
-    Entry { id: format!("game|{id}"), kind: "game".into(), at, day: None, until: at + 2 * HOUR, title: "76ers at Lakers".into(), text: "Starting now".into(), open: format!("game/{id}") }
+    Entry { id: format!("game|{id}"), kind: "game".into(), at, day: None, until: at + 2 * HOUR, title: "76ers at Lakers".into(), text: "Starting now".into(), open: format!("game/{id}"), ..Default::default() }
 }
 fn episode(n: i64, at: i64) -> Entry {
-    Entry { id: format!("episode|{n}|1|2"), kind: "episode".into(), at, day: None, until: at + 2 * DAY, title: format!("Show {n}"), text: "S1 E2 is out".into(), open: format!("show/{n}/Show") }
+    Entry { id: format!("episode|{n}|1|2"), kind: "episode".into(), at, day: None, until: at + 2 * DAY, title: format!("Show {n}"), text: "S1 E2 is out".into(), open: format!("show/{n}/Show"), ..Default::default() }
 }
 fn plan(profile: &str, entries: Vec<Entry>) -> Plan { Plan { profile: profile.into(), entries, ..Default::default() } }
 fn telling(entries: Vec<Entry>) -> Telling { let mut t = Telling::default(); t.take(plan("main", entries)); t }
