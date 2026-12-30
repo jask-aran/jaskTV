@@ -261,6 +261,12 @@ impl State {
         self.phone_form.as_ref()
     }
 
+    /// True when the reply added nothing, or what was added came from the page for the form now requested.
+    fn phone_form_added_matches(&self, v: &serde_json::Value) -> bool {
+        let added = &v["added"];
+        added.is_null() || added["form"].as_str() == Some(self.phone_form_name())
+    }
+
     /// Keeps core's page for a phone open for as long as a TV's form is, and goes on when it was filled in there.
     pub(crate) fn follow_phone_form(&mut self, now: f64, tx: &mut Tx) {
         let form = self.phone_form_name();
@@ -295,7 +301,7 @@ impl State {
     /// True when the page or the screen it leads to changed; a poll bringing the same page changes nothing.
     pub(crate) fn phone_form_reply(&mut self, form: &'static str, generation: u64, r: Result<serde_json::Value, String>, tx: &mut Tx) -> bool {
         let Ok(v) = r else { return false };
-        if generation != self.phone_form_gen || self.phone_form_name() != form { return false; }
+        if generation != self.phone_form_gen || self.phone_form_name() != form || !self.phone_form_added_matches(&v) { return false; }
         let changed = self.phone_form_tag != Some((form, generation)) || self.phone_form.as_ref() != Some(&v) || !v["added"].is_null();
         self.phone_form_tag = Some((form, generation));
         self.phone_form_came(v, tx);
@@ -303,6 +309,7 @@ impl State {
     }
 
     fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
+        if !self.phone_form_added_matches(&v) { return; }
         let tag = (self.phone_form_name(), self.phone_form_gen);
         let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
@@ -477,7 +484,7 @@ mod tests {
         assert!(code[0] > field[0] + field[2] && code[0] + code[2] < 960.0, "{code:?} {field:?}");
         rt.update(|s, _| s.open_tv_keyboard("pl-url"));
         settle(&mut rt);
-        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "playlist", "uid": "u" } }), tx));
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "playlist", "uid": "u", "form": "xtream" } }), tx));
         settle(&mut rt);
         assert!(!rt.state.tv_keys, "the TV's keyboard doesn't stay over it");
         assert_eq!(there(&rt, &["setup-came", "setup-start", "setup-phone"]), [true, true, false]);
@@ -622,7 +629,7 @@ mod tests {
             s.server_kind = ServerKind::Silo;
         });
         assert_eq!(rt.state.phone_form_name(), "silo");
-        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "silo" } }), tx));
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "silo", "form": "silo" } }), tx));
         settle(&mut rt);
         assert_eq!(rt.state.setup, Some(Step::Added(Added::Server(ServerKind::Silo))));
         rt.update(|s, tx| {
@@ -631,7 +638,7 @@ mod tests {
             s.settings_form = Some("mdblist");
             s.phone_form_at = 1e9;
             assert_eq!(s.phone_form_name(), "mdblist");
-            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist" } }), tx);
+            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist", "form": "mdblist" } }), tx);
         });
         settle(&mut rt);
         assert_eq!(rt.state.settings_form, None, "the key form closes when the phone filled it in");
@@ -642,7 +649,7 @@ mod tests {
             s.settings_form = Some("emby");
             s.phone_form_at = 1e9;
             assert_eq!(s.phone_form_name(), "emby");
-            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "emby" } }), tx);
+            s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "emby", "form": "emby" } }), tx);
         });
         settle(&mut rt);
         assert_eq!(rt.state.settings_form, None, "the server form closes when the phone filled it in");
@@ -682,12 +689,12 @@ mod tests {
         let mut rt = runtime(false, reset);
         for kind in [ServerKind::Emby, ServerKind::Silo, ServerKind::Plex] {
             rt.update(|s, _| reset(s));
-            rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": kind.origin() } }), tx));
+            rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": kind.origin(), "form": "jellyfin" } }), tx));
             settle(&mut rt);
             assert_eq!(rt.state.setup, Some(Step::Added(Added::Server(kind))), "{} must leave the Jellyfin form", kind.origin());
         }
         rt.update(|s, _| reset(s));
-        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist" } }), tx));
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist", "form": "jellyfin" } }), tx));
         settle(&mut rt);
         assert_eq!(rt.state.setup, Some(Step::Added(Added::Mdblist)), "the MDBList key must leave the Jellyfin form");
         assert!(rt.state.prefs.welcomed && rt.state.account_note.as_deref() == Some("MDBList key saved."));
@@ -758,6 +765,40 @@ mod tests {
         rt.update(|s, tx| { let _ = late_emby(s, Ok(serde_json::json!({ "open": true, "qr": vec!["40".repeat(17); 33], "added": null })), tx); });
         settle(&mut rt);
         assert!(rt.state.phone_form.is_none() && rt.state.phone_form_tag.is_none(), "a reply after close is dropped");
+    }
+
+    /// A reply carrying what an older page added cannot advance or overwrite the form now requested.
+    #[test]
+    fn phone_form_ignores_an_added_from_another_form() {
+        use crate::model::ServerKind;
+        if !on_tv() { return; }
+        let _ = crate::net::take_test_phone_posts();
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Server(ServerKind::Emby));
+            s.server_kind = ServerKind::Emby;
+        });
+        let first = crate::net::take_test_phone_posts().remove(0).1;
+        let page = serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null });
+        rt.update(|s, tx| { let _ = first(s, Ok(page.clone()), tx); });
+        settle(&mut rt);
+        assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
+        assert!(rt.presented("setup-phone").is_some());
+        let _ = crate::net::take_test_phone_posts();
+
+        rt.update(|s, tx| { let now = tx.clock() + 2.0; s.follow_phone_form(now, tx); });
+        let poll = crate::net::take_test_phone_posts().remove(0).1;
+        let stale = serde_json::json!({ "open": true, "qr": vec!["20".repeat(17); 33],
+            "added": { "what": "jellyfin", "form": "jellyfin" } });
+        assert!(!rt.update_if(|s, tx| poll(s, Ok(stale), tx)), "a Jellyfin page's submission changes nothing for Emby");
+        settle(&mut rt);
+        assert_eq!(rt.state.setup, Some(Step::Server(ServerKind::Emby)), "Emby stays open");
+        assert_eq!(rt.state.phone_form_tag.map(|(form, _)| form), Some("emby"));
+        let want = "10".repeat(17);
+        let kept = rt.state.phone_form.as_ref().unwrap();
+        assert!(kept["added"].is_null() && kept["qr"][0].as_str() == Some(want.as_str()), "the old page is not replaced by the stale reply");
+        assert!(rt.presented("setup-phone").is_some());
+        assert!(rt.state.server_note.is_none(), "nothing says Jellyfin was connected");
+        let _ = crate::net::take_test_phone_posts();
     }
 
     /// A TV polls its open phone form every second; the same page back changes nothing, so the view stays as it is.
