@@ -2446,7 +2446,7 @@ impl Link {
                 } else if let Some((_setting, item)) = server_item(here, &there) {
                     let part = |k: &str| k.split('|').map(|p| item(p).unwrap_or_else(|| p.into())).collect::<Vec<_>>().join("|");
                     rename(synced, |_, k| Some(part(k)).filter(|n| n != k),
-                        |c, v| if let (true, Some(to)) = (c == "srcpref", v.as_str().and_then(item)) { *v = json!(to); });
+                        |c, v| if let (true, Some(to)) = (c == "srcpref", v.as_str().and_then(|x| item(x))) { *v = json!(to); });
                 }
                 changed = true;
             }
@@ -3433,7 +3433,7 @@ fn server_item_for(setting: &str, prefix: &str, item: &str, from: &str, to: &str
 }
 
 /// The remap function for two connection keys of the same media-server kind, or None if they aren't.
-fn server_item(from: &str, to: &str) -> Option<(&'static str, impl Fn(&str) -> Option<String> + '_)> {
+fn server_item<'a>(from: &'a str, to: &'a str) -> Option<(&'static str, impl Fn(&str) -> Option<String> + 'a)> {
     let (setting, prefix) = connection_kind(from)?;
     let same = connection_kind(to).is_some_and(|(s, _)| s == setting);
     same.then(move || (setting, move |item: &str| server_item_for(setting, prefix, item, from, to)))
