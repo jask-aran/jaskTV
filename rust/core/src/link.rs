@@ -4924,6 +4924,8 @@ mod server_connection_tests {
             let item = format!("own:{prefix}aa-123");
             assert_eq!(server_item_for(setting, prefix, &item, &a, &b), Some(format!("own:{prefix}bb-123")));
             assert_eq!(server_item_for(setting, prefix, &item, &b, &a), None, "another connection's item is not remapped");
+            let (_, remap) = server_item(&a, &b).expect("same kind connections remap their items");
+            assert_eq!(remap(&item), Some(format!("own:{prefix}bb-123")));
         }
         let jellyfin = json!({ "base": "http://one.test", "token": "t", "user": "u" });
         let plex = json!({ "base": "http://one.test", "token": "t", "user": "u" });

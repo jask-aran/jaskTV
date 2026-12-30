@@ -113,10 +113,10 @@ fn add(core: &Core, mut v: Value) -> (u16, Value) {
             // The person's own MDBList key, saved like the settings page does.
             if kind == "mdblist" {
                 let key = v["key"].as_str().map(str::trim).unwrap_or("");
-                return match (key.is_empty(), core.link.put_record("st", "mdblistKey", json!(key))) {
-                    (true, _) => (400, json!({ "error": "Paste your MDBList key." })),
-                    (false, Ok(())) => (200, json!({ "what": "mdblist" })),
-                    (false, Err(e)) => (400, json!({ "error": e })),
+                if key.is_empty() { return (400, json!({ "error": "Paste your MDBList key." })); }
+                return match core.link.put_record("st", "mdblistKey", json!(key)) {
+                    Ok(()) => (200, json!({ "what": "mdblist" })),
+                    Err(e) => (400, json!({ "error": e })),
                 };
             }
             return (400, json!({ "error": "That didn’t arrive. Try again." }));
@@ -147,5 +147,46 @@ mod tests {
         assert_eq!(form.action(&core, "close").1["open"], false);
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(code(ureq::get(&at).timeout(Duration::from_secs(1)).call()), 0);
+    }
+
+    /// A core over `dir` with nothing in it: no playlists, no library, no account.
+    fn test_core(dir: &std::path::Path) -> Core {
+        let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), "", 7000, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache/guides"));
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images,
+            meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
+            library: None, media: None, api: super::super::Api::new(dir.join("cache/api")),
+        }
+    }
+
+    /// An empty key from the phone page is refused before it can replace the one already saved.
+    #[test]
+    fn a_blank_mdblist_key_from_the_phone_keeps_the_saved_one() {
+        let dir = std::env::temp_dir().join(format!("jasktv-phone-mdblist-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = test_core(&dir);
+        core.link.put_record("st", "mdblistKey", json!("saved-key")).unwrap();
+        for blank in ["", "   "] {
+            let (code, v) = add(&core, json!({ "kind": "mdblist", "key": blank }));
+            assert_eq!((code, v["error"].as_str()), (400, Some("Paste your MDBList key.")));
+            let kept = core.link.synced(|s| s.settings.get("mdblistKey").cloned());
+            assert_eq!(kept, Some(json!("saved-key")), "a blank key must not overwrite the saved one");
+        }
+        let (code, v) = add(&core, json!({ "kind": "mdblist", "key": "  new-key  " }));
+        assert_eq!((code, v["what"].as_str()), (200, Some("mdblist")));
+        assert_eq!(core.link.synced(|s| s.settings.get("mdblistKey").cloned()), Some(json!("new-key")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
