@@ -2276,11 +2276,21 @@ impl Images {
     /// change or stale sweep drops it even if the entry lingers).
     fn store_fallback(&self, owner: &str, url: &str, image: &Image) {
         if !decoded_successfully(image) { return; }
-        self.fallback.borrow_mut().insert(owner.to_string(), FallbackImage {
+        let (epoch, generation) = (self.route_epoch.get(), self.generation.get());
+        let mut fallback = self.fallback.borrow_mut();
+        if let Some(entry) = fallback.get_mut(owner) {
+            if entry.epoch == epoch && entry.url == url && entry.image.id() == image.id() {
+                entry.generation = generation;
+                return;
+            }
+        }
+        #[cfg(test)]
+        FALLBACK_WRITES.with(|c| c.set(c.get() + 1));
+        fallback.insert(owner.to_string(), FallbackImage {
             image: image.clone(),
-            epoch: self.route_epoch.get(),
+            epoch,
             url: url.to_string(),
-            generation: self.generation.get(),
+            generation,
         });
     }
 
@@ -2962,6 +2972,8 @@ thread_local! { static PRUNE_ENTRIES_BUILT: std::cell::Cell<usize> = const { std
 thread_local! { static VISIBLE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static RETRY_SLOTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static FALLBACK_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Whether the prune set is over budget or the entry cap; `min_keep` is a hard floor either way.
 fn prune_needed(bytes: u64, count: usize, budget: u64, max_entries: usize, min_keep: usize) -> bool {
@@ -12295,6 +12307,36 @@ mod tests {
         images.begin_view(); // generation 3: owners never built again, swept with their fallbacks
         assert!(images.fallback_for("discover-0|movie:42|poster").is_none());
         assert!(images.fallback_for("discover-0|movie:42|wide").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rebuilt_card_keeps_its_fallback_without_rewriting_it() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut images = Images::blank();
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let first = cache.rgba(1, 1, vec![1u8; 4]);
+        let second = cache.rgba(1, 1, vec![2u8; 4]);
+        first.wait().unwrap();
+        second.wait().unwrap();
+        images.cache = Some(cache);
+        images.begin_view();
+        images.register_visible("card|u1", "u1");
+        images.slots.borrow_mut().insert("u1".into(), ImageSlot {
+            image: Some(first.clone()), prev: None, used: 0, generation: 1, epoch: 0,
+            retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 1,
+        });
+        FALLBACK_WRITES.with(|c| c.set(0));
+        assert_eq!(images.visible_image_fb(&app.handle(), "card", "u1").map(|i| i.id()), Some(first.id()));
+        images.begin_view();
+        assert_eq!(images.visible_image_fb(&app.handle(), "card", "u1").map(|i| i.id()), Some(first.id()));
+        assert_eq!(FALLBACK_WRITES.with(|c| c.get()), 1, "the same picture on the rebuilt card reuses its fallback entry");
+        assert_eq!(images.fallback_for("card").map(|i| i.id()), Some(first.id()));
+        // A different picture for the same owner still replaces the entry.
+        images.slots.borrow_mut().get_mut("u1").unwrap().image = Some(second.clone());
+        assert_eq!(images.visible_image_fb(&app.handle(), "card", "u1").map(|i| i.id()), Some(second.id()));
+        assert_eq!(FALLBACK_WRITES.with(|c| c.get()), 2);
+        assert_eq!(images.fallback_for("card").map(|i| i.id()), Some(second.id()));
     }
 
     #[test]
