@@ -230,12 +230,11 @@ pub(super) fn connections(link: &Link, kind: Kind) -> Vec<Connection> {
         // Settings hold years of sync marks and other records; only the keys from this connection's name on are ours.
         s.settings
             .range(setting.to_string()..)
-            .take_while(|(key, _)| {
-                let ours = key.starts_with(setting);
+            .inspect(|_| {
                 #[cfg(test)]
-                if ours { SETTINGS_SCANNED.with(|c| c.set(c.get() + 1)); }
-                ours
+                SETTINGS_SCANNED.with(|c| c.set(c.get() + 1));
             })
+            .take_while(|(key, _)| key.starts_with(setting))
             .filter_map(|(key, v)| {
                 if key != setting && !key.starts_with(&with_colon) {
                     return None;
@@ -1523,7 +1522,8 @@ mod tests {
         assert_eq!(connections(&link, Kind::Emby).len(), 0);
         assert_eq!(connections(&link, Kind::Plex).len(), 1);
         let scanned = SETTINGS_SCANNED.with(|c| c.get());
-        assert!(scanned <= 4, "looking up connections scanned {scanned} of 600 unrelated settings");
+        assert!(scanned > 0, "looking up connections did not walk the settings");
+        assert!(scanned <= 6, "looking up connections visited {scanned} settings instead of stopping at the next key");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
