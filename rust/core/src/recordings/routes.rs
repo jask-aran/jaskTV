@@ -764,7 +764,7 @@ fn serve_growing(request: tiny_http::Request, path: &Path, job: &str) {
     crate::library::serve_from(request, path, u64::MAX, move |start| capture::follow(&p, Some(start), g.clone()).ok());
 }
 
-fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
+pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
     if let Some((entry, path)) = active_for_job(id) {
         serve_growing(request, &path, &entry.job);
         return;

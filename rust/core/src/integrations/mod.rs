@@ -224,7 +224,7 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     let marks = Marks::of(sent);
     let mut union: BTreeMap<String, Play> = BTreeMap::new();
     for p in &local {
-        if marks.tombstone(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
+        if marks.tombstone(&p.identity()).is_some_and(|t| p.at_ms <= t) {
             continue;
         }
         keep_newest(&mut union, p.clone());
@@ -232,10 +232,10 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     let mut remove: BTreeMap<String, Play> = BTreeMap::new();
     for (id, p) in &remote_latest {
         if confirmed.contains(id) && !local_ids.contains(id) {
-            if tombstones.get(id).is_none_or(|t| *t < p.at_ms) {
+            if marks.tombstone(id).is_none_or(|t| t < p.at_ms) {
                 remove.insert(id.clone(), p.clone());
             }
-        } else if tombstones.get(id).is_some_and(|t| *t >= p.at_ms) {
+        } else if marks.tombstone(id).is_some_and(|t| t >= p.at_ms) {
             // A remote copy at or before a confirmed removal is stale and stays hidden, not removed again.
         } else {
             keep_newest(&mut union, p.clone());
@@ -251,7 +251,7 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
         if sent.contains(&token) || !seen.insert(token.clone()) {
             continue;
         }
-        if marks.watermark(&p.identity()).is_some_and(|t| p.at_ms <= *t) {
+        if marks.watermark(&p.identity()).is_some_and(|t| p.at_ms <= t) {
             continue;
         }
         let last = remote_latest.get(&p.identity()).map_or(-1, |r| r.at_ms);

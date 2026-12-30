@@ -529,6 +529,7 @@ fn open_row(held: &Held, who: Value) -> Option<Open> {
         id: format!("mv:{}", held.id),
         kind: Use::Play,
         playlist,
+        key: held.key.clone(),
         title: held.title.clone(),
         detail: held.detail.clone(),
         paused: None,
