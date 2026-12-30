@@ -40,6 +40,10 @@ prepare_rune() { # $1 = checkout: at the pinned revision, with every patch on
 # The browser builds: `web`, and `demo`, the website's preview (site/app/), which shows made-up films and channels.
 browser=; case "${1:-}" in web|demo) browser=$1 ;; esac
 if [ -z "$browser" ]; then prepare_rune "$rune" || exit 1; fi
+# The app's key for OpenSubtitles, which stays out of the source. Without it a build has no "Find more subtitles".
+if [ -z "${JASKTV_OPENSUBTITLES_KEY:-}" ] && [ -f .local/opensubtitles-key ]; then JASKTV_OPENSUBTITLES_KEY=$(tr -d '[:space:]' < .local/opensubtitles-key); export JASKTV_OPENSUBTITLES_KEY; fi
+# Windows' cargo sees it too.
+case ":${WSLENV:-}:" in *:JASKTV_OPENSUBTITLES_KEY:*) ;; *) export WSLENV="${WSLENV:+$WSLENV:}JASKTV_OPENSUBTITLES_KEY" ;; esac
 # rust/ mirror beside the checkout (the copied Cargo.toml reaches it as ../../../jasktv-rust/core).
 rust_dir="$(dirname "$rune")/jasktv-rust"
 if [ -z "$browser" ]; then

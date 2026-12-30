@@ -46,6 +46,8 @@ if [ "$(git -C "$rune" rev-parse HEAD)" != "$(git -C "$rune" rev-parse "$rune_re
   echo "Rune checkout is not at $rune_rev; choose the matching checkout or explicitly set RUNE_REV" >&2
   exit 1
 fi
+# The app's key for OpenSubtitles, which stays out of the source. Without it a build has no "Find more subtitles".
+if [ -z "${JASKTV_OPENSUBTITLES_KEY:-}" ] && [ -f "$repo/.local/opensubtitles-key" ]; then JASKTV_OPENSUBTITLES_KEY=$(tr -d '[:space:]' < "$repo/.local/opensubtitles-key"); export JASKTV_OPENSUBTITLES_KEY; fi
 mkdir -p "$rune/examples/jasktv"
 rsync -a --delete clients/rune/ "$rune/examples/jasktv/" --exclude target
 # Patches are applied idempotently via a per-patch content-hash marker
