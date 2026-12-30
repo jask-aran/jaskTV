@@ -26,7 +26,7 @@ pub(crate) struct Manage {
     open: Option<(String, crate::model::Card)>,
     files: Option<Value>,
     /// What's being told what it is, and what TMDB has by that name.
-    fix: Option<Fix>,
+    pub(crate) fix: Option<Fix>,
     found: Option<Value>,
     pub(crate) name: TextEdit,
     /// What `/api/manage/server` said of this PC, for Settings' Server page.
@@ -34,7 +34,7 @@ pub(crate) struct Manage {
 }
 
 /// Files being told what they are: every part of what's open, or one.
-struct Fix { ids: Vec<String>, show: bool, manual: bool }
+pub(crate) struct Fix { ids: Vec<String>, show: bool, manual: bool }
 
 impl Default for Manage {
     fn default() -> Self {
