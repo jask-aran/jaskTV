@@ -1676,6 +1676,9 @@ fn ask_source(s: &mut State, media: Media, turn: u64) {
     }
 }
 
+/// Whether this build has a player that opens the room's stream address: the browser has only the server's routes.
+pub(crate) fn host_stream_playable() -> bool { cfg!(engine) }
+
 /// The item a guest plays from the host's stream: ordinary address, marked as the room's, never saved as a file.
 fn host_stream_item(media: &Media, url: &str, place_ms: i64) -> Playing {
     let episode = media.kind == "episode";
@@ -1696,6 +1699,7 @@ fn host_stream_item(media: &Media, url: &str, place_ms: i64) -> Playing {
 
 /// Starts playing the host's stream when sending is on and this guest has no copy of the room's item.
 fn maybe_host_stream(s: &mut State) {
+    if !host_stream_playable() { return; }
     let start = ui(|u| {
         let snap = &u.snapshot;
         if u.made_up || !snap.open || snap.role != "guest" || snap.state != "joined" { return None; }
@@ -1726,7 +1730,7 @@ fn maybe_host_stream(s: &mut State) {
 
 /// A guest choosing the host's stream even though it has a copy of its own.
 pub(crate) fn watch_host_stream(s: &mut State) {
-    if ui(|u| u.made_up) { return; }
+    if !host_stream_playable() || ui(|u| u.made_up) { return; }
     let item = ui(|u| {
         let snap = &u.snapshot;
         if snap.role != "guest" { return None; }
@@ -2921,6 +2925,31 @@ mod tests {
         view.sharing.on = true;
         adopt(&mut s, joined_guest(view, "g-ada", want, 0, 2));
         assert!(follow_guest(&mut s), "with the host's stream the room's play state is followed");
+    }
+
+    /// The browser has no player for the host's room stream address: a guest is not switched to it or offered it.
+    #[test]
+    fn the_hosts_stream_starts_only_where_a_player_engine_can_open_it() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 1_000, ..Default::default() };
+        let ident = media_ident(&media);
+        let mut view = three_view(media, false, 0);
+        view.sharing = Sharing { on: true, up_bps: SHARE_UP_BPS, fits: true, ticket: Some("ticket".into()), item: Some(ident.clone()), generation: 1 };
+        let mut snap = joined_guest(view, "g-ada", false, 0, 1);
+        snap.media = Some(RoomMedia { url: "http://127.0.0.1:9/api/room/media".into(), item: ident, generation: 1, live: false, ranges: true });
+        let mut s = state();
+        s.account = None;
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        #[cfg(engine)]
+        crate::test_backend(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(false) }));
+        maybe_host_stream(&mut s);
+        assert_eq!(s.play.is_some(), cfg!(engine), "the host's stream starts only with a player engine");
+        if let Some(p) = &s.play {
+            assert_eq!(p.item.room_media.as_deref(), Some("http://127.0.0.1:9/api/room/media"));
+        } else {
+            watch_host_stream(&mut s);
+            assert!(s.play.is_none(), "choosing the host's stream does nothing without a player engine");
+        }
     }
 
     #[test]

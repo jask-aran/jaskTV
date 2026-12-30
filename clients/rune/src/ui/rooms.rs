@@ -266,7 +266,7 @@ fn in_room_body(s: &State, u: &rooms::Ui, copied: bool, tv: bool) -> Vec<El> {
         out.push(host_section(s, snap, v, tv));
     } else if v.sharing.on {
         let has_own = matches!(rooms::situation_in(u, s), rooms::Own::Own | rooms::Own::OtherVersion(_));
-        if has_own && snap.media.as_ref().is_some_and(|m| !m.url.is_empty()) {
+        if rooms::host_stream_playable() && has_own && snap.media.as_ref().is_some_and(|m| !m.url.is_empty()) {
             out.push(pill("room-watch-host", "Watch the host's stream", &icons::LIVE, false, |s, _| rooms::watch_host_stream(s)));
         }
         if let Some(share) = &snap.share {
@@ -725,6 +725,20 @@ mod tests {
         rt.update(|s, tx| rooms::show_join(s, tx));
         settle(&mut rt);
         assert!(has(&rt, "room-code-input") && has(&rt, "room-join"));
+    }
+
+    /// A guest is offered the host's stream only where the app can open its local stream address.
+    #[test]
+    fn the_hosts_stream_button_is_offered_only_where_it_can_play() {
+        let mut snap = room_snapshot("guest", "joined", false, true, false);
+        snap.media = Some(crate::rooms::RoomMedia { url: "http://127.0.0.1:9/api/room/media".into(), item: "Movie|tmdb=1|||".into(), generation: 0, live: false, ranges: true });
+        let mut rt = runtime(|s| shown(s, snap));
+        rt.update(|s, _| {
+            s.play(crate::Playing { media_key: "movie|1|1".into(), title: "Dune: Part Two".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            if let Some(p) = &mut s.play { p.duration = 2660.0; }
+        });
+        settle(&mut rt);
+        assert_eq!(has(&rt, "room-watch-host"), cfg!(engine), "the host's stream button follows whether there is a player engine");
     }
 
     /// A version that differs and a missing copy both draw the nudge, and sending the host's stream is a real
