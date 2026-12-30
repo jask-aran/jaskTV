@@ -643,8 +643,8 @@ mod tests {
         rt.update(|s, tx| { let now = s.clock; s.poll_recordings(now, tx); });
         frames(&mut rt, 4);
         if on_tv() {
-            // A remote's first focus lands on the answer that records; the recordings poll is what asks for it.
-            rt.update(|s, tx| { let _ = s.poll_recordings(0.0, tx); });
+            // A remote's first focus lands on the answer that records; the app's timed poll reaches recordings through poll_inner.
+            rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
             frames(&mut rt, 6);
             assert_eq!(focused(&mut rt).as_deref(), Some("clash-record"), "focus defaults to Let it record on a TV");
         }
