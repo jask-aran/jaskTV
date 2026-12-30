@@ -696,14 +696,16 @@ fn normalise_videos(list: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
+/// As subtitle add-ons read a manifest: a short resource takes the manifest's types and prefixes; a full resource's own
+/// prefixes replace them, and none means any id, while its empty types still fall back to the manifest's.
 fn declares_meta(m: &super::addons::Manifest, kind: &str, id: &str) -> bool {
     let fits = |types: &[String], prefixes: &[String]| {
         let types: &[String] = if types.is_empty() { &m.types } else { types };
-        let prefixes: &[String] = if prefixes.is_empty() { &m.prefixes } else { prefixes };
-        (types.is_empty() || types.iter().any(|t| t == kind)) && (prefixes.is_empty() || prefixes.iter().any(|p| id.starts_with(p)))
+        (types.is_empty() || types.iter().any(|t| t == kind))
+            && (prefixes.is_empty() || prefixes.iter().any(|p| !p.is_empty() && id.starts_with(p)))
     };
     m.resources.iter().any(|r| match r {
-        super::addons::ManifestResource::Short(name) => name == "meta" && fits(&[], &[]),
+        super::addons::ManifestResource::Short(name) => name == "meta" && fits(&m.types, &m.prefixes),
         super::addons::ManifestResource::Full { name, types, prefixes } => name == "meta" && fits(types, prefixes),
     })
 }
@@ -737,25 +739,32 @@ fn fetch_series_videos(id: &str) -> Option<Vec<Value>> {
     Some(normalise_videos(list))
 }
 
-#[cfg(test)]
-fn addon_series_videos(_core: &Core, _id: &str) -> Option<Vec<Value>> {
+/// Asks the add-ons that declare a matching meta resource, in add-on order, for the title's ordered videos.
+fn meta_videos<T>(
+    manifests: &[(T, super::addons::Manifest)],
+    kind: &str,
+    id: &str,
+    mut fetch: impl FnMut(&T, &str, &str, &str) -> Option<Value>,
+) -> Option<Vec<Value>> {
+    for (addon, manifest) in manifests {
+        if !declares_meta(manifest, kind, id) { continue; }
+        let Some(answer) = fetch(addon, "meta", kind, id) else { continue; };
+        let Some(list) = answer["meta"]["videos"].as_array() else { continue; };
+        let videos = normalise_videos(list);
+        if !videos.is_empty() { return Some(videos); }
+    }
     None
 }
 
-#[cfg(not(test))]
 fn addon_series_videos(core: &Core, id: &str) -> Option<Vec<Value>> {
     if tt_id(id) { return None; }
     static CACHE: OnceLock<VideoCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     cached_videos(cache, id, || {
-        for (addon, manifest) in core.api.addons.manifests(core) {
-            if !declares_meta(&manifest, "series", id) { continue; }
-            let Ok(answer) = core.api.addons.resource_json(core, &addon, "meta", "series", id, &[]) else { continue; };
-            let Some(list) = answer["meta"]["videos"].as_array() else { continue; };
-            let videos = normalise_videos(list);
-            if !videos.is_empty() { return Some(videos); }
-        }
-        None
+        let manifests = core.api.addons.manifests(core);
+        meta_videos(&manifests, "series", id, |addon, res, kind, id| {
+            core.api.addons.resource_json(core, addon, res, kind, id, &[]).ok()
+        })
     })
 }
 
@@ -2021,6 +2030,65 @@ mod tests {
     }
 
     #[test]
+    fn a_full_meta_resource_without_prefixes_takes_any_id_whatever_the_manifest_says() {
+        let manifest = |resources| super::super::addons::Manifest {
+            prefixes: vec!["tt".into()], name: "Meta".into(), catalogs: vec![], types: vec!["series".into()], resources,
+        };
+        let full = |types: &[&str], prefixes: &[&str]| super::super::addons::ManifestResource::Full {
+            name: "meta".into(),
+            types: types.iter().map(|s| s.to_string()).collect(),
+            prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+        };
+        let any = manifest(vec![full(&["series"], &[])]);
+        assert!(declares_meta(&any, "series", "kitsu:7442"), "a full resource without idPrefixes is not limited by the manifest's prefixes");
+        assert!(!declares_meta(&any, "movie", "kitsu:7442"));
+        let short = manifest(vec![super::super::addons::ManifestResource::Short("meta".into())]);
+        assert!(declares_meta(&short, "series", "tt7442"));
+        assert!(!declares_meta(&short, "series", "kitsu:7442"), "a short resource follows the manifest's prefixes");
+        let inherited_types = manifest(vec![full(&[], &["kitsu:"])]);
+        assert!(declares_meta(&inherited_types, "series", "kitsu:7442"), "empty resource types fall back to the manifest's");
+        assert!(!declares_meta(&inherited_types, "movie", "kitsu:7442"));
+    }
+
+    #[test]
+    fn addon_meta_is_asked_only_for_matching_manifests_and_returns_two_seasons_in_order() {
+        let manifest = |resources| super::super::addons::Manifest {
+            prefixes: vec![], name: "Meta".into(), catalogs: vec![], types: vec!["series".into()], resources,
+        };
+        let full = |name: &str, types: &[&str], prefixes: &[&str]| super::super::addons::ManifestResource::Full {
+            name: name.into(),
+            types: types.iter().map(|s| s.to_string()).collect(),
+            prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+        };
+        let manifests = vec![
+            ("movies-only", manifest(vec![full("meta", &["movie"], &[])])),
+            ("other-prefix", manifest(vec![full("meta", &["series"], &["tt"])])),
+            ("streams-only", manifest(vec![super::super::addons::ManifestResource::Short("stream".into())])),
+            ("empty-meta", manifest(vec![full("meta", &["series"], &["kitsu:"])])),
+            ("meta-addon", manifest(vec![full("meta", &["series"], &["kitsu:"])])),
+        ];
+        let mut asked: Vec<(&str, &str, &str, &str)> = Vec::new();
+        let videos = meta_videos(&manifests, "series", "kitsu:7442", |addon, res, kind, id| {
+            asked.push((*addon, res, kind, id));
+            if *addon == "empty-meta" { return None; }
+            Some(json!({ "meta": { "videos": [
+                { "id": "kitsu:7442:1:1", "season": 1, "episode": 1 }, { "id": "kitsu:7442:1:2", "season": 1, "episode": 2 },
+                { "id": "kitsu:7442:1:3", "season": 1, "episode": 3 }, { "id": "kitsu:7442:1:4", "season": 1, "episode": 4 },
+                { "id": "kitsu:7442:1:5", "season": 1, "episode": 5 }, { "id": "kitsu:7442:1:6", "season": 1, "episode": 6 },
+                { "id": "kitsu:7442:2:1", "season": 2, "episode": 1 }, { "id": "kitsu:7442:2:2", "season": 2, "episode": 2 },
+                { "id": "kitsu:7442:2:3", "season": 2, "episode": 3 }
+            ] } }))
+        }).unwrap();
+        assert_eq!(asked, vec![
+            ("empty-meta", "meta", "series", "kitsu:7442"),
+            ("meta-addon", "meta", "series", "kitsu:7442"),
+        ], "only add-ons declaring meta for series kitsu ids are asked, in add-on order");
+        let wanted: Vec<(Option<i64>, Option<i64>)> = (1..=6).map(|e| (Some(1), Some(e))).chain((1..=3).map(|e| (Some(2), Some(e)))).collect();
+        let got: Vec<_> = videos.iter().map(|v| (v["season"].as_i64(), v["episode"].as_i64())).collect();
+        assert_eq!(got, wanted, "both seasons come back in order");
+    }
+
+    #[test]
     fn a_newer_stremio_completion_clears_the_old_resume_position() {
         let target = FakeTarget::new();
         let key = "p:main|ext|movie|tt777|0:0";
@@ -2033,6 +2101,28 @@ mod tests {
         item["state"]["timeOffset"] = json!(0);
         item["state"]["duration"] = json!(7_200_000);
         item["state"]["timeWatched"] = json!(7_200_000);
+        item["state"]["lastWatched"] = json!("2026-06-01T00:00:00Z");
+        let report = run_apply(&stremio_plan(vec![item], vec![]), &target, &FakeSink::new()).unwrap();
+        assert_eq!((report.added["watched"].as_u64(), report.added["progress"].as_u64()), (Some(1), Some(1)));
+        let s = target.state.lock().unwrap();
+        let v = s.xp.get(key).unwrap();
+        assert_eq!((v["p"].as_i64(), v["d"].as_i64(), v["watched"].as_bool()), (Some(0), Some(7_200_000), Some(true)));
+        assert_eq!(v["t"].as_i64(), stamp(&json!("2026-06-01T00:00:00Z")), "the newer timestamp replaces the old one");
+    }
+
+    #[test]
+    fn a_newer_completion_without_a_duration_keeps_the_old_one() {
+        let target = FakeTarget::new();
+        let key = "p:main|ext|movie|tt777|0:0";
+        target.state.lock().unwrap().xp.insert(key.into(), json!({
+            "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": true, "watched": false,
+            "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
+        }));
+        let mut item = movie_item();
+        item["_id"] = json!("tt777");
+        item["state"]["timeOffset"] = json!(0);
+        item["state"].as_object_mut().unwrap().remove("duration");
+        item["state"]["flaggedWatched"] = json!(1);
         item["state"]["lastWatched"] = json!("2026-06-01T00:00:00Z");
         let report = run_apply(&stremio_plan(vec![item], vec![]), &target, &FakeSink::new()).unwrap();
         assert_eq!((report.added["watched"].as_u64(), report.added["progress"].as_u64()), (Some(1), Some(1)));
