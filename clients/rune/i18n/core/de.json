@@ -31,7 +31,7 @@
   "core.manage.device_gone": "Dieses Gerät ist schon weg.",
   "core.manage.unsupported": "Diese Version kann das nicht.",
   "core.manage.home_unreachable": "Der Heimserver hat nicht geantwortet. Er ist vielleicht aus oder braucht ein Update.",
-  "core.manage.tmdb_key_missing": "Füge zuerst einen TMDB-Schlüssel unter Playlists & Dienste hinzu.",
+  "core.manage.tmdb_key_missing": "Füge zuerst einen TMDB-Schlüssel unter Playlists und Dienste hinzu.",
   "core.manage.tmdb_unreachable": "TMDB hat nicht geantwortet. Versuche es gleich noch einmal.",
   "core.manage.folder_relative": "Gib den ganzen Pfad ein, ab dem Laufwerk oder dem ersten /.",
   "core.manage.starter_sites": "Die Startsites werden probiert. Was funktioniert, erscheint in ein bis zwei Minuten.",

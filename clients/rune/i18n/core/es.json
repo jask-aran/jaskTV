@@ -30,7 +30,7 @@
   "core.manage.device_revoked": "Está fuera de este PC. Los que entraron con código necesitan otro.",
   "core.manage.device_gone": "Ese dispositivo ya no está.",
   "core.manage.unsupported": "Esta versión no puede hacer eso.",
-  "core.manage.home_unreachable": "El servidor de inicio no respondió. Puede estar apagado o necesitar actualización.",
+  "core.manage.home_unreachable": "El servidor doméstico no respondió. Puede estar apagado o necesitar una actualización.",
   "core.manage.tmdb_key_missing": "Añade una clave de TMDB en Listas y servicios primero.",
   "core.manage.tmdb_unreachable": "TMDB no respondió. Inténtalo de nuevo en un momento.",
   "core.manage.folder_relative": "Escribe la ruta completa, desde la unidad o la primera /.",

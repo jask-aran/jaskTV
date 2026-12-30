@@ -87,16 +87,23 @@ fn answer(core: &Weak<Core>, mut request: Request, path: &str) -> Option<Value> 
             let sent = read.ok().and_then(|_| serde_json::from_slice::<Value>(&sent).ok());
             let (code, v) = match (sent, core.upgrade()) { (Some(v), Some(core)) => add(&core, v), _ => (400, messages::value(messages::PHONE_FORM_NOT_RECEIVED, "That didn’t arrive. Try again.")) };
             let ok = code == 200 && v["error"].is_null();
-            let said = if ok {
-                json!({ "ok": true })
-            } else {
-                let code = v["code"].as_str().unwrap_or(messages::PHONE_FORM_FAILED);
-                messages::value(code, v["error"].as_str().unwrap_or("That didn’t work. Try again."))
-            };
+            let said = if ok { json!({ "ok": true }) } else { failed(&v) };
             say(request, if ok { 200 } else { 400 }, "application/json", said.to_string());
             ok.then_some(v)
         }
         _ => { say(request, 405, "text/plain", String::new()); None }
+    }
+}
+
+/// A failed add keeps the reason core gave: its code only when it has one, and the generic code only when there are no words.
+fn failed(v: &Value) -> Value {
+    let error = v["error"].as_str().filter(|e| !e.is_empty());
+    let code = v["code"].as_str().filter(|c| !c.is_empty());
+    match (code, error) {
+        (Some(code), Some(error)) => messages::value(code, error),
+        (None, Some(error)) => json!({ "error": error }),
+        (Some(code), None) => messages::value(code, "That didn’t work. Try again."),
+        (None, None) => messages::value(messages::PHONE_FORM_FAILED, "That didn’t work. Try again."),
     }
 }
 
@@ -206,6 +213,32 @@ mod tests {
         let (code, v) = add(&core, json!({ "kind": "mdblist", "key": "  new-key  " }));
         assert_eq!((code, v["what"].as_str()), (200, Some("mdblist")));
         assert_eq!(core.link.synced(|s| s.settings.get("mdblistKey").cloned()), Some(json!("new-key")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed phone-form add hands on core's own reason: without a code when core gave none, so the reason is not replaced.
+    #[test]
+    fn a_failed_phone_form_add_keeps_its_reason_without_a_false_code() {
+        let dir = std::env::temp_dir().join(format!("jasktv-phone-reason-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Arc::new(test_core(&dir));
+        let weak = Arc::downgrade(&core);
+        let form = PhoneForm(Mutex::new(open(weak.clone(), "127.0.0.1".into())));
+        let at = form.action(&weak, "m3u").1["address"].as_str().unwrap().to_string();
+        let post = |body: Value| -> (u16, Value) {
+            match ureq::post(&at).send_string(body.to_string()) {
+                Ok(r) => (r.status(), serde_json::from_str(&r.into_string().unwrap()).unwrap()),
+                Err(ureq::Error::Status(status, r)) => (status, serde_json::from_str(&r.into_string().unwrap()).unwrap()),
+                Err(e) => panic!("POST failed: {e}"),
+            }
+        };
+        let (status, v) = post(json!({ "kind": "m3u", "url": "" }));
+        assert_eq!((status, v["error"].as_str(), v.get("code")), (400, Some("Enter the playlist address"), None));
+        let (status, v) = post(json!({ "kind": "mdblist", "key": "" }));
+        assert_eq!((status, v["error"].as_str(), v["code"].as_str()), (400, Some("Paste your MDBList key."), Some(messages::PHONE_FORM_MDBLIST_KEY)));
+        let fallback = failed(&json!({}));
+        assert_eq!((fallback["error"].as_str(), fallback["code"].as_str()), (Some("That didn’t work. Try again."), Some(messages::PHONE_FORM_FAILED)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

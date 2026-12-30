@@ -110,7 +110,11 @@ impl Fail {
         }
     }
     fn answer(&self) -> Value {
-        let mut answer = messages::value(self.code(), self.words());
+        // A limit with a time has more words than its short code can carry, so leave the code off and keep the time.
+        let mut answer = match self {
+            Fail::Limit(when, _) if !when.trim().is_empty() => json!({ "error": self.words() }),
+            _ => messages::value(self.code(), self.words()),
+        };
         answer["why"] = json!(self.why());
         answer
     }

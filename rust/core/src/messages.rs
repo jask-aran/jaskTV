@@ -142,4 +142,18 @@ mod tests {
         let unique: BTreeSet<&str> = CODES.iter().copied().collect();
         assert_eq!(unique.len(), CODES.len(), "a code is listed twice");
     }
+
+    #[test]
+    fn the_spanish_and_german_manage_messages_use_the_app_names_for_home_server_and_services() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/rune/i18n/core");
+        let entry = |locale: &str, key: &str| -> String {
+            let raw = std::fs::read_to_string(dir.join(format!("{locale}.json"))).unwrap();
+            let json: Value = serde_json::from_str(&raw).unwrap();
+            json.get(key).and_then(Value::as_str).unwrap().to_owned()
+        };
+        let es = entry("es", "core.manage.home_unreachable");
+        assert_eq!(es, "El servidor doméstico no respondió. Puede estar apagado o necesitar una actualización.");
+        let de = entry("de", "core.manage.tmdb_key_missing");
+        assert_eq!(de, "Füge zuerst einen TMDB-Schlüssel unter Playlists und Dienste hinzu.");
+    }
 }

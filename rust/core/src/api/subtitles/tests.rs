@@ -255,3 +255,16 @@ fn a_subtitle_failure_carries_its_code_beside_its_english_words() {
     let limited = Fail::Limit(String::new(), false).answer();
     assert_eq!((limited["code"].as_str(), limited["why"].as_str()), (Some(crate::messages::SUBTITLES_LIMIT_SIGN_IN), Some("limit-sign-in")));
 }
+
+#[test]
+fn a_limit_with_a_reset_time_keeps_the_time_and_sends_no_code() {
+    let (base, _) = pretend(|p| p.free = 0);
+    let dir = folder("limit-time");
+    let s = Subtitles::with(&dir, &base, "app");
+    let out = s.fetch(&on(), "a", meta(1)).unwrap_err();
+    let answer = out.answer();
+    assert_eq!(answer.get("code").and_then(Value::as_str), None, "a code without the time would lose it");
+    assert_eq!(answer["why"].as_str(), Some("limit-sign-in"));
+    assert_eq!(answer["error"].as_str(), Some("Today’s free downloads are used up. There are more in 23 hours and 57 minutes. Sign in to OpenSubtitles for more now."));
+    let _ = std::fs::remove_dir_all(dir);
+}
