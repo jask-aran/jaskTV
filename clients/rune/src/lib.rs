@@ -666,7 +666,14 @@ fn slow_offer(p: &Play, sources: Option<&(String, model::Sources)>, lines: &[ui:
 /// Shows the slow-line offer once per play while stalled, and clears it when playback moves again.
 fn slow_line_check(p: &mut Play, sources: Option<&(String, model::Sources)>, lines: &[ui::downloads::AwayLine]) -> bool {
     if p.stalled() {
-        if p.slow_seen { return false; }
+        if p.slow_seen {
+            // The line gone or no longer too slow clears the old notice without saying it again this play.
+            if p.slow_line.is_some() && slow_offer(p, sources, lines).is_none() {
+                p.slow_line = None;
+                return true;
+            }
+            return false;
+        }
         let Some(offer) = slow_offer(p, sources, lines) else { return false; };
         p.slow_seen = true;
         p.slow_line = Some(offer);
@@ -7245,12 +7252,13 @@ impl State {
         let path = self.sources_path(tmdb, p.item.show, p.item.season.zip(p.item.episode));
         if self.sources.as_ref().is_some_and(|(at, _)| *at == path) { return; }
         if self.slow_sources_asked.as_ref().is_some_and(|(at, until)| *at == path && now < *until) { return; }
-        self.slow_sources_asked = Some((path.clone(), now + 10.0));
+        let asked = path.clone();
+        self.slow_sources_asked = Some((asked.clone(), now + 10.0));
         let key = p.item.media_key.clone();
-        net::get(&self.handle, &path.clone(), move |s: &mut State, r: Result<model::Sources, String>, tx| {
+        net::get(&self.handle, &asked, move |s: &mut State, r: Result<model::Sources, String>, tx| {
             if let Ok(list) = r {
                 if s.play.as_ref().is_some_and(|p| p.item.media_key == key || p.copy.as_deref() == Some(key.as_str())) {
-                    s.sources = Some((path.clone(), list));
+                    s.sources = Some((asked, list));
                     s.slow_sources_asked = None;
                     tx.wake_after(std::time::Duration::from_millis(16));
                 }
@@ -7978,7 +7986,11 @@ haptics::answered(&r);
         // Asked for all the same, a stream the other device has only just let go of was shown as still in use there.
         let take = self.devices.taking.take().is_some_and(|key| key == item.media_key);
         #[cfg(engine)]
-        let video = previewed.unwrap_or_else(|| backend::open(play_address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+        let video = previewed.unwrap_or_else(|| {
+            #[cfg(test)]
+            if let Some(b) = TEST_BACKENDS.with(|q| q.borrow_mut().pop_front()) { return b; }
+            backend::open(play_address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO)
+        });
         #[cfg(engine)]
         {
             let play = self.make_play(item, queue, video, start, take);
@@ -10958,6 +10970,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     #[cfg(engine)]
     let others = s.live.more_to_try();
+    if s.play.is_some() { ui::downloads::watch_away(s); }
     s.ensure_slow_sources(now);
     if let Some(p) = &mut s.play {
         let previous = p.checkpoint;
@@ -15146,6 +15159,7 @@ mod tests {
         let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.account = Some(Account { account: "signed_in".into(), ..Default::default() });
         s.prefs.source_height = 720;
+        s.prefs.server_base = "http://home.invalid".into();
         s.server = ServerState::Connected(ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
         *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) =
             vec![ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(20.0), bps: Some(2_000_000.0) }];
@@ -15163,18 +15177,23 @@ mod tests {
             });
         }
         let path = s.sources_path(7, false, None);
-        s.sources = Some((path, Sources { sources: list, ..Default::default() }));
+        let sources = Sources { sources: list, ..Default::default() };
         let mut rt = rune::Runtime::new(s, ui::view, size, rune::Env::new(true, 1.0));
-        rt.update(|s, _| {
-            s.play(Playing { media_key: "movie|test|1".into(), title: "Film".into(), tmdb: Some(7), ..Default::default() }, vec![]);
-            if let Some(p) = s.play.as_mut() {
-                p.item.media_key = "own:big".into();
-                p.duration = 7200.0;
-                p.opened = true;
-                p.error = None;
-                p.offset = 0.0;
-                p.player = None;
-            }
+        rt.update(move |s, _| {
+            let item = Playing { media_key: "own:big".into(), title: "Film".into(), tmdb: Some(7), ..Default::default() };
+            #[cfg(engine)]
+            let mut play = s.make_play(item, vec![], Box::new(StillVideo { surface: rune::NativeSurface::new() }), 0.0, false);
+            #[cfg(not(engine))]
+            let mut play = { s.play(item, vec![]); s.play.take().expect("a play") };
+            s.reset_player_popovers();
+            play.item.media_key = "own:big".into();
+            play.duration = 7200.0;
+            play.opened = true;
+            play.error = None;
+            play.offset = 0.0;
+            play.player = None;
+            s.play = Some(play);
+            s.sources = Some((path, sources));
         });
         rt
     }
@@ -15189,7 +15208,6 @@ mod tests {
     /// A stalled film from home on a slow line says so once, then offers the smaller copy or saving it for later.
     #[test]
     fn a_slow_line_is_said_once_on_a_stall_and_offers_a_way_out() {
-        if cfg!(engine) { return; }
         let says = |rt: &rune::Runtime<State>, words: &str| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words)));
         let mut rt = away_stall_rt(true);
         stall_tick(&mut rt);
@@ -15209,6 +15227,8 @@ mod tests {
         // The smaller copy alone is offered and plays.
         let mut rt = away_stall_rt(true);
         stall_tick(&mut rt);
+        #[cfg(engine)]
+        crate::test_backend(Box::new(StillVideo { surface: rune::NativeSurface::new() }));
         rt.click("away-smaller");
         assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "own:small");
         assert!(rt.state.play.as_ref().unwrap().slow_line.is_none());
@@ -15223,10 +15243,30 @@ mod tests {
         crate::STALLED.set(false);
     }
 
+    /// A stall in a fresh away session asks /api/away for the line, then shows the slow-line offer once it answers.
+    #[test]
+    fn a_stall_asks_for_the_away_line_when_none_was_known() {
+        let mut rt = away_stall_rt(true);
+        rt.update(|s, _| {
+            s.dl.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        });
+        let before = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+        crate::net::test_get("/api/away", Ok(serde_json::json!({ "lines": [{ "device": "home", "straight": false, "ms": 20, "bps": 2_000_000 }] }).to_string()));
+        let mut shown = false;
+        for _ in 0..8 {
+            stall_tick(&mut rt);
+            if rt.presented("away-stall").is_some() { shown = true; break; }
+        }
+        crate::net::test_get("/__away_used__", Ok("null".into()));
+        assert!(rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst) > before, "the stall asked /api/away");
+        assert!(shown && rt.presented("away-stall").is_some(), "the line arrives and the slow-line offer appears");
+        crate::STALLED.set(false);
+    }
+
     /// A stall with no away line, or no measured rate on it, asks core for no sources; the offer could not use them.
     #[test]
     fn a_stall_without_a_measured_away_line_asks_no_sources() {
-        if cfg!(engine) { return; }
         let lines = [
             Vec::new(),
             vec![ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(20.0), bps: None }],
@@ -15255,7 +15295,7 @@ mod tests {
         fn ended(&self) -> bool { false }
         fn playing(&self) -> bool { true }
         fn time(&self) -> f64 { 0.0 }
-        fn duration(&self) -> f64 { 10.0 }
+        fn duration(&self) -> f64 { 7200.0 }
         fn speed(&self) -> f64 { 1.0 }
         fn set_playing(&self, _: bool) {}
         fn seek(&self, _: f64) {}

@@ -4564,6 +4564,7 @@ impl Api {
             if details_here(core, show, id) { details(core, show, id) } else { coming.push("details"); None }
         };
         let info = ix.info(show, id);
+        let runtime_seconds = d.as_ref().and_then(|d| d["runtime"].as_f64().filter(|m| *m > 0.0)).map(|m| m * 60.0);
         let mut card = title_card(info.as_ref(), d.as_ref(), show, id);
         let snapshot = owned_snapshot(core);
         let mine: Vec<&Owned> = snapshot
@@ -4643,14 +4644,34 @@ impl Api {
             }
             if out["continuation"].is_null() {
                 let pref = pref_value(core, false, id, None);
-                let best = own_files.iter().chain(copies.iter()).min_by_key(|f| {
-                    (
-                        !pref
-                            .as_deref()
-                            .is_some_and(|p| pref_matches(p, f["mediaKey"].as_str().unwrap_or(""))),
-                        policy.rank_row(f),
-                    )
+                // A known slow away line picks the first home copy that fits over the usual best copy.
+                let away_key = crate::away::fastest_bps().and_then(|bps| {
+                    let mut home: Vec<&Value> = own_files.iter().collect();
+                    home.sort_by_key(|f| {
+                        (
+                            !pref
+                                .as_deref()
+                                .is_some_and(|p| pref_matches(p, f["mediaKey"].as_str().unwrap_or(""))),
+                            policy.rank_row(f),
+                        )
+                    });
+                    let seconds = away_seconds(own_files.iter().chain(copies.iter()), runtime_seconds);
+                    let n = crate::away::choice(home.iter().copied(), Some(bps), seconds)?;
+                    home.get(n).and_then(|f| f["mediaKey"].as_str()).map(str::to_string)
                 });
+                let best = away_key
+                    .as_deref()
+                    .and_then(|key| own_files.iter().chain(copies.iter()).find(|f| f["mediaKey"].as_str() == Some(key)))
+                    .or_else(|| {
+                        own_files.iter().chain(copies.iter()).min_by_key(|f| {
+                            (
+                                !pref
+                                    .as_deref()
+                                    .is_some_and(|p| pref_matches(p, f["mediaKey"].as_str().unwrap_or(""))),
+                                policy.rank_row(f),
+                            )
+                        })
+                    });
                 if let Some(f) = best {
                     out["recommended"] = json!({"key": f["mediaKey"], "play": {"url": f["url"], "title": out["card"]["title"],
                         "mediaKey": f["mediaKey"], "intro": f["intro"], "credits": f["credits"]}});
@@ -4684,13 +4705,23 @@ impl Api {
                 }
             }
             drop(probes);
-            let merged = source_policy::ordered_episodes(
-                own_files
-                    .into_iter()
-                    .chain(episodes.iter().cloned())
-                    .collect(),
-                policy,
-            );
+            let combined: Vec<Value> = own_files.iter().chain(episodes.iter()).cloned().collect();
+            let mut merged = source_policy::ordered_episodes(combined, policy);
+            if let Some(bps) = crate::away::fastest_bps() {
+                let seconds = away_seconds(own_files.iter().chain(episodes.iter()), runtime_seconds);
+                for row in merged.iter_mut() {
+                    let (Some(season), Some(episode)) = (row["season"].as_i64(), row["episode"].as_i64()) else { continue };
+                    let mut home: Vec<&Value> = own_files
+                        .iter()
+                        .filter(|f| f["season"].as_i64() == Some(season) && f["episode"].as_i64() == Some(episode))
+                        .collect();
+                    home.sort_by_key(|f| policy.rank_row(f));
+                    let Some(n) = crate::away::choice(home.iter().copied(), Some(bps), seconds) else { continue };
+                    let mut fit = (*home[n]).clone();
+                    if fit["position"].is_null() && !row["position"].is_null() { fit["position"] = row["position"].clone(); }
+                    *row = fit;
+                }
+            }
             out["continuation"] = continuation(&out["card"], &merged).unwrap_or(Value::Null);
             if out["continuation"].is_null() && !merged.is_empty() {
                 out["recommended"] = episode_choice(&out["card"], &merged, 0, false);
@@ -6084,6 +6115,11 @@ fn info_card(i: &Info, show: bool, quality: i32) -> Value {
         "status": i.status, "quality": quality, "genres": i.genres, "originalLanguage": i.original_language, "nsfw": i.nsfw })
 }
 
+/// How long a title runs in seconds: a probed length first, else TMDB's minutes.
+fn away_seconds<'a>(rows: impl IntoIterator<Item = &'a Value>, runtime: Option<f64>) -> Option<f64> {
+    rows.into_iter().find_map(|r| r["probe"]["duration"].as_f64().filter(|d| *d > 0.0)).or(runtime)
+}
+
 /// A title's card: the catalogue's, else made from TMDB's details of it.
 fn title_card(info: Option<&Info>, d: Option<&Value>, show: bool, id: i64) -> Value {
     let key = format!("{}:{id}", if show { "show" } else { "movie" });
@@ -6357,7 +6393,7 @@ fn build_owned(files: &[crate::media::MediaFile], probes: &HashMap<String, Value
             let label = if show { format!("S{} E{}", g.season.unwrap_or(1), g.episode.unwrap_or(0)) } else { name.to_string() };
             json!({ "id": g.id, "label": label, "season": g.season, "episode": g.episode, "name": g.ep_title, "still": g.still, "overview": g.ep_overview,
                 "url": if server_prefix(&g.id) { format!("/api/direct?k={}", crate::search::enc(&format!("own:{}", g.id))) } else { format!("/media/{}/{}", g.id, crate::search::enc(name).replace('+', "%20")) }, "mediaKey": format!("own:{}", g.id),
-                "intro": g.intro, "credits": g.credits, "quality": owned_file_quality(g, name, probes), "sourceName": name, "added": g.added })
+                "intro": g.intro, "credits": g.credits, "quality": owned_file_quality(g, name, probes), "sourceName": name, "size": g.size, "added": g.added })
         }).collect();
         let spare = crate::media::spare(&group);
         let title = f.title.clone().unwrap_or_else(|| f.guess_title.clone());

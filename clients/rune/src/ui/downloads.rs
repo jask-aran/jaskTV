@@ -365,7 +365,9 @@ fn away_due(at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
 pub(crate) fn watch_away(s: &State) -> bool {
     if !server_away(s) {
         let mut lines = s.dl.away.lock().unwrap_or_else(|e| e.into_inner());
-        let had = !lines.is_empty() || s.dl.away_asking.swap(false, Ordering::SeqCst);
+        // Always take the ask flag first: a short-circuit on a shown line left it stuck for the next away session.
+        let asking = s.dl.away_asking.swap(false, Ordering::SeqCst);
+        let had = !lines.is_empty() || asking;
         let throttled = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if had || throttled {
             lines.clear();
@@ -400,6 +402,10 @@ fn away_came(s: &mut State, turn: u64, r: Result<Value, String>, tx: &mut Tx) {
             *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
             *s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+    }
+    let current = s.dl.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(p) = s.play.as_mut() {
+        if crate::slow_line_check(p, s.sources.as_ref(), &current) { tx.wake_after(std::time::Duration::from_millis(16)); }
     }
     tx.wake_after(std::time::Duration::from_secs(5));
 }
@@ -954,6 +960,27 @@ mod tests {
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             assert!(away_for(&rt.state, None).is_none(), "a stale answer writes nothing");
         }
+    }
+
+    /// Coming home while a line refresh is in flight clears the ask, so the next away session can ask again.
+    #[test]
+    fn a_line_refresh_in_flight_when_coming_home_does_not_block_the_next_ask() {
+        let mut rt = runtime(sample);
+        rt.update(|s, _| {
+            away_state(s, false);
+            s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(false), ..Default::default() });
+            s.dl.away_asking.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let before = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+        rt.update(|s, _| assert!(!watch_away(s)));
+        assert!(away_for(&rt.state, None).is_none(), "coming home hides the old line");
+        assert!(!rt.state.dl.away_asking.load(std::sync::atomic::Ordering::SeqCst), "the in-flight ask flag is cleared even while a line was shown");
+        assert!(rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst) > before, "the old answer is stale");
+        rt.update(|s, _| {
+            s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+            *s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        });
+        rt.update(|s, _| assert!(watch_away(s), "the next away session asks /api/away again"));
     }
 
     /// The line is asked for again after five seconds, timed by the app's clock that the browser can also read.

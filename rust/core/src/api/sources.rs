@@ -2104,6 +2104,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The title page recommends the copy that fits a slow line; a fast or unknown line keeps the first.
+    #[test]
+    fn a_slow_line_to_home_chooses_the_fitting_copy_on_the_title_page_too() {
+        let _one = AWAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("away-title");
+        let core = away_core(&dir);
+        *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
+        for key in ["own:big", "own:small"] {
+            core.api.probes.lock().unwrap().insert(key.into(), json!({ "duration": 7200.0 }));
+        }
+        let ask = |bps: Option<u64>| crate::away::with_line_for_test("test-home", bps, || {
+            let (code, v) = core.api.handle(&core, &["title", "movie", "7"], &HashMap::new(), None).unwrap();
+            assert_eq!(code, 200, "{v}");
+            v
+        });
+        let slow = ask(Some(5_000_000));
+        assert_eq!(slow["recommended"]["key"], "own:small", "the 1 GB copy fits 5 Mbit/s over two hours");
+        assert_eq!(slow["recommended"]["play"]["mediaKey"], "own:small");
+        for bps in [Some(50_000_000), None] {
+            let got = ask(bps);
+            assert_eq!(got["recommended"]["key"], "own:big", "{bps:?}");
+            assert_eq!(got["recommended"]["play"]["mediaKey"], "own:big", "{bps:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Sources with no measured away line never scores the home copies; one with a slow line still does.
     #[test]
     fn sources_with_no_away_line_does_no_slow_line_work() {

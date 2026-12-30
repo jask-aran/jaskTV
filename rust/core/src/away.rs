@@ -125,6 +125,8 @@ struct Meter {
     wrote: Duration,
     figure: Arc<Mutex<Figure>>,
     activity: Option<Arc<Activity>>,
+    /// The line this request measures, so a pruned figure is put back when a stretch is recorded.
+    device: Option<String>,
     seen: u64,
     underway: bool,
     /// A write was held, so what comes out of the source's buffer is not the line yet.
@@ -133,7 +135,11 @@ struct Meter {
 
 impl Meter {
     fn new(figure: Arc<Mutex<Figure>>, activity: Option<Arc<Activity>>) -> Self {
-        Self { bytes: 0, waited: Duration::ZERO, wrote: Duration::ZERO, figure, activity, seen: 0, underway: false, draining: false }
+        Self { bytes: 0, waited: Duration::ZERO, wrote: Duration::ZERO, figure, activity, device: None, seen: 0, underway: false, draining: false }
+    }
+
+    fn for_device(figure: Arc<Mutex<Figure>>, activity: Option<Arc<Activity>>, device: &str) -> Self {
+        Self { device: Some(device.to_string()), ..Self::new(figure, activity) }
     }
 
     fn reset(&mut self) { self.bytes = 0; self.waited = Duration::ZERO; self.wrote = Duration::ZERO; }
@@ -171,6 +177,14 @@ impl Meter {
         if self.bytes >= FEW && self.waited >= LEAST {
             // Writes are part of the stretch: without them a slow player would make the line look faster.
             self.figure.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), self.bytes, self.waited.saturating_add(self.wrote));
+            if let Some(device) = &self.device {
+                with(|s| {
+                    if s.lines.get(device).is_some_and(|l| l.conn.close_reason().is_none())
+                        && !s.rates.get(device).is_some_and(|held| Arc::ptr_eq(held, &self.figure)) {
+                        s.rates.insert(device.clone(), self.figure.clone());
+                    }
+                });
+            }
             self.reset();
         }
     }
@@ -324,18 +338,22 @@ async fn through(core: &Arc<Core>, device: &str, mut tcp: TcpStream) -> Result<(
     let line = tokio::time::timeout(WITHIN, line(core, device)).await.map_err(|_| "home doesn't answer")??;
     let (send, recv) = line.conn.open_bi().await.map_err(|e| e.to_string())?;
     let figure = with(|s| s.rates.entry(device.to_string()).or_default().clone());
-    let _ = exchange(send, recv, tcp, figure, line.activity.clone(), STALL).await;
+    let _ = exchange(send, recv, tcp, figure, line.activity.clone(), Some(device), STALL).await;
     Ok(())
 }
 
 /// Copies both ways on one opened stream, closing it when neither way moves for `limit`.
-async fn exchange<S, R>(send: S, recv: R, tcp: TcpStream, figure: Arc<Mutex<Figure>>, line: Arc<Activity>, limit: Duration) -> std::io::Result<(u64, u64)>
+async fn exchange<S, R>(send: S, recv: R, tcp: TcpStream, figure: Arc<Mutex<Figure>>, line: Arc<Activity>, device: Option<&str>, limit: Duration) -> std::io::Result<(u64, u64)>
 where S: AsyncWrite + Unpin, R: AsyncRead + Unpin {
     let activity = Arc::new(Activity::on(line));
     let (mut send, mut recv) = (send, recv);
     let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
+    let meter = match device {
+        Some(d) => Meter::for_device(figure, Some(activity.clone()), d),
+        None => Meter::new(figure, Some(activity.clone())),
+    };
     let (up, down) = (pump(&mut tcp_r, &mut send, READ, None, Some(activity.clone())),
-        pump(&mut recv, &mut tcp_w, CHUNK, Some(Meter::new(figure, Some(activity.clone()))), None));
+        pump(&mut recv, &mut tcp_w, CHUNK, Some(meter), None));
     tokio::select! {
         r = both(up, down) => r,
         _ = stalled(&activity, limit) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled")),
@@ -995,6 +1013,27 @@ mod tests {
         assert!(got > 1_500_000 && got < 4_000_000, "the 1 MiB buffer is not part of the trickle's rate: {got}");
     }
 
+    /// A live request whose stale figure was pruned puts it back when it records a new stretch.
+    #[test]
+    fn a_pruned_stale_figure_comes_back_when_its_request_records_a_stretch() {
+        with_line_for_test("home", None, || {
+            let fig = Arc::new(Mutex::new(Figure::default()));
+            let at = Instant::now();
+            fig.lock().unwrap().samples.push_back(Sample { at, bps: 1_000_000 });
+            with(|s| {
+                s.rates.insert("home".into(), fig.clone());
+                prune_rates(&mut s.rates, |d| d == "home", at + FIGURE + Duration::from_secs(1));
+            });
+            assert!(!with(|s| s.rates.contains_key("home")), "the stale figure is pruned while the line stays live");
+            let mut m = Meter::for_device(fig.clone(), None, "home");
+            m.read(0, Duration::ZERO);
+            m.read(1 << 20, Duration::from_millis(300));
+            assert!(with(|s| s.rates.get("home").is_some_and(|held| Arc::ptr_eq(held, &fig))), "the live request reattaches its figure");
+            let got = with(|s| s.rates.get_mut("home").and_then(|f| f.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now())));
+            assert!(got.is_some_and(|b| b > 20_000_000), "the new stretch is reported for the line: {got:?}");
+        });
+    }
+
     /// A live line's empty or recent figure survives pruning; a closed line's and a stale one go.
     #[test]
     fn a_live_empty_or_recent_figure_survives_pruning() {
@@ -1059,7 +1098,7 @@ mod tests {
         let drain = tokio::spawn(async move { let mut b = [0u8; 4096]; while sent.read(&mut b).await.unwrap_or(0) > 0 {} });
         // The player has asked and only listens now; its end stays open for the answer.
         let _ = player.shutdown().await;
-        let out = exchange(send, recv, client, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), limit).await;
+        let out = exchange(send, recv, client, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), None, limit).await;
         feeder.abort();
         drain.abort();
         out
@@ -1091,7 +1130,7 @@ mod tests {
             let (send, _sent) = tokio::io::duplex(64 << 10);
             let (mut feed, recv) = tokio::io::duplex(64 << 10);
             tokio::spawn(async move { let _ = feed.write_all(&vec![7u8; ALL]).await; let _ = feed.shutdown().await; });
-            let moved = tokio::spawn(exchange(send, recv, ours, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), Duration::from_millis(400)));
+            let moved = tokio::spawn(exchange(send, recv, ours, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), None, Duration::from_millis(400)));
             let _ = player.shutdown().await;
             tokio::time::sleep(Duration::from_millis(1600)).await;
             assert!(!moved.is_finished(), "a paused film is not a stalled one");
