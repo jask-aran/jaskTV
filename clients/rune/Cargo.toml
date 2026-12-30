@@ -3,7 +3,7 @@
 # workspace (examples/jasktv), sharing its patches, profile and compiled Rune: see tools/rune.sh.
 [package]
 name = "jasktv"
-version = "1.0.0-dev.1"
+version = "1.0.0"
 edition.workspace = true
 license = "GPL-3.0-or-later"
 
