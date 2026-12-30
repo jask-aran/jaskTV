@@ -11,6 +11,10 @@ mod nav_grid;
 mod notices;
 mod haptics;
 mod held;
+#[allow(dead_code)]
+mod i18n;
+#[allow(dead_code)]
+mod i18n_store;
 mod in_use;
 mod net;
 mod sound;

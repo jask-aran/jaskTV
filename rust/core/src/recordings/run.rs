@@ -1342,7 +1342,7 @@ fn wait_events(timeout: Option<Duration>) {
             let _ = cv.wait_timeout(guard, d);
         }
         None => {
-            let _ = cv.wait(guard);
+            drop(cv.wait(guard));
         }
     }
 }

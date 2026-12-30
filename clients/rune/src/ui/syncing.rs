@@ -117,7 +117,7 @@ mod tests {
     /// Who watches here, in the account menu, and one of them being named.
     #[test]
     fn the_account_menu_has_the_profiles() {
-        let of = |id: &str, name: &str, active: bool| crate::model::Profile { id: id.into(), name: name.into(), colour: 1, active, subtitles: None };
+        let of = |id: &str, name: &str, active: bool| crate::model::Profile { id: id.into(), name: name.into(), colour: 1, active, subtitles: None, language: "auto".into() };
         let mut rt = runtime(|s| { s.account_open = true; s.profiles = vec![of("main", "", false), of("ab", "Sam", true)]; });
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert!(["profile-0", "profile-1", "profile-edit-1", "profile-new", "account-page"].iter().all(|k| rt.presented(k).is_some()));
