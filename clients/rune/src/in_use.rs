@@ -222,7 +222,7 @@ impl Waiting {
 
     /// Whether it's time to look for a copy that doesn't need this playlist.
     fn look_elsewhere(&self, now: f64) -> bool {
-        let long = self.verdict == "ended" && self.left(now).is_some_and(|l| l > 60.0);
+        let long = !matches!(self.verdict.as_str(), "free" | "others") && self.left(now).is_some_and(|l| l > 60.0);
         !self.looked && !self.verdict.is_empty() && now - self.since >= if long { LOOK_SOONER } else { LOOK_ELSEWHERE }
     }
 
