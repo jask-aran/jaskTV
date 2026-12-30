@@ -255,6 +255,9 @@ pub(crate) fn type_for(s: &mut State, id: &str, tx: &mut Tx) {
 
 impl Devices {
     pub(crate) fn asked_to_type(&self) -> bool { self.typing.asked.is_some() }
+    /// The website's story types in the remote's box.
+    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+    pub(crate) fn say(&mut self, words: &str) { self.typing.draft = rune::TextEdit::new(words); }
     /// It has the keys: the list, a remote or the popup is over the page.
     pub(crate) fn covers(&self) -> bool { self.open || self.asked_to_type() }
     pub(crate) fn asked_edit(&mut self) -> &mut rune::TextEdit {

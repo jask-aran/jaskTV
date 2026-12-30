@@ -149,7 +149,7 @@ pub fn scene_take(id: String, taken: bool) {
 /// Does one thing in a scene: goes to a page (`go`), or
 /// "next:<key>" / "previous:<key>", the highlight one along inside that; "focus:<key>", the highlight there;
 /// "scroll:<points>", the page down to there; "across:<key>:<points>", a shelf along to there; "type:<text>", that in the
-/// search field, or nothing; "back"; "full", in and out of full screen.
+/// search field, or nothing; "say:<text>", that in the remote's box; "open:<page>", as a tapped notification; "back"; "full", in and out of full screen.
 #[wasm_bindgen]
 pub fn scene_do(id: String, what: String) {
     with(&id, move |s, tx| {
@@ -166,6 +166,10 @@ pub fn scene_do(id: String, what: String) {
             },
             // The app looks for it when it next wakes, as a key pressed would have woken it.
             "type" => { s.query = rune::TextEdit::new(rest); tx.wake_after(std::time::Duration::from_millis(10)); }
+            // The same in the remote's box for what another screen asks (devices/typing.rs).
+            "say" => { s.devices.say(rest); tx.wake_after(std::time::Duration::from_millis(10)); }
+            // As a tapped notification does (notices.rs): "game/<id>".
+            "open" => { s.open_notice(&format!("jasktv://open/{rest}"), tx); }
             "back" => s.back(tx),
             "full" => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); }
             _ => go(s, tx, &what),
@@ -195,6 +199,12 @@ pub fn scene_hits(id: String, key: String, x: f32, y: f32) -> js_sys::Promise {
             answered(n, &JsValue::from_bool(hit.is_some_and(|h| h.path().split('/').any(|part| part == key))));
         });
     })
+}
+
+/// The key of what a scene's highlight is on, or nothing: the page steers a TV there with the remote's own arrows.
+#[wasm_bindgen]
+pub fn scene_focus(id: String) -> js_sys::Promise {
+    asked(&id, |_, tx, n| answered(n, &tx.focused().map_or(JsValue::UNDEFINED, JsValue::from_str)))
 }
 
 fn named(s: &State, key: String) -> String {
@@ -297,6 +307,8 @@ pub fn answer(path: &str, body: &str) -> Option<serde_json::Value> {
         return Some(SCENES.with(|s| { let s = s.borrow(); let mine = s.get(me).map(|x| x.id.clone()); s.iter().enumerate().filter(|(n, x)| *n != me && !x.name.is_empty()).map(|(_, x)| {
             let kind = match x.layout { Layout::Desktop => "desktop", Layout::Tv => "tv", Layout::Phone => "phone" };
             let mut p = x.presence.clone();
+            // One person has all of them, so a film is moved without asking whether it may be stopped (in_use.rs).
+            if p.is_object() { p["mine"] = json!(true); }
             if p["remoteOn"].is_string() && p["remoteOn"].as_str() == mine.as_deref() { p["holds"] = json!(true); }
             json!({ "id": x.id, "name": x.name, "kind": kind, "near": true, "linked": true, "rtt": 4, "lastSeen": now, "presence": p })
         }).collect() }));

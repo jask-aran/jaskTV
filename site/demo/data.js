@@ -42,9 +42,12 @@ const pick = (id, name, titles, style = "posters") => shelf(id, name, titles, st
 const OPEN = ["Sprite Fright", "Sintel", "Charge", "Spring", "Cosmos Laundromat", "Agent 327: Operation Barbershop", "Big Buck Bunny", "Tears of Steel", "Coffee Run", "The Daily Dweebs", "Wing It!"];
 const FILM_LIST = ["Interstellar", "Sprite Fright", "The Godfather", "Spring", "Oppenheimer", "Charge", "Big Buck Bunny", "Dune: Part Two", "Coffee Run", "Pulp Fiction", "Cosmos Laundromat", "Wing It!", "The Dark Knight", "Sintel", "Agent 327: Operation Barbershop", "Tears of Steel", "The Daily Dweebs", "Elephants Dream", "Glass Half"];
 const SHOW_LIST = ["Violet Evergarden", "SPY x FAMILY", "Caminandes", "House", "Vinland Saga", "Attack on Titan", "Mob Psycho 100"];
+const TREND = ["Sprite Fright", "Oppenheimer", "Charge", "Dune: Part Two", "Wing It!", "Interstellar", "Agent 327: Operation Barbershop", "Pulp Fiction", "Coffee Run", "The Dark Knight"];
+const ranked = (id, name, titles) => { const s = pick(id, name, titles); s.items.forEach((c, i) => { c.rank = i + 1; }); return s; };
 const HOMES = {
   movies: { featured: cards(["Sprite Fright", "Sintel", "Charge", "Spring", "Agent 327: Operation Barbershop"]), catalogueReady: true, allTitle: "All movies", all: cards(FILM_LIST), owned: cards(["Sintel", "Pulp Fiction", "Tears of Steel"]),
-    shelves: [pick("popular", "Popular", FILM_LIST), pick("new", "Short films", OPEN, "wide"), pick("server-recent", "Recently added to your server", ["Sintel", "Pulp Fiction", "Coffee Run", "Tears of Steel", "The Dark Knight", "Elephants Dream", "Cosmos Laundromat"])] },
+    shelves: [pick("for-you-because-45745", "Because you watched Sintel", ["Spring", "Dune: Part Two", "Cosmos Laundromat", "Tears of Steel", "Interstellar", "Elephants Dream", "Charge", "Glass Half"]), ranked("trending", "Trending this week", TREND), pick("new", "New releases", ["Wing It!", "Charge", "Sprite Fright", "Coffee Run", "Spring", "Agent 327: Operation Barbershop"], "wide"),
+      pick("for-you-short", "Short enough for tonight", ["Big Buck Bunny", "Coffee Run", "The Daily Dweebs", "Wing It!", "Spring", "Agent 327: Operation Barbershop", "Glass Half", "Sprite Fright"]), pick("popular", "Popular", FILM_LIST), pick("server-recent", "Recently added to your server", ["Sintel", "Pulp Fiction", "Coffee Run", "Tears of Steel", "The Dark Knight", "Elephants Dream", "Cosmos Laundromat"])] },
   shows: { featured: cards(["Caminandes"]), catalogueReady: true, allTitle: "All shows", all: cards(SHOW_LIST), owned: cards(["Vinland Saga", "Caminandes"]),
     shelves: [pick("popular", "Popular", SHOW_LIST), pick("anime", "Anime", ["Vinland Saga", "Mob Psycho 100", "Violet Evergarden", "Attack on Titan", "SPY x FAMILY"])] },
 };
@@ -84,7 +87,7 @@ const sources = (t) => ({ torrents: "off", addons: "done", saving: [], sources: 
   ["playlist", "Living room", "1080p", 3, 2.2e9, "mp4", { video: "h264", audio: "aac", channels: 2, width: 1920, height: 1080 }],
   ["addon", "Your add-on", "4K HDR", 4, 8.4e9, "mkv", { video: "hevc", hdr: "HDR10", audio: "eac3", channels: 6, width: 3840, height: 2160 }],
 ].map(([origin, from, version, res, size, ext, probe, best], i) => ({ key: `${origin}|${i}|${t.slug}`, origin, from, version, res, resolution: probe.height, verified: true, recommended: !!best, preferred: false, size, file: `${t.title} (${t.year}).${ext}`,
-  container: ext.toUpperCase(), stream: true, server: origin === "playlist" || origin === "addon", probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
+  container: ext.toUpperCase(), stream: true, server: true, probe: { ...probe, duration: (t.runtime ?? 46) * 60, languages: ["en"], size } })) });
 
 // Live TV
 // The games are this week's real ones (games.js). Which channels show them is made up, as the channels are.
@@ -111,7 +114,8 @@ let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got
   if (!listings.length) week = null;
   // One that's over, for its numbers, and one to watch: being played, or the next to start that's on a channel.
   const over = open.find((g) => g.finished) ?? first, next = open.filter((g) => g !== over && !g.finished && g.ways.length).sort((a, b) => b.on - a.on || a.start - b.start)[0];
-  return { over, next, open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
+  const later = open.find((g) => g !== next && g !== over && !g.finished && !g.on && g.ways.length) ?? over;
+  return { over, next, later, open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
 }));
 // For the page's stories (script.js).
 let seasons, races;
@@ -138,6 +142,8 @@ async function search(what, typed) {
   // The app before 30 December asks for titles alone.
   if (!what) return titles;
   if (what === "titles") return { titles, weights: titles.map(() => 0), order, guessed: !titles.length };
+  // Two of the voices in these films, as their credits name them.
+  if (what === "people") return [[1041, "Halina Reijn", "The voice of Sintel"], [1042, "Thom Hoffman", "The voice of the shaman"]].filter(([, name]) => fits(name)).map(([id, name, role]) => ({ id, name, role, photo: null }));
   if (what !== "all") return [];
   const { on } = await GAMES(), league = (g) => on.sports.find((s) => s.key === g.sport)?.label ?? g.event.league;
   const games = on.listings.filter((g) => fits(...g.event.sides.flatMap((s) => s.names), league(g))).sort((a, b) => a.finished - b.finished || a.start - b.start).slice(0, 12)
@@ -146,6 +152,17 @@ async function search(what, typed) {
   return { titles, games, channels, order, sorting: false, guessed: !titles.length };
 }
 
+// A copy someone asked for with a Download button: it comes in on their server, at the speed of a home's internet.
+let asked = null;
+const save = async (init) => { const b = JSON.parse(init.body), t = find(b.show ? "show" : "movie", b.tmdb), from = t && sources(t).sources.find((x) => x.key === b.key); if (from) asked = { t, from, at: Date.now() }; return { queued: 1 }; };
+const downloads = () => {
+  const items = [];
+  if (asked && Date.now() - asked.at < 60000) {
+    const { t, from, at } = asked, got = Math.min(from.size, (Date.now() - at) / 1000 * 95e6);
+    items.push({ id: "d1", kind: kindOf(t), tmdb: t.tmdb, title: t.title, year: t.year, label: `${from.from} · ${from.version}`, poster: card(t).poster, state: got < from.size ? "running" : "done", size: from.size, got, speed: 95e6, added: at, updated_at: Date.now(), source_key: from.key });
+  }
+  return { to: "server", server: SERVER.name, torrents_here: false, mobile: false, places: [{ id: "here", name: "MacBook", kind: "desktop", folder: "~/Movies/jaskTV", own_folder: true, used: 0, free: 2.1e11, items: [] }, { id: "server", name: SERVER.name, kind: "desktop", folder: "D:\\Library", own_folder: true, used: 9.4e11, free: 4.1e11, items }] };
+};
 const SERVER = { core: true, name: "Living room PC", account: "signed_in", version: "1.3" };
 const find = (kind, id) => ALL.find((t) => kindOf(t) === kind && t.tmdb === Number(id));
 
@@ -170,6 +187,7 @@ async function answer(path, q) {
     case "servers": return [{ name: "Living room PC", reachable: true, public: false, library: [214, 38], lists: 1, failed: 0, matching: {} }];
     case "addons": return { addons: [{ id: "a", name: "Your add-on", host: "addon.example" }], tmdb: true };
     case "jellyfin": return { connected: true, servers: [{ key: "jf", address: "http://jellyfin.home:8096", name: "you", count: 252, refreshed: now - 20 * MIN }], count: 252 };
+    case "downloads": return downloads();
     case "saves": return { items: [], free: 4.1e11 };
     case "syncing": return { jobs: [], settling: false };
     case "watchlist": case "discovered": case "devices": return [];
@@ -210,5 +228,5 @@ window.fetch = (input, init) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.href);
   if (url.origin !== location.origin) return real(input, init);
   if (!/^\/(api|account|health|meta|admin)\b/.test(url.pathname)) return real(input, init);
-  return Promise.resolve(init?.method === "POST" ? { ok: true } : answer(url.pathname, url.searchParams)).then((body) => (body === undefined ? new Response("{}", { status: 404 }) : Response.json(body)));
+  return Promise.resolve(init?.method === "POST" ? (url.pathname === "/api/save" ? save(init) : { ok: true }) : answer(url.pathname, url.searchParams)).then((body) => (body === undefined ? new Response("{}", { status: 404 }) : Response.json(body)));
 };
