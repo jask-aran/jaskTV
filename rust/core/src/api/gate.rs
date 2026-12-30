@@ -272,7 +272,7 @@ impl State {
         let others = self.streams.iter().filter(|s| here(s) && !own(s)).count();
         let mut over = (others + theirs + 1).saturating_sub(allowed.max(1));
         self.streams.retain(|s| {
-            let ends = own(s) || (here(s) && !own(s) && over > 0);
+            let ends = here(s) && (own(s) || over > 0);
             if ends {
                 if !own(s) { over -= 1; }
                 s.stop.end();
@@ -1296,6 +1296,17 @@ mod tests {
         g.play("a", "movie|1", phone, 2, false);
         g.play("a", "movie|2", laptop, 2, false);
         assert_eq!(g.held().len(), 2, "two away devices are two players");
+    }
+
+    /// A play on one login leaves streams on other logins alone, even from the same address behind a proxy or NAT.
+    #[test]
+    fn a_play_on_one_login_leaves_the_same_players_stream_on_another() {
+        let g = quiet();
+        let first = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
+        let second = g.stream(Some("b"), "movie|2", HERE, 1, false).unwrap();
+        assert!(!first.stop.stopped() && !second.stop.stopped(), "another login is another account");
+        let again = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
+        assert!(first.stop.stopped() && !second.stop.stopped() && !again.stop.stopped(), "only that login's own is replaced");
     }
 
     /// Panes of one player keep their own streams beside each other; a seek replaces only its pane.
