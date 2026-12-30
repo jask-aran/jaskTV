@@ -491,6 +491,15 @@ impl LanPeer {
 
     /// The account's devices from the cached list and presence, without asking the account.
     pub(crate) fn devices_cached(&self) -> Value {
+        self.devices_cached_with(false)
+    }
+
+    /// The account's devices that may record, including its home servers (kind "core"), without asking the account.
+    pub(crate) fn recording_devices_cached(&self) -> Value {
+        self.devices_cached_with(true)
+    }
+
+    fn devices_cached_with(&self, recording: bool) -> Value {
         let (me, _) = self.link.mesh_identity().unzip();
         if me.is_none() {
             return json!([]);
@@ -517,8 +526,9 @@ impl LanPeer {
         let who = self.link.profile();
         for p in presence.values_mut().filter(|p| p["who"].is_object()) { p["mine"] = json!(p["who"]["id"] == who.as_str()); }
         let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
+        let usable = |kind: &str| if recording { !matches!(kind, "web" | "setup" | "unknown") } else { kind != "core" && kind != "web" };
         let mut out: Vec<Value> = self.devices.lock().unwrap().1.iter()
-            .filter(|d| { let k = d["kind"].as_str().unwrap_or(""); k != "core" && k != "web" })
+            .filter(|d| usable(d["kind"].as_str().unwrap_or("")))
             .filter(|d| d["id"].as_str() != me.as_deref())
             .map(|d| {
                 let id = d["id"].as_str().unwrap_or("");
@@ -536,16 +546,21 @@ impl LanPeer {
             if self.link.in_app() && p.is_none() {
                 continue;
             }
+            let kind = p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone"));
+            if recording && !usable(kind.as_str().unwrap_or("phone")) {
+                continue;
+            }
             out.push(
                 json!({ "id": id, "name": p.map(|p| p["name"].clone()).unwrap_or(json!("Device")),
-                "kind": p.map(|p| p["deviceKind"].clone()).unwrap_or(json!("phone")),
+                "kind": kind,
                 "platform": p.map(|p| p["platform"].clone()),
                 "near": true, "presence": p.filter(|p| fresh(p)) }),
             );
         }
         drop(devices);
         once_each(&mut out);
-        not_itself(&mut out, &self.link.name());
+        // A recording roster is by device id: a server on this same machine may share the PC's name.
+        if !recording { not_itself(&mut out, &self.link.name()); }
         let rtt = self.rtt.lock().unwrap();
         for d in &mut out {
             if let Some(ms) = d["id"].as_str().and_then(|id| rtt.get(id)) {

@@ -442,7 +442,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
         "main": fleet.main.is_empty() || fleet.main == me,
     })];
     let mut seen = BTreeSet::from([me.clone()]);
-    for d in core.lan.devices_cached().as_array().into_iter().flatten() {
+    for d in core.lan.recording_devices_cached().as_array().into_iter().flatten() {
         let id = d["id"].as_str().unwrap_or("");
         if id.is_empty() || !seen.insert(id.to_string()) { continue; }
         let kind = crate::recordings::Device::of_kind(d["kind"].as_str().unwrap_or("")).kind_name();
@@ -1337,6 +1337,26 @@ mod tests {
         assert_eq!(devices[1]["place"].as_str(), Some("Recordings folder"));
         assert_eq!(devices[1]["free"].as_u64(), Some(0));
         assert_eq!(devices[1]["main"].as_bool(), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshot_lists_a_home_server_as_a_recording_device() {
+        let dir = temp("server");
+        let shared = vec![json!(["rec", "fleet", { "main": "server-1", "order": ["server-1", "device-1"], "lowBytes": 0 }])];
+        let core = core_at(&dir, true, shared, None);
+        core.lan.test_set_devices(vec![
+            json!({ "id": "device-1", "name": "This PC", "kind": "desktop", "lastSeen": 1 }),
+            json!({ "id": "server-1", "name": "Home server", "kind": "core", "lastSeen": 2 }),
+        ]);
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        let devices = v["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1]["id"].as_str(), Some("server-1"));
+        assert_eq!(devices[1]["name"].as_str(), Some("Home server"));
+        assert_eq!(devices[1]["kind"].as_str(), Some("server"));
+        assert_eq!(devices[1]["main"].as_bool(), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
