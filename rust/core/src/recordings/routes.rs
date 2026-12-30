@@ -1557,7 +1557,7 @@ mod tests {
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
-        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let core = core_at(&dir, false, vec![], None);
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
@@ -1587,7 +1587,6 @@ mod tests {
                             if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
                                 told_more = true;
                                 let _ = tx.send(2);
-                                break;
                             }
                         }
                     }
@@ -1599,7 +1598,6 @@ mod tests {
                             if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
                                 told_more = true;
                                 let _ = tx.send(2);
-                                break;
                             }
                         }
                     }
@@ -1620,7 +1618,7 @@ mod tests {
         if old.is_empty() {
             let _ = std::fs::remove_file(&ap);
         } else {
-            let _ = std::fs::write(&ap, old);
+            let _ = crate::link::write_kept(&ap, &old);
         }
         let all = client.join().unwrap();
         let head_end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -1653,34 +1651,44 @@ mod tests {
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
-        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let core = core_at(&dir, false, vec![], None);
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
         let job2 = job_id.clone();
         let client = std::thread::spawn(move || {
             let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-999\r\nConnection: close\r\n\r\n").unwrap();
             let mut all = Vec::new();
-            c.read_to_end(&mut all).unwrap();
+            let mut buf = [0u8; 4096];
+            let mut told_head = false;
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        all.extend_from_slice(&buf[..n]);
+                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                            told_head = true;
+                            let _ = tx.send(1);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
             all
         });
-        let stop = {
-            let ap = ap.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = std::fs::write(&ap, b"[]");
-            })
-        };
         let request = server.recv().unwrap();
         file(&core, request, &job_id, &Query::new());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(1), "headers did not arrive while the job was active");
+        // End the job only after the response has started, so its marker is still there when the route looks it up.
+        crate::link::write_kept(&ap, "[]").unwrap();
         let all = client.join().unwrap();
-        let _ = stop.join();
         if old.is_empty() {
             let _ = std::fs::remove_file(&ap);
         } else {
-            let _ = std::fs::write(&ap, old);
+            let _ = crate::link::write_kept(&ap, &old);
         }
         let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let head = String::from_utf8_lossy(&all[..at]);
@@ -1728,13 +1736,13 @@ mod tests {
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
-        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let core = core_at(&dir, false, vec![], None);
         let (head, body) = ask_file(&core, &job_id, Some("bytes=-100"));
         if old.is_empty() {
             let _ = std::fs::remove_file(&ap);
         } else {
-            let _ = std::fs::write(&ap, old);
+            let _ = crate::link::write_kept(&ap, &old);
         }
         assert!(head.starts_with("HTTP/1.1 206"), "{head}");
         assert!(head.contains("Content-Range: bytes 300-399/*"), "{head}");
@@ -1756,7 +1764,7 @@ mod tests {
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
-        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let core = core_at(&dir, false, vec![], None);
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
@@ -1783,7 +1791,6 @@ mod tests {
                         if told_head && !told_more && all.windows(extra.len()).any(|w| w == extra.as_slice()) {
                             told_more = true;
                             let _ = tx.send(2);
-                            break;
                         }
                     }
                     Err(_) => {}
@@ -1803,7 +1810,7 @@ mod tests {
         if old.is_empty() {
             let _ = std::fs::remove_file(&ap);
         } else {
-            let _ = std::fs::write(&ap, old);
+            let _ = crate::link::write_kept(&ap, &old);
         }
         let all = client.join().unwrap();
         assert!(all.windows(extra.len()).any(|w| w == extra.as_slice()));
@@ -1823,7 +1830,7 @@ mod tests {
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
         let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
-        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let mut reader = Growing::open(&path, 0, &job_id).unwrap();
         let mut buf = [0u8; 256];
         assert_eq!(reader.read(&mut buf).unwrap(), 188);
@@ -1837,7 +1844,7 @@ mod tests {
         if old.is_empty() {
             let _ = std::fs::remove_file(&ap);
         } else {
-            let _ = std::fs::write(&ap, old);
+            let _ = crate::link::write_kept(&ap, &old);
         }
         let got = rx.recv_timeout(Duration::from_secs(5));
         let ended = matches!(&got, Ok(Ok(0)));
