@@ -155,7 +155,7 @@ pub struct Api {
     opened_torrents: Mutex<HashMap<String, sources::Torrent>>,
     /// Torrents that didn't open lately, by hash.
     failed_torrents: Mutex<HashMap<String, Instant>>,
-    /// Debrid links just opened, by torrent key and service, for the play that follows its probe.
+    /// Debrid links just opened, by torrent key and service with key fingerprint, for the play that follows its probe.
     torrent_links: Mutex<Vec<(String, String, String, Instant)>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
     sizes: Mutex<sources::KeptMap<u64>>,

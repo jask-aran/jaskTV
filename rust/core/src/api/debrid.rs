@@ -129,6 +129,12 @@ impl Debrid {
 
     pub(super) fn status(&self, core: &Core) -> Value { status_json(active(core).as_ref()) }
 
+    /// The active service's name and a short fingerprint of its key, so links kept for one key aren't reused for another.
+    pub(super) fn active_scope(&self, core: &Core) -> Option<(String, String)> {
+        let k = active(core)?;
+        Some((k.service.name().to_string(), super::addons::short(&k.key)))
+    }
+
     /// Verifies the key with the service first; only then replaces the account's one setting.
     pub(super) fn set(&self, core: &Core, s: Service, key: &str) -> Result<Value, String> {
         self.save(s, key, |v| core.link.put_record("st", SETTING, v))?;

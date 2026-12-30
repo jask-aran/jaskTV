@@ -1306,12 +1306,14 @@ impl Api {
         if !info_hash(&hash) {
             return self.torrent_url(core, key, host);
         }
-        let active = debrid.status(core)["active"].as_str().map(str::to_string);
+        let active = debrid.active_scope(core);
+        let service = active.as_ref().map(|(service, _)| service.as_str());
+        let scope = active.as_ref().map(|(service, scope)| format!("{service}|{scope}")).unwrap_or_default();
         {
             // The player probes a torrent with play=1, then asks where to open it: share the provider's link.
             let mut links = self.torrent_links.lock().unwrap();
             links.retain(|(_, _, _, at)| at.elapsed() < TORRENT_LINK_KEPT);
-            if let Some((_, _, url, _)) = links.iter().find(|(k, service, _, _)| k.as_str() == key && service.as_str() == active.as_deref().unwrap_or("")) {
+            if let Some((_, _, url, _)) = links.iter().find(|(k, s, _, _)| k.as_str() == key && s == &scope) {
                 return Some(url.to_string());
             }
         }
@@ -1335,7 +1337,7 @@ impl Api {
             _ => known.name.as_str(),
         };
         let r = TorrentRef { hash: &hash, magnet: &magnet, file, size: known.size };
-        let try_provider = match active.as_deref() {
+        let try_provider = match service {
             Some("realdebrid") => true,
             Some(_) => debrid.instant_map(core, std::slice::from_ref(&r)).get(&hash).is_some(),
             None => false,
@@ -1347,7 +1349,7 @@ impl Api {
                     let mut links = self.torrent_links.lock().unwrap();
                     links.retain(|(_, _, _, at)| at.elapsed() < TORRENT_LINK_KEPT);
                     if links.len() >= TORRENT_LINKS_MOST { links.remove(0); }
-                    links.push((key.to_string(), active.as_deref().unwrap_or("").to_string(), url.clone(), Instant::now()));
+                    links.push((key.to_string(), scope, url.clone(), Instant::now()));
                     return Some(url);
                 }
                 Play::Fallback(note) => remember_note(key, note),
@@ -1795,6 +1797,33 @@ mod tests {
         });
         assert_eq!(second.as_deref(), Some("https://cdn.example/again"));
         assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 1, "a failed open was kept instead of asking the service again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torrent_link_is_not_reused_after_the_debrid_key_changes() {
+        let (core, dir) = core_at("play-new-key", config("", "http://127.0.0.1:1"));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-first" }), |_| {})
+            .unwrap();
+        let key = format!("tor|movie:77|{}", "2".repeat(40));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = opens.clone();
+        let first = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/first-account".into(), headers: Vec::new() }
+        });
+        assert_eq!(first.as_deref(), Some("https://cdn.example/first-account"));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-second" }), |_| {})
+            .unwrap();
+        let seen = opens.clone();
+        let second = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/second-account".into(), headers: Vec::new() }
+        });
+        assert_eq!(second.as_deref(), Some("https://cdn.example/second-account"));
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2, "a link minted for the old key was served under the new key");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
