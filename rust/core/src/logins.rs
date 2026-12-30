@@ -1753,7 +1753,7 @@ mod tests {
         // A different pane with the same id on the same login updates its row; a different login ends and adds.
         let moved = presence(json!([pane("p1", live("Three", "p2", "1"), true)]));
         s.set("tv", "TV", with_login(players(&moved), |pl| (pl == "p2").then(|| "b".to_string())), app_row, t);
-        assert_eq!(names(&s), [], "nothing left on login a");
+        assert!(names(&s).is_empty(), "nothing left on login a");
         assert_eq!(s.rows["b"].len(), 1);
         assert_eq!(s.rows["b"][0].open.title, "Three");
         assert_eq!(s.ended["a"].len(), 2, "the old login-A row ended too");

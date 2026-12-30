@@ -384,7 +384,7 @@ pub(crate) fn away_icon(line: &AwayLine) -> &'static rune::Icon {
 }
 
 /// The line to the home server, or to `device` where it is named. Gone as soon as the server isn't away any more.
-pub(crate) fn away_for(s: &State, device: Option<&str>) -> Option<&AwayLine> {
+pub(crate) fn away_for<'a>(s: &'a State, device: Option<&str>) -> Option<&'a AwayLine> {
     if !away_possible(s) { return None; }
     match device {
         Some(d) => s.dl.away.iter().find(|l| l.device == d),
