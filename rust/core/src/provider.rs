@@ -1491,6 +1491,7 @@ impl Provider {
         let _ = std::fs::create_dir_all(&dir);
         let films = |a: &str| matches!(a, "get_vod_streams" | "get_series");
         let mut films_new = false;
+        let mut stamp_moved = false;
         for (n, &action) in due.iter().enumerate() {
             // Breath between lists on embedded Android: each fetch+index burst is
             // seconds of hashing/parsing on the UI's cores.
@@ -1566,6 +1567,7 @@ impl Provider {
                         },
                     );
                     films_new |= changed && films(action);
+                    stamp_moved |= films(action);
                 }
                 Err(e) => {
                     eprintln!(
@@ -1581,6 +1583,7 @@ impl Provider {
                             ..before
                         },
                     );
+                    stamp_moved |= films(action);
                 }
             }
             // Said once for both, so the catalogue takes them in together.
@@ -1588,6 +1591,10 @@ impl Provider {
                 films_new = false;
                 self.vod_moved();
             }
+        }
+        // A film list's stamp moved (a new copy or its retry time): wake the matcher's rest.
+        if stamp_moved {
+            self.link.wake_data();
         }
     }
 

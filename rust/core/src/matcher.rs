@@ -52,6 +52,8 @@ pub struct Matcher {
     counted: Mutex<Option<((i64, i64), MatchResults, MatchResults)>>,
     #[cfg(test)]
     deferral_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pass_checks: std::sync::atomic::AtomicUsize,
 }
 
 struct Title {
@@ -137,6 +139,8 @@ impl Matcher {
             counted: Mutex::new(None),
             #[cfg(test)]
             deferral_checks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            pass_checks: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
@@ -264,6 +268,25 @@ impl Matcher {
             || (at.key.is_none() && self.tmdb_key().is_some())
     }
 
+    /// Rests between passes: at most `most`, waking for a sign-in, a playlist write, new VOD lists, a TMDB key or
+    /// the builder role moving.
+    fn rest_until_next_pass(&self, pass: &Pass, building: bool, most: Duration) {
+        let started = Instant::now();
+        loop {
+            let seen = self.link.data_epoch();
+            #[cfg(test)]
+            self.pass_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if (!building && self.may_match.load(std::sync::atomic::Ordering::SeqCst)) || self.pass_changed(pass) {
+                return;
+            }
+            let left = most.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            self.link.wait_data_change(seen, left);
+        }
+    }
+
     /// Rests out the startup deferral, waking for a sign-in, a playlist write or new VOD lists.
     fn rest_out_deferral(&self, span: Duration) {
         let epoch = self.link.sign_in_epoch();
@@ -387,15 +410,7 @@ impl Matcher {
             // sign-in lands, the provider lists change (a copy just finished),
             // a source appears, or the TMDB key arrives — the pass above may
             // have had nothing to match with yet.
-            for _ in 0..180 {
-                std::thread::sleep(Duration::from_secs(10));
-                if !building && self.may_match.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                if self.pass_changed(&pass) {
-                    break;
-                }
-            }
+            self.rest_until_next_pass(&pass, building, Duration::from_secs(30 * 60));
         }
     }
 
@@ -1381,6 +1396,34 @@ mod tests {
         let took = at.elapsed();
         mover.join().unwrap();
         assert!(took < Duration::from_secs(2), "a sign-in took {took:?} to wake the matcher deferral");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_matcher_pass_rests_until_data_moves() {
+        let dir = std::env::temp_dir().join(format!("jasktv-matcher-pass-rest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        let m = Matcher::new(dir.join("core.db"), link.clone(), provider, false).unwrap();
+        let pass = m.pass_at();
+        m.pass_checks.store(0, std::sync::atomic::Ordering::Relaxed);
+        let at = Instant::now();
+        m.rest_until_next_pass(&pass, false, Duration::from_millis(900));
+        assert!(at.elapsed() >= Duration::from_millis(850), "the matcher pass rest ended early");
+        assert_eq!(m.pass_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet matcher pass checked again");
+        let other = link.clone();
+        let adder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            other.put_record("pl", "one", json!({ "kind": "M3U", "url": "http://made.up", "username": "u" })).unwrap();
+        });
+        let at = Instant::now();
+        m.rest_until_next_pass(&pass, false, Duration::from_secs(5));
+        let took = at.elapsed();
+        adder.join().unwrap();
+        assert!(took < Duration::from_secs(2), "a playlist took {took:?} to wake the matcher pass rest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

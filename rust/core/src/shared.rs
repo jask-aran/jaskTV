@@ -167,6 +167,7 @@ impl Shared {
                 self.matcher.followed.store(false, Ordering::Relaxed);
             }
             if building != self.matcher.may_match.swap(building, Ordering::SeqCst) {
+                self.link.wake_data();
                 eprintln!(
                     "shared: {}",
                     if building {
