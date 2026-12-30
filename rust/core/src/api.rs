@@ -1872,8 +1872,20 @@ impl Api {
             },
             ["season", id, n] => (200, season(core, id, n)),
             ["scores", imdb] => (200, scores(core, imdb)),
-            ["probe"] => match query.get("k").and_then(|k| self.probe(core, &ix, k, Ask::of(query, Duration::from_secs(4)), Player::Near(None))) {
-                Some(v) => (200, v),
+            ["probe"] => match query.get("k").map(String::as_str) {
+                Some(key) => {
+                    let ask = Ask::of(query, Duration::from_secs(4));
+                    if let Some(v) = self.probe(core, &ix, key, ask, Player::Near(None)) {
+                        (200, v)
+                    } else if matches!(ask, Ask::Play) {
+                        match crate::logins::holder_for(core, key, None) {
+                            Some(holder) => (409, json!({ "error": "in use", "holder": holder })),
+                            None => (404, json!({ "error": "can't open that" })),
+                        }
+                    } else {
+                        (404, json!({ "error": "can't open that" }))
+                    }
+                }
                 None => (404, json!({ "error": "can't open that" })),
             },
             ["sources", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
@@ -3710,6 +3722,15 @@ impl Api {
         core.provider.logins().into_iter().find(|(k, ..)| k == login).and_then(|(_, _, uids)| uids.into_iter().next())
     }
 
+    /// The probe answer: the file, or for the player about to open it a 409 naming whoever has the login.
+    fn probe_answered(found: Option<Value>, blocked: Option<Value>) -> (u16, Value) {
+        match (found, blocked) {
+            (Some(v), _) => (200, v),
+            (None, Some(holder)) => (409, json!({ "error": "in use", "holder": holder })),
+            (None, None) => (404, json!({ "error": "can't open that" })),
+        }
+    }
+
     /// GET /api/probe?k=[&play=1], answered from a thread of its own: a page asks for a dozen files at once, and a
     /// playlist's are read one at a time.
     pub fn probe_reply(&self, request: tiny_http::Request, query: &HashMap<String, String>) {
@@ -3721,11 +3742,13 @@ impl Api {
         // Most of these wait for their turn: they never use up the places films go out from.
         static ASKING: crate::library::Room = crate::library::Room::new(48);
         crate::library::in_room(&ASKING, request, move |request| {
-            let found = core.and_then(move |core| {
+            let found = core.as_ref().and_then(|core| {
                 let ix = core.api.index()?;
-                core.api.probe(&core, &ix, &key, ask, by)
+                core.api.probe(core, &ix, &key, ask, by.clone())
             });
-            let (code, body) = found.map_or_else(|| (404, json!({ "error": "can't open that" })), |v| (200, v));
+            let blocked = found.is_none() && matches!(ask, Ask::Play)
+                && core.as_ref().and_then(|core| crate::logins::holder_for(core, &key, Some(&by)));
+            let (code, body) = probe_answered(found, blocked);
             let mut reply = tiny_http::Response::from_string(body.to_string()).with_status_code(code);
             for (name, value) in [("Content-Type", "application/json; charset=utf-8"), ("Access-Control-Allow-Origin", "*")] {
                 reply = reply.with_header(tiny_http::Header::from_bytes(name, value).unwrap());
@@ -3977,7 +4000,8 @@ impl Api {
     }
 
     fn redirected_counted(&self, core: &Core, input: &str, agent: Option<&str>, login: Option<&str>) -> String {
-        self.resolved_url(input, agent, login, true, usize::MAX, |login, held| crate::logins::read_closed(core, login, held))
+        let allowed = login.map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+        self.resolved_url(input, agent, login, true, allowed, |login, held| crate::logins::read_closed(core, login, held))
     }
 
     /// Where to send a player or ffmpeg: the known redirect, or a fresh look only when the login allows another
@@ -4003,17 +4027,24 @@ impl Api {
     /// `prefix`: what core's own addresses start with for this asker (`crate::located`).
     /// `ask`: when another of our devices is on the playlist's last stream, 409 and who it is, instead (logins.rs).
     pub fn direct(&self, core: &Core, request: tiny_http::Request, key: &str, resolve_only: bool, prefix: &str, ask: bool) {
-        if let Some(holder) = ask.then(|| crate::logins::holder(core, key)).flatten() {
+        let by = player(&request);
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+        if let Some(holder) = ask.then(|| login.as_ref().and_then(|_| crate::logins::holder_for(core, key, Some(&by)))).flatten() {
             let body = json!({ "error": "in use", "holder": holder }).to_string();
             let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
             let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
             return;
         }
-        let by = player(&request);
-        let login = login_of(core, key);
-        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
-        // What core itself runs on this login ends here, before the player is told where to go.
-        let free = login.as_ref().is_none_or(|login| GATE.play(login, key, by, allowed, beside_request(&request)));
+        // Same hard admission as a core stream: another player, viewer or stream on a full login is refused, not cut
+        // off, until a person has completed an explicit takeover (`logins::stop`).
+        let Some(free) = login.as_deref().map_or(Some(true), |login| GATE.play_checked(login, key, by.clone(), allowed, beside_request(&request))) else {
+            let holder = login.as_ref().and_then(|_| crate::logins::holder_for(core, key, Some(&by)));
+            let body = json!({ "error": "in use", "holder": holder }).to_string();
+            let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+            let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
+            return;
+        };
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if self.servers.contains(core, id) {
@@ -4136,8 +4167,8 @@ impl Api {
         let login = login_of(core, key);
         let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
         // Admission before any provider connection: an occupied login is refused, not opened alongside the other.
-        let Some(playing) = GATE.stream(login.as_deref(), key, by, allowed, beside_request(&request)) else {
-            if let Some(holder) = login.as_ref().and_then(|_| crate::logins::holder(core, key)) {
+        let Some(playing) = GATE.stream(login.as_deref(), key, by.clone(), allowed, beside_request(&request)) else {
+            if let Some(holder) = login.as_ref().and_then(|_| crate::logins::holder_for(core, key, Some(&by))) {
                 let body = json!({ "error": "in use", "holder": holder }).to_string();
                 let json = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
                 let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
@@ -4858,7 +4889,7 @@ impl Api {
         let ix = self.index()?;
         let login = login_of(core, key);
         let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
-        let free = login.as_ref().is_none_or(|login| GATE.play(login, key, Player::Near(None), allowed, false));
+        let free = login.as_deref().map_or(Some(true), |login| GATE.play_checked(login, key, Player::Near(None), allowed, false))?;
         crate::skips::note_playback();
         let (url, agent) = if key.starts_with("tor|") {
             (self.play_torrent(core, key, "127.0.0.1", &self.debrid)?, None)
@@ -7625,6 +7656,14 @@ mod playback_tests {
         assert_eq!(told.len(), 1, "the one media connection that opened is accounted once");
         assert_eq!(told[0].0, "login-a");
     }
+
+    #[test]
+    fn a_blocked_play_probe_is_a_409_with_the_holder() {
+        let holder = json!({ "device": "me", "name": "A web player", "title": "Dune", "paused": false, "canStop": true });
+        let (code, v) = Api::probe_answered(None, Some(holder.clone()));
+        assert_eq!((code, &v["holder"]), (409, &holder), "the player is asked who is watching instead of a bare 404");
+        assert_eq!(Api::probe_answered(None, None).0, 404, "a genuine missing file is still 404");
+    }
 }
 
 #[cfg(test)]
@@ -7708,6 +7747,37 @@ mod position_tests {
             anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
             library: None, media: None, api: Api::new(dir.join("cache/api")),
         })
+    }
+
+    #[test]
+    fn upstream_styled_redirect_look_leaves_a_one_stream_logins_only_stream_alone() {
+        let dir = std::env::temp_dir().join(format!("jasktv-upstream-limit-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = test_core(&dir);
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let address = format!("http://{}/movie/u/p/1.mkv", provider.local_addr().unwrap());
+        let touched = std::sync::atomic::AtomicBool::new(false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok((mut c, _)) = provider.accept() {
+                        touched.store(true, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut c, &mut buf);
+                        let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\n\r\n.");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let to = core.api.redirected_counted(&core, &address, None, Some("login-a"));
+            stop.store(true, Ordering::SeqCst);
+            assert_eq!(to, address, "the real open follows the redirect itself");
+        });
+        assert!(!touched.load(Ordering::SeqCst), "no separate media GET on the one-stream login");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

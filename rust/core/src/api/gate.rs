@@ -1,10 +1,11 @@
 //! Who may hold a connection to a playlist's provider. Most accounts allow one stream at a time, so everything in
 //! core that opens one asks here first:
 //!
-//!  - A player sent to the provider ([Gate::play]) always gets it, at once: background work on the login is killed, the
-//!    same player's earlier stream too, and other players' streams only when the account allows no more.
-//!  - A core stream ([Gate::stream]) is admitted only while the login has a stream free, or the same player replaces
-//!    its own; direct players, remote viewers and streams count together, and an occupied login is refused.
+//!  - A player sent to the provider ([Gate::play], [Gate::play_checked]) is admitted only while the login has a stream
+//!    free, or the same player replaces its own: background work on the login is killed and the same player's earlier
+//!    stream ended, but another player's stream or a remote viewer is never cut off without a takeover.
+//!  - A core stream ([Gate::stream]) uses the same hard admission: direct players, remote viewers and streams count
+//!    together, and an occupied login is refused.
 //!  - Background work ([Gate::background]) gets it only while nothing plays here and the account reports no stream
 //!    open, one at a time per login, and loses it the moment something plays. Reading a file's details for a page
 //!    someone is looking at ([Kind::Look]) goes before idle fingerprinting ([Kind::Idle]).
@@ -262,34 +263,29 @@ impl State {
         self.logins.get(login).into_iter().flat_map(|l| l.play.iter()).filter(|p| p.heard.elapsed() < HEARD)
     }
 
-    /// Makes room on a login for `key` at `by`: ends the background work core runs there and that pane's own earlier
-    /// stream (all of the player's without `beside`), then the oldest others while there would be more than `allowed`.
-    fn clear(&mut self, login: &str, key: &str, by: &Player, allowed: usize, wanted: bool, beside: bool) {
+    /// Ends the background work core runs on `login` and this player's own earlier stream there for `key` (all of the
+    /// player's panes without `beside`). Another player's stream is never cut off here; admission checks that first.
+    fn clear(&mut self, login: &str, key: &str, by: &Player, _allowed: usize, _wanted: bool, beside: bool) {
         if let Some(h) = self.logins.get(login).and_then(|l| l.holder.as_ref()) {
             h.stop.end();
         }
-        let theirs = usize::from(self.elsewhere(login, by, wanted));
         let here = |s: &Running| s.login.as_deref() == Some(login);
         let own = |s: &Running| &s.by == by && (!beside || s.key == key);
-        let others = self.streams.iter().filter(|s| here(s) && !own(s)).count();
-        let mut over = (others + theirs + 1).saturating_sub(allowed.max(1));
         let mut ended = Vec::new();
         self.streams.retain(|s| {
-            let ends = here(s) && (own(s) || over > 0);
-            if ends {
-                if !own(s) { over -= 1; }
+            let mine = here(s) && own(s);
+            if mine {
                 if s.stop.ran() {
                     ended.push(s.since);
                 }
                 s.stop.end();
             }
-            !ends
+            !mine
         });
         for since in ended {
             self.note_closed(login, since);
         }
     }
-
     /// Whether another device of the account is watching on this login (any login, with None).
     fn away(&self, login: Option<&str>) -> bool {
         let fresh = |at: &Instant| at.elapsed() < AWAY;
@@ -445,19 +441,37 @@ impl Gate {
             })
     }
 
-    /// A player at `by` is being sent to `key` on `login`, whose account allows `allowed` streams: what core ran there
-    /// for others is gone when this returns, as [`State::clear`] has it. `beside`: this key is another pane of the same
-    /// player, so its other rows stay; without it the player's own rows go first, as a single player did. Each key
-    /// replaces its own. False: the login may be streaming already (this title, or a player somewhere else), so core
-    /// mustn't connect to it to see where the address leads. Ask before `note_playback`, which makes everything look
-    /// like it is playing.
+    /// [`Self::play_checked`] as the old caller sees it: false also when the login refused the player.
     pub fn play(&self, login: &str, key: &str, by: Player, allowed: usize, beside: bool) -> bool {
+        self.play_checked(login, key, by, allowed, beside).unwrap_or(false)
+    }
+
+    /// A player at `by` is being sent to `key` on `login`, whose account allows `allowed` streams. Some: the player
+    /// was admitted, and whether core may look up where its address leads (`false`: the login may be streaming
+    /// already, so don't risk another provider connection). None: the login is occupied by another player, stream or
+    /// remote viewer; a person takes it over by stopping that device first ([`Self::took_over`]). Background work on
+    /// the login yields and the same player's earlier stream is ended, but other players' streams are never cut off.
+    /// `beside`: this key is another pane of the same player, so its other rows stay; without it the player's own rows
+    /// go first, as a single player did. Each key replaces its own. Ask before `note_playback`, which makes everything
+    /// look like it is playing.
+    pub fn play_checked(&self, login: &str, key: &str, by: Player, allowed: usize, beside: bool) -> Option<bool> {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
+        if let Some(h) = state.logins.get(login).and_then(|l| l.holder.as_ref()) {
+            h.stop.end();
+        }
+        state = self.closed(login, state);
+        let here = |s: &Running| s.login.as_deref() == Some(login);
+        let own = |s: &Running| here(s) && &s.by == &by && (!beside || s.key == key);
+        let others = state.streams.iter().filter(|s| here(s) && !own(s)).count()
+            + state.at_play(login).filter(|p| &p.by != &by || (beside && p.key != key)).count()
+            + usize::from(state.away(Some(login)));
+        if others >= allowed.max(1) {
+            return None;
+        }
         state.clear(login, key, &by, allowed, wanted, beside);
-        let mut state = self.closed(login, state);
-        let elsewhere = state.elsewhere(login, &by, wanted) || state.streaming(login) || state.away(Some(login));
         let before = wanted && state.at_play(login).any(|p| p.key == key);
+        let elsewhere = state.elsewhere(login, &by, wanted) || state.streaming(login) || state.away(Some(login));
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
         // Replace this key's row and drop ones that went quiet, so panes from earlier films don't pile up.
@@ -465,7 +479,47 @@ impl Gate {
         l.play.push(Play { id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
         l.free = None;
         crate::logins::news();
-        !before && !elsewhere
+        Some(!before && !elsewhere)
+    }
+
+    /// Whether this core has a player or stream on `login` from `by` (the player of a request to it).
+    pub fn playing_at(&self, login: &str, by: &Player) -> bool {
+        let state = self.state.lock().unwrap();
+        state.logins.get(login).is_some_and(|l| l.play.iter().any(|p| &p.by == by && p.heard.elapsed() < HEARD))
+            || state.streams.iter().any(|s| s.login.as_deref() == Some(login) && &s.by == by)
+    }
+
+    /// Ages a direct row in tests, as a player that stopped reporting would.
+    #[cfg(test)]
+    pub(crate) fn age_play(&self, login: &str, key: &str, by: Duration) {
+        if let Some(p) = self.state.lock().unwrap().logins.get_mut(login).and_then(|l| l.play.iter_mut().find(|p| p.key == key)) {
+            p.heard -= by;
+        }
+    }
+
+    /// Stops this core's own player or gate stream for `key` on `login`: an explicit takeover of a server's own
+    /// player. Returns once the program (if one ran) is gone.
+    pub fn stop_playing(&self, login: &str, key: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(l) = state.logins.get_mut(login) {
+            l.play.retain(|p| p.key != key);
+        }
+        let mut ended = Vec::new();
+        state.streams.retain(|s| {
+            let ends = s.login.as_deref() == Some(login) && s.key == key;
+            if ends {
+                if s.stop.ran() {
+                    ended.push(s.since);
+                }
+                s.stop.end();
+            }
+            !ends
+        });
+        for since in ended {
+            state.note_closed(login, since);
+        }
+        crate::logins::news();
+        self.changed.notify_all();
     }
 
     /// A place for an ffmpeg that feeds a player at `by`. Its own earlier one on the login is gone when this returns (a
@@ -1090,7 +1144,9 @@ mod tests {
         drop((idle, look));
         assert!(g.background("b", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none() && g.in_use("b", true));
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
-        assert!(!g.play("b", "movie|1", HERE, 1, false), "a play goes ahead, without a look at the address first");
+        assert!(!g.play("b", "movie|1", HERE, 1, false) && g.held().is_empty(), "a busy login refuses until a takeover");
+        g.took_over("b");
+        assert!(g.play("b", "movie|1", HERE, 1, false), "after the takeover the play goes ahead");
         g.state.lock().unwrap().away.insert("a".into(), Instant::now() - AWAY);
         g.state.lock().unwrap().away.insert("b".into(), Instant::now() - AWAY);
         assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Yes).is_some());
@@ -1228,9 +1284,9 @@ mod tests {
         let g = quiet();
         let look = g.background("a", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         look.stop.spawn(&mut sleeper()).unwrap();
-        assert!(g.play("a", "movie|1", HERE, 1, true));
+        assert!(g.play("a", "movie|1", HERE, 2, true));
         assert!(look.stop.stopped(), "background work yields to a pane");
-        assert!(g.play("a", "movie|2", HERE, 1, true));
+        assert!(g.play("a", "movie|2", HERE, 2, true));
         let state = g.state.lock().unwrap();
         let keys: Vec<&str> = state.logins.get("a").unwrap().play.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, vec!["movie|1", "movie|2"], "a second pane replaces no other");
@@ -1410,5 +1466,17 @@ mod tests {
         let g = quiet();
         assert!(g.play("a", "movie|1", HERE, 2, false));
         assert!(g.stream(Some("a"), "movie|2", THERE, 2, false).is_some(), "two of two allowed: a player and ffmpeg");
+    }
+    #[test]
+    fn a_busy_login_refuses_a_direct_player_and_never_ends_the_other_stream() {
+        let g = playing();
+        let stream = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
+        stream.stop.spawn(&mut sleeper()).unwrap();
+        assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_none(), "another device's stream refuses the play");
+        assert!(!stream.stop.stopped(), "the other viewer's ffmpeg is not cut off");
+        assert!(g.held().iter().all(|h| h.key.as_deref() != Some("movie|2")), "and no row is left for the refused play");
+        g.took_over("a");
+        assert!(stream.stop.stopped() && stream.stop.child.lock().unwrap().is_none(), "the takeover stopped the gate stream");
+        assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_some(), "and then admits the new play");
     }
 }
