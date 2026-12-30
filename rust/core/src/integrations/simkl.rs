@@ -107,6 +107,16 @@ pub(crate) struct Tokens {
     pub expires_at: i64,
 }
 
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("token", &"<redacted>")
+            .field("refresh", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// What `/oauth2/device` gives a TV to show (the user code and address) and to poll with (the device code).
 #[derive(Clone, PartialEq)]
 pub(crate) struct DeviceAuth {
@@ -124,6 +134,17 @@ pub(crate) enum DevicePoll {
     SlowDown,
     Expired,
     Ready(Tokens),
+}
+
+impl std::fmt::Debug for DevicePoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DevicePoll::Pending => f.write_str("Pending"),
+            DevicePoll::SlowDown => f.write_str("SlowDown"),
+            DevicePoll::Expired => f.write_str("Expired"),
+            DevicePoll::Ready(tokens) => f.debug_tuple("Ready").field(tokens).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,9 +822,13 @@ impl Simkl {
         if !value.is_object() {
             return Err("Simkl didn't answer properly.".into());
         }
-        let missing = ["movies", "shows", "episodes"].iter().any(|k| value["not_found"][*k].as_array().is_some_and(|a| !a.is_empty()));
-        if missing {
-            return Err("Simkl didn't find one or more titles.".into());
+        // A title Simkl doesn't know is still an answer: ack it so the same batch isn't sent for ever.
+        let missing: usize = ["movies", "shows", "episodes"]
+            .iter()
+            .map(|k| value["not_found"][*k].as_array().map_or(0, Vec::len))
+            .sum();
+        if missing > 0 {
+            eprintln!("simkl: {missing} history entries not found, treated as sent");
         }
         Ok(Ack { cursor: None })
     }
@@ -887,6 +912,7 @@ pub(crate) fn scrobble(core: &Arc<Core>, profile: &str, action: ScrobbleAction, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrations::state;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
@@ -1246,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn a_push_posts_the_history_body_and_reports_a_missing_title() {
+    fn a_push_acks_a_missing_title_so_the_batch_is_not_sent_again_for_ever() {
         let missing = Arc::new(AtomicUsize::new(0));
         let flag = missing.clone();
         let (base, seen) = fake(move |method, url, _body, _headers| match (method, path(url)) {
@@ -1268,13 +1294,147 @@ mod tests {
         s.push("main", &[film.clone()]).unwrap();
         s.remove("main", &[film.clone()]).unwrap();
         missing.store(1, Ordering::SeqCst);
-        let err = s.push("main", &[film]).unwrap_err();
-        assert!(err.contains("didn't find"));
+        assert_eq!(s.push("main", &[film]).unwrap(), Ack::default());
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 3);
         let sent: Value = serde_json::from_str(&calls[0].body).unwrap();
         assert_eq!(sent, history_body(&[Play { tmdb: 238, show: false, season: None, episode: None, at_ms: 946_684_800_000 }]));
         assert_eq!(path(&calls[1].url), "/sync/history/remove");
+    }
+
+    struct SyncStore {
+        settings: StdMutex<std::collections::BTreeMap<String, Value>>,
+        positions: StdMutex<Vec<(String, Value)>>,
+    }
+
+    impl state::Store for SyncStore {
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.settings.lock().unwrap().get(key).cloned()
+        }
+
+        fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)> {
+            self.settings.lock().unwrap().iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+
+        fn put_setting(&self, key: &str, value: Value) -> Result<(), String> {
+            self.settings.lock().unwrap().insert(key.into(), value);
+            Ok(())
+        }
+
+        fn remove_setting(&self, key: &str) -> Result<(), String> {
+            self.settings.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn shared(&self, _coll: &str, _key: &str) -> Option<Value> {
+            None
+        }
+
+        fn put_shared(&self, _coll: &str, _key: &str, _value: Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn wp_for(&self, _profile: &str) -> Vec<(String, Value)> {
+            self.positions.lock().unwrap().clone()
+        }
+
+        fn put_watched(&self, _profile: &str, _plays: &[Play]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn now(&self) -> i64 {
+            1_000_000
+        }
+
+        fn device(&self) -> String {
+            "device-a".into()
+        }
+
+        fn rank(&self) -> i64 {
+            3
+        }
+
+        fn account(&self) -> bool {
+            false
+        }
+
+        fn profile_exists(&self, _profile: &str) -> bool {
+            true
+        }
+
+        fn catch_up(&self) -> bool {
+            true
+        }
+
+        fn put_unwatched(&self, _profile: &str, _plays: &[Play]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_missing_title_let_the_sync_save_sent_marks_cursor_and_process_removals() {
+        let (base, seen) = fake(|method, url, _body, _headers| match (method, path(url)) {
+            ("GET", "/sync/activities") => (200, snapshot("2026-05-14T07:12:20Z"), vec![]),
+            ("GET", "/sync/all-items") => (
+                200,
+                json!({ "movies": [{ "status": "completed", "last_watched_at": "1970-01-01T00:00:01Z", "movie": { "ids": { "tmdb": "999" } } }] }),
+                vec![],
+            ),
+            ("POST", "/sync/history") => (
+                201,
+                json!({ "added": { "movies": 1 }, "not_found": { "movies": [{ "title": "x" }], "shows": [], "episodes": [] } }),
+                vec![],
+            ),
+            ("POST", "/sync/history/remove") => (200, json!({}), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _base = Base::set(&base);
+        let link = temp_link("sync-job");
+        connect_test(&link, "main", "at", "rt", now_ms() + 7 * 86_400_000);
+        let s = Simkl::from_link(&link, "main", "client-test").unwrap();
+        let mut settings = BTreeMap::new();
+        settings.insert("simklConnection:main".to_string(), json!({ "token": "at", "refresh": "rt", "expiresAt": now_ms() + 7 * 86_400_000, "user": "sam" }));
+        settings.insert(
+            "simklState:main".to_string(),
+            json!({
+                "cursor": null,
+                "sent": {},
+                "pending": [{ "id": "movie:999", "tmdb": 999, "show": false, "season": null, "episode": null, "at_ms": 1000, "remove": true, "confirm": true }],
+                "lastError": null,
+                "lastSync": null
+            }),
+        );
+        let store = SyncStore {
+            settings: StdMutex::new(settings),
+            positions: StdMutex::new(vec![
+                ("movie|tmdb|238".into(), json!({ "p": 1, "d": 1, "t": 1000 })),
+                ("movie|tmdb|239".into(), json!({ "p": 1, "d": 1, "t": 1000 })),
+            ]),
+        };
+        state::sync_job(&store, Service::Simkl, "main", &s).unwrap();
+        let meta = store.setting("simklState:main").unwrap();
+        assert_eq!(meta["cursor"], snapshot("2026-05-14T07:12:20Z"), "the activities snapshot is saved after the push");
+        assert!(meta["lastError"].is_null());
+        let sent = store.settings_with_prefix("simklSent:main:");
+        for key in ["movie:238|1000", "movie:239|1000", "movie:999|1000", "movie:999|1000|remove"] {
+            assert!(sent.iter().any(|(k, v)| k == &format!("simklSent:main:{key}") && v == &json!(true)), "missing sent mark {key}");
+        }
+        let calls = seen.lock().unwrap();
+        let remove = calls.iter().filter(|r| path(&r.url) == "/sync/history/remove").collect::<Vec<_>>();
+        assert_eq!(remove.len(), 1, "the confirmed removal runs after the acknowledged push");
+        let body: Value = serde_json::from_str(&remove[0].body).unwrap();
+        assert_eq!(body["movies"][0]["ids"]["tmdb"], "999");
+    }
+
+    #[test]
+    fn debug_output_hides_simkl_tokens() {
+        let tokens = Tokens { token: "secret-access".into(), refresh: "secret-refresh".into(), expires_at: 42 };
+        let ready = format!("{:?}", DevicePoll::Ready(tokens.clone()));
+        assert!(ready.contains("Ready") && ready.contains("expires_at: 42"), "debug shows the shape: {ready}");
+        assert!(!ready.contains("secret-access") && !ready.contains("secret-refresh"), "tokens never appear in debug output: {ready}");
+        let plain = format!("{tokens:?}");
+        assert!(plain.contains("42") && !plain.contains("secret-access") && !plain.contains("secret-refresh"), "tokens alone are redacted: {plain}");
+        assert_eq!(format!("{:?}", DevicePoll::Pending), "Pending");
     }
 
     #[test]
@@ -1321,11 +1481,11 @@ mod tests {
             assert_eq!(calls[0].url, "/oauth2/device");
             assert!(calls[0].body.contains("scope=media%3Aread%20media%3Awrite"));
         }
-        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::Pending);
-        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::SlowDown);
-        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::Expired);
+        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::Pending);
+        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::SlowDown);
+        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::Expired);
         let ready = device_poll("client-test", "dev-secret", 1_000_000).unwrap();
-        assert!(ready == DevicePoll::Ready(Tokens { token: "at".into(), refresh: "rt".into(), expires_at: 1_000_000 + 604_800_000 }));
+        assert_eq!(ready, DevicePoll::Ready(Tokens { token: "at".into(), refresh: "rt".into(), expires_at: 1_000_000 + 604_800_000 }));
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 5);
         assert!(calls.iter().all(|c| header(c, "user-agent").is_some_and(|u| u.starts_with("jasktv/"))));
