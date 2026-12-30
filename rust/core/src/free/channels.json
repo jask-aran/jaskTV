@@ -1,5 +1,19 @@
 [
   {
+    "id": "nasa",
+    "name": "NASA live events",
+    "url": "https://plus.nasa.gov/wp-json/wp/v2/scheduled_video?per_page=20",
+    "country": "",
+    "language": "en",
+    "logo": "",
+    "group": "Space",
+    "about": "Launches, spacewalks and briefings while they happen, and the last one again in between. Courtesy of NASA.",
+    "owner": "NASA",
+    "words": "NASA content – images, audio, video [...] – generally are not subject to copyright in the United States. You may use this material for educational or informational purposes. | (from https://www.nasa.gov/nasa-brand-center/) The agency generally has no objection to the reproduction and use of materials it has made available to the public (audio transmissions and recordings; video transmissions and recording [...])",
+    "evidence": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+    "checked": "2026-12-30"
+  },
+  {
     "id": "ebs",
     "name": "EbS (Europe by Satellite)",
     "url": "https://streams.prd.commavservices.eu/live/ebs/index.m3u8",

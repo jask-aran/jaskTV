@@ -5574,7 +5574,7 @@ const FILM_QUERY: &str = "append_to_response=credits,images,release_dates,recomm
 /// TMDB's details as the title page shows them (the app's `TitleMeta`, with the same requests so the cache is shared).
 fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
     if id <= 0 || id >= MADE_UP {
-        return None;
+        return if show { None } else { crate::free::details(id) };
     }
     let o = if show {
         tmdb(core, &format!("tv/{id}"), SHOW_QUERY)?
