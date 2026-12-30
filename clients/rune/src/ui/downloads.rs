@@ -22,7 +22,7 @@ pub(crate) struct Panel {
     /// The lines home is reached over, as GET /api/away says.
     pub(crate) away: Vec<AwayLine>,
     away_asking: std::sync::atomic::AtomicBool,
-    pub(crate) away_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) away_at: std::sync::Mutex<Option<rune::time::Instant>>,
 }
 
 /// One line to home, from GET /api/away.
@@ -350,13 +350,18 @@ pub(crate) fn away_possible(s: &State) -> bool {
     }
 }
 
+/// Whether the last ask is old enough to ask again. Uses the app's clock, which the browser can read.
+fn away_due(at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
+    at.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(5))
+}
+
 /// Asks core how home is reached while a server is away and something shows the line. False: nothing was asked.
 pub(crate) fn watch_away(s: &State) -> bool {
     if !away_possible(s) { return false; }
-    let now = std::time::Instant::now();
+    let now = rune::time::Instant::now();
     {
         let mut at = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner());
-        if at.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(5)) { return false; }
+        if !away_due(*at, now) { return false; }
         if s.dl.away_asking.swap(true, Ordering::SeqCst) { return false; }
         *at = Some(now);
     }
@@ -759,7 +764,7 @@ mod tests {
         s.prefs.server_base = "http://home.invalid".into();
         s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
         s.dl.away = vec![AwayLine { device: "home".into(), straight, ms: Some(42.0), bps: Some(2_000_000.0) }];
-        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(std::time::Instant::now()); }
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
     }
 
     fn says(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
@@ -793,6 +798,19 @@ mod tests {
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         assert!(away_for(&rt.state, None).is_none(), "coming home hides the line");
         assert!(!says(&rt, "Through a relay"));
+    }
+
+    /// The line is asked for again after five seconds, timed by the app's clock that the browser can also read.
+    #[test]
+    fn the_line_is_asked_again_after_five_seconds_on_the_apps_clock() {
+        let now = rune::time::Instant::now();
+        assert!(away_due(None, now), "never asked");
+        assert!(!away_due(Some(now), now), "just asked");
+        assert!(!away_due(Some(now - std::time::Duration::from_secs(4)), now), "four seconds on");
+        assert!(away_due(Some(now - std::time::Duration::from_secs(5)), now), "five seconds on");
+        let rt = runtime(|s| away_state(s, false));
+        let at: rune::time::Instant = (*rt.state.dl.away_at.lock().unwrap()).expect("away_state stamped the line's clock");
+        assert!(!away_due(Some(at), rune::time::Instant::now()), "the stamp keeps the next drawing from asking");
     }
 
 }

@@ -250,7 +250,7 @@ mod tests {
         s.prefs.server_base = "http://home.invalid".into();
         s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
         s.dl.away = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: None }];
-        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(std::time::Instant::now()); }
+        if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
     }
 
     fn says(rt: &rune::Runtime<State>, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
