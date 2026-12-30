@@ -409,4 +409,25 @@ mod tests {
         let s = &rt.state;
         assert!(s.prefs.pin.is_empty() && s.prefs.hidden.is_empty() && s.prefs.tmdb_key.is_empty() && s.prefs.omdb_key.is_empty() && s.profiles.is_empty() && s.playlists.is_none());
     }
+
+    /// Interface size and Picture quality are this device's: no account, profile or sign-out changes them, and a choice here is
+    /// never sent.
+    #[test]
+    fn interface_size_and_picture_quality_stay_through_signing_in_profiles_and_signing_out() {
+        let mut rt = runtime(true, |s| (s.prefs.size, s.prefs.source_height) = (115, 720));
+        rt.update(|s, tx| {
+            // Signed in, to an account that another device chose for before this.
+            s.apply_enrolled(&serde_json::json!({ "desktop.uiScale": "1.5", "desktop.sourceHeight": 2160, "desktop.subtitles": 1 }));
+            assert_eq!((s.prefs.size, s.prefs.source_height, s.prefs.subtitles), (115, 720, 1), "what is shared still comes");
+            let of = |on: &str| serde_json::json!({ "profiles": [{ "id": "main", "name": "Jask", "active": on == "main" }, { "id": "sam", "name": "Sam", "active": on == "sam" }] });
+            s.take_profiles(of("main"), tx);
+            s.take_profiles(of("sam"), tx);
+            assert_eq!((s.prefs.size, s.prefs.source_height), (115, 720));
+            s.set_prefs(|p| p.size = 130, tx);
+            s.set_source_height(1080, tx);
+            assert!(s.enrolled_dirty.is_empty() && !s.enrolled_inflight, "nothing is to be sent");
+            s.forget_account();
+            assert_eq!((s.prefs.size, s.prefs.source_height), (130, 1080));
+        });
+    }
 }

@@ -3820,9 +3820,8 @@ impl State {
         });
     }
 
-    /// The personal settings this device enrols into sync, as st records ("desktop." = this kind of
-    /// device, so they never fight a phone's or TV's). PIN and hidden categories use the app's keys
-    /// and hash, so they carry across kinds; the session unlock itself never enrols.
+    /// The settings every device of the account shares, as st records ("desktop." is only what they were first called:
+    /// phones and TVs use the same). The session's unlock of what is hidden never enrols.
     fn enrolled_map(&self) -> serde_json::Map<String, serde_json::Value> {
         prefs::enrolled_map(&self.prefs)
     }
