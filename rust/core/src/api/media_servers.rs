@@ -69,7 +69,10 @@ pub(super) struct Connection {
 }
 
 #[cfg(test)]
-thread_local! { static CONNECTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static CONNECTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Clone for Connection {
     fn clone(&self) -> Self {
@@ -360,28 +363,59 @@ impl Servers {
         self.adapters.iter().flat_map(|a| connections(link, a.kind())).collect()
     }
     fn resolve(&self, link: &Link, id: &str) -> Option<(Kind, Arc<dyn ServerAdapter>, Connection, String)> {
-        let mut rows = Vec::new();
-        for adapter in &self.adapters {
-            let kind = adapter.kind();
-            for c in connections(link, kind) {
-                rows.push((prefix(kind, &c), kind, adapter.clone(), c));
+        #[cfg(test)]
+        RESOLVES.with(|c| c.set(c.get() + 1));
+        link.synced(|s| {
+            let mut best: Option<(usize, usize, Kind, &str, &str)> = None;
+            for (index, adapter) in self.adapters.iter().enumerate() {
+                let kind = adapter.kind();
+                let setting = kind.setting();
+                for (key, v) in &s.settings {
+                    if key != setting && !key.strip_prefix(setting).is_some_and(|rest| rest.starts_with(':')) {
+                        continue;
+                    }
+                    let (len, item) = if key == setting {
+                        let Some(item) = id.strip_prefix(kind.prefix()).filter(|item| valid_item(item)) else { continue };
+                        (kind.prefix().len(), item)
+                    } else {
+                        let Some(rest) = id.strip_prefix(kind.prefix()) else { continue };
+                        let mut suffix = key.as_str();
+                        while let Some(after) = suffix.strip_prefix(setting).and_then(|rest| rest.strip_prefix(':')) {
+                            suffix = after;
+                        }
+                        let Some(item) = rest
+                            .strip_prefix(suffix)
+                            .and_then(|rest| rest.strip_prefix('-'))
+                            .filter(|item| valid_item(item))
+                        else {
+                            continue;
+                        };
+                        (kind.prefix().len() + suffix.len() + 1, item)
+                    };
+                    if best.as_ref().is_some_and(|b| len <= b.0) {
+                        continue;
+                    }
+                    if connection_fields(kind, key, v).is_none() {
+                        continue;
+                    }
+                    best = Some((len, index, kind, key.as_str(), item));
+                }
             }
-        }
-        // Longest prefix first so a keyed `jf-<id>-` connection wins over the default `jf-`.
-        rows.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (p, kind, adapter, c) in rows {
-            if let Some(item) = id.strip_prefix(p.as_str()).filter(|item| valid_item(item)) {
-                return Some((kind, adapter, c, item.to_string()));
-            }
-        }
-        None
+            let (_, index, kind, key, item) = best?;
+            let (key, base, token, user, name) = connection_fields(kind, key, s.settings.get(key)?)?;
+            let adapter = self.adapters[index].clone();
+            Some((kind, adapter, Connection {
+                key: key.to_string(),
+                base: base.to_string(),
+                token: token.to_string(),
+                user: user.to_string(),
+                name: name.to_string(),
+            }, item.to_string()))
+        })
     }
-    fn visible(&self, link: &Link, id: &str) -> bool {
-        let Some((_, _, c, _)) = self.resolve(link, id) else {
-            return false;
-        };
+    fn visible_with(&self, c: &Connection, id: &str) -> bool {
         self.catalog.read().unwrap().get(&c.key).is_some_and(|d| {
-            d.connection.as_ref() == Some(&c) && d.files.iter().any(|f| f.id == id)
+            d.connection.as_ref() == Some(c) && d.files.iter().any(|f| f.id == id)
         })
     }
     fn resolve_or_404(&self, link: &Link, request: tiny_http::Request, id: &str) -> Option<(tiny_http::Request, Arc<dyn ServerAdapter>, Connection, String)> {
@@ -389,7 +423,7 @@ impl Servers {
             let _ = request.respond(tiny_http::Response::empty(404));
             return None;
         };
-        if !self.visible(link, id) {
+        if !self.visible_with(&c, id) {
             let _ = request.respond(tiny_http::Response::empty(404));
             return None;
         }
@@ -589,13 +623,20 @@ impl Servers {
         self.resolve(&core.link, id).is_some()
     }
     pub(super) fn contains(&self, core: &Core, id: &str) -> bool {
-        self.visible(&core.link, id)
+        self.contains_in(&core.link, id)
+    }
+    fn contains_in(&self, link: &Link, id: &str) -> bool {
+        let Some((_, _, c, _)) = self.resolve(link, id) else {
+            return false;
+        };
+        self.visible_with(&c, id)
     }
     pub(super) fn base(&self, core: &Core, id: &str) -> Option<String> {
-        if !self.contains(core, id) {
-            return None;
-        }
-        self.resolve(&core.link, id).map(|(_, _, c, _)| c.base)
+        self.base_in(&core.link, id)
+    }
+    fn base_in(&self, link: &Link, id: &str) -> Option<String> {
+        let (_, _, c, _) = self.resolve(link, id)?;
+        self.visible_with(&c, id).then_some(c.base)
     }
     /// Catalog file revision for derived-snapshot caching: bumped only when the files visible to
     /// the current connections change (positions/errors/refreshed timestamps don't), mixed with a
@@ -1352,6 +1393,43 @@ mod tests {
             let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
             assert_eq!((kind, got.key.as_str(), item.as_str()), (*a, c.key.as_str(), "same123"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolving_an_id_copies_only_the_winning_connection() {
+        let (servers, link, dir) = all_servers("resolve-copies");
+        let id = format!("{}item123", Kind::Jellyfin.prefix());
+        CONNECTION_CLONES.with(|c| c.set(0));
+        let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
+        assert_eq!((kind, got.key.as_str(), item.as_str()), (Kind::Jellyfin, Kind::Jellyfin.setting(), "item123"));
+        assert_eq!(CONNECTION_CLONES.with(|c| c.get()), 0, "resolve copied every configured connection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contains_and_base_resolve_an_id_once() {
+        let (servers, link, dir) = all_servers("resolve-once");
+        let c = connections(&link, Kind::Jellyfin).into_iter().find(|c| c.key == Kind::Jellyfin.setting()).unwrap();
+        let id = format!("{}listed", prefix(Kind::Jellyfin, &c));
+        {
+            let mut catalog = servers.catalog.write().unwrap();
+            servers.install_catalog_locked(
+                &mut catalog,
+                &c,
+                Catalog {
+                    connection: Some(c.clone()),
+                    files: vec![MediaFile { id: id.clone(), ..Default::default() }],
+                    ..Default::default()
+                },
+            );
+        }
+        RESOLVES.with(|n| n.set(0));
+        assert!(servers.contains_in(&link, &id));
+        assert_eq!(RESOLVES.with(|n| n.get()), 1, "contains resolved the same id twice");
+        RESOLVES.with(|n| n.set(0));
+        assert_eq!(servers.base_in(&link, &id).as_deref(), Some(c.base.as_str()));
+        assert_eq!(RESOLVES.with(|n| n.get()), 1, "base resolved the same id twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
