@@ -1861,6 +1861,35 @@ struct ImageSlot {
     token: u64,
 }
 
+/// One pass over the slots: a slot whose Rune decode failed keeps a poisoned handle (it would
+/// otherwise sit as a permanent placeholder, since the slot never looks empty again), so evict
+/// that cache entry by handle id, drop the handle, and schedule the retry on this slot's
+/// existing path with a capped backoff (`decode_retry_delay`); then collect due retries with
+/// their stored priority and the earliest not-yet-due deadline. The retry counter advances when
+/// the retry actually re-requests (`request_prio`), so the backoff grows per failure cycle and
+/// stays bounded.
+#[cfg(not(target_arch = "wasm32"))]
+fn retry_sweep<'a>(
+    slots: impl Iterator<Item = (&'a String, &'a mut ImageSlot)>,
+    cache: Option<&ImageCache>,
+    decode_retry_slots: &mut HashMap<String, u64>,
+    now: rune::time::Instant,
+) -> (Vec<(String, net::ImagePriority)>, Option<rune::time::Instant>) {
+    let mut due = Vec::new();
+    let mut earliest: Option<rune::time::Instant> = None;
+    for (url, slot) in slots {
+        if slot.image.as_ref().is_some_and(|image| image.error().is_some()) {
+            if let (Some(image), Some(cache)) = (slot.image.take(), cache) { cache.evict(image.id()); }
+            slot.retry_at = Some(now + decode_retry_delay(slot.retries));
+            decode_retry_slots.insert(url.clone(), slot.token);
+        }
+        let Some(at) = slot.retry_at.filter(|_| slot.image.is_none()) else { continue };
+        if now >= at { due.push((url.clone(), slot.priority)); }
+        else { earliest = Some(earliest.map_or(at, |e| e.min(at))); }
+    }
+    (due, earliest)
+}
+
 impl Images {
     fn blank() -> Self {
         Images {
@@ -2699,41 +2728,13 @@ impl Images {
     #[cfg(not(target_arch = "wasm32"))]
     fn retry_due(&self, handle: &AppHandle<State>) -> Option<std::time::Duration> {
         let now = rune::time::Instant::now();
-        // Decode-failure sweep: a slot whose Rune decode failed keeps a poisoned
-        // handle (it would otherwise sit as a permanent placeholder, since the
-        // slot never looks empty again). Evict that cache entry by handle id so
-        // the retry re-decodes fresh bytes, drop the handle, and schedule the
-        // retry on this slot's existing path with a capped backoff
-        // (`decode_retry_delay`); the retry counter advances when the retry
-        // actually re-requests (in `request_prio`), so the backoff grows per
-        // failure cycle and stays bounded.
-        {
+        // Decode-failure sweep and due-retry scan share one pass over the slots (see `retry_sweep`).
+        let (due, mut earliest) = {
             let mut slots = self.slots.borrow_mut();
-            for (url, slot) in slots.iter_mut() {
-                if slot.image.as_ref().is_some_and(|image| image.error().is_some()) {
-                    if let (Some(image), Some(cache)) = (slot.image.take(), self.cache.as_ref()) {
-                        cache.evict(image.id());
-                    }
-                    slot.retry_at = Some(now + decode_retry_delay(slot.retries));
-                    self.decode_retry_slots.borrow_mut().insert(url.clone(), slot.token);
-                }
-            }
-        }
-        // One scan collects the due slots (with their stored priority) and the earliest
-        // not-yet-due deadline. Issuing a retry can set a fresh deadline on that slot
-        // (queue full again), earlier than the scanned minimum, so each retried slot's
-        // new deadline is folded in as it is issued — still no second full scan.
-        let (due, mut earliest): (Vec<(String, net::ImagePriority)>, Option<rune::time::Instant>) = {
-            let slots = self.slots.borrow();
-            let mut due = Vec::new();
-            let mut earliest: Option<rune::time::Instant> = None;
-            for (url, slot) in slots.iter() {
-                let Some(at) = slot.retry_at.filter(|_| slot.image.is_none()) else { continue };
-                if now >= at { due.push((url.clone(), slot.priority)); }
-                else { earliest = Some(earliest.map_or(at, |e| e.min(at))); }
-            }
-            (due, earliest)
+            let mut decode_retry = self.decode_retry_slots.borrow_mut();
+            retry_sweep(slots.iter_mut(), self.cache.as_ref(), &mut decode_retry, now)
         };
+        // A fresh deadline set while issuing retries (queue full again) may beat the scanned one.
         for (url, priority) in due {
             self.request_prio(handle, &url, priority);
             let slots = self.slots.borrow();
@@ -12006,6 +12007,35 @@ mod tests {
         assert_eq!(pick(None, Some(&last_good), &bad2), Some(9));
         assert_eq!(pick(Some(&bad2), Some(&last_good), &bad2), Some(9));
         assert_eq!(pick(None, None, &ok2), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retry_sweep_visits_each_slot_once_and_finds_decode_and_due_retries() {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let bad = cache.load_keyed([9; 32], std::sync::Arc::<[u8]>::from(vec![255u8, 254, 253]));
+        assert!(bad.wait().is_err() && bad.error().is_some());
+        let now = rune::time::Instant::now();
+        let slot = |image: Option<Image>, retry_at: Option<rune::time::Instant>, token: u64| ImageSlot {
+            image, prev: None, used: 0, generation: 0, epoch: 0, retry_at, retries: 1,
+            priority: net::ImagePriority::Nearby, token,
+        };
+        let mut slots: HashMap<String, ImageSlot> = HashMap::new();
+        slots.insert("bad".into(), slot(Some(bad), None, 11));
+        slots.insert("due".into(), slot(None, Some(now - std::time::Duration::from_millis(1)), 22));
+        slots.insert("later".into(), slot(None, Some(now + std::time::Duration::from_secs(30)), 33));
+        let visited = std::cell::Cell::new(0usize);
+        let mut decode_retry = HashMap::new();
+        let (due, earliest) = retry_sweep(
+            slots.iter_mut().inspect(|_| visited.set(visited.get() + 1)),
+            Some(&cache), &mut decode_retry, now,
+        );
+        assert_eq!(visited.get(), 3, "one visit per slot, not a second pass");
+        assert_eq!(due, [("due".to_string(), net::ImagePriority::Nearby)]);
+        assert_eq!(decode_retry.get("bad"), Some(&11));
+        assert!(slots["bad"].image.is_none());
+        assert_eq!(slots["bad"].retry_at, Some(now + decode_retry_delay(1)));
+        assert_eq!(earliest, slots["bad"].retry_at, "the earlier of the decode retry and the later deadline");
     }
 
     #[test]
