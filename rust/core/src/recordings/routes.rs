@@ -1205,7 +1205,7 @@ mod tests {
     const ACCOUNT: &str = "https://account.example.invalid";
 
     fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jasktv-rec-routes-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("jasktv-rec-routes-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1552,7 +1552,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188 * 2]).unwrap();
-        let job_id = format!("grow-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let job_id = format!("grow-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let ap = active_path();
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
@@ -1648,7 +1648,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188]).unwrap();
-        let job_id = format!("growf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let job_id = format!("growf-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let ap = active_path();
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
@@ -1723,7 +1723,7 @@ mod tests {
         let path = folder.join("grow.ts");
         let data: Vec<u8> = (0..400u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
-        let job_id = format!("grow-suffix-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let job_id = format!("grow-suffix-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let ap = active_path();
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
@@ -1751,7 +1751,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, Vec::<u8>::new()).unwrap();
-        let job_id = format!("grow-empty-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let job_id = format!("grow-empty-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let ap = active_path();
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
@@ -1818,7 +1818,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("grow.ts");
         std::fs::write(&path, vec![0x47u8; 188]).unwrap();
-        let job_id = format!("grow-reader-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let job_id = format!("grow-reader-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let ap = active_path();
         let _ = std::fs::create_dir_all(ap.parent().unwrap());
         let old = std::fs::read_to_string(&ap).unwrap_or_default();
