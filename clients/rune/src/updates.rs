@@ -213,6 +213,8 @@ mod native {
 pub static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 impl State {
+    pub(crate) fn dev_channel(&self) -> bool { self.prefs.dev_channel.unwrap_or(HERE.contains("-dev.")) }
+
     /// Looks when it's time to. Nothing is fetched by itself.
     pub(crate) fn poll_updates(&mut self, now: f64) {
         if !Updates::offered() || cfg!(test) { return; }
@@ -234,13 +236,13 @@ impl State {
         if asked { self.updates.step = Step::Asking; }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (handle, dev) = (self.handle.clone(), self.prefs.dev_channel);
+            let (handle, dev) = (self.handle.clone(), self.dev_channel());
             std::thread::spawn(move || {
                 let r = native::ask(dev);
                 if let Err(e) = &r { eprintln!("jasktv: updates: {e}"); }
                 handle.update(move |s: &mut State, tx| {
                     // The channel changed meanwhile, and was asked about by itself.
-                    if s.prefs.dev_channel != dev || matches!(s.updates.step, Step::Getting(..) | Step::Placing(_)) { return; }
+                    if s.dev_channel() != dev || matches!(s.updates.step, Step::Getting(..) | Step::Placing(_)) { return; }
                     s.updates.step = match r { Ok(Some(n)) => Step::Found(n), Ok(None) => Step::Newest, Err(_) if asked => Step::NoAnswer, Err(_) => return };
                     tx.animated();
                 });
@@ -249,8 +251,8 @@ impl State {
     }
 
     pub(crate) fn set_dev_channel(&mut self, dev: bool) {
-        if self.prefs.dev_channel == dev { return; }
-        self.prefs.dev_channel = dev;
+        if self.dev_channel() == dev { return; }
+        self.prefs.dev_channel = Some(dev);
         self.save_prefs_checked();
         self.look_for_update(true);
     }

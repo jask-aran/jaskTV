@@ -673,8 +673,8 @@ fn about(s: &State) -> Vec<El> {
     let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else { "The browser’s" };
     let mut rows = vec![if crate::updates::Updates::offered() { version(s) } else { setting("zedTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()) }];
     if crate::updates::Updates::offered() {
-        rows.push(setting_choice("Updates", Some(if s.prefs.dev_channel { "Dev has what’s new first, and more goes wrong in it" } else { "Release has the versions that are ready" }),
-            segmented("update-channel", &["Release", "Dev"], s.prefs.dev_channel as usize, |s, i, _| s.set_dev_channel(i == 1))));
+        rows.push(setting_choice("Updates", Some(if s.dev_channel() { "Dev has what’s new first, and more goes wrong in it" } else { "Release has the versions that are ready" }),
+            segmented("update-channel", &["Release", "Dev"], s.dev_channel() as usize, |s, i, _| s.set_dev_channel(i == 1))));
     }
     rows.push(setting("Player", Some(player), el()));
     if desktop_layout() {

@@ -101,8 +101,8 @@ pub struct Prefs {
     /// Windows: closing the window leaves zedTV running by the clock, and it starts with Windows (tray.rs).
     pub stay: bool,
     pub with_windows: bool,
-    /// Newer versions come from the Dev channel too (updates.rs).
-    pub dev_channel: bool,
+    /// Newer versions come from the Dev channel too (updates.rs). Until somebody says, a dev version follows it.
+    pub dev_channel: Option<bool>,
     /// A computer: the account's TV and phone use this one as their server.
     pub share: bool,
     /// The account had Premium when it last said, so its mark shows from the start and with no network.
@@ -553,7 +553,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: false, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
 }
 
 #[cfg(test)]

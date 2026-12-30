@@ -2,7 +2,7 @@
 # Gives zedTV to everyone: sets the version, commits, tags and pushes main. GitHub then builds the four apps and gives them out
 # (.github/workflows/release.yml), and the installed ones find it (clients/rune/src/updates.rs).
 #   tools/release.sh 1.1.0         the Release channel, and the website's downloads
-#   tools/release.sh 1.1.0-dev.1   the Dev channel only
+#   tools/release.sh 1.1.0-dev.1   the Dev channel only (and the website, while there is no full release)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 v=${1:-}

@@ -83,5 +83,8 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
         run: |
           cd give; sha256sum zedTV-* | tee SHA256SUMS
-          case "$GITHUB_REF_NAME" in *-dev.*) channel=(--prerelease --latest=false) ;; *) channel=(--latest) ;; esac
+          # The website's downloads are the newest full release. While there's none, that's the newest dev one, which GitHub only
+          # takes for the newest where it isn't marked as before a release; the apps go by the name (updates.rs).
+          full=$(gh release list --limit 100 --json tagName -q '[.[].tagName | select(test("-dev") | not)] | length')
+          case "$GITHUB_REF_NAME" in *-dev.*) if [ "$full" = 0 ]; then channel=(--latest); else channel=(--prerelease --latest=false); fi ;; *) channel=(--latest) ;; esac
           gh release create "$GITHUB_REF_NAME" "${channel[@]}" --verify-tag --title "zedTV ${GITHUB_REF_NAME#v}" --generate-notes ./*
