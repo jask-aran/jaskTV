@@ -797,29 +797,49 @@ mod tests {
     /// The 5 s poll while playing often brings the same snapshot; comparing it must not copy every list on the UI thread.
     #[test]
     fn an_unchanged_snapshot_on_the_poll_path_copies_no_rows() {
+        let parse = |v: &Value| -> Snapshot { serde_json::from_value(v.clone()).unwrap() };
         let mut rec = Recordings::default();
-        rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        let mut v = snap_json();
+        rec.came(parse(&v), 1.0);
         FLEET_CLONES.with(|c| c.set(0));
         ROW_CLONES.with(|c| c.set(0));
-        rec.came(serde_json::from_value(snap_json()).unwrap(), 2.0);
+        assert!(!rec.came(parse(&v), 2.0), "an unchanged snapshot changes nothing");
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "an unchanged snapshot copied its rows");
         assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "an unchanged snapshot copied its row lists");
-        let mut changed = snap_json();
-        changed["upcoming"][0]["title"] = serde_json::json!("Blue Planet II");
-        rec.came(serde_json::from_value(changed).unwrap(), 3.0);
+        // Each change below differs from what rec holds in one field only, so dropping that field's comparison fails.
+        v["upcoming"][0]["title"] = serde_json::json!("Blue Planet II");
+        assert!(rec.came(parse(&v), 3.0), "an upcoming change is missed");
         assert_eq!(rec.upcoming[0].title, "Blue Planet II");
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
         assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
-        let mut changed = snap_json();
-        changed["done"][0]["state"] = serde_json::json!("whole");
-        rec.came(serde_json::from_value(changed).unwrap(), 4.0);
+        v["done"][0]["state"] = serde_json::json!("whole");
+        assert!(rec.came(parse(&v), 4.0), "a done change is missed");
+        assert_eq!(rec.done[0].state, "whole");
+        assert_eq!(rec.upcoming[0].title, "Blue Planet II");
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
+        v["fleet"]["lowBytes"] = serde_json::json!(9000);
+        assert!(rec.came(parse(&v), 5.0), "a fleet change is missed");
+        assert_eq!(rec.fleet.low_bytes, 9000);
         assert_eq!(rec.done[0].state, "whole");
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
         assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
-        let mut changed = snap_json();
-        changed["fleet"]["lowBytes"] = serde_json::json!(9000);
-        rec.came(serde_json::from_value(changed).unwrap(), 5.0);
+        v["now"][0]["percent"] = serde_json::json!(55);
+        assert!(rec.came(parse(&v), 6.0), "a now change is missed");
+        assert_eq!(rec.now[0].percent, 55);
         assert_eq!(rec.fleet.low_bytes, 9000);
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
+        v["devices"][0]["name"] = serde_json::json!("PC 2");
+        assert!(rec.came(parse(&v), 7.0), "a devices change is missed");
+        assert_eq!(rec.devices[0].name, "PC 2");
+        assert_eq!(rec.now[0].percent, 55);
+        assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
+        assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
+        v["server"] = serde_json::json!(false);
+        assert!(rec.came(parse(&v), 8.0), "a server change is missed");
+        assert!(!rec.server);
+        assert_eq!(rec.devices[0].name, "PC 2");
         assert_eq!(FLEET_CLONES.with(|c| c.get()), 0, "a changed snapshot is moved, not copied");
         assert_eq!(ROW_CLONES.with(|c| c.get()), 0, "a changed snapshot moved its row lists");
     }
