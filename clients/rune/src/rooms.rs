@@ -38,6 +38,24 @@ pub(crate) fn media_builds() -> usize { MEDIA_BUILDS.with(|c| c.get()) }
 #[cfg(test)]
 pub(crate) fn clear_media_builds() { MEDIA_BUILDS.with(|c| c.set(0)); }
 
+#[cfg(test)]
+thread_local! {
+    static TOAST_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REACTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn toast_clones() -> usize { TOAST_CLONES.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn reaction_clones() -> usize { REACTION_CLONES.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_room_clones() {
+    TOAST_CLONES.with(|c| c.set(0));
+    REACTION_CLONES.with(|c| c.set(0));
+}
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Snapshot {
@@ -146,13 +164,31 @@ pub(crate) struct Line {
     pub at: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Reaction {
     pub from: String,
     pub name: String,
     pub what: String,
     pub at: i64,
+}
+impl Clone for Reaction {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        REACTION_CLONES.with(|c| c.set(c.get() + 1));
+        Reaction { from: self.from.clone(), name: self.name.clone(), what: self.what.clone(), at: self.at }
+    }
+}
+
+/// A short line shown over the player, and when it goes.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Toast { pub text: String, pub until: f64 }
+impl Clone for Toast {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        TOAST_CLONES.with(|c| c.set(c.get() + 1));
+        Toast { text: self.text.clone(), until: self.until }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -233,7 +269,7 @@ pub(crate) struct Ui {
     /// A guest's own play/pause or seek is with the host: the playback sequence and refusal then, so an old
     /// timeline does not undo it before the host answers.
     pub guest_hold: Option<(u64, Option<String>)>,
-    pub toast: Option<(String, f64)>,
+    pub toast: Option<Toast>,
     pub reaction_at: Option<f64>,
     pub reaction: Option<Reaction>,
     /// The last `has` sent for the current title, so the room is told once.
@@ -326,7 +362,7 @@ pub(crate) fn copied(s: &State) -> bool {
 
 pub(crate) fn toast(s: &State) -> Option<String> {
     let now = s.clock;
-    ui(|u| u.toast.as_ref().filter(|(_, until)| *until > now).map(|(text, _)| text.clone()))
+    ui(|u| u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.clone()))
 }
 
 pub(crate) fn reaction(s: &State) -> Option<Reaction> {
@@ -524,7 +560,7 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
                         "changed" => "changed the title".to_string(),
                         _ => "moved".to_string(),
                     };
-                    u.toast = Some((format!("{name} {verb}"), now + 4.0));
+                    u.toast = Some(Toast { text: format!("{name} {verb}"), until: now + 4.0 });
                 }
             }
         }
@@ -755,7 +791,7 @@ pub(crate) fn chrome(s: &State) -> Chrome {
         Chrome {
             in_room,
             code: if in_room { snap.code.clone() } else { String::new() },
-            toast: u.toast.as_ref().filter(|(_, until)| *until > now).map(|(text, _)| text.clone()),
+            toast: u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.clone()),
             reaction: u.reaction.clone().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
             situation: situation_in(&*u, s),
             live_title: snap.view.as_ref()
@@ -1114,11 +1150,11 @@ fn report_reply(s: &mut State, r: Result<Value, String>) {
 
 fn expire(s: &mut State, now: f64) -> bool {
     ui(|u| {
-        let before = (u.toast.clone(), u.reaction.clone(), u.copied_at);
-        if u.toast.as_ref().is_some_and(|(_, until)| *until <= now) { u.toast = None; }
+        let (had_toast, had_reaction, had_copied) = (u.toast.is_some(), u.reaction.is_some(), u.copied_at.is_some());
+        if u.toast.as_ref().is_some_and(|t| t.until <= now) { u.toast = None; }
         if u.reaction_at.is_some_and(|at| now - at >= 4.0) { u.reaction = None; u.reaction_at = None; }
         if u.copied_at.is_some_and(|at| now - at >= 2.0) { u.copied_at = None; }
-        before != (u.toast.clone(), u.reaction.clone(), u.copied_at)
+        had_toast != u.toast.is_some() || had_reaction != u.reaction.is_some() || had_copied != u.copied_at.is_some()
     })
 }
 
@@ -1285,7 +1321,7 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
                 };
                 u.reaction = u.snapshot.reaction.clone();
                 u.reaction_at = Some(s.clock);
-                u.toast = Some(("Ada paused".into(), s.clock + 999.0));
+                u.toast = Some(Toast { text: "Ada paused".into(), until: s.clock + 999.0 });
             });
             if s.play.is_none() {
                 s.play(Playing { media_key: "movie|sample|1".into(), title: "Dune: Part Two".into(), tmdb: Some(693134), ..Default::default() }, vec![]);
@@ -1837,6 +1873,25 @@ mod tests {
         newer.rev = 5;
         assert!(adopt(&mut s, newer), "a newer snapshot is a change");
         assert_eq!(snapshot(&s).rev, 5);
+    }
+
+    #[test]
+    fn an_active_toast_and_reaction_are_not_cloned_by_a_quiet_poll() {
+        let mut s = state();
+        s.clock = 1.0;
+        let snap = Snapshot {
+            open: false, state: "off".into(), code: "ABCD2345".into(), rev: 1,
+            reaction: Some(Reaction { from: "g".into(), name: "Ada".into(), what: "heart".into(), at: 1 }),
+            ..Default::default()
+        };
+        adopt(&mut s, snap);
+        ui(|u| u.toast = Some(Toast { text: "Ada paused".into(), until: 10.0 }));
+        clear_room_clones();
+        let mut tx = Tx::default();
+        crate::poll(&mut s, 1.5, &mut tx);
+        assert_eq!((toast_clones(), reaction_clones()), (0, 0), "a quiet poll cloned the active toast or reaction");
+        crate::poll(&mut s, 11.0, &mut tx);
+        assert!(ui(|u| u.toast.is_none() && u.reaction.is_none() && u.reaction_at.is_none()), "expiry clears the toast and reaction");
     }
 
 }
