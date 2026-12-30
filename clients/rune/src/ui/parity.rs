@@ -1207,3 +1207,12 @@ fn a_pause_from_every_other_control_tells_the_room() {
     frames(&mut rt, 2);
     assert!(told(&rt), "the small player's pause tells the room: {:?}", crate::rooms::sent_log());
 }
+
+/// The phone's media controls pause a film and tell an open room too, as its notification and TV voice ask.
+#[test]
+fn a_pause_from_the_media_controls_tells_the_room() {
+    let mut rt = runtime(guest_room_state);
+    rt.update(|s, tx| crate::outside::media_button(s, tx, 1, 0));
+    assert!(crate::rooms::sent_log().iter().any(|(p, _)| p == "/api/room/play" || p == "/api/room/jump"),
+        "the media controls' pause tells the room: {:?}", crate::rooms::sent_log());
+}

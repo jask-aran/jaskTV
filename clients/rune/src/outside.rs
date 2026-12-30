@@ -2,6 +2,7 @@
 //! PlayerService.kt on a phone, TvVoice.kt for Alexa on a Fire TV), and what a film does when a phone leaves the app or is locked.
 
 use crate::{Play, State};
+use rune::Tx;
 
 /// What plays, for controls outside the app.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,6 +77,36 @@ pub fn then(chosen: Leaving, going: bool, tv: bool, how: Gone) -> Then {
         (Gone::Away, Leaving::Sound) if going => Then::GoesOn,
         _ => Then::Pauses,
     }
+}
+
+/// Applies one of the media controls' buttons: 0 play, 1 pause, 2 play/pause, then skip, next, stop and seek.
+/// A pause made here is the person's, so an open room hears it as it does from the player's own button.
+pub(crate) fn media_button(s: &mut State, tx: &mut Tx, button: i32, at: i64) {
+    let t = Now::of(s).map_or(0.0, |n| n.at);
+    match button {
+        0..=2 => if s.play.is_some() {
+            // One that waits for more of the film is paused by it too.
+            let on = match button { 0 => true, 1 => false, _ => s.play.as_ref().is_some_and(|p| !p.going()) };
+            if !on {
+                if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); }
+                crate::rooms::player_moved(s);
+            } else if !s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
+        },
+        3 => skip_to(s, t - 10.0),
+        4 => skip_to(s, t + 10.0),
+        5 => if s.play.as_ref().is_some_and(|p| !p.is_live() && !p.queue.is_empty()) { s.next(tx); },
+        6 => s.stop(tx),
+        7 => skip_to(s, at as f64 / 1000.0),
+        _ => {}
+    }
+}
+
+/// `to` as `Now::at` counts.
+fn skip_to(s: &mut State, to: f64) {
+    let from = s.play.as_ref().and_then(|p| p.live_span(s.clock)).map_or(0.0, |(from, _)| from);
+    s.seek_to(from + to.max(0.0));
+    #[cfg(target_os = "android")]
+    phone::forget_line();
 }
 
 #[cfg(target_os = "android")]
@@ -166,29 +197,13 @@ mod phone {
     pub fn press(button: i32, at: i64) {
         let Some(app) = app() else { return };
         app.update(move |s, tx| {
-            let t = Now::of(s).map_or(0.0, |n| n.at);
-            match button {
-                0..=2 => if s.play.is_some() {
-                    // One that waits for more of the film is paused by it too.
-                    let on = match button { 0 => true, 1 => false, _ => s.play.as_ref().is_some_and(|p| !p.going()) };
-                    if !on { if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); } }
-                    else if !s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
-                }
-                3 => skip_to(s, t - 10.0),
-                4 => skip_to(s, t + 10.0),
-                5 => if s.play.as_ref().is_some_and(|p| !p.is_live() && !p.queue.is_empty()) { s.next(tx); },
-                6 => s.stop(tx),
-                7 => skip_to(s, at as f64 / 1000.0),
-                _ => {}
-            }
+            super::media_button(s, tx, button, at);
             sync(s);
         });
     }
 
-    /// `to` as `Now::at` counts.
-    fn skip_to(s: &mut State, to: f64) {
-        let from = s.play.as_ref().and_then(|p| p.live_span(s.clock)).map_or(0.0, |(from, _)| from);
-        s.seek_to(from + to.max(0.0));
+    /// What plays was just moved by a media button here.
+    pub(super) fn forget_line() {
         if let Some(said) = SAID.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { said.line.clear(); }
     }
 
