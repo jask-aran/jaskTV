@@ -191,7 +191,7 @@ fn timing_words_follow_the_active_language_even_for_long_ones() {
         (LanguagePref::PtBr, "Como no arquivo", "1.2 s mais cedo", "0.3 s mais tarde"),
     ] {
         install(pref);
-        assert_eq!((timing_words(0), timing_words(-1200).as_str(), timing_words(300).as_str()), (file, earlier, later));
+        assert_eq!((timing_words(0).as_str(), timing_words(-1200).as_str(), timing_words(300).as_str()), (file, earlier, later));
     }
     install(LanguagePref::Es);
     assert_eq!(track_name("", "", false), "Idioma desconocido");

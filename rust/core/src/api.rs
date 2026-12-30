@@ -7566,7 +7566,7 @@ mod position_tests {
         let login = Login { uid: "one".into(), url: "http://p.example".into(), user: "one".into(), pass: String::new(), agent: String::new(), name: "one".into() };
         let made = catalogue::Made::new(vec![login]);
         made.copy(false, 0, "f", 77, 0, 0, "Film");
-        *api.index.write().unwrap() = Some(made.index());
+        *api.index.write().unwrap() = Some(Arc::new(made.index()));
         assert_eq!(api.intro_target("movie|one|f").map(|t| (t.0, t.1)), Some((false, 77)));
         assert!(api.intro_target("own:plex-1").is_none(), "own files are never looked up");
         assert!(api.intro_target("ep|one|7/1").is_none(), "episode numbering is not known to agree with TVDB");

@@ -321,7 +321,7 @@ pub(super) fn needs_cache_write(old: Option<&Catalog>, next: &Catalog) -> bool {
 /// only supply their protocol, while connections, cache files and revision live here.
 pub(super) struct Servers {
     cache_dir: PathBuf,
-    adapters: Vec<Arc<dyn ServerAdapter>>,
+    adapters: RwLock<Vec<Arc<dyn ServerAdapter>>>,
     pub(super) catalog: RwLock<HashMap<String, Catalog>>,
     refresh_lock: Mutex<()>,
     actions: Mutex<()>,
@@ -333,7 +333,7 @@ impl Servers {
     fn empty(cache_dir: PathBuf) -> Self {
         Self {
             cache_dir,
-            adapters: Vec::new(),
+            adapters: Default::default(),
             catalog: RwLock::new(HashMap::new()),
             refresh_lock: Mutex::new(()),
             actions: Mutex::new(()),
@@ -359,26 +359,28 @@ impl Servers {
         servers.register(adapter);
         servers
     }
-    pub(super) fn register(&mut self, adapter: Arc<dyn ServerAdapter>) {
+    pub(super) fn register(&self, adapter: Arc<dyn ServerAdapter>) {
         let kind = adapter.kind();
-        if let Some(slot) = self.adapters.iter_mut().find(|a| a.kind() == kind) {
-            *slot = adapter;
-        } else {
-            self.adapters.push(adapter);
+        let mut all = self.adapters.write().unwrap();
+        match all.iter_mut().find(|a| a.kind() == kind) {
+            Some(slot) => *slot = adapter,
+            None => all.push(adapter),
         }
     }
+
+    fn adapters(&self) -> Vec<Arc<dyn ServerAdapter>> { self.adapters.read().unwrap().clone() }
     fn adapter(&self, kind: Kind) -> Option<Arc<dyn ServerAdapter>> {
-        self.adapters.iter().find(|a| a.kind() == kind).cloned()
+        self.adapters().iter().find(|a| a.kind() == kind).cloned()
     }
     fn all_connections(&self, link: &Link) -> Vec<Connection> {
-        self.adapters.iter().flat_map(|a| connections(link, a.kind())).collect()
+        self.adapters().iter().flat_map(|a| connections(link, a.kind())).collect()
     }
     fn resolve(&self, link: &Link, id: &str) -> Option<(Kind, Arc<dyn ServerAdapter>, Connection, String)> {
         #[cfg(test)]
         RESOLVES.with(|c| c.set(c.get() + 1));
         link.synced(|s| {
             let mut best: Option<(usize, usize, Kind, &str, &str)> = None;
-            for (index, adapter) in self.adapters.iter().enumerate() {
+            for (index, adapter) in self.adapters().iter().enumerate() {
                 let kind = adapter.kind();
                 let setting = kind.setting();
                 for (key, v) in &s.settings {
@@ -414,7 +416,7 @@ impl Servers {
             }
             let (_, index, kind, key, item) = best?;
             let (key, base, token, user, name) = connection_fields(kind, key, s.settings.get(key)?)?;
-            let adapter = self.adapters[index].clone();
+            let adapter = self.adapters()[index].clone();
             Some((kind, adapter, Connection {
                 key: key.to_string(),
                 base: base.to_string(),
@@ -533,7 +535,7 @@ impl Servers {
     pub(super) fn status(&self, core: &Core) -> Value {
         let mut servers = Vec::new();
         let catalog = self.catalog.read().unwrap();
-        for adapter in &self.adapters {
+        for adapter in &self.adapters() {
             let kind = adapter.kind();
             for c in connections(&core.link, kind) {
                 let data = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c));
@@ -616,7 +618,7 @@ impl Servers {
     pub(super) fn files(&self, core: &Core) -> Vec<MediaFile> {
         let catalog = self.catalog.read().unwrap();
         let mut out = Vec::new();
-        for adapter in &self.adapters {
+        for adapter in &self.adapters() {
             for c in connections(&core.link, adapter.kind()) {
                 if let Some(d) = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c)) {
                     out.extend(d.files.iter().cloned());
@@ -628,7 +630,7 @@ impl Servers {
     pub(super) fn positions(&self, core: &Core) -> serde_json::Map<String, Value> {
         let catalog = self.catalog.read().unwrap();
         let mut out = serde_json::Map::new();
-        for adapter in &self.adapters {
+        for adapter in &self.adapters() {
             for c in connections(&core.link, adapter.kind()) {
                 if let Some(d) = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c)) {
                     for (k, v) in &d.positions {
@@ -667,7 +669,7 @@ impl Servers {
             use std::hash::Hasher;
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for (key, v) in &s.settings {
-                let Some(kind) = self.adapters.iter().map(|a| a.kind()).find(|kind| {
+                let Some(kind) = self.adapters().iter().map(|a| a.kind()).find(|kind| {
                     key == kind.setting() || key.strip_prefix(kind.setting()).is_some_and(|rest| rest.starts_with(':'))
                 }) else {
                     continue;
@@ -752,7 +754,7 @@ impl Servers {
         let keep: Vec<Connection> = self.all_connections(link);
         self.catalog.write().unwrap().retain(|key, _| keep.iter().any(|c| &c.key == key));
         let jobs: Vec<(Kind, Arc<dyn ServerAdapter>, Connection)> = self
-            .adapters
+            .adapters()
             .iter()
             .flat_map(|adapter| {
                 let kind = adapter.kind();

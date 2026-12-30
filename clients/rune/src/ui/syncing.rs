@@ -184,7 +184,7 @@ mod i18n_tests {
         testkit::each_locale(|pref| {
             let rt = testkit::view(|s| {
                 s.syncing_open = true;
-                s.syncing = Syncing { jobs: vec![SyncJob { title: "Movies".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 }],
+                s.syncing = crate::Syncing { jobs: vec![crate::SyncJob { title: "Movies".into(), from: "DESKTOP".into(), detail: "41 MB".into(), progress: Some(0.52), seconds: 65 }],
                     settling: true, late: false, bare: None };
             }, sync_view);
             assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");

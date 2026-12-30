@@ -92,7 +92,7 @@ mod i18n_tests {
             assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
             assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
             for forms in [&source, &free, &none] {
-                let word = testkit::in_language(pref, *forms);
+                let word = testkit::in_language(pref, forms);
                 assert!(testkit::says(&rt, word), "{pref:?}: no {word:?}");
             }
         });
