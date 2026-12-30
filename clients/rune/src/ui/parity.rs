@@ -780,3 +780,16 @@ fn every_key_of_the_remote_is_told_and_ok_is_firmer() {
         assert_eq!(crate::haptics::said().first().copied(), phone_layout().then_some(word), "{code}");
     }
 }
+
+/// A key is only offered on a button where it can be pressed: the player's On now says its key on a computer, and just
+/// its words on a phone or a TV.
+#[test]
+fn on_now_names_its_key_only_where_there_is_one() {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| {
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "A channel".into(), ..Default::default() }, vec![]);
+    });
+    frames(&mut rt, 5);
+    let help = rt.elements().into_iter().find_map(|e| (e.key.as_deref() == Some("player-on-now")).then_some(e.help).flatten()).expect("the On now button");
+    assert_eq!(help, if desktop_layout() { "On now (C)" } else { "On now" });
+}

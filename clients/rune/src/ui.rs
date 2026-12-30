@@ -10179,7 +10179,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
     }
     if p.is_live() && dense_plan.episodes {
-        buttons = buttons.child(player_circle(&icons::LIBRARY, if on_tv() { "On now" } else { "On now (C)" }, btn).key("player-on-now").tv()
+        buttons = buttons.child(player_circle(&icons::LIBRARY, &shortcuts::hint("On now", shortcuts::Do::OnNow), btn).key("player-on-now").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
