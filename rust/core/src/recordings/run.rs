@@ -1319,10 +1319,23 @@ fn events() -> &'static (Mutex<Vec<Input>>, Condvar) {
     EVENTS.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
 }
 
+/// Whether two inputs are progress for the same job and capture epoch; only the latest bytes matter.
+fn same_progress(a: &Input, b: &Input) -> bool {
+    matches!((a, b), (Input::Progress { job: ja, epoch: ea, .. }, Input::Progress { job: jb, epoch: eb, .. }) if ja == jb && ea == eb)
+}
+
 /// Wakes the runner with an input from the app, another device's message or the API.
 pub(crate) fn feed(input: Input) {
     let (queue, cv) = events();
-    queue.lock().unwrap().push(input);
+    let mut queue = queue.lock().unwrap();
+    // A burst of capture chunk reports keeps only the latest for each job and epoch, so one read costs no extra wake.
+    if matches!(&input, Input::Progress { .. }) {
+        if let Some(at) = queue.iter().position(|queued| same_progress(queued, &input)) {
+            queue[at] = input;
+            return;
+        }
+    }
+    queue.push(input);
     cv.notify_all();
 }
 
@@ -2174,5 +2187,22 @@ mod tests {
         }]);
         let acts = other.step(T0 + 30_000 + 90_000, &[]);
         assert!(has_start(&acts, "j1").is_some(), "silence measured on the receiving device's clock");
+    }
+
+    #[test]
+    fn a_burst_of_progress_reports_leaves_only_the_latest_for_each_job_and_epoch_in_the_queue() {
+        let _ = drain_events();
+        feed(Input::Progress { job: "burst-a".into(), epoch: 3, bytes: 1 });
+        feed(Input::Wake);
+        for bytes in 2..=100 {
+            feed(Input::Progress { job: "burst-a".into(), epoch: 3, bytes });
+        }
+        feed(Input::Progress { job: "burst-a".into(), epoch: 4, bytes: 7 });
+        // Replacing a queued report keeps its place, so a later input cannot overtake it.
+        let queued = drain_events();
+        assert_eq!(queued.len(), 3, "a burst of 101 progress reports queued {} inputs", queued.len());
+        assert!(matches!(&queued[0], Input::Progress { job, epoch: 3, bytes: 100 } if job.as_str() == "burst-a"), "{queued:?}");
+        assert!(matches!(&queued[1], Input::Wake), "{queued:?}");
+        assert!(matches!(&queued[2], Input::Progress { job, epoch: 4, bytes: 7 } if job.as_str() == "burst-a"), "{queued:?}");
     }
 }
