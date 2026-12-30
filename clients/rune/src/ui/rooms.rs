@@ -731,6 +731,23 @@ mod tests {
         assert_eq!(rooms::version_nudge(7_200_000, 7_680_000).unwrap().contains("8 min"), true);
     }
 
+    /// A guest whose own sources have no copy is told so in the room panel even with no player open, and stays in the room.
+    #[test]
+    fn a_guest_with_no_own_copy_is_told_and_may_stay() {
+        let mut snap = room_snapshot("guest", "joined", false, false, false);
+        if let Some(v) = snap.view.as_mut() {
+            if let Some(m) = v.members.iter_mut().find(|m| m.id == "g") { m.has = "none".into(); }
+        }
+        let mut rt = runtime(|s| shown(s, snap));
+        rooms::clear_sent();
+        rt.update(|s, tx| { let _ = rooms::poll(s, s.clock, tx); });
+        rt.update(|s, _| { rooms::answer_room_get(s, "/api/sources/", Ok(json!({ "sources": [] }))); });
+        settle(&mut rt);
+        assert!(rt.state.play.is_none(), "nothing was opened");
+        assert!(says(&rt, "Not in your sources. Stay in the room?"), "the guest is told");
+        assert_eq!(rooms::stage(&rt.state), Stage::InRoom, "and may stay in the room");
+    }
+
     /// Every control in a room can be focused like a remote moves focus and pressed with OK; the host-only control is
     /// only offered to the host, sharing is shown unavailable and asks nothing, and a phone types while a TV picks
     /// short messages.

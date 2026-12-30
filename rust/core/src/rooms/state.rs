@@ -678,6 +678,12 @@ impl Follower {
         Some((p.playing, clamp(p.media.as_ref(), at)))
     }
 
+    /// As [`Self::wanted`], but a player waiting for more of its stream is left alone as [`Self::step`] does:
+    /// no target is chased until it has landed.
+    pub fn wanted_while(&self, now: i64, nudge_ms: i64, waiting: bool) -> Option<(bool, i64)> {
+        if waiting { None } else { self.wanted(now, nudge_ms) }
+    }
+
     /// A seek is allowed three seconds after the last, or at once for a newer word from the host.
     fn may_jump(&self, now: i64) -> bool {
         let seq = self.playback.as_ref().map_or(0, |p| p.seq);
@@ -1192,6 +1198,14 @@ mod tests {
         p.seq = 2;
         h.playback(p);
         assert_eq!(h.step(300, true, 50_000, false, 0), [Step::Jump(1_100)], "a newer playback lets it follow again");
+    }
+
+    #[test]
+    fn a_waiting_player_is_held_back_and_chased_again_once_it_lands() {
+        let mut f = synced(0);
+        f.playback(playback(true, 0, 0));
+        assert_eq!(f.wanted_while(3_000, 0, true), None, "waiting holds the room's target back");
+        assert_eq!(f.wanted_while(3_000, 0, false), Some((true, 3_000)), "landed, it is chased again");
     }
 
     #[test]

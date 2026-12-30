@@ -282,6 +282,15 @@ pub(crate) struct Ui {
     pub polling: bool,
     pub poll_gen: u64,
     pub snap_at: f64,
+    /// The room's title whose own sources are being looked through (its media signature), and the one found missing.
+    pub lookup_for: Option<String>,
+    pub missing_for: Option<String>,
+    /// Bumps when the room or its title changes, so an answer for the old one is dropped.
+    pub source_gen: u64,
+    /// Don't look again before this time after a failed ask (never a loop on the error).
+    pub source_after: f64,
+    /// Whether core was last told this guest's player is buffering.
+    pub waiting_sent: Option<bool>,
     /// Where the host's timeline is expected to be, for the playback sequence currently shown.
     pub anchor: Option<Anchor>,
     /// The last playback sequence the host's player has followed from someone else's command.
@@ -319,13 +328,44 @@ fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
 #[cfg(test)]
 thread_local! {
     static SENT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    static SNAP_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Snapshot, String>) + Send>)>> = const { RefCell::new(Vec::new()) };
+    static JSON_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Value, String>) + Send>)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
 pub(crate) fn sent_log() -> Vec<(String, String)> { SENT.with(|q| q.borrow().clone()) }
 
 #[cfg(test)]
-pub(crate) fn clear_sent() { SENT.with(|q| q.borrow_mut().clear()); }
+pub(crate) fn clear_sent() {
+    SENT.with(|q| q.borrow_mut().clear());
+    SNAP_GETS.with(|q| q.borrow_mut().clear());
+    JSON_GETS.with(|q| q.borrow_mut().clear());
+}
+
+/// Answers a JSON GET the app asked for, through the callback it registered. Used by the screen tests too.
+#[cfg(test)]
+pub(crate) fn answer_room_get(s: &mut State, prefix: &str, value: Result<Value, String>) -> String {
+    let found = JSON_GETS.with(|q| {
+        let mut all = q.borrow_mut();
+        let at = all.iter().position(|(path, _)| path.starts_with(prefix))?;
+        Some(all.remove(at))
+    });
+    let (path, apply) = found.unwrap_or_else(|| panic!("no JSON GET starting {prefix}: {:?}", sent_log()));
+    apply(s, value);
+    path
+}
+
+#[cfg(test)]
+fn answer_snap(s: &mut State, prefix: &str, value: Result<Snapshot, String>) -> String {
+    let found = SNAP_GETS.with(|q| {
+        let mut all = q.borrow_mut();
+        let at = all.iter().position(|(path, _)| path.starts_with(prefix))?;
+        Some(all.remove(at))
+    });
+    let (path, apply) = found.unwrap_or_else(|| panic!("no snapshot GET starting {prefix}: {:?}", sent_log()));
+    apply(s, value);
+    path
+}
 
 fn post(s: &State, path: &'static str, body: Value, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
     let text = body.to_string();
@@ -344,13 +384,28 @@ fn post(s: &State, path: &'static str, body: Value, apply: impl FnOnce(&mut Stat
 fn get(s: &State, path: String, apply: impl FnOnce(&mut State, Result<Snapshot, String>) + Send + 'static) {
     #[cfg(test)]
     {
-        let _ = (s, apply);
-        SENT.with(|q| q.borrow_mut().push((path, String::new())));
+        let _ = s;
+        SENT.with(|q| q.borrow_mut().push((path.clone(), String::new())));
+        SNAP_GETS.with(|q| q.borrow_mut().push((path, Box::new(apply))));
     }
     #[cfg(not(test))]
     {
         let _ = &path;
         crate::net::get(&s.handle, &path, move |s, r: Result<Snapshot, String>, _| apply(s, r));
+    }
+}
+
+/// A GET whose answer is read as JSON here (a source list, live listings or the room title search), not a snapshot.
+fn get_json(s: &State, path: String, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
+    #[cfg(test)]
+    {
+        let _ = s;
+        SENT.with(|q| q.borrow_mut().push((path.clone(), String::new())));
+        JSON_GETS.with(|q| q.borrow_mut().push((path, Box::new(apply))));
+    }
+    #[cfg(not(test))]
+    {
+        crate::net::get::<Value>(&s.handle, &path, move |s, r, _| apply(s, r));
     }
 }
 
@@ -361,7 +416,15 @@ pub(crate) fn reset() {
 
 /// Drops any room answer still on its way: after leaving, or when a newer ask has taken over.
 fn invalidate_poll() {
-    ui(|u| { u.poll_gen = u.poll_gen.wrapping_add(1); u.polling = false; });
+    ui(|u| {
+        u.poll_gen = u.poll_gen.wrapping_add(1);
+        u.polling = false;
+        u.source_gen = u.source_gen.wrapping_add(1);
+        u.lookup_for = None;
+        u.missing_for = None;
+        u.source_after = 0.0;
+        u.waiting_sent = None;
+    });
 }
 
 pub(crate) fn is_open(s: &State) -> bool { ui(|u| u.open) }
@@ -513,7 +576,8 @@ pub(crate) fn share_words() -> String {
 }
 
 pub(crate) fn invite_text(code: &str) -> String {
-    format!("Join me on zedTV Watch together with code {code}")
+    let code = join_code_clean(code);
+    format!("Join me on zedTV Watch together with code {code}: https://zedtv.jask-aran.com/r/{code}")
 }
 
 fn fault(s: &mut State, words: impl Into<String>) { ui(|u| u.notice = Some(words.into())); }
@@ -569,6 +633,11 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
                     u.report_in_flight = false;
                     u.following = false;
                     u.guest_hold = None;
+                    u.lookup_for = None;
+                    u.missing_for = None;
+                    u.source_gen = u.source_gen.wrapping_add(1);
+                    u.source_after = 0.0;
+                    u.waiting_sent = None;
                 });
                 close_panel(s);
             }
@@ -582,10 +651,22 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
     let now = s.clock;
     let changed = ui(|u| {
         if u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.rev > snap.rev { return false; }
-        u.polling = false;
         u.snap_at = now;
         let same_room = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == snap.state;
-        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; }
+        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; u.waiting_sent = None; }
+        // Another title or another room: an answer about the old one must not open it, and a title found missing
+        // before is looked for afresh.
+        if !same_room || media_sig_of(&u.snapshot) != media_sig_of(&snap) {
+            u.source_gen = u.source_gen.wrapping_add(1);
+            u.lookup_for = None;
+            u.missing_for = None;
+            u.source_after = 0.0;
+        }
+        if snap.state == "ended" || snap.ended || !snap.open {
+            u.lookup_for = None;
+            u.missing_for = None;
+            u.source_after = 0.0;
+        }
         match snap.view.as_ref().map(|v| &v.playback) {
             Some(p) if p.media.is_some() => {
                 if u.anchor.is_none_or(|a| a.seq != p.seq) {
@@ -680,6 +761,20 @@ fn item_runtime_ms(item: &Playing, duration: f64) -> i64 {
     if item_live(item) { 0 } else { (duration.max(0.0) * 1000.0) as i64 }
 }
 
+/// The channel a live item is known by: its name when the player has one (subtitle), else its stream key.
+fn item_channel(item: &Playing) -> Option<&str> {
+    if !item_live(item) { return None; }
+    Some(item.subtitle.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(item.media_key.as_str()))
+}
+
+/// A compact identity for the room's current title, to keep one lookup or missing answer per title.
+fn media_sig(media: &Media) -> String { format!("{media:?}") }
+
+/// The same for the title in a snapshot.
+fn media_sig_of(snap: &Snapshot) -> Option<String> {
+    snap.view.as_ref()?.playback.media.as_ref().map(media_sig)
+}
+
 /// Whether `text` is `n` as [`i64::to_string`] writes it, without making the String.
 fn int_is(n: i64, text: &str) -> bool {
     let mut buf = [0u8; 20];
@@ -719,7 +814,7 @@ pub(crate) fn media_of(item: &Playing, duration: f64) -> Media {
         season: item.season.map(|v| v as i32),
         episode: item.episode.map(|v| v as i32),
         runtime_ms: item_runtime_ms(item, duration),
-        channel: live.then(|| item.media_key.clone()),
+        channel: live.then(|| item_channel(item).unwrap_or(item.media_key.as_str()).to_string()),
     }
 }
 
@@ -738,7 +833,8 @@ fn same_playing(item: &Playing, duration: f64, room: &Media) -> bool {
     let kind = item_kind(item);
     if kind != room.kind.as_str() { return false; }
     match kind {
-        "live" => room.channel.as_deref() == Some(item.media_key.as_str()),
+        "live" => room.channel.as_deref() == item_channel(item)
+            || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title),
         "episode" => room.season == item.season.map(|v| v as i32) && room.episode == item.episode.map(|v| v as i32)
             && (item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title)),
         _ => item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title),
@@ -767,7 +863,7 @@ fn media_matches(item: &Playing, duration: f64, m: &Media) -> bool {
         && m.season == item.season.map(|v| v as i32)
         && m.episode == item.episode.map(|v| v as i32)
         && m.runtime_ms == item_runtime_ms(item, duration)
-        && m.channel.as_deref() == item_live(item).then_some(item.media_key.as_str())
+        && m.channel.as_deref() == item_channel(item)
 }
 
 pub(crate) fn version_nudge(own_runtime_ms: i64, room_runtime_ms: i64) -> Option<String> {
@@ -801,8 +897,11 @@ fn situation_in(u: &Ui, s: &State) -> Own {
     if v.members.iter().any(|m| m.id == snap.you && m.has == "host_stream") {
         return Own::HostStream;
     }
+    let sig = media_sig(room);
+    let missing = u.missing_for.as_deref() == Some(sig.as_str());
+    let looking = u.lookup_for.as_deref() == Some(sig.as_str());
     let Some(play) = &s.play else {
-        return if u.made_up { Own::Missing } else { Own::Looking };
+        return if u.made_up || missing { Own::Missing } else { Own::Looking };
     };
     let runtime_ms = item_runtime_ms(&play.item, play.duration);
     if same_playing(&play.item, play.duration, room) {
@@ -811,6 +910,8 @@ fn situation_in(u: &Ui, s: &State) -> Own {
         }
         return Own::Own;
     }
+    if missing { return Own::Missing; }
+    if looking { return Own::Looking; }
     if same_cut_playing(&play.item, room) && !play.item.title.is_empty() && play.item.title.eq_ignore_ascii_case(&room.title) {
         if let Some(words) = version_nudge(runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
@@ -1056,6 +1157,10 @@ impl Drop for Following {
     fn drop(&mut self) { ui(|u| u.following = false); }
 }
 
+/// A player that is loading or stopped for more of its stream. As `Follower::step` leaves a waiting player alone,
+/// nothing here asks it to play, pause or seek until it has landed.
+fn waiting(p: &Play) -> bool { p.loading() || p.stalled() }
+
 /// The host's own player follows a command someone else made, so the host's player never looks out of step and
 /// reports the guest's pause or seek back over it. Only a newer sequence made by another member is applied.
 pub(crate) fn follow_host(s: &mut State, now: f64) -> bool {
@@ -1067,9 +1172,14 @@ pub(crate) fn follow_host(s: &mut State, now: f64) -> bool {
         let room = p.media.as_ref()?;
         if p.by.is_empty() || p.by == snap.you { return None; }
         if u.host_seen >= p.seq { return None; }
-        u.host_seen = p.seq;
+        // Live is only kept in step when the host sends their stream.
+        if room.kind == "live" && !v.sharing.on {
+            u.host_seen = p.seq;
+            return None;
+        }
         let play = s.play.as_ref()?;
-        if play.error.is_some() { return None; }
+        if play.error.is_some() || waiting(play) { return None; }
+        u.host_seen = p.seq;
         if !same_playing(&play.item, play.duration, room) { return None; }
         let room_ms = match u.anchor {
             Some(a) if a.seq == p.seq => a.expected(now),
@@ -1105,18 +1215,24 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
     let plan = ui(|u| {
         let snap = &u.snapshot;
         if snap.role != "guest" { return None; }
-        let sync = snap.sync.as_ref()?;
         let room = snap.view.as_ref().and_then(|v| v.playback.media.as_ref())?;
+        // Live is not kept in step unless the host sends their stream; each plays their own copy as it runs.
+        if room.kind == "live" && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return None; }
+        let sync = snap.sync.as_ref()?;
         // A guest's own action stays put until the host's answer moves the playback sequence or refuses it.
         let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
         let keep = u.guest_hold.as_ref().is_some_and(|(held_seq, refusal)| *held_seq == seq && *refusal == snap.refusal);
         if keep { return None; }
         if u.guest_hold.is_some() { u.guest_hold = None; }
         let p = s.play.as_ref()?;
-        if p.error.is_some() { return None; }
+        if p.error.is_some() || waiting(p) { return None; }
         if !same_playing(&p.item, p.duration, room) { return None; }
         let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
-        let target = sync_target_ms(sync.at_ms, room.runtime_ms, own_dur);
+        // `sync` was worked out when core made the snapshot; a long poll may wait for its next word, so the room's
+        // place on our clock moves on while it plays.
+        let elapsed = (s.clock - u.snap_at).max(0.0) * 1000.0;
+        let room_ms = if sync.playing { sync.at_ms.saturating_add(elapsed as i64) } else { sync.at_ms };
+        let target = sync_target_ms(room_ms, room.runtime_ms, own_dur);
         let now_ms = (p.time() * 1000.0) as i64;
         let seek = (room.kind != "live" && p.opened && (now_ms - target).abs() > JUMP_MS).then_some(target);
         Some((sync.playing, seek))
@@ -1168,11 +1284,15 @@ fn report_host(s: &mut State, now: f64) {
         let v = snap.view.as_ref()?;
         let p = s.play.as_ref()?;
         if u.report_in_flight { return None; }
+        // Buffering is not the host pausing or seeking: as `Follower::step`'s waiting, leave the room's timeline alone.
+        if waiting(p) { return None; }
         let playing = p.playing();
         let at = (p.time() * 1000.0).max(0.0) as i64;
         let old = &v.playback;
         let new_title = old.media.as_ref().is_none_or(|m| !media_matches(&p.item, p.duration, m));
         let toggled = old.media.is_some() && old.playing != playing;
+        // Live is only kept in step when the host sends their stream; a channel change is still shared.
+        if item_live(&p.item) && !v.sharing.on && !new_title { return None; }
         let anchor = u.anchor;
         let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
         let jumped = old.media.is_some() && !item_live(&p.item) && (at - expected).abs() > JUMP_MS;
@@ -1206,49 +1326,313 @@ fn expire(s: &mut State, now: f64) -> bool {
     })
 }
 
-/// Called from the app's poll. Asks core for the room only while a room is open; with no room and the sheet closed
-/// it does nothing at all, and the join/start sheet itself asks nothing until a button is pressed.
+/// Where the room is on this device's timeline at the moment of the snapshot plus `elapsed_ms`: core's measured
+/// `sync` when it has one (projected forward while the room plays), else the host's last word (exact while paused,
+/// and the best place to start a newly opened copy before the first round trip lands).
+fn room_place(snap: &Snapshot, elapsed_ms: i64) -> i64 {
+    if let Some(sync) = &snap.sync {
+        let at = if sync.playing { sync.at_ms.saturating_add(elapsed_ms.max(0)) } else { sync.at_ms };
+        return at.max(0);
+    }
+    snap.view.as_ref().map_or(0, |v| v.playback.at_ms.max(0))
+}
+
+fn tmdb_of(media: &Media) -> Option<i64> {
+    media.ids.iter().find(|(k, _)| k.as_str() == "tmdb").and_then(|(_, v)| v.parse::<i64>().ok()).filter(|id| *id > 0)
+}
+
+/// The best of a title's own copies from core's local sources answer: the recommended row, never a torrent or add-on.
+fn pick_movie_source(v: &Value) -> Option<String> {
+    let rows = v["sources"].as_array()?;
+    let good = |r: &Value| !matches!(r["origin"].as_str(), Some("torrent" | "addon")) && r["key"].as_str().is_some_and(|k| !k.trim().is_empty());
+    rows.iter().find(|r| r["recommended"] == true && good(r))
+        .or_else(|| rows.iter().find(|r| good(r)))
+        .and_then(|r| r["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string))
+}
+
+/// The recommended own copy of one episode from /api/show-sources (which is read from cached lists only).
+fn pick_episode_source(v: &Value, media: &Media) -> Option<String> {
+    let (season, episode) = (media.season?, media.episode?);
+    let seasons = v["seasons"].as_array()?;
+    let season = seasons.iter().find(|s| s["season"].as_i64() == Some(i64::from(season)))?;
+    let ep = season["episodes"].as_array()?.iter().find(|e| e["episode"].as_i64() == Some(i64::from(episode)))?;
+    ep["default"]["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
+}
+
+fn room_item(media: &Media, key: &str) -> Playing {
+    let episode = media.kind == "episode";
+    Playing {
+        media_key: key.to_string(),
+        title: media.title.clone(),
+        tmdb: tmdb_of(media),
+        show: episode,
+        season: if episode { media.season.map(i64::from) } else { None },
+        episode: if episode { media.episode.map(i64::from) } else { None },
+        ..Default::default()
+    }
+}
+
+fn live_item(media: &Media, key: &str, channel: &str) -> Playing {
+    let title = if media.title.trim().is_empty() { channel.to_string() } else { media.title.clone() };
+    Playing {
+        media_key: format!("live|{key}"),
+        title,
+        subtitle: (!channel.is_empty()).then(|| channel.to_string()),
+        ..Default::default()
+    }
+}
+
+enum LivePick { Channel { key: String, name: String }, Game { id: String } }
+
+fn game_matches(g: &Value, media: &Media) -> bool {
+    let id = g["id"].as_str().unwrap_or("");
+    let wanted = media.channel.as_deref().and_then(|c| c.strip_prefix("game:")).unwrap_or("");
+    (!wanted.is_empty() && id == wanted)
+        || (!media.title.trim().is_empty() && g["title"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(media.title.trim())))
+}
+
+fn channel_matches(c: &Value, media: &Media) -> bool {
+    let name = c["name"].as_str().unwrap_or("");
+    let channel = media.channel.as_deref().filter(|c| !c.starts_with("live|") && !c.starts_with("game:")).unwrap_or("");
+    let on = c["on"].as_array().is_some_and(|all| all.iter().any(|p| p.get(2).and_then(Value::as_str)
+        .is_some_and(|t| !media.title.trim().is_empty() && t.eq_ignore_ascii_case(media.title.trim()))));
+    (!name.is_empty() && name.eq_ignore_ascii_case(media.title.trim()))
+        || (!channel.is_empty() && channel.eq_ignore_ascii_case(name))
+        || on
+}
+
+/// The best own live match from /api/search/all: an exact game first, then a channel by name or programme.
+fn pick_live(v: &Value, media: &Media) -> Option<LivePick> {
+    if let Some(g) = v["games"].as_array().and_then(|all| all.iter().find(|g| game_matches(g, media))) {
+        if let Some(id) = g["id"].as_str().filter(|id| !id.is_empty()) {
+            return Some(LivePick::Game { id: id.to_string() });
+        }
+    }
+    let channels = v["channels"].as_array()?;
+    let card = channels.iter().find(|c| channel_matches(c, media)).or_else(|| (channels.len() == 1).then(|| &channels[0]))?;
+    let name = card["name"].as_str().unwrap_or(media.title.trim()).to_string();
+    let key = card["keys"].as_array()?.iter().find_map(|k| k.as_str().filter(|k| !k.is_empty()))?.to_string();
+    Some(LivePick::Channel { key, name })
+}
+
+fn first_copy(w: &Value) -> Option<&str> {
+    w["copies"].as_array()?.iter().find_map(|k| k.as_str().filter(|k| !k.is_empty()))
+}
+
+/// A game's own stream key from /api/live/on's listings, preferring the game's id and a way that is on now.
+fn pick_game_key(v: &Value, id: &str, title: &str) -> Option<String> {
+    let listings = v["listings"].as_array()?;
+    let listing = listings.iter().find(|l| l["id"].as_str() == Some(id))
+        .or_else(|| listings.iter().find(|l| l["finished"] != true && l["title"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(title.trim()))))?;
+    let ways = listing["ways"].as_array()?;
+    let key = ways.iter().filter(|w| w["when"] == "now").find_map(first_copy)
+        .or_else(|| ways.iter().filter(|w| w["when"] != "replay").find_map(first_copy))
+        .or_else(|| ways.iter().find_map(first_copy))?;
+    Some(key.to_string())
+}
+
+fn source_still(s: &State, sig: &str, gen: u64) -> bool {
+    ui(|u| u.source_gen == gen && u.lookup_for.as_deref() == Some(sig) && u.snapshot.open && !u.made_up)
+}
+
+/// Takes the answer to a room title lookup: plays the own copy at the room's place, or remembers no copy was found
+/// and tells the guest to stay or leave. Anything for an older room or title is dropped.
+fn finish_source(s: &mut State, sig: String, gen: u64, item: Option<Playing>) {
+    if !source_still(s, &sig, gen) { return; }
+    let current = snapshot(s);
+    if media_sig_of(&current).as_deref() != Some(sig.as_str()) { return; }
+    ui(|u| u.lookup_for = None);
+    let Some(mut item) = item else {
+        ui(|u| u.missing_for = Some(sig));
+        return;
+    };
+    ui(|u| u.missing_for = None);
+    let live = item.media_key.starts_with("live|");
+    let elapsed = ((s.clock - ui(|u| u.snap_at)).max(0.0) * 1000.0) as i64;
+    let place = if live { 0 } else { room_place(&current, elapsed) };
+    item.start = if live { None } else { Some(place) };
+    s.play(item, Vec::new());
+    // `Play` leaves a start under five seconds out to the player's first picture; a paused late joiner at 0:03 still
+    // belongs at 0:03, so move there now without reporting it as this person's seek.
+    if !live && place > 0 && place <= 5_000 {
+        let _following = Following::new();
+        s.seek_to(place as f64 / 1000.0);
+    }
+}
+
+/// Failed source ask: wait before trying again rather than marking the title missing for the whole room.
+fn source_failed(s: &mut State, sig: &str, gen: u64) {
+    if !source_still(s, sig, gen) { return; }
+    let retry = s.clock + 5.0;
+    ui(|u| {
+        u.lookup_for = None;
+        u.source_after = retry;
+    });
+}
+
+fn ask_live_game(s: &State, sig: String, gen: u64, media: Media, id: String) {
+    get_json(s, "/api/live/on".into(), move |s, r| {
+        let picked = match r {
+            Ok(v) => Some(pick_game_key(&v, &id, &media.title).map(|key| live_item(&media, &key, ""))),
+            Err(_) => None,
+        };
+        match picked {
+            Some(item) => finish_source(s, sig, gen, item),
+            None => source_failed(s, &sig, gen),
+        }
+    });
+}
+
+fn ask_source(s: &State, sig: String, gen: u64, media: Media) {
+    match media.kind.as_str() {
+        "movie" => match tmdb_of(&media) {
+            Some(tmdb) => {
+                let media_cb = media.clone();
+                get_json(s, format!("/api/sources/movie/{tmdb}"), move |s, r| match r {
+                    Ok(v) => finish_source(s, sig, gen, pick_movie_source(&v).map(|key| room_item(&media_cb, &key))),
+                    Err(_) => source_failed(s, &sig, gen),
+                });
+            }
+            None => finish_source(s, sig, gen, None),
+        },
+        "episode" => match (tmdb_of(&media), media.season, media.episode) {
+            (Some(tmdb), Some(_), Some(_)) => {
+                let media_cb = media.clone();
+                get_json(s, format!("/api/show-sources/{tmdb}"), move |s, r| match r {
+                    Ok(v) => finish_source(s, sig, gen, pick_episode_source(&v, &media_cb).map(|key| room_item(&media_cb, &key))),
+                    Err(_) => source_failed(s, &sig, gen),
+                });
+            }
+            _ => finish_source(s, sig, gen, None),
+        },
+        "live" => {
+            // A channel is found by its name (the room's channel field when it is a name); a game by its title.
+            let channel = media.channel.as_deref().map(str::trim)
+                .filter(|c| !c.is_empty() && !c.starts_with("live|") && !c.starts_with("game:"));
+            let query = channel.or_else(|| Some(media.title.trim()).filter(|t| !t.is_empty()))
+                .or_else(|| media.channel.as_deref().map(str::trim).filter(|c| !c.is_empty())).unwrap_or("");
+            if query.is_empty() {
+                finish_source(s, sig, gen, None);
+                return;
+            }
+            let media_cb = media.clone();
+            get_json(s, format!("/api/search/all?q={}", crate::enc(query)), move |s, r| {
+                if !source_still(s, &sig, gen) { return; }
+                let pick = match r {
+                    Ok(v) => Some(pick_live(&v, &media_cb)),
+                    Err(_) => None,
+                };
+                match pick {
+                    Some(Some(LivePick::Channel { key, name })) => finish_source(s, sig, gen, Some(live_item(&media_cb, &key, &name))),
+                    Some(Some(LivePick::Game { id })) => ask_live_game(s, sig, gen, media_cb, id),
+                    Some(None) => finish_source(s, sig, gen, None),
+                    None => source_failed(s, &sig, gen),
+                }
+            });
+        }
+        _ => finish_source(s, sig, gen, None),
+    }
+}
+
+/// A guest with nothing playing, or something else: opens the best copy of the room's title from their own sources
+/// at the room's place, once per title. A title not found is remembered for the message, not retried in a loop.
+fn open_room_title(s: &State, now: f64) {
+    let start = ui(|u| {
+        if u.made_up || !u.snapshot.open { return None; }
+        let snap = &u.snapshot;
+        if !(snap.open && snap.role == "guest" && snap.state == "joined") { return None; }
+        let media = snap.view.as_ref()?.playback.media.as_ref()?;
+        let sig = media_sig(media);
+        if s.play.as_ref().is_some_and(|p| same_playing(&p.item, p.duration, media)) { return None; }
+        if u.lookup_for.as_deref() == Some(sig.as_str()) || u.missing_for.as_deref() == Some(sig.as_str()) || now < u.source_after { return None; }
+        let media = media.clone();
+        u.source_gen = u.source_gen.wrapping_add(1);
+        u.lookup_for = Some(sig.clone());
+        u.missing_for = None;
+        Some((sig, u.source_gen, media))
+    });
+    if let Some((sig, gen, media)) = start { ask_source(s, sig, gen, media); }
+}
+
+/// Tells core when this guest's own player is buffering, so the room's target holds as `Follower::step`'s waiting
+/// does. Only the change is sent, and nothing while no room is open.
+fn report_waiting(s: &State) {
+    let on = s.play.as_ref().is_some_and(waiting);
+    let send = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "guest" || snap.state != "joined" || !snap.open { return false; }
+        if u.waiting_sent == Some(on) { return false; }
+        if u.waiting_sent.is_none() && !on { u.waiting_sent = Some(false); return false; }
+        u.waiting_sent = Some(on);
+        !u.made_up
+    });
+    if send { post(s, "/api/room/waiting", json!({ "on": on }), apply_reply); }
+}
+
+/// Takes one long-poll answer: a new snapshot is adopted and the next ask goes out at once; a failed ask backs
+/// off briefly instead of spinning on the error.
+fn poll_reply(s: &mut State, turn: u64, r: Result<Snapshot, String>) {
+    if ui(|u| u.poll_gen != turn) { return; }
+    ui(|u| u.polling = false);
+    match r {
+        Ok(snap) => {
+            adopt(s, snap);
+            ui(|u| u.next_poll = 0.0);
+        }
+        Err(why) => {
+            let retry = s.clock + 2.0;
+            ui(|u| {
+                u.next_poll = retry;
+                u.notice = Some(room_failure(&why));
+            });
+        }
+    }
+}
+
+/// Called from the app's poll. A room open asks core once, long-polling `?since=` for the next change; it asks
+/// nothing with no room open, and the join/start sheet itself asks nothing until a button is pressed.
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = expire(s, now);
-    let (made_up_now, open, due, turn) = ui(|u| {
+    let (made_up_now, open, due, turn, since) = ui(|u| {
         let active = u.snapshot.open || (u.made_up && u.snapshot.view.is_some());
         if u.made_up || !active {
-            return (u.made_up, false, false, 0);
+            return (u.made_up, false, false, 0, 0);
         }
         let due = !u.polling && now >= u.next_poll;
         if due {
             u.polling = true;
-            u.next_poll = now + 0.75;
             u.poll_gen = u.poll_gen.wrapping_add(1);
         }
-        (false, u.snapshot.open, due, u.poll_gen)
+        (false, u.snapshot.open, due, u.poll_gen, u.snapshot.rev)
     });
     if made_up_now { return changed; }
     if open {
         changed |= follow_host(s, now);
         changed |= follow_guest(s);
+        open_room_title(s, now);
         tell_has(s);
         report_host(s, now);
+        report_waiting(s);
         if due {
-            get(s, "/api/room".into(), move |s, r| {
-                let current = ui(|u| u.poll_gen == turn);
-                if current {
-                    ui(|u| u.polling = false);
-                    match r {
-                        Ok(snap) => { adopt(s, snap); }
-                        Err(why) => ui(|u| { u.notice = Some(room_failure(&why)); }),
-                    }
-                }
-            });
+            get(s, format!("/api/room?since={since}"), move |s, r| poll_reply(s, turn, r));
         }
-        // Keep a wake for the next ask even when a reply landed early: an idle phone or TV would otherwise stop
-        // polling until touched. While a request is out, a short floor wakes it without spinning.
+        // While a long poll is out the answer wakes the app through `handle.update`; a player open still needs a
+        // local tick to follow, and a backed-off ask (poll or source) needs a wake for when it is due.
         let wait = ui(|u| {
-            let left = ((u.next_poll - now).max(0.0) * 1000.0).ceil();
-            let left = if u.polling { left.max(100.0) } else { left.max(1.0) };
-            left.clamp(1.0, 60_000.0) as u64
+            let mut wait: Option<u64> = None;
+            if u.polling {
+                if s.play.is_some() { wait = Some(250); }
+            } else {
+                let left = ((u.next_poll - now).max(0.0) * 1000.0).ceil();
+                wait = Some(left.max(1.0).clamp(1.0, 60_000.0) as u64);
+            }
+            if u.lookup_for.is_none() && u.source_after > now {
+                let left = ((u.source_after - now) * 1000.0).ceil().max(1.0).min(60_000.0) as u64;
+                wait = Some(wait.map_or(left, |w| w.min(left)));
+            }
+            wait
         });
-        tx.wake_after(std::time::Duration::from_millis(wait));
+        if let Some(ms) = wait { tx.wake_after(std::time::Duration::from_millis(ms)); }
     }
     changed
 }
@@ -1259,6 +1643,8 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut Tx) {
     let snap = snapshot(s);
     if ui(|u| u.made_up || u.following) { return; }
+    // A live player is only kept in step when the host sends their stream.
+    if s.play.as_ref().is_some_and(item_live) && !snap.view.as_ref().is_some_and(|v| v.sharing.on) { return; }
     if snap.open && snap.state == "joined" && snap.role == "guest" {
         if may_control(&snap) {
             let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
@@ -1427,6 +1813,38 @@ mod tests {
         }
     }
 
+    /// A room of three: the host and two guests, each playing their own copy.
+    fn three_view(media: Media, playing: bool, at_ms: i64) -> View {
+        View {
+            id: "r".into(), title: media.title.clone(), code: "ABCD2345".into(),
+            members: vec![
+                Member { id: "h".into(), name: "Sam".into(), host: true, here: true, has: "own".into(), device: "pc".into() },
+                Member { id: "g-ada".into(), name: "Ada".into(), host: false, here: true, has: "own".into(), device: "phone".into() },
+                Member { id: "g-bea".into(), name: "Bea".into(), host: false, here: true, has: "none".into(), device: "tv".into() },
+            ],
+            playback: Playback { media: Some(media), playing, at_ms, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() },
+            host_only: false, sharing: Sharing::default(), seq: 2,
+        }
+    }
+
+    fn joined_guest(view: View, you: &str, playing: bool, at_ms: i64, rev: u64) -> Snapshot {
+        Snapshot {
+            open: true, role: "guest".into(), you: you.into(), state: "joined".into(), code: "ABCD2345".into(), rev,
+            view: Some(view), sync: Some(Sync { playing, at_ms }), ..Default::default()
+        }
+    }
+
+    /// Plays an item on a player that has already loaded its first picture, as follow tests need.
+    fn played(s: &mut State, item: Playing) {
+        s.play(item, vec![]);
+        if let Some(p) = s.play.as_mut() { p.opened = true; }
+    }
+
+    /// Answers the first recorded JSON GET whose path starts with `prefix`.
+    fn answer_get(s: &mut State, prefix: &str, value: Result<Value, String>) -> String {
+        answer_room_get(s, prefix, value)
+    }
+
     fn line_view() -> View {
         View {
             members: vec![
@@ -1512,10 +1930,10 @@ mod tests {
         open(&mut s);
         assert!(!poll(&mut s, 2.0, &mut tx));
         assert!(sent_log().is_empty(), "neither closed nor open start sheet polls");
-        adopt(&mut s, Snapshot { open: true, role: "guest".into(), state: "joined".into(), ..Default::default() });
+        adopt(&mut s, Snapshot { open: true, role: "guest".into(), state: "joined".into(), rev: 4, ..Default::default() });
         let _ = poll(&mut s, 3.0, &mut tx);
-        assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room"));
-        // A second tick before the next poll is due does not ask again.
+        assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room?since=4"));
+        // A second tick while that long poll is out does not ask again.
         clear_sent();
         let _ = poll(&mut s, 3.1, &mut tx);
         assert!(sent_log().is_empty());
@@ -1572,7 +1990,7 @@ mod tests {
     fn a_guest_command_is_applied_to_the_host_and_not_reported_back() {
         let mut s = state();
         let item = crate::Playing { media_key: "live|game|1".into(), title: "Final".into(), ..Default::default() };
-        s.play(item.clone(), vec![]);
+        played(&mut s, item.clone());
         // A loaded engine playing at once, not a real mpv still opening, puts the host's own player in a known state.
         #[cfg(engine)]
         {
@@ -1589,6 +2007,7 @@ mod tests {
         assert!(before, "the host's player starts playing");
         let want = !before;
         if let Some(v) = &mut snap.view {
+            v.sharing.on = true;
             v.playback = Playback { media: Some(media), playing: want, at_ms: 10_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() };
         }
         s.clock = 1.0;
@@ -1612,6 +2031,7 @@ mod tests {
         if let Some(p) = s.play.as_mut() {
             #[cfg(engine)]
             { p.video = None; }
+            p.opened = true;
             p.duration = 3_600.0;
             p.offset = 1_200.0;
         }
@@ -1637,7 +2057,7 @@ mod tests {
     fn the_host_still_reports_its_own_change_after_following_a_guest() {
         let mut s = state();
         let item = crate::Playing { media_key: "live|game|1".into(), title: "Final".into(), ..Default::default() };
-        s.play(item, vec![]);
+        played(&mut s, item);
         #[cfg(engine)]
         {
             s.play.as_mut().unwrap().video = Some(Box::new(FakeVideo {
@@ -1651,6 +2071,7 @@ mod tests {
             view: Some(view_of(media.clone())), ..Default::default()
         };
         if let Some(v) = &mut snap.view {
+            v.sharing.on = true;
             v.playback = Playback { media: Some(media.clone()), playing: want, at_ms: 10_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() };
         }
         s.clock = 1.0;
@@ -1675,7 +2096,7 @@ mod tests {
     fn the_host_reports_one_change_at_a_time() {
         let mut s = state();
         let item = crate::Playing { media_key: "movie|tmdb|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
-        s.play(item, vec![]);
+        played(&mut s, item);
         let other = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "2".into())], title: "Other".into(), ..Default::default() };
         let mut snap = Snapshot {
             open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
@@ -1745,11 +2166,11 @@ mod tests {
     #[test]
     fn a_guest_only_follows_the_rooms_film_episode_or_channel() {
         let mut s = state();
-        s.play(crate::Playing { media_key: "movie|none|2".into(), title: "Other Film".into(), ..Default::default() }, vec![]);
+        played(&mut s, crate::Playing { media_key: "movie|none|2".into(), title: "Other Film".into(), ..Default::default() });
         let film = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 100_000, ..Default::default() };
         adopt(&mut s, guest_snap(view_of(film), true, 0));
         assert!(!follow_guest(&mut s), "a guest playing another film is left alone");
-        s.play(crate::Playing { media_key: "ep|p|9/1-1".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(1), ..Default::default() }, vec![]);
+        played(&mut s, crate::Playing { media_key: "ep|p|9/1-1".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(1), ..Default::default() });
         let episode = Media {
             kind: "episode".into(), ids: vec![("tmdb".into(), "9".into())], title: "Show".into(),
             season: Some(1), episode: Some(5), runtime_ms: 100_000, ..Default::default()
@@ -1758,35 +2179,50 @@ mod tests {
         adopt(&mut s, ep_snap.clone());
         assert!(!follow_guest(&mut s), "S1E1 is not S1E5");
         assert_eq!(situation(&s), Own::Missing, "another episode is not has this copy");
-        s.play(crate::Playing { media_key: "ep|p|9/1-5".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(5), ..Default::default() }, vec![]);
+        played(&mut s, crate::Playing { media_key: "ep|p|9/1-5".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(5), ..Default::default() });
         assert_eq!(situation(&s), Own::Own);
         assert!(follow_guest(&mut s), "the same episode follows the room");
-        s.play(crate::Playing { media_key: "live|game|2".into(), title: "Other Game".into(), ..Default::default() }, vec![]);
+        played(&mut s, crate::Playing { media_key: "live|game|2".into(), title: "Other Game".into(), ..Default::default() });
         let game = Media { kind: "live".into(), title: "Final".into(), channel: Some("live|game|1".into()), ..Default::default() };
         adopt(&mut s, guest_snap(view_of(game), true, 0));
         assert!(!follow_guest(&mut s), "another channel is not the room's game");
     }
 
+    /// A room asks core with its last revision as a long poll, keeps that one ask out until answered, and does not
+    /// ask again every 750 ms. Its answer starts the next long poll from the new revision at once.
     #[test]
-    fn poll_keeps_one_wake_scheduled_while_a_room_is_open() {
+    fn a_room_long_polls_with_since_and_does_not_ask_every_750_ms() {
         let mut s = state();
         let media = Media { kind: "movie".into(), title: "Dune".into(), ..Default::default() };
-        let snap = guest_snap(view_of(media), false, 0);
+        let snap = Snapshot { rev: 7, ..guest_snap(view_of(media), false, 0) };
         s.clock = 10.0;
         adopt(&mut s, snap.clone());
         clear_sent();
         let mut tx = Tx::default();
         let _ = poll(&mut s, 10.0, &mut tx);
-        assert!(sent_log().iter().any(|x| x.0 == "/api/room"), "the due poll asks core for the room");
-        assert!(!tx.wakes.is_empty(), "the due poll asks for a wake");
-        s.clock = 10.2;
-        adopt(&mut s, snap);
+        assert_eq!(sent_log().iter().filter(|x| x.0.starts_with("/api/room?since=")).count(), 1);
+        assert_eq!(sent_log().iter().find(|x| x.0.starts_with("/api/room?since=")).map(|x| x.0.as_str()), Some("/api/room?since=7"));
+        // No second ask while the long poll is out, however long it waits; with no player no local wake either.
         clear_sent();
         let mut tx = Tx::default();
-        assert!(!poll(&mut s, 10.2, &mut tx));
-        assert!(sent_log().is_empty(), "the next poll is not due yet");
-        let wait = *tx.wakes.last().expect("a wake is still asked for");
-        assert!(wait >= std::time::Duration::from_millis(500) && wait <= std::time::Duration::from_millis(600), "about the 550 ms left: {wait:?}");
+        assert!(!poll(&mut s, 10.75, &mut tx));
+        assert!(!poll(&mut s, 30.0, &mut tx));
+        assert!(sent_log().is_empty(), "one long poll, not a 750 ms ask: {:?}", sent_log());
+        assert!(tx.wakes.is_empty(), "an idle room with a long poll out needs no timer");
+        // Its answer, through the callback poll registered, adopts the changed snapshot and the next poll uses its rev.
+        let next = Snapshot { rev: 8, ..snap };
+        answer_snap(&mut s, "/api/room?since=", Ok(next));
+        clear_sent();
+        let _ = poll(&mut s, 10.2, &mut tx);
+        assert_eq!(sent_log().iter().find(|x| x.0.starts_with("/api/room?since=")).map(|x| x.0.as_str()), Some("/api/room?since=8"));
+        // A failed ask waits before trying again instead of spinning.
+        answer_snap(&mut s, "/api/room?since=", Err("http status: 503".into()));
+        clear_sent();
+        let _ = poll(&mut s, 10.3, &mut tx);
+        assert!(!sent_log().iter().any(|x| x.0.starts_with("/api/room?since=")), "not before the back-off: {:?}", sent_log());
+        clear_sent();
+        let _ = poll(&mut s, 12.3, &mut tx);
+        assert!(sent_log().iter().any(|x| x.0 == "/api/room?since=8"));
     }
 
     #[test]
@@ -1810,7 +2246,7 @@ mod tests {
         let mut s = state();
         s.account = None;
         let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
-        s.play(item, vec![]);
+        played(&mut s, item);
         #[cfg(engine)]
         { s.play.as_mut().unwrap().video = Some(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true) })); }
         let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
@@ -1966,4 +2402,259 @@ mod tests {
         assert!(ui(|u| u.toast.is_none() && u.reaction.is_none() && u.reaction_at.is_none()), "expiry clears the toast and reaction");
     }
 
+    #[test]
+    fn a_guest_opens_their_best_own_copy_at_the_rooms_place_with_three_members() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 7_200_000, ..Default::default() };
+        let view = three_view(media.clone(), false, 120_000);
+        // Ada has something else playing: the room's title replaces it from her own best match.
+        let mut s = state();
+        played(&mut s, crate::Playing { media_key: "movie|other|9".into(), title: "Other".into(), tmdb: Some(9), ..Default::default() });
+        s.clock = 5.0;
+        adopt(&mut s, joined_guest(view.clone(), "g-ada", false, 120_000, 3));
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 5.0, &mut tx);
+        let asked = answer_get(&mut s, "/api/sources/movie/1", Ok(json!({
+            "sources": [
+                { "key": "movie|ada|worse", "origin": "playlist", "recommended": false },
+                { "key": "movie|ada|best", "origin": "playlist", "recommended": true }
+            ]
+        })));
+        assert_eq!(asked, "/api/sources/movie/1");
+        let p = s.play.as_ref().expect("Ada's own copy opened");
+        assert_eq!(p.item.media_key, "movie|ada|best", "the best own copy, not the first row");
+        assert_eq!(p.item.title, "Dune");
+        assert_eq!(p.item.start, Some(120_000), "at the room's place");
+        assert_eq!(p.offset, 120.0, "the player starts there");
+        assert_eq!(situation(&s), Own::Own);
+        // The same room and the second guest: Bea's own source gives her a different copy at the same place.
+        let mut b = state();
+        b.clock = 5.0;
+        adopt(&mut b, joined_guest(view, "g-bea", false, 120_000, 3));
+        clear_sent();
+        let _ = poll(&mut b, 5.0, &mut tx);
+        answer_get(&mut b, "/api/sources/movie/1", Ok(json!({
+            "sources": [{ "key": "movie|bea|own", "origin": "server", "recommended": true }]
+        })));
+        let bp = b.play.as_ref().expect("Bea's own copy opened");
+        assert_eq!(bp.item.media_key, "movie|bea|own");
+        assert_eq!(bp.item.start, Some(120_000));
+        // Nothing beyond core's local sources and the room long poll was asked for this title.
+        let paths: Vec<String> = sent_log().into_iter().map(|x| x.0).collect();
+        assert!(paths.iter().all(|p| p.starts_with("/api/room") || p.starts_with("/api/sources/movie/") || p == "/api/room/play"), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.starts_with("/api/probe") || p.starts_with("/api/live")), "no provider ask to find a copy: {paths:?}");
+    }
+
+    #[test]
+    fn a_late_joiner_opens_their_own_episode_at_the_rooms_place() {
+        let media = Media {
+            kind: "episode".into(), ids: vec![("tmdb".into(), "9".into())], title: "Show".into(),
+            season: Some(1), episode: Some(5), runtime_ms: 1_800_000, ..Default::default()
+        };
+        let mut s = state();
+        s.clock = 4.0;
+        // No clock sync yet, as for a late joiner before the first round trip: the host's paused place is exact.
+        let mut snap = joined_guest(three_view(media, false, 300_000), "g-ada", false, 300_000, 2);
+        snap.sync = None;
+        adopt(&mut s, snap);
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 4.0, &mut tx);
+        let asked = answer_get(&mut s, "/api/show-sources/9", Ok(json!({
+            "sources": [], "seasons": [{ "season": 1, "episodes": [
+                { "season": 1, "episode": 5, "default": { "key": "ep|ada|9/1-5", "origin": "playlist" } }
+            ] }]
+        })));
+        assert_eq!(asked, "/api/show-sources/9");
+        let p = s.play.as_ref().expect("the room's episode opened");
+        assert_eq!(p.item.media_key, "ep|ada|9/1-5");
+        assert!(p.item.show && p.item.tmdb == Some(9) && p.item.season == Some(1) && p.item.episode == Some(5));
+        assert_eq!(p.item.start, Some(300_000), "the late joiner lands at the room's place");
+        assert_eq!(p.offset, 300.0);
+        // The show's own copy was read from cached lists: no provider lookup and no probing.
+        let paths: Vec<String> = sent_log().into_iter().map(|x| x.0).collect();
+        assert!(!paths.iter().any(|p| p.starts_with("/api/title") || p.starts_with("/api/probe") || p.starts_with("/api/live")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_guest_with_no_copy_is_told_and_stays_in_the_room() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "42".into())], title: "Missing Film".into(), runtime_ms: 5_000_000, ..Default::default() };
+        let snap = joined_guest(three_view(media, true, 60_000), "g-bea", true, 60_000, 1);
+        let mut s = state();
+        s.clock = 2.0;
+        adopt(&mut s, snap);
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 2.0, &mut tx);
+        answer_get(&mut s, "/api/sources/movie/42", Ok(json!({ "sources": [] })));
+        assert!(s.play.is_none(), "no stream was opened");
+        assert_eq!(situation(&s), Own::Missing, "told it isn't in their sources");
+        assert!(snapshot(&s).open && snapshot(&s).role == "guest", "and may stay in the room");
+        clear_sent();
+        let _ = poll(&mut s, 3.0, &mut tx);
+        assert!(!sent_log().iter().any(|x| x.0.starts_with("/api/sources/")), "a missing title is not asked for in a loop: {:?}", sent_log());
+    }
+
+    #[test]
+    fn a_failed_source_ask_is_tried_again_after_a_wait() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "7".into())], title: "Dune".into(), ..Default::default() };
+        let mut s = state();
+        s.clock = 2.0;
+        adopt(&mut s, joined_guest(three_view(media, true, 0), "g-ada", true, 0, 1));
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 2.0, &mut tx);
+        answer_get(&mut s, "/api/sources/movie/7", Err("http status: 503".into()));
+        assert_eq!(situation(&s), Own::Looking, "a failed ask is not turned into missing for good");
+        clear_sent();
+        let _ = poll(&mut s, 3.0, &mut tx);
+        assert!(!sent_log().iter().any(|x| x.0.starts_with("/api/sources/")), "it waits before asking again: {:?}", sent_log());
+        let _ = poll(&mut s, 7.0, &mut tx);
+        assert!(sent_log().iter().any(|x| x.0 == "/api/sources/movie/7"), "then tries again: {:?}", sent_log());
+    }
+
+    #[test]
+    fn an_answer_for_the_old_title_never_opens_it_after_the_room_changed() {
+        let first = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "First".into(), ..Default::default() };
+        let second = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "2".into())], title: "Second".into(), ..Default::default() };
+        let mut s = state();
+        s.clock = 1.0;
+        adopt(&mut s, joined_guest(three_view(first, true, 0), "g-ada", true, 0, 1));
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 1.0, &mut tx);
+        // The room moves on before the first source answer lands: its long poll brings the new title.
+        let moved = joined_guest(three_view(second.clone(), true, 0), "g-ada", true, 0, 2);
+        answer_snap(&mut s, "/api/room?since=1", Ok(moved));
+        answer_get(&mut s, "/api/sources/movie/1", Ok(json!({ "sources": [{ "key": "movie|ada|1", "recommended": true }] })));
+        assert!(s.play.is_none(), "the stale answer did not open the old title");
+        let _ = poll(&mut s, 1.1, &mut tx);
+        // Only the new title's lookup goes out.
+        let path = answer_get(&mut s, "/api/sources/movie/2", Ok(json!({ "sources": [{ "key": "movie|ada|2", "recommended": true }] })));
+        assert_eq!(path, "/api/sources/movie/2");
+        assert_eq!(s.play.as_ref().unwrap().item.media_key, "movie|ada|2");
+    }
+
+    #[test]
+    fn a_guest_opens_the_same_live_game_from_their_own_source_with_three_members() {
+        let media = Media { kind: "live".into(), title: "Lakers vs Celtics".into(), channel: Some("game:nba:401".into()), ..Default::default() };
+        let view = three_view(media.clone(), true, 0);
+        let run_guest = |you: &str, own_key: &str| {
+            let mut s = state();
+            s.clock = 6.0;
+            adopt(&mut s, joined_guest(view.clone(), you, true, 0, 4));
+            clear_sent();
+            let mut tx = Tx::default();
+            let _ = poll(&mut s, 6.0, &mut tx);
+            let asked = answer_get(&mut s, "/api/search/all?q=", Ok(json!({
+                "channels": [],
+                "games": [{ "id": "nba:401", "title": "Lakers vs Celtics", "live": true, "ways": 2 }]
+            })));
+            assert!(asked.contains("Lakers%20vs%20Celtics") || asked.contains("Lakers+vs+Celtics"), "the title is escaped in the ask: {asked}");
+            answer_get(&mut s, "/api/live/on", Ok(json!({
+                "listings": [{ "id": "nba:401", "title": "Lakers vs Celtics", "on": true, "finished": false,
+                    "ways": [{ "when": "now", "copies": [own_key] }] }]
+            })));
+            s.play.as_ref().map(|p| (p.item.media_key.clone(), p.item.title.clone()))
+        };
+        assert_eq!(run_guest("g-ada", "ada|sports"), Some(("live|ada|sports".into(), "Lakers vs Celtics".into())));
+        assert_eq!(run_guest("g-bea", "bea|sports"), Some(("live|bea|sports".into(), "Lakers vs Celtics".into())));
+    }
+
+    #[test]
+    fn a_guest_opens_the_same_live_channel_from_their_own_source() {
+        let media = Media { kind: "live".into(), title: "News at Ten".into(), channel: Some("BBC One".into()), ..Default::default() };
+        let mut s = state();
+        s.clock = 6.0;
+        adopt(&mut s, joined_guest(three_view(media, true, 0), "g-ada", true, 0, 4));
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 6.0, &mut tx);
+        answer_get(&mut s, "/api/search/all?q=", Ok(json!({
+            "games": [],
+            "channels": [{ "key": "GB:bbc one", "name": "BBC One", "keys": ["ada|bbc"], "on": [[0, 1000, "News at Ten"]] }]
+        })));
+        let p = s.play.as_ref().expect("the channel opened from Ada's own source");
+        assert_eq!(p.item.media_key, "live|ada|bbc");
+        assert_eq!(p.item.subtitle.as_deref(), Some("BBC One"), "the guest's channel name matches the room's");
+        assert_eq!(p.item.title, "News at Ten");
+    }
+
+    #[test]
+    fn live_is_not_kept_in_step_unless_the_host_sends_their_stream() {
+        let media = Media { kind: "live".into(), title: "Lakers vs Celtics".into(), ..Default::default() };
+        let mut s = state();
+        played(&mut s, crate::Playing { media_key: "live|own|1".into(), title: "Lakers vs Celtics".into(), ..Default::default() });
+        let want = !s.play.as_ref().unwrap().playing();
+        let mut view = three_view(media, true, 0);
+        view.sharing.on = false;
+        adopt(&mut s, joined_guest(view.clone(), "g-ada", want, 0, 1));
+        assert!(!follow_guest(&mut s), "own live copy is left alone without the host's stream");
+        view.sharing.on = true;
+        adopt(&mut s, joined_guest(view, "g-ada", want, 0, 2));
+        assert!(follow_guest(&mut s), "with the host's stream the room's play state is followed");
+    }
+
+    #[test]
+    fn a_hosts_live_pause_is_not_reported_unless_the_stream_is_sent() {
+        let mut s = state();
+        played(&mut s, crate::Playing { media_key: "live|own|1".into(), title: "Final".into(), ..Default::default() });
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let flip = !s.play.as_ref().unwrap().playing();
+        let mut view = three_view(media, flip, 0);
+        view.playback.playing = flip;
+        let snap = |view: View, rev: u64| Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev, view: Some(view),
+            ..Default::default()
+        };
+        s.clock = 1.0;
+        adopt(&mut s, snap(view.clone(), 1));
+        clear_sent();
+        report_host(&mut s, 1.0);
+        assert!(sent_log().is_empty(), "a live pause is local unless the host sends their stream");
+        let mut view = view;
+        view.sharing.on = true;
+        adopt(&mut s, snap(view, 2));
+        report_host(&mut s, 1.2);
+        assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room/play"));
+    }
+
+    #[test]
+    fn a_buffering_guest_player_is_left_alone_until_it_lands() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 3_600_000, ..Default::default() };
+        let mut s = state();
+        played(&mut s, crate::Playing { media_key: "movie|ada|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() });
+        if let Some(p) = s.play.as_mut() {
+            #[cfg(engine)]
+            { p.video = None; }
+            p.duration = 3_600.0;
+            p.offset = 0.0;
+        }
+        let snap = guest_snap(three_view(media, true, 0), true, 600_000);
+        s.clock = 10.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 1_000.0);
+        let mut tx = Tx::default();
+        crate::STALLED.set(true);
+        // While the player is stopped for more of its stream, the room's poll does not seek or pause it (Follower::step's waiting).
+        assert!(!poll(&mut s, 10.0, &mut tx), "a stalled player is not chased");
+        assert_eq!(s.play.as_ref().unwrap().offset, 0.0, "its place is left alone while it buffers");
+        assert!(sent_log().iter().any(|(p, b)| p == "/api/room/waiting" && b.contains("\"on\":true")), "core is told the player is waiting");
+        clear_sent();
+        crate::STALLED.set(false);
+        assert!(poll(&mut s, 10.0, &mut tx), "once it has landed it follows the room again");
+        assert!(s.play.as_ref().unwrap().offset > 500.0, "and lands at the room's place");
+        assert!(sent_log().iter().any(|(p, b)| p == "/api/room/waiting" && b.contains("\"on\":false")), "core is told it has landed");
+    }
+
+    #[test]
+    fn a_room_link_in_the_invite_carries_only_the_code() {
+        let text = invite_text("ABCD2345");
+        assert!(text.contains("https://zedtv.jask-aran.com/r/ABCD2345"), "{text}");
+        assert!(!text.contains('#') && !text.contains('?'), "no key or name in the link: {text}");
+        assert_eq!(link_code("https://zedtv.jask-aran.com/r/ABCD2345"), Some("ABCD2345".into()));
+        // The Android App Link filter takes /r/ links into the app.
+        let manifest = include_str!("../android/AndroidManifest.xml");
+        assert!(manifest.contains("android:pathPrefix=\"/r/\""), "the manifest's autoVerify filter has /r/");
+    }
 }

@@ -511,6 +511,7 @@ struct GuestState {
     refusal: Option<String>,
     view: Option<View>,
     follower: Follower,
+    waiting: bool,
     chat: Vec<Value>,
     reaction: Option<Value>,
     pending_secret: Option<String>,
@@ -540,6 +541,7 @@ impl GuestState {
         self.chat.clear();
         self.reaction = None;
         self.follower = Follower::new();
+        self.waiting = false;
         self.pending_secret = None;
         self.pending_ask = None;
         self.early = None;
@@ -660,6 +662,7 @@ impl Node {
                     refusal: None,
                     view: None,
                     follower: Follower::new(),
+                    waiting: false,
                     chat: Vec::new(),
                     reaction: None,
                     pending_secret: None,
@@ -823,7 +826,7 @@ impl Node {
             }
             Me::Guest(g) => {
                 let in_room = matches!(g.status, GuestStatus::Joined | GuestStatus::Reconnecting);
-                let wanted = in_room.then(|| g.follower.wanted(clock(), 0).map(|(playing, at)| json!({ "playing": playing, "atMs": at }))).flatten();
+                let wanted = in_room.then(|| g.follower.wanted_while(clock(), 0, g.waiting).map(|(playing, at)| json!({ "playing": playing, "atMs": at }))).flatten();
                 let open = matches!(g.status, GuestStatus::Waiting | GuestStatus::Connecting | GuestStatus::Joined | GuestStatus::Reconnecting);
                 json!({
                     "open": open, "ended": g.status == GuestStatus::Ended, "role": "guest", "you": g.seat.clone().unwrap_or_else(|| g.id.clone()), "code": g.code.clone(),
@@ -1315,6 +1318,18 @@ impl Node {
             outs
         };
         deliver_host(self, outs);
+        Ok(())
+    }
+
+    /// The guest's player is buffering (`on`): its target is held back as Follower::step's waiting does.
+    fn set_waiting(&self, on: bool) -> Result<(), Fail> {
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Me::Guest(g) = &mut s.me {
+            if g.waiting != on {
+                g.waiting = on;
+                self.bump_locked(&mut s);
+            }
+        }
         Ok(())
     }
 
@@ -2056,6 +2071,15 @@ pub(crate) fn handle(core: &Core, parts: &[&str], query: &HashMap<String, String
             })
         }
         ["cleanup"] => cleanup_route(core),
+        ["waiting"] => {
+            let v = body_json(body);
+            v.and_then(|v| {
+                let on = v["on"].as_bool().ok_or_else(|| Fail::bad("Expected {on}."))?;
+                let node = current_node().ok_or_else(|| Fail::not_found("No room is open."))?;
+                node.set_waiting(on)?;
+                Ok(node.snapshot())
+            })
+        }
         _ => Err(Fail::not_found("No such room action.")),
     };
     result.map_or_else(fail_json, ok_json)
