@@ -31,6 +31,13 @@ use std::time::{Duration, Instant};
 const LEASE_MS: i64 = 5 * 60_000;
 const BASE_EVERY_MS: i64 = 24 * 3600_000;
 
+#[cfg(test)]
+#[derive(Debug)]
+enum RestEvent {
+    Entered(Duration),
+    Done(Duration, bool),
+}
+
 pub struct Shared {
     link: Arc<Link>,
     matcher: Arc<Matcher>,
@@ -41,6 +48,9 @@ pub struct Shared {
     tried: AtomicBool,
     /// The sign-in the two above and who builds were last worked out for.
     seen: AtomicU64,
+    /// Tests drive the loop's waits in turn and hear how each went.
+    #[cfg(test)]
+    rest_seam: Mutex<Option<(std::collections::VecDeque<Duration>, std::sync::mpsc::Sender<RestEvent>)>>,
 }
 
 fn rank(role: &str) -> i64 {
@@ -71,6 +81,8 @@ impl Shared {
             state: Mutex::new(state),
             tried: AtomicBool::new(false),
             seen: AtomicU64::new(0),
+            #[cfg(test)]
+            rest_seam: Mutex::new(None),
         })
     }
 
@@ -227,7 +239,41 @@ impl Shared {
                 },
             );
             // Rest on the wake condition until the wait is up or a sign-in moves the epoch.
-            let _ = self.rest_for_sign_in(epoch, wait);
+            #[cfg(test)]
+            let rest_seam = {
+                let mut rest = self.rest_seam.lock().unwrap();
+                rest.as_mut().and_then(|(waits, events)| {
+                    let wait = waits.pop_front()?;
+                    let _ = events.send(RestEvent::Entered(wait));
+                    Some(wait)
+                })
+            };
+            #[cfg(test)]
+            let wait = rest_seam.unwrap_or(wait);
+            #[cfg(test)]
+            let at = Instant::now();
+            let woke = self.rest_for_sign_in(epoch, wait);
+            #[cfg(test)]
+            if rest_seam.is_some() {
+                let emptied = {
+                    let mut rest = self.rest_seam.lock().unwrap();
+                    let emptied = match rest.as_mut() {
+                        Some((waits, events)) => {
+                            let _ = events.send(RestEvent::Done(at.elapsed(), woke));
+                            waits.is_empty()
+                        }
+                        None => false,
+                    };
+                    if emptied {
+                        *rest = None;
+                    }
+                    emptied
+                };
+                if emptied {
+                    return;
+                }
+            }
+            let _ = woke;
         }
     }
 
@@ -545,27 +591,65 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // A complete account with no server starts the loop without its first-read pause and touches no network.
+        let saved = serde_json::json!({
+            "access_secret": "test-access-secret",
+            "server": null,
+            "token": "test-token",
+            "device_id": "device-1",
+            "email": "tv@example.invalid",
+            "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "record_rev": 0,
+            "tag": "tagtag12",
+        });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
         let provider = Provider::new(dir.join("provider"), link.clone(), true);
         let matcher = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
         let shared = Shared::new(link.clone(), matcher, provider, dir.join("cache"));
         let epoch = link.sign_in_epoch();
         link.reset_rest_checks();
-        let at = Instant::now();
-        assert!(!shared.rest_for_sign_in(epoch, Duration::from_millis(1200)), "nothing changed");
-        assert!(at.elapsed() >= Duration::from_millis(1100), "the wait ended early");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *shared.rest_seam.lock().unwrap() = Some((
+            std::collections::VecDeque::from([Duration::from_millis(1200), Duration::from_secs(5)]),
+            tx,
+        ));
+        let running = {
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.run())
+        };
+        match rx.recv_timeout(Duration::from_secs(3)).expect("the shared loop entered its quiet wait") {
+            RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_millis(1200)),
+            RestEvent::Done(..) => panic!("the shared loop finished before entering its quiet wait"),
+        }
+        let (quiet, woke) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
+            RestEvent::Done(elapsed, woke) => (elapsed, woke),
+            RestEvent::Entered(_) => panic!("the shared loop entered another wait before the first ended"),
+        };
+        assert!(!woke, "nothing changed during the quiet wait");
+        assert!(quiet >= Duration::from_millis(1100), "the shared loop's wait ended early after {quiet:?}");
+        assert_eq!(link.sign_in_epoch(), epoch, "nothing moved the epoch during the quiet wait");
         let checks = link.rest_checks();
-        assert!(checks <= 2, "a quiet wait checked {checks} times in 1.2 s");
+        assert!((1..=2).contains(&checks), "the shared loop's quiet wait checked {checks} times in 1.2 s");
+        match rx.recv_timeout(Duration::from_secs(1)).expect("the shared loop rested again") {
+            RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_secs(5)),
+            RestEvent::Done(..) => panic!("the shared loop stopped before its second rest"),
+        }
         let other = link.clone();
         let mover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
             other.sign_in_moved_for_test();
         });
-        let at = Instant::now();
-        assert!(shared.rest_for_sign_in(epoch, Duration::from_secs(5)), "the sign-in moved the epoch");
-        let elapsed = at.elapsed();
+        let (elapsed, woke) = match rx.recv_timeout(Duration::from_secs(2)).expect("the sign-in wait woke") {
+            RestEvent::Done(elapsed, woke) => (elapsed, woke),
+            RestEvent::Entered(_) => panic!("the shared loop entered another wait instead of waking"),
+        };
         mover.join().unwrap();
+        assert!(woke, "the sign-in moved the epoch");
+        assert_eq!(link.sign_in_epoch(), epoch + 1, "the epoch moved");
         assert!(elapsed < Duration::from_millis(200), "a sign-in took {elapsed:?} to wake the shared loop");
+        rx.recv_timeout(Duration::from_secs(1)).expect_err("the shared loop stopped after the test's waits");
+        running.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
