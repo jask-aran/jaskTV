@@ -313,7 +313,7 @@ impl State {
     /// Whether another device of the account is watching on this login (any login, with None).
     fn away(&self, login: Option<&str>) -> bool {
         let fresh = |at: &Instant| at.elapsed() < AWAY;
-        login.map_or_else(|| self.away.values().flatten().any(fresh),
+        login.map_or_else(|| self.away.values().flatten().any(|(_, at)| fresh(at)),
             |l| self.away.get(l).is_some_and(|d| d.values().any(fresh)))
     }
 
