@@ -24,11 +24,12 @@ const SHOWS = [
   ["caminandes", 900003, "Caminandes", 2013, 7.4, ["Comedy", "Family"], "Koro the llama wants what is on the other side. The other side has opinions.", ["Llama Drama", "Gran Dillama", "Llamigos"]],
 ].map(([slug, tmdb, title, year, rating, genres, overview, episodes]) => ({ slug, tmdb, title, year, rating, genres, overview, episodes, show: true }));
 
+const WIDE = { 157336: "https://image.tmdb.org/t/p/w780/8sNiAPPYU14PUepFNeSNGUTiHW.jpg" };
 const mine = TITLES.map((t) => ({ ...t, slug: `t${t.tmdb}` }));
 const LOGOS = new Set(["sprite", "sintel", "charge", "cosmos", "spring", "agent", "tears", "bunny", "coffee", "dweebs", "elephants"]);
 const ALL = [...mine, ...FILMS, ...SHOWS], by = Object.fromEntries(ALL.flatMap((t) => [[t.slug, t], [t.title, t]]));
 const kindOf = (t) => (t.show ? "show" : "movie");
-const posterOf = (t) => t.poster ?? art(t.slug, "p"), backdropOf = (t) => (t.poster ? null : art(t.slug, "b")); // a well-known title is only ever its poster
+const posterOf = (t) => t.poster ?? art(t.slug, "p"), backdropOf = (t) => (t.poster ? WIDE[t.tmdb] ?? null : art(t.slug, "b")); // a well-known title is only ever its poster, but for one being watched
 const nameOf = (t, e) => { const x = t.episodes[e - 1]; return Array.isArray(x) ? x[0] : x; };
 const card = (t, i = 0) => ({
   key: `${kindOf(t)}:${t.tmdb}`, title: t.title, poster: posterOf(t), backdrop: backdropOf(t), logo: t.logo ?? (LOGOS.has(t.slug) ? art(t.slug, "l") : null),
@@ -63,9 +64,9 @@ const watching = (t, progress, left, e) => ({
 const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
   // Not Charge: the story at the top (script.js) looks for it, and it plays from its start.
-  watching: [watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Sintel, 0.4, "9 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
-  watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
-  owned: cards(["Vinland Saga", "Charge", "Coffee Run", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
+  watching: [watching(by.Interstellar, 0.45, "1 h 32 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Sintel, 0.4, "9 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  watchlist: cards(["The Dark Knight", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
+  owned: cards(["Vinland Saga", "Charge", "Coffee Run", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };
 
 const ref = (t) => ({ tmdb: t.tmdb, movie: !t.show, title: t.title, year: t.year, poster: posterOf(t), rating: t.rating });
@@ -115,7 +116,8 @@ let week; const GAMES = () => (week ??= kept("week", (g) => g.games()).then((got
   // One that's over, for its numbers, and one to watch: being played, or the next to start that's on a channel.
   const over = open.find((g) => g.finished) ?? first, next = open.filter((g) => g !== over && !g.finished && g.ways.length).sort((a, b) => b.on - a.on || a.start - b.start)[0];
   const later = open.find((g) => g !== next && g !== over && !g.finished && !g.on && g.ways.length) ?? over;
-  return { over, next, later, open: [first, second].filter(Boolean), on: { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] } };
+  const on = { loading: false, streams_loading: false, listings, later: [], side_feeds: {}, chosen: { regions: ["GB"], sports: sports.map((s) => s.key), teams: [] }, sports, regions: [{ code: "GB", name: "United Kingdom" }] };
+  return { over, next, later, sought: soughtIn(on, over), open: [first, second].filter(Boolean), on };
 }));
 // For the page's stories (script.js).
 let seasons, races;
@@ -135,20 +137,26 @@ const GUIDE = () => ({ channels: CHANNELS.map(([k, name], i) => ({ key: `home|${
 const channel = (k) => { const c = CARDS.find((x) => x.key === k || x.keys.includes(k)) ?? CARDS[0]; return { ...c, streams: c.keys.map((key) => ({ key, quality: 400, region: "GB" })), countries: 1, sisters: [] }; };
 const LISTED = { loading: false, region: "GB", cards: CHANNELS.map(([k, name, genre], i) => ({ key: `GB:${k}`, name, logo: logoOf(k), genre, main: true, streams: 2, now: CARDS[i].on[2] })), mine: [], countries: [{ code: "GB", name: "United Kingdom" }], homes: 1 };
 
+const words = (s) => String(s ?? "").toLowerCase().split(/[^\p{L}\p{N}]+/u), fits = (typed, ...names) => { const asked = words(typed).filter(Boolean); return asked.length > 0 && names.some((n) => { const all = words(n); return asked.every((a) => all.some((w) => w.startsWith(a))); }); };
+/** The games a search finds, as core has them: those that are over come last. */
+const gamesFor = (on, typed) => on.listings.filter((g) => fits(typed, ...g.event.sides.flatMap((s) => s.names), on.sports.find((s) => s.key === g.sport)?.label ?? g.event.league)).sort((a, b) => a.finished - b.finished || a.start - b.start).slice(0, 12);
+/** A game with numbers to show, a team of it that's quick to type, and where a search for that has it: near the front. */
+const soughtIn = (on, over) => [...on.listings.filter((g) => g.on && ["nba", "nfl", "mlb"].includes(g.sport)), ...[over].filter(Boolean), ...on.listings.filter((g) => g.finished)].flatMap((g) => g.event.sides.map((s) => {
+  const word = words(s.short).filter(Boolean).at(-1) ?? "", at = gamesFor(on, word).findIndex((x) => x.id === g.id); return { id: g.id, word, at };
+})).find((x) => /^[a-z]{4,7}$/.test(x.word) && x.at >= 0 && x.at < 2 && !ALL.some((t) => fits(x.word, t.title))) ?? null;
 /** What a search finds: whatever has a word that begins as it's typed, as core's does (rust/core/src/api/find.rs). */
 async function search(what, typed) {
-  const words = (s) => String(s ?? "").toLowerCase().split(/[^\p{L}\p{N}]+/u), asked = words(typed).filter(Boolean), fits = (...names) => asked.length > 0 && names.some((n) => { const all = words(n); return asked.every((a) => all.some((w) => w.startsWith(a))); });
-  const titles = ALL.filter((t) => fits(t.title)).map(card), order = ["titles", "games", "channels"];
+  const titles = ALL.filter((t) => fits(typed, t.title)).map(card), order = ["titles", "games", "channels"];
   // The app before 30 December asks for titles alone.
   if (!what) return titles;
   if (what === "titles") return { titles, weights: titles.map(() => 0), order, guessed: !titles.length };
   // Two of the voices in these films, as their credits name them.
-  if (what === "people") return [[1041, "Halina Reijn", "The voice of Sintel"], [1042, "Thom Hoffman", "The voice of the shaman"]].filter(([, name]) => fits(name)).map(([id, name, role]) => ({ id, name, role, photo: null }));
+  if (what === "people") return [[1041, "Halina Reijn", "The voice of Sintel"], [1042, "Thom Hoffman", "The voice of the shaman"]].filter(([, name]) => fits(typed, name)).map(([id, name, role]) => ({ id, name, role, photo: null }));
   if (what !== "all") return [];
   const { on } = await GAMES(), league = (g) => on.sports.find((s) => s.key === g.sport)?.label ?? g.event.league;
-  const games = on.listings.filter((g) => fits(...g.event.sides.flatMap((s) => s.names), league(g))).sort((a, b) => a.finished - b.finished || a.start - b.start).slice(0, 12)
+  const games = gamesFor(on, typed)
     .map((g) => ({ id: g.id, title: g.title, league: league(g), live: g.on, over: g.finished, start: g.start, allDay: false, sides: g.event.sides.map((s) => ({ name: s.names[0] ?? "", logo: s.logo })), ways: g.ways.length }));
-  const channels = CARDS.flatMap((c) => { const at = c.on.find((x) => x[0] <= Date.now() && x[1] > Date.now()); return fits(c.name, at?.[2]) ? [{ key: c.key, name: c.name, country: "United Kingdom", logo: c.logo, keys: c.keys, on: at }] : []; });
+  const channels = CARDS.flatMap((c) => { const at = c.on.find((x) => x[0] <= Date.now() && x[1] > Date.now()); return fits(typed, c.name, at?.[2]) ? [{ key: c.key, name: c.name, country: "United Kingdom", logo: c.logo, keys: c.keys, on: at }] : []; });
   return { titles, games, channels, order, sorting: false, guessed: !titles.length };
 }
 

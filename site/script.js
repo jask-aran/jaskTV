@@ -284,25 +284,17 @@ const alone = small || !hero, first = alone ? "phone" : "desktop";
 const PARTS = !alone ? [
   // All three do the same, and the words go from one to the next to lead the eye.
   { id: "home", by: "desktop", at: "home", s: 5, says: "Everything you have,\nwhere you left off" },
-  { id: "films", by: "tv", at: "home", s: 5, says: "Your movies, wherever\nthey come from" },
-  { id: "discover", by: "phone", at: "movies", s: 13, says: "Discover new\nmovies and shows" },
+  { id: "discover", by: "tv", at: "movies", s: 8, says: "Discover new\nmovies and shows" },
   // One movie, which the room goes to in turn: started on the computer, moved to the TV, run from the phone, and taken along.
-  { id: "play", by: "desktop", at: `title:${FILM}`, s: 7, says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
-  { id: "tv", by: "tv", after: "play", s: 4, says: "…move it to\nthe big screen…", room: "tv", lit: ["tv"] },
-  { id: "remote", by: "tv", after: "play", s: 8, says: "…control it from\nyour phone…", room: "tv", lit: ["tv", "phone"] },
-  { id: "along", by: "phone", after: "play", s: 9, says: "…and take it\nwith you", room: "phone", lit: ["phone"] },
-  // Together again, for one search; then two of them for one field.
-  { id: "search", by: "desktop", at: "home", s: 11, says: "One search finds it,\non every screen" },
-  { id: "typed", by: "tv", at: "home", s: 11, says: "Or type on your phone,\nand find it on your TV", room: "tv", lit: ["tv", "phone"] },
-  // Live: the week on all three, a game on the computer, the seasons on the TV, and what's on now on all of them.
+  { id: "play", by: "desktop", at: `title:${FILM}`, s: 5, says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
+  { id: "tv", by: "tv", after: "play", s: 5, says: "…move it to\nthe big screen…", room: "tv", lit: ["tv"] },
+  { id: "remote", by: "phone", after: "play", s: 12, says: "…control it from\nyour phone…", room: "phone", lit: ["tv", "phone"] },
+  // Together again: the week's games, one search, and the game it finds.
   { id: "week", by: "tv", at: "home", s: 4, says: "This week’s games,\nwith live scores", game: true },
-  { id: "game", by: "desktop", at: "live", s: 9, says: "Open any game for player\nstats and the standings", room: "desktop", over: true },
-  { id: "stream", by: "desktop", at: "live", s: 6, says: "Go straight from\na game to its stream", room: "desktop", game: true },
-  { id: "season", by: "tv", at: "live", s: 6, says: "Every league’s season,\nside by side", room: "tv", game: true },
-  { id: "races", by: "tv", at: "live:season", s: 7, says: "Open one to see\nevery race", room: "tv", game: true },
-  { id: "now", by: "desktop", at: "live", s: 8, says: "What’s on now,\non all your channels" },
-  { id: "reminder", by: "phone", at: "home", s: 8, says: "A game you asked about starts.\nOne tap and you’re there", room: "phone", game: true },
-  { id: "keep", by: "desktop", at: `title:${FILM}`, s: 9, says: "Keep a copy on your server\nfor next time", room: "desktop" },
+  { id: "search", by: "desktop", at: "live", s: 12, says: "One search finds it,\non every screen" },
+  { id: "game", by: "desktop", at: "live", s: 6, says: "Open any game for player\nstats and the standings", room: "desktop", over: true },
+  { id: "season", by: "tv", at: "live", s: 12, says: "Every league’s season,\nside by side", room: "tv", game: true },
+  { id: "reminder", by: "phone", at: "home", s: 7, says: "A game you asked about starts.\nOne tap and you’re there", room: "phone", game: true },
 ] : [
   { id: "home", by: first, at: "home", s: alone ? 4 : 6, says: "Everything you have,\nwhere you left off" },
   { id: "search", by: first, at: "home", s: 7, says: "One search for movies,\nshows, channels and games", room: first, lit: [first] },
@@ -331,126 +323,100 @@ async function curtain(all, change, h, until) {
 /** Each section's screens, over and over. */
 const STORIES = {
   hero: { from: "home", ready: RESUME, async tell(who) {
-    const { tv, phone, desktop } = who, h = who[first], all = Object.values(who), { over: game, next, later } = await window.jaskWeek();
+    const { tv, phone, desktop } = who, h = who[first], all = Object.values(who), { over: game, next, later, sought } = await window.jaskWeek();
     /** Several at once, each at their own screen. Over once all are, also where one of them is told to stop. */
     const both = async (...does) => { for (const r of await Promise.allSettled(does.map((f) => f()))) if (r.status === "rejected") throw r.reason; };
     /** The remote on one of the TV's own buttons, and pressed. */
     const picks = async (key) => { await tv.seek(key); await tv.rest(200); await tv.key("OK"); };
-    /** Whether the TV has its search open already. */
-    let looking = false;
+    /** Whether someone came straight to this part, where the others are at home. */
+    let chosenHere = false;
+    /** The first of these there is. */
+    const first1 = async (x, keys) => { for (let i = 0; i < 40; i++) { for (const k of keys) if (await x.where(k)) return k; await x.rest(50); } throw new Lost(`${x.id}: ${keys[0]}`); };
     const wide = !alone && {
+      // What's being watched and what's to be: the computer's home, the TV's shows and the phone's movies.
       async home() {
-        await both(async () => { await h.over(RESUME); await h.rest(700); await h.bring("home-recent", 0.42, 1500); await h.rest(900); },
-          async () => { await tv.rest(900); await tv.keys("Down Down Right", 700); },
-          async () => { await phone.rest(1300); await phone.scroll(260); });
+        await both(async () => { await h.over(RESUME); await h.rest(900); await middle(h); await h.scroll(230, 1300); await h.rest(1100); },
+          async () => { await tv.rest(500); await picks(PAGE.shows); await tv.rest(700); await tv.keys("Down Down Right", 480); },
+          async () => { await phone.rest(500); await phone.press(PAGE.movies); await phone.rest(1000); await phone.scroll(240); });
       },
-      async films() {
-        await both(async () => { await h.rest(500); await h.press(PAGE.movies); await h.rest(900); await middle(h); await h.scroll(330, 1900); await h.rest(900); },
-          async () => { await tv.keys("Top Right", 380); await tv.key("OK"); await tv.rest(900); await tv.keys("Down Down Right Right", 700); },
-          async () => { await phone.rest(700); await phone.press(PAGE.movies); await phone.rest(900); await phone.scroll(260); });
-      },
-      // Each on its own: a computer down the movies, a TV down the shows, a phone into the one at the front.
+      // On from there: the computer down the movies, the TV down its shows, the phone into the one at the front.
       async discover() {
         await both(async () => {
           if (!(await h.where("hero-0"))) await h.press(PAGE.movies);
-          await h.rest(400); await h.bring("hero-0", 0.1, 1400); await h.rest(500); await h.press("hero-next"); await h.rest(1200);
-          await h.bring("for-you-because-45745-0", 0.2, 1500); await h.rest(1000); await h.bring("new-0", 0.24, 1500); await h.rest(1000); await h.bring("trending-2", 0.3, 1100);
-        }, async () => { await tv.rest(500); await tv.keys("Top Right", 420); await tv.key("OK"); await tv.rest(1300); await tv.keys("Down Down Right Down Right Down Right Down Right", 950); },
+          await h.rest(300); await h.bring("hero-0", 0.1, 1100); await h.rest(700); await h.bring("for-you-because-45745-0", 0.2, 1200); await h.rest(700); await h.bring("trending-2", 0.3, 1200); await h.rest(300);
+        }, async () => { if (chosenHere) { await picks(PAGE.shows); await tv.rest(500); } await tv.keys("Down Down Right Down Right Down Right", 780); },
         async () => {
-          await phone.rest(700); if (!(await phone.where(["hero-0", "seeall-0-server-recent"]))) { await phone.press(PAGE.movies); await phone.rest(700); }
-          for (let i = 0; i < 5; i++) { if (await phone.where("hero-0")) { await phone.bring("hero-0", 0.2, 1000); break; } await phone.scroll(360, 900); }
-          await phone.rest(700); await phone.press("hero-0"); await phone.rest(2200); await phone.back();
+          if (!(await phone.where(["hero-0", "seeall-0-server-recent"]))) { await phone.press(PAGE.movies); await phone.rest(500); }
+          for (let i = 0; i < 5; i++) { if (await phone.where("hero-0")) { await phone.bring("hero-0", 0.2, 800); break; } await phone.scroll(360, 800); }
+          await phone.rest(400); await phone.press("hero-0"); await phone.rest(1500); await phone.back();
         });
         await h.press("trending-2"); await h.find("sources");
       },
-      // The same on all three at once: each opens its search, and the letters come as the phone's keys are pressed.
-      async search() {
-        await both(async () => { await h.rest(300); await h.press("search"); },
-          async () => { await tv.rest(300); if (await tv.where("taken-ok")) { await tv.key("OK"); await tv.rest(400); } await picks("nav-search"); },
-          async () => { await phone.rest(500); await phone.press("nav-search"); phone.board(true); });
-        await h.rest(500);
-        for (const [word, found, more] of [["violet", "search-0-show:75214", true], ["brooklyn", "search-0-show:48891"]]) {
-          await phone.type(word, [h, tv]); await h.find(found); await h.over(found); await h.rest(1500);
-          if (more) await phone.rub(word, [h, tv]);
+      // The phone in someone's hand: it pauses the TV, and then the movie comes to it.
+      async remote() {
+        await phone.press("nav-devices"); await phone.rest(500); await phone.press(`remote-${tv.id}`); await phone.rest(700);
+        await phone.press("remote-playPause-0"); await phone.rest(700); await phone.press("remote-playPause-0"); await phone.rest(400);
+        say("phone", "…and take it\nwith you"); await phone.press("devices-back"); await phone.rest(400); lead("phone", ["phone"]);
+        await phone.press(`watch-here-${tv.id}`); phone.leave(60); await playsOn(phone); await phone.rest(1900);
+        // Its buttons go by themselves, also just before they're pressed; a press on the picture brings them.
+        for (let i = 0; ; i++) {
+          try { await phone.press("player-back"); break; } catch (e) { if (!(e instanceof Lost) || i > 2) throw e; }
+          await phone.to(phone.canvas.clientWidth * 0.5, phone.canvas.clientHeight * 0.6); phone.on = "the picture"; await phone.rest(120); phone.put(); try { await phone.rest(90); } finally { phone.lift(); }
+          await phone.rest(300);
         }
-        phone.board(false);
-        // The TV's stays open, empty, for what's typed there next.
-        await tv.rub("brooklyn"); looking = true;
-        await both(() => h.press("search-close"), () => phone.press("nav-search-close"));
+        await phone.rest(250);
       },
-      // The week's games on all three, then into one that's over, for its numbers.
       async week() {
-        await both(() => h.press(PAGE.live), () => picks(PAGE.live), async () => { await phone.rest(300); await phone.press(PAGE.live); });
-        await h.rest(1800);
+        await both(() => h.press(PAGE.live), async () => { if (await tv.where("taken-ok")) { await tv.key("OK"); await tv.rest(300); } await picks(PAGE.live); }, () => phone.press(PAGE.live));
+        await both(async () => { await middle(h); await h.scroll(150, 1300); await h.rest(500); await h.scroll(-150, 700); }, () => tv.keys("Down Down Right", 450), async () => { await phone.rest(400); await phone.scroll(200); });
       },
+      // The same on all three at once: each opens its search, and the letters come as the phone's keys are pressed. Then the
+      // phone types a team for the TV's, and that's the game they open.
+      async search() {
+        await both(() => h.press("search"), () => picks("nav-search"), async () => { await phone.rest(300); await phone.press("nav-search"); phone.board(true); });
+        await h.rest(300); await phone.type("violet", [h, tv]); await h.over(await first1(h, ["search-0-show:75214", "search-1-show:75214"])); await h.rest(1100);
+        await phone.rub("violet", [h, tv]); phone.board(false); if (!sought) { await both(() => h.press("search-close"), () => phone.press("nav-search-close")); return; }
+        say("tv", "Or type on your phone,\nand find it on your TV"); lead("tv", ["desktop", "tv", "phone"]);
+        await phone.press("nav-search-close"); await phone.press("nav-devices"); await phone.rest(350); await phone.press(`device-${tv.id}`); await phone.rest(400);
+        await phone.press("remote-text-input"); phone.board(true); phone.into = "say"; await phone.rest(200);
+        try { await phone.type(sought.word, [h]); } finally { phone.into = null; }
+        await phone.press("remote-text-send"); phone.board(false); await tv.find(`found-game-${sought.at}`); await tv.rest(900);
+      },
+      // What the search found, for its numbers.
       async game() {
-        const listed = [`now-${game.id}`, `game-${game.id}`];
+        const id = sought?.id ?? game.id, listed = [`now-${id}`, `game-${id}`], n = sought && `found-game-${sought.at}`;
         await both(async () => {
-          await h.press(`cell-${game.id}`); await h.rest(1300);
+          await h.press(n && (await h.where(n)) ? n : `cell-${id}`); await h.rest(1000);
           // It was folded the last time round.
-          if (await h.where("week-panel-score")) await h.press("week-panel-more");
-          await h.rest(1100); await h.scroll(190, 1300); await h.rest(1500); if (await h.where("week-panel-more")) await h.press("week-panel-more"); await h.rest(300); await h.scroll(-700, 900);
-        }, async () => { await tv.seek(`cell-${game.id}`); await tv.key("OK"); await tv.rest(2300); await tv.key("Right"); await tv.rest(1900); await tv.key("Back"); },
+          if ((await h.where("week-panel-more")) && (await h.where("week-panel-score"))) await h.press("week-panel-more");
+          await h.rest(700); await middle(h); await h.scroll(190, 1200); await h.rest(1500);
+        }, async () => { await tv.seek(n && (await tv.where(n)) ? n : `cell-${id}`); await tv.key("OK"); await tv.rest(2600); await tv.keys("Down Down", 700); },
         async () => {
-          // A phone keeps the finished ones folded away.
-          await phone.rest(500); if (!(await phone.where(listed))) await phone.press("results"); await phone.press(listed); await phone.rest(1700); await phone.scroll(240); await phone.rest(1400); await phone.press("live-back");
+          // Out of the remote, and out of the list of devices it was in.
+          if (await phone.where("devices-back")) { await phone.press("devices-back"); await phone.rest(250); await phone.back(); await phone.rest(250); }
+          if (!(await phone.where(listed))) await phone.press("results"); await phone.press(listed); await phone.rest(1200); await phone.scroll(240); await phone.rest(900);
         });
       },
-      // One being played, or the next that will be, and where it can be watched. Nothing is pressed there: there's no game to show here.
-      async stream() {
-        const listed = [`now-${next.id}`, `game-${next.id}`];
-        const points = async (x) => { await x.rest(1100); const n = (await x.where("way-0")) ? 0 : 1; await x.over(`way-${n}`); await x.rest(1100); if (await x.where(`way-${n + 1}`)) { await x.over(`way-${n + 1}`); await x.rest(900); } };
-        await both(async () => { await h.press(`cell-${next.id}`); await points(h); await h.rest(900); },
-          async () => { await tv.seek(`cell-${next.id}`); await tv.key("OK"); await tv.rest(1300); await tv.seek("way-0"); await tv.rest(1500); await tv.key("Back"); },
-          async () => { await phone.rest(400); if (await phone.where(`game-${game?.id}`)) { await phone.press("results"); await phone.rest(300); } await phone.press(listed); await phone.rest(2200); await phone.press("live-back"); });
-      },
+      // Every league's season, then into one of them; a phone has no lines, and picks it at the top.
       async season() {
-        await both(async () => { await h.rest(300); await h.press("sport-span-Season"); await h.rest(1700); await h.scroll(160, 1400); await h.rest(1100); },
-          async () => { await picks("sport-span-Season"); await tv.rest(1700); await tv.keys("Down Down", 800); await tv.rest(600); },
-          async () => { await phone.rest(500); await phone.press("sport-span-Season"); await phone.rest(1500); await phone.scroll(260); await phone.rest(500); });
+        const live = async (x) => { if (!(await x.where("sport-span-Season"))) { x === tv ? await picks(PAGE.live) : await x.press(PAGE.live); await x.rest(400); } };
+        await both(async () => { await live(h); await h.press("sport-span-Season"); await h.rest(1500); await middle(h); await h.scroll(160, 1000); },
+          async () => { if (!(await tv.where("sport-span-Season"))) await tv.key("Back"); await tv.rest(300); await live(tv); await picks("sport-span-Season"); await tv.rest(900); await tv.key("Down"); await tv.rest(500); },
+          async () => { if (await phone.where("live-back")) { await phone.press("live-back"); await phone.rest(300); } await live(phone); await phone.press("sport-span-Season"); await phone.rest(900); await phone.scroll(260); });
+        say("tv", "Open one to see\nevery race");
+        await both(async () => { await h.press("lane-f1"); await h.rest(1000); await h.scroll(320, 1500); await h.rest(500); },
+          async () => { await picks("lane-f1"); await tv.rest(900); await tv.keys("Down Down Right", 500); },
+          async () => { await phone.press("sport-f1"); await phone.rest(1200); await phone.scroll(280); await phone.rest(500); });
       },
-      // One of them, from its line among the others; a phone has no lines, and picks it at the top.
-      async races() {
-        await both(async () => { await h.press("lane-f1"); await h.rest(1700); await h.scroll(360, 2200); await h.rest(1000); },
-          async () => { await picks("lane-f1"); await tv.rest(1700); await tv.keys("Down Down Right Right Down", 650); await tv.rest(600); },
-          async () => { await phone.rest(400); await phone.press("sport-f1"); await phone.rest(1700); await phone.scroll(300); await phone.rest(800); });
-      },
-      async now() {
-        const go = async (x) => { if (!(await x.where("live-tab-1"))) { await x.press(PAGE.live); await x.rest(500); } await x.press("live-tab-1"); await x.rest(1200); };
-        await both(async () => { await go(h); await middle(h); await h.scroll(170, 1700); await h.rest(1100); await h.scroll(150, 1600); await h.rest(900); },
-          async () => { if (!(await tv.where("live-tab-1"))) { await picks(PAGE.live); await tv.rest(500); } await picks("live-tab-1"); await tv.rest(1200); await tv.keys("Down Down Down Right Right Down", 850); },
-          async () => { await phone.rest(400); await go(phone); await phone.scroll(300); await phone.rest(900); await phone.scroll(260); });
-      },
-      // The TV has its search open, and the phone in someone's hand is where they type for it.
-      async typed() {
-        if (!looking) { await picks("nav-search"); await tv.rest(700); } looking = false;
-        await phone.press("nav-devices"); await phone.rest(700); await phone.press(`device-${tv.id}`); await phone.rest(800);
-        await phone.press("remote-text-input"); phone.board(true); phone.into = "say"; await phone.rest(350);
-        try { await phone.type("cosmos"); } finally { phone.into = null; }
-        await phone.rest(300); await phone.press("remote-text-send"); phone.board(false);
-        await phone.rest(3000); await phone.press("devices-back"); await both(() => picks(PAGE.home), async () => { await phone.rest(500); await phone.back(); });
-      },
+      // The phone says it, and one tap is the game. Everyone else goes home, where it begins again.
       async reminder() {
-        if (!later) return;
-        await phone.rest(700); await phone.told(later.title, later.finished ? "It’s over. See how it went" : "Starting now");
-        await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2200); await phone.scroll(240); await phone.rest(1300); await phone.press("live-back"); await phone.rest(400);
+        await both(async () => { if (!later) return; await phone.rest(300); await phone.told(later.title, later.finished ? "It’s over. See how it went" : "Starting now"); await phone.answer(`open:game/${encodeURIComponent(later.id)}`); await phone.rest(2600); await phone.press("live-back"); await phone.rest(300); await phone.press(PAGE.home); await phone.rest(400); },
+          async () => { await h.rest(1500); await h.press(PAGE.home); await h.find(RESUME); }, async () => { await tv.rest(1500); await picks(PAGE.home); });
       },
       async play() {
         fetchClip();
         if (!(await h.where("play"))) { if (!(await h.where("home-recent"))) { await h.press(PAGE.home); await h.rest(700); } await h.press(Array.from({ length: 12 }, (_, n) => `recent-${FILM}-${n}`)); await h.rest(900); }
-        await h.press("play"); await playsOn(h); await h.rest(500); await middle(h); await h.rest(2200);
-        await h.to(h.x - 60, h.y + 50); await h.press("player-devices"); await h.rest(900); await h.press(`device-${tv.id}`);
-      },
-      // From the page the movie was started on. Meanwhile everyone else goes home, where it begins again.
-      async keep() {
-        await both(async () => {
-          await h.rest(400); if (!(await h.where("sources"))) { await h.press(PAGE.home); await h.rest(700); await h.press(Array.from({ length: 12 }, (_, n) => `recent-${FILM}-${n}`)); await h.rest(900); }
-          await h.press("sources"); await h.find(OTHER); await h.rest(700); await h.press(`dl-new-${OTHER.slice(5)}`); await h.rest(800);
-          await h.press("close-sources"); await h.rest(200); await h.press("nav-downloads"); await h.rest(2600); await h.press("downloads-close"); await h.rest(300); await h.press(PAGE.home); await h.find(RESUME); await h.rest(600);
-        }, async () => {
-          // It says where its stream went, and is told OK.
-          await tv.rest(1200); if (await tv.where("taken-ok")) { await tv.key("OK"); await tv.rest(900); } await tv.seek(PAGE.home);
-        }, async () => { await phone.rest(900); if (await phone.where(PAGE.home)) await phone.press(PAGE.home); });
+        await h.press("play"); await playsOn(h); await h.rest(1100); await h.press("player-devices"); await h.find(`device-${tv.id}`); await h.rest(700); await h.press(`device-${tv.id}`);
       },
     };
     const does = {
@@ -486,7 +452,7 @@ const STORIES = {
         await h.press("play-on"); await h.rest(800); await h.press(`device-${tv.id}`); await h.rest(500);
       },
       async tv() {
-        await playsOn(tv); await tv.rest(3300);
+        await playsOn(tv); await tv.rest(alone ? 3300 : 4300);
         // A phone that sent it is out of sight now, and is home by the time it's back.
         if (small) scene_do(phone.id, "home");
       },
@@ -521,13 +487,13 @@ const STORIES = {
     bar.has(parts.map((p) => p.id));
     for (let i = 0, slips = 0; i < parts.length; ) {
       if (chosen) {
-        i = from(chosen); chosen = null; looking = false; const { at, by } = parts[i], who1 = who[by] ?? h;
+        i = from(chosen); chosen = null; chosenHere = true; const { at, by } = parts[i], who1 = who[by] ?? h;
         // Everyone has stopped by now, wherever they were. Their screens go dark for a moment, and come back on the right page.
         await curtain(all, () => { for (const x of all) scene_do(x.id, x === who1 ? at : "home"); }, who1, { home: who1 === h ? RESUME : "nav-search", movies: "hero-0", live: "live-tab-0" }[at] ?? (at.startsWith("sources") ? BEST : "play"));
       }
       const p = parts[i]; check?.part(p.id);
       bar.at(p.id); if (hero) { lead(p.room, p.lit); say(p.by, p.says); }
-      try { await does[p.id](); i++; }
+      try { await does[p.id](); i++; chosenHere = false; }
       catch (e) {
         if (e instanceof Left || (!(e instanceof Skip || e instanceof Lost) && ++slips > 5)) throw e;
         for (const x of all) x.stop();
@@ -553,6 +519,8 @@ const STORIES = {
     await h.rest(1500);
     // Jellyfin, playlists, add-ons, and all of them again.
     for (const n of [2, 3, 4, 0]) { await h.press(`src-filter-${n}`); await h.rest(1300); }
+    // One of them, kept on their server.
+    await h.press(`dl-new-${OTHER.slice(5)}`); await h.rest(2600);
   } },
   sport: { from: "live", async tell({ tv: h }) {
     for (const game of await window.jaskGames()) {
