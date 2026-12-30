@@ -1,0 +1,91 @@
+# our crates quick to build, Rune (built once) quick to run
+[profile.test.package.jasktv]
+opt-level = 0
+[profile.test.package.jasktv-core]
+opt-level = 0
+[profile.test.package.jasktv-engine]
+opt-level = 0
+[profile.test.package.jasktv-torrent]
+opt-level = 0
+[profile.test.package.rune]
+opt-level = 2
+[profile.test.package.rune-preview]
+opt-level = 2
+[profile.test.package.rune-el]
+opt-level = 2
+[profile.test.package.rune-runtime]
+opt-level = 2
+[profile.test.package.rune-runtime-a11y]
+opt-level = 2
+[profile.test.package.rune-runtime-paint]
+opt-level = 2
+[profile.test.package.rune-host]
+opt-level = 2
+[profile.test.package.rune-shell]
+opt-level = 2
+[profile.test.package.rune-devtools]
+opt-level = 2
+[profile.test.package.rune-kit-core]
+opt-level = 2
+[profile.test.package.rune-kit]
+opt-level = 2
+[profile.test.package.rune-headless]
+opt-level = 2
+[profile.test.package.rune-cli]
+opt-level = 2
+[profile.test.package.rune-psychoscript]
+opt-level = 2
+[profile.test.package.psychoscript-panel]
+opt-level = 2
+[profile.test.package.rune-www]
+opt-level = 2
+[profile.test.package.kit-gallery]
+opt-level = 2
+[profile.test.package.rune-media-av]
+opt-level = 2
+[profile.test.package.rune-gpu]
+opt-level = 2
+[profile.test.package.rune-window]
+opt-level = 2
+[profile.test.package.rune-a11y]
+opt-level = 2
+[profile.test.package.rune-wgsl]
+opt-level = 2
+[profile.test.package.rune-present]
+opt-level = 2
+[profile.test.package.rune-perf-monitor]
+opt-level = 2
+[profile.test.package.rune-transfer]
+opt-level = 2
+[profile.test.package.rune-objc]
+opt-level = 2
+[profile.test.package.rune-theme-opencode]
+opt-level = 2
+[profile.test.package.rune-win32]
+opt-level = 2
+[profile.test.package.rune-wayland]
+opt-level = 2
+[profile.test.package.rune-dbus]
+opt-level = 2
+[profile.test.package.rune-speech]
+opt-level = 2
+[profile.test.package.rune-x11]
+opt-level = 2
+[profile.test.package.rune-vk-ffi]
+opt-level = 2
+[profile.test.package.rune-wgsl-gpu]
+opt-level = 2
+[profile.test.package.rune-fs-watch]
+opt-level = 2
+[profile.test.package.rune-http]
+opt-level = 2
+[profile.test.package.rune-xkb]
+opt-level = 2
+[profile.test.package.rune-win-com]
+opt-level = 2
+[profile.test.package.rune-update]
+opt-level = 2
+[profile.test.package.rune-i18n]
+opt-level = 2
+[profile.test.package.rune-notify]
+opt-level = 2
