@@ -183,7 +183,7 @@ pub fn from_keeper(core: &Core, path: &str, within: Duration) -> Option<Got> {
     let work = match asked(path)? {
         Asked::Details(_) => Work::Read,
         Asked::Slots(..) => Work::Slots,
-        Asked::Page(_) => return None,
+        Asked::Page(_) | Asked::Downloads => return None,
     };
     core.lan.ask(&keeper(core, work)?, path, within)
 }
