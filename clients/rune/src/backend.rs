@@ -217,6 +217,10 @@ pub trait Backend {
     /// 0 to `volume_max`, 0 for muted.
     fn set_volume(&self, volume: f32);
 
+    /// One sound in Multiview: the chosen pane hears `volume`, every other pane is silent. Engines whose mute keeps
+    /// the audio clock running (Windows, Mac/Linux, Android) override it; the rest turn their volume down to zero.
+    fn set_audible(&self, on: bool, volume: f32) { self.set_volume(if on { volume } else { 0.0 }); }
+
     fn tracks(&self) -> Arc<[Track]>;
     /// The `index` of the playing audio track, -1 for none.
     fn audio_track(&self) -> i32;
@@ -241,24 +245,116 @@ pub trait Backend {
     fn facts(&self, fps: f64) -> Vec<(&'static str, String)>;
 }
 
-/// Starts playing `url` (a server URL that redirects to the file, or the file) at `start` seconds, after `delay` (a
-/// provider that was busy may need a moment to let go of the last connection), with this platform's engine.
-pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
+/// Pane slots a Multiview can play at once: lane 0 is the single player, lanes 1 to 3 the extra panes. Engines lease
+/// one lane each, so a new stream in the same lane waits for the old one while other lanes open at once.
+pub const LANES: u8 = 4;
+
+/// Keeps a pane slot in 0..LANES, so an engine's per-lane lease is never indexed outside it.
+fn clamped(lane: u8) -> u8 { lane.min(LANES - 1) }
+
+/// The engine on this platform, opening on `lane` (already in range).
+fn engine(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
     #[cfg(windows)]
-    return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
+    return Box::new(crate::video::Video::open_after_lane(lane, url, start, waker, prefs, delay));
     #[cfg(any(target_os = "macos", feature = "mpv"))]
-    return Box::new(crate::mac::Mac::open_after(url, start, waker, prefs, delay));
+    return Box::new(crate::mac::Mac::open_after_lane(lane, url, start, waker, prefs, delay));
     #[cfg(target_os = "android")]
     {
         // Media3 ExoPlayer is the sole Android decoder. The Kotlin host is always packaged;
         // host-build failures are reported through the Exo snapshot and fail the item there.
-        return Box::new(crate::exo::Exo::open_after(url, start, waker, prefs, delay));
+        return Box::new(crate::exo::Exo::open_after_lane(lane, url, start, waker, prefs, delay));
     }
+}
+
+/// Clamps the lane, then hands it to the engine. Apart so tests can see the lane an engine is given without opening one.
+fn opened(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration,
+    open: impl FnOnce(u8, String, f64, Option<Waker>, crate::prefs::Prefs, Duration) -> Box<dyn Backend>) -> Box<dyn Backend> {
+    open(clamped(lane), url, start, waker, prefs, delay)
+}
+
+/// Starts playing `url` in pane slot `lane` (0..LANES), as [`open`] does for the first player.
+pub fn open_lane(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
+    opened(lane, url, start, waker, prefs, delay, engine)
+}
+
+/// Starts playing `url` (a server URL that redirects to the file, or the file) at `start` seconds, after `delay` (a
+/// provider that was busy may need a moment to let go of the last connection), with this platform's engine.
+pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
+    open_lane(0, url, start, waker, prefs, delay)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backend that only listens to volume, to see what `set_audible` asks of an engine without one of its own.
+    struct Ear { surface: NativeSurface, heard: std::sync::Mutex<Vec<f32>> }
+    impl Ear {
+        fn new() -> Ear { Ear { surface: NativeSurface::new(), heard: std::sync::Mutex::new(Vec::new()) } }
+        fn heard(&self) -> Vec<f32> { self.heard.lock().unwrap().clone() }
+    }
+    impl Backend for Ear {
+        fn surface(&self) -> &NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { true }
+        fn playing(&self) -> bool { false }
+        fn time(&self) -> f64 { 0.0 }
+        fn duration(&self) -> f64 { 0.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, _play: bool) {}
+        fn seek(&self, _to: f64) {}
+        fn set_speed(&self, _speed: f64) {}
+        fn set_volume(&self, volume: f32) { self.heard.lock().unwrap().push(volume); }
+        fn tracks(&self) -> Arc<[Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _index: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _index: i32) {}
+        fn subtitles(&self, _at: f64) -> Subtitles { Subtitles::default() }
+        fn set_subtitles(&self, _how: How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<Reading> { None }
+        fn facts(&self, _fps: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    #[test]
+    fn a_silent_pane_gets_no_volume_and_hearing_it_again_gets_what_was_asked_for() {
+        let ear = Ear::new();
+        ear.set_audible(false, 0.8);
+        ear.set_audible(true, 0.8);
+        ear.set_audible(false, 0.8);
+        ear.set_audible(true, 0.35);
+        // Silence is 0.0 even with a user volume; coming back gives that volume, neither lost nor boosted.
+        assert_eq!(ear.heard(), vec![0.0, 0.8, 0.0, 0.35]);
+    }
+
+    #[test]
+    fn a_lane_past_the_last_one_is_kept_in_range() {
+        assert_eq!(LANES, 4);
+        for lane in 0..=255u8 { assert_eq!(clamped(lane), lane.min(LANES - 1)); }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for lane in [0, 3, 4, 9, 255] {
+            let got = seen.clone();
+            let _ = opened(lane, String::new(), 0.0, None, Default::default(), Duration::ZERO, move |lane, _, _, _, _, _| {
+                got.lock().unwrap().push(lane);
+                Box::new(Ear::new())
+            });
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![0, 3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn the_single_player_opens_on_lane_zero_as_before() {
+        // `open` hands lane 0 to `opened`: the same slot, the same call as before lanes existed.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = seen.clone();
+        let _ = opened(0, "http://127.0.0.1/x".into(), 0.0, None, Default::default(), Duration::ZERO, move |lane, _, _, _, _, _| {
+            got.lock().unwrap().push(lane);
+            Box::new(Ear::new())
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![0]);
+    }
 
     #[test]
     fn redirect_location_normalization() {
