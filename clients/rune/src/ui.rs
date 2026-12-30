@@ -11973,7 +11973,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
     if on_tv() {
         // TV text entry: a focusable field button opens the in-app TV keyboard modal, which also
         // offers the inline/system text field. No raw inline field focus trap on the page.
-        let secure = matches!(key, "tmdb-key" | "omdb-key" | "mdblist-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "server-password" | "plex-token" | "opensubtitles-password");
+        let secure = matches!(key, "tmdb-key" | "omdb-key" | "mdblist-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "server-password" | "plex-token" | "opensubtitles-password" | "debrid-key" | "import-password");
         let shown = if edit.text.is_empty() {
             hint.to_string()
         } else if secure {

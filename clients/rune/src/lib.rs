@@ -6555,6 +6555,13 @@ impl State {
             "pl-user" => &mut self.pl_user,
             "pl-pass" => &mut self.pl_pass,
             "pl-mac" => &mut self.pl_mac,
+            "debrid-key" => &mut self.ext.debrid_key,
+            "import-email" => &mut self.ext.import.email,
+            "import-password" => &mut self.ext.import.password,
+            "import-link" => &mut self.ext.import.link,
+            "import-url" => &mut self.ext.import.url,
+            "import-user" => &mut self.ext.import.username,
+            "import-mac" => &mut self.ext.import.mac,
             _ => return None,
         })
     }
@@ -6585,6 +6592,13 @@ impl State {
             "pl-user" => &self.pl_user.text,
             "pl-pass" => &self.pl_pass.text,
             "pl-mac" => &self.pl_mac.text,
+            "debrid-key" => &self.ext.debrid_key.text,
+            "import-email" => &self.ext.import.email.text,
+            "import-password" => &self.ext.import.password.text,
+            "import-link" => &self.ext.import.link.text,
+            "import-url" => &self.ext.import.url.text,
+            "import-user" => &self.ext.import.username.text,
+            "import-mac" => &self.ext.import.mac.text,
             _ => "",
         }
     }
