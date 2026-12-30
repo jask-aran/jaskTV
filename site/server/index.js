@@ -1,5 +1,5 @@
 // What the website needs a server for: clubs' badges at the size they're drawn, and the film in pieces.
-//   /site/live/badge/<picture>   /site/demo/clips/<film>   /site/app/app_bg.wasm   /site/get/<an app to download>
+//   /site/live/badge/<picture>   /site/demo/clips/<film>   /site/app/app_bg.wasm
 /** A badge, no larger than it's drawn, for a dark page where there's one. */
 async function badge(path) {
   for (const p of new Set([path, path.replace("/500-dark/", "/500/")])) {

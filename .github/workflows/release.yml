@@ -46,7 +46,8 @@ jobs:
       - if: matrix.app == 'windows'
         name: FFmpeg for Windows
         run: |
-          curl -fsSL -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip
+          # Each night there's a moment without it, while they put up the next.
+          curl -fsSL --retry 20 --retry-all-errors --retry-delay 30 -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip
           unzip -q ff.zip -d .local && mv .local/ffmpeg-n8.1-* .local/ffmpeg-win && rm ff.zip
       - if: contains(matrix.target, 'android')
         uses: actions/setup-java@v4
