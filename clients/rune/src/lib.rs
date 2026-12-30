@@ -12325,9 +12325,10 @@ pub(crate) fn launch() {
             { s.telling.front = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
         })
-        // A volume change still inside poll's coalescing window must not die with the process.
-        .on_quit(|s: &mut State, tx: &mut Tx| {
-            rooms::close_for_exit(s, tx);
+        // A volume change still inside poll's coalescing window must not die with the process, and an open
+        // room must be ended or left before the core beside us exits.
+        .on_quit(|s: &mut State, _tx: &mut Tx| {
+            rooms::close_for_quit(s);
             s.flush_volume();
             // The film being played too, or it couldn't start again at once.
             #[cfg(engine)]

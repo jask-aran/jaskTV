@@ -1974,6 +1974,40 @@ pub(crate) fn close_for_exit(s: &mut State, tx: &mut Tx) {
     if ui(|u| u.snapshot.open || (u.made_up && u.open)) { leave_room(s, tx); }
 }
 
+/// Sends one local core request and waits for its answer, bounded, so the app can finish a room end before it exits.
+/// The app can't rely on `on_quit_cleanup` here: Rune skips it when Android destroys the last activity.
+#[cfg(not(target_arch = "wasm32"))]
+fn post_bounded(target: &str, body: &str, waiting: std::time::Duration) -> bool {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(waiting)).build().into();
+    match agent.post(target).header("Content-Type", "text/plain").send(body.as_bytes()) {
+        Ok(mut r) => r.body_mut().read_to_vec().is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// The app is quitting: end or leave the room in one bounded request that finishes before the process can disappear,
+/// so the code room is unregistered now and guests are told, rather than waiting for expiry or a later start's retry.
+pub(crate) fn close_for_quit(s: &mut State) {
+    if ui(|u| u.made_up) {
+        if ui(|u| u.open || u.snapshot.open) { reset(); close_panel(s); }
+        return;
+    }
+    if !ui(|u| u.snapshot.open) { return; }
+    invalidate_poll();
+    let target = crate::net::url("/api/room/leave");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = post_bounded(&target, "{}", std::time::Duration::from_secs(2));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = target;
+        crate::net::post("/api/room/leave", "{}".into());
+    }
+    reset();
+    if let Some(p) = &mut s.play { p.tv_controls_hidden = false; }
+}
+
 /// The code in a room link (`https://zedtv.jask-aran.com/r/CODE`), or None for any other address.
 pub(crate) fn link_code(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
@@ -3202,6 +3236,62 @@ mod tests {
         // The Android App Link filter takes /r/ links into the app.
         let manifest = include_str!("../android/AndroidManifest.xml");
         assert!(manifest.contains("android:pathPrefix=\"/r/\""), "the manifest's autoVerify filter has /r/");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn quitting_ends_the_room_before_on_quit_returns() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _lock = crate::net::test_lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let answered = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen2, answered2, stop2) = (seen.clone(), answered.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut handled = false;
+            while !stop2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                        // Delay the answer so only a call that waits for it can see it before returning.
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        answered2.store(true, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+                        let _ = stream.flush();
+                        handled = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+            handled
+        });
+        crate::net::set_manual_here(format!("http://{addr}"), String::new());
+        let mut s = state();
+        adopt(&mut s, Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            ..Default::default()
+        });
+        ui(|u| u.open = true);
+        close_for_quit(&mut s);
+        let did_answer = answered.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        let handled = server.join().unwrap();
+        let request = seen.lock().unwrap().clone();
+        crate::net::clear_manual_here();
+        assert!(handled && did_answer, "the leave was answered before quit returned: {request:?}");
+        assert!(request.starts_with("POST /api/room/leave "), "the room was left through core: {request:?}");
+        assert!(!snapshot(&s).open && !is_open(&s), "the room is forgotten once it is left");
     }
 
     #[test]
