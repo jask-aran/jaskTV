@@ -253,7 +253,7 @@ fn resolve(key: &str, look: &(impl Lookup + ?Sized)) -> Option<(Source, Option<S
         }
         _ => return None,
     }
-    Some((Source::Login, look.login(key)?))
+    Some((Source::Login, Some(look.login(key)?)))
 }
 
 fn holder_row(core: &Core, row: Value) -> Value {
@@ -462,7 +462,7 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
     } else {
         room_note(&limits)
     };
-    let capacity = Capacity { panes: panes_left, device_max, limits, note: room_note(&limits) };
+    let capacity = Capacity { panes: panes_left, device_max, note: room_note(&limits), limits };
     Decision { accepted, held, rejected, capacity, note }
 }
 

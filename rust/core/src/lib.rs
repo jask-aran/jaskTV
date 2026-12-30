@@ -26,6 +26,8 @@ mod jobs;
 mod library;
 mod media;
 mod multiview;
+#[allow(dead_code)]
+pub mod recordings;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
