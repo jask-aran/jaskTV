@@ -450,13 +450,15 @@ mod tests {
         overlay: bool,
         unsupported: AtomicBool,
         playing: AtomicBool,
+        at: Mutex<f64>,
+        held: Mutex<Option<(f64, f64)>>,
         log: Mutex<Vec<String>>,
     }
 
     impl Probe {
         fn new(overlay: bool) -> Arc<Probe> {
             Arc::new(Probe { surface: NativeSurface::new(), overlay, unsupported: AtomicBool::new(false),
-                playing: AtomicBool::new(false), log: Mutex::new(Vec::new()) })
+                playing: AtomicBool::new(false), at: Mutex::new(0.0), held: Mutex::new(None), log: Mutex::new(Vec::new()) })
         }
     }
 
@@ -470,7 +472,8 @@ mod tests {
         fn loading(&self) -> bool { false }
         fn ended(&self) -> bool { false }
         fn playing(&self) -> bool { self.0.playing.load(Ordering::Relaxed) }
-        fn time(&self) -> f64 { 0.0 }
+        fn time(&self) -> f64 { *self.0.at.lock().unwrap() }
+        fn held(&self) -> Option<(f64, f64)> { *self.0.held.lock().unwrap() }
         fn duration(&self) -> f64 { 0.0 }
         fn speed(&self) -> f64 { 1.0 }
         fn set_playing(&self, play: bool) { self.0.playing.store(play, Ordering::Relaxed); self.0.log.lock().unwrap().push(format!("playing:{play}")); }
@@ -568,6 +571,27 @@ mod tests {
             assert!((got[0] - want[0]).abs() <= 1.0 && (got[1] - want[1]).abs() <= 1.0
                 && (got[2] - want[2]).abs() <= 1.0 && (got[3] - want[3]).abs() <= 1.0, "pane {i} at {got:?}, not {want:?}");
         }
+    }
+
+    /// On a phone the hidden Multiview centre transport keeps the 10 s skips for a live stream with a rewind buffer.
+    #[test]
+    fn hidden_multiview_controls_keep_the_live_skips_on_a_phone() {
+        if !phone_layout() || on_tv() { return; }
+        let probe = Probe::new(false);
+        probe.playing.store(true, Ordering::Relaxed);
+        *probe.at.lock().unwrap() = 150.0;
+        *probe.held.lock().unwrap() = Some((100.0, 400.0));
+        let inside = probe.clone();
+        let mut rt = runtime(size(), move |s| panes_into(s, &["live|u|a"], &[inside]));
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        rt.update(|s, _| {
+            let p = s.play.as_mut().expect("the chosen pane drives the play");
+            p.tv_controls_hidden = true;
+            p.shown_until = 0.0;
+        });
+        frames(&mut rt, 3);
+        assert!(rt.state.play.as_ref().is_some_and(|p| p.live_span(rt.state.clock).is_some()), "the live stream has a rewind buffer");
+        assert!(has(&rt, "rewind") && has(&rt, "forward"), "hidden Multiview controls still offer the 10 s skips");
     }
 
     #[test]
