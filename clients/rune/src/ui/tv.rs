@@ -25,7 +25,7 @@ fn downloads_pill(s: &State) -> El {
         }
     }
     if !pending && !s.downloads_open {
-        return glass_circle(&icons::DOWNLOAD, "Downloads", tv_metrics::TOPBAR_CIRCLE * u).key("nav-downloads").tv()
+        return glass_circle(&icons::DOWNLOAD, crate::t!("Downloads"), tv_metrics::TOPBAR_CIRCLE * u).key("nav-downloads").tv()
             .on_press(|s: &mut State| s.toggle_downloads());
     }
     let speed: u64 = running.iter().map(|d| d.speed).fold(0u64, u64::saturating_add);
@@ -38,13 +38,13 @@ fn downloads_pill(s: &State) -> El {
         let mut parts: Vec<String> = Vec::new();
         if speed > 0 { parts.push(speed_text(speed)); }
         if size > 0.0 { parts.push(format!("{:.0}%", frac * 100.0)); }
-        if parts.is_empty() { parts.push("Downloading".to_string()); }
+        if parts.is_empty() { parts.push(crate::t!("chrome.downloading").to_string()); }
         parts.join(" · ")
     } else {
         let mut parts: Vec<String> = Vec::new();
-        if failed > 0 { parts.push(format!("{failed} failed")); }
-        if queued > 0 { parts.push(format!("{queued} queued")); }
-        if parts.is_empty() { parts.push("Downloads".to_string()); }
+        if failed > 0 { parts.push(crate::tf!("chrome.failedCount", "count" => failed)); }
+        if queued > 0 { parts.push(crate::tf!("chrome.queuedCount", "count" => queued)); }
+        if parts.is_empty() { parts.push(crate::t!("Downloads").to_string()); }
         parts.join(" · ")
     };
     let icon_color = if !running.is_empty() {
@@ -72,7 +72,7 @@ fn downloads_pill(s: &State) -> El {
     )
         .hover_fill(white(0.2))
         .cursor(Cursor::Pointer)
-        .help("Downloads")
+        .help(crate::t!("Downloads")).label(crate::t!("Downloads"))
         .tv()
         .on_press(|s: &mut State| s.toggle_downloads())
         .child(icon(&icons::DOWNLOAD, tv_metrics::TOPBAR_DL_ICON * u).color(icon_color))
@@ -134,7 +134,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     // A submitted search (or the search keyboard open) marks the button with a rim, as the
     // selected Settings gear and the active downloads pill are marked; focus itself stays the
     // glass wash, so the two never read as one state.
-    let mut search = glass_circle(&icons::SEARCH, "Search", tv_metrics::TOPBAR_CIRCLE * u).key("nav-search").tv()
+    let mut search = glass_circle(&icons::SEARCH, crate::t!("Search"), tv_metrics::TOPBAR_CIRCLE * u).key("nav-search").tv()
         .on_press(|s: &mut State, tx: &mut Tx| s.open_tv_search(tx));
     if searching(s) || (s.tv_keys && s.tv_field_key == "search") {
         search = search.border(1.5, white(0.5));
@@ -146,7 +146,7 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
     }
     let buttons = row().gap(tv_metrics::TOPBAR_BUTTON_GAP * u).items_center().child(search).children(syncing::button(s, tv_metrics::TOPBAR_CIRCLE * u));
     #[cfg(linked)]
-    let buttons = buttons.children(crate::devices::linked().then(|| glass_circle(&icons::DEVICES, "Devices", tv_metrics::TOPBAR_CIRCLE * u).key("nav-devices").tv()
+    let buttons = buttons.children(crate::devices::linked().then(|| glass_circle(&icons::DEVICES, crate::t!("Devices"), tv_metrics::TOPBAR_CIRCLE * u).key("nav-devices").tv()
         .on_press(|s: &mut State| crate::devices::show(s, None)).children(devices_badge(s))));
     let buttons = buttons.child(downloads).child(settings);
     // Left at the first tab / Right at the Settings gear must not fall through the bar's
@@ -225,43 +225,43 @@ fn server_kind_shown(s: &State) -> crate::model::ServerKind {
 /// The hint shown for a field the TV keyboard edits (the same hints the page fields carry).
 pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
     match key {
-        "search" => SEARCH_WORDS,
+        "search" => search_words(),
         "jellyfin-address" => "http://server:8096",
-        "jellyfin-user" => "Username",
-        "jellyfin-password" => "Password",
+        "jellyfin-user" => crate::t!("Username"),
+        "jellyfin-password" => crate::t!("Password"),
         "server-address" => match server_kind_shown(s) {
             crate::model::ServerKind::Silo => "https://silo.example",
             crate::model::ServerKind::Plex => "http://server:32400",
             _ => "http://server:8096",
         },
-        "server-user" => if server_kind_shown(s) == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" },
-        "server-password" => if server_kind_shown(s) == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" },
-        "plex-token" => "Plex token",
-        "mdblist-key" => "Paste your MDBList key",
-        "opensubtitles-user" => "OpenSubtitles username",
-        "opensubtitles-password" => "OpenSubtitles password",
+        "server-user" => if server_kind_shown(s) == crate::model::ServerKind::Silo { crate::t!("Username # profile") } else { crate::t!("Username") },
+        "server-password" => if server_kind_shown(s) == crate::model::ServerKind::Silo { crate::t!("Password # PIN") } else { crate::t!("Password") },
+        "plex-token" => crate::t!("Plex token"),
+        "mdblist-key" => crate::t!("Paste your MDBList key"),
+        "opensubtitles-user" => crate::t!("OpenSubtitles username"),
+        "opensubtitles-password" => crate::t!("OpenSubtitles password"),
         "addon-address" => "https://…/manifest.json",
-        "fix-name" => "Its name",
-        "folder-path" => if s.manage.server { "Folder on the server" } else { r"D:\Movies or \\nas\movies" },
-        "profile-name" => "Name",
-        "tmdb-key" => "Paste your TMDB key",
-        "omdb-key" => "Paste your OMDB key",
-        "pair-code" => "Pairing code",
-        "room-code-input" => "Room code",
-        "approve-code" => "Sign-in code from the other device",
+        "fix-name" => crate::t!("Its name"),
+        "folder-path" => if s.manage.server { crate::t!("Folder on the server") } else { r"D:\Movies or \\nas\movies" },
+        "profile-name" => crate::t!("Name"),
+        "tmdb-key" => crate::t!("Paste your TMDB key"),
+        "omdb-key" => crate::t!("Paste your OMDB key"),
+        "pair-code" => crate::t!("Pairing code"),
+        "room-code-input" => crate::t!("Room code"),
+        "approve-code" => crate::t!("Sign-in code from the other device"),
         "server-addr" => "https://192.168.1.20:7000",
-        "server-secret" => "Access secret (manual only)",
-        "pl-name" => "Name (optional)",
+        "server-secret" => crate::t!("Access secret (manual only)"),
+        "pl-name" => crate::t!("Name (optional)"),
         "pl-url" => match s.pl_kind {
             1 => "https://example.com/list.m3u",
             2 => "http://portal.example:8080",
             _ => "http://provider.example:8000",
         },
-        "pl-user" => "Xtream username",
-        "pl-pass" => "Xtream password",
-        "pl-mac" => "MAC address (AA:BB:CC:DD:EE:FF)",
-        "debrid-key" => "Paste your API key",
-        _ => "Text",
+        "pl-user" => crate::t!("Xtream username"),
+        "pl-pass" => crate::t!("Xtream password"),
+        "pl-mac" => crate::t!("MAC address (AA:BB:CC:DD:EE:FF)"),
+        "debrid-key" => crate::t!("Paste your API key"),
+        _ => crate::t!("Text"),
     }
 }
 
@@ -365,7 +365,7 @@ pub(super) fn find_keys(s: &State) -> El {
     let mut keys = col().key("find-keys").w(FIND_KEYS_W).h_full().shrink_by(0.0).pl(page_start() + content_inset()).pt(page_header() + 8.0).gap(GAP)
         .child(row().w(wide).h(42.0).px(12.0).gap(8.0).mb(5.0).radius(11.0).items_center().fill(white(0.07)).border(1.0, white(0.14))
             .child(icon(&icons::SEARCH, 15.0).color(white(0.6)))
-            .child(label(if text.is_empty() { "Search".to_string() } else { text.clone() }, 15.0, 500.0, if text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
+            .child(label(if text.is_empty() { crate::t!("Search").to_string() } else { text.clone() }, 15.0, 500.0, if text.is_empty() { white(0.5) } else { Color::WHITE }).truncate().grow(1.0).shrink()));
     // One press up from the keys: another device to type on.
     #[cfg(linked)]
     { keys = keys.children(crate::devices::typists_row(s, Some(wide)).map(|r| r.mb(1.0))); }
@@ -379,12 +379,12 @@ pub(super) fn find_keys(s: &State) -> El {
     let half = (wide - GAP) / 2.0;
     keys = keys
         .child(row().key("kb-row-space").gap(GAP)
-            .child(press("kb-space".into(), "Space", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_char(' ')))
-            .child(press("kb-back".into(), "⌫", third, 14.0, false).help("Backspace").on_press(|s: &mut State| s.tv_keyboard_backspace()))
-            .child(press("kb-clear".into(), "Clear", third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_clear())))
+            .child(press("kb-space".into(), crate::t!("Space"), third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_char(' ')))
+            .child(press("kb-back".into(), "⌫", third, 14.0, false).help(crate::t!("Backspace")).label(crate::t!("Backspace")).on_press(|s: &mut State| s.tv_keyboard_backspace()))
+            .child(press("kb-clear".into(), crate::t!("Clear"), third, 12.5, false).on_press(|s: &mut State| s.tv_keyboard_clear())))
         .child(row().key("kb-row-done").gap(GAP)
-            .child(press("tv-kb-system".into(), "Keyboard", half, 12.5, false).help("Type with the system keyboard").on_press(|s: &mut State, tx: &mut Tx| { s.open_tv_keyboard("search"); s.tv_keyboard_system = true; tx.focus("tv-kb-input", true); }))
-            .child(press("kb-done".into(), "Done", half, 12.5, true).on_press(|s: &mut State, tx: &mut Tx| if let Some(first) = first_found(s) { tx.focus_when_shown(first, true); })));
+            .child(press("tv-kb-system".into(), crate::t!("Keyboard"), half, 12.5, false).help(crate::t!("Type with the system keyboard")).on_press(|s: &mut State, tx: &mut Tx| { s.open_tv_keyboard("search"); s.tv_keyboard_system = true; tx.focus("tv-kb-input", true); }))
+            .child(press("kb-done".into(), crate::t!("Done"), half, 12.5, true).on_press(|s: &mut State, tx: &mut Tx| if let Some(first) = first_found(s) { tx.focus_when_shown(first, true); })));
     keys
 }
 
@@ -396,30 +396,30 @@ pub(super) fn find_keys(s: &State) -> El {
 pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
     let field_key = s.tv_field_key;
     let hint = field_hint(s, field_key);
-    let title = if field_key == "search" { "Search" } else { "Edit field" };
+    let title = if field_key == "search" { crate::t!("Search") } else { crate::t!("Edit field") };
     let shift = s.tv_keyboard_shift;
     let panel_w = (w - 54.0).clamp(tv_metrics::KB_PANEL_MIN_W, tv_metrics::KB_PANEL_MAX_W);
     let key_w = ((panel_w - 37.0 - 11.0 * 7.0) / 12.0).clamp(tv_metrics::KB_KEY_MIN_W, tv_metrics::KB_KEY_MAX_W);
     let toggle = if s.tv_keyboard_system {
         row().key("tv-kb-grid").h(tv_metrics::KB_TOGGLE_H).px(14.0).radius(20.0).items_center()
             .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.34), white(0.15)).cursor(Cursor::Pointer)
-            .help("Use the on-screen keys")
+            .help(crate::t!("Use the on-screen keys"))
             .tv()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.tv_keyboard_system = false;
                 tx.focus("kb-a", true);
             })
-            .child(label("Use on-screen keys", tv_metrics::BODY, 600.0, Color::WHITE))
+            .child(label(crate::t!("Use on-screen keys"), tv_metrics::BODY, 600.0, Color::WHITE))
     } else {
         row().key("tv-kb-system").h(tv_metrics::KB_TOGGLE_H).px(14.0).radius(20.0).items_center()
             .fill(white(0.16)).gradient(white(0.12), black(0.18)).hover_fill(white(0.26)).border_gradient(1.0, white(0.34), white(0.15)).cursor(Cursor::Pointer)
-            .help("Type with the system keyboard")
+            .help(crate::t!("Type with the system keyboard"))
             .tv()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.tv_keyboard_system = true;
                 tx.focus("tv-kb-input", true);
             })
-            .child(label("System keyboard", tv_metrics::BODY, 600.0, Color::WHITE))
+            .child(label(crate::t!("System keyboard"), tv_metrics::BODY, 600.0, Color::WHITE))
     };
     // Cap the panel at 92% of the window height and scroll past that: on a normal window the
     // cap never binds and the layout is unchanged, but on a short viewport the grid (plus the
@@ -442,7 +442,7 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
                 .child(system_field(s, hint)))
             .child(row().w_full().items_center()
                 .child(el().grow(1.0))
-                .child(key_button("kb-done".to_string(), "Done", key_w * 2.4, tv_metrics::KB_DONE_LABEL, true).tv()
+                .child(key_button("kb-done".to_string(), crate::t!("Done"), key_w * 2.4, tv_metrics::KB_DONE_LABEL, true).tv()
                     .on_press(|s: &mut State| s.close_tv_keyboard())));
     } else {
         let raw = s.tv_field_text(field_key);
@@ -476,22 +476,22 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
                 .on_press(|s: &mut State| s.tv_keyboard_char('#')))
             .child(key_button(kb_id('!'), "!", key_w, tv_metrics::KB_KEY_LABEL, false).tv()
                 .on_press(|s: &mut State| s.tv_keyboard_char('!')))
-            .child(key_button("kb-shift".to_string(), "Shift", key_w * 1.7, tv_metrics::KB_ACTION_LABEL, shift).tv()
+            .child(key_button("kb-shift".to_string(), crate::t!("Shift"), key_w * 1.7, tv_metrics::KB_ACTION_LABEL, shift).tv()
                 .on_press(|s: &mut State| s.tv_keyboard_shift = !s.tv_keyboard_shift))
-            .child(key_button("kb-space".to_string(), "Space", key_w * 3.0, tv_metrics::KB_ACTION_LABEL, false).tv()
+            .child(key_button("kb-space".to_string(), crate::t!("Space"), key_w * 3.0, tv_metrics::KB_ACTION_LABEL, false).tv()
                 .on_press(|s: &mut State| s.tv_keyboard_char(' ')))
             .child(key_button("kb-back".to_string(), "⌫", key_w * 1.6, 14.5, false).tv()
-                .help("Backspace")
+                .help(crate::t!("Backspace")).label(crate::t!("Backspace"))
                 .on_press(|s: &mut State| s.tv_keyboard_backspace()))
-            .child(key_button("kb-clear".to_string(), "Clear", key_w * 1.8, tv_metrics::KB_ACTION_LABEL, false).tv()
+            .child(key_button("kb-clear".to_string(), crate::t!("Clear"), key_w * 1.8, tv_metrics::KB_ACTION_LABEL, false).tv()
                 .on_press(|s: &mut State| s.tv_keyboard_clear()))
-            .child(key_button("kb-done".to_string(), "Done", key_w * 2.1, tv_metrics::KB_DONE_LABEL, true).tv()
+            .child(key_button("kb-done".to_string(), crate::t!("Done"), key_w * 2.1, tv_metrics::KB_DONE_LABEL, true).tv()
                 .on_press(|s: &mut State| s.close_tv_keyboard()));
         panel_col = panel_col.child(grid).child(actions);
     }
     let panel = glass(panel_col, 32.0, 0.72)
         .role("dialog")
-        .label("TV keyboard")
+        .label(crate::t!("TV keyboard")).lang(crate::i18n::tag())
         .modal(true, |s: &mut State| s.close_tv_keyboard())
         .directional_focus()
         .on_background_press(|_: &mut State| {});
@@ -504,40 +504,40 @@ pub(super) fn tv_keyboard(s: &State, w: f32) -> El {
 /// How an action of a card's menu is drawn and called, on any device.
 pub(super) fn context_action(s: &State, action: &crate::TvContextAction) -> (&'static rune::Icon, String) {
     match action {
-        crate::TvContextAction::OpenTitle(_) => (&icons::INFO, "Open details".to_string()),
-        crate::TvContextAction::ResumeWatching(_) => (&icons::PLAY, "Resume".to_string()),
+        crate::TvContextAction::OpenTitle(_) => (&icons::INFO, crate::t!("Open details").to_string()),
+        crate::TvContextAction::ResumeWatching(_) => (&icons::PLAY, crate::t!("Resume").to_string()),
         crate::TvContextAction::ToggleWatchlist(card) => {
             if s.watchlisted(&**card) {
-                (&icons::STAR_FILLED, "Remove from Watchlist".to_string())
+                (&icons::STAR_FILLED, crate::t!("Remove from Watchlist").to_string())
             } else {
-                (&icons::STAR, "Add to Watchlist".to_string())
+                (&icons::STAR, crate::t!("Add to Watchlist").to_string())
             }
         }
         crate::TvContextAction::RemoveWatching(_) => {
-            (&icons::CLOSE, "Remove from Continue watching".to_string())
+            (&icons::CLOSE, crate::t!("Remove from Continue watching").to_string())
         }
         crate::TvContextAction::OpenSources { card, episode } => (
             &icons::LAYERS,
             if episode.is_some() {
-                "Episode sources".to_string()
+                crate::t!("Episode sources").to_string()
             } else if card.show {
-                "Show sources".to_string()
+                crate::t!("Show sources").to_string()
             } else {
-                "Sources".to_string()
+                crate::t!("Sources").to_string()
             },
         ),
-        crate::TvContextAction::LiveStreams(_) => (&icons::LAYERS, "Choose a stream".to_string()),
-        crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, "Watch live".to_string()),
-        crate::TvContextAction::LivePast { .. } => (&icons::PLAY, "Start from the beginning".to_string()),
-        crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { format!("Cancel reminder: {}", r.title) } else { format!("Remind me: {}", r.title) }),
+        crate::TvContextAction::LiveStreams(_) => (&icons::LAYERS, crate::t!("Choose a stream").to_string()),
+        crate::TvContextAction::LiveChannel(_) => (&icons::PLAY, crate::t!("Watch live").to_string()),
+        crate::TvContextAction::LivePast { .. } => (&icons::PLAY, crate::t!("Start from the beginning").to_string()),
+        crate::TvContextAction::LiveRemind(r) => (&icons::BELL, if s.reminded(&r.id) { crate::tf!("chrome.cancelReminder", "title" => &r.title) } else { crate::tf!("chrome.remindMe", "title" => &r.title) }),
         crate::TvContextAction::Watched(mark) => (if mark.on { &icons::CHECK } else { &icons::CLOSE }, mark.words()),
         crate::TvContextAction::Files(_) => (&icons::FOLDER, super::MANAGE_FILES.to_string()),
         crate::TvContextAction::TitleEpisodeSources { .. } => {
-            (&icons::LAYERS, "Choose sources".to_string())
+            (&icons::LAYERS, crate::t!("Choose sources").to_string())
         }
         crate::TvContextAction::QuickDownloadEpisode { .. }
         | crate::TvContextAction::QuickDownloadTitleEpisode { .. } => {
-            (&icons::DOWNLOAD, "Quick download".to_string())
+            (&icons::DOWNLOAD, crate::t!("Quick download").to_string())
         }
     }
 }
@@ -566,7 +566,7 @@ pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
         let act = action.clone();
         let mut btn = row().key(format!("ctx-{i}")).w_full().h(tv_metrics::CTX_ROW_H).px(14.0).gap(12.0).radius(12.0).items_center()
             .fill(white(0.1)).gradient(white(0.09), black(0.13)).hover_fill(white(0.2)).cursor(Cursor::Pointer)
-            .help(caption.clone())
+            .help(caption.clone()).label(caption.clone()).role("button")
             .tv()
             .on_press(move |s: &mut State, tx: &mut Tx| s.activate_tv_context(act.clone(), tx))
             .child(icon(ic, 20.0).color(Color::WHITE))
@@ -576,10 +576,10 @@ pub(super) fn tv_context_menu(s: &State, w: f32, _h: f32) -> El {
         }
         panel_col = panel_col.child(btn);
     }
-    panel_col = panel_col.child(label("Back closes", tv_metrics::CAPTION, 400.0, white(0.45)));
+    panel_col = panel_col.child(label(crate::t!("Back closes"), tv_metrics::CAPTION, 400.0, white(0.45)));
     let panel = glass(panel_col, 32.0, 0.62)
         .role("dialog")
-        .label("Options")
+        .label(crate::t!("Options")).lang(crate::i18n::tag())
         .modal(true, |s: &mut State| s.dismiss_tv_context())
         .directional_focus()
         .on_background_press(|_: &mut State| {});
@@ -612,12 +612,12 @@ pub(super) fn hold_progress_overlay(anchor: &str, progress: &rune::Live<f32>) ->
             .border_gradient(2.5, c(0xD9E9FF).alpha(0.95), white(0.05)).live_rotation(progress));
     let pill = glass(row().h(tv_metrics::HOLD_PILL_H).px(10.0).gap(8.0).radius(19.0).items_center(), 24.0, 0.62)
         .key("tv-hold-progress")
-        .help("Hold for options")
+        .help(crate::t!("Hold for options"))
         .role("status")
-        .label("Hold for options")
+        .label(crate::t!("Hold for options"))
         .inert()
         .child(ring)
-        .child(label("Hold for options", tv_metrics::HOLD_LABEL, 600.0, white(0.8)).shrink());
+        .child(label(crate::t!("Hold for options"), tv_metrics::HOLD_LABEL, 600.0, white(0.8)).shrink());
     if anchor.trim().is_empty() {
         return row().pin(Some(0.0), None, Some(0.0), Some(31.0)).justify_center().child(pill);
     }

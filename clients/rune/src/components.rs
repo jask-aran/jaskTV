@@ -314,7 +314,7 @@ fn glass_circle_of(i: &'static rune::Icon, help: &str, size: f32, live: bool) ->
 /// [`glass_circle`] with something other than an icon in it.
 pub fn glass_circle_around(face: El, help: &str, size: f32, live: bool) -> El {
     glass_material_with(el().size(size, size).radius(size / 2.0).center(), GlassKind::Transparent, 16.0, 0.55, live)
-        .hover_fill(white(0.2)).cursor(Cursor::Pointer).help(help)
+        .hover_fill(white(0.2)).cursor(Cursor::Pointer).role("button").label(help).help(help)
         .tv().focus_fill(white(0.24))
         .child(face)
 }

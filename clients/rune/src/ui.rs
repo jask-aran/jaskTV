@@ -1432,7 +1432,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::trace::enabled() {
         crate::trace::note_visible_bytes(s.images.visible_bytes());
     }
-    let root = view_inner(s, cx);
+    let root = view_inner(s, cx).lang(crate::i18n::tag());
     let root = if !desktop_layout() { root } else {
         let list = s.keys.list.then(|| shortcuts::sheet(s, cx.window_size().0));
         root.children(list).on_any_press(|s: &mut State, button, _, tx| shortcuts::mouse(s, button, tx))
@@ -2006,8 +2006,8 @@ fn ask_card(s: &State, w: f32) -> El {
     // A sheet's dark inside hides the frosting over a dark page, and this one is small enough to do without it.
     let panel = if tv { glass_sheet(body, 32.0, 0.6) } else { crate::components::glass_sidebar(body, 32.0) }.role("dialog");
     let panel = match (&s.ask_note, s.asks.first()) {
-        (Some(note), _) => panel.label("Signing in").modal(true, |s: &mut State| s.ask_note = None).child(title(note.clone()))
-            .child(main_button("ask-done", "OK", |s, _| s.ask_note = None).tv_first()),
+        (Some(note), _) => panel.label(crate::t!("Signing in")).lang(crate::i18n::tag()).modal(true, |s: &mut State| s.ask_note = None).child(title(note.clone()))
+            .child(main_button("ask-done", crate::t!("OK"), |s, _| s.ask_note = None).tv_first()),
         (None, Some(ask)) => {
             let numbers = row().gap(if tv { 9.0 } else { 10.0 }).children(ask.choices.iter().enumerate().map(|(n, number)| {
                 let picked = number.clone();
@@ -2016,10 +2016,10 @@ fn ask_card(s: &State, w: f32) -> El {
                     .child(label(format!("{} {}", &number[..3.min(number.len())], &number[3.min(number.len())..]), if tv { 15.0 } else { 17.0 }, 600.0, Color::WHITE))
             }).collect::<Vec<_>>());
             // Closing it answers nothing: it's asked again when the app is next opened, until it runs out.
-            panel.label("Signing in").modal(true, |s: &mut State| { s.asks.remove(0); })
-                .child(title(format!("{} is signing in to your account", ask.name))).child(words("If that’s you, pick the number it’s showing.")).child(numbers)
+            panel.label(crate::t!("Signing in")).lang(crate::i18n::tag()).modal(true, |s: &mut State| { s.asks.remove(0); })
+                .child(title(crate::tf!("chrome.signInToAccount", "name" => ask.name))).child(words(crate::t!("If that’s you, pick the number it’s showing."))).child(numbers)
                 // A stray OK on a remote lets nobody in.
-                .child(button("ask-no", "It isn’t me", |s, _| s.answer_ask(None)).tv_first())
+                .child(button("ask-no", crate::t!("It isn’t me"), |s, _| s.answer_ask(None)).tv_first())
         }
         _ => return el(),
     };
@@ -2034,13 +2034,13 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
     let tv = on_tv();
     let key_w = if tv { ((w - 78.0) / 3.0).clamp(37.0, 61.0) } else { ((w - 92.0) / 3.0).clamp(44.0, 72.0) };
     let title = match e.step {
-        PinStep::Unlock => "Enter the family PIN",
-        PinStep::New => "Choose a four-digit PIN",
-        PinStep::Confirm(_) => "Enter it again",
+        PinStep::Unlock => crate::t!("Enter the family PIN"),
+        PinStep::New => crate::t!("Choose a four-digit PIN"),
+        PinStep::Confirm(_) => crate::t!("Enter it again"),
     };
     let note = match (&e.step, e.wrong) {
-        (PinStep::Unlock, true) => "That PIN isn't right. Try again.",
-        (PinStep::New, true) => "Those didn't match. Choose it again.",
+        (PinStep::Unlock, true) => crate::t!("That PIN isn't right. Try again."),
+        (PinStep::New, true) => crate::t!("Those didn't match. Choose it again."),
         _ => "",
     };
     let mut dots = row().gap(if tv { 12.0 } else { 14.0 }).h(if tv { 17.0 } else { 20.0 }).items_center();
@@ -2082,7 +2082,7 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
                         b
                     }
                 }
-                9 => key("Cancel", "pin-cancel".into())
+                9 => key(crate::t!("Cancel"), "pin-cancel".into())
                     .tv()
                     .on_press(|s: &mut State| s.pin_entry = None),
                 10 => key("0", "pin-0".into())
@@ -2108,7 +2108,7 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
     )
     // A modal trap (digit 1 autofocuses via tv_first): arrows cycle the pad, Escape/an outside
     // press cancels entry, and focus returns to whatever opened it.
-    .role("dialog").label("Family PIN").modal(true, |s: &mut State| s.pin_entry = None)
+    .role("dialog").label(crate::t!("Family PIN")).lang(crate::i18n::tag()).modal(true, |s: &mut State| s.pin_entry = None)
     .child(label(title, if tv { 15.5 } else { 18.0 }, 700.0, c(INK)))
     .child(dots)
     .child(label(note, if tv { 11.0 } else { 13.0 }, 500.0, c(0xFF8A8F)).h(if tv { 15.0 } else { 18.0 }))
@@ -2308,13 +2308,13 @@ fn waves(s: &State, w: f32, section: f32) -> El {
 fn menu(s: &State, m: &'static str) -> El {
     let slot = s.filter_slot();
     let options: Vec<(String, Option<usize>, bool)> = match m {
-        "sort" => SORTS.iter().enumerate().map(|(i, l)| (l.to_string(), None, s.cur_sort() == i as u8)).collect(),
+        "sort" => (0..4).map(|i| (sort_label(i).to_string(), None, s.cur_sort() == i as u8)).collect(),
         _ => {
             // The cached filterable pass (State::genre_menu) serves both the total and the
             // per-genre counts; toggling a genre above does not rebuild it (counts are
             // pre-genre-filter), so the open menu re-renders from the cache.
             let (total, counts) = s.genre_menu();
-            std::iter::once(("All genres".to_string(), Some(total), s.cur_genres().is_empty()))
+            std::iter::once((crate::t!("All genres").to_string(), Some(total), s.cur_genres().is_empty()))
                 .chain(counts.iter().map(|(g, n)| { let on = s.cur_genres().contains(g); (g.clone(), Some(*n), on) })).collect()
         }
     };
@@ -2378,7 +2378,7 @@ fn context_menu(s: &State) -> El {
 }
 const CONTEXT_MENU_W: f32 = 240.0;
 
-const SORTS: [&str; 4] = ["Recently added", "A–Z", "Newest", "Top rated"];
+fn sort_label(i: usize) -> &'static str { match i { 0 => crate::t!("Recently added"), 1 => crate::t!("A–Z"), 2 => crate::t!("Newest"), _ => crate::t!("Top rated") } }
 
 // The filterable/sorted listings behind the genre menu, the Library grid, search and the
 // personal collections are cached in `State` (see `ListingCache` and the `compute_*` passes
@@ -2392,7 +2392,7 @@ const SORTS: [&str; 4] = ["Recently added", "A–Z", "Newest", "Top rated"];
 fn genre_button_label(s: &State) -> String {
     let selected = s.cur_genres();
     match selected.len() {
-        0 => "All genres".to_string(),
+        0 => crate::t!("All genres").to_string(),
         1 => selected[0].clone(),
         n => format!("{} +{}", selected[0], n - 1),
     }
@@ -2403,7 +2403,7 @@ fn dropdown(s: &State, m: &'static str, text_: String) -> El {
     let open = s.menu == Some(m);
     let mut btn = row().key(format!("dd-{m}")).h(if on_tv() { tv_metrics::DROPDOWN_H } else if compact() { TOUCH } else { 32.0 }).pl(if on_tv() { 15.0 } else { 14.0 }).pr(if on_tv() { 12.0 } else { 10.0 }).gap(if on_tv() { 4.0 } else { 5.0 }).radius(if on_tv() { 20.0 } else if compact() { TOUCH / 2.0 } else { 16.0 }).items_center().cursor(Cursor::Pointer)
         .fill(if open { white(0.2) } else { white(0.1) }).hover_fill(white(0.18))
-        .help(if m == "sort" { "Sort" } else { "Filter by genre (several selected)" })
+        .help(if m == "sort" { crate::t!("Sort") } else { crate::t!("Filter by genre (several selected)") }).label(if m == "sort" { crate::t!("Sort") } else { crate::t!("Filter by genre (several selected)") }).role("button")
         .tv().on_press(move |s: &mut State| s.menu = if s.menu == Some(m) { None } else { Some(m) });
     if m == "sort" { btn = btn.child(icon(&icons::SORT, if on_tv() { 13.0 } else { 15.0 }).color(Color::WHITE)); }
     btn.child(label(text_, if on_tv() { tv_metrics::CHIP_LABEL } else { 13.0 }, 600.0, Color::WHITE).truncate().shrink()).child(label("▾", if on_tv() { tv_metrics::CONTROL_LABEL_SM } else { 11.0 }, 600.0, white(0.8)))
@@ -2531,7 +2531,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .fill(if selected { white(0.15) } else { white(0.0) })
             .hover_fill(if greyed { white(0.0) } else if selected { white(0.17) } else { white(0.08) })
             .cursor(if greyed { Cursor::Default } else { Cursor::Pointer })
-            .help(if greyed { "No media server available".to_string() } else { shortcuts::key_of(shortcuts::Do::Page(d)) })
+            .help(if greyed { crate::t!("No media server available").to_string() } else { shortcuts::key_of(shortcuts::Do::Page(d)) })
             .child(icon(ic, 20.0).color(if greyed { white(0.35) } else if selected { Color::WHITE } else { c(0xB0B0B0) }))
             .child(label(d.label(), 14.0, if selected { 650.0 } else { 500.0 }, if greyed { white(0.4) } else if selected { Color::WHITE } else { c(0xC8C8C8) }).truncate().shrink());
         if !greyed {
@@ -2550,17 +2550,17 @@ fn sidebar(s: &State, h: f32) -> El {
         let (each, between) = if pictures { (picture_h, 10.0) } else { (WATCH_H, SPACE) };
         let fits = ((room - HEADING + between) / (each + between)).floor().max(0.0) as usize;
         let mut heading = row().w_full().h(HEADING).pl(12.0).items_center().justify_between()
-            .child(label("Continue watching", 12.5, 600.0, white(0.6)).truncate().shrink());
+            .child(label(crate::t!("Continue watching"), 12.5, 600.0, white(0.6)).truncate().shrink());
         if s.watching.len() > fits {
             let more = s.watching.len() - fits;
             heading = heading.child(el().key("watching-more").h(28.0).px(10.0).radius(14.0).center()
                 .fill(white(0.08)).hover_fill(white(0.16)).cursor(Cursor::Pointer).no_focus_ring().focus_fill(white(0.16))
-                .help("Continue watching on Home").focusable(true).press_on_return()
+                .help(crate::t!("Continue watching on Home")).label(crate::t!("Continue watching on Home")).focusable(true).press_on_return()
                 .tv().on_press(move |s: &mut State, tx: &mut Tx| {
                     s.select(Dest::Home, tx);
                     s.open_personal_collection(PersonalCollection::Watching, tx);
                 })
-                .child(label(format!("{more} more"), 12.0, 600.0, c(0xE8E8E8))));
+                .child(label(crate::tp!("chrome.moreCount", more as u64), 12.0, 600.0, c(0xE8E8E8))));
         }
         bar = bar.child(heading);
         for (i, w) in s.watching.iter().take(fits).enumerate() {
@@ -2573,7 +2573,7 @@ fn sidebar(s: &State, h: f32) -> El {
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
         .help(shortcuts::key_of(shortcuts::Do::Page(Dest::Settings))).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
         .child(icon(&icons::GEAR, 20.0).color(if on { Color::WHITE } else { c(0xB0B0B0) }))
-        .child(label("Settings", 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).grow(1.0))
+        .child(label(crate::t!("Settings"), 14.0, if on { 600.0 } else { 500.0 }, if on { Color::WHITE } else { c(0xC8C8C8) }).grow(1.0))
         .children(s.updates.newer().is_some().then(update_dot));
     bar.child(el().grow(1.0)).child(settings_row.tv())
 }
@@ -2619,7 +2619,7 @@ fn account_button(s: &State, size: f32) -> El {
         Some(p) => profile_face(&p.name, p.colour, size - 12.0),
         None => icon(&PERSON, size * 0.5).color(c(0xF4F1ED)),
     };
-    let (key, help) = if desktop_layout() { ("nav-account", "Profiles and account") } else { ("nav-settings", "Profiles and settings") };
+    let (key, help) = if desktop_layout() { ("nav-account", crate::t!("Profiles and account")) } else { ("nav-settings", crate::t!("Profiles and settings")) };
     // A phone's help ghosted after a tap.
     let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), &if compact() { String::new() } else { shortcuts::hint(help, shortcuts::Do::Account) }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
@@ -2636,7 +2636,7 @@ fn account_menu(s: &State) -> El {
     let (tv, anchor) = (on_tv(), if desktop_layout() { "nav-account" } else { "nav-settings" });
     let to_page = |s: &mut State, tx: &mut Tx| { s.account_open = false; s.open_settings(settings::Page::Account, tx); };
     let menu = glass_menu(col().key("account-menu").anchored_fit(anchor, Side::Bottom, Align::End, 10.0).anchored_margin(12.0).w(300.0).padding(8.0).gap(2.0).radius(18.0).min_h(0.0).scroll(ScrollSpec::default()), 32.0, if tv { 0.92 } else { 0.55 })
-        .role("dialog").label("Profiles and account").modal(true, |s: &mut State| if s.profile_edit.take().is_none() { s.account_open = false; }).directional_focus().on_background_press(|_: &mut State| {});
+        .role("dialog").label(crate::t!("Profiles and account")).lang(crate::i18n::tag()).modal(true, |s: &mut State| if s.profile_edit.take().is_none() { s.account_open = false; }).directional_focus().on_background_press(|_: &mut State| {});
     if let Some(e) = &s.profile_edit { return menu.child(profile_form(s, e)); }
     let line = |key: String| row().key(key).w_full().h(if tv { 40.0 } else { 46.0 }).px(10.0).gap(12.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.09)).tv().tv_inner_ring().focus_fill(white(0.09));
     let mut out = menu;
@@ -2648,9 +2648,9 @@ fn account_menu(s: &State) -> El {
         out = out.child(if tv && active { row.autofocus() } else { row }
             .on_press(move |s: &mut State, tx: &mut Tx| if active { if nameless { edit(s, tx) } else { s.account_open = false } } else { s.change_profile(serde_json::json!({ "use": id })) })
             .child(profile_face(&name, p.colour, 30.0))
-            .child(label(if nameless { if s.profiles.len() > 1 { "First profile".to_string() } else { "Add your name".to_string() } } else { name }, 14.0, if active { 600.0 } else { 500.0 }, c(INK)).truncate().grow(1.0).shrink())
+            .child(label(if nameless { if s.profiles.len() > 1 { crate::t!("First profile").to_string() } else { crate::t!("Add your name").to_string() } } else { name }, 14.0, if active { 600.0 } else { 500.0 }, c(INK)).truncate().grow(1.0).shrink())
             .children(active.then(|| icon(&icons::CHECK, 16.0).color(c(INK))))
-            .child(el().key(format!("profile-edit-{n}")).size(30.0, 30.0).radius(15.0).center().cursor(Cursor::Pointer).hover_fill(white(0.14)).help("Change").tv().focus_fill(white(0.14))
+            .child(el().key(format!("profile-edit-{n}")).size(30.0, 30.0).radius(15.0).center().cursor(Cursor::Pointer).hover_fill(white(0.14)).help(crate::t!("Change")).label(crate::t!("Change")).tv().focus_fill(white(0.14))
                 .on_press(edit).child(icon(&icons::PENCIL, 15.0).color(c(0xA8A8A8)))));
     }
     if !s.profiles.is_empty() {
@@ -2658,20 +2658,20 @@ fn account_menu(s: &State) -> El {
         out = out.child(line("profile-new".into())
             .on_press(move |s: &mut State, tx: &mut Tx| { s.profile_edit = Some(ProfileEdit::new(None, next)); tx.focus_when_shown("profile-name", true); tx.instant(); })
             .child(el().size(30.0, 30.0).radius(15.0).center().fill(white(0.1)).child(icon(&icons::PLUS, 15.0).color(c(INK))))
-            .child(label("New profile", 14.0, 500.0, c(INK))))
+            .child(label(crate::t!("New profile"), 14.0, 500.0, c(INK))))
             .child(el().w_full().h(1.0).my(6.0).fill(white(0.09)));
     }
     let plain = |key: &str, glyph: &'static rune::Icon, word: &str| line(key.into())
         .child(el().size(30.0, 30.0).center().child(icon(glyph, 18.0).color(c(0xC8C8C8)))).child(label(word, 14.0, 500.0, c(INK)).truncate());
     // A computer has it in its sidebar.
     if !desktop_layout() {
-        out = out.child(plain("account-settings", &icons::GEAR, "Settings").on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
+        out = out.child(plain("account-settings", &icons::GEAR, crate::t!("Settings")).on_press(|s: &mut State, tx: &mut Tx| { s.account_open = false; s.select(Dest::Settings, tx); }));
     }
     if desktop_layout() {
-        out = out.child(plain("account-shortcuts", &icons::MENU, "Keyboard shortcuts").on_press(|s: &mut State| { s.account_open = false; s.keys.list = true; })
+        out = out.child(plain("account-shortcuts", &icons::MENU, crate::t!("Keyboard shortcuts")).on_press(|s: &mut State| { s.account_open = false; s.keys.list = true; })
             .child(el().grow(1.0)).child(label(shortcuts::key_of(shortcuts::Do::List), 12.0, 400.0, c(DIM))));
     }
-    let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
+    let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or(crate::t!("Signed in")), crate::t!("Account and devices")) } else { (crate::t!("Log in or sign up"), crate::t!("Everything works without one")) };
     out.child(line("account-page".into()).h(if tv { 48.0 } else { 54.0 }).on_press(to_page)
         .child(el().size(30.0, 30.0).center().child(icon(if desktop_layout() { &icons::GEAR } else { &PERSON }, 18.0).color(c(0xC8C8C8))))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate()))
@@ -2684,7 +2684,7 @@ fn profile_form(s: &State, e: &ProfileEdit) -> El {
     let named = !e.name.text.trim().is_empty();
     let mut form = col().w_full().padding(10.0).gap(14.0).items_start()
         .child(row().w_full().gap(12.0).items_center().child(profile_face(&e.name.text, e.colour, 44.0))
-            .child(text_field(&e.name, "profile-name", "Name", |s| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query })))
+            .child(text_field(&e.name, "profile-name", crate::t!("Name"), |s| match &mut s.profile_edit { Some(e) => &mut e.name, None => &mut s.query })))
         .child(row().w_full().justify_between().children((0..PROFILE_COLOURS.len()).map(|n| {
             let on = n == e.colour % PROFILE_COLOURS.len();
             el().key(format!("profile-colour-{n}")).size(28.0, 28.0).radius(14.0).center().cursor(Cursor::Pointer).tv().hover_fill(white(0.14))
@@ -2692,18 +2692,18 @@ fn profile_form(s: &State, e: &ProfileEdit) -> El {
                 .child(el().size(20.0, 20.0).radius(10.0).fill(c(PROFILE_COLOURS[n]))).border(2.0, if on { Color::WHITE } else { white(0.0) })
         })));
     if let Some(id) = e.id.clone().filter(|_| e.sure) {
-        return form.child(label(format!("Delete {}? What they watched and their watchlist go too, on all your devices.", e.name.text.trim()), 13.0, 400.0, c(0xDADADA)).wrap())
+        return form.child(label(crate::tf!("chrome.deleteProfile", "name" => e.name.text.trim()), 13.0, 400.0, c(0xDADADA)).wrap())
             .children(e.note.as_ref().map(|n| label(n.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()))
-            .child(row().gap(8.0).child(button("profile-keep", "Keep", true).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = false; }))
-                .child(button("profile-delete-sure", "Delete", false).on_press(move |s: &mut State| s.change_profile(serde_json::json!({ "remove": id })))));
+            .child(row().gap(8.0).child(button("profile-keep", crate::t!("Keep"), true).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = false; }))
+                .child(button("profile-delete-sure", crate::t!("Delete"), false).on_press(move |s: &mut State| s.change_profile(serde_json::json!({ "remove": id })))));
     }
-    if e.id.is_none() { form = form.child(label("With its own history, watchlist and My TV", 12.5, 400.0, c(DIM)).wrap()); }
+    if e.id.is_none() { form = form.child(label(crate::t!("With its own history, watchlist and My TV"), 12.5, 400.0, c(DIM)).wrap()); }
     form.children(e.note.as_ref().map(|n| label(n.clone(), 12.5, 500.0, c(0xFF9A8A)).wrap()))
         .child(row().w_full().gap(8.0).items_center()
-            .child(button("profile-save", if e.id.is_none() { "Create" } else { "Save" }, true).opacity(if named && !e.busy { 1.0 } else { 0.45 }).on_press(|s: &mut State| s.save_profile()))
-            .child(button("profile-cancel", "Cancel", false).on_press(|s: &mut State| s.profile_edit = None))
+            .child(button("profile-save", if e.id.is_none() { crate::t!("Create") } else { crate::t!("Save") }, true).opacity(if named && !e.busy { 1.0 } else { 0.45 }).on_press(|s: &mut State| s.save_profile()))
+            .child(button("profile-cancel", crate::t!("Cancel"), false).on_press(|s: &mut State| s.profile_edit = None))
             .child(el().grow(1.0))
-            .children(e.id.as_ref().filter(|id| *id != "main" && s.profiles.len() > 1).map(|_| button("profile-delete", "Delete", false).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = true; }))))
+            .children(e.id.as_ref().filter(|id| *id != "main" && s.profiles.len() > 1).map(|_| button("profile-delete", crate::t!("Delete"), false).on_press(|s: &mut State| if let Some(e) = &mut s.profile_edit { e.sure = true; }))))
 }
 
 /// While this PC sends something to another device: which, in the header. It opens Devices, which says what.
@@ -2850,7 +2850,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         let close_circle = glass_circle(&icons::CLOSE, "Close search", 56.0).help("").label("Close search").key("nav-search-close")
             .tv().on_press(|s: &mut State, tx: &mut Tx| s.close_search(tx));
         let bottom = if s.search_open {
-            let placeholder = SEARCH_WORDS;
+            let placeholder = search_words();
             let field = text_input(&s.query, TextStyle::new(15.0, 400.0))
                 .key("search").label(placeholder).placeholder(placeholder, c(0xB0B0B0))
                 .color(Color::WHITE).grow(1.0).shrink().on_edit(|s: &mut State| &mut s.query)
@@ -2885,7 +2885,7 @@ const PREMIUM: u32 = 0xF2C265;
 /// The same in words, on the account's page and in its menu.
 fn premium_pill(text: f32) -> El {
     row().key("premium-pill").h(text + 9.0).px(text * 0.75).gap(text * 0.35).radius((text + 9.0) / 2.0).items_center().fill(c(PREMIUM))
-        .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label("Premium", text, 700.0, c(0x1A1406)))
+        .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label(crate::t!("Premium"), text, 700.0, c(0x1A1406)))
 }
 
 /// Open details when metadata exists, or resume the unmatched provider item directly.
@@ -2967,7 +2967,7 @@ fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<
 }
 
 /// What the search box says while it's empty: one search, the same from every page.
-const SEARCH_WORDS: &str = "Movies, shows, channels, games";
+fn search_words() -> &'static str { crate::t!("Movies, shows, channels, games") }
 
 /// A search's results are up, whichever page it was asked from.
 pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (!s.search_closed() || tv_finding(s)) }
@@ -3010,7 +3010,7 @@ fn titles_under(s: &State) -> bool { searching(s) || s.prefs.show_card_titles(on
 fn search_field(s: &State, wide: f32) -> El {
     if on_tv() {
         let typed = if s.query.text.is_empty() {
-            SEARCH_WORDS.to_string()
+            search_words().to_string()
         } else {
             s.query.text.clone()
         };
@@ -3044,7 +3044,7 @@ fn search_field(s: &State, wide: f32) -> El {
                 .shrink(),
             );
     }
-    let placeholder = if wide < 260.0 { "Search" } else { SEARCH_WORDS };
+    let placeholder = if wide < 260.0 { crate::t!("Search") } else { search_words() };
     let field = text_input(&s.query, TextStyle::new(14.0, 400.0))
         .key("search")
         .label(placeholder)
@@ -3079,7 +3079,7 @@ fn search_field(s: &State, wide: f32) -> El {
                 .center()
                 .cursor(Cursor::Pointer)
                 .hover_fill(white(0.1))
-                .help("Close search")
+                .help(crate::t!("Close search")).label(crate::t!("Close search")).role("button")
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.close_search(tx))
                 .child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))),
@@ -5399,7 +5399,7 @@ fn library_page(s: &State, w: f32) -> El {
             .child(filter_toggle("lib-anime".into(), "Anime", anime_count, show_anime, "Include anime in the library").tv().on_switch(show_anime, |s: &mut State| s.anime[6] = !s.anime[6]))
             .child(filter_toggle("lib-nsfw".into(), "NSFW", nsfw_count, show_nsfw, "Show NSFW titles").tv().on_switch(show_nsfw, |s: &mut State| s.nsfw[6] = !s.nsfw[6]))
             .child(dropdown(s, "genre", genre_button_label(s)))
-            .child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string())));
+            .child(dropdown(s, "sort", sort_label(s.cur_sort() as usize % 4).to_string())));
     if mine.is_empty() {
         page = page.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label("No titles match these filters.", 14.0, 400.0, c(DIM)).wrap()));
     }
@@ -9907,9 +9907,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .cursor(Cursor::Pointer)
                         .tv()
                         .on_act(|s: &mut State| s.play_again())
-                        .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
+                        .child(label(crate::t!("Retry playback"), 14.0, 600.0, Color::WHITE)),
                 ).children(p.from_addon().then(|| el().key("error-sources").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv()
-                    .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
+                    .on_press(|s: &mut State| s.open_player_sources()).child(label(crate::t!("Sources"), 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
         );
     } else if single_view && (p.loading() || p.stalled() || p.finding) {
         let ring = if centre { centre_play_size(phone) } else { 44.0 };
@@ -9946,10 +9946,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .child(icon(&icons::INFO, if tv { 14.0 } else { 16.0 }).color(Color::WHITE))
                 .child(label(SLOW_LINE, if tv { tv_metrics::CAPTION } else if phone { 13.0 } else { 14.0 }, 600.0, Color::WHITE).truncate().shrink()));
         if let Some(smaller) = &offer.smaller {
-            line = line.child(action("away-smaller", &icons::PLAY, "Play smaller copy", smaller.clone(), |s: &mut State, src: &crate::model::Source| s.play_smaller_copy(src)));
+            line = line.child(action("away-smaller", &icons::PLAY, crate::t!("Play smaller copy"), smaller.clone(), |s: &mut State, src: &crate::model::Source| s.play_smaller_copy(src)));
         }
         if let Some(save) = &offer.save {
-            line = line.child(action("away-save", &icons::DOWNLOAD, "Save for later", save.clone(), |s: &mut State, src: &crate::model::Source| s.save_slow_copy(src)));
+            line = line.child(action("away-save", &icons::DOWNLOAD, crate::t!("Save for later"), save.clone(), |s: &mut State, src: &crate::model::Source| s.save_slow_copy(src)));
         }
         root = root.child(line);
     }
@@ -10073,7 +10073,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         .gap(if phone { 10.0 } else { 16.0 })
         .gradient(black(0.72), black(0.0))
         .child(
-            player_circle(&icons::BACK, &shortcuts::hint("Back", shortcuts::Do::Leave), btn)
+            player_circle(&icons::BACK, &shortcuts::hint(crate::t!("Back"), shortcuts::Do::Leave), btn)
                 .key("player-back")
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| {
@@ -10096,7 +10096,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         if dur > 0.0 {
             let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
             clock = clock.child(label(
-                format!("Ends at {}", crate::backend::wall_time((dur - t) / rate)),
+                crate::tf!("chrome.endsAt", "time" => crate::backend::wall_time((dur - t) / rate)),
                 if tv { tv_metrics::PLAYER_ENDS } else { 13.0 },
                 400.0,
                 white(0.7),
@@ -10115,7 +10115,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     .border(1.0, white(0.18))
                     .hover_fill(white(0.32))
                     .cursor(Cursor::Pointer)
-                    .help("Stream details")
+                    .help(crate::t!("Stream details")).label(crate::t!("Stream details")).role("button")
                     .tv()
                     .on_press(|s: &mut State| {
                         if let Some(p) = &mut s.play {
@@ -10146,7 +10146,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let stats_available = false;
     let top = if centre && stats_available {
         top.child(
-            player_circle(&icons::INFO, "Stream info", btn)
+            player_circle(&icons::INFO, crate::t!("Stream info"), btn)
                 .key("stream-info")
                 .tv()
                 .on_press(|s: &mut State| {
@@ -10187,7 +10187,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             if tv { card_grow_curve() } else { rune::Anim::new(rune::Curve::tween(0.14, rune::Easing::EASE_OUT)) },
             if tv { card_grow_curve() } else { rune::Anim::new(rune::Curve::tween(0.16, rune::Easing::EASE_OUT)) },
         )
-        .help(if tv { "Seek · Left/Right 10 seconds (hold to accelerate) · Down for controls" } else { "Seek" })
+        .help(if tv { crate::t!("chrome.seekTv") } else { crate::t!("Seek") }).label(crate::t!("Seek")).role("slider")
         // Instant: a pointer move otherwise commits on the layout spring, and the tip glided after the cursor.
         .on_pointer_move_local(|s: &mut State, e: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
@@ -10403,7 +10403,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     };
     // With no room for the slider beside it, the button opens it.
     let slider_in_row = dense_plan.volume;
-    let volume = if tv { "Turn the sound back up".to_string() } else if slider_in_row { volume } else { format!("Volume · {}%", if p.muted { 0.0 } else { (p.volume.min(volume_max) * 100.0).round() }) };
+    let volume = if tv { crate::t!("Turn the sound back up").to_string() } else if slider_in_row { volume } else { crate::tf!("chrome.volumePercent", "percent" => (if p.muted { 0.0 } else { (p.volume.min(volume_max) * 100.0).round() }) as i64) };
     if dense_plan.mute {
         buttons = buttons
             .child(
@@ -10447,15 +10447,15 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     // A recording gone to from its channel.
     if p.is_past() && s.live.return_to.is_some() {
-        buttons = buttons.child(row().key("player-live").h(btn).px(14.0).gap(6.0).radius(btn / 2.0).items_center().fill(white(0.2)).hover_fill(white(0.32)).cursor(Cursor::Pointer).help("Back to live").tv()
-            .on_act(|s: &mut State| s.go_live()).child(el().size(8.0, 8.0).radius(4.0).fill(c(0xFF5A62))).child(label("Live", 14.0, 700.0, Color::WHITE)));
+        buttons = buttons.child(row().key("player-live").h(btn).px(14.0).gap(6.0).radius(btn / 2.0).items_center().fill(white(0.2)).hover_fill(white(0.32)).cursor(Cursor::Pointer).help(crate::t!("Back to live")).label(crate::t!("Back to live")).tv()
+            .on_act(|s: &mut State| s.go_live()).child(el().size(8.0, 8.0).radius(4.0).fill(c(0xFF5A62))).child(label(crate::t!("Live"), 14.0, 700.0, Color::WHITE)));
     }
     buttons = buttons.child(el().grow(1.0).min_w(0.0));
     // First of the right-hand group: it is only there while playing, so pausing moves none of the others.
     #[cfg(target_os = "android")]
     if dense_plan.pip {
         buttons = buttons.child(
-            player_circle(&icons::PIP, "Picture in picture", btn)
+            player_circle(&icons::PIP, crate::t!("Picture in picture"), btn)
                 .key("player-pip")
                 .on_press(|s: &mut State| {
                     if !s.play.as_ref().is_some_and(|p| p.playing()) { return; }
@@ -10469,14 +10469,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     #[cfg(not(target_os = "android"))]
     if dense_plan.pip {
-        buttons = buttons.child(player_circle(&icons::PIP, &shortcuts::hint("Small player, over your other windows", shortcuts::Do::Small), btn).label("Small player").key("player-small")
+        buttons = buttons.child(player_circle(&icons::PIP, &shortcuts::hint(crate::t!("Small player, over your other windows"), shortcuts::Do::Small), btn).label(crate::t!("Small player")).key("player-small")
             .on_press(|s: &mut State, tx: &mut Tx| s.set_small(true, tx)));
     }
     // Play on / Devices lives with the other session controls, not up by the clock.
     #[cfg(linked)]
     if crate::devices::linked() && row_secondary && dense_plan.devices {
         buttons = buttons.child(
-            player_circle(&icons::DEVICES, &shortcuts::hint("Play on another device", shortcuts::Do::Devices), btn).label("Play on another device")
+            player_circle(&icons::DEVICES, &shortcuts::hint(crate::t!("Play on another device"), shortcuts::Do::Devices), btn).label(crate::t!("Play on another device"))
                 .key("player-devices")
                 .tv()
                 .on_press(|s: &mut State| { crate::devices::show(s, None); s.devices.over_button = true; }),
@@ -10484,7 +10484,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     if dense_plan.room {
         rooms::note_room_button();
-        let room = player_circle(&icons::DEVICES, "Watch together", btn).label("Watch together")
+        let room = player_circle(&icons::DEVICES, crate::t!("Watch together"), btn).label(crate::t!("Watch together"))
             .key("player-room").tv()
             .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx));
         let room = if crate::rooms::chrome(s).in_room { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
@@ -10493,7 +10493,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     #[cfg(engine)]
     // Audio track switching seeks to the current position, which a live stream cannot do: it has its subtitles there.
     if p.video.is_some() && direct_tracks {
-        let words = if live { "Subtitles" } else { "Audio & subtitles" };
+        let words = if live { crate::t!("Subtitles") } else { crate::t!("Audio & subtitles") };
         if dense_plan.tracks {
         // Icon-only when compact or via the overflow plan; labelled pill when there is room.
         let tracks = if !dense_plan.tracks_label {
@@ -10521,7 +10521,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
         let rate = p.video.as_ref().map_or(1.0, |v| v.speed());
         let speed = if rate == 1.0 {
-            player_circle(&icons::SPEED, "Speed", btn)
+            player_circle(&icons::SPEED, crate::t!("Speed"), btn)
         } else {
             el().size(btn, btn)
                 .radius(btn / 2.0)
@@ -10530,7 +10530,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .hover_fill(white(0.32))
                 .border(1.0, white(0.18))
                 .cursor(Cursor::Pointer)
-                .help("Speed")
+                .help(crate::t!("Speed")).label(crate::t!("Speed"))
                 .child(label(format!("{rate}×"), if tv { 11.0 } else { 13.0 }, 700.0, Color::WHITE))
         };
         if row_secondary && dense_plan.speed {
@@ -10542,24 +10542,24 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
     }
     if p.is_live() && dense_plan.sources {
-        buttons = buttons.child(player_circle(&icons::LAYERS, &shortcuts::hint("Streams", shortcuts::Do::Streams), btn).label("Streams").key("player-streams").tv()
+        buttons = buttons.child(player_circle(&icons::LAYERS, &shortcuts::hint(crate::t!("Streams"), shortcuts::Do::Streams), btn).label(crate::t!("Streams")).key("player-streams").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-streams", tx)));
     }
     if p.is_live() && dense_plan.episodes {
-        buttons = buttons.child(player_circle(&icons::LIBRARY, &shortcuts::hint("On now", shortcuts::Do::OnNow), btn).key("player-on-now").tv()
+        buttons = buttons.child(player_circle(&icons::LIBRARY, &shortcuts::hint(crate::t!("On now"), shortcuts::Do::OnNow), btn).label(crate::t!("On now")).key("player-on-now").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
     }
     // A computer's toolbar has Watch alongside only when the row already has the slack; elsewhere the More pill
     // carries it in the sheet, and the dense plan never leaves it without either.
     if dense_plan.alongside {
-        buttons = buttons.child(player_circle(&icons::PLUS, "Watch alongside", btn).label("Watch alongside")
+        buttons = buttons.child(player_circle(&icons::PLUS, crate::t!("Watch alongside"), btn).label(crate::t!("Watch alongside"))
             .key("player-alongside").tv().on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player")));
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {
         if dense_plan.sources {
         buttons = buttons.child(
-            player_circle(&icons::LAYERS, &shortcuts::hint("Sources", shortcuts::Do::Copies), btn).label("Sources")
+            player_circle(&icons::LAYERS, &shortcuts::hint(crate::t!("Sources"), shortcuts::Do::Copies), btn).label(crate::t!("Sources"))
                 .key("player-sources")
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| {
@@ -10570,7 +10570,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         }
         if p.item.show && dense_plan.episodes {
             buttons = buttons.child(
-                player_circle(&icons::LIBRARY, &shortcuts::hint("Episodes", shortcuts::Do::Episodes), btn).label("Episodes")
+                player_circle(&icons::LIBRARY, &shortcuts::hint(crate::t!("Episodes"), shortcuts::Do::Episodes), btn).label(crate::t!("Episodes"))
                     .key("player-episodes")
                     .tv()
                     .on_press(|s: &mut State, tx: &mut Tx| {
@@ -10591,7 +10591,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .fill(white(0.32))
             .border(1.0, white(0.3))
             .cursor(Cursor::Pointer)
-            .help("Sleep timer")
+            .help(crate::t!("Sleep timer")).label(crate::t!("Sleep timer"))
             .child(icon(&icons::MOON, if tv { 15.0 } else { 18.0 }).color(Color::WHITE))
             .child(label(
                 format!("{} min", ((at - s.clock) / 60.0).ceil().max(1.0) as i64),
@@ -10599,7 +10599,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 600.0,
                 Color::WHITE,
             )),
-        None => player_circle(&icons::MOON, "Sleep timer", btn),
+        None => player_circle(&icons::MOON, crate::t!("Sleep timer"), btn),
     };
     if row_secondary && dense_plan.sleep {
         buttons = buttons.child(sleep.key("sleep").tv().on_choose(|s: &mut State| {
@@ -10622,7 +10622,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // (player_tv_worst_row's eleventh button, "aspect"), so showing it under Exo
     // again is exactly the row the density tests size for.
     if dense_plan.aspect {
-    let aspect = player_circle(&icons::ASPECT, &shortcuts::hint(if filled { "Fit" } else { "Fill" }, shortcuts::Do::Fill), btn).label(if filled { "Fit" } else { "Fill" });
+    let aspect = player_circle(&icons::ASPECT, &shortcuts::hint(if filled { crate::t!("Fit") } else { crate::t!("Fill") }, shortcuts::Do::Fill), btn).label(if filled { crate::t!("Fit") } else { crate::t!("Fill") });
     // Lit while the picture fills the screen, like the running sleep timer.
     let aspect = if filled { aspect.fill(white(0.32)).border(1.0, white(0.3)) } else { aspect };
     buttons = buttons.child(
@@ -10637,7 +10637,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     buttons = buttons.child(
         player_circle(
             &icons::FULLSCREEN,
-            &shortcuts::hint(if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, shortcuts::Do::FullScreen),
+            &shortcuts::hint(if s.fullscreen { crate::t!("Exit fullscreen") } else { crate::t!("Fullscreen") }, shortcuts::Do::FullScreen),
             btn,
         )
         .key("player-fullscreen")
@@ -10662,7 +10662,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .fill(white(0.20))
                 .hover_fill(white(0.32))
                 .border(1.0, white(0.18))
-                .help("More controls")
+                .help(crate::t!("More controls")).label(crate::t!("More controls"))
                 .tv()
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play {
@@ -10672,7 +10672,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                     }
                 })
                 .child(icon(&icons::MENU, 18.0).color(Color::WHITE))
-                .child(if dense_plan.more_label { label("More", 13.0, 600.0, Color::WHITE) } else { el() }),
+                .child(if dense_plan.more_label { label(crate::t!("More"), 13.0, 600.0, Color::WHITE) } else { el() }),
         );
     }
     let bottom = {
@@ -10773,7 +10773,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .radius(18.0)
                 .fill(c(0x404040).alpha(0.80))
                 .border(1.0, white(0.18))
-                .role("dialog").label("Playback speed")
+                .role("dialog").label(crate::t!("Playback speed")).lang(crate::i18n::tag())
                 .modal(true, |s: &mut State| {
                     if let Some(p) = &mut s.play { p.player_menu = None; p.shown_until = s.clock + 3.0; }
                 })
@@ -10889,17 +10889,17 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     let mut body = col().w_full().gap(2.0).px(if tv { 4.0 } else { 6.0 }).pb(if tv { 6.0 } else { 8.0 });
     let live = p.is_live();
     if live {
-        body = body.child(row_btn("more-on-now", &icons::LIBRARY, "On now", None, &shortcuts::hint("On now", shortcuts::Do::OnNow))
+        body = body.child(row_btn("more-on-now", &icons::LIBRARY, crate::t!("On now"), None, &shortcuts::hint(crate::t!("On now"), shortcuts::Do::OnNow))
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-more", tx)));
     }
     if live && s.can_choose_stream() {
-        body = body.child(row_btn("more-streams", &icons::LAYERS, "Streams", None, &shortcuts::hint("Streams", shortcuts::Do::Streams))
+        body = body.child(row_btn("more-streams", &icons::LAYERS, crate::t!("Streams"), None, &shortcuts::hint(crate::t!("Streams"), shortcuts::Do::Streams))
             .on_press(|s: &mut State, tx: &mut Tx| s.open_player_streams("player-more", tx)));
     }
     if alongside_here(s) {
         // Phone and TV reach Watch alongside here; a desktop More sheet keeps the `more-` prefix so its toolbar key stays unique.
         let key = if desktop_layout() { "more-alongside" } else { "player-alongside" };
-        body = body.child(row_btn(key, &icons::PLUS, "Watch alongside", None, "Watch alongside")
+        body = body.child(row_btn(key, &icons::PLUS, crate::t!("Watch alongside"), None, crate::t!("Watch alongside"))
             .on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player-more")));
     }
     #[cfg(engine)]
@@ -10918,7 +10918,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 };
                 audio_target.filter(|_| !live).map(|i| format!("track-{i}")).unwrap_or_else(|| "subtitle-off".to_string())
             };
-            let words = if live { "Subtitles" } else { "Audio & subtitles" };
+            let words = if live { crate::t!("Subtitles") } else { crate::t!("Audio & subtitles") };
             let speed_focus = format!(
                 "speed-{}",
                 [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -10942,9 +10942,9 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 row_btn(
                     "more-speed",
                     &icons::SPEED,
-                    "Playback speed",
-                    Some(if v.speed() == 1.0 { "Normal".to_string() } else { format!("{}×", v.speed()) }),
-                    "Playback speed",
+                    crate::t!("Playback speed"),
+                    Some(if v.speed() == 1.0 { crate::t!("Normal").to_string() } else { format!("{}×", v.speed()) }),
+                    crate::t!("Playback speed"),
                 )
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play {
@@ -10960,7 +10960,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     if p.item.tmdb.is_some() && !live {
         body = body.child(
-            row_btn("more-sources", &icons::LAYERS, "Sources", None, &shortcuts::hint("Sources", shortcuts::Do::Copies))
+            row_btn("more-sources", &icons::LAYERS, crate::t!("Sources"), None, &shortcuts::hint(crate::t!("Sources"), shortcuts::Do::Copies))
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     s.open_player_sources();
@@ -10969,7 +10969,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         );
         if p.item.show {
             body = body.child(
-                row_btn("more-episodes", &icons::LIBRARY, "Episodes", None, &shortcuts::hint("Episodes", shortcuts::Do::Episodes))
+                row_btn("more-episodes", &icons::LIBRARY, crate::t!("Episodes"), None, &shortcuts::hint(crate::t!("Episodes"), shortcuts::Do::Episodes))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                         s.open_player_episodes();
@@ -10980,7 +10980,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     if !p.queue.is_empty() {
         body = body.child(
-            row_btn("more-next", &icons::NEXT, "Next episode", None, &shortcuts::hint("Next episode", shortcuts::Do::Next))
+            row_btn("more-next", &icons::NEXT, crate::t!("Next episode"), None, &shortcuts::hint(crate::t!("Next episode"), shortcuts::Do::Next))
                 .on_act(|s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     s.next(tx);
@@ -10990,7 +10990,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     let sleep_value = s.sleep.map(|(at, _)| format!("{} min", ((at - s.clock) / 60.0).ceil().max(1.0) as i64));
     body = body.child(
-        row_btn("more-sleep", &icons::MOON, "Sleep timer", Some(sleep_value.unwrap_or_else(|| "Off".to_string())), "Sleep timer")
+        row_btn("more-sleep", &icons::MOON, crate::t!("Sleep timer"), Some(sleep_value.unwrap_or_else(|| crate::t!("Off").to_string())), crate::t!("Sleep timer"))
             .on_press(|s: &mut State| {
                 let next = match s.sleep.map(|(_, m)| m) {
                     None => Some(15),
@@ -11034,7 +11034,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
             .h(vh)
             .center()
             .cursor(Cursor::Pointer)
-            .help(if volume_max > 1.5 { "Volume (up to 200%)" } else { "Volume" })
+            .help(if volume_max > 1.5 { crate::t!("chrome.volumeUpTo200") } else { crate::t!("Volume") }).label(crate::t!("Volume")).role("slider")
             .focusable(volume_slider_focusable(false))
             .no_focus_ring()
             .hover_group()
@@ -11079,7 +11079,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     #[cfg(linked)]
     if crate::devices::linked() {
         body = body.child(
-            row_btn("more-devices", &icons::DEVICES, "Play on another device", None, &shortcuts::hint("Play on another device", shortcuts::Do::Devices))
+            row_btn("more-devices", &icons::DEVICES, crate::t!("Play on another device"), None, &shortcuts::hint(crate::t!("Play on another device"), shortcuts::Do::Devices))
                 .on_press(|s: &mut State| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     crate::devices::show(s, None);
@@ -11089,7 +11089,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     {
         rooms::note_room_button();
         let lit = crate::rooms::chrome(s).in_room;
-        let mut room = row_btn("more-room", &icons::DEVICES, "Watch together", None, "Watch together")
+        let mut room = row_btn("more-room", &icons::DEVICES, crate::t!("Watch together"), None, crate::t!("Watch together"))
             .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                 rooms::open_room(s, tx);
@@ -11101,9 +11101,9 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         row_btn(
             "more-aspect",
             &icons::ASPECT,
-            if filled { "Fit picture" } else { "Fill picture" },
-            Some((if filled { "Fill" } else { "Fit" }).to_string()),
-            if filled { "Fit" } else { "Fill" },
+            if filled { crate::t!("Fit picture") } else { crate::t!("Fill picture") },
+            Some((if filled { crate::t!("Fill") } else { crate::t!("Fit") }).to_string()),
+            if filled { crate::t!("Fit") } else { crate::t!("Fill") },
         )
         .on_switch(filled, move |s: &mut State| {
             if let Some(p) = &mut s.play {
@@ -11119,9 +11119,9 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
             row_btn(
                 "more-fullscreen",
                 &icons::FULLSCREEN,
-                if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+                if s.fullscreen { crate::t!("Exit fullscreen") } else { crate::t!("Fullscreen") },
                 None,
-                &shortcuts::hint(if s.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, shortcuts::Do::FullScreen),
+                &shortcuts::hint(if s.fullscreen { crate::t!("Exit fullscreen") } else { crate::t!("Fullscreen") }, shortcuts::Do::FullScreen),
             )
             .on_press(|s: &mut State, tx: &mut Tx| {
                 tx.instant();
@@ -11135,7 +11135,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     #[cfg(not(target_os = "android"))]
     if crate::small::possible() {
-        body = body.child(row_btn("more-small", &icons::PIP, "Small player", None, &shortcuts::hint("Small player, over your other windows", shortcuts::Do::Small))
+        body = body.child(row_btn("more-small", &icons::PIP, crate::t!("Small player"), None, &shortcuts::hint(crate::t!("Small player, over your other windows"), shortcuts::Do::Small))
             .on_press(|s: &mut State, tx: &mut Tx| s.set_small(true, tx)));
     }
     // Real Android picture-in-picture, phone/tablet only (non-TV) and only while playing:
@@ -11143,7 +11143,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     #[cfg(target_os = "android")]
     if !tv && p.playing() && crate::outside::picture_allowed() {
         body = body.child(
-            row_btn("more-pip", &icons::PIP, "Picture in picture", None, "Picture in picture")
+            row_btn("more-pip", &icons::PIP, crate::t!("Picture in picture"), None, crate::t!("Picture in picture"))
                 .on_act(|s: &mut State| {
                     let playing = s.play.as_ref().is_some_and(|p| p.playing());
                     if !playing { return; }
@@ -11162,9 +11162,9 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         .px(if tv { 15.0 } else { 16.0 })
         .pt(if tv { 10.0 } else { 12.0 })
         .pb(if tv { 6.0 } else { 8.0 })
-        .child(label("More", if tv { 14.5 } else { 16.0 }, 700.0, Color::WHITE).grow(1.0))
+        .child(label(crate::t!("More"), if tv { 14.5 } else { 16.0 }, 700.0, Color::WHITE).grow(1.0))
         .child(
-            player_circle(&icons::CLOSE, "Close", if tv { tv_metrics::STATS_CLOSE } else { 34.0 })
+            player_circle(&icons::CLOSE, crate::t!("Close"), if tv { tv_metrics::STATS_CLOSE } else { 34.0 })
                 .key("close-more")
                 .tv()
                 .focusable(true)
@@ -11184,7 +11184,8 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
         .fill(c(0x404040).alpha(0.80))
         .border(1.0, white(0.18))
         .role("dialog")
-        .label("More")
+        .label(crate::t!("More"))
+        .lang(crate::i18n::tag())
         .modal(true, |s: &mut State| {
             if let Some(p) = &mut s.play {
                 p.close_panels();
@@ -11241,7 +11242,7 @@ fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
         });
     let play = el().key("pause").size(play_d, play_d).radius(play_d / 2.0).center()
         .fill(white(0.20)).hover_fill(white(0.32)).border(1.0, white(0.18))
-        .cursor(Cursor::Pointer).help(if playing { "Pause" } else { "Play" })
+        .cursor(Cursor::Pointer).help(if playing { crate::t!("Pause") } else { crate::t!("Play") }).label(if playing { crate::t!("Pause") } else { crate::t!("Play") }).role("button")
         .tv().on_act(|s: &mut State| {
             s.toggle_player();
             if let Some(p) = &mut s.play { p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; }
@@ -11249,7 +11250,7 @@ fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
         .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, icon_d).color(Color::WHITE));
     let mut r = row().gap(gap).items_center();
     if p.is_live() && !rewinds { r = r.child(play); } else {
-        r = r.child(skip(&icons::REWIND, "Back 10 s", "rewind", -10.0)).child(play).child(skip(&icons::FORWARD, "Forward 10 s", "forward", 10.0));
+        r = r.child(skip(&icons::REWIND, crate::t!("Back 10 s"), "rewind", -10.0)).child(play).child(skip(&icons::FORWARD, crate::t!("Forward 10 s"), "forward", 10.0));
     }
     col().key("transport").transition(rune::Transition::opacity()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(r)
 }
@@ -12357,5 +12358,66 @@ mod title_action_room_tests {
         assert_eq!(high(Some(&waiting)), files, "and while its files are still coming");
         let streamed = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
         assert!(high(Some(&streamed)) < files, "a finished streamed-only title keeps no room for Manage files");
+    }
+}
+
+#[cfg(test)]
+mod chrome_i18n_tests {
+    use super::*;
+    use crate::i18n::{install, lock_locale, LanguagePref};
+    use rune::{A11yAuditRule, App, AppSpec, Runtime};
+
+    struct English;
+    impl English {
+        fn new() -> Self { install(LanguagePref::En); Self }
+    }
+    impl Drop for English {
+        fn drop(&mut self) { install(LanguagePref::En); }
+    }
+
+    /// The root's chrome words and dialog labels come from the catalogue, not literals kept in `ui.rs`.
+    #[test]
+    fn chrome_words_and_dialog_labels_follow_the_chosen_language() {
+        let _lock = lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _english = English::new();
+        install(LanguagePref::Fr);
+        assert_eq!(sort_label(0), "Ajoutés récemment");
+        assert_eq!(search_words(), "Films, séries, chaînes, jeux");
+        assert_eq!(crate::t!("Close"), "Fermer");
+        assert_eq!(crate::tf!("chrome.endsAt", "time" => "21:00"), "Fin à 21:00");
+        assert_eq!(crate::tp!("chrome.moreCount", 3u64), "3 de plus");
+        install(LanguagePref::PtBr);
+        assert_eq!(crate::t!("Play"), "Reproduzir");
+        assert_eq!(crate::t!("Back to the full player"), "Voltar ao player completo");
+    }
+
+    fn unnamed(rt: &Runtime<State>) -> Vec<String> {
+        rt.a11y_audit().into_iter().filter(|i| i.rule == A11yAuditRule::UnnamedControl).map(|i| format!("{:?} {}", i.key, i.detail)).collect()
+    }
+
+    fn audit_view(view: fn(&State, &mut rune::Cx<State>) -> El) -> Runtime<State> {
+        let size = (400.0, 300.0);
+        let app = App::new(AppSpec::without_init("t", size, view));
+        let s = crate::first_state(app.handle(), crate::prefs::Prefs::default(), None, true, true);
+        let mut rt = Runtime::new(s, view, size, rune::Env::new(true, 1.0));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn bare_button(_s: &State, _cx: &mut rune::Cx<State>) -> El {
+        el().child(el().key("bare").role("button").focusable(true).on_press(|_: &mut State, _: &mut Tx| {}))
+    }
+
+    fn named_button(_s: &State, _cx: &mut rune::Cx<State>) -> El {
+        el().child(el().key("named").role("button").label(crate::t!("Close")).focusable(true).on_press(|_: &mut State, _: &mut Tx| {}))
+    }
+
+    /// An icon-only pressable with no label is caught; one carrying the catalogue's label is not.
+    #[test]
+    fn an_unnamed_button_is_caught_and_a_labelled_one_passes() {
+        let bad = unnamed(&audit_view(bare_button));
+        assert!(bad.iter().any(|issue| issue.contains("bare")), "{bad:?}");
+        assert!(unnamed(&audit_view(named_button)).is_empty());
     }
 }

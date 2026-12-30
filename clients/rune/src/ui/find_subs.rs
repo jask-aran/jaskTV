@@ -6,9 +6,9 @@ use super::shortcuts::video;
 use crate::found_subs::{self, Found, Meta, Status, Track};
 use std::sync::Arc;
 
-const CREDIT: &str = "Subtitles provided by OpenSubtitles.com";
+fn credit_words() -> &'static str { crate::t!("Subtitles provided by OpenSubtitles.com") }
 const SITE: &str = "https://opensubtitles.com";
-const TOLD: &str = "OpenSubtitles.com is told which title you’re watching, only when you look for subtitles";
+fn told_words() -> &'static str { crate::t!("OpenSubtitles.com is told which title you’re watching, only when you look for subtitles") }
 /// The one control the panel always has, so a remote is never left nowhere while the rest changes.
 const TOP: &str = "find-subtitles-top";
 
@@ -93,7 +93,7 @@ mod wire {
 /// The words of an answer that is a refusal, with core's short word for why.
 fn refusal(r: &Result<serde_json::Value, String>) -> Option<(String, String)> {
     match r {
-        Err(_) => Some((String::new(), "That didn’t work. Try again.".into())),
+        Err(_) => Some((String::new(), crate::t!("That didn’t work. Try again.").into())),
         Ok(v) => v["error"].as_str().map(|e| (v["why"].as_str().unwrap_or("").to_string(), e.to_string())),
     }
 }
@@ -151,7 +151,7 @@ impl State {
         if p.found.on.is_some() { self.drop_found_subtitles(true); return Some("Subtitles off".into()); }
         if video(p).is_some_and(|v| v.subtitle_track() >= 0) { return None; }
         let last = p.found.last.clone()?;
-        let (body, said) = (serde_json::json!({ "k": p.found.of, "file": last.meta.file }), format!("Subtitles: {}", last.label()));
+        let (body, said) = (serde_json::json!({ "k": p.found.of, "file": last.meta.file }), crate::tf!("chrome.subtitlesNamed", "name" => last.label()));
         net::post("/api/subtitles/choose", body.to_string());
         if let Some(p) = &mut self.play { p.found.on = Some(last); }
         self.tell_subtitles();
@@ -380,7 +380,7 @@ fn lines_size() -> f32 { if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 } }
 
 /// The credit OpenSubtitles asks for where its subtitles are looked for. A TV has no browser to follow it in.
 fn credit() -> El {
-    let words = label(CREDIT, sizes().1, 400.0, white(0.6)).wrap();
+    let words = label(credit_words(), sizes().1, 400.0, white(0.6)).wrap();
     if on_tv() { return words; }
     el().key("find-subtitles-credit").child(words).cursor(Cursor::Pointer).on_press(|_: &mut State, tx: &mut Tx| { let _ = tx.open_url(SITE); })
 }
@@ -392,17 +392,17 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
     let (size, less) = sizes();
     let said = |words: &str| label(words.to_string(), size, 400.0, white(0.8)).wrap();
     let side = if tv { 15.0 } else { 18.0 };
-    let top = match (&f.choosing, st.on) { (_, false) => "Turn on".to_string(), (Some(_), _) => "Done".into(), _ => st.languages.iter().map(|l| found_subs::language(l)).collect::<Vec<_>>().join(", ") };
-    let mut head = col().w_full().px(side).gap(if tv { 8.0 } else { 9.0 }).child(label("Find more subtitles", if tv { 15.0 } else { 16.0 }, 700.0, Color::WHITE)).child(credit());
-    if !st.on { head = head.child(said(&format!("{TOLD}."))); }
+    let top = match (&f.choosing, st.on) { (_, false) => crate::t!("Turn on").to_string(), (Some(_), _) => crate::t!("Done").into(), _ => st.languages.iter().map(|l| found_subs::language(l)).collect::<Vec<_>>().join(", ") };
+    let mut head = col().w_full().px(side).gap(if tv { 8.0 } else { 9.0 }).child(label(crate::t!("Find more subtitles"), if tv { 15.0 } else { 16.0 }, 700.0, Color::WHITE)).child(credit());
+    if !st.on { head = head.child(said(told_words())); }
     let mut go = button(TOP, &top, |s, _| s.found_top()).autofocus();
-    if st.on && f.choosing.is_none() { go = go.label(format!("Languages: {top}")).help("Languages"); }
+    if st.on && f.choosing.is_none() { go = go.label(crate::tf!("chrome.languagesList", "list" => &top)).help(crate::t!("Languages")); }
     head = head.child(row().w_full().child(go));
 
     let mut list: Vec<El> = Vec::new();
     let note = |words: &str| inset(said(words));
     if let Some(chosen) = f.choosing.as_ref().filter(|_| st.on) {
-        if chosen.len() >= found_subs::MOST { list.push(note(&format!("Up to {} languages", found_subs::MOST))); }
+        if chosen.len() >= found_subs::MOST { list.push(note(&crate::tf!("chrome.upToLanguages", "count" => found_subs::MOST))); }
         let mut all: Vec<(String, &'static str)> = found_subs::LANGUAGES.iter().map(|c| (found_subs::language(c), *c)).collect();
         all.sort();
         list.extend(all.into_iter().map(|(name, code)| {
@@ -417,13 +417,13 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
         if let Some((why, words)) = &f.trouble {
             list.push(note(words));
             // There's no signing in with a film on: the fields are in Settings.
-            if matches!(why.as_str(), "limit-sign-in" | "sign-in") { list.push(note("You sign in under Settings, Playback.")); }
+            if matches!(why.as_str(), "limit-sign-in" | "sign-in") { list.push(note(crate::t!("You sign in under Settings, Playback."))); }
         }
-        if f.looking { list.push(note("Looking…")); }
-        if f.by_name && f.rows.as_ref().is_some_and(|r| !r.is_empty()) { list.push(note("Found by name, so some may be for another title.")); }
+        if f.looking { list.push(note(crate::t!("Looking…"))); }
+        if f.by_name && f.rows.as_ref().is_some_and(|r| !r.is_empty()) { list.push(note(crate::t!("Found by name, so some may be for another title."))); }
         match &f.rows {
-            Some(r) if r.is_empty() => list.push(note(if st.languages.len() > 1 { "There are none in these languages." } else { "There are none in this language." })),
-            None if !f.looking => list.push(row().px(side).py(6.0).child(button("find-subtitles-again", "Look again", |s, _| s.look_for_subtitles()))),
+            Some(r) if r.is_empty() => list.push(note(if st.languages.len() > 1 { crate::t!("There are none in these languages.") } else { crate::t!("There are none in this language.") })),
+            None if !f.looking => list.push(row().px(side).py(6.0).child(button("find-subtitles-again", crate::t!("Look again"), |s, _| s.look_for_subtitles()))),
             _ => {}
         }
         let several = f.rows.iter().flatten().any(|r| f.rows.iter().flatten().next().is_some_and(|x| x.language != r.language));
@@ -434,7 +434,7 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
                 list.push(label(found_subs::language(of), less, 600.0, white(0.6)).px(side).pt(10.0).pb(4.0));
             }
             let (on, meta) = (f.on.as_ref().is_some_and(|t| t.meta.file == m.file), m.clone());
-            let marks = if f.getting == Some(m.file) { "Getting it…".to_string() } else { m.marks().join(" · ") };
+            let marks = if f.getting == Some(m.file) { crate::t!("Getting it…").to_string() } else { m.marks().join(" · ") };
             let name = if m.name.is_empty() { found_subs::language(&m.language) } else { m.name.clone() };
             list.push(line(format!("found-{}", m.file), on, &name, &[marks]).on_press(move |s: &mut State| s.get_found_subtitles(meta.clone())));
         }
@@ -444,35 +444,35 @@ pub(super) fn panel(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_l: f32,
     let from = pad_t + if tv { 20.0 } else { 14.0 };
     Some(player_panel(col().key("find-subtitles-panel").w(wide).radius(if tv { 15.0 } else { 18.0 }))
         .pin(None, Some(from), Some(pad_r), None)
-        .role("dialog").label("Find more subtitles")
+        .role("dialog").label(crate::t!("Find more subtitles")).lang(crate::i18n::tag())
         .modal(true, |s: &mut State| if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; })
         .directional_focus()
         .child(col().key("find-subtitles-list").w_full().min_h(0.0).max_h((h - from - 24.0).max(120.0)).scroll(ScrollSpec::default()).scroll_margin(12.0).py(14.0).gap(8.0).child(head).child(col().w_full().children(list))))
 }
 
 fn left_words(left: i64) -> String {
-    match left { 0 => "No downloads left today".into(), 1 => "1 download left today".into(), n => format!("{n} downloads left today") }
+    match left { 0 => crate::t!("chrome.downloadsLeftZero").into(), n => crate::tp!("chrome.downloadsLeft", n.max(0) as u64) }
 }
 
 /// Settings, Playback. None in a build that can't use it.
 pub(super) fn settings(s: &State) -> Option<El> {
     let st = available(s)?;
-    let mut rows = vec![setting("Find more subtitles", Some(TOLD), toggle("found-subtitles", "Find more subtitles", st.on, |s, _| {
+    let mut rows = vec![setting(crate::t!("Find more subtitles"), Some(told_words()), toggle("found-subtitles", crate::t!("Find more subtitles"), st.on, |s, _| {
         let on = s.found_service.status.as_ref().is_some_and(|x| x.on);
         s.found_service_action("set", serde_json::json!({ "on": !on }), |_| ());
     }))];
     if st.on {
         if st.username.is_empty() {
-            rows.push(setting("Your OpenSubtitles account", Some("More downloads a day. Free at opensubtitles.com"), opener("subtitles-account", s, "Sign in")));
+            rows.push(setting(crate::t!("Your OpenSubtitles account"), Some(crate::t!("More downloads a day. Free at opensubtitles.com")), opener("subtitles-account", s, crate::t!("Sign in"))));
         } else {
             let mut about = st.username.clone();
-            if st.refused { about += " · It doesn’t take this login any more"; } else if let Some(left) = st.left { about += &format!(" · {}", left_words(left)); }
-            rows.push(setting("Your OpenSubtitles account", Some(&about), button("subtitles-sign-out", "Sign out", |s, _| s.found_service_action("sign-out", serde_json::json!({}), |_| ()))));
+            if st.refused { about += &format!(" · {}", crate::t!("It doesn’t take this login any more")); } else if let Some(left) = st.left { about += &format!(" · {}", left_words(left)); }
+            rows.push(setting(crate::t!("Your OpenSubtitles account"), Some(&about), button("subtitles-sign-out", crate::t!("Sign out"), |s, _| s.found_service_action("sign-out", serde_json::json!({}), |_| ()))));
         }
         if s.settings_form == Some("subtitles-account") && st.username.is_empty() {
-            rows.push(inset(row().w_full().child(text_field(&s.found_service.user, "opensubtitles-user", "OpenSubtitles username", |s| &mut s.found_service.user))));
-            rows.push(entry(text_field(&s.found_service.password, "opensubtitles-password", "OpenSubtitles password", |s| &mut s.found_service.password),
-                main_button("subtitles-sign-in", "Sign in", |s, _| s.sign_in_to_subtitles())));
+            rows.push(inset(row().w_full().child(text_field(&s.found_service.user, "opensubtitles-user", crate::t!("OpenSubtitles username"), |s| &mut s.found_service.user))));
+            rows.push(entry(text_field(&s.found_service.password, "opensubtitles-password", crate::t!("OpenSubtitles password"), |s| &mut s.found_service.password),
+                main_button("subtitles-sign-in", crate::t!("Sign in"), |s, _| s.sign_in_to_subtitles())));
         }
     }
     if let Some(note) = &s.found_service.note { rows.push(inset(small(note.clone()))); }

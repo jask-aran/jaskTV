@@ -33,7 +33,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         Some(Step::Server(kind)) => server(s, &z, kind),
         Some(Step::Added(what)) => added(s, &z, what),
     };
-    let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
+    let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, crate::t!("Back"), if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
         .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 }).tv().on_press(|s: &mut State, tx: &mut Tx| { s.setup_back(tx); }));
     el().key("welcome").w_full().h_full().fill(c(CANVAS))
         .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
@@ -62,7 +62,7 @@ fn choose(s: &State, z: &Sizes) -> Vec<El> {
     let mark_w = if z.phone { 216.0 } else { 280.0 * k };
     let mark_h = mark_w * icons::WORDMARK_TALL;
     let mark = el().w(mark_w).h(mark_h).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some((mark_h - mark_w) / 2.0), None, None));
-    let log_in = wide_button("welcome-signin", "Log in to zedTV", z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });
+    let log_in = wide_button("welcome-signin", crate::t!("Log in to zedTV"), z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });
     // Logged in already, or here to add something: only that is left to choose.
     let again = s.setup == Some(Step::Choose);
     let only_sources = again || s.wants_source() || s.in_account();
@@ -80,23 +80,23 @@ fn choose(s: &State, z: &Sizes) -> Vec<El> {
         source("welcome-silo", "Silo", &icons::LIBRARY, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Silo), tx)),
         source("welcome-plex", "Plex", &icons::SERVER, |s, tx| s.set_up(Step::Server(crate::model::ServerKind::Plex), tx)),
         // On a computer, its own films and shows. Elsewhere those are on a server.
-        if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Library, tx); }) }
-        else { source("welcome-server", "zedTV server", &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
+        if s.keeps_library() { source("welcome-files", crate::t!("Your files"), &icons::FOLDER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Library, tx); }) }
+        else { source("welcome-server", crate::t!("zedTV server"), &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
     ];
     let mut out = vec![mark.mb(z.gap * 0.6)];
     if !only_sources { out.push(log_in.tv_first()); }
-    out.push(if only_sources { label("Where do you watch from?", 19.0 * k, 700.0, c(INK)) } else { label("or add a source", 13.5 * k, 500.0, c(DIM)) });
+    out.push(if only_sources { label(crate::t!("Where do you watch from?"), 19.0 * k, 700.0, c(INK)) } else { label(crate::t!("or add a source"), 13.5 * k, 500.0, c(DIM)) });
     out.push(row().w(z.wide).gap(12.0).flex_wrap().children(sources));
     if !again {
         let free = s.free.as_ref().is_some_and(|f| !f.channels.is_empty() || !f.films.is_empty());
-        out.push(quiet_button("welcome-skip", if free { "Watch what’s free" } else { "Enter zedTV" }, z, |s, tx| s.set_up_enter(tx)));
+        out.push(quiet_button("welcome-skip", if free { crate::t!("Watch what’s free") } else { crate::t!("Enter zedTV") }, z, |s, tx| s.set_up_enter(tx)));
     }
     out
 }
 
 /// What a form was refused for, or that it's being checked.
 fn said(note: Option<&String>, busy: bool, z: &Sizes) -> El {
-    let words = if busy { "Checking…" } else { note.map_or("", String::as_str) };
+    let words = if busy { crate::t!("Checking…") } else { note.map_or("", String::as_str) };
     let ink = if busy { c(DIM) } else { c(0xFF9A8A) };
     row().key("setup-said").w(z.wide.min(440.0)).min_h(20.0).gap(10.0).items_center().justify_center().children(busy.then(|| syncing::ring(16.0)))
         .child(label(words, 14.0 * z.k, 500.0, ink).wrap().align(Align::Center).shrink())
@@ -109,32 +109,32 @@ fn playlist(s: &State, z: &Sizes) -> Vec<El> {
     let mut all = vec![text_field(&s.pl_url, "pl-url", match kind { 1 => "https://example.com/list.m3u", 2 => "http://portal.example:8080", _ => "http://provider.example:8000" }, |s| &mut s.pl_url)];
     match kind {
         1 => {}
-        2 => all.push(text_field(&s.pl_mac, "pl-mac", "MAC address (AA:BB:CC:DD:EE:FF)", |s| &mut s.pl_mac)),
+        2 => all.push(text_field(&s.pl_mac, "pl-mac", crate::t!("MAC address (AA:BB:CC:DD:EE:FF)"), |s| &mut s.pl_mac)),
         _ => {
-            all.push(text_field(&s.pl_user, "pl-user", "Username", |s| &mut s.pl_user));
-            all.push(text_field(&s.pl_pass, "pl-pass", "Password", |s| &mut s.pl_pass));
+            all.push(text_field(&s.pl_user, "pl-user", crate::t!("Username"), |s| &mut s.pl_user));
+            all.push(text_field(&s.pl_pass, "pl-pass", crate::t!("Password"), |s| &mut s.pl_pass));
         }
     }
-    let mut out = vec![heading("Add your IPTV provider", z),
+    let mut out = vec![heading(crate::t!("Add your IPTV provider"), z),
         segmented("pl-kind", &["Xtream", "M3U", "Stalker"], kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.playlist_note = None; s.stir(tx); }), fields(z, all)];
-    if kind == 0 { out.push(label("One long link with the login in it works too: paste it as the address.", 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
+    if kind == 0 { out.push(label(crate::t!("One long link with the login in it works too: paste it as the address."), 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
     out.push(said(s.playlist_note.as_ref(), s.playlist_busy, z));
-    out.push(wide_button("setup-add", "Add", z, |s, _| s.add_playlist()));
+    out.push(wide_button("setup-add", crate::t!("Add"), z, |s, _| s.add_playlist()));
     out
 }
 
 fn addon(s: &State, z: &Sizes) -> Vec<El> {
-    vec![heading("Add a Stremio add-on", z), fields(z, vec![text_field(&s.addon_edit, "addon-address", "https://…/manifest.json", |s| &mut s.addon_edit)]),
+    vec![heading(crate::t!("Add a Stremio add-on"), z), fields(z, vec![text_field(&s.addon_edit, "addon-address", "https://…/manifest.json", |s| &mut s.addon_edit)]),
         said(s.addon_note.as_ref(), s.addon_busy, z),
-        wide_button("setup-add", "Add", z, |s, _| { let address = s.addon_edit.text.trim().to_string(); s.addon_action("add", serde_json::json!({ "address": address })); })]
+        wide_button("setup-add", crate::t!("Add"), z, |s, _| { let address = s.addon_edit.text.trim().to_string(); s.addon_action("add", serde_json::json!({ "address": address })); })]
 }
 
 fn server(s: &State, z: &Sizes, kind: crate::model::ServerKind) -> Vec<El> {
     if let Some((_, v)) = s.server_pending.as_ref().filter(|(k, _)| *k == kind) {
         let code = v["code"].as_str().unwrap_or("");
         let instructions = v["instructions"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
-            .unwrap_or_else(|| format!("Enter the code where you’re signed in to {}", kind.label()));
-        let mut out = vec![heading("Quick Connect", z), label(code.to_string(), 40.0 * z.k, 700.0, c(INK)).key("server-code"),
+            .unwrap_or_else(|| crate::tf!("chrome.codeWhereSignedIn", "kind" => kind.label()));
+        let mut out = vec![heading(crate::t!("Quick Connect"), z), label(code.to_string(), 40.0 * z.k, 700.0, c(INK)).key("server-code"),
             label(instructions, 14.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide)];
         if let Some(url) = v["activate"].as_str().filter(|u| !u.trim().is_empty()) {
             out.push(label(url.to_string(), 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide));
@@ -143,7 +143,7 @@ fn server(s: &State, z: &Sizes, kind: crate::model::ServerKind) -> Vec<El> {
                 if !qr.is_empty() { out.push(qr_block_sized(qr.as_slice(), 110.0)); }
             }
         }
-        out.push(quiet_button("setup-cancel", "Cancel", z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-cancel"); }).tv_first());
+        out.push(quiet_button("setup-cancel", crate::t!("Cancel"), z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-cancel"); }).tv_first());
         return out;
     }
     let mut all = vec![text_field(&s.server_address, kind.address_key(), match kind {
@@ -152,28 +152,28 @@ fn server(s: &State, z: &Sizes, kind: crate::model::ServerKind) -> Vec<El> {
         crate::model::ServerKind::Plex => "http://server:32400",
     }, |s| &mut s.server_address)];
     if kind.plex() {
-        all.push(text_field(&s.server_token, "plex-token", "Plex token", |s| &mut s.server_token));
+        all.push(text_field(&s.server_token, "plex-token", crate::t!("Plex token"), |s| &mut s.server_token));
     } else {
-        all.push(text_field(&s.server_user, kind.user_key(), if kind == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" }, |s| &mut s.server_user));
-        all.push(text_field(&s.server_password, kind.password_key(), if kind == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" }, |s| &mut s.server_password));
+        all.push(text_field(&s.server_user, kind.user_key(), if kind == crate::model::ServerKind::Silo { crate::t!("Username # profile") } else { crate::t!("Username") }, |s| &mut s.server_user));
+        all.push(text_field(&s.server_password, kind.password_key(), if kind == crate::model::ServerKind::Silo { crate::t!("Password # PIN") } else { crate::t!("Password") }, |s| &mut s.server_password));
     }
-    let mut out = vec![heading(&format!("Connect {}", kind.label()), z)];
+    let mut out = vec![heading(&crate::tf!("chrome.connectKind", "kind" => kind.label()), z)];
     if kind == crate::model::ServerKind::Jellyfin {
         let found = s.server_found.iter().enumerate().filter_map(|(i, f)| {
             let address = f["address"].as_str()?.to_string();
             Some(button(format!("jellyfin-found-{i}"), f["name"].as_str().unwrap_or("Jellyfin"), move |s, _| s.server_address = rune::TextEdit::new(address.clone())))
         });
-        out.push(row().w(z.wide.min(440.0)).gap(8.0).flex_wrap().justify_center().child(button("jellyfin-discover", "Find servers here", |s, _| s.discover_servers())).children(found));
+        out.push(row().w(z.wide.min(440.0)).gap(8.0).flex_wrap().justify_center().child(button("jellyfin-discover", crate::t!("Find servers here"), |s, _| s.discover_servers())).children(found));
     }
     out.push(fields(z, all));
     out.push(said(s.server_note.as_ref(), s.server_busy, z));
     if kind.plex() {
-        out.push(wide_button("setup-add", "Connect", z, |s, _| s.server_action(crate::model::ServerKind::Plex, "connect")));
+        out.push(wide_button("setup-add", crate::t!("Connect"), z, |s, _| s.server_action(crate::model::ServerKind::Plex, "connect")));
     } else {
-        out.push(wide_button("setup-add", "Sign in", z, |s, _| { let k = s.server_kind; s.server_action(k, "password"); }));
+        out.push(wide_button("setup-add", crate::t!("Sign in"), z, |s, _| { let k = s.server_kind; s.server_action(k, "password"); }));
         if kind.quick_connect() {
             let key = if kind == crate::model::ServerKind::Jellyfin { "jellyfin-quick" } else { "server-quick" };
-            out.push(quiet_button(key, "Use Quick Connect", z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-start"); }));
+            out.push(quiet_button(key, crate::t!("Use Quick Connect"), z, |s, _| { let k = s.server_kind; s.server_action(k, "quick-start"); }));
         }
     }
     out
@@ -202,27 +202,27 @@ fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
     match what {
         Added::Playlist => {
             let p = newest(s);
-            out.push(heading(&p.map_or("Added".to_string(), |p| format!("{} is added", p.name)), z));
+            out.push(heading(&p.map_or(crate::t!("Added").to_string(), |p| crate::tf!("chrome.addedName", "name" => &p.name)), z));
             if let Some(p) = p {
                 problem = p.problem.clone();
                 let stuck = problem.is_some();
-                if p.channels.is_some() || !stuck { lines = lines.child(line("Channels", p.channels)); }
+                if p.channels.is_some() || !stuck { lines = lines.child(line(crate::t!("Channels"), p.channels)); }
                 if p.kind == "XTREAM" {
-                    if p.films.is_some() || !stuck { lines = lines.child(line("Movies", p.films)); }
-                    if p.shows.is_some() || !stuck { lines = lines.child(line("Shows", p.shows)); }
+                    if p.films.is_some() || !stuck { lines = lines.child(line(crate::t!("Movies"), p.films)); }
+                    if p.shows.is_some() || !stuck { lines = lines.child(line(crate::t!("Shows"), p.shows)); }
                 }
             }
         }
-        Added::Addon => out.push(heading("Your add-on is added", z)),
-        Added::Mdblist => out.push(heading("Your MDBList key is saved", z)),
-        Added::Server(kind) => out.push(heading(&format!("{} is connected", kind.label()), z)),
+        Added::Addon => out.push(heading(crate::t!("Your add-on is added"), z)),
+        Added::Mdblist => out.push(heading(crate::t!("Your MDBList key is saved"), z)),
+        Added::Server(kind) => out.push(heading(&crate::tf!("chrome.kindConnected", "kind" => kind.label()), z)),
     }
     out.push(lines);
-    if let Some(why) = problem { out.push(label(format!("It didn’t all come: {why}. zedTV keeps trying."), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
-    out.push(wide_button("setup-start", "Start watching", z, |s, tx| s.set_up_enter(tx)).tv_first());
-    let mut more = row().gap(6.0).flex_wrap().justify_center().child(quiet_button("setup-another", "Add another", z, |s, tx| s.set_up(Step::Choose, tx)));
-    if what == Added::Playlist { more = more.child(quiet_button("setup-sports", "Choose your sports", z, |s, tx| { s.set_up_done(); s.select(Dest::Live, tx); live::sport::open_choose(s, tx); })); }
-    if !s.in_account() { more = more.child(quiet_button("setup-signin", "Log in to have it on every device", z, |s, tx| { s.set_up_done(); s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); })); }
+    if let Some(why) = problem { out.push(label(crate::tf!("chrome.addedProblem", "why" => &why), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
+    out.push(wide_button("setup-start", crate::t!("Start watching"), z, |s, tx| s.set_up_enter(tx)).tv_first());
+    let mut more = row().gap(6.0).flex_wrap().justify_center().child(quiet_button("setup-another", crate::t!("Add another"), z, |s, tx| s.set_up(Step::Choose, tx)));
+    if what == Added::Playlist { more = more.child(quiet_button("setup-sports", crate::t!("Choose your sports"), z, |s, tx| { s.set_up_done(); s.select(Dest::Live, tx); live::sport::open_choose(s, tx); })); }
+    if !s.in_account() { more = more.child(quiet_button("setup-signin", crate::t!("Log in to have it on every device"), z, |s, tx| { s.set_up_done(); s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); })); }
     out.push(more);
     out
 }
@@ -233,7 +233,7 @@ fn by_phone(s: &State, z: &Sizes) -> Option<El> {
     let rows: Vec<String> = v["qr"].as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     if rows.is_empty() { return None; }
     Some(col().key("setup-phone").items_center().gap(12.0).child(qr_block_sized(&rows, 150.0))
-        .child(label("Or scan this to type on your phone", 13.0 * z.k, 500.0, c(DIM)).wrap().align(Align::Center).max_w(190.0)))
+        .child(label(crate::t!("Or scan this to type on your phone"), 13.0 * z.k, 500.0, c(DIM)).wrap().align(Align::Center).max_w(190.0)))
 }
 
 impl State {
@@ -289,7 +289,7 @@ impl State {
         // The page may have switched tabs, so a form it was opened for is done whichever kind came back.
         if self.settings_form.is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
         match what {
-            Added::Server(kind) => self.server_note = Some(format!("{} connected.", kind.label())),
+            Added::Server(kind) => self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label())),
             Added::Mdblist => {
                 self.account_note = Some("MDBList key saved.".into());
                 self.load_settings_keys();
@@ -616,6 +616,24 @@ mod tests {
             rt.update(|s, _| { s.setup = Some(Step::Server(kind)); s.server_kind = kind; });
             assert_eq!(rt.state.phone_form_name(), kind.origin());
         }
+    }
+
+    /// The first screen's words come from the catalogue: French shows French headings and buttons, and switching back restores English.
+    #[test]
+    fn the_setup_screen_speaks_the_chosen_language() {
+        let _lock = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = crate::i18n::install(crate::i18n::LanguagePref::En);
+        crate::i18n::install(crate::i18n::LanguagePref::Fr);
+        let rt = runtime(false, |s| s.setup = Some(Step::Playlist));
+        let texts = |rt: &Rt| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>();
+        let words = texts(&rt);
+        assert!(words.iter().any(|w| w == "Ajouter votre fournisseur IPTV"), "{words:?}");
+        assert!(words.iter().any(|w| w == "Ajouter"), "{words:?}");
+        assert!(!words.iter().any(|w| w == "Add your IPTV provider"), "English was left in the table");
+        crate::i18n::install(crate::i18n::LanguagePref::En);
+        let rt = runtime(false, |s| s.setup = Some(Step::Playlist));
+        assert!(texts(&rt).iter().any(|w| w == "Add your IPTV provider"));
     }
 
     /// Every kind the phone page offers leaves the TV's open form, including Emby, Silo, Plex and the MDBList key.

@@ -39,13 +39,13 @@ pub(super) fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     let going = p.playing();
     if !nothing {
         root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-            .child(button("pause", if going { &icons::PAUSE } else { &icons::PLAY }, &shortcuts::hint(if going { "Pause" } else { "Play" }, shortcuts::Do::Pause), 52.0)
+            .child(button("pause", if going { &icons::PAUSE } else { &icons::PLAY }, &shortcuts::hint(if going { crate::t!("Pause") } else { crate::t!("Play") }, shortcuts::Do::Pause), 52.0)
                 .on_press(move |s: &mut State| { s.toggle_player(); stir(s); })));
     }
     let part = if p.is_live() || p.duration <= 0.0 { 0.0 } else { (p.time() / p.duration).clamp(0.0, 1.0) as f32 };
-    root.child(el().pin(Some(10.0), Some(10.0), None, None).child(button("small-full", &icons::FULLSCREEN, &shortcuts::hint("Back to the full player", shortcuts::Do::Small), TARGET)
+    root.child(el().pin(Some(10.0), Some(10.0), None, None).child(button("small-full", &icons::FULLSCREEN, &shortcuts::hint(crate::t!("Back to the full player"), shortcuts::Do::Small), TARGET)
             .on_press(|s: &mut State, tx: &mut Tx| s.set_small(false, tx))))
-        .child(el().pin(None, Some(10.0), Some(10.0), None).child(button("small-close", &icons::CLOSE, "Close", TARGET)
+        .child(el().pin(None, Some(10.0), Some(10.0), None).child(button("small-close", &icons::CLOSE, crate::t!("Close"), TARGET)
             .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx))))
         .children((part > 0.0).then(|| el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.25)).inert().child(el().size(w * part, 3.0).fill(Color::WHITE))))
 }
