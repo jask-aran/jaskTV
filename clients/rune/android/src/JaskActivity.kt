@@ -99,7 +99,7 @@ class JaskActivity : RuneActivity() {
     private var selectSound = 0
 
     // Android player (ExoHost.kt): the wrapper frame installed in onCreate (bottom child slot
-    // reserved for the host) and the host itself, created in onCreate. Main thread only.
+    // reserved for the host) and the host itself, created soon after (readyPlayer). Main thread only.
     private var exoFrame: FrameLayout? = null
     // @Volatile: exoSnapshot() reads it from arbitrary Rust threads (via the statics below).
     @Volatile private var exoHost: ExoHost? = null
@@ -128,6 +128,28 @@ class JaskActivity : RuneActivity() {
                 exoHost = host
             }
         }.getOrNull()
+    }
+
+    /**
+     * Makes the Exo host once the first page is up, so the first film doesn't wait for it; one opened sooner makes it
+     * itself ([exoOpen]). Not in onCreate: nothing is drawn before that ends, and checking the few hundred classes of
+     * Media3 and OkHttp took over a second of it on a Fire TV. They are read on a thread of their own, and what is made
+     * here is thrown away: the classes stay.
+     */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun readyPlayer() {
+        if (exoHost != null || isDestroyed) return
+        val app = applicationContext
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            runCatching {
+                okhttp3.OkHttpClient.Builder().build()
+                androidx.media3.exoplayer.trackselection.DefaultTrackSelector(app).buildUponParameters().build()
+                Class.forName("androidx.media3.ui.SubtitleView")
+                Class.forName("app.jasktv.rune.ExoHost")
+            }
+            main.post { if (!isDestroyed) exoHostOrNull() }
+        }, "player-ready").start()
     }
 
     // Settings.System.SOUND_EFFECTS_ENABLED, read once at create and refreshed by the observer below, so a
@@ -261,10 +283,8 @@ class JaskActivity : RuneActivity() {
             runeView.setZOrderOnTop(true)
             setContentView(frame)
             runeView.requestFocus()
-            // ExoHost is always present/available: create it once up front (it only allocates
-            // views/handlers; ExoPlayer itself stays lazy until an item opens).
-            exoHostOrNull()
         }
+        main.postDelayed({ readyPlayer() }, 3_000)
         watchSoundEffects()
         initSounds()
         applyPlaying()
