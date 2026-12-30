@@ -905,12 +905,20 @@ pub(crate) fn media_of(item: &Playing, duration: f64) -> Media {
     }
 }
 
-/// Whether the item's one id is among the room's, read from the item rather than its `media_of` copy.
-fn item_has_room_id(item: &Playing, room: &Media) -> bool {
-    match item.tmdb {
-        Some(tmdb) => room.ids.iter().any(|(k, v)| k.as_str() == "tmdb" && int_is(tmdb, v)),
-        None if !item.media_key.is_empty() => room.ids.iter().any(|(k, v)| k.as_str() == "key" && v.as_str() == item.media_key.as_str()),
-        None => false,
+/// How the item's one id, as `media_of` writes it, sits against the room's ids: whether one matches, and whether
+/// the room carries that id's namespace at all. A shared namespace with no match is another work, not a title match.
+fn room_id_match(item: &Playing, room: &Media) -> (bool, bool) {
+    let key_only = item.media_key.starts_with("own:") || item.tmdb.is_none();
+    if key_only && !item.media_key.is_empty() {
+        let shared = room.ids.iter().any(|(k, v)| k.as_str() == "key" && !v.is_empty());
+        let matched = room.ids.iter().any(|(k, v)| k.as_str() == "key" && v.as_str() == item.media_key.as_str());
+        (matched, shared)
+    } else if let Some(tmdb) = item.tmdb {
+        let shared = room.ids.iter().any(|(k, v)| k.as_str() == "tmdb" && !v.is_empty());
+        let matched = room.ids.iter().any(|(k, v)| k.as_str() == "tmdb" && int_is(tmdb, v));
+        (matched, shared)
+    } else {
+        (false, false)
     }
 }
 
@@ -919,19 +927,25 @@ fn item_has_room_id(item: &Playing, room: &Media) -> bool {
 fn same_playing(item: &Playing, duration: f64, room: &Media) -> bool {
     let kind = item_kind(item);
     if kind != room.kind.as_str() { return false; }
-    match kind {
-        "live" => room.channel.as_deref() == item_channel(item)
-            || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title),
-        "episode" => room.season == item.season.map(|v| v as i32) && room.episode == item.episode.map(|v| v as i32)
-            && (item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title)),
-        _ => item_has_room_id(item, room) || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title),
+    if kind == "live" {
+        return room.channel.as_deref() == item_channel(item)
+            || !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title);
     }
+    if kind == "episode"
+        && (room.season != item.season.map(|v| v as i32) || room.episode != item.episode.map(|v| v as i32))
+    {
+        return false;
+    }
+    let (matched, shared) = room_id_match(item, room);
+    matched || !shared && !item.title.is_empty() && item.title.eq_ignore_ascii_case(&room.title)
 }
 
 /// Whether a title-only match is another cut of the same film or the same episode, not another episode or channel.
 fn same_cut_playing(item: &Playing, room: &Media) -> bool {
     let kind = item_kind(item);
     if kind != room.kind.as_str() || kind == "live" { return false; }
+    let (matched, shared) = room_id_match(item, room);
+    if shared && !matched { return false; }
     if kind == "episode" { return room.season == item.season.map(|v| v as i32) && room.episode == item.episode.map(|v| v as i32); }
     true
 }
@@ -2209,6 +2223,32 @@ mod tests {
         assert_eq!(name_of(&v.members, "nobody"), "Someone");
     }
     #[cfg(engine)]
+    struct TimedVideo { surface: rune::NativeSurface, at: std::sync::Arc<std::sync::atomic::AtomicU64> }
+    #[cfg(engine)]
+    impl crate::backend::Backend for TimedVideo {
+        fn surface(&self) -> &rune::NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { true }
+        fn time(&self) -> f64 { f64::from_bits(self.at.load(std::sync::atomic::Ordering::Relaxed)) }
+        fn set_playing(&self, _: bool) {}
+        fn seek(&self, at: f64) { self.at.store(at.to_bits(), std::sync::atomic::Ordering::Relaxed); }
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> std::sync::Arc<[crate::backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<crate::backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    #[cfg(engine)]
     struct FakeVideo { surface: rune::NativeSurface, playing: std::sync::atomic::AtomicBool }
     #[cfg(engine)]
     impl crate::backend::Backend for FakeVideo {
@@ -2396,6 +2436,66 @@ mod tests {
         assert_eq!(ui(|u| u.anchor).unwrap().expected(20.0), 500, "a new sequence re-anchors");
     }
 
+    /// A normally playing host reports nothing while the polls keep the same playback sequence; a real seek then
+    /// reports once, not once per poll.
+    #[test]
+    fn a_steady_host_film_reports_nothing_until_the_host_seeks() {
+        let mut s = state();
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        #[cfg(engine)]
+        let video_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1.0_f64.to_bits()));
+        if let Some(p) = s.play.as_mut() {
+            p.opened = true;
+            p.duration = 3_600.0;
+            p.error = None;
+            #[cfg(engine)]
+            { p.video = Some(Box::new(TimedVideo { surface: rune::NativeSurface::new(), at: video_at.clone() })); }
+            #[cfg(not(engine))]
+            {
+                p.offset = 1.0;
+                let player = rune::Player::url("about:blank");
+                player.play();
+                p.player = Some(player);
+            }
+        }
+        let set_at = |s: &mut State, at: f64| {
+            #[cfg(engine)]
+            { let _ = s; video_at.store(at.to_bits(), std::sync::atomic::Ordering::Relaxed); }
+            #[cfg(not(engine))]
+            { if let Some(p) = s.play.as_mut() { p.offset = at; } }
+        };
+        let media = media_of(&s.play.as_ref().unwrap().item, 3_600.0);
+        let mut view = view_of(media);
+        let media = view.playback.media.clone();
+        view.playback = Playback { media, playing: true, at_ms: 1_000, host_ms: 0, seq: 2, by: "h".into(), what: "played".into() };
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            view: Some(view), ..Default::default()
+        };
+        s.clock = 10.0;
+        adopt(&mut s, snap.clone());
+        clear_sent();
+        let mut tx = Tx::default();
+        for (now, at) in [(10.0, 1.0), (11.6, 2.6), (13.3, 4.3)] {
+            s.clock = now;
+            set_at(&mut s, at);
+            poll(&mut s, now, &mut tx);
+            assert!(!sent_log().iter().any(|(p, _)| p == "/api/room/jump" || p == "/api/room/play"),
+                "a steady host film reports nothing at {now}: {:?}", sent_log());
+            snap.rev += 1;
+            let _ = answer_snap(&mut s, "/api/room?since=", Ok(snap.clone()));
+        }
+        clear_sent();
+        ui(|u| u.next_poll = 1_000.0);
+        s.seek_to(60.0);
+        poll(&mut s, 13.3, &mut tx);
+        assert_eq!(sent_log().iter().filter(|(p, _)| p == "/api/room/jump").count(), 1, "the host's seek posts once: {:?}", sent_log());
+        assert!(!sent_log().iter().any(|(p, _)| p == "/api/room/play"));
+        poll(&mut s, 13.4, &mut tx);
+        assert_eq!(sent_log().iter().filter(|(p, _)| p == "/api/room/jump").count(), 1, "no second seek report while one is in flight: {:?}", sent_log());
+    }
+
     #[test]
     fn a_guest_with_no_player_is_still_looking_until_a_player_is_checked() {
         let mut s = state();
@@ -2436,6 +2536,31 @@ mod tests {
         let game = Media { kind: "live".into(), title: "Final".into(), channel: Some("live|game|1".into()), ..Default::default() };
         adopt(&mut s, guest_snap(view_of(game), true, 0));
         assert!(!follow_guest(&mut s), "another channel is not the room's game");
+    }
+
+    /// A conflicting shared id beats a matching title, so another show's episode with the same label is missing,
+    /// not this copy, and is not driven by the room; without a shared id namespace the title still matches.
+    #[test]
+    fn a_different_shows_episode_with_the_same_label_is_not_the_rooms_copy() {
+        let mut s = state();
+        played(&mut s, crate::Playing {
+            media_key: "ep|p|8/1-1".into(), title: "S1 E1 · Pilot".into(), show: true,
+            tmdb: Some(8), season: Some(1), episode: Some(1), ..Default::default()
+        });
+        let room = Media {
+            kind: "episode".into(), ids: vec![("tmdb".into(), "9".into())], title: "S1 E1 · Pilot".into(),
+            season: Some(1), episode: Some(1), runtime_ms: 100_000, ..Default::default()
+        };
+        s.clock = 1.0;
+        adopt(&mut s, joined_guest(three_view(room, true, 0), "g-ada", true, 0, 1));
+        assert_eq!(situation(&s), Own::Missing, "another show's episode is not this copy");
+        assert!(!follow_guest(&mut s), "another show's episode is not paused or seeked to the room's place");
+        let local = crate::Playing { media_key: "own:film.mkv".into(), title: "Dune".into(), ..Default::default() };
+        let film = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), ..Default::default() };
+        assert!(same_playing(&local, 0.0, &film), "a key-only local file and a TMDB film share no namespace, so the title matches");
+        let other = crate::Playing { media_key: "movie|p|8".into(), title: "Dune".into(), tmdb: Some(8), ..Default::default() };
+        let film9 = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "9".into())], title: "Dune".into(), ..Default::default() };
+        assert!(!same_playing(&other, 0.0, &film9), "conflicting TMDB ids are different films even with the same title");
     }
 
     /// A room asks core with its last revision as a long poll, keeps that one ask out until answered, and does not

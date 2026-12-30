@@ -604,6 +604,32 @@ mod tests {
 
     type Rt = rune::Runtime<State>;
 
+    #[cfg(engine)]
+    struct AlwaysPlaying { surface: rune::NativeSurface }
+    #[cfg(engine)]
+    impl crate::backend::Backend for AlwaysPlaying {
+        fn surface(&self) -> &rune::NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { true }
+        fn time(&self) -> f64 { 10.0 }
+        fn set_playing(&self, _: bool) {}
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> std::sync::Arc<[crate::backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<crate::backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
     fn harness(s: &State, cx: &mut Cx<State>) -> El {
         let (w, h) = cx.window_size();
         let base = el().key("harness").w_full().h_full().fill(Color::BLACK);
@@ -1243,6 +1269,49 @@ mod tests {
         assert!(!has(&rt, "player-room"), "no room button while the controls are hidden");
         let quiet = runtime(|_| {});
         assert!(!has(&quiet, "player-room"), "no player means no Watch together button over anything");
+    }
+
+    /// While a film plays, the controls fade past their timeout; the Watch together button goes with them and
+    /// returns when the controls are raised, including on a full row behind More.
+    #[test]
+    fn a_playing_film_hides_watch_together_when_its_controls_fade() {
+        let mut rt = full_runtime_at(layout_size(), |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+            if let Some(p) = s.play.as_mut() {
+                #[cfg(engine)]
+                { p.video = Some(Box::new(AlwaysPlaying { surface: rune::NativeSurface::new() })); }
+                #[cfg(not(engine))]
+                {
+                    let player = rune::Player::url("about:blank");
+                    player.play();
+                    p.player = Some(player);
+                }
+                p.opened = true;
+                p.duration = 3_600.0;
+                p.offset = 10.0;
+                p.error = None;
+                p.shown_until = 2.0;
+                p.controls_pinned = false;
+                p.tv_controls_hidden = false;
+                p.scrub = None;
+                p.player_menu = None;
+                p.player_more = false;
+                p.stats_open = false;
+                p.streams_open = false;
+            }
+            s.clock = 10.0;
+        }, false);
+        assert!(rt.state.play.as_ref().is_some_and(|p| p.playing()), "the film is playing");
+        assert!(!has(&rt, "player-room") && !has(&rt, "more-room") && !has(&rt, "player-more"), "the Watch together button is hidden with the faded controls");
+        rt.update(|s, _| if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; });
+        settle(&mut rt);
+        if has(&rt, "player-room") {
+            assert!(has(&rt, "player-room"), "raising the controls brings the button back");
+        } else {
+            assert!(has(&rt, "player-more"), "raising the controls brings back the row with More");
+            press_key(&mut rt, "player-more");
+            assert!(has(&rt, "more-room"), "More carries Watch together again");
+        }
     }
 
     /// Watch together is one of the player's own buttons on every layout: with the controls, beside devices, lit
