@@ -1,0 +1,1303 @@
+//! Shared media-server layer: kinds, connections, catalogue cache and the Jellyfin-compatible shared adapter.
+
+use super::{owned_files_changed, same_media_files};
+use crate::link::Link;
+use crate::media::MediaFile;
+use crate::Core;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// The media servers zedTV can talk to. Prefixes keep every existing Jellyfin key, position and source
+/// preference untouched, and are mutually exclusive so an item id names exactly one server kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    Jellyfin,
+    Emby,
+    Silo,
+    Plex,
+}
+impl Kind {
+    pub(super) const ALL: [Kind; 4] = [Kind::Jellyfin, Kind::Emby, Kind::Silo, Kind::Plex];
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Kind::Jellyfin => "jf-",
+            Kind::Emby => "emby-",
+            Kind::Silo => "silo-",
+            Kind::Plex => "plex-",
+        }
+    }
+    pub(super) fn setting(self) -> &'static str {
+        match self {
+            Kind::Jellyfin => "jellyfinConnection",
+            Kind::Emby => "embyConnection",
+            Kind::Silo => "siloConnection",
+            Kind::Plex => "plexConnection",
+        }
+    }
+    pub(super) fn origin(self) -> &'static str {
+        match self {
+            Kind::Jellyfin => "jellyfin",
+            Kind::Emby => "emby",
+            Kind::Silo => "silo",
+            Kind::Plex => "plex",
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Kind::Jellyfin => "Jellyfin",
+            Kind::Emby => "Emby",
+            Kind::Silo => "Silo",
+            Kind::Plex => "Plex",
+        }
+    }
+    pub(super) fn parse(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.origin() == s)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Connection {
+    pub(super) key: String,
+    pub(super) base: String,
+    pub(super) token: String,
+    pub(super) user: String,
+    pub(super) name: String,
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    pub(super) connection: Option<Connection>,
+    pub(super) files: Vec<MediaFile>,
+    pub(super) positions: serde_json::Map<String, Value>,
+    pub(super) error: Option<String>,
+    pub(super) refreshed: Option<i64>,
+}
+
+/// What a media-server protocol supplies; `Servers` owns connections, catalogue storage and caching.
+pub(super) trait ServerAdapter: Send + Sync {
+    fn kind(&self) -> Kind;
+    fn refresh(&self, core: &Core, conn: &Connection) -> Result<Catalog, String>;
+    fn headers(&self, core: &Core, conn: &Connection) -> Vec<(String, String)>;
+    /// The upstream stream URL and whether it is a transcode (relayed with `headers`, never given to the player).
+    fn stream_url(&self, core: &Core, conn: &Connection, item: &str) -> (String, bool);
+    /// Upstream image URL for `<item>` or `<item>/<Primary|Backdrop>`, fetched with `headers`.
+    fn image_url(&self, conn: &Connection, id: &str) -> String;
+    fn report(&self, core: &Core, conn: &Connection, id: &str, ms: i64, final_: bool);
+    /// Runs an action against the server and returns `(status, json)`. On success it may include
+    /// `"refresh": true` to have `Servers` reload the catalogue and merge other fields into its status.
+    fn action(&self, core: &Core, action: &str, body: Option<&[u8]>) -> (u16, Value);
+}
+
+#[derive(Clone)]
+pub(super) struct Dialect {
+    pub(super) kind: Kind,
+    pub(super) label: &'static str,
+    /// API path prefix: "" for Jellyfin/Silo, "/emby" for Emby.
+    pub(super) api_base: &'static str,
+    /// Authorization header value; `Some(conn)` after sign-in so Emby can include UserId.
+    pub(super) auth: fn(&Core, Option<&Connection>) -> String,
+    /// Header carrying the token: "Authorization" means append `, Token="..."`; Emby uses X-Emby-Token.
+    pub(super) token_header: &'static str,
+    pub(super) quick_connect: bool,
+    /// Include the server's `/activate` URL with a Quick Connect code (Silo).
+    pub(super) activate: bool,
+}
+impl Dialect {
+    pub(super) fn jellyfin() -> Self {
+        Self {
+            kind: Kind::Jellyfin,
+            label: "Jellyfin",
+            api_base: "",
+            auth: media_browser_auth,
+            token_header: "Authorization",
+            quick_connect: true,
+            activate: false,
+        }
+    }
+}
+
+pub(super) fn media_browser_auth(core: &Core, _conn: Option<&Connection>) -> String {
+    format!("MediaBrowser Client=\"jaskTV\", Device=\"jaskTV\", DeviceId=\"jasktv-{}\", Version=\"1.0\"", core.link.installation_tag())
+}
+
+#[derive(Clone)]
+struct Playback {
+    connection: Connection,
+    source: String,
+    session: Option<String>,
+    transcode: bool,
+    at: Instant,
+}
+struct Pending {
+    base: String,
+    secret: String,
+    code: String,
+}
+#[derive(Default)]
+struct ReportQueue {
+    entries: Mutex<VecDeque<Report>>,
+    ready: Condvar,
+}
+struct Report {
+    playback: Option<Playback>,
+    auth: String,
+    connection: Connection,
+    id: String,
+    ticks: i64,
+    final_: bool,
+}
+
+/// Shared Jellyfin/Emby/Silo implementation: protocol differences live in `Dialect`.
+pub(super) struct Compat {
+    dialect: Dialect,
+    pending: Mutex<Option<Pending>>,
+    playback: Mutex<HashMap<String, Playback>>,
+    reports: Mutex<Option<Arc<ReportQueue>>>,
+}
+
+fn agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(4))
+                .timeout(Duration::from_secs(15))
+                .build()
+        })
+        .clone()
+}
+pub(super) fn address(input: &str, label: &str) -> Result<String, String> {
+    let input = input.trim().trim_end_matches('/');
+    if !(input.starts_with("http://") || input.starts_with("https://"))
+        || input.contains(['?', '#', '@', '\r', '\n', ' '])
+    {
+        return Err(format!("Enter a full {label} address beginning with http:// or https://."));
+    }
+    Ok(input.to_string())
+}
+fn valid_item(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+fn valid_user(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|c| c.is_ascii_graphic() && !matches!(c, b'/' | b'?' | b'%' | b'&' | b'='))
+}
+pub(super) fn connections(link: &Link, kind: Kind) -> Vec<Connection> {
+    let setting = kind.setting();
+    let with_colon = format!("{setting}:");
+    link.synced(|s| {
+        s.settings
+            .iter()
+            .filter_map(|(key, v)| {
+                if key != setting && !key.starts_with(&with_colon) {
+                    return None;
+                }
+                let c = Connection {
+                    key: key.clone(),
+                    base: address(v["base"].as_str()?, kind.label()).ok()?,
+                    token: v["token"].as_str()?.to_string(),
+                    user: v["user"].as_str()?.to_string(),
+                    name: v["name"].as_str().unwrap_or(kind.label()).to_string(),
+                };
+                (!c.token.is_empty() && valid_user(&c.user)).then_some(c)
+            })
+            .collect()
+    })
+}
+pub(super) fn prefix(kind: Kind, c: &Connection) -> String {
+    let setting = kind.setting();
+    if c.key == setting {
+        kind.prefix().into()
+    } else {
+        let trimmed = c.key.trim_start_matches(&format!("{setting}:"));
+        format!("{}{}-", kind.prefix(), trimmed)
+    }
+}
+fn item_in(kind: Kind, c: &Connection, id: &str) -> Option<String> {
+    let p = prefix(kind, c);
+    let item = id.strip_prefix(p.as_str())?;
+    valid_item(item).then(|| item.to_string())
+}
+
+fn get_json(dialect: &Dialect, auth: &str, base: &str, path: &str, token: Option<&str>) -> Result<Value, String> {
+    let url = format!("{}{}{}", base, dialect.api_base, path);
+    let mut req = agent().get(&url);
+    if dialect.token_header == "Authorization" {
+        let a = token.map(|t| format!("{auth}, Token=\"{t}\"")).unwrap_or_else(|| auth.to_string());
+        req = req.set("Authorization", &a);
+    } else {
+        req = req.set("Authorization", auth);
+        if let Some(t) = token {
+            req = req.set(dialect.token_header, t);
+        }
+    }
+    req.call()
+        .map_err(|_| format!("Couldn't reach {} or it rejected the request.", dialect.label))?
+        .into_json()
+        .map_err(|_| format!("{} returned an unreadable response.", dialect.label))
+}
+fn post_json(dialect: &Dialect, auth: &str, base: &str, path: &str, data: Value) -> Result<Value, String> {
+    let url = format!("{}{}{}", base, dialect.api_base, path);
+    agent()
+        .post(&url)
+        .set("Authorization", auth)
+        .send_json(data)
+        .map_err(|_| format!("{} couldn't complete that request.", dialect.label))?
+        .into_json()
+        .map_err(|_| format!("{} returned an unreadable response.", dialect.label))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct CachedCatalog {
+    pub(super) files: Vec<MediaFile>,
+    pub(super) positions: serde_json::Map<String, Value>,
+    pub(super) refreshed: Option<i64>,
+}
+#[derive(serde::Serialize)]
+struct CachedCatalogRef<'a> {
+    files: &'a [MediaFile],
+    positions: &'a serde_json::Map<String, Value>,
+    refreshed: Option<i64>,
+}
+pub(super) fn connection_revision(conns: &[Connection]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut rows = conns.iter().collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // Every field files() filters on: a settings/auth edit must invalidate even before a refresh.
+    for c in rows {
+        c.key.hash(&mut h);
+        c.base.hash(&mut h);
+        c.token.hash(&mut h);
+        c.user.hash(&mut h);
+        c.name.hash(&mut h);
+    }
+    h.finish()
+}
+/// Whether a successfully fetched catalogue needs a disk cache write: only when files or
+/// positions changed (a refreshed-only pass keeps the old persisted timestamp, still non-null).
+pub(super) fn needs_cache_write(old: Option<&Catalog>, next: &Catalog) -> bool {
+    old.is_none_or(|old| !same_media_files(&old.files, &next.files) || old.positions != next.positions)
+}
+
+/// Media servers wired into core. Jellyfin, Emby and Silo use `Compat` with a `Dialect`; adapters
+/// only supply their protocol, while connections, cache files and revision live here.
+pub(super) struct Servers {
+    cache_dir: PathBuf,
+    adapters: Vec<Arc<dyn ServerAdapter>>,
+    pub(super) catalog: RwLock<HashMap<String, Catalog>>,
+    refresh_lock: Mutex<()>,
+    actions: Mutex<()>,
+    /// Bumped whenever a catalog entry is replaced or removed (see revision()).
+    pub(super) revision: AtomicU64,
+}
+
+impl Servers {
+    fn empty(cache_dir: PathBuf) -> Self {
+        Self {
+            cache_dir,
+            adapters: Vec::new(),
+            catalog: RwLock::new(HashMap::new()),
+            refresh_lock: Mutex::new(()),
+            actions: Mutex::new(()),
+            revision: AtomicU64::new(0),
+        }
+    }
+    pub(super) fn new(cache_dir: PathBuf) -> Self {
+        let mut servers = Self::empty(cache_dir);
+        let adapter: Arc<dyn ServerAdapter> = Arc::new(Compat::new(Dialect::jellyfin()));
+        servers.register(adapter);
+        servers
+    }
+    pub(super) fn with_adapter(cache_dir: PathBuf, adapter: Arc<dyn ServerAdapter>) -> Self {
+        let mut servers = Self::empty(cache_dir);
+        servers.register(adapter);
+        servers
+    }
+    pub(super) fn register(&mut self, adapter: Arc<dyn ServerAdapter>) {
+        let kind = adapter.kind();
+        if let Some(slot) = self.adapters.iter_mut().find(|a| a.kind() == kind) {
+            *slot = adapter;
+        } else {
+            self.adapters.push(adapter);
+        }
+    }
+    fn adapter(&self, kind: Kind) -> Option<Arc<dyn ServerAdapter>> {
+        self.adapters.iter().find(|a| a.kind() == kind).cloned()
+    }
+    fn all_connections(&self, link: &Link) -> Vec<Connection> {
+        self.adapters.iter().flat_map(|a| connections(link, a.kind())).collect()
+    }
+    fn resolve(&self, link: &Link, id: &str) -> Option<(Kind, Arc<dyn ServerAdapter>, Connection, String)> {
+        let mut rows = Vec::new();
+        for adapter in &self.adapters {
+            let kind = adapter.kind();
+            for c in connections(link, kind) {
+                rows.push((prefix(kind, &c), kind, adapter.clone(), c));
+            }
+        }
+        // Longest prefix first so a keyed `jf-<id>-` connection wins over the default `jf-`.
+        rows.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for (p, kind, adapter, c) in rows {
+            if let Some(item) = id.strip_prefix(p.as_str()).filter(|item| valid_item(item)) {
+                return Some((kind, adapter, c, item.to_string()));
+            }
+        }
+        None
+    }
+    fn visible(&self, link: &Link, id: &str) -> bool {
+        let Some((_, _, c, _)) = self.resolve(link, id) else {
+            return false;
+        };
+        self.catalog.read().unwrap().get(&c.key).is_some_and(|d| {
+            d.connection.as_ref() == Some(&c) && d.files.iter().any(|f| f.id == id)
+        })
+    }
+    fn resolve_or_404(&self, link: &Link, request: tiny_http::Request, id: &str) -> Option<(tiny_http::Request, Arc<dyn ServerAdapter>, Connection, String)> {
+        let Some((_, adapter, c, item)) = self.resolve(link, id) else {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return None;
+        };
+        if !self.visible(link, id) {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return None;
+        }
+        Some((request, adapter, c, item))
+    }
+    fn cache_path(&self, kind: Kind, c: &Connection) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(format!("{}\n{}\n{}", c.base, c.user, c.token));
+        self.cache_dir.join(format!("{}-{hash:x}.json", kind.origin()))
+    }
+    fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Publish a catalogue entry under the write lock, bumping the derived-snapshot revision only
+    /// when the files visible to `c` actually change.
+    pub(super) fn install_catalog_locked(&self, catalog: &mut HashMap<String, Catalog>, c: &Connection, next: Catalog) -> bool {
+        let old = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(c));
+        let changed = owned_files_changed(old.map(|d| d.files.as_slice()), &next.files);
+        catalog.insert(c.key.clone(), next);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+    /// Record a refresh error, keeping any matching catalogue's files/positions intact. Errors do
+    /// not change the derived owned snapshot, so the file revision stays put.
+    pub(super) fn record_error_locked(&self, catalog: &mut HashMap<String, Catalog>, c: &Connection, error: String) {
+        let data = catalog.entry(c.key.clone()).or_default();
+        if data.connection.as_ref() != Some(c) {
+            *data = Catalog::default();
+        }
+        data.connection = Some(c.clone());
+        data.error = Some(error);
+    }
+    pub(super) fn encode_cache(data: &Catalog) -> Option<Vec<u8>> {
+        serde_json::to_vec(&CachedCatalogRef {
+            files: &data.files,
+            positions: &data.positions,
+            refreshed: data.refreshed,
+        })
+        .ok()
+    }
+    fn restore(&self, kind: Kind, c: &Connection) {
+        let mut catalog = self.catalog.write().unwrap();
+        if catalog.get(&c.key).is_some_and(|d| d.connection.as_ref() == Some(c)) {
+            return;
+        }
+        if let Ok(file) = std::fs::File::open(self.cache_path(kind, c)) {
+            if let Ok(saved) = serde_json::from_reader::<_, CachedCatalog>(file) {
+                if saved.files.iter().all(|f| f.id.starts_with(&prefix(kind, c))) {
+                    self.install_catalog_locked(
+                        &mut catalog,
+                        c,
+                        Catalog {
+                            connection: Some(c.clone()),
+                            files: saved.files,
+                            positions: saved.positions,
+                            refreshed: saved.refreshed,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    /// Disk I/O happens after the catalogue lock is released.
+    fn write_cache(&self, kind: Kind, c: &Connection, bytes: &[u8]) {
+        let path = self.cache_path(kind, c);
+        let temp = path.with_extension("tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(file) = options.open(&temp) {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(file);
+            if writer.write_all(bytes).is_ok() && writer.flush().is_ok() {
+                drop(writer);
+                let _ = std::fs::rename(temp, path);
+            }
+        }
+    }
+
+    pub(super) fn status(&self, core: &Core) -> Value {
+        let mut servers = Vec::new();
+        let catalog = self.catalog.read().unwrap();
+        for adapter in &self.adapters {
+            let kind = adapter.kind();
+            for c in connections(&core.link, kind) {
+                let data = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c));
+                servers.push(json!({
+                    "kind": kind.origin(), "key": c.key, "address": c.base, "user": c.user, "name": c.name,
+                    "count": data.map_or(0, |d| d.files.len()),
+                    "refreshed": data.and_then(|d| d.refreshed), "catalogError": data.and_then(|d| d.error.as_ref()),
+                }));
+            }
+        }
+        json!({ "servers": servers })
+    }
+    /// Old Jellyfin-shaped status for one kind, used by `/api/jellyfin` and its action replies.
+    pub(super) fn status_kind(&self, core: &Core, kind: Kind) -> Value {
+        let connections = connections(&core.link, kind);
+        let catalog = self.catalog.read().unwrap();
+        let servers: Vec<Value> = connections
+            .iter()
+            .map(|c| {
+                let data = catalog.get(&c.key).filter(|data| data.connection.as_ref() == Some(c));
+                json!({
+                    "key": c.key, "address": c.base, "name": c.name, "count": data.map_or(0, |d| d.files.len()),
+                    "catalogError": data.and_then(|d| d.error.as_ref()), "refreshed": data.and_then(|d| d.refreshed),
+                })
+            })
+            .collect();
+        json!({
+            "connected": !servers.is_empty(), "servers": servers, "code": null,
+            "count": servers.iter().map(|s| s["count"].as_u64().unwrap_or(0)).sum::<u64>(),
+            "catalogError": servers.iter().find_map(|s| s["catalogError"].as_str()),
+        })
+    }
+    pub(super) fn action(&self, core: &Core, kind: Kind, action: &str, body: Option<&[u8]>) -> (u16, Value) {
+        if action == "discover" {
+            return match kind {
+                Kind::Jellyfin => super::jellyfin::discover(),
+                // Silo has no UDP discovery, and Emby/Plex only add accounts by address.
+                _ => (200, json!({ "servers": [] })),
+            };
+        }
+        let Some(adapter) = self.adapter(kind) else {
+            return (404, json!({ "error": "Unknown media server." }));
+        };
+        let _action = self.actions.lock().unwrap();
+        let (code, mut value) = adapter.action(core, action, body);
+        if code == 200 && value.get("error").is_none() {
+            let refresh = value.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("refresh");
+            }
+            if refresh {
+                self.refresh_kind(core, kind);
+            } else {
+                self.prune_kind(&core.link, kind);
+            }
+            let mut status = self.status_kind(core, kind);
+            if let (Some(status_obj), Some(extra)) = (status.as_object_mut(), value.as_object()) {
+                for (k, v) in extra {
+                    status_obj.insert(k.clone(), v.clone());
+                }
+            }
+            return (code, status);
+        }
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("refresh");
+        }
+        (code, value)
+    }
+    fn prune_kind(&self, link: &Link, kind: Kind) {
+        let conns = connections(link, kind);
+        let prefix = format!("{}:", kind.setting());
+        self.catalog.write().unwrap().retain(|key, _| {
+            if key != kind.setting() && !key.starts_with(&prefix) {
+                return true;
+            }
+            conns.iter().any(|c| &c.key == key)
+        });
+    }
+
+    pub(super) fn files(&self, core: &Core) -> Vec<MediaFile> {
+        let catalog = self.catalog.read().unwrap();
+        let mut out = Vec::new();
+        for adapter in &self.adapters {
+            for c in connections(&core.link, adapter.kind()) {
+                if let Some(d) = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c)) {
+                    out.extend(d.files.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+    pub(super) fn positions(&self, core: &Core) -> serde_json::Map<String, Value> {
+        let catalog = self.catalog.read().unwrap();
+        let mut out = serde_json::Map::new();
+        for adapter in &self.adapters {
+            for c in connections(&core.link, adapter.kind()) {
+                if let Some(d) = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(&c)) {
+                    for (k, v) in &d.positions {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub(super) fn resolve_id(&self, core: &Core, id: &str) -> bool {
+        self.resolve(&core.link, id).is_some()
+    }
+    pub(super) fn contains(&self, core: &Core, id: &str) -> bool {
+        self.visible(&core.link, id)
+    }
+    pub(super) fn base(&self, core: &Core, id: &str) -> Option<String> {
+        if !self.contains(core, id) {
+            return None;
+        }
+        self.resolve(&core.link, id).map(|(_, _, c, _)| c.base)
+    }
+    /// Catalog file revision for derived-snapshot caching: bumped only when the files visible to
+    /// the current connections change (positions/errors/refreshed timestamps don't), mixed with a
+    /// hash of the current connections (files() filters by them, so a settings change alters the
+    /// file list even before the next refresh).
+    pub(super) fn revision(&self, core: &Core) -> u64 {
+        let conns = self.all_connections(&core.link);
+        self.revision.load(Ordering::Relaxed).wrapping_add(connection_revision(&conns))
+    }
+    fn publish_refresh(&self, link: &Link, kind: Kind, c: &Connection, data: Catalog) {
+        let mut data = Some(data);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut encoded_attempted = false;
+        loop {
+            let persist_needed = {
+                let catalog = self.catalog.read().unwrap();
+                if !connections(link, kind).contains(c) {
+                    return;
+                }
+                let old = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(c));
+                needs_cache_write(old, data.as_ref().unwrap())
+            };
+            if persist_needed && !encoded_attempted {
+                encoded = Self::encode_cache(data.as_ref().unwrap());
+                encoded_attempted = true;
+            }
+            let mut catalog = self.catalog.write().unwrap();
+            if !connections(link, kind).contains(c) {
+                return;
+            }
+            let old = catalog.get(&c.key).filter(|d| d.connection.as_ref() == Some(c));
+            let persist_now = needs_cache_write(old, data.as_ref().unwrap());
+            if persist_now && !encoded_attempted {
+                drop(catalog);
+                continue;
+            }
+            let next = data.take().unwrap();
+            self.install_catalog_locked(&mut catalog, c, next);
+            drop(catalog);
+            if persist_now {
+                if let Some(bytes) = encoded.as_deref() {
+                    self.write_cache(kind, c, bytes);
+                }
+            }
+            return;
+        }
+    }
+    fn refresh_connection(&self, core: &Core, kind: Kind, adapter: Arc<dyn ServerAdapter>, c: Connection) {
+        match adapter.refresh(core, &c) {
+            Ok(mut data) => {
+                data.connection = Some(c.clone());
+                data.error = None;
+                data.refreshed = Some(super::now_ms());
+                self.publish_refresh(&core.link, kind, &c, data);
+            }
+            Err(error) => {
+                let mut catalog = self.catalog.write().unwrap();
+                if connections(&core.link, kind).contains(&c) {
+                    self.record_error_locked(&mut catalog, &c, error);
+                }
+            }
+        }
+    }
+    pub(super) fn refresh_kind(&self, core: &Core, kind: Kind) {
+        let _refresh = self.refresh_lock.lock().unwrap();
+        let Some(adapter) = self.adapter(kind) else { return };
+        let keep: Vec<Connection> = self.all_connections(&core.link);
+        self.catalog.write().unwrap().retain(|key, _| keep.iter().any(|c| &c.key == key));
+        let conns = connections(&core.link, kind);
+        for c in &conns {
+            self.restore(kind, c);
+        }
+        for c in conns {
+            self.refresh_connection(core, kind, adapter.clone(), c);
+        }
+    }
+    pub(super) fn refresh(&self, core: &Core) {
+        let _refresh = self.refresh_lock.lock().unwrap();
+        let keep: Vec<Connection> = self.all_connections(&core.link);
+        self.catalog.write().unwrap().retain(|key, _| keep.iter().any(|c| &c.key == key));
+        for adapter in &self.adapters {
+            let kind = adapter.kind();
+            let conns = connections(&core.link, kind);
+            for c in &conns {
+                self.restore(kind, c);
+            }
+            for c in conns {
+                self.refresh_connection(core, kind, adapter.clone(), c);
+            }
+        }
+    }
+    /// The background round, every 30 seconds. Reading a library is the whole of it, 200 titles at a time, so that's done
+    /// when a server was added or changed or didn't answer, else every five minutes, and never while something plays.
+    pub(super) fn keep(&self, core: &Core, read: &mut Option<(Vec<Connection>, Instant)>) {
+        self.keep_round(&core.link, read, || self.refresh(core));
+    }
+    fn keep_round(&self, link: &Link, read: &mut Option<(Vec<Connection>, Instant)>, refresh: impl FnOnce()) {
+        let now = self.all_connections(link);
+        if now.is_empty() {
+            if read.as_ref().is_some_and(|(before, _)| !before.is_empty()) {
+                self.catalog.write().unwrap().clear();
+            }
+            *read = Some((Vec::new(), Instant::now()));
+            return;
+        }
+        let same = read.as_ref().is_some_and(|(before, _)| *before == now);
+        let recent = read.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(300));
+        if same && (recent || crate::skips::playback_wanted()) {
+            return;
+        }
+        refresh();
+        let failed = self.catalog.read().unwrap().values().any(|c| c.error.is_some());
+        *read = (!failed).then(|| (now, Instant::now()));
+    }
+
+    /// Relay range requests without placing the server token in player URLs.
+    pub(super) fn serve(&self, core: &Core, request: tiny_http::Request, id: &str) {
+        let Some((request, adapter, c, item)) = self.resolve_or_404(&core.link, request, id) else {
+            return;
+        };
+        let (url, _) = adapter.stream_url(core, &c, &item);
+        let headers = adapter.headers(core, &c);
+        static STREAM_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let http = STREAM_AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(4))
+                .timeout_read(Duration::from_secs(30))
+                .build()
+        });
+        let mut upstream = http.request(request.method().as_str(), &url);
+        for (name, value) in &headers {
+            upstream = upstream.set(name, value);
+        }
+        upstream = upstream.set("Accept-Encoding", "identity");
+        for name in ["Range", "If-Range"] {
+            if let Some(h) = request.headers().iter().find(|h| h.field.equiv(name)) {
+                upstream = upstream.set(name, h.value.as_str());
+            }
+        }
+        let response = match upstream.call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(_) => {
+                let _ = request.respond(tiny_http::Response::empty(502));
+                return;
+            }
+        };
+        let status = response.status();
+        if !matches!(status, 200 | 206 | 416) {
+            let _ = request.respond(tiny_http::Response::empty(if status == 404 { 404 } else { 502 }));
+            return;
+        }
+        let length = response.header("Content-Length").and_then(|s| s.parse::<usize>().ok());
+        let headers = ["Content-Type", "Content-Range", "Accept-Ranges"]
+            .into_iter()
+            .filter_map(|name| tiny_http::Header::from_bytes(name, response.header(name)?).ok())
+            .collect();
+        let reply = tiny_http::Response::new(tiny_http::StatusCode(status), headers, response.into_reader(), length, None);
+        crate::library::on_its_own(request, move |request| {
+            let _ = request.respond(reply);
+        });
+    }
+
+    pub(super) fn image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {
+        if !matches!(kind, "Primary" | "Backdrop") {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return;
+        }
+        let Some((request, adapter, c, item)) = self.resolve_image(&core.link, request, id) else {
+            return;
+        };
+        let url = adapter.image_url(&c, &format!("{item}/{kind}"));
+        let headers = adapter.headers(core, &c);
+        let mut req = agent().get(&url);
+        for (name, value) in &headers {
+            req = req.set(name, value);
+        }
+        let Ok(r) = req.call() else {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return;
+        };
+        let content_type = r.header("Content-Type").unwrap_or("application/octet-stream").to_string();
+        let length = r.header("Content-Length").and_then(|s| s.parse::<usize>().ok());
+        let headers = tiny_http::Header::from_bytes("Content-Type", content_type)
+            .ok()
+            .into_iter()
+            .collect();
+        let _ = request.respond(tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            headers,
+            r.into_reader(),
+            length,
+            None,
+        ));
+    }
+    fn resolve_image(&self, link: &Link, request: tiny_http::Request, id: &str) -> Option<(tiny_http::Request, Arc<dyn ServerAdapter>, Connection, String)> {
+        let Some((_, adapter, c, item)) = self.resolve(link, id) else {
+            let _ = request.respond(tiny_http::Response::empty(404));
+            return None;
+        };
+        Some((request, adapter, c, item))
+    }
+    /// Position writes are already ordered by Rune; each adapter keeps its server reports ordered too.
+    pub(super) fn report(&self, core: &Core, id: &str, ms: i64, final_: bool) {
+        let Some((_, adapter, c, item)) = self.resolve(&core.link, id) else {
+            return;
+        };
+        adapter.report(core, &c, &item, ms, final_);
+    }
+}
+
+impl Compat {
+    pub(super) fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            pending: Mutex::new(None),
+            playback: Mutex::new(HashMap::new()),
+            reports: Mutex::new(None),
+        }
+    }
+    pub(super) fn pending_code(&self) -> Option<String> {
+        self.pending.lock().unwrap().as_ref().map(|p| p.code.clone())
+    }
+    fn auth(&self, core: &Core, conn: Option<&Connection>) -> String {
+        (self.dialect.auth)(core, conn)
+    }
+    fn save(&self, core: &Core, base: &str, result: Value) -> Result<(), String> {
+        let label = self.dialect.label;
+        let token = result["AccessToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{label} didn't return an access token."))?;
+        let user = result["User"]["Id"]
+            .as_str()
+            .filter(|s| valid_user(s))
+            .ok_or_else(|| format!("{label} didn't return a user ID."))?;
+        let name = result["User"]["Name"].as_str().unwrap_or(label);
+        let key = connections(&core.link, self.dialect.kind)
+            .into_iter()
+            .find(|c| c.base == base && c.user == user)
+            .map(|c| c.key)
+            .unwrap_or_else(|| format!("{}:{}", self.dialect.kind.setting(), jasktv_engine::random_hex(16)));
+        core.link.put_record("st", &key, json!({"base":base, "token":token, "user":user, "name":name}))?;
+        *self.pending.lock().unwrap() = None;
+        Ok(())
+    }
+    fn negotiate(&self, core: &Core, c: &Connection, item: &str, full_id: &str) -> Playback {
+        if let Some(p) = self
+            .playback
+            .lock()
+            .unwrap()
+            .get(full_id)
+            .filter(|p| &p.connection == c && p.at.elapsed() < Duration::from_secs(3600))
+            .cloned()
+        {
+            return p;
+        }
+        let header = self.auth(core, Some(c));
+        let reply = get_json(
+            &self.dialect,
+            &header,
+            &c.base,
+            &format!("/Items/{item}/PlaybackInfo?UserId={}", crate::search::enc(&c.user)),
+            Some(&c.token),
+        );
+        let answered = reply.is_ok();
+        let reply = reply.unwrap_or(Value::Null);
+        let source = reply["MediaSources"].as_array().and_then(|sources| {
+            sources.iter().find(|s| s["SupportsDirectPlay"] == true).or_else(|| sources.first())
+        });
+        let p = Playback {
+            connection: c.clone(),
+            source: source
+                .and_then(|s| s["Id"].as_str())
+                .filter(|s| valid_item(s))
+                .unwrap_or(item)
+                .to_string(),
+            session: reply["PlaySessionId"].as_str().map(str::to_string),
+            transcode: source.is_some_and(|s| {
+                s["SupportsDirectPlay"] == false && s["SupportsDirectStream"] == false && s["SupportsTranscoding"] == true
+            }),
+            at: Instant::now(),
+        };
+        // Without an answer this is a guess: the next request asks again.
+        if answered {
+            self.playback.lock().unwrap().insert(full_id.to_string(), p.clone());
+        }
+        p
+    }
+    fn image_route(&self, c: &Connection, image_id: &str, kind: &str) -> String {
+        let full = format!("{}{image_id}", prefix(self.dialect.kind, c));
+        if self.dialect.kind == Kind::Jellyfin {
+            format!("/img/jellyfin/{full}/{kind}")
+        } else {
+            format!("/img/servers/{}/{full}/{kind}", self.dialect.kind.origin())
+        }
+    }
+}
+
+impl ServerAdapter for Compat {
+    fn kind(&self) -> Kind {
+        self.dialect.kind
+    }
+    fn refresh(&self, core: &Core, c: &Connection) -> Result<Catalog, String> {
+        let header = self.auth(core, Some(c));
+        let fetch = |kind: &str| -> Result<Vec<Value>, String> {
+            let mut items = Vec::new();
+            loop {
+                let path = format!(
+                    "/Users/{}/Items?Recursive=true&IncludeItemTypes={kind}&Fields=ProviderIds,Overview,Genres,Path,MediaSources,DateCreated&EnableUserData=true&StartIndex={}&Limit=200",
+                    crate::search::enc(&c.user),
+                    items.len()
+                );
+                let page = get_json(&self.dialect, &header, &c.base, &path, Some(&c.token))?;
+                let batch = page["Items"].as_array().ok_or_else(|| format!("Invalid {} catalogue.", self.dialect.label))?;
+                let count = batch.len();
+                items.extend(batch.iter().cloned());
+                if count < 200 || items.len() >= 100_000 {
+                    break;
+                }
+            }
+            Ok(items)
+        };
+        let (shows, videos) = match fetch("Series").and_then(|shows| fetch("Movie,Episode,Video").map(|videos| (shows, videos))) {
+            Ok(items) => items,
+            Err(error) => return Err(error),
+        };
+        let by_id: HashMap<&str, &Value> = shows.iter().filter_map(|v| Some((v["Id"].as_str()?, v))).collect();
+        let mut files = Vec::new();
+        let mut positions = serde_json::Map::new();
+        for v in videos {
+            let Some(id) = v["Id"].as_str().filter(|s| valid_item(s)) else {
+                continue;
+            };
+            let episode = v["Type"] == "Episode";
+            let series = v["SeriesId"].as_str().and_then(|id| by_id.get(id)).copied();
+            let source = series.unwrap_or(&v);
+            let title = source["Name"].as_str().unwrap_or("Untitled").to_string();
+            let tmdb = source["ProviderIds"]["Tmdb"].as_str().and_then(|s| s.parse::<i64>().ok());
+            let filename = v["Path"].as_str().and_then(|p| p.rsplit(['/', '\\']).next()).unwrap_or("video.mp4");
+            let mut f = MediaFile::default();
+            f.id = format!("{}{id}", prefix(self.dialect.kind, c));
+            f.path = filename.to_string();
+            f.kind = if episode { "episode" } else { "movie" }.into();
+            f.guess_title = title.clone();
+            f.title = Some(title);
+            f.tmdb = tmdb;
+            f.year = source["ProductionYear"].as_i64().and_then(|y| i32::try_from(y).ok());
+            f.season = v["ParentIndexNumber"].as_i64().and_then(|n| i32::try_from(n).ok());
+            f.episode = v["IndexNumber"].as_i64().and_then(|n| i32::try_from(n).ok());
+            f.ep_title = episode.then(|| v["Name"].as_str().unwrap_or("").to_string());
+            f.ep_overview = if episode { v["Overview"].as_str().map(str::to_string) } else { None };
+            f.added = date_ms(&v["DateCreated"]).unwrap_or(0);
+            let duration = v["RunTimeTicks"].as_i64().unwrap_or(0) / 10_000;
+            f.duration = (duration > 0).then_some(duration as f64 / 1000.0);
+            let data = &v["UserData"];
+            let position = data["PlaybackPositionTicks"].as_i64().unwrap_or(0) / 10_000;
+            if let Some(t) = date_ms(&data["LastPlayedDate"]) {
+                positions.insert(
+                    format!("own:{}", f.id),
+                    json!({
+                        "p": if data["Played"] == true && position == 0 { duration } else { position },
+                        "d": duration, "t": t
+                    }),
+                );
+            }
+            f.overview = source["Overview"].as_str().map(str::to_string);
+            if let Some(image_id) = source["Id"].as_str().filter(|s| valid_item(s)) {
+                if source["ImageTags"]["Primary"].is_string() {
+                    f.poster = Some(self.image_route(c, image_id, "Primary"));
+                }
+                if source["BackdropImageTags"].as_array().is_some_and(|a| !a.is_empty()) {
+                    f.backdrop = Some(self.image_route(c, image_id, "Backdrop"));
+                }
+            }
+            if episode && v["ImageTags"]["Primary"].is_string() {
+                f.still = Some(self.image_route(c, id, "Primary"));
+            }
+            f.size = v["MediaSources"][0]["Size"].as_u64().unwrap_or(0);
+            if let Some(video) = v["MediaSources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|source| source["MediaStreams"].as_array().into_iter().flatten())
+                .filter(|stream| stream["Type"] == "Video")
+                .max_by_key(|stream| stream["Width"].as_i64().unwrap_or(0))
+            {
+                f.video_width = video["Width"].as_i64();
+                f.video_height = video["Height"].as_i64();
+            }
+            f.rating = source["CommunityRating"].as_f64();
+            f.genres = source["Genres"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            files.push(f);
+        }
+        Ok(Catalog {
+            connection: Some(c.clone()),
+            files,
+            positions,
+            error: None,
+            refreshed: Some(super::now_ms()),
+        })
+    }
+    fn headers(&self, core: &Core, c: &Connection) -> Vec<(String, String)> {
+        let header = self.auth(core, Some(c));
+        if self.dialect.token_header == "Authorization" {
+            vec![("Authorization".into(), format!("{header}, Token=\"{}\"", c.token))]
+        } else {
+            vec![
+                ("Authorization".into(), header),
+                (self.dialect.token_header.into(), c.token.clone()),
+            ]
+        }
+    }
+    fn stream_url(&self, core: &Core, c: &Connection, item: &str) -> (String, bool) {
+        let full_id = format!("{}{item}", prefix(self.dialect.kind, c));
+        let p = self.negotiate(core, c, item, &full_id);
+        let base = format!("{}{}", c.base, self.dialect.api_base);
+        let transcode = p.transcode;
+        let url = if transcode {
+            format!("{base}/Videos/{item}/stream.mp4?static=false&MediaSourceId={}&VideoCodec=h264&AudioCodec=aac", p.source)
+        } else {
+            format!("{base}/Videos/{item}/stream?static=true&MediaSourceId={}", p.source)
+        };
+        (url, transcode)
+    }
+    fn image_url(&self, c: &Connection, id: &str) -> String {
+        let (item, kind) = id
+            .rsplit_once('/')
+            .filter(|(_, k)| matches!(*k, "Primary" | "Backdrop"))
+            .map(|(i, k)| (i, k))
+            .unwrap_or((id, "Primary"));
+        format!("{}{}/Items/{item}/Images/{kind}", c.base, self.dialect.api_base)
+    }
+    fn report(&self, core: &Core, c: &Connection, item: &str, ms: i64, final_: bool) {
+        let full_id = format!("{}{item}", prefix(self.dialect.kind, c));
+        let playback = self
+            .playback
+            .lock()
+            .unwrap()
+            .get(&full_id)
+            .filter(|p| p.connection == *c)
+            .cloned();
+        if final_ {
+            self.playback.lock().unwrap().remove(&full_id);
+        }
+        let auth = self.auth(core, Some(c));
+        let mut sender = self.reports.lock().unwrap();
+        let queue = sender.get_or_insert_with(|| {
+            let queue = Arc::new(ReportQueue::default());
+            let worker = queue.clone();
+            let token_header = self.dialect.token_header;
+            let api_base = self.dialect.api_base;
+            let label = self.dialect.label;
+            std::thread::spawn(move || {
+                let mut active: Option<(Connection, String)> = None;
+                loop {
+                    let report = {
+                        let mut entries = worker.entries.lock().unwrap();
+                        while entries.is_empty() {
+                            entries = worker.ready.wait(entries).unwrap();
+                        }
+                        entries.pop_front().unwrap()
+                    };
+                    let c = &report.connection;
+                    let identity = (c.clone(), report.id.clone());
+                    let mut payload = json!({"ItemId":report.id,"PositionTicks":report.ticks,"PlayMethod":"DirectPlay"});
+                    if let Some(p) = &report.playback {
+                        payload["MediaSourceId"] = json!(p.source);
+                        payload["PlaySessionId"] = json!(p.session);
+                        if p.transcode {
+                            payload["PlayMethod"] = json!("Transcode");
+                        }
+                    }
+                    let send = |path: &str| {
+                        let url = format!("{}{}{}", c.base, api_base, path);
+                        let mut req = agent().post(&url);
+                        if token_header == "Authorization" {
+                            req = req.set("Authorization", &format!("{}, Token=\"{}\"", report.auth, c.token));
+                        } else {
+                            req = req.set("Authorization", &report.auth).set(token_header, &c.token);
+                        }
+                        req.send_json(payload.clone()).is_ok()
+                    };
+                    let started = active.as_ref() == Some(&identity) || send("/Sessions/Playing");
+                    if started {
+                        active = Some(identity);
+                    }
+                    let path = if report.final_ { "/Sessions/Playing/Stopped" } else { "/Sessions/Playing/Progress" };
+                    let mut success = started && send(path);
+                    if report.final_ {
+                        for _ in 0..3 {
+                            if success {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_secs(2));
+                            success = send(path);
+                        }
+                        active = None;
+                    }
+                    if !success {
+                        eprintln!("{label} playback report failed");
+                    }
+                }
+            });
+            queue
+        });
+        let mut entries = queue.entries.lock().unwrap();
+        let report = Report {
+            playback,
+            auth,
+            connection: c.clone(),
+            id: item.to_string(),
+            ticks: ms.max(0).saturating_mul(10_000),
+            final_,
+        };
+        if let Some(last) = entries.back_mut() {
+            if !last.final_ && last.connection == report.connection && last.id == report.id {
+                *last = report;
+                queue.ready.notify_one();
+                return;
+            }
+        }
+        entries.push_back(report);
+        queue.ready.notify_one();
+    }
+    fn action(&self, core: &Core, action: &str, body: Option<&[u8]>) -> (u16, Value) {
+        let header = self.auth(core, None);
+        let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+        let label = self.dialect.label;
+        let result: Result<Value, String> = (|| match action {
+            "password" => {
+                let base = address(v["address"].as_str().unwrap_or(""), label)?;
+                let user = v["username"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("Enter your {label} username."))?;
+                let password = v["password"].as_str().unwrap_or("");
+                let auth = post_json(&self.dialect, &header, &base, "/Users/AuthenticateByName", json!({"Username":user,"Pw":password}))?;
+                self.save(core, &base, auth)?;
+                Ok(json!({"refresh": true}))
+            }
+            "quick-start" => {
+                if !self.dialect.quick_connect {
+                    return Err(format!("{label} doesn't use Quick Connect."));
+                }
+                let base = address(v["address"].as_str().unwrap_or(""), label)?;
+                let r = post_json(&self.dialect, &header, &base, "/QuickConnect/Initiate", json!({}))
+                    .or_else(|_| get_json(&self.dialect, &header, &base, "/QuickConnect/Initiate", None))?;
+                let secret = r["Secret"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{label} didn't return a Quick Connect secret."))?;
+                let code = r["Code"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{label} didn't return a Quick Connect code."))?;
+                *self.pending.lock().unwrap() = Some(Pending {
+                    base: base.clone(),
+                    secret: secret.to_string(),
+                    code: code.to_string(),
+                });
+                let mut extra = json!({"refresh": false, "code": code});
+                if self.dialect.activate {
+                    let url = format!("{}{}/activate", base, self.dialect.api_base);
+                    extra["activate"] = json!(url);
+                    extra["instructions"] = json!(format!("Open {url} and enter the code."));
+                }
+                Ok(extra)
+            }
+            "quick-check" => {
+                if !self.dialect.quick_connect {
+                    return Err(format!("{label} doesn't use Quick Connect."));
+                }
+                let (base, secret) = {
+                    let p = self.pending.lock().unwrap();
+                    let p = p.as_ref().ok_or("Start Quick Connect first.")?;
+                    (p.base.clone(), p.secret.clone())
+                };
+                let r = get_json(
+                    &self.dialect,
+                    &header,
+                    &base,
+                    &format!("/QuickConnect/Connect?secret={}", crate::search::enc(&secret)),
+                    None,
+                )?;
+                let authenticated = r["Authenticated"] == true;
+                if authenticated {
+                    let auth = post_json(
+                        &self.dialect,
+                        &header,
+                        &base,
+                        "/Users/AuthenticateWithQuickConnect",
+                        json!({"Secret":secret}),
+                    )?;
+                    self.save(core, &base, auth)?;
+                }
+                Ok(json!({"refresh": authenticated}))
+            }
+            "disconnect" => {
+                let key = v["key"]
+                    .as_str()
+                    .ok_or_else(|| format!("Choose a {label} server to disconnect."))?;
+                if !connections(&core.link, self.dialect.kind).iter().any(|c| c.key == key) {
+                    return Err(format!("Unknown {label} server."));
+                }
+                core.link.remove_and_share("st", key, |_| {})?;
+                Ok(json!({"refresh": false}))
+            }
+            "refresh" => Ok(json!({"refresh": true})),
+            "quick-cancel" => {
+                *self.pending.lock().unwrap() = None;
+                Ok(json!({"refresh": false}))
+            }
+            _ => Err(format!("Unknown {label} action.")),
+        })();
+        match result {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    if !obj.contains_key("code") {
+                        obj.insert("code".into(), json!(self.pending_code()));
+                    }
+                }
+                (200, v)
+            }
+            // The client displays the server's diagnostic without exposing request headers or tokens.
+            Err(e) => (200, json!({ "error": e })),
+        }
+    }
+}
+
+fn date_ms(value: &Value) -> Option<i64> {
+    let date = time::OffsetDateTime::parse(value.as_str()?, &time::format_description::well_known::Rfc3339).ok()?;
+    i64::try_from(date.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn empty_link(name: &str) -> (Arc<Link>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jasktv-media-servers-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        (link, dir)
+    }
+
+    #[test]
+    fn prefix_and_id_roundtrip_for_every_kind() {
+        for kind in Kind::ALL {
+            let default = Connection {
+                key: kind.setting().into(),
+                base: "http://server".into(),
+                token: "t".into(),
+                user: "u".into(),
+                name: kind.label().into(),
+            };
+            assert_eq!(prefix(kind, &default), kind.prefix());
+            assert_eq!(item_in(kind, &default, &format!("{}abc123", kind.prefix())).as_deref(), Some("abc123"));
+            let keyed = Connection { key: format!("{}:key7", kind.setting()), ..default.clone() };
+            assert_eq!(prefix(kind, &keyed), format!("{}key7-", kind.prefix()));
+            assert_eq!(item_in(kind, &keyed, &format!("{}key7-abc123", kind.prefix())).as_deref(), Some("abc123"));
+            assert_eq!(item_in(kind, &keyed, &format!("{}abc123", kind.prefix())), None, "keyed prefix needs its key");
+        }
+    }
+
+    #[test]
+    fn kinds_never_collide_in_prefix_setting_or_origin() {
+        for (i, a) in Kind::ALL.iter().enumerate() {
+            for b in &Kind::ALL[i + 1..] {
+                assert_ne!(a.prefix(), b.prefix());
+                assert_ne!(a.setting(), b.setting());
+                assert_ne!(a.origin(), b.origin());
+                assert_eq!(Kind::parse(a.origin()), Some(*a));
+                let ca = Connection { key: a.setting().into(), base: "http://a".into(), token: "t".into(), user: "u".into(), name: a.label().into() };
+                let id = format!("{}shared1", a.prefix());
+                assert_eq!(item_in(*a, &ca, &id).as_deref(), Some("shared1"));
+                assert_eq!(item_in(*b, &ca, &id), None, "another kind's prefix never names this item");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_id_answers_404() {
+        let (link, dir) = empty_link("unknown");
+        let servers = Servers::new(dir.join("cache"));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let link2 = link.clone();
+        let worker = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            assert!(servers.resolve_or_404(&link2, request, "jf-0123456789abcdef0123456789abcdef").is_none());
+        });
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /api/direct?k=own:jf-x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 404"), "{line}");
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_connections_keep_does_no_http() {
+        let (link, dir) = empty_link("keep");
+        let mut servers = Servers::new(dir.join("cache"));
+        let called = Arc::new(AtomicUsize::new(0));
+        struct Probe(Arc<AtomicUsize>);
+        impl ServerAdapter for Probe {
+            fn kind(&self) -> Kind { Kind::Plex }
+            fn refresh(&self, _core: &Core, _conn: &Connection) -> Result<Catalog, String> { self.0.fetch_add(1, Ordering::SeqCst); Ok(Catalog::default()) }
+            fn headers(&self, _core: &Core, _conn: &Connection) -> Vec<(String, String)> { Vec::new() }
+            fn stream_url(&self, _core: &Core, _conn: &Connection, _item: &str) -> (String, bool) { unreachable!() }
+            fn image_url(&self, _conn: &Connection, _id: &str) -> String { unreachable!() }
+            fn report(&self, _core: &Core, _conn: &Connection, _id: &str, _ms: i64, _final_: bool) { unreachable!() }
+            fn action(&self, _core: &Core, _action: &str, _body: Option<&[u8]>) -> (u16, Value) { unreachable!() }
+        }
+        servers.register(Arc::new(Probe(called.clone())));
+        let mut read = None;
+        let mut rounds = 0;
+        servers.keep_round(&link, &mut read, || rounds += 1);
+        assert_eq!(called.load(Ordering::SeqCst), 0, "no server connection means no refresh");
+        assert_eq!(rounds, 0);
+        assert!(read.is_some_and(|(c, _)| c.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
