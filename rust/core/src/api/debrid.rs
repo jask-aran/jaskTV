@@ -308,7 +308,7 @@ impl Debrid {
         let Some(file_id) = pick(&entries, r, at) else { return Play::Fallback(open_failed(name)) };
         // Their download-link endpoint alone asks for the key as a query parameter; the player only ever gets the CDN
         // link it answers with, never this address.
-        let url = format!("{}/v1/api/torrents/requestdl?token={}&torrent_id={torrent_id}&file_id={file_id}", crate::search::enc(key), self.bases.torbox);
+        let url = format!("{}/v1/api/torrents/requestdl?token={}&torrent_id={torrent_id}&file_id={file_id}", self.bases.torbox, crate::search::enc(key));
         match self.call("GET", &url, key, None) {
             Ok((200, v)) if v["success"] == true => match v["data"].as_str().filter(|u| safe_link(u, key)) {
                 Some(link) => Play::Link { url: link.to_string(), headers: Vec::new() },

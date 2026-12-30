@@ -38,6 +38,7 @@ mod addons;
 mod catalogue;
 pub(crate) mod coming;
 pub(crate) mod downloads;
+mod debrid;
 mod files;
 mod find;
 mod jellyfin;
