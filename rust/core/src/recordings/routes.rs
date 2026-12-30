@@ -3,7 +3,6 @@
 //! the only one that sends bytes, from a grown recording that waits for more while it is still being written.
 
 use crate::Core;
-use crate::recordings::capture;
 use crate::recordings::plan;
 use crate::recordings::run::{Answer as Choice, Control, Finished, Fleet, Input, Lease, Part};
 use crate::recordings::{Airing, Done, Job, Kind, Rule, Who};
@@ -11,11 +10,10 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Reply = (u16, Value);
 type Query = std::collections::HashMap<String, String>;
@@ -26,6 +24,10 @@ const SPORT_LATE: i64 = 1_800_000;
 const SOON: i64 = 5 * 60_000;
 const NOW: i64 = 60_000;
 const FRESH: u64 = 30;
+
+/// Tests that touch the one active.json beside core serialize on it.
+#[cfg(test)]
+pub(crate) static ACTIVE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---- records, names and safe JSON ----------------------------------------------------------------------------------
 
@@ -801,32 +803,62 @@ fn growth(asked: Option<&str>, current: u64) -> Growth {
 }
 
 fn serve_growing(request: tiny_http::Request, path: &Path, job: &str) {
-    let going = Arc::new(AtomicBool::new(true));
-    // The monitor must not keep the stream alive after the client has gone.
-    let watch = Arc::downgrade(&going);
-    let monitor_job = job.to_string();
-    let active = active_path();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(100));
-        if watch.upgrade().is_none() {
-            break;
-        }
-        let still = crate::link::read_kept::<Vec<ActiveEntry>>(&active).unwrap_or_default().iter().any(|e| e.job == monitor_job);
-        if !still {
-            if let Some(going) = watch.upgrade() {
-                going.store(false, Ordering::Release);
-            }
-            break;
-        }
-    });
     let p = path.to_path_buf();
-    crate::library::on_its_own(request, move |request| stream_growing(request, &p, going));
+    let job = job.to_string();
+    crate::library::on_its_own(request, move |request| stream_growing(request, &p, &job));
+}
+
+/// A growing file read by the response's own thread: while it waits at the end for more it checks, on the reader's
+/// own loop, whether the job has left active.json. No monitor thread outlives the response.
+struct Growing {
+    file: std::fs::File,
+    job: String,
+    active: PathBuf,
+    checked: Instant,
+    done: bool,
+}
+
+impl Growing {
+    fn open(path: &Path, start: u64, job: &str) -> std::io::Result<Growing> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Growing { file, job: job.to_string(), active: active_path(), checked: Instant::now(), done: false })
+    }
+}
+
+impl Read for Growing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.file.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if !self.done {
+                if self.checked.elapsed() >= Duration::from_millis(100) {
+                    self.checked = Instant::now();
+                    let still = crate::link::read_kept::<Vec<ActiveEntry>>(&self.active)
+                        .is_some_and(|list| list.iter().any(|e| e.job == self.job));
+                    if !still {
+                        self.done = true;
+                    }
+                }
+                if !self.done {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+            // One last read after seeing the marker gone, in case the last write landed after the read above.
+            return self.file.read(buf);
+        }
+    }
 }
 
 /// Writes headers and each piece as it arrives. tiny_http's response buffers a small first piece and flushes only when
 /// the reader ends, which would hold both headers and every pause's packets while the recording goes on.
-fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBool>) {
-    use std::io::{Read, Write};
+fn stream_growing(request: tiny_http::Request, path: &Path, job: &str) {
     let head_only = request.method() == &tiny_http::Method::Head;
     let (major, minor) = {
         let v = request.http_version();
@@ -838,13 +870,13 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
         Growth::Whole => (200u16, 0, u64::MAX),
         Growth::Bytes { start, count } => (206, start, count),
         Growth::Outside => {
-            let value = format!("bytes */{}", u64::MAX);
+            let value = "bytes */*";
             let h = tiny_http::Header::from_bytes(b"Content-Range", value.as_bytes()).unwrap();
             let _ = request.respond(tiny_http::Response::empty(416).with_header(h));
             return;
         }
     };
-    let Ok(mut reader) = capture::follow(path, Some(start), going) else {
+    let Ok(mut reader) = Growing::open(path, start, job) else {
         let _ = request.respond(tiny_http::Response::empty(500));
         return;
     };
@@ -857,10 +889,14 @@ fn stream_growing(request: tiny_http::Request, path: &Path, going: Arc<AtomicBoo
     };
     // A growing response never has a fixed length: HTTP/1.1 chunks it to EOF, HTTP/1.0 closes at EOF.
     let chunked = (major, minor) > (1, 0);
-    let last = start.saturating_add(count).saturating_sub(1);
+    let last = if count == u64::MAX {
+        current.saturating_sub(1).max(start)
+    } else {
+        start.saturating_add(count).saturating_sub(1)
+    };
     let mut head = format!("HTTP/{major}.{minor} {status} {}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\n", if status == 206 { "Partial Content" } else { "OK" });
     if status == 206 {
-        head.push_str(&format!("Content-Range: bytes {start}-{last}/{}\r\n", u64::MAX));
+        head.push_str(&format!("Content-Range: bytes {start}-{last}/*\r\n"));
     }
     if chunked {
         head.push_str("Transfer-Encoding: chunked\r\n");
@@ -932,9 +968,13 @@ pub(crate) fn media_growing(core: &Core, request: tiny_http::Request, path: &Pat
     true
 }
 
-fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
+fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
     let leases = leases_of(rec);
-    if active_for_job(id).is_some() || (leases.contains_key(id) && now < job.until) {
+    let still_holding = leases.get(id).is_some_and(|l| match job {
+        Some(j) => now < j.until,
+        None => l.until.is_some_and(|until| now < until),
+    });
+    if active_for_job(id).is_some() || still_holding {
         return (400, json!({ "error": "the recording is still running" }));
     }
     let Some(v) = rec.get(&format!("done|{}", id)) else { return (404, json!({ "error": "nothing recorded for that job" })) };
@@ -997,7 +1037,7 @@ fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>
     }))
 }
 
-fn action_post(core: &Core, id: &str, action: &str, body: Option<&[u8]>, now: i64) -> Reply {
+fn action_post(core: &Core, owned: Option<&Arc<Core>>, id: &str, action: &str, body: Option<&[u8]>, now: i64) -> Reply {
     if !matches!(action, "stop" | "keep" | "record" | "cancel" | "send" | "remove") {
         return (404, json!({ "error": "not found" }));
     }
@@ -1014,23 +1054,41 @@ fn action_post(core: &Core, id: &str, action: &str, body: Option<&[u8]>, now: i6
     }
     let rec = rec_map(core);
     let (jobs, _) = planned_jobs(&rec, now);
-    let Some(job) = jobs.get(id).cloned() else { return (404, json!({ "error": "no such job" })) };
     let by = actor(core);
     let done = done_set(&rec);
+    if action == "remove" {
+        let job = jobs.get(id);
+        if job.is_none() && !rec.contains_key(&format!("done|{}", id)) {
+            return (404, json!({ "error": "no such job" }));
+        }
+        return remove_action(core, id, job, &rec, &by, now);
+    }
+    let Some(job) = jobs.get(id).cloned() else { return (404, json!({ "error": "no such job" })) };
     match action {
         "keep" | "record" => {
             if done.contains(id) {
                 return (400, json!({ "error": "the job has already finished" }));
             }
+            let Some(arc) = owned.cloned().or_else(|| core.api.core()) else {
+                return (503, json!({ "error": "the recorder isn't running" }));
+            };
+            if !crate::recordings::run::start(&arc) {
+                return (503, json!({ "error": "the recorder isn't running" }));
+            }
             let choice = if action == "keep" { Choice::Keep } else { Choice::Record };
-            feed(core, Input::Answer { job: id.to_string(), device: by.device.clone(), choice, by: by.clone() });
+            crate::recordings::run::feed(Input::Answer { job: id.to_string(), device: by.device.clone(), choice, by: by.clone() });
             action_reply(core, &job, action, &by, &rec, now)
         }
         "stop" | "cancel" => {
-            feed(core, Input::Control { job: id.to_string(), action: Control::Stop, by: by.clone() });
+            let Some(arc) = owned.cloned().or_else(|| core.api.core()) else {
+                return (503, json!({ "error": "the recorder isn't running" }));
+            };
+            if !crate::recordings::run::start(&arc) {
+                return (503, json!({ "error": "the recorder isn't running" }));
+            }
+            crate::recordings::run::feed(Input::Control { job: id.to_string(), action: Control::Stop, by: by.clone() });
             action_reply(core, &job, action, &by, &rec, now)
         }
-        "remove" => remove_action(core, id, &job, &rec, &by, now),
         "send" => {
             let Some(to) = v["to"].as_str().filter(|s| !s.is_empty()) else {
                 return (400, json!({ "error": "to is needed" }));
@@ -1049,7 +1107,18 @@ fn action_post(core: &Core, id: &str, action: &str, body: Option<&[u8]>, now: i6
 
 // ---- routes --------------------------------------------------------------------------------------------------------
 
-pub(crate) fn answer(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+pub(crate) fn answer(core: &Arc<Core>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+    routes(core.as_ref(), Some(core), parts, query, body)
+}
+
+/// The same routes for callers that hold only `&Core`: reads need no `Arc`, and an action can still find the core
+/// through the API when it was recorded at start.
+pub(crate) fn answer_core(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+    let owned = core.api.core();
+    routes(core, owned.as_ref(), parts, query, body)
+}
+
+fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
     let now = crate::link::now_ms();
     match (parts, body) {
         ([], None) => (200, snapshot(core, now)),
@@ -1057,7 +1126,7 @@ pub(crate) fn answer(core: &Core, parts: &[&str], query: &Query, body: Option<&[
         (["plan"], None) => (200, plan_view(core, query, now)),
         (["rule"], Some(b)) => rule_post(core, b, now),
         (["lease"], Some(b)) => lease_post(core, b, now),
-        ([id, action], body) if !id.is_empty() && !action.is_empty() => action_post(core, id, action, body, now),
+        ([id, action], action_body) if !id.is_empty() && !action.is_empty() => action_post(core, owned, id, action, action_body, now),
         _ => (404, json!({ "error": "not found" })),
     }
 }
@@ -1377,7 +1446,9 @@ mod tests {
     }
 
     #[test]
-    fn stopping_any_job_uses_the_connection_profile_never_a_body_actor() {
+    fn stopping_any_job_uses_the_connection_profile_and_reaches_the_runner() {
+        let _one = crate::recordings::run::test_serial();
+        crate::recordings::run::test_drain();
         let dir = temp("stop");
         let now = crate::link::now_ms();
         let t0 = now + 3_600_000;
@@ -1389,19 +1460,41 @@ mod tests {
         let core = core_at(&dir, true, shared, None);
         core.link.set_profile("p2");
         let spoof = json!({ "by": { "device": "evil", "name": "Mallory", "profile": "x" } });
-        let (code, v) = call(&core, &["j1", "stop"], &Query::new(), Some(&spoof.to_string()));
-        assert_eq!(code, 400);
-        assert!(!v.to_string().contains("Mallory"));
+        let (spoof_code, spoof_v) = call(&core, &["j1", "stop"], &Query::new(), Some(&spoof.to_string()));
         let (code, v) = call(&core, &["j1", "stop"], &Query::new(), None);
+        let (missing_code, missing_v) = call(&core, &["missing", "stop"], &Query::new(), None);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut acted = false;
+        while Instant::now() < end {
+            let rec = rec_map(&core);
+            if rec.iter().any(|(k, value)| k.starts_with("act|") && value["job"] == "j1" && value["action"] == "stop") {
+                acted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let keys: Vec<String> = rec_map(&core).into_keys().filter(|k| k.starts_with("act|") || k.starts_with("done|") || k.as_str() == "rule|r1" || k.as_str() == "job|j1").collect();
+        for key in keys {
+            core.link.keep("rec", &key, None);
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while crate::recordings::run::test_running() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped = !crate::recordings::run::test_running();
+        crate::recordings::run::test_drain();
+        assert_eq!(spoof_code, 400);
+        assert!(!spoof_v.to_string().contains("Mallory"));
         assert_eq!(code, 200);
         assert_eq!(v["accepted"].as_bool(), Some(true));
         assert_eq!(v["action"].as_str(), Some("stop"));
         assert_eq!(v["by"]["device"].as_str(), Some("device-1"));
         assert_eq!(v["by"]["profile"].as_str(), Some("p2"));
         assert_eq!(v["by"]["name"].as_str(), Some(core.link.name().as_str()));
-        let (code, v) = call(&core, &["missing", "stop"], &Query::new(), None);
-        assert_eq!(code, 404);
-        assert!(v["error"].is_string());
+        assert!(acted, "the runner never applied the stop and recorded who did it");
+        assert!(stopped, "the runner did not rest after the stop");
+        assert_eq!(missing_code, 404);
+        assert!(missing_v["error"].is_string());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1453,6 +1546,7 @@ mod tests {
 
     #[test]
     fn a_recording_being_written_streams_past_its_first_end_and_waits_for_more() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1548,6 +1642,7 @@ mod tests {
 
     #[test]
     fn a_growing_finite_range_uses_chunked_framing_and_ends_at_eof() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp("grow-finite");
         let folder = dir.join("library");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1616,6 +1711,158 @@ mod tests {
         assert_eq!(v["removed"].as_u64(), Some(0));
         assert_eq!(v["done"]["device"].as_str(), Some("phone"), "the foreign recording is returned, not removed");
         assert!(core.link.shared("rec", "done|d1").is_some(), "the shared finished record stays for its device");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_suffix_range_on_a_growing_recording_starts_at_its_last_bytes_and_names_no_total() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp("grow-suffix");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        let data: Vec<u8> = (0..400u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let job_id = format!("grow-suffix-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let (head, body) = ask_file(&core, &job_id, Some("bytes=-100"));
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = std::fs::write(&ap, old);
+        }
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Range: bytes 300-399/*"), "{head}");
+        assert!(!head.contains(&u64::MAX.to_string()), "{head}");
+        assert!(body.windows(100).any(|w| w == &data[300..400]), "the suffix did not start at the current end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_recording_sends_its_headers_before_any_media_arrives() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp("grow-empty");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, Vec::<u8>::new()).unwrap();
+        let job_id = format!("grow-empty-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let job2 = job_id.clone();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut told_head = false;
+            let mut told_more = false;
+            let extra: Vec<u8> = std::iter::once(0x47u8).chain(std::iter::repeat(0xABu8).take(187)).collect();
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        all.extend_from_slice(&buf[..n]);
+                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                            told_head = true;
+                            let _ = tx.send(1);
+                        }
+                        if told_head && !told_more && all.windows(extra.len()).any(|w| w == extra.as_slice()) {
+                            told_more = true;
+                            let _ = tx.send(2);
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            all
+        });
+        let request = server.recv().unwrap();
+        file(&core, request, &job_id, &Query::new());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(1), "headers waited for media");
+        let extra: Vec<u8> = std::iter::once(0x47u8).chain(std::iter::repeat(0xABu8).take(187)).collect();
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&extra).unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(2), "the first packets did not arrive");
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = std::fs::write(&ap, old);
+        }
+        let all = client.join().unwrap();
+        assert!(all.windows(extra.len()).any(|w| w == extra.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_reader_stops_when_its_job_leaves_the_active_marker() {
+        let _active = ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp("grow-reader");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, vec![0x47u8; 188]).unwrap();
+        let job_id = format!("grow-reader-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let mut reader = Growing::open(&path, 0, &job_id).unwrap();
+        let mut buf = [0u8; 256];
+        assert_eq!(reader.read(&mut buf).unwrap(), 188);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let poll = std::thread::spawn(move || {
+            let mut one = [0u8; 1];
+            let r = reader.read(&mut one);
+            let _ = tx.send(r);
+        });
+        let waited = rx.recv_timeout(Duration::from_millis(150));
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = std::fs::write(&ap, old);
+        }
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        let ended = matches!(&got, Ok(Ok(0)));
+        if ended {
+            let _ = poll.join();
+        }
+        assert!(waited.is_err(), "the reader returned while the job was still active");
+        assert!(ended, "the reader did not end when the job left active.json: {got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_done_recording_can_be_removed_without_a_planned_job() {
+        let dir = temp("done-only");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 50]).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 50, now - 7_200_000)])], None);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["removed"].as_u64(), Some(1));
+        assert!(v["done"].is_null());
+        assert!(!file.exists(), "the file was kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

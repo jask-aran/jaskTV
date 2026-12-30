@@ -1110,6 +1110,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         media,
         api: api::Api::new(base_dir().join("cache").join("api")),
     });
+    core.api.hold(&core);
     {
         let core = core.clone();
         std::thread::spawn(move || core.api.clone().run(core));

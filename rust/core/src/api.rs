@@ -1031,7 +1031,7 @@ impl Api {
 
     /// Keeps the join fresh: at start, then every ten minutes (the lists change a few times a day).
     pub fn run(self: Arc<Self>, core: Arc<Core>) {
-        let _ = self.core.set(Arc::downgrade(&core));
+        self.hold(&core);
         crate::integrations::provide(crate::integrations::Service::Trakt, crate::integrations::trakt::open);
         crate::integrations::provide(crate::integrations::Service::Simkl, crate::integrations::simkl::open);
         let weak = Arc::downgrade(&core);
@@ -1384,7 +1384,12 @@ impl Api {
                 return Some((200, crate::reminders::answer(&core.link, &v, now_ms())));
             }
             ["downloads", rest @ ..] => return Some(downloads::answer(core, rest, query, body)),
-            ["recordings", rest @ ..] => return Some(crate::recordings_routes::answer(core, rest, query, body)),
+            ["recordings", rest @ ..] => {
+                if let Some(owned) = self.core() {
+                    return Some(crate::recordings_routes::answer(&owned, rest, query, body));
+                }
+                return Some(crate::recordings_routes::answer_core(core, rest, query, body));
+            }
             // For the media server to fetch, which has the lists for it too.
             [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
@@ -3460,6 +3465,11 @@ impl Api {
                 }
             });
         }
+    }
+
+    /// Records this core for whoever reaches it without an `Arc`, before the server takes requests.
+    pub(crate) fn hold(&self, core: &Arc<Core>) {
+        let _ = self.core.set(Arc::downgrade(core));
     }
 
     /// The core this belongs to, for a thread of its own.

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIN: i64 = 60_000;
 /// Heartbeat at most once a minute; silent for 90 s means the next device may take over.
@@ -493,6 +493,27 @@ impl Coordinator {
                                 p.bytes = *bytes;
                             }
                             run.bytes = run.parts.iter().map(|p| p.bytes).sum();
+                        }
+                    }
+                    let key = (job.clone(), *epoch);
+                    let check = self.captures.get_mut(&key).is_some_and(|r| {
+                        *bytes > 0 && (r.shown.is_none() || r.checked.elapsed() >= Duration::from_millis(500))
+                    });
+                    if check {
+                        let (found, prev) = match self.captures.get_mut(&key) {
+                            Some(r) => {
+                                r.checked = Instant::now();
+                                (newest_part(&r.folder, &r.name), r.shown.clone())
+                            }
+                            None => (None, None),
+                        };
+                        if let Some(path) = found {
+                            if prev.as_deref() != Some(path.as_path()) {
+                                if let Some(r) = self.captures.get_mut(&key) {
+                                    r.shown = Some(path);
+                                }
+                                self.core.keep_downloads();
+                            }
                         }
                     }
                 }
@@ -1787,6 +1808,21 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The link whose records the running coordinator reads; another link's write must not wake it.
 static RUNNER_LINK: Mutex<Option<Weak<crate::link::Link>>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn test_drain() {
+    let _ = drain_events();
+}
+
+#[cfg(test)]
+pub(crate) fn test_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
 fn events() -> &'static (Mutex<Vec<Input>>, Condvar) {
     EVENTS.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
 }
@@ -1881,8 +1917,12 @@ struct Running {
     capture: Option<Capture>,
     stop: Arc<AtomicBool>,
     folder: PathBuf,
+    name: String,
     job: Job,
     epoch: u64,
+    /// The newest part last told to the media library, and when the folder was last looked through.
+    shown: Option<PathBuf>,
+    checked: Instant,
 }
 
 struct Machine {
@@ -1902,6 +1942,27 @@ fn me_of(core: &crate::Core) -> String {
 
 fn folder_of(core: &crate::Core) -> PathBuf {
     core.library.as_ref().map(|l| l.folder()).unwrap_or_else(|| crate::base_dir().join("recordings"))
+}
+
+/// Newest TS or fMP4 part of one active recording, the same file the media library shows while it grows.
+fn newest_part(folder: &Path, name: &str) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for ent in std::fs::read_dir(folder).ok()?.flatten() {
+        let path = ent.path();
+        let Some(file) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !file.starts_with(name) {
+            continue;
+        }
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "ts" && ext != "mp4" {
+            continue;
+        }
+        let modified = ent.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn kind_of(core: &crate::Core) -> Device {
@@ -2074,11 +2135,13 @@ fn run_loop(core: Arc<crate::Core>) {
         #[cfg(test)]
         ROUNDS.fetch_add(1, Ordering::Relaxed);
         let now = crate::link::now_ms();
-        let mut inputs = drain_events();
+        // Records first: a control queued before the first round must find the jobs it names.
+        let mut inputs = Vec::new();
         machine.record_inputs(&mut inputs, &mut last_recs);
         if !recovered.is_empty() {
             inputs.extend(std::mem::take(&mut recovered));
         }
+        inputs.extend(drain_events());
         let replay_due = machine.coord.runs().values().any(|r| r.status == Status::Replay && r.replay && now >= r.end);
         if machine.coord.near_stream(now) && (now.saturating_sub(last_use) >= 20_000 || replay_due) {
             last_use = now;
@@ -2221,12 +2284,14 @@ impl Machine {
                 if let Ok(value) = serde_json::to_value(&part) {
                     self.core.link.keep("rec", &key, Some(value));
                     self.send_near(json!({ "type": "rec.part", "part": part }));
+                    self.core.keep_downloads();
                 }
             }
             Act::Done(finished) => {
                 if let Ok(value) = serde_json::to_value(&finished) {
                     self.core.link.keep("rec", &format!("done|{}", finished.job), Some(value));
                     self.send_near(json!({ "type": "rec.done", "job": finished.job, "parts": finished.parts, "state": finished.state }));
+                    self.core.keep_downloads();
                 }
             }
             Act::Control { job, action, holder, by } => {
@@ -2268,8 +2333,8 @@ impl Machine {
             feed(Input::Progress { job: j.clone(), epoch: e, bytes: p.bytes });
         });
         let lease = Lease { job: job.id.clone(), holder: self.me.clone(), epoch, until: Some(job.until) };
-        self.write_active(Some(ActiveEntry { job: job.id.clone(), lease, folder: folder.to_string_lossy().to_string(), name, started: crate::link::now_ms() }));
-        self.captures.insert((job.id.clone(), epoch), Running { capture: Some(capture), stop, folder, job, epoch });
+        self.write_active(Some(ActiveEntry { job: job.id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms() }));
+        self.captures.insert((job.id.clone(), epoch), Running { capture: Some(capture), stop, folder, name, job, epoch, shown: None, checked: Instant::now() });
     }
 
     fn stop_capture(&mut self, job: &str, epoch: u64, why: StopWhy) {
@@ -2355,6 +2420,7 @@ impl Machine {
         } else if let Ok(text) = serde_json::to_string(&all) {
             let _ = crate::link::write_kept(&self.active_path, &text);
         }
+        self.core.keep_downloads();
     }
 
     fn unmark(&mut self, job: &str) {
@@ -2365,6 +2431,7 @@ impl Machine {
         } else if let Ok(text) = serde_json::to_string(&all) {
             let _ = crate::link::write_kept(&self.active_path, &text);
         }
+        self.core.keep_downloads();
     }
 }
 
@@ -3141,6 +3208,68 @@ mod tests {
         drop(machine);
         drop(core);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_a_part_or_finishing_a_recording_tells_the_media_library_about_it() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _active = crate::recordings_routes::ACTIVE_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("jasktv-run-library-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        let now = crate::link::now_ms();
+        let me = me_of(&core);
+        let active_path = crate::base_dir().join("recordings").join("active.json");
+        let _ = std::fs::create_dir_all(active_path.parent().unwrap());
+        let old = std::fs::read_to_string(&active_path).unwrap_or_default();
+        let mut machine = Machine {
+            core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
+            active_path: active_path.clone(), seen_acts: Default::default(), followers: HashMap::new(),
+        };
+        let in_list = |name: &str| core.media.as_ref().unwrap().list()["files"].as_array().is_some_and(|fs| fs.iter().any(|f| f["filename"].as_str() == Some(name)));
+        std::fs::write(folder.join("Show.ts"), vec![0x47u8; 188]).unwrap();
+        machine.write_active(Some(ActiveEntry {
+            job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: Some(T0 + HOUR) },
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: now,
+        }));
+        let started = in_list("Show.ts");
+        let second = folder.join("Show.2.ts");
+        std::fs::write(&second, vec![0x47u8; 188]).unwrap();
+        std::fs::File::options().write(true).open(&second).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)).unwrap();
+        machine.carry(Act::Part(Part {
+            job: "j1".into(), index: 1, device: me.clone(), epoch: 1, file: "Show.2.ts".into(), bytes: 188,
+            started: now, ended: now + 1, state: PartState::Whole, why: None,
+        }));
+        let split = in_list("Show.2.ts");
+        std::fs::write(folder.join("Done.ts"), vec![0x47u8; 188]).unwrap();
+        machine.carry(Act::Done(Finished {
+            job: "d1".into(), title: "Done".into(), at: T0, end: T0 + HOUR, device: me.clone(),
+            state: JobState::Whole, why: None, by: who("device-1", "Sam"), bytes: 188,
+            parts: vec![Part {
+                job: "d1".into(), index: 1, device: me, epoch: 1, file: "Done.ts".into(), bytes: 188,
+                started: T0, ended: T0 + HOUR, state: PartState::Whole, why: None,
+            }],
+            ..Default::default()
+        }));
+        let finished = in_list("Done.ts");
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&active_path);
+        } else {
+            let _ = std::fs::write(&active_path, old);
+        }
+        drop(in_list);
+        drop(machine);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(started, "a recording active marker must put its file in the media library");
+        assert!(split, "a new part must reach the media library");
+        assert!(finished, "a finished recording must reach the media library");
     }
 
     #[test]
