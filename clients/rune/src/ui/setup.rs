@@ -224,6 +224,8 @@ impl State {
         let what = match v["added"]["what"].as_str() { Some("playlist") => Added::Playlist, Some("addon") => Added::Addon, Some("jellyfin") => Added::Jellyfin, _ => { self.phone_form = Some(v); return } };
         if what == Added::Playlist { self.playlist_added = v["added"]["uid"].as_str().map(str::to_owned); }
         self.phone_form = Some(v);
+        // It may have been open on the field the phone filled in.
+        if self.tv_keys { self.close_tv_keyboard(); }
         self.mark_welcomed();
         self.load_playlists();
         self.load_addons();
@@ -362,8 +364,11 @@ mod tests {
         if !on_tv() { return; }
         let (code, field) = (rt.presented("setup-phone").unwrap().0, rt.presented("pl-url").unwrap().0);
         assert!(code[0] > field[0] + field[2] && code[0] + code[2] < 960.0, "{code:?} {field:?}");
+        rt.update(|s, _| s.open_tv_keyboard("pl-url"));
+        settle(&mut rt);
         rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "playlist", "uid": "u" } }), tx));
         settle(&mut rt);
+        assert!(!rt.state.tv_keys, "the TV's keyboard doesn't stay over it");
         assert_eq!(there(&rt, &["setup-came", "setup-start", "setup-phone"]), [true, true, false]);
         rt.update(|s, tx| s.follow_phone_form(2e9, tx));
         assert!(rt.state.playlist_added.as_deref() == Some("u") && rt.state.phone_form.is_none());
