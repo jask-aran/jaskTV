@@ -1,0 +1,412 @@
+//! The first screen, and adding something to watch from without leaving it: choose a source, fill it in, see what came of
+//! it, start watching. The first time it's there until any way out of it is taken (`Prefs::welcomed`); later, Home's Add a
+//! source opens it again.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Step {
+    Choose,
+    Playlist,
+    Addon,
+    Jellyfin,
+    /// What was added, by its step, and what has come of it.
+    Added(Added),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Added { Playlist, Addon, Jellyfin }
+
+struct Sizes { k: f32, phone: bool, short: bool, wide: f32, gap: f32 }
+
+fn sizes(w: f32, h: f32) -> Sizes {
+    let (tv, phone, short) = (on_tv(), !on_tv() && w < 560.0, h < 620.0);
+    let k = if tv { 0.85 } else { 1.0 };
+    Sizes { k, phone, short, wide: if phone { (w - 48.0).max(240.0) } else { (620.0 * k).min(w - 48.0) }, gap: if short { 16.0 } else { 26.0 } * k }
+}
+
+pub(super) fn page(s: &State, w: f32, h: f32) -> El {
+    let z = sizes(w, h);
+    let inside = match s.setup {
+        None | Some(Step::Choose) => choose(s, &z),
+        Some(Step::Playlist) => playlist(s, &z),
+        Some(Step::Addon) => addon(s, &z),
+        Some(Step::Jellyfin) => jellyfin(s, &z),
+        Some(Step::Added(what)) => added(s, &z, what),
+    };
+    let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
+        .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 }).tv().on_press(|s: &mut State, tx: &mut Tx| { s.setup_back(tx); }));
+    el().key("welcome").w_full().h_full().fill(c(CANVAS))
+        .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
+            .child(match matches!(s.setup, Some(Step::Playlist | Step::Addon | Step::Jellyfin)).then(|| by_phone(s, &z)).flatten() {
+                Some(phone) => row().w_full().min_h(h).py(24.0).items_center().justify_center().gap(40.0).child(col().items_center().gap(z.gap).children(inside)).child(phone),
+                None => col().w_full().min_h(h).py(24.0).items_center().justify_center().gap(z.gap).children(inside),
+            }))
+        .children(back)
+}
+
+fn wide_button(key: &'static str, words: &str, z: &Sizes, press: fn(&mut State, &mut Tx)) -> El {
+    row().key(key).w(if z.phone { z.wide } else { 300.0 * z.k }).h(54.0 * z.k).radius(27.0 * z.k).center().cursor(Cursor::Pointer).fill(white(0.96)).hover_fill(Color::WHITE).press_fill(white(0.82)).tv()
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)).child(label(words, 16.0 * z.k, 700.0, Color::BLACK))
+}
+
+fn quiet_button(key: &'static str, words: &str, z: &Sizes, press: fn(&mut State, &mut Tx)) -> El {
+    el().key(key).h(44.0 * z.k).px(22.0).radius(22.0 * z.k).center().cursor(Cursor::Pointer).hover_fill(white(0.08)).press_fill(white(0.14)).tv()
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)).child(label(words, 15.0 * z.k, 600.0, white(0.8)))
+}
+
+fn heading(words: &str, z: &Sizes) -> El { label(words, 24.0 * z.k, 700.0, c(INK)).wrap().align(Align::Center).max_w(z.wide) }
+
+/// Log in (which signs up too), add one of the sources, or go in to what is free to watch.
+fn choose(s: &State, z: &Sizes) -> Vec<El> {
+    let k = z.k;
+    // The drawing has empty room above and under the letters.
+    let mark_w = if z.phone { 216.0 } else { 280.0 * k };
+    let mark = el().w(mark_w).h(mark_w * 0.17).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some(-mark_w * 0.414), None, None));
+    let log_in = wide_button("welcome-signin", "Log in to jaskTV", z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });
+    // Logged in already, or here to add something: only that is left to choose.
+    let again = s.setup == Some(Step::Choose);
+    let only_sources = again || s.wants_source() || s.in_account();
+    let source = |key: &'static str, name: &'static str, face: &'static rune::Icon, press: fn(&mut State, &mut Tx)| {
+        let gap = 12.0;
+        let each = ((z.wide - if z.phone { gap } else { 3.0 * gap }) / if z.phone { 2.0 } else { 4.0 }).floor();
+        glass(col().key(key).w(each).h(if z.short { 92.0 } else { 116.0 } * k).radius(20.0 * k).gap(12.0 * k).center().cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+            .child(icon(face, 26.0 * k).color(Color::WHITE)).child(label(name, 14.0 * k, 600.0, Color::WHITE)), 24.0, 0.42)
+    };
+    let sources = [
+        { let p = source("welcome-playlist", "IPTV", &icons::LIVE, |s, tx| s.set_up(Step::Playlist, tx)); if only_sources { p.tv_first() } else { p } },
+        source("welcome-addon", "Stremio", &icons::PLUS, |s, tx| s.set_up(Step::Addon, tx)),
+        source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| s.set_up(Step::Jellyfin, tx)),
+        // On a computer, its own films and shows. Elsewhere those are on a server.
+        if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Library, tx); }) }
+        else { source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| { s.set_up_done(); s.open_settings(settings::Page::Server, tx); }) },
+    ];
+    let mut out = vec![mark.mb(z.gap * 0.6)];
+    if !only_sources { out.push(log_in.tv_first()); }
+    out.push(if only_sources { label("Where do you watch from?", 19.0 * k, 700.0, c(INK)) } else { label("or add a source", 13.5 * k, 500.0, c(DIM)) });
+    out.push(row().w(z.wide).gap(12.0).flex_wrap().children(sources));
+    if !again {
+        let free = s.free.as_ref().is_some_and(|f| !f.channels.is_empty() || !f.films.is_empty());
+        out.push(quiet_button("welcome-skip", if free { "Watch what’s free" } else { "Enter jaskTV" }, z, |s, tx| s.set_up_enter(tx)));
+    }
+    out
+}
+
+/// What a form was refused for, or that it's being checked.
+fn said(note: Option<&String>, busy: bool, z: &Sizes) -> El {
+    let words = if busy { "Checking…" } else { note.map_or("", String::as_str) };
+    let ink = if busy { c(DIM) } else { c(0xFF9A8A) };
+    row().key("setup-said").w(z.wide.min(440.0)).min_h(20.0).gap(10.0).items_center().justify_center().children(busy.then(|| syncing::ring(16.0)))
+        .child(label(words, 14.0 * z.k, 500.0, ink).wrap().align(Align::Center).shrink())
+}
+
+fn fields(z: &Sizes, all: Vec<El>) -> El { col().w(z.wide.min(440.0)).gap(10.0).children(all.into_iter().map(|f| row().w_full().child(f))) }
+
+fn playlist(s: &State, z: &Sizes) -> Vec<El> {
+    let kind = s.pl_kind;
+    let mut all = vec![text_field(&s.pl_url, "pl-url", match kind { 1 => "https://example.com/list.m3u", 2 => "http://portal.example:8080", _ => "http://provider.example:8000" }, |s| &mut s.pl_url)];
+    match kind {
+        1 => {}
+        2 => all.push(text_field(&s.pl_mac, "pl-mac", "MAC address (AA:BB:CC:DD:EE:FF)", |s| &mut s.pl_mac)),
+        _ => {
+            all.push(text_field(&s.pl_user, "pl-user", "Username", |s| &mut s.pl_user));
+            all.push(text_field(&s.pl_pass, "pl-pass", "Password", |s| &mut s.pl_pass));
+        }
+    }
+    let mut out = vec![heading("Add your IPTV provider", z),
+        segmented("pl-kind", &["Xtream", "M3U", "Stalker"], kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.playlist_note = None; s.stir(tx); }), fields(z, all)];
+    if kind == 0 { out.push(label("One long link with the login in it works too: paste it as the address.", 13.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
+    out.push(said(s.playlist_note.as_ref(), s.playlist_busy, z));
+    out.push(wide_button("setup-add", "Add", z, |s, _| s.add_playlist()));
+    out
+}
+
+fn addon(s: &State, z: &Sizes) -> Vec<El> {
+    vec![heading("Add a Stremio add-on", z), fields(z, vec![text_field(&s.addon_edit, "addon-address", "https://…/manifest.json", |s| &mut s.addon_edit)]),
+        said(s.addon_note.as_ref(), s.addon_busy, z),
+        wide_button("setup-add", "Add", z, |s, _| { let address = s.addon_edit.text.trim().to_string(); s.addon_action("add", serde_json::json!({ "address": address })); })]
+}
+
+fn jellyfin(s: &State, z: &Sizes) -> Vec<El> {
+    let code = s.jellyfin_status.as_ref().and_then(|v| v["code"].as_str());
+    if let Some(code) = code {
+        return vec![heading("Quick Connect", z), label(code.to_string(), 40.0 * z.k, 700.0, c(INK)),
+            label("Enter it in Jellyfin, where you’re signed in", 14.0 * z.k, 400.0, c(DIM)).wrap().align(Align::Center).max_w(z.wide),
+            quiet_button("setup-cancel", "Cancel", z, |s, _| s.jellyfin_action("quick-cancel")).tv_first()];
+    }
+    let found = s.jellyfin_found.iter().enumerate().filter_map(|(i, f)| {
+        let address = f["address"].as_str()?.to_string();
+        Some(button(format!("jellyfin-found-{i}"), f["name"].as_str().unwrap_or("Jellyfin"), move |s, _| s.jellyfin_address = rune::TextEdit::new(address.clone())))
+    });
+    vec![heading("Connect Jellyfin", z),
+        row().w(z.wide.min(440.0)).gap(8.0).flex_wrap().justify_center().child(button("jellyfin-discover", "Find servers here", |s, _| s.discover_jellyfin())).children(found),
+        fields(z, vec![text_field(&s.jellyfin_address, "jellyfin-address", "http://server:8096", |s| &mut s.jellyfin_address),
+            text_field(&s.jellyfin_user, "jellyfin-user", "Username", |s| &mut s.jellyfin_user), text_field(&s.jellyfin_password, "jellyfin-password", "Password", |s| &mut s.jellyfin_password)]),
+        said(s.jellyfin_note.as_ref(), s.jellyfin_busy, z),
+        wide_button("setup-add", "Sign in", z, |s, _| s.jellyfin_action("password")), quiet_button("jellyfin-quick", "Use Quick Connect", z, |s, _| s.jellyfin_action("quick-start"))]
+}
+
+/// "4,200"
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    digits.char_indices().fold(String::new(), |mut out, (i, d)| { if i > 0 && (digits.len() - i).is_multiple_of(3) { out.push(','); } out.push(d); out })
+}
+
+/// The playlist added last, as far as this device knows.
+fn newest(s: &State) -> Option<&crate::model::PlaylistRow> {
+    let all = s.playlists.as_ref()?;
+    all.iter().find(|p| Some(&p.uid) == s.playlist_added.as_ref())
+}
+
+fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
+    // (what it is, how many, whether it's still coming)
+    let line = |name: &str, n: Option<usize>| row().w(z.wide.min(360.0)).h(34.0).items_center()
+        .child(label(name, 15.0 * z.k, 500.0, c(INK)).grow(1.0))
+        .child(match n { Some(n) => label(thousands(n), 15.0 * z.k, 650.0, c(INK)), None => syncing::ring(18.0) });
+    let mut out = Vec::new();
+    let mut lines = col().key("setup-came");
+    let mut problem = None;
+    match what {
+        Added::Playlist => {
+            let p = newest(s);
+            out.push(heading(&p.map_or("Added".to_string(), |p| format!("{} is added", p.name)), z));
+            if let Some(p) = p {
+                problem = p.problem.clone();
+                let stuck = problem.is_some();
+                if p.channels.is_some() || !stuck { lines = lines.child(line("Channels", p.channels)); }
+                if p.kind == "XTREAM" {
+                    if p.films.is_some() || !stuck { lines = lines.child(line("Movies", p.films)); }
+                    if p.shows.is_some() || !stuck { lines = lines.child(line("Shows", p.shows)); }
+                }
+            }
+        }
+        Added::Addon => out.push(heading("Your add-on is added", z)),
+        Added::Jellyfin => out.push(heading("Jellyfin is connected", z)),
+    }
+    out.push(lines);
+    if let Some(why) = problem { out.push(label(format!("It didn’t all come: {why}. jaskTV keeps trying."), 14.0 * z.k, 500.0, c(0xFF9A8A)).wrap().align(Align::Center).max_w(z.wide.min(440.0))); }
+    out.push(wide_button("setup-start", "Start watching", z, |s, tx| s.set_up_enter(tx)).tv_first());
+    let mut more = row().gap(6.0).flex_wrap().justify_center().child(quiet_button("setup-another", "Add another", z, |s, tx| s.set_up(Step::Choose, tx)));
+    if what == Added::Playlist { more = more.child(quiet_button("setup-sports", "Choose your sports", z, |s, tx| { s.set_up_done(); s.select(Dest::Live, tx); live::sport::open_choose(s, tx); })); }
+    if !s.in_account() { more = more.child(quiet_button("setup-signin", "Log in to have it on every device", z, |s, tx| { s.set_up_done(); s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); })); }
+    out.push(more);
+    out
+}
+
+/// Beside a TV's form: the same form on a phone, which is easier to type on.
+fn by_phone(s: &State, z: &Sizes) -> Option<El> {
+    let v = s.phone_form.as_ref().filter(|_| on_tv())?;
+    let rows: Vec<String> = v["qr"].as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
+    if rows.is_empty() { return None; }
+    Some(col().key("setup-phone").items_center().gap(12.0).child(qr_block_sized(&rows, 150.0))
+        .child(label("Or scan this to type on your phone", 13.0 * z.k, 500.0, c(DIM)).wrap().align(Align::Center).max_w(190.0)))
+}
+
+impl State {
+    /// Keeps core's page for a phone open for as long as a TV's form is, and goes on when it was filled in there.
+    pub(crate) fn follow_phone_form(&mut self, now: f64, tx: &mut Tx) {
+        let form = match self.setup { Some(Step::Playlist) => "xtream", Some(Step::Addon) => "addon", Some(Step::Jellyfin) => "jellyfin", _ => "close" };
+        let form = if on_tv() && !self.show_sign_in { form } else { "close" };
+        if form == "close" {
+            if self.phone_form.take().is_some() { crate::net::post_then(&self.handle, "/api/phone-form/close", "{}".into(), |_: &mut State, _, _| {}); }
+            return;
+        }
+        tx.wake_after(std::time::Duration::from_secs(1));
+        if now - self.phone_form_at < 1.0 { return; }
+        self.phone_form_at = now;
+        crate::net::post_then(&self.handle, &format!("/api/phone-form/{form}"), "{}".into(), |s: &mut State, r, tx| {
+            let Ok(v) = r else { return };
+            s.phone_form_came(v, tx);
+        });
+    }
+
+    fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
+        if !matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Jellyfin)) { return; }
+        let what = match v["added"]["what"].as_str() { Some("playlist") => Added::Playlist, Some("addon") => Added::Addon, Some("jellyfin") => Added::Jellyfin, _ => { self.phone_form = Some(v); return } };
+        if what == Added::Playlist { self.playlist_added = v["added"]["uid"].as_str().map(str::to_owned); }
+        self.phone_form = Some(v);
+        self.mark_welcomed();
+        self.load_playlists();
+        self.load_addons();
+        self.load_jellyfin();
+        self.load_free();
+        self.set_up(Step::Added(what), tx);
+    }
+
+    /// Opens a step of adding a source.
+    pub(crate) fn set_up(&mut self, step: Step, tx: &mut Tx) {
+        (self.playlist_note, self.addon_note, self.jellyfin_note) = (None, None, None);
+        self.setup = Some(step);
+        self.stir(tx);
+        tx.scroll_to_y("welcome-scroll", 0.0);
+        let first = match step { Step::Choose => "welcome-playlist", Step::Playlist => "pl-url", Step::Addon => "addon-address", Step::Jellyfin => "jellyfin-address", Step::Added(_) => "setup-start" };
+        // A phone's keyboard would cover the form before it's read.
+        if !phone_layout() { tx.focus_when_shown(first, on_tv()); }
+    }
+
+    /// Something was added: what came of it, when that was from here and not Settings.
+    pub(crate) fn set_up_added(&mut self, what: Added, tx: &mut Tx) {
+        self.mark_welcomed();
+        let from = match what { Added::Playlist => Step::Playlist, Added::Addon => Step::Addon, Added::Jellyfin => Step::Jellyfin };
+        if self.setup == Some(from) { self.set_up(Step::Added(what), tx); }
+    }
+
+    pub(crate) fn set_up_done(&mut self) {
+        self.setup = None;
+        self.mark_welcomed();
+    }
+
+    /// Out of it, to where there is something to watch: Live TV when only channels were added.
+    pub(crate) fn set_up_enter(&mut self, tx: &mut Tx) {
+        let live = self.setup == Some(Step::Added(Added::Playlist)) && newest(self).is_some_and(|p| p.kind != "XTREAM");
+        self.set_up_done();
+        self.stir(tx);
+        if live { self.select(Dest::Live, tx); }
+        let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == self.dest).unwrap_or(0));
+        tx.focus_when_shown(key, true);
+    }
+
+    /// Back: from a form to the choice, and from the choice out. False when it isn't open or can't be left.
+    pub(crate) fn setup_back(&mut self, tx: &mut Tx) -> bool {
+        match self.setup {
+            None => return false,
+            Some(Step::Choose) if self.prefs.welcomed => self.set_up_enter(tx),
+            Some(Step::Added(_)) => self.set_up_enter(tx),
+            Some(Step::Choose) => self.setup = None,
+            // The very first time the choice is the welcome page, which has more on it.
+            Some(_) if self.prefs.welcomed => self.set_up(Step::Choose, tx),
+            Some(_) => { self.setup = None; self.stir(tx); tx.focus_when_shown(if self.in_account() { "welcome-playlist" } else { "welcome-signin" }, on_tv()); }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Free, FreeChannel, Home, PlaylistRow};
+    use rune::{App, AppSpec, Key};
+
+    type Rt = rune::Runtime<State>;
+
+    fn runtime(welcomed: bool, fill: impl FnOnce(&mut State)) -> Rt {
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 1400.0) } else { (1440.0, 900.0) };
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signing_in".into(), ..Default::default() });
+        (s.playlists, s.library) = (Some(Vec::new()), Some(Default::default()));
+        fill(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        settle(&mut rt);
+        rt
+    }
+    fn settle(rt: &mut Rt) { for _ in 0..30 { rt.frame(1.0 / 60.0); } }
+    fn press(rt: &mut Rt, key: &str) {
+        let r = rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+    fn there(rt: &Rt, keys: &[&str]) -> Vec<bool> { keys.iter().map(|k| rt.presented(k).is_some()).collect() }
+    fn back(rt: &mut Rt) { rt.key(rune::KeyEvent { key: Key::Escape, mods: Default::default() }); settle(rt); }
+
+    /// The first screen, a source filled in on it, and Back out again, all without Settings.
+    #[test]
+    fn a_source_is_added_on_the_first_screen() {
+        let mut rt = runtime(false, |_| {});
+        assert_eq!(there(&rt, &["welcome-signin", "welcome-playlist", "welcome-skip", "setup-back"]), [true, true, true, false]);
+        for (open, field) in [("welcome-playlist", "pl-url"), ("welcome-addon", "addon-address"), ("welcome-jellyfin", "jellyfin-address")] {
+            press(&mut rt, open);
+            assert_eq!(there(&rt, &[field, "setup-add", "setup-back", "welcome-signin"]), [true, true, true, false], "{open}");
+            assert!(rt.state.dest != Dest::Settings && !rt.state.prefs.welcomed);
+            back(&mut rt);
+            assert_eq!(there(&rt, &["welcome-signin", field]), [true, false], "{open}");
+        }
+        press(&mut rt, "welcome-skip");
+        assert!(rt.state.prefs.welcomed && rt.presented("welcome").is_none());
+    }
+
+    /// What was refused is said on the form, which keeps what was typed; what was added is counted as it comes.
+    #[test]
+    fn it_says_what_came_of_it() {
+        let mut rt = runtime(false, |s| {
+            s.setup = Some(Step::Playlist);
+            s.pl_url = rune::TextEdit::new("http://a.example");
+            s.playlist_note = Some("The username or password isn’t right.".into());
+        });
+        assert_eq!(there(&rt, &["setup-said", "pl-url"]), [true, true]);
+        assert_eq!(rt.state.pl_url.text, "http://a.example");
+        let row = |channels, problem: Option<&str>| PlaylistRow { uid: "u".into(), name: "Mine".into(), kind: "M3U".into(), channels, problem: problem.map(Into::into), ..Default::default() };
+        rt.update(|s, tx| { s.playlist_added = Some("u".into()); s.playlists = Some(vec![row(None, None)]); s.set_up_added(Added::Playlist, tx); });
+        settle(&mut rt);
+        assert_eq!(there(&rt, &["setup-came", "setup-start", "setup-signin", "pl-url"]), [true, true, true, false]);
+        assert!(rt.state.prefs.welcomed && rt.state.setup == Some(Step::Added(Added::Playlist)));
+        rt.update(|s, _| s.playlists = Some(vec![row(Some(4200), None)]));
+        settle(&mut rt);
+        // Only channels came: they are what it opens on.
+        press(&mut rt, "setup-start");
+        assert!(rt.state.setup.is_none() && rt.state.dest == Dest::Live && rt.presented("welcome").is_none());
+        assert_eq!([thousands(7), thousands(999), thousands(4200), thousands(1234567)], ["7", "999", "4,200", "1,234,567"]);
+    }
+
+    /// A TV's form can be filled in on a phone: a code beside it, and on with what was added there.
+    #[test]
+    fn a_phone_fills_in_the_tvs_form() {
+        let mut rt = runtime(false, |s| { s.setup = Some(Step::Playlist); s.phone_form_at = 1e9; });
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }), tx));
+        settle(&mut rt);
+        // Only a TV asks for the page; elsewhere what came is let go.
+        assert_eq!(there(&rt, &["setup-phone", "pl-url"]), [on_tv(), true]);
+        if !on_tv() { return; }
+        let (code, field) = (rt.presented("setup-phone").unwrap().0, rt.presented("pl-url").unwrap().0);
+        assert!(code[0] > field[0] + field[2] && code[0] + code[2] < 960.0, "{code:?} {field:?}");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "playlist", "uid": "u" } }), tx));
+        settle(&mut rt);
+        assert_eq!(there(&rt, &["setup-came", "setup-start", "setup-phone"]), [true, true, false]);
+        rt.update(|s, tx| s.follow_phone_form(2e9, tx));
+        assert!(rt.state.playlist_added.as_deref() == Some("u") && rt.state.phone_form.is_none());
+    }
+
+    /// Added from Settings, nothing of this opens.
+    #[test]
+    fn settings_keeps_its_own_way_of_adding() {
+        let mut rt = runtime(true, |_| {});
+        rt.update(|s, tx| s.set_up_added(Added::Playlist, tx));
+        settle(&mut rt);
+        assert!(rt.state.setup.is_none() && rt.presented("welcome").is_none());
+    }
+
+    /// With nothing of one's own, Home and Movies have what is free, and a way to a source; Shows has the way too.
+    #[test]
+    fn something_is_there_with_nothing_added() {
+        let film = crate::model::Card { key: "movie:10378".into(), title: "Big Buck Bunny".into(), ..Default::default() };
+        let one = FreeChannel { key: "live|free|a".into(), name: "A channel".into(), about: "News".into(), ..Default::default() };
+        let free = Free { on: true, channels: vec![one], films: vec![film].into(), ..Default::default() };
+        let mut rt = runtime(true, |s| { s.free = Some(free); s.homes = [Some(Home::default()), Some(Home::default())]; });
+        let look = |rt: &mut Rt, d: Dest| { rt.update(|s, tx| s.select(d, tx)); settle(rt); there(rt, &["free-live|free|a", "free-movie:10378", "home-add-source", "browse-add-source-0", "browse-add-source-1"]) };
+        assert_eq!(look(&mut rt, Dest::Home), [true, true, true, false, false]);
+        assert_eq!(look(&mut rt, Dest::Movies), [false, true, false, true, false]);
+        assert_eq!(look(&mut rt, Dest::Shows), [false, false, false, false, true]);
+        press(&mut rt, "browse-add-source-1");
+        assert_eq!(there(&rt, &["welcome-playlist", "welcome-signin", "welcome-skip", "setup-back"]), [true, false, false, true]);
+        back(&mut rt);
+        assert!(rt.presented("welcome").is_none() && rt.state.dest == Dest::Shows);
+        rt.update(|s, tx| { s.free.as_mut().unwrap().on = false; s.select(Dest::Home, tx); });
+        settle(&mut rt);
+        assert_eq!(there(&rt, &["free-movie:10378", "home-add-source"]), [false, true]);
+    }
+
+    /// Leaving an account takes its PIN, hidden categories and keys out of the app, so the next one isn't given them.
+    #[test]
+    fn an_account_that_was_left_leaves_nothing_in_the_app() {
+        let mut rt = runtime(true, |s| {
+            (s.prefs.pin, s.prefs.hidden, s.prefs.tmdb_key, s.prefs.omdb_key) = ("x".into(), vec!["a".into()], "k".into(), "o".into());
+            s.profiles = vec![Default::default()];
+        });
+        rt.update(|s, _| s.forget_account());
+        let s = &rt.state;
+        assert!(s.prefs.pin.is_empty() && s.prefs.hidden.is_empty() && s.prefs.tmdb_key.is_empty() && s.prefs.omdb_key.is_empty() && s.profiles.is_empty() && s.playlists.is_none());
+    }
+}

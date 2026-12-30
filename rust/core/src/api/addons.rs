@@ -299,6 +299,23 @@ fn list(core: &Core) -> Vec<Addon> {
     core.link.synced(|s| s.settings.get(SETTING).map(read_list).unwrap_or_default())
 }
 
+/// Those, and core's own with the films that are free to watch.
+fn every(core: &Core, show: bool, tmdb: i64) -> Vec<Addon> {
+    let mut all = list(core);
+    if !show && crate::free::film(tmdb).is_some() && core.link.synced(crate::free::on) {
+        all.push(Addon { id: crate::free::ADDON.into(), name: "Free to watch".into(), base: String::new(), query: String::new(), manifest: String::new() });
+    }
+    all
+}
+
+/// The free film's one stream.
+fn free(tmdb: i64) -> Vec<Stream> {
+    crate::free::film(tmdb).into_iter().map(|f| Stream {
+        pick: format!("{}.-.{}", super::sources::rank_quality(f.height), short(&f.url)), url: Some(f.url.clone()), version: f.licence.clone(),
+        file: f.title.clone(), quality: f.height, ..Default::default()
+    }).collect()
+}
+
 /// The largest file to pick without being asked for it.
 pub(super) fn largest(core: &Core, show: bool) -> Option<u64> {
     let gb = core.link.synced(|s| s.settings.get(LARGEST).and_then(Value::as_u64)).filter(|n| *n > 0)?;
@@ -665,13 +682,20 @@ impl Addons {
         !list(core).is_empty()
     }
 
+    /// Whether a title may have something from one, the free films included.
+    pub(super) fn may_have(&self, core: &Core, show: bool, tmdb: i64) -> bool {
+        !every(core, show, tmdb).is_empty()
+    }
+
     /// The streams of a film or an episode. `ask`: also from add-ons whose answer isn't kept, all at once.
     pub(super) fn find(&self, core: &Core, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool) -> Found {
-        self.find_in(list(core), show, tmdb, at, ask, || details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from)))
+        self.find_in(every(core, show, tmdb), show, tmdb, at, ask, || details(core, show, tmdb).and_then(|d| d["imdb"].as_str().map(String::from)))
     }
 
     fn find_in(&self, addons: Vec<Addon>, show: bool, tmdb: i64, at: Option<(i64, i64)>, ask: bool, imdb: impl FnOnce() -> Option<String>) -> Found {
         let mut found = Found { whole: true, ..Default::default() };
+        let (own, addons): (Vec<Addon>, Vec<Addon>) = addons.into_iter().partition(|a| a.id == crate::free::ADDON);
+        found.streams.extend(own.into_iter().map(|a| (a, Arc::new(free(tmdb)))));
         if addons.is_empty() || (show && at.is_none()) {
             return found;
         }
@@ -737,7 +761,7 @@ impl Addons {
         // The address behind the add-on's own may be only for whoever asked, so another device gets the add-on's.
         let here = core.link.in_app();
         let imdb = || details(core, title.show, title.tmdb).and_then(|d| d["imdb"].as_str().map(String::from));
-        self.open(list(core), &title, largest(core, title.show), here, &imdb, &look)
+        self.open(every(core, title.show, title.tmdb), &title, largest(core, title.show), here, &imdb, &look)
     }
 
     /// `look`: how a link is looked at; a test has its own.
