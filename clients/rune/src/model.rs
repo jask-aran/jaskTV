@@ -225,10 +225,16 @@ pub struct PlaylistRow {
     pub channels: Option<usize>, pub films: Option<usize>, pub shows: Option<usize>, pub problem: Option<String>,
 }
 
-/// What there is to watch without any source of one's own.
+/// What there is to watch without any source of one's own. `full`: there is no other, and `discovery` is made of it.
+/// `channels_on`: the channels are in Live TV.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Free { pub on: bool, pub chosen: bool, pub channels_on: bool, pub full: bool, pub channels: Vec<FreeChannel>, pub films: std::sync::Arc<[Card]>, pub discovery: Home }
+
+/// What is on the free channels now, by their keys, and what is live among it, as the banner shows it.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct Free { pub on: bool, pub chosen: bool, pub channels: Vec<FreeChannel>, pub films: std::sync::Arc<[Card]> }
+pub struct FreeNow { pub now: std::collections::HashMap<String, String>, pub event: Option<Card> }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]

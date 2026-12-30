@@ -388,7 +388,8 @@ mod tests {
     fn something_is_there_with_nothing_added() {
         let film = crate::model::Card { key: "movie:10378".into(), title: "Big Buck Bunny".into(), ..Default::default() };
         let one = FreeChannel { key: "live|free|a".into(), name: "A channel".into(), about: "News".into(), ..Default::default() };
-        let free = Free { on: true, channels: vec![one], films: vec![film].into(), ..Default::default() };
+        let shelf = crate::model::Shelf { id: "one".into(), title: "One".into(), style: "posters".into(), items: vec![film.clone()].into() };
+        let free = Free { on: true, full: true, channels: vec![one], films: vec![film].into(), discovery: Home { shelves: vec![shelf], ..Default::default() }, ..Default::default() };
         let mut rt = runtime(true, |s| { s.free = Some(free); s.homes = [Some(Home::default()), Some(Home::default())]; });
         let look = |rt: &mut Rt, d: Dest| { rt.update(|s, tx| s.select(d, tx)); settle(rt); there(rt, &["free-live|free|a", "free-movie:10378", "home-add-source", "browse-add-source-0", "browse-add-source-1"]) };
         assert_eq!(look(&mut rt, Dest::Home), [true, true, true, false, false]);
@@ -398,7 +399,7 @@ mod tests {
         assert_eq!(there(&rt, &["welcome-playlist", "welcome-signin", "welcome-skip", "setup-back"]), [true, false, false, true]);
         back(&mut rt);
         assert!(rt.presented("welcome").is_none() && rt.state.dest == Dest::Shows);
-        rt.update(|s, tx| { s.free.as_mut().unwrap().on = false; s.select(Dest::Home, tx); });
+        rt.update(|s, tx| { s.free = Some(Free::default()); s.select(Dest::Home, tx); });
         settle(&mut rt);
         assert_eq!(there(&rt, &["free-movie:10378", "home-add-source"]), [false, true]);
     }

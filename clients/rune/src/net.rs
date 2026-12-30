@@ -798,7 +798,7 @@ mod pool {
             SEARCH.put(job);
         } else if path.starts_with("/api/search/titles?") {
             TITLES.put(job);
-        } else if path.starts_with("/api/scores/movie/") || path.starts_with("/api/scores/show/") || path.starts_with("/api/card-art/") {
+        } else if path.starts_with("/api/scores/movie/") || path.starts_with("/api/scores/show/") || path.starts_with("/api/card-art/") || path == "/api/free/now" {
             // Visible card ratings must not queue ahead of navigation and playback requests.
             static RATINGS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
             let _ = RATINGS.get_or_init(|| start(2)).lock().unwrap().send(job);
