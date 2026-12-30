@@ -14,6 +14,68 @@ const TOP: &str = "find-subtitles-top";
 
 fn available(s: &State) -> Option<&Status> { s.found_service.status.as_ref().filter(|x| x.available) }
 
+/// One subtitle an add-on offers, as core's `/api/subtitles/addons` describes it. The URL stays in core: `id` is a
+/// token that lives two minutes there.
+#[derive(Clone, serde::Deserialize)]
+struct OfferRow { id: String, language: String, name: String, addon: String }
+
+/// What add-ons offered for the copy playing, and how asking and fetching it went. Kept per copy: a new copy
+/// asks afresh, and nothing is asked before the Subtitles menu is opened.
+#[derive(Default)]
+struct AddonOffers {
+    of: String,
+    asked: bool,
+    asking: bool,
+    offers: Vec<OfferRow>,
+    fetching: Option<String>,
+    trouble: Option<String>,
+    seq: u64,
+}
+
+thread_local! {
+    static ADDON_OFFERS: std::cell::RefCell<AddonOffers> = const {
+        std::cell::RefCell::new(AddonOffers { of: String::new(), asked: false, asking: false, offers: Vec::new(), fetching: None, trouble: None, seq: 0 })
+    };
+}
+
+/// A get that tests intercept, so no request leaves the machine.
+fn ask_get(handle: &rune::AppHandle<State>, path: &str, apply: impl FnOnce(&mut State, Result<serde_json::Value, String>) + Send + 'static) {
+    #[cfg(test)]
+    { let _ = handle; wire::push("GET", path.to_string(), String::new(), Box::new(apply)); }
+    #[cfg(not(test))]
+    net::get(handle, path, move |s: &mut State, r: Result<serde_json::Value, String>, tx: &mut Tx| { apply(s, r); tx.live_only(); });
+}
+
+/// The post that fetches the one chosen. Also intercepted in tests.
+fn ask_post(handle: &rune::AppHandle<State>, path: &str, body: String, apply: impl FnOnce(&mut State, Result<serde_json::Value, String>) + Send + 'static) {
+    #[cfg(test)]
+    { let _ = handle; wire::push("POST", path.to_string(), body, Box::new(apply)); }
+    #[cfg(not(test))]
+    net::post_then(handle, path, body, move |s: &mut State, r, tx: &mut Tx| { apply(s, r); tx.live_only(); });
+}
+
+#[cfg(test)]
+mod wire {
+    use super::*;
+    pub(super) struct Sent {
+        pub method: &'static str,
+        pub path: String,
+        pub body: String,
+        apply: Option<Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>)>>,
+    }
+    impl Sent {
+        pub fn json(&self) -> serde_json::Value { serde_json::from_str(&self.body).expect("a JSON body") }
+        pub fn answer(mut self, s: &mut State, result: Result<serde_json::Value, String>) {
+            if let Some(f) = self.apply.take() { f(s, result); }
+        }
+    }
+    thread_local! { static SENT: std::cell::RefCell<Vec<Sent>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    pub(super) fn push(method: &'static str, path: String, body: String, apply: Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>)>) {
+        SENT.with(|q| q.borrow_mut().push(Sent { method, path, body, apply: Some(apply) }));
+    }
+    pub(super) fn take() -> Vec<Sent> { SENT.with(|q| std::mem::take(&mut *q.borrow_mut())) }
+}
+
 // ---- what they do ---------------------------------------------------------------------------------------------------
 
 /// The words of an answer that is a refusal, with core's short word for why.
@@ -102,6 +164,37 @@ impl State {
             f.have = metas(&v["have"]);
             for row in f.rows.iter_mut().flatten().filter(|r| r.file == meta.file) { row.here = true; }
             if let Some(t) = Track::of(&v["track"]) { s.show_found_subtitles(t); }
+        });
+    }
+
+    /// Fetches the one offer `id` chose and puts it on if core turns it into a track. A refusal leaves whatever
+    /// track was on alone and says why inline.
+    fn get_addon_offer(&mut self, of: &str, id: &str) {
+        let seq = ADDON_OFFERS.with(|a| {
+            let mut a = a.borrow_mut();
+            if a.of != of || a.fetching.is_some() { return None; }
+            a.fetching = Some(id.to_string());
+            a.trouble = None;
+            a.seq = a.seq.wrapping_add(1);
+            Some(a.seq)
+        });
+        let Some(seq) = seq else { return };
+        let (path_of, body) = (of.to_string(), serde_json::json!({ "k": of, "offer": id }).to_string());
+        ask_post(&self.handle, "/api/subtitles/addons/get", body, move |s: &mut State, r: Result<serde_json::Value, String>| {
+            let trouble = refusal(&r);
+            let v = r.unwrap_or_default();
+            let track = if trouble.is_none() { Track::of(&v["track"]) } else { None };
+            ADDON_OFFERS.with(|a| {
+                let mut a = a.borrow_mut();
+                if a.seq != seq || a.of != path_of { return; }
+                a.fetching = None;
+                a.trouble = match (trouble, track.is_some()) {
+                    (Some((_, words)), _) => Some(words),
+                    (None, true) => None,
+                    (None, false) => Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or("That subtitle couldn’t be fetched. Try again.").to_string()),
+                };
+            });
+            if let Some(t) = track { s.show_found_subtitles(t); }
         });
     }
 
@@ -217,8 +310,60 @@ pub(super) fn rows(s: &State, p: &Play) -> Vec<El> {
         out.push(line("find-subtitles".into(), false, "Find more subtitles", &[]).on_press(|s: &mut State, tx: &mut Tx| open_panel(s, tx))
             .child(label("›", if on_tv() { 14.0 } else { 16.0 }, 600.0, white(0.7))));
     }
+    // Add-on subtitles: asked when this menu is opened, never before; nothing shown when none offered one.
+    if let Some(section) = addon_rows(s, p) { out.extend(section); }
     out
 }
+
+/// Asks the installed add-ons' manifests what subtitles they have for the copy `of`. Only called when the
+/// Subtitles menu is opened; the answer is kept per copy until another is played.
+fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
+    let seq = ADDON_OFFERS.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.of != of { *a = AddonOffers { of: of.to_string(), ..Default::default() }; }
+        if a.asked || a.asking { return None; }
+        a.asking = true;
+        a.seq = a.seq.wrapping_add(1);
+        Some(a.seq)
+    });
+    let Some(seq) = seq else { return };
+    let (path_of, path) = (of.to_string(), format!("/api/subtitles/addons?k={}", crate::enc(of)));
+    ask_get(handle, &path, move |_s: &mut State, r: Result<serde_json::Value, String>| {
+        let offers = r.ok().filter(|v| v.get("error").is_none())
+            .and_then(|v| serde_json::from_value::<Vec<OfferRow>>(v["offers"].clone()).ok());
+        ADDON_OFFERS.with(|a| {
+            let mut a = a.borrow_mut();
+            if a.seq != seq || a.of != path_of { return; }
+            a.asking = false;
+            a.asked = true;
+            a.offers = offers.unwrap_or_default();
+        });
+    });
+}
+
+fn addon_rows(s: &State, p: &Play) -> Option<Vec<El>> {
+    let of = p.found.of.clone();
+    ask_addon_offers(&s.handle, &of);
+    let (offers, fetching, trouble) = ADDON_OFFERS.with(|a| { let a = a.borrow(); (a.offers.clone(), a.fetching.clone(), a.trouble.clone()) });
+    if offers.is_empty() && fetching.is_none() && trouble.is_none() { return None; }
+    let mut out = vec![label("Add-on subtitles", lines_size(), 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).pt(8.0).pb(2.0)];
+    for o in &offers {
+        let id = o.id.clone();
+        let on = p.found.on.as_ref().is_some_and(|t| t.meta.file == 0 && t.meta.name == o.name && t.meta.language == o.language);
+        let under = [o.addon.clone(), found_subs::language(&o.language)];
+        let shown = if o.name.is_empty() { found_subs::language(&o.language) } else { o.name.clone() };
+        out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press(move |s: &mut State| s.get_addon_offer(&of, &id)));
+    }
+    if fetching.is_some() {
+        out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label("Fetching…", lines_size(), 500.0, white(0.8))));
+    }
+    if let Some(words) = trouble {
+        out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label(words, lines_size(), 500.0, c(0xFF9A8A)).wrap()));
+    }
+    Some(out)
+}
+
+fn lines_size() -> f32 { if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 } }
 
 /// The credit OpenSubtitles asks for where its subtitles are looked for. A TV has no browser to follow it in.
 fn credit() -> El {

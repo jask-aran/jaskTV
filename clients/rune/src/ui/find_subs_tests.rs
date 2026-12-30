@@ -163,3 +163,76 @@ fn settings_have_the_switch_and_the_login() {
     frames(rt, 10);
     assert!(says(rt, "sam · 18 downloads left today") && has(rt, "subtitles-sign-out") && !has(rt, "opensubtitles-password"));
 }
+
+fn addon_view(s: &State, _: &mut rune::Cx<State>) -> rune::El {
+    match s.play.as_ref() { Some(p) => rune::col().w_full().children(super::rows(s, p)), None => rune::el() }
+}
+
+/// A film ready to play, with its Subtitles menu not opened yet.
+fn addon_state() -> State {
+    let size = (900.0, 700.0);
+    let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+    let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+    let item = crate::Playing { media_key: "movie|x|1".into(), title: "Pilot".into(), tmdb: Some(5), ..Default::default() };
+    s.play(item, vec![]);
+    let p = s.play.as_mut().unwrap();
+    p.found = Found { of: p.item.media_key.clone(), ..Default::default() };
+    s
+}
+
+fn click(rt: &mut Rt, key: &str) {
+    let [x, y, w, h] = rt.presented(key).unwrap_or_else(|| panic!("positioned {key}")).0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0); rt.frame(1.0 / 60.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0); rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn add_on_subtitles_are_asked_for_only_when_the_menu_opens_and_hidden_when_none_offered() {
+    super::wire::take();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    assert!(super::wire::take().is_empty(), "nothing is asked before the Subtitles menu is opened");
+    frames(&mut rt, 2);
+    let reqs = super::wire::take();
+    assert_eq!(reqs.len(), 1);
+    let req = reqs.into_iter().next().unwrap();
+    assert_eq!((req.method, req.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    assert!(!says(&rt, "Add-on subtitles"), "nothing to show while asking");
+    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [], "silent": [] })));
+    frames(&mut rt, 2);
+    assert!(!says(&rt, "Add-on subtitles"), "hidden when no add-on offered anything");
+    assert!(super::wire::take().is_empty(), "asked once, not on every frame");
+}
+
+#[test]
+fn a_failed_add_on_fetch_keeps_the_track_that_was_on_and_a_good_one_replaces_it() {
+    super::wire::take();
+    let mut s = addon_state();
+    let on = Arc::new(track(7, "From outside"));
+    s.play.as_mut().unwrap().found.on = Some(on);
+    let mut rt = rune::Runtime::new(s, addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [{ "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" }], "silent": [] })));
+    frames(&mut rt, 2);
+    assert!(says(&rt, "Add-on subtitles") && says(&rt, "Subs") && says(&rt, "Pilot.en.srt"));
+    click(&mut rt, "addon-offer-o1");
+    let req = super::wire::take().into_iter().next().expect("the chosen one fetched");
+    assert_eq!((req.method, req.path.as_str()), ("POST", "/api/subtitles/addons/get"));
+    assert_eq!(req.json(), serde_json::json!({ "k": "movie|x|1", "offer": "o1" }));
+    frames(&mut rt, 2);
+    assert!(says(&rt, "Fetching…"));
+    req.answer(&mut rt.state, Ok(serde_json::json!({ "error": "Subtitle file couldn’t be read." })));
+    frames(&mut rt, 2);
+    assert!(says(&rt, "Subtitle file couldn’t be read.") && !says(&rt, "Fetching…"));
+    let kept = rt.state.play.as_ref().unwrap().found.on.clone().expect("the track that was on stays on");
+    assert_eq!(kept.meta.file, 7, "a failed fetch leaves the current track alone");
+    click(&mut rt, "addon-offer-o1");
+    let req = super::wire::take().into_iter().next().expect("fetched again");
+    assert_eq!(req.json(), serde_json::json!({ "k": "movie|x|1", "offer": "o1" }));
+    let good = serde_json::json!({ "track": { "meta": { "file": 0, "language": "en", "name": "Pilot.en.srt" }, "cues": [[0.0, 2000.0, "0,0,Default,,0,0,0,,Hello"]] } });
+    req.answer(&mut rt.state, Ok(good));
+    frames(&mut rt, 2);
+    let now = rt.state.play.as_ref().unwrap().found.on.clone().expect("the fetched track is on");
+    assert_eq!((now.meta.file, now.meta.name.as_str()), (0, "Pilot.en.srt"));
+    assert!(!says(&rt, "Subtitle file couldn’t be read."));
+}

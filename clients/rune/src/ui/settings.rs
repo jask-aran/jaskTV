@@ -307,7 +307,8 @@ fn devices(s: &State) -> Option<El> {
 // ---- Playlists & services ----------------------------------------------------------------------------------------
 
 fn sources(s: &State) -> Vec<El> {
-    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)), section("Movie and show details", keys(s))]
+    vec![section("Playlists", playlists(s)), section("Jellyfin", jellyfin(s)), section("Stremio add-ons", addons(s)),
+        section("Debrid", super::addons::debrid(s)), section("Movie and show details", keys(s)), section("Bring things over", super::addons::bring_over(s))]
 }
 
 fn playlists(s: &State) -> Vec<El> {
@@ -390,6 +391,7 @@ fn addons(s: &State) -> Vec<El> {
                 s.addon_action("add", serde_json::json!({ "address": address }));
             })))));
     }
+    rows.extend(super::addons::catalog_rows(s));
     if let Some(note) = &s.addon_note { rows.push(inset(small(note.clone()))); }
     rows
 }
