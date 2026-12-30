@@ -6288,8 +6288,9 @@ impl State {
         let keyboard_route = ui::tv_layout() || tx.focus_visible();
         let text_focused = tx.text_focused();
         // Desktop search stays mounted in the header; leaving it focused behind a title page trapped
-        // every arrow. Route changes drop text focus before the new page mounts.
-        if text_focused { tx.blur(); }
+        // every arrow. Route changes drop text focus before the new page mounts. A pressed card is left by the
+        // focus too: it goes with its page, and Rune would hand its focus on to the search field.
+        if text_focused || !keyboard_route { tx.blur(); }
         self.tv_context = None;
         self.tv_focus_ctx = None;
         self.cancel_tv_holds();

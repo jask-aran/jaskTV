@@ -238,7 +238,7 @@ pub struct FreeNow { pub now: std::collections::HashMap<String, String>, pub eve
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
-pub struct FreeChannel { pub key: String, pub name: String, pub about: String, pub logo: String, pub country: String, pub language: String, pub owner: String }
+pub struct FreeChannel { pub key: String, pub name: String, pub about: String, pub what: String, pub logo: String, pub country: String, pub language: String, pub owner: String }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]

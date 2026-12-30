@@ -313,8 +313,8 @@ fn every(core: &Core, show: bool, tmdb: i64) -> Vec<Addon> {
 /// The free film's one stream.
 fn free(tmdb: i64) -> Vec<Stream> {
     crate::free::film(tmdb).into_iter().map(|f| Stream {
-        pick: format!("{}.-.{}", super::sources::rank_quality(f.height), short(&f.url)), url: Some(f.url.clone()), version: f.licence.clone(),
-        file: f.title.clone(), quality: f.height, ..Default::default()
+        pick: format!("{}.-.{}", super::sources::rank_quality(crate::free::sharpness(f.height)), short(&f.url)), url: Some(f.url.clone()), version: f.licence.clone(),
+        file: f.title.clone(), quality: crate::free::sharpness(f.height), ..Default::default()
     }).collect()
 }
 

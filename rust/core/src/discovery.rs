@@ -68,6 +68,8 @@ mod tests {
         for id in &read.featured {
             let film = films().iter().find(|f| f.id == *id).unwrap_or_else(|| panic!("featured: {id}"));
             assert!(film.backdrop.starts_with("https://") || film.backdrop.starts_with('/'), "{id} has no picture for the banner");
+            // NASA's stills are at most 800 wide, and across a whole screen they show it.
+            assert!(film.poster != film.backdrop, "{id} has a still only, too small for the banner");
         }
     }
 

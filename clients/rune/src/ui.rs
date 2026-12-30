@@ -1201,8 +1201,11 @@ fn card_picture(b: El, image: Option<rune::Image>, filling: Option<crate::Fillin
 
 pub(crate) fn card_image(card: &Card, wide: bool) -> Option<String> {
     if wide { card.backdrop.as_ref().or(card.poster.as_ref()).map(|src| net::wide(src)) }
-    else { card.poster.as_ref().map(|src| net::poster(src)) }
+    else { card.poster.as_ref().map(|src| net::poster(src)).or_else(|| card.backdrop.as_ref().map(|src| net::wide(src))) }
 }
+
+/// A film without a poster has the middle of its wide picture for one, with its name on it as a poster has.
+fn poster_from_still(card: &Card) -> bool { card.poster.is_none() && card.backdrop.is_some() }
 
 /// The one construction for a card rendition's visible-owner/fallback base:
 /// the shelf (element) key, the card's stable `card.key`, and the rendition
@@ -2980,8 +2983,10 @@ fn search_field(s: &State, wide: f32) -> El {
         .grow(1.0)
         .shrink()
         .on_edit(|s: &mut State| &mut s.query)
-        // Going past it with Tab isn't asking for it.
-        .on_focus_change(|s: &mut State, on, tx: &mut Tx| { s.search_focus = on; if on && !tx.focus_visible() { s.begin_search(); } s.sync_desktop_header(); });
+        // Asked for by a press, or by typing (`poll`), never by the focus alone: when what was pressed leaves with its page,
+        // Rune hands the focus to the next thing in the order, which can be this field.
+        .on_any_press(|s: &mut State, button, p, _: &mut Tx| if button == rune::PointerButton::Primary && p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h { s.begin_search(); })
+        .on_focus_change(|s: &mut State, on, _: &mut Tx| { s.search_focus = on; s.sync_desktop_header(); });
     let r = row()
         .w_full()
         .h(SEARCH_H)
@@ -3429,7 +3434,12 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                 .child(label(facts, if tv { tv_metrics::CONTINUE_FACTS } else { 12.0 }, 500.0, c(0xE2E2E2)).truncate()));
         }
         CardKind::Discover(..) => {}
-        CardKind::Poster | CardKind::PosterBare => {}
+        CardKind::Poster | CardKind::PosterBare => if poster_from_still(card) {
+            let size = if width < 125.0 { 13.0 } else { 15.0 };
+            art = art.child(el().pin(Some(0.0), Some(height * 0.3), Some(0.0), Some(0.0)).gradient(black(0.0), black(0.88)))
+                .child(el().pin(Some(10.0), None, Some(10.0), Some(12.0))
+                    .child(label(card.title.clone(), size, 700.0, Color::WHITE).font(TextStyle::new(size, 700.0).lh(size * 1.2)).wrap().max_lines(5)));
+        },
     }
     // TV focus on a card is an explicit inner ring on the art itself (Compose's poster ring):
     // a flush white band on this border overlay plus a dark line just inside it, over the
@@ -3547,7 +3557,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
         let year = card.year.map(|y| y.to_string()).unwrap_or_default();
         let (detail, status) = opts.caption.clone().unwrap_or_else(|| (year.clone(), String::new()));
         // A wide picture has its name in it.
-        if landscape && !desktop_layout() || titles_under(s) || (!wide && card.poster.is_none()) {
+        if landscape && !desktop_layout() || titles_under(s) || (!wide && card.poster.is_none() && card.backdrop.is_none()) {
             let title_size = if tv { if width < 125.0 { 11.0 } else { tv_metrics::CARD_TITLE } } else if width < 125.0 { 13.0 } else { 14.0 };
             details = details.child(label(card.title.clone(), title_size, 650.0, c(INK))
                 .font(TextStyle::new(title_size, 650.0).lh(title_size * 1.35))
@@ -4504,22 +4514,26 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     // No separate "On your server" scope page: Library already is that catalogue (same owned
     // grid, type chips, filters and downloads), so Movies/Shows are personal shelves + Discovery.
     let mut page = col().w_full().pt(page_header() + 8.0).gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 });
-    let mut your_content = col().key("your-content").w_full().gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 }).pt(if compact() { 14.0 } else if on_tv() { tv_metrics::SECTION_TOP_PAD } else { 28.0 })
-        .child(browse_section_title(if i == 1 { "Your Shows" } else { "Your Movies" }, Some("Your watchlist, viewing activity and media library.")));
+    let mut your_content = col().key("your-content").w_full().gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 }).pt(if compact() { 14.0 } else if on_tv() { tv_metrics::SECTION_TOP_PAD } else { 28.0 });
+    // Its heading only over something: what is theirs here, or how to get something.
+    let bare = s.homes[i].as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty() && h.featured.is_empty());
+    let to_add = bare && (discovery::full(s) || s.playlists.as_ref().is_some_and(|p| p.is_empty()));
+    let theirs = to_add || personal_shelf_target(s, Some(i == 1), false).is_some()
+        || s.homes[i].as_ref().is_some_and(|h| h.shelves.iter().any(|x| x.id == "server-recent" && !x.items.is_empty()));
+    if theirs { your_content = your_content.child(browse_section_title(if i == 1 { "Your Shows" } else { "Your Movies" }, Some("Your watchlist, viewing activity and media library.")).key("yours")); }
     // Where the Your Content end cards jump: this home's Discovery hero, else the first
     // Discovery shelf's entry card (its remembered rotating active card when the rail
     // rotates); None while the catalogue is still loading or has neither.
     let discovery_target = discovery_end_target(s, i);
     your_content = personal_sections(s, Some(i == 1), your_content, w, discovery_target.as_deref());
-    let mut discovery_content = col().w_full().gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 }).pt(if compact() { 64.0 } else if on_tv() { tv_metrics::DISCOVERY_TOP_PAD } else { 96.0 })
+    let mut discovery_content = col().w_full().gap(if on_tv() { tv_metrics::GAP_SECTION } else { 12.0 }).pt(if !theirs { 0.0 } else if compact() { 64.0 } else if on_tv() { tv_metrics::DISCOVERY_TOP_PAD } else { 96.0 })
         .child(browse_section_title("Discovery", Some("Explore featured titles, trending picks and more to watch.")));
     let mut discovery_shelves = col().w_full().gap(12.0).pb(48.0);
     let Some(home) = &s.homes[i] else {
         return page.child(your_content).child(discovery_section(s, discovery_content.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label("Loading your catalogue…", 15.0, 500.0, c(DIM)).wrap())), w));
     };
     // Nothing to browse here yet: how to get something, and what is free.
-    let bare = home.shelves.is_empty() && home.all.is_empty() && home.featured.is_empty();
-    if bare && (discovery::full(s) || s.playlists.as_ref().is_some_and(|p| p.is_empty())) {
+    if to_add {
         your_content = your_content.child(free::add_source(s, i));
         let found = (i == 0).then(|| discovery::section(s, w, h, false)).flatten();
         return page.child(your_content).children(found.map(|d| col().w_full().gap(12.0).pt(if on_tv() { tv_metrics::GAP_SECTION } else { 28.0 }).pb(48.0).child(browse_section_title("Discovery", None)).child(d)));
@@ -4791,6 +4805,9 @@ fn phone_hero_shade(y: f32) -> f32 {
     1.0 - (1.0 - top) * (1.0 - title) * (1.0 - foot)
 }
 
+/// How far in from the hero's side its arrow is.
+const HERO_ARROW_IN: f32 = 12.0;
+
 fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // Grows with the window (the art is 16:9 and full width, so a fixed cap left a thin band at full screen). A phone's
     // is a little taller than wide, the art filling it from its middle.
@@ -4866,7 +4883,8 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     // as one coherent target; Details and the prev/next arrows stay as their own stops inside it,
     // and the dots stay pointer-only. No scroll pinning: Rune's minimal focus reveal moves the
     // page only when the landed stop is outside the visible safe region.
-    let hero_inset = if on_tv() && !compact() { tv_metrics::PAGE_CONTENT_INSET } else { 44.0 };
+    // A TV's arrow is as far in as the words would be, and they reach up to it: they start beside it.
+    let hero_inset = if !on_tv() || compact() { 44.0 } else if home.featured.len() > 1 { HERO_ARROW_IN + tv_metrics::HERO_ARROW + 10.0 } else { tv_metrics::PAGE_CONTENT_INSET };
     let hero_key = format!("hero-{i}");
     // Left/Right inside the hero is deterministic order, not Rune spatial focus (which skips a
     // focused container's own descendants and jumps to a shelf below): the root's on_key also
@@ -4969,7 +4987,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         let size = if compact() { 30.0 } else if on_tv() { tv_metrics::HERO_ARROW } else { 42.0 };
         for (previous, symbol, hint) in [(true, &icons::CHEVRON_LEFT, "Previous featured title"), (false, &icons::CHEVRON_RIGHT, "Next featured title")] {
             hero = hero.child(glass_circle_in_page(symbol, hint, size).key(if previous { "hero-prev" } else { "hero-next" })
-                .pin(if previous { Some(page_start() + 12.0) } else { None }, Some((height - size) / 2.0), if previous { None } else { Some(12.0) }, None)
+                .pin(if previous { Some(page_start() + HERO_ARROW_IN) } else { None }, Some((height - size) / 2.0), if previous { None } else { Some(HERO_ARROW_IN) }, None)
                 .focusable(true).press_on_return().tv().on_press(move |s: &mut State, tx: &mut Tx| {
                     let current = s.hero[i] % count;
                     s.hero[i] = if previous { (current + count - 1) % count } else { (current + 1) % count };
@@ -4981,6 +4999,16 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
     hero
 }
 
+/// How large a title without a logo is set, and on how many lines, so that a long one is read whole.
+fn title_size(name: &str, max_w: f32) -> (f32, usize) {
+    // Rune measures text as it draws it, so this goes by a wide letter's width. Words don't fill their lines.
+    let letters = |size: f32| max_w / (size * 0.6);
+    let word = name.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0) as f32;
+    let all = name.chars().count() as f32;
+    [(44.0, 2), (36.0, 2), (30.0, 3), (24.0, 3)].into_iter()
+        .find(|(size, lines)| word <= letters(*size) && all <= letters(*size) * (*lines as f32 - 0.4)).unwrap_or((20.0, 4))
+}
+
 /// The title's logo art (left-aligned, at its own shape), or its name until the logo loads.
 /// The logo's visibility is reported to the image cache under a URL-derived owner (the
 /// eager `get` stays, so a logo slot lost before ownership registered re-asks at build).
@@ -4988,7 +5016,8 @@ fn title_art(s: &State, logo: Option<&str>, name: &str, max_w: f32, max_h: f32) 
     let url = logo.filter(|l| !l.is_empty()).map(|l| net::image(l, "w500"));
     let owner = url.as_ref().map(|u| format!("title-logo|{u}"));
     if let (Some(owner), Some(url)) = (owner.as_ref(), url.as_ref()) { s.images.note_present(owner, url); }
-    let mut base = label(name.to_string(), 44.0, 800.0, Color::WHITE).wrap().max_lines(2).max_w(max_w);
+    let (size, lines) = title_size(name, max_w);
+    let mut base = label(name.to_string(), size, 800.0, Color::WHITE).font(TextStyle::new(size, 800.0).lh(size * 1.15)).wrap().max_lines(lines).max_w(max_w);
     if let Some(img) = url.as_ref().and_then(|u| s.images.get(&s.handle, u)) {
         if let Some([iw, ih]) = img.size() {
             let ratio = iw as f32 / ih.max(1) as f32;
@@ -5175,7 +5204,8 @@ fn home_dest_page(s: &State, w: f32, h: f32) -> El {
         // With no source there is nothing to browse either.
         let bare = full || s.playlists.as_ref().is_some_and(|p| p.is_empty()) && s.homes.iter().all(|h| h.as_ref().is_some_and(|h| h.shelves.is_empty() && h.all.is_empty()));
         let note = if s.library.is_none() { "Loading your viewing activity…" } else if bare { "Nothing to watch yet." } else { "Nothing to watch yet. Browse Movies or Shows to get started." };
-        if !full { page = page.child(label(note, 15.0, 400.0, c(DIM)).wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset())); }
+        let free = s.free.as_ref().is_some_and(|f| f.on && !f.films.is_empty());
+        if !full && !(free && s.library.is_some()) { page = page.child(label(note, 15.0, 400.0, c(DIM)).key("nothing-yet").wrap().max_w((w - page_start() - content_inset() - right_pad()).max(120.0)).pl(page_start() + content_inset())); }
         // Someone who left the welcome page without logging in finds the way back here.
         if s.library.is_some() && s.account.is_some() && !s.in_account() {
             discovery::stops(s, "home-sign-in", &["home-sign-in"]);
@@ -5494,7 +5524,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
                     }
                 });
         }
-        body = body.child(about(d, anime::of(s, card)));
+        body = body.children(about(d, anime::of(s, card)));
     }
     body
 }
@@ -8355,7 +8385,8 @@ fn ref_card(s: &State, r: &TitleRef, key: String, rotating: bool) -> El {
     slot.child(card)
 }
 
-fn about(d: &Details, anime: Option<&anime::Anime>) -> El {
+/// What else there is to know of a title, if anything.
+fn about(d: &Details, anime: Option<&anime::Anime>) -> Option<El> {
     let mut rows: Vec<(String, String)> = Vec::new();
     for p in &d.crew { rows.push((p.role.clone().unwrap_or_default(), p.name.clone())); }
     if !d.genres.is_empty() { rows.push(("Genres".into(), d.genres.join(", "))); }
@@ -8364,6 +8395,7 @@ fn about(d: &Details, anime: Option<&anime::Anime>) -> El {
     rows.extend(anime.map(anime::facts).unwrap_or_default());
     if !d.networks.is_empty() { rows.push(("Networks".into(), d.networks.join(", "))); }
     if let (Some(s), Some(v)) = (d.tmdb_score, d.votes) { rows.push(("TMDB".into(), format!("{s:.1} from {v} votes"))); }
+    if rows.is_empty() && d.review.is_none() { return None; }
     // A focus stop of its own, so a TV remote scrolls down to read it; the
     // inner TV ring sits in this column's own padding, so resting focus shows
     // without an outside ring clipping at the page edges. Desktop gets the
@@ -8378,7 +8410,7 @@ fn about(d: &Details, anime: Option<&anime::Anime>) -> El {
             .child(label(format!("{}{}", r.author, r.rating.map(|x| format!("  ·  ★ {x:.0}/10")).unwrap_or_default()), if on_tv() { tv_metrics::CONTROL_LABEL_SM } else { 13.0 }, 600.0, c(INK)))
             .child(label(r.text.chars().take(900).collect::<String>(), if on_tv() { tv_metrics::CONTROL_LABEL_SM } else { 13.0 }, 400.0, white(0.78)).wrap().max_lines(8)));
     }
-    col_
+    Some(col_)
 }
 
 // ---- the player --------------------------------------------------------------------------------------------------

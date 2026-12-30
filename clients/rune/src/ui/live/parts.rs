@@ -199,6 +199,9 @@ pub(crate) fn image(s: &State, src: Option<&str>, w: f32, h: f32) -> El {
     }
 }
 
+/// Whether `image` has the picture to draw yet, which is asked for here if not. One that is refused never has.
+pub(crate) fn there(s: &State, src: &str, w: f32, h: f32) -> bool { !src.is_empty() && s.images.get(&s.handle, &fitted(net::image(src, "w300"), w.max(h))).is_some() }
+
 /// How a logo shows on this app's dark pages.
 #[derive(Clone)]
 pub(super) enum LogoLook {

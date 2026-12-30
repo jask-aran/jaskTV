@@ -25,7 +25,7 @@ pub(crate) use found::{found_channel, found_game, found_width, FoundChannel, Fou
 // By name: the library has a Card too, and two globs with one name are neither.
 use feed::Card;
 use parts::*;
-pub(crate) use parts::{image as picture, header_tabs, read_logo, tabs, LOGO_EDGE};
+pub(crate) use parts::{image as picture, there as pictured, header_tabs, read_logo, tabs, LOGO_EDGE};
 pub(crate) use player::{moving_on, on_now_open, opening, player_strip, recorded, from_start, changes, player_title, ways_out};
 pub(crate) use streams::Offer;
 pub(super) use streams::sheet;

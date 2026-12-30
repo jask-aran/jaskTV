@@ -196,6 +196,79 @@ mod tests {
         assert!(rt.state.tv_focus_ctx.is_none());
     }
 
+    fn press(rt: &mut Rt, key: &str) {
+        let r = rt.presented(key).unwrap_or_else(|| panic!("{key} isn't shown")).0;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] * 0.4);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    /// A pressed card opens its page and nothing else: the focus it leaves behind isn't the search's. The search field
+    /// opens the search when it is what was pressed.
+    #[test]
+    fn a_pressed_card_opens_its_page_and_not_the_search() {
+        if on_tv() { return; }
+        for (key, opens) in [("hero-2", "movie:1"), ("free-movie:3", "movie:3")] {
+            for on in [Dest::Home, Dest::Movies] {
+                // A short banner, so that the first row is on the screen under it.
+                let mut rt = runtime(|s| { let mut f = all(); if key != "hero-2" { f.discovery.featured.clear(); } s.take_free(f); });
+                rt.update(|s, tx| s.select(on, tx));
+                settle(&mut rt);
+                press(&mut rt, key);
+                assert_eq!(rt.state.open.iter().map(|o| o.card.key.as_str()).collect::<Vec<_>>(), [opens], "{on:?} {key}");
+                assert!(rt.state.search_closed() && !rt.state.search_focus, "{on:?} {key}: the search came up over it");
+                rt.update(|s, tx| s.back(tx));
+                settle(&mut rt);
+                assert!(rt.state.open.is_empty() && rt.state.search_closed(), "{on:?} {key}: back again");
+            }
+        }
+        if !desktop_layout() { return; }
+        let mut rt = runtime(|s| s.take_free(all()));
+        press(&mut rt, "search");
+        assert!(rt.state.search_open && rt.state.search_focus);
+    }
+
+    /// A long name in the banner is set smaller and whole, and a title page with nothing more to say has no About.
+    #[test]
+    fn a_long_title_is_read_whole() {
+        let (short, long) = (title_size("Sintel", 600.0), title_size("The Flight of Apollo 11: Eagle Has Landed and Comes Home", 320.0));
+        assert_eq!(short, (44.0, 2));
+        assert!(long.0 < 36.0 && long.1 > 2, "{long:?}");
+        assert!(about(&crate::model::Details::default(), None).is_none());
+        assert!(about(&crate::model::Details { genres: vec!["Drama".into()], ..Default::default() }, None).is_some());
+    }
+
+    /// Beside a source: nothing says that there is nothing to watch over what there is, and nothing is headed "Your
+    /// Movies" with none of them.
+    #[test]
+    fn no_heading_stands_over_nothing() {
+        let said = |rt: &Rt, key: &str| rt.presented(key).is_some();
+        let one = || Free { on: true, films: vec![film(1)].into(), ..Default::default() };
+        let mut rt = runtime(|s| {
+            s.playlists = Some(vec![PlaylistRow { uid: "u".into(), enabled: true, ..Default::default() }]);
+            let home = Home { shelves: vec![Shelf { id: "popular".into(), title: "Popular".into(), style: "posters".into(), items: vec![film(4)].into() }], ..Default::default() };
+            s.homes = [Some(home.clone()), Some(home)];
+            s.take_free(one());
+        });
+        assert!(said(&rt, "free-movie:1") && !said(&rt, "nothing-yet"));
+        rt.update(|s, _| s.take_free(Free::default()));
+        settle(&mut rt);
+        assert!(said(&rt, "nothing-yet"));
+        for dest in [Dest::Movies, Dest::Shows] {
+            rt.update(|s, tx| s.select(dest, tx));
+            settle(&mut rt);
+            assert!(said(&rt, "popular-0") && !said(&rt, "yours"), "{dest:?}");
+            rt.update(|s, _| s.library = Some(crate::Library { watchlist: vec![Card { show: dest == Dest::Shows, ..film(9) }], ..Default::default() }));
+            settle(&mut rt);
+            assert!(said(&rt, "yours"), "{dest:?}, with one saved");
+            rt.update(|s, _| s.library = Some(Default::default()));
+        }
+    }
+
     /// The remote's rows are the page's, top to bottom, so that it reaches each of them.
     #[test]
     fn a_remote_reaches_every_row() {

@@ -8,7 +8,7 @@
 //! Discovery (discovery.rs) and the only channels; beside a source of one's own they are one row of films on Home, and the
 //! channels are in Live TV only if they were asked for ([`CHANNELS`]).
 //!
-//!  - GET  /api/free: `{on, chosen, channelsOn, full, films: [card], channels: [{key, name, about, logo, country, language}],
+//!  - GET  /api/free: `{on, chosen, channelsOn, full, films: [card], channels: [{key, name, about, what, logo, country, language}],
 //!    discovery: {featured, shelves}}`. `full`: nothing else is here, and `discovery` is there only then. Asks nobody.
 //!  - GET  /api/free/now: `{now: {channel's key: what is on}, event: card or null}`, for the channels with a guide. May wait
 //!    for the channel's owner.
@@ -44,6 +44,8 @@ pub struct Channel {
     /// What it's filed under in the guide.
     pub group: String,
     pub about: String,
+    /// The same in the few words that fit its card.
+    pub what: String,
     pub owner: String,
     /// The owner's words that allow it, where they are and when they were read.
     pub words: String,
@@ -267,16 +269,25 @@ fn picture(path: &str, size: &str) -> Value {
     if path.starts_with('/') { json!(format!("https://image.tmdb.org/t/p/{size}{path}")) } else if path.is_empty() { Value::Null } else { json!(path) }
 }
 
+/// A film's own poster: NASA's have none, only the still that is their wide picture.
+fn poster(f: &Film, size: &str) -> Value { if f.poster == f.backdrop { Value::Null } else { picture(&f.poster, size) } }
+
+/// How sharp the apps say a film is, as they count it: 300 for 1080 lines, 200 for 720, 100 under that. A film wider
+/// than a screen has fewer lines at the same sharpness.
+pub fn sharpness(height: i32) -> i32 {
+    match height { h if h >= 1600 => 400, h if h >= 800 => 300, h if h >= 720 => 200, _ => 100 }
+}
+
 pub fn card(f: &Film) -> Value {
     json!({ "key": format!("movie:{}", f.tmdb), "title": f.title, "year": f.year, "tmdb": f.tmdb, "show": false, "overview": f.about,
-        "poster": picture(&f.poster, "w342"), "backdrop": picture(&f.backdrop, "w1280"), "quality": f.height, "genres": [], "originalLanguage": null, "nsfw": false, "owned": false })
+        "poster": poster(f, "w342"), "backdrop": picture(&f.backdrop, "w1280"), "quality": Some(sharpness(f.height)).filter(|q| *q >= 200).unwrap_or(0), "genres": [], "originalLanguage": null, "nsfw": false, "owned": false })
 }
 
 /// What a title page has of a film when nobody else can be asked about it.
 pub fn details(tmdb: i64) -> Option<Value> {
     let f = film(tmdb)?;
     Some(json!({ "tmdb": tmdb, "movie": true, "title": f.title, "year": f.year, "overview": f.about, "runtime": (f.seconds + 30) / 60,
-        "poster": picture(&f.poster, "w500"), "backdrop": picture(&f.backdrop, "w1280"), "genres": [], "cast": [], "crew": [], "recommendations": [], "collection": [] }))
+        "poster": poster(f, "w500"), "backdrop": picture(&f.backdrop, "w1280"), "genres": [], "cast": [], "crew": [], "recommendations": [], "collection": [] }))
 }
 
 /// The films shown whose title has every word asked for.
@@ -290,7 +301,7 @@ pub fn found(s: &Synced, q: &str) -> Vec<Value> {
 pub fn answer(s: &Synced, others: bool) -> Value {
     let (shown, live) = (on(s), channels_on(s));
     let full = shown && alone(s) && !others;
-    let channels: Vec<Value> = channels().iter().filter(|_| live).map(|c| json!({ "key": format!("live|{UID}|{}", c.id), "name": c.name, "about": c.about,
+    let channels: Vec<Value> = channels().iter().filter(|_| live).map(|c| json!({ "key": format!("live|{UID}|{}", c.id), "name": c.name, "about": c.about, "what": c.what,
         "logo": c.logo, "country": c.country, "language": c.language, "owner": c.owner })).collect();
     let films: Vec<Value> = films().iter().filter(|_| shown).map(card).collect();
     let discovery = if full { crate::discovery::free() } else { json!({}) };
@@ -310,7 +321,8 @@ mod tests {
         };
         assert_eq!(serde_json::from_str::<Vec<Channel>>(include_str!("free/channels.json")).map(|c| c.len()).map_err(|e| e.to_string()), Ok(channels().len()));
         assert_eq!(serde_json::from_str::<Vec<Film>>(include_str!("free/films.json")).map(|c| c.len()).map_err(|e| e.to_string()), Ok(films().len()));
-        for c in channels() { said(&c.id, &c.words, &c.evidence, &c.checked, &c.url); assert!(!c.owner.is_empty() && !c.id.contains('|') && !c.group.is_empty(), "{}", c.id); }
+        for c in channels() { said(&c.id, &c.words, &c.evidence, &c.checked, &c.url); assert!(!c.owner.is_empty() && !c.id.contains('|') && !c.group.is_empty(), "{}", c.id);
+            assert!(!c.what.is_empty() && c.what.chars().count() <= 28, "{}: too long for its card", c.id); }
         for f in films() { said(&f.id, &f.words, &f.evidence, &f.checked, &f.url); assert!(f.tmdb > 0 && f.seconds > 0 && !f.licence.is_empty() && !f.licence.contains("NC"), "{}", f.id); }
         assert_eq!(channels().iter().map(|c| &c.id).collect::<HashSet<_>>().len(), channels().len());
         assert_eq!(films().iter().map(|f| f.tmdb).collect::<HashSet<_>>().len(), films().len());
@@ -322,6 +334,16 @@ mod tests {
             assert!(f.tmdb >= crate::api::MADE_UP && f.tmdb < 1 << 53, "{}", f.id);
             assert_eq!(details(f.tmdb).unwrap()["title"], json!(f.title));
         }
+    }
+
+    /// The apps' own numbers, not the picture's lines: 720 read as one of theirs is "8K".
+    #[test]
+    fn a_film_says_no_more_than_it_is() {
+        assert_eq!([360, 486, 608, 720, 804, 872, 1080, 1600, 2160].map(sharpness), [100, 100, 100, 200, 300, 300, 300, 400, 400]);
+        for f in films() { assert!([0, 200, 300, 400].contains(&card(f)["quality"].as_i64().unwrap()), "{}", f.id); }
+        let one = |id: &str| card(films().iter().find(|f| f.id == id).unwrap());
+        assert_eq!((one("big-buck-bunny-2008")["quality"].as_i64(), one("glass-half-2015")["quality"].as_i64()), (Some(0), Some(300)));
+        assert!(one("nasa-earth-in-4k")["poster"].is_null() && one("nasa-earth-in-4k")["backdrop"].is_string() && one("spring-2019")["poster"].is_string());
     }
 
     #[test]

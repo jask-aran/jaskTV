@@ -52,16 +52,21 @@ pub(super) fn on_now(s: &State, f: &Free) -> El {
     })
 }
 
+/// A channel's card: its logo and its name, or its name alone, larger; under it what is on, or what the channel is.
 fn channel(s: &State, x: &crate::model::FreeChannel, key: String) -> El {
     let (w, h) = if on_tv() { (214.0, 106.0) } else if compact() { (232.0, 112.0) } else { (264.0, 118.0) };
     let (name, at) = (x.name.clone(), x.key.trim_start_matches("live|").to_string());
-    let e = col().key(key).w(w).h(h).px(14.0).py(12.0).gap(6.0).radius(12.0).fill(c(0x1D1D1D)).cursor(Cursor::Pointer)
-        .child(row().w_full().h(40.0).gap(11.0).items_center()
-            .children((!x.logo.is_empty()).then(|| el().size(52.0, 36.0).center().child(live::picture(s, Some(&x.logo), 52.0, 36.0))))
-            .child(label(x.name.clone(), 15.0, 600.0, c(INK)).truncate().grow(1.0).shrink()))
-        .child(el().grow(1.0)).child(match s.free_now.now.get(&x.key) {
+    // A logo that hasn't come, or never does, leaves no hole beside the name.
+    let top = if !live::pictured(s, &x.logo, 52.0, 36.0) {
+        let size = if on_tv() { 17.0 } else { 19.0 };
+        row().w_full().child(label(x.name.clone(), size, 700.0, c(INK)).font(TextStyle::new(size, 700.0).lh(size * 1.2)).wrap().max_lines(2).grow(1.0).shrink())
+    } else {
+        row().w_full().h(40.0).gap(11.0).items_center().child(el().size(52.0, 36.0).center().child(live::picture(s, Some(&x.logo), 52.0, 36.0))).child(label(x.name.clone(), 16.0, 700.0, c(INK)).wrap().max_lines(2).grow(1.0).shrink())
+    };
+    let e = col().key(key).w(w).h(h).px(14.0).py(13.0).gap(6.0).radius(12.0).fill(c(0x1D1D1D)).border(1.0, white(0.07)).cursor(Cursor::Pointer)
+        .child(top).child(el().grow(1.0)).child(match s.free_now.now.get(&x.key) {
             Some(title) => label(title.clone(), 13.0, 500.0, c(0xD8D5D0)).truncate(),
-            None => label(x.about.clone(), 13.0, 400.0, c(DIM)).truncate(),
+            None => label(x.what.clone(), 13.0, 400.0, c(DIM)).truncate(),
         });
     let e = if on_tv() { e.tv() } else { e.focusable(true).press_on_return().hover_fill(c(0x262626)) };
     e.on_act(move |s: &mut State| s.watch_key(&name, &at))
