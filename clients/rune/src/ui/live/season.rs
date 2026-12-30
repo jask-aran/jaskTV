@@ -834,7 +834,6 @@ fn year_page(s: &State, p: Page, page: El) -> El {
     let mut over = None;
     for info in g.season_sports() {
         let key = info.key.clone();
-        remote_row(s, format!("lane-{key}"), vec![format!("lane-{key}")], None, None);
         // A season of rounds that's over has its champion on a line of its own, under them.
         let crowned = !hidden(s) && [g.season_back, g.season_back - 1].iter().any(|b| g.season(&key, *b).is_some_and(|x| !x.rounds.is_empty() && !x.champions.is_empty() && x.rounds.iter().any(|r| (first..last).contains(&day_of(r.end)))));
         let lane_h = if crowned { 78.0 } else { 58.0 };
