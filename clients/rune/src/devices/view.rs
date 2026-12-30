@@ -321,6 +321,7 @@ mod tests {
     /// A serving computer with something on still shows how home is reached, under its name.
     #[test]
     fn a_serving_row_with_something_on_still_shows_the_line() {
+        let _locale = crate::i18n::lock_locale();
         let mut rt = runtime(|s| {
             away(s, false);
             s.dl.away.lock().unwrap_or_else(|e| e.into_inner())[0].device = "pc1".into();
@@ -336,6 +337,7 @@ mod tests {
     /// The line sits in the name column, leaving the server's name and status usable on every layout.
     #[test]
     fn the_name_keeps_room_beside_the_line() {
+        let _locale = crate::i18n::lock_locale();
         let rt = runtime(|s| { away(s, true); s.devices.open = true; });
         assert!(rt.presented("away-line-home").is_some(), "the home server's row carries the line");
         assert!(says(&rt, "Straight to your home"), "the longest away line is the one drawn");

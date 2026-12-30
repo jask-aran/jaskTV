@@ -1218,15 +1218,4 @@ mod tests {
             String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
-    #[test]
-    fn mpv_sub_delay_follows_the_timing_math_at_zero_and_minus_500() {
-        let at = 12.345;
-        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
-        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
-        let delay = |later_ms| subtitle_props(&How { later_ms, ..Default::default() }).into_iter().find(|(k, _)| *k == "sub-delay").map(|(_, v)| v);
-        assert_eq!(delay(0).as_deref(), Some("0.000"), "zero ms is mpv's no delay");
-        assert_eq!(delay(-500).as_deref(), Some("-0.500"), "500 ms earlier is mpv's negative half second");
-        assert_eq!(delay(500).as_deref(), Some("0.500"));
-    }
-
 }

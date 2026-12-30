@@ -352,11 +352,24 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(not(any(target_arch = "wasm32", windows, target_os = "macos", target_os = "android", all(target_os = "linux", feature = "mpv"))))]
+    #[test]
+    fn the_updater_explains_no_update_for_this_system_in_the_chosen_language() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct English;
+        impl Drop for English { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _english = English;
+        crate::i18n::install(crate::i18n::LanguagePref::Es);
+        assert_eq!(native::place(std::path::Path::new("unused")), Err("No hay ninguna para este sistema.".into()));
+    }
+
     /// The real releases, one fetched and put in place of made-up files: cargo test … from_github -- --ignored --nocapture
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore]
     fn from_github() {
+        let _locale = crate::i18n::lock_locale();
         let all: serde_json::Value = native::releases().unwrap();
         for f in ["zedTV-android-64bit.apk", "zedTV-android-32bit.apk", "zedTV-linux.AppImage", "zedTV-mac.zip", "zedTV-windows.zip"] {
             println!("{f}: release {:?}, dev {:?}", pick(&all, f, "0.0.1", false).map(|n| n.version), pick(&all, f, "0.0.1", true).map(|n| n.version));

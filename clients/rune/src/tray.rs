@@ -291,7 +291,7 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
         items.push(line(match (g["looking"].as_str(), g["files"].as_i64().unwrap_or(0)) {
             (Some(l), _) if !l.is_empty() => l.to_string(),
             (_, 0) => crate::t!("No movies or shows of your own").to_string(),
-            (_, n) => crate::tp!("tray.libraryFiles", n as u64),
+            (_, n) => crate::tp!("tray.libraryFiles", n.max(0) as u64),
         }));
         if let Some(at) = g["fetched"].as_i64() {
             let when = crate::ui::manage::since(at);
@@ -448,4 +448,22 @@ pub fn start_with_windows(on: bool, asked: bool) {
         };
         if let Err(e) = done { eprintln!("jasktv: starting with Windows: {e}"); }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_counts_no_negative_files() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct English;
+        impl Drop for English { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _english = English;
+        crate::i18n::install(crate::i18n::LanguagePref::En);
+        let (items, _) = menu(Some(&serde_json::json!({ "files": -1 })));
+        let labels: Vec<&str> = items.iter().filter_map(|i| match i { TrayItem::Action { label, enabled: false, .. } => Some(label.as_str()), _ => None }).collect();
+        assert!(labels.contains(&"0 files in your library"), "{labels:?}");
+    }
 }

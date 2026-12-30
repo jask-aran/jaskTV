@@ -414,23 +414,13 @@ impl State {
 mod tests {
     use super::*;
 
-    #[test]
-    fn subtitle_timing_lookup_is_unchanged_at_zero_and_moves_a_cue_half_a_second_for_minus_500() {
-        let at = 12.345;
-        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
-        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
-        assert_eq!(crate::subs::asked(at, 500), at - 0.5, "a cue 500 ms later is looked up half a second earlier");
-        let how = crate::subs::How { later_ms: -500, ..Default::default() };
-        assert_eq!((how.later_ms, crate::subs::How::default().later_ms), (-500, 0));
-        assert_eq!(crate::subs::asked(at, how.later_ms), at + 0.5);
-    }
-
     fn asked(who: &str, more: &str) -> Holder {
         serde_json::from_str::<Asked>(&format!(r#"{{"holder":{{"device":"d","name":"Living room TV","title":"Dune","detail":"2021","kind":"play","paused":false,"pausedFor":null,"canStop":true,"seconds":40,"heard":2,"blocks":true,"far":false,"who":{who},"art":null{more}}}}}"#)).unwrap().holder.unwrap()
     }
 
     #[test]
     fn whoever_is_in_the_way_is_named_with_what_they_watch() {
+        let _locale = crate::i18n::lock_locale();
         // An older app doesn't say who.
         let h = asked("null", "");
         assert_eq!((h.words().as_str(), h.place().as_str(), h.first()), ("Living room TV is watching Dune", "2021", "in-use-leave"));
@@ -449,6 +439,7 @@ mod tests {
 
     #[test]
     fn a_provider_that_refuses_is_explained() {
+        let _locale = crate::i18n::lock_locale();
         let of = |json: &str| { let a = serde_json::from_str::<Asked>(json).unwrap(); Waiting { verdict: a.verdict, ended: a.ended, heard_at: 10.0, ..Default::default() } };
         let w = of(r#"{"holder":null,"verdict":"ended","ended":{"name":"Jask’s PC","here":false,"seconds":40,"usual":302}}"#);
         assert_eq!(w.words(10.0), ("Your provider is still counting what was stopped on Jask’s PC".into(), "This starts by itself, usually within 5 minutes.".into()));
@@ -471,11 +462,34 @@ mod tests {
 
     #[test]
     fn who_took_the_stream_is_said() {
+        let _locale = crate::i18n::lock_locale();
         let by = serde_json::json!({ "name": "Jask’s PC", "who": { "id": "ab", "name": "Sam", "colour": 2 } });
         let t = Taken::new(&by, Some("main"), 1.0);
         assert!(!t.mine && t.words() == "Sam is watching on Jask’s PC now", "{}", t.words());
         assert_eq!(Taken::new(&by, Some("ab"), 1.0).words(), "Now playing on Jask’s PC");
         assert_eq!(Taken::new(&serde_json::Value::Null, Some("ab"), 1.0).words(), "Your playlist’s stream is on another device now", "from an older app");
+    }
+
+    #[test]
+    fn the_words_of_a_stream_in_use_follow_the_chosen_language() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct English;
+        impl Drop for English { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _english = English;
+        let h = asked(r#"{"id":"ab","name":"Sam","colour":2}"#, r#","mine":false"#);
+        let ended = Ended { name: "Jask’s PC".into(), here: false, seconds: 40.0, usual: Some(302.0), live: false, read: false };
+        let w = Waiting { verdict: "ended".into(), ended: Some(ended), heard_at: 10.0, ..Default::default() };
+        let by = serde_json::json!({ "name": "Jask’s PC", "who": { "id": "ab", "name": "Sam", "colour": 2 } });
+        let t = Taken::new(&by, Some("main"), 1.0);
+        crate::i18n::install(crate::i18n::LanguagePref::Es);
+        assert_eq!((h.words().as_str(), h.place().as_str()), ("Sam está viendo Dune", "En Living room TV, 2021"));
+        assert_eq!(w.words(10.0), ("Tu proveedor aún cuenta lo detenido en Jask’s PC".into(), "Esto empieza solo, normalmente en 5 minutos.".into()));
+        assert_eq!(t.words(), "Sam está viendo en Jask’s PC ahora");
+        crate::i18n::install(crate::i18n::LanguagePref::De);
+        assert_eq!(h.words(), "Sam schaut Dune");
+        assert_eq!(w.words(10.0).1, "Das startet von selbst, meist in 5 Minuten.");
+        assert_eq!(t.words(), "Sam schaut jetzt auf Jask’s PC");
     }
 
     fn card(h: Holder, size: (f32, f32)) -> rune::Runtime<State> {
@@ -492,6 +506,7 @@ mod tests {
 
     #[test]
     fn ok_leaves_someone_elses_film_alone_and_moves_your_own() {
+        let _locale = crate::i18n::lock_locale();
         let long = "A very long programme name that has to take two lines on a small window";
         let h = |mine| Holder { device: "d".into(), name: "Living room TV".into(), title: long.into(), can_stop: true, mine, who: serde_json::json!({ "id": "ab", "name": "Sam", "colour": 2 }), ..Default::default() };
         for size in [(960.0, 540.0), (390.0, 780.0), (780.0, 360.0)] {

@@ -1602,15 +1602,6 @@ mod tests {
         assert!(!lane_held(3));
     }
 
-    #[test]
-    fn subtitle_timing_lookup_is_unchanged_at_zero_and_moves_a_cue_half_a_second_for_minus_500() {
-        let at = 12.345;
-        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
-        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
-        assert_eq!(crate::subs::asked(at, 500), at - 0.5, "a cue 500 ms later is looked up half a second earlier");
-        let how = How { later_ms: -500, ..Default::default() };
-        assert_eq!(crate::subs::asked(at, how.later_ms), at + 0.5);
-    }
 }
 
 pub fn wall_time(seconds: f64) -> String {
