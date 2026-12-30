@@ -416,12 +416,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
         .filter(|v| !v.is_null())
         .collect();
     let me = me_of(core);
-    let kind = match core.link.device_kind() {
-        "phone" | "android" => "phone",
-        "tv" => "tv",
-        "core" | "server" => "server",
-        _ => "desktop",
-    };
+    let kind = crate::recordings::Device::of_kind(core.link.device_kind()).kind_name();
     let free = core.library.as_ref().map(|l| l.free()).unwrap_or(0);
     let place = if core.library.is_some() { "Library folder" } else { "Recordings folder" };
     let devices = vec![json!({

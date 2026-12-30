@@ -1679,12 +1679,7 @@ fn folder_of(core: &crate::Core) -> PathBuf {
 }
 
 fn kind_of(core: &crate::Core) -> Device {
-    match core.link.device_kind() {
-        "phone" | "android" => Device::Phone,
-        "tv" => Device::Tv,
-        "core" | "server" => Device::Server,
-        _ => Device::Desktop,
-    }
+    Device::of_kind(core.link.device_kind())
 }
 
 /// Turns the account's `rec` records into inputs: fleet, rules and jobs first so their runs exist before

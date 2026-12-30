@@ -138,6 +138,28 @@ pub enum Device {
     Server,
 }
 
+impl Device {
+    /// The recording role for a client's kind: an Android tablet has the phone layout and rules.
+    pub fn of_kind(kind: &str) -> Device {
+        match kind {
+            "phone" | "android" | "tablet" => Device::Phone,
+            "tv" => Device::Tv,
+            "core" | "server" => Device::Server,
+            _ => Device::Desktop,
+        }
+    }
+
+    /// Its name in the recording routes' device rows.
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            Device::Desktop => "desktop",
+            Device::Phone => "phone",
+            Device::Tv => "tv",
+            Device::Server => "server",
+        }
+    }
+}
+
 /// A device as the planner sees it: able to take work now, whether it is the main one, its room, and whether a TV has a
 /// folder, USB drive or network folder chosen.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,5 +213,15 @@ mod tests {
         assert_eq!((a.new, a.repeat), (Some(true), Some(false)));
         let v = serde_json::to_value(Kind::Once).unwrap();
         assert_eq!(v, "once");
+    }
+
+    #[test]
+    fn a_tablet_is_a_phone_in_recording_kinds_and_storage() {
+        assert_eq!(Device::of_kind("tablet"), Device::Phone);
+        assert_eq!(Device::of_kind("tablet").kind_name(), "phone");
+        assert_eq!((Device::of_kind("phone"), Device::of_kind("tv"), Device::of_kind("core"), Device::of_kind("other")),
+            (Device::Phone, Device::Tv, Device::Server, Device::Desktop));
+        let tablet = Recorder { id: "tab".into(), kind: Device::of_kind("tablet"), able: true, main: false, free: 8_000_000_000 - 1, folder: true };
+        assert!(plan::turn(&[tablet], &Job::default()).is_empty(), "a tablet with less than 8 GB is not offered a job");
     }
 }
