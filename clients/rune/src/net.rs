@@ -23,18 +23,56 @@ static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// prefix, so every request is authorised without headers. Overrides the started core when set.
 static MANUAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-pub fn set_manual(base: String, secret: String) {
-    let base = base.trim().trim_end_matches('/').to_string();
+/// The manual address as core's `/s/<secret>` form, or none when blank.
+fn compose_manual(base: &str, secret: &str) -> Option<String> {
+    let base = base.trim().trim_end_matches('/');
     let secret = secret.trim();
-    let composed = if base.is_empty() { String::new() }
-        else if secret.is_empty() || base.contains("/s/") { base }
-        else { format!("{base}/s/{secret}") };
-    *MANUAL.lock().unwrap() = (!composed.is_empty()).then_some(composed);
+    if base.is_empty() { None }
+    else if secret.is_empty() || base.contains("/s/") { Some(base.to_string()) }
+    else { Some(format!("{base}/s/{secret}")) }
+}
+
+#[cfg(test)]
+thread_local! { static THREAD_MANUAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+
+/// The manual address for the current thread in tests, so tests running side by side don't change each other's cards.
+fn manual() -> Option<String> {
+    #[cfg(test)]
+    if let Some(m) = THREAD_MANUAL.with(|m| m.borrow().clone()) { return Some(m); }
+    MANUAL.lock().unwrap().clone()
+}
+
+pub fn set_manual(base: String, secret: String) {
+    #[cfg(test)]
+    { set_manual_here(base, secret); }
+    #[cfg(not(test))]
+    {
+        *MANUAL.lock().unwrap() = compose_manual(&base, &secret);
+        *REFUSED.lock().unwrap() = None;
+    }
+}
+
+/// Sets this test thread's server address only; another test thread keeps its own.
+#[cfg(test)]
+pub(crate) fn set_manual_here(base: String, secret: String) {
+    THREAD_MANUAL.with(|m| *m.borrow_mut() = compose_manual(&base, &secret));
     *REFUSED.lock().unwrap() = None;
 }
 
 pub fn clear_manual() {
-    *MANUAL.lock().unwrap() = None;
+    #[cfg(test)]
+    { clear_manual_here(); }
+    #[cfg(not(test))]
+    {
+        *MANUAL.lock().unwrap() = None;
+        *REFUSED.lock().unwrap() = None;
+    }
+}
+
+/// Clears this test thread's server address only, and the shared refusal note.
+#[cfg(test)]
+pub(crate) fn clear_manual_here() {
+    THREAD_MANUAL.with(|m| *m.borrow_mut() = None);
     *REFUSED.lock().unwrap() = None;
 }
 
@@ -85,7 +123,7 @@ pub fn wall_ms() -> i64 {
 fn note_answer(target: &str, status: Option<u16>) {
     if !matches!(status, None | Some(401)) || target.contains("/pair") { return; }
     // Asked first: this runs for every request, and most apps have no server entered.
-    let Some(base) = MANUAL.lock().unwrap().clone() else { return };
+    let Some(base) = manual() else { return };
     // "/s/…" must follow the address whole: an answer to an address used before says nothing about this one.
     if !target.strip_prefix(base.as_str()).is_some_and(|rest| rest.starts_with('/')) { return; }
     // Anyone may ask for these: that they were answered doesn't mean the secret was taken.
@@ -185,7 +223,7 @@ static EMBEDDED_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLo
 pub fn cached_view(key: &str) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if MANUAL.lock().unwrap().is_some() { return None; }
+        if manual().is_some() { return None; }
         jasktv_core::cached_view(EMBEDDED_DIR.get()?, key)
     }
     #[cfg(target_arch = "wasm32")]
@@ -214,7 +252,7 @@ fn embedded_image_with(
 /// A cache miss falls through to the HTTP request.
 #[cfg(all(engine, not(target_arch = "wasm32")))]
 fn embedded_image(target: &str, priority: ImagePriority) -> Option<Vec<u8>> {
-    if !embedded() || MANUAL.lock().unwrap().is_some() { return None; }
+    if !embedded() || manual().is_some() { return None; }
     embedded_image_with(target, priority, jasktv_core::cached_image)
 }
 
@@ -391,7 +429,7 @@ pub fn start() {
 /// The core's address. Natively the one `start` chose; in the browser, the page's own origin (core serves the web
 /// client).
 pub fn base() -> String {
-    if let Some(m) = MANUAL.lock().unwrap().clone() { return m; }
+    if let Some(m) = manual() { return m; }
     #[cfg(not(target_arch = "wasm32"))]
     { BASE.get().cloned().unwrap_or_else(|| "http://127.0.0.1:7000".into()) }
     #[cfg(target_arch = "wasm32")]
@@ -1806,6 +1844,16 @@ pub use pool::{promote, promote_priority};
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_tests_server_address_stays_on_its_own_thread() {
+        let untouched = std::thread::spawn(base).join().unwrap();
+        set_manual("http://127.0.0.1:1".into(), String::new());
+        assert_eq!(base(), "http://127.0.0.1:1", "this thread uses the test's refused address");
+        assert_eq!(std::thread::spawn(base).join().unwrap(), untouched, "another test thread keeps its own address");
+        clear_manual();
+        assert_eq!(base(), untouched, "clearing restores this thread's address");
+    }
 
     #[test]
     fn a_server_that_turns_its_secret_down_is_known() {

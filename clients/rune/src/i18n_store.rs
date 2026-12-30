@@ -107,13 +107,13 @@ mod tests {
     impl ManualOffline {
         fn new() -> Self {
             let lock = crate::net::test_lock();
-            crate::net::set_manual("http://127.0.0.1:1".into(), String::new());
+            crate::net::set_manual_here("http://127.0.0.1:1".into(), String::new());
             ManualOffline { _lock: lock }
         }
     }
 
     impl Drop for ManualOffline {
-        fn drop(&mut self) { crate::net::clear_manual(); }
+        fn drop(&mut self) { crate::net::clear_manual_here(); }
     }
 
     fn runtime(pref: &str, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {

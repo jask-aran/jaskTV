@@ -1359,11 +1359,11 @@ mod tests {
     impl Offline {
         fn new() -> Self {
             let lock = crate::net::test_lock();
-            crate::net::set_manual("http://127.0.0.1:1".into(), String::new());
+            crate::net::set_manual_here("http://127.0.0.1:1".into(), String::new());
             Offline { _lock: lock }
         }
     }
-    impl Drop for Offline { fn drop(&mut self) { crate::net::clear_manual(); } }
+    impl Drop for Offline { fn drop(&mut self) { crate::net::clear_manual_here(); } }
 
     fn settings_at(size: (f32, f32), page: Option<Page>, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
         let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));

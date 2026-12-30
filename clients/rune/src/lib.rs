@@ -16075,13 +16075,13 @@ mod tests {
     impl StartupOffline {
         fn new() -> Self {
             let lock = crate::net::test_lock();
-            crate::net::set_manual("http://127.0.0.1:1".into(), String::new());
+            crate::net::set_manual_here("http://127.0.0.1:1".into(), String::new());
             StartupOffline { _lock: lock }
         }
     }
 
     impl Drop for StartupOffline {
-        fn drop(&mut self) { crate::net::clear_manual(); }
+        fn drop(&mut self) { crate::net::clear_manual_here(); }
     }
 
     #[test]

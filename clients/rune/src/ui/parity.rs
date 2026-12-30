@@ -519,6 +519,24 @@ fn nothing_moves_as_a_titles_page_fills() {
     }
 }
 
+/// A streamed-only title keeps the same room while its page is coming as when its copies arrive, signed in too, so the
+/// overview under it does not move up once Manage files turns out not to be there.
+#[test]
+fn a_streamed_title_page_keeps_its_room_as_its_copies_arrive() {
+    #[cfg(linked)]
+    crate::devices::pretend();
+    let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), overview: Some("Its story.".into()), ..Default::default() };
+    let open = crate::Open { card: card.clone(), page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None };
+    let mut rt = runtime_of(size(), |s| s.open.push(open));
+    let places = |rt: &Runtime<State>| ["title-facts", "title-overview"].map(|k| { let r = at(rt, k); (r[1].round(), k) });
+    let before = places(&rt);
+    let finished = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
+    rt.update(|s, tx| { s.open[0].page = Some(finished); tx.instant(); });
+    frames(&mut rt, 30);
+    assert!(rt.presented("title-files").is_none(), "nothing to manage in this library");
+    assert_eq!(places(&rt), before, "the overview stayed where it was while the copies came");
+}
+
 /// On a phone the Watch together pill sits centred on its own line, like the other rows of the title page.
 #[test]
 fn a_watch_together_pill_is_centred_on_a_phone() {

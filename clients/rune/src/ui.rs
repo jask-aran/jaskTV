@@ -5556,7 +5556,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
         let inset_x = page_start() + inner;
         let content_w = (inner_w(w) - inset_x - page_right(inner)).max(240.0);
         let mut below = col().key("title-below-hero").w_full().pl(inset_x).pr(page_right(inner)).pt(if on_tv() { 15.0 } else { 18.0 }).gap(if on_tv() { 12.0 } else { 14.0 });
-        let actions_w = if on_tv() { content_w.min(tv_metrics::TITLE_ACTIONS_MAX_W) } else { content_w.min(980.0) };
+        let actions_w = if on_tv() { content_w.min(tv_metrics::TITLE_ACTIONS_MAX_W) } else { content_w.min(980.0 + TITLE_FILES_COL_W + TITLE_ACTION_GAP) };
         below = below.child(title_actions(s, page, card, &eps, actions_w));
         if files_known.is_some() {
             if let Some(note) = &s.watchlist_note { below = below.child(label(note.clone(), 12.5, 400.0, c(DIM))); }
@@ -5960,20 +5960,11 @@ fn title_play_widths(card: &Card, width: f32) -> (f32, f32) {
     (source, play)
 }
 
-/// Whether the title's action row may carry Manage files: exact once the page lists its own files or is complete, else
-/// what the card already says or whether the page or its files are still coming. A finished streamed-only TMDB card has
-/// neither mark, so no line is kept for a button that won't come.
-fn title_files_may_appear(page: Option<&TitlePage>, card: &Card) -> bool {
-    match page.filter(|p| !p.own.is_empty()) {
-        Some(p) => of_this_library(p),
-        None => card.mine || card.owned || page.is_none_or(|p| p.waits_for("files")),
-    }
-}
-
-/// The height the title's action row keeps before and after its files are known: every control that row can hold, and
-/// its room for a longer label wrapping onto another line. The Watch together pill shares this row only on a computer;
-/// on a phone and a TV it keeps its own line below.
-fn title_actions_reserve_h(s: &State, page: Option<&TitlePage>, card: &Card, width: f32) -> f32 {
+/// The height the title's action row keeps before and after its files are known: every control the wrapped row can
+/// hold, and its room for a longer label wrapping onto another line. Manage files sits outside the wrapped row (the
+/// fixed right column on a computer, the always-present Watch together line on a phone and a TV), so whether it comes
+/// never changes this height. The Watch together pill shares this row only on a computer.
+fn title_actions_reserve_h(s: &State, card: &Card, width: f32) -> f32 {
     let phone = compact();
     let tv = on_tv();
     let (source_width, play_width) = title_play_widths(card, width);
@@ -5997,29 +5988,12 @@ fn title_actions_reserve_h(s: &State, page: Option<&TitlePage>, card: &Card, wid
         let words = "Play on";
         widths.push(title_action_slot_w(s, title_action_pill_w(words), 58.0 + words.chars().count() as f32 * 9.0));
     }
-    let files = title_files_may_appear(page, card);
-    let room_pill = desktop_layout().then(|| {
+    if desktop_layout() {
         let (words, _) = rooms::title_words(s);
         let est = (70.0 + words.chars().count() as f32 * 9.0).min(260.0);
-        title_action_slot_w(s, title_action_pill_w(&words), est)
-    });
-    let files_pill = (!desktop_layout() && files).then(|| {
-        let est = 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0;
-        title_action_slot_w(s, title_action_pill_w(MANAGE_FILES), est)
-    });
-    // With the files' pill the row can wrap onto one more line than without it, so keep room for the taller layout:
-    // what sits below must not move as the files arrive.
-    let lines_with = |with_files: bool| {
-        let mut w = widths.clone();
-        if desktop_layout() {
-            if with_files && files { w.push(title_action_slot_w(s, side, side)); }
-            if let Some(pill) = room_pill { w.push(pill); }
-        } else if with_files {
-            if let Some(pill) = files_pill { w.push(pill); }
-        }
-        title_action_lines(&w, width, TITLE_ACTION_GAP)
-    };
-    let lines = lines_with(false).max(if files { lines_with(true) } else { 0 }).max(if phone { 2 } else { 1 });
+        widths.push(title_action_slot_w(s, title_action_pill_w(&words), est));
+    }
+    let lines = title_action_lines(&widths, width, TITLE_ACTION_GAP).max(if phone { 2 } else { 1 });
     title_action_line_h(s) * lines as f32 + TITLE_ACTION_GAP * (lines - 1) as f32
 }
 
@@ -6039,21 +6013,48 @@ fn actions_room(s: &State, page: Option<&TitlePage>, width: f32, high: f32) -> E
 const TITLE_RECORD_H: f32 = 60.0;
 const TITLE_RECORD_GAP: f32 = 10.0;
 
+/// The fixed right column a computer's title action row keeps for Manage files, present or not, so its arrival cannot
+/// rewrap the row or add a line.
+const TITLE_FILES_COL_W: f32 = 48.0;
+
+/// Manage files on a title page as an icon button, its words on the label and help.
+fn title_files_action(s: &State, card: &Card) -> El {
+    let card = card.clone();
+    round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card))
+}
+
 /// A title's Play row (or its room while the files are still coming), the Watch together pill on its own line on a phone
 /// and a TV, and, for a show, Record under it.
 fn title_actions(s: &State, page: Option<&TitlePage>, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
-    let high = title_actions_reserve_h(s, page, card, width);
-    let actions = match page.filter(|p| !p.waits_for("files")) {
-        Some(p) => col().w(width).min_h(high).child(play_buttons(s, p, card, eps, width)),
-        None => actions_room(s, page, width, high),
+    let desktop = desktop_layout();
+    let row_w = if desktop { (width - TITLE_FILES_COL_W - TITLE_ACTION_GAP).max(0.0) } else { width };
+    let high = title_actions_reserve_h(s, card, row_w);
+    let ready = page.filter(|p| !p.waits_for("files"));
+    let files = ready.is_some_and(of_this_library);
+    let actions = match ready {
+        Some(p) => {
+            let content = col().w(row_w).min_h(high).child(play_buttons(s, p, card, eps, row_w));
+            if desktop {
+                let slot = if files { title_files_action(s, card) } else { el().w(TITLE_FILES_COL_W) };
+                row().w(width).gap(TITLE_ACTION_GAP).items_start().child(content).child(slot)
+            } else { content }
+        }
+        None => {
+            let room = actions_room(s, page, row_w, high);
+            if desktop {
+                row().w(width).gap(TITLE_ACTION_GAP).items_start().child(room).child(el().w(TITLE_FILES_COL_W))
+            } else { room }
+        }
     };
     let mut out = col().w(width).gap(TITLE_RECORD_GAP).child(actions);
-    if !desktop_layout() {
+    if !desktop {
         // It took its own wrapped line before; keeping that line outside the Play row means its room is the same
         // whether the files are known yet, and a translated label can use the line's height without moving anything.
         let mut together = row().w(width).h(title_action_line_h(s)).items_center();
         if compact() { together = together.justify_center(); }
-        out = out.child(together.child(rooms::title_button(s)));
+        together = together.child(rooms::title_button(s));
+        if files { together = together.child(title_files_action(s, card).pin(None, Some(0.0), Some(0.0), None)); }
+        out = out.child(together);
     }
     let Some(record) = recordings::title_control(s, card) else { return out };
     out.child(row().w(width).h(TITLE_RECORD_H).items_center().justify_center().child(record))
@@ -6232,15 +6233,6 @@ fn play_buttons(
         actions = actions.child(title_growth_slot(s, "play-on", 58.0 + "Play on".chars().count() as f32 * 9.0,
             title_action(s, "play-on", "Play on", &icons::DEVICES, false)
                 .on_press(move |s: &mut State| crate::devices::show(s, Some(item.clone())))));
-    }
-    if !desktop_layout() && of_this_library(page) {
-        // With its name on it, where nothing points at it to be told.
-        let card = card.clone();
-        actions = actions.child(title_growth_slot(s, "title-files", 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0,
-            title_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false).on_press(move |s: &mut State| s.open_files(&card))));
-    } else if of_this_library(page) {
-        let card = card.clone();
-        actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
     if desktop_layout() { actions = actions.child(rooms::title_button(s)); }
     actions
@@ -12383,22 +12375,17 @@ mod title_action_room_tests {
         assert_eq!(title_action_lines(&[a, a], a * 2.0 + TITLE_ACTION_GAP - 1.0, TITLE_ACTION_GAP), 2);
     }
 
-    /// A library title's action row keeps room for the files' pill from the press, while the page and its files are
-    /// still coming, so the overview under it does not move when they arrive.
+    /// The action row's height counts its own controls only: Manage files is in its own column or line, so its arrival
+    /// can never add a line or change how the row wraps.
     #[test]
-    fn a_titles_actions_keep_their_room_while_the_files_are_coming() {
+    fn a_titles_actions_keep_their_room_without_counting_manage_files() {
         let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), view));
         let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), ..Default::default() };
-        let waiting = TitlePage { card: card.clone(), coming: vec!["files".into()], ..Default::default() };
-        let known = TitlePage { card: card.clone(), own: vec![Episode { media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
-        // Narrow enough that each pill takes a line of its own, so the files' pill always adds one.
-        let high = |page: Option<&TitlePage>| title_actions_reserve_h(&s, page, &card, 10.0);
-        let files = high(Some(&known));
-        assert_eq!(high(None), files, "before the page has come at all");
-        assert_eq!(high(Some(&waiting)), files, "and while its files are still coming");
-        let streamed = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
-        assert!(high(Some(&streamed)) < files, "a finished streamed-only title keeps no room for Manage files");
+        // Narrow enough that each control takes a line of its own: Play, Sources, Watchlist and Watched.
+        let line = title_action_line_h(&s);
+        assert_eq!(title_actions_reserve_h(&s, &card, 10.0), 4.0 * line + 3.0 * TITLE_ACTION_GAP,
+            "only the wrapped row's own controls are counted; Manage files never adds a line");
     }
 }
 
