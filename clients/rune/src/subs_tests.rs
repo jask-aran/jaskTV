@@ -176,6 +176,23 @@ fn tracks_are_called_by_their_language_and_what_sets_them_apart() {
 }
 
 #[test]
+fn audio_track_names_never_repeat_the_channel_word_in_another_language_or_case() {
+    let _lock = crate::i18n::lock_locale();
+    let _rune = rune::labels::test_lock();
+    use crate::i18n::{install, LanguagePref};
+    install(LanguagePref::Fr);
+    assert_eq!(with_channels("Stereo".into(), 2), "Stereo", "an English file label already says stereo");
+    assert_eq!(with_channels("stereo".into(), 2), "stereo", "whatever its case");
+    assert_eq!(with_channels("Stéréo".into(), 2), "Stéréo");
+    assert_eq!(with_channels("Français".into(), 2), "Français · Stéréo");
+    assert_eq!(with_channels("Track".into(), 1), "Track · Mono");
+    assert_eq!(with_channels("Track".into(), 6), "Track · 5.1");
+    assert_eq!(with_channels("Track".into(), 4), "Track · 4 can.");
+    assert_eq!(with_channels("Track".into(), 0), "Track");
+    install(LanguagePref::En);
+}
+
+#[test]
 fn the_plain_english_ones_come_first() {
     let all = [(3, true, false, "English · SDH"), (4, true, true, "English · Forced"), (5, true, false, "English"), (6, false, false, "French")];
     assert_eq!(to_begin_with(&all, 0, false), -1);

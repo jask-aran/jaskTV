@@ -644,8 +644,7 @@ fn read_tracks(h: H) -> Vec<Track> {
         let label = if kind == 2 { crate::subs::track_name(&lang, &title, forced) } else {
             let mut label = if !title.is_empty() { title } else if !lang.is_empty() { crate::subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => index) };
             if let Some(ch) = h.int(&format!("track-list/{i}/demux-channel-count")) {
-                let ch = match ch { 1 => crate::t!("Mono").to_string(), 2 => crate::t!("Stereo").into(), 6 => "5.1".into(), 8 => "7.1".into(), n => crate::tf!("os.channels", "n" => n) };
-                if !label.contains(&ch) { label = format!("{label} · {ch}"); }
+                label = crate::subs::with_channels(label, ch);
             }
             if !codec.is_empty() { label = format!("{label} · {}", codec.to_uppercase()); }
             if get("default") == "yes" { label.push_str(" · "); label.push_str(crate::t!("Default")); }

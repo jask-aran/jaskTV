@@ -630,8 +630,7 @@ fn read_tracks(j: *mut c_void) -> Vec<Track> {
         }
         let mut label = if !title.is_empty() { title } else if !lang.is_empty() { subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => t.index) };
         if t.kind == 1 {
-            let ch = match t.channels { 1 => crate::t!("Mono").to_string(), 2 => crate::t!("Stereo").into(), 6 => "5.1".into(), 8 => "7.1".into(), n => crate::tf!("os.channels", "n" => n) };
-            if !label.contains(&ch) { label = format!("{label} · {ch}"); }
+            label = subs::with_channels(label, i64::from(t.channels));
             label = format!("{label} · {}", codec.to_uppercase());
         }
         if t.is_default != 0 { label.push_str(" · "); label.push_str(crate::t!("Default")); }

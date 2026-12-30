@@ -572,6 +572,14 @@ pub fn track_name(code: &str, title: &str, forced: bool) -> String {
     name
 }
 
+/// An audio track's name with its channel word once, whatever the file's own title says and whichever language it is in.
+pub fn with_channels(label: String, channels: i64) -> String {
+    let word = match channels { 1 => crate::t!("Mono").to_string(), 2 => crate::t!("Stereo").to_string(), 6 => "5.1".into(), 8 => "7.1".into(), n if n > 0 => crate::tf!("os.channels", "n" => n), _ => return label };
+    let lower = label.to_lowercase();
+    let english = match channels { 1 => Some("mono"), 2 => Some("stereo"), _ => None };
+    if word.is_empty() || lower.contains(&word.to_lowercase()) || english.is_some_and(|e| lower.contains(e)) { label } else { format!("{label} · {word}") }
+}
+
 /// Whether a track's name says it's for those who can't hear: it has the noises too.
 pub fn for_the_deaf(name: &str) -> bool {
     let n = name.to_lowercase();
