@@ -640,7 +640,9 @@ mod tests {
         assert!(text(&rt, "Blue Planet II") && text(&rt, "Let it record") && text(&rt, "Keep watching"));
         assert!(text(&rt, "Living room TV") && text(&rt, "Alice’s phone"));
         if on_tv() {
-            // A remote's first focus lands on the answer that records.
+            // A remote's first focus lands on the answer that records; the recordings poll is what asks for it.
+            rt.update(|s, tx| { let _ = s.poll_recordings(0.0, tx); });
+            frames(&mut rt, 6);
             assert_eq!(focused(&mut rt).as_deref(), Some("clash-record"), "focus defaults to Let it record on a TV");
         }
         // Keep watching opens the warning naming who else sees it, and does not record over them yet.

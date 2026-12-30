@@ -608,9 +608,9 @@ mod tests {
         let c = rec.clash().expect("a clash");
         assert_eq!((c.job, c.title, c.at, c.watchers.len(), c.device), ("j1", "Blue Planet", 150, 1, "d1"));
         assert_eq!(rec.device_name("d1"), "PC");
-        assert_eq!(countdown(150, 100), (50_000, "50 s".into()));
-        assert_eq!(countdown(400, 150), (250_000, "4:10".into()));
-        assert_eq!(countdown(100, 500), (0, "Now".into()));
+        assert_eq!(countdown(150_000, 100_000), (50_000, "50 s".into()));
+        assert_eq!(countdown(400_000, 150_000), (250_000, "4:10".into()));
+        assert_eq!(countdown(100_000, 500_000), (0, "Now".into()));
         let mut later: Snapshot = serde_json::from_value(snap_json()).unwrap();
         later.now.push(RunRow { job: "j2".into(), state: "recording".into(), device: "d2".into(), clash: Some(Clash { at: 120, watchers: vec![] }), ..Default::default() });
         rec.came(later, 4.0);
