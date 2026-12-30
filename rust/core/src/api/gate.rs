@@ -426,11 +426,12 @@ impl Gate {
     }
 
     /// A player at `by` is being sent to `key` on `login`, whose account allows `allowed` streams: what core ran there
-    /// for others is gone when this returns, as [`State::clear`] has it. Each key keeps its own pane row; the same key
+    /// for others is gone when this returns, as [`State::clear`] has it. `beside`: this key is another pane of the same
+    /// player, so its other rows stay; without it the player's own rows go first, as a single player did. Each key
     /// replaces its own. False: the login may be streaming already (this title, or a player somewhere else), so core
     /// mustn't connect to it to see where the address leads. Ask before `note_playback`, which makes everything look
     /// like it is playing.
-    pub fn play(&self, login: &str, key: &str, by: Option<IpAddr>, allowed: usize) -> bool {
+    pub fn play(&self, login: &str, key: &str, by: Option<IpAddr>, allowed: usize, beside: bool) -> bool {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
         state.clear(login, by, allowed, wanted);
@@ -440,7 +441,7 @@ impl Gate {
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
         // Replace this key's row and drop ones that went quiet, so panes from earlier films don't pile up.
-        l.play.retain(|p| p.key != key && p.heard.elapsed() < HEARD);
+        l.play.retain(|p| p.key != key && (beside || p.by != by) && p.heard.elapsed() < HEARD);
         l.play.push(Play { id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
         l.free = None;
         crate::logins::news();
@@ -448,8 +449,10 @@ impl Gate {
     }
 
     /// A place for an ffmpeg that feeds a player at `by`. Its own earlier one on the login is gone when this returns (a
-    /// new play or a seek replaces it), and others' when the account allows no more than `allowed`. None: too many run already. `login` None: a source without a limit.
-    pub fn stream(&'static self, login: Option<&str>, by: Option<IpAddr>, allowed: usize) -> Option<Streaming> {
+    /// new play or a seek replaces it), and others' when the account allows no more than `allowed`. None: too many run
+    /// already. `login` None: a source without a limit. A player asking for a core stream gave up the address of
+    /// `key`; `beside`: keep its other pane rows, otherwise clear every row of its `by`.
+    pub fn stream(&'static self, login: Option<&str>, key: &str, by: Option<IpAddr>, allowed: usize, beside: bool) -> Option<Streaming> {
         let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
         let mut look = true;
@@ -459,8 +462,11 @@ impl Gate {
             look = !state.elsewhere(login, by, wanted) && !state.streaming(login) && !state.away(Some(login));
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
-            // The same player asking for a stream gave up on the address it was sent to; plays from elsewhere stay.
-            l.play.retain(|p| p.by != by);
+            if beside {
+                l.play.retain(|p| p.key != key);
+            } else {
+                l.play.retain(|p| p.by != by);
+            }
         }
         if state.streams.len() >= STREAMS {
             return None;
@@ -854,7 +860,7 @@ mod tests {
     #[test]
     fn nothing_in_the_background_while_a_player_has_the_login() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE, 1));
+        assert!(g.play("a", "movie|1", HERE, 1, false));
         assert!(g.background("a", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none());
         assert!(g.background("b", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
         assert!(g.background("b", Kind::Idle, NOW, |_| Leave::Yes).is_none(), "idle work rests whatever plays");
@@ -866,7 +872,7 @@ mod tests {
         let lease = g.background("a", Kind::Idle, NOW, |_| Leave::Yes).unwrap();
         lease.stop.spawn(&mut sleeper()).expect("started");
         let started = Instant::now();
-        assert!(g.play("a", "movie|1", HERE, 1));
+        assert!(g.play("a", "movie|1", HERE, 1, false));
         assert!(started.elapsed() < Duration::from_millis(500), "took {:?}", started.elapsed());
         assert!(lease.stop.child.lock().unwrap().is_none(), "gone before the player is answered");
         assert!(!lease.ok() && lease.stop.spawn(&mut sleeper()).is_none(), "and it can't start another");
@@ -877,7 +883,7 @@ mod tests {
         let g = quiet();
         assert!(g
             .background("a", Kind::Look, NOW, |_| {
-                g.play("a", "movie|1", HERE, 1);
+                g.play("a", "movie|1", HERE, 1, false);
                 Leave::Yes
             })
             .is_none());
@@ -931,32 +937,32 @@ mod tests {
     #[test]
     fn one_ffmpeg_a_login_and_a_few_in_all() {
         let g = quiet();
-        let first = g.stream(Some("a"), HERE, 1).unwrap();
+        let first = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
         first.stop.spawn(&mut sleeper()).unwrap();
-        let second = g.stream(Some("a"), HERE, 1).unwrap();
+        let second = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
         assert!(first.stop.stopped() && first.stop.child.lock().unwrap().is_none(), "a seek ends the old one first");
         assert!(!second.stop.stopped());
         drop(first); // The old answer's thread ends later; the new one keeps its place.
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_none(), "a stream here holds the login");
-        let more: Vec<_> = (0..STREAMS - 1).map(|_| g.stream(None, HERE, 1).expect("room")).collect();
-        assert!(g.stream(None, HERE, 1).is_none(), "full");
-        assert!(g.stream(Some("a"), HERE, 1).is_some(), "but a login's own next one takes its place");
+        let more: Vec<_> = (0..STREAMS - 1).map(|_| g.stream(None, "movie|1", HERE, 1, false).expect("room")).collect();
+        assert!(g.stream(None, "movie|1", HERE, 1, false).is_none(), "full");
+        assert!(g.stream(Some("a"), "movie|1", HERE, 1, false).is_some(), "but a login's own next one takes its place");
         drop(more);
-        assert!(g.stream(None, HERE, 1).is_some());
+        assert!(g.stream(None, "movie|1", HERE, 1, false).is_some());
     }
 
     #[test]
     fn an_account_that_allows_two_streams_keeps_both() {
         let g = quiet();
-        let film = g.stream(Some("a"), HERE, 2).unwrap();
-        let other = g.stream(Some("a"), THERE, 2).unwrap();
+        let film = g.stream(Some("a"), "movie|1", HERE, 2, false).unwrap();
+        let other = g.stream(Some("a"), "movie|2", THERE, 2, false).unwrap();
         assert!(!film.stop.stopped() && !other.look, "someone else's film goes on, and isn't risked for a look");
-        let sought = g.stream(Some("a"), THERE, 2).unwrap();
+        let sought = g.stream(Some("a"), "movie|2", THERE, 2, false).unwrap();
         assert!(!film.stop.stopped() && other.stop.stopped(), "a seek replaces only one's own");
-        let third = g.stream(Some("a"), None, 2).unwrap();
+        let third = g.stream(Some("a"), "movie|3", None, 2, false).unwrap();
         assert!(film.stop.stopped() && !sought.stop.stopped() && !third.stop.stopped(), "past the limit the oldest ends");
-        assert!(!g.play("a", "movie|1", HERE, 3) && !sought.stop.stopped());
-        g.play("a", "movie|1", HERE, 1);
+        assert!(!g.play("a", "movie|1", HERE, 3, false) && !sought.stop.stopped());
+        g.play("a", "movie|1", HERE, 1, false);
         assert!(sought.stop.stopped() && third.stop.stopped());
     }
 
@@ -964,16 +970,16 @@ mod tests {
     fn a_player_that_closed_or_went_quiet_frees_its_login() {
         let g = playing();
         let look = || g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some();
-        g.play("a", "movie|1", HERE, 1);
+        g.play("a", "movie|1", HERE, 1, false);
         assert!(!look());
         g.heard("a", "movie|0", true);
         assert!(!look(), "that was the title before");
         g.heard("a", "movie|1", true);
         assert!(look(), "closed");
         // Something plays, on another login: this one was last heard from long ago.
-        g.play("a", "movie|1", HERE, 1);
+        g.play("a", "movie|1", HERE, 1, false);
         g.state.lock().unwrap().logins.get_mut("a").unwrap().play[0].heard -= HEARD;
-        assert!(look() && g.play("a", "movie|2", THERE, 1));
+        assert!(look() && g.play("a", "movie|2", THERE, 1, false));
     }
 
     #[test]
@@ -986,14 +992,14 @@ mod tests {
                 drop(lease);
             });
             let started = Instant::now();
-            g.play("a", "movie|1", HERE, 1);
+            g.play("a", "movie|1", HERE, 1, false);
             let took = started.elapsed();
             assert!(took >= Duration::from_millis(150) && took < Duration::from_millis(900), "{took:?}");
         });
         let q = quiet();
         let _stuck = q.background("a", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         let started = Instant::now();
-        q.play("a", "movie|1", HERE, 1);
+        q.play("a", "movie|1", HERE, 1, false);
         assert!(started.elapsed() < CLOSING * 2, "but not for ever");
     }
 
@@ -1010,7 +1016,7 @@ mod tests {
         drop((idle, look));
         assert!(g.background("b", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none() && g.in_use("b", true));
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
-        assert!(!g.play("b", "movie|1", HERE, 1), "a play goes ahead, without a look at the address first");
+        assert!(!g.play("b", "movie|1", HERE, 1, false), "a play goes ahead, without a look at the address first");
         g.state.lock().unwrap().away.insert("a".into(), Instant::now() - AWAY);
         g.state.lock().unwrap().away.insert("b".into(), Instant::now() - AWAY);
         assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Yes).is_some());
@@ -1033,7 +1039,7 @@ mod tests {
         assert!(look.is_some() && !g.make_way("a", Kind::Look));
         drop(look);
         g.background("a", Kind::Look, NOW, |_| Leave::No);
-        drop(g.stream(Some("a"), HERE, 1).map(|_s| assert!(!g.make_way("a", Kind::Look), "a player stays")));
+        drop(g.stream(Some("a"), "movie|1", HERE, 1, false).map(|_s| assert!(!g.make_way("a", Kind::Look), "a player stays")));
     }
 
     #[test]
@@ -1060,7 +1066,7 @@ mod tests {
         assert!(g.background("a", Kind::Save, NOW, |_| Leave::Yes).is_none() && !idle.ok(), "fingerprinting leaves at once");
         drop(idle);
         let save = g.background("a", Kind::Save, NOW, |_| Leave::Yes).unwrap();
-        g.play("a", "movie|1", HERE, 1);
+        g.play("a", "movie|1", HERE, 1, false);
         assert!(!save.ok());
     }
 
@@ -1070,7 +1076,7 @@ mod tests {
         drop(g.background("a", Kind::Look, NOW, |_| Leave::Counted));
         assert!(g.closed_since().is_empty(), "it never opened anything");
         drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
-        let s = g.stream(Some("b"), HERE, 1).unwrap();
+        let s = g.stream(Some("b"), "movie|1", HERE, 1, false).unwrap();
         s.stop.spawn(&mut sleeper()).unwrap();
         drop(s);
         assert_eq!(g.closed_since().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["a", "b"]);
@@ -1080,7 +1086,7 @@ mod tests {
     #[test]
     fn a_stream_ends_with_its_answer() {
         let g = quiet();
-        let s = g.stream(None, HERE, 1).unwrap();
+        let s = g.stream(None, "movie|1", HERE, 1, false).unwrap();
         s.stop.spawn(&mut sleeper()).unwrap();
         let stop = s.stop.clone();
         drop(s);
@@ -1090,8 +1096,8 @@ mod tests {
     #[test]
     fn several_panes_on_a_login_are_held_and_closed_one_by_one() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE, 2), "first pane looks up its address");
-        assert!(g.play("a", "movie|2", HERE, 2), "a pane here is not elsewhere");
+        assert!(g.play("a", "movie|1", HERE, 2, true), "first pane looks up its address");
+        assert!(g.play("a", "movie|2", HERE, 2, true), "a pane here is not elsewhere");
         let held = g.held();
         assert_eq!(held.len(), 2, "both panes are held");
         assert_ne!(held[0].id, held[1].id);
@@ -1107,8 +1113,8 @@ mod tests {
     #[test]
     fn another_device_does_not_look_past_panes_here() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE, 2));
-        assert!(!g.play("a", "movie|2", THERE, 2), "another device sees a pane here");
+        assert!(g.play("a", "movie|1", HERE, 2, true));
+        assert!(!g.play("a", "movie|2", THERE, 2, true), "another device sees a pane here");
         assert_eq!(g.held().len(), 2, "both panes are known");
         g.heard("a", "movie|1", true);
         assert_eq!(g.held().len(), 1, "only our pane closed");
@@ -1117,13 +1123,13 @@ mod tests {
     #[test]
     fn a_duplicate_key_replaces_its_pane_without_a_leak() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE, 2));
+        assert!(g.play("a", "movie|1", HERE, 2, true));
         let first = g.state.lock().unwrap().logins.get("a").unwrap().play[0].id;
-        assert!(!g.play("a", "movie|1", HERE, 2), "the same title may still be streaming");
+        assert!(!g.play("a", "movie|1", HERE, 2, true), "the same title may still be streaming");
         assert_eq!(g.held().len(), 1, "one row for one key");
         assert_ne!(g.held()[0].id, first, "the new play replaces the old");
-        assert!(g.play("a", "movie|2", HERE, 2));
-        assert!(!g.play("a", "movie|2", HERE, 2));
+        assert!(g.play("a", "movie|2", HERE, 2, true));
+        assert!(!g.play("a", "movie|2", HERE, 2, true));
         assert_eq!(g.held().len(), 2, "and only its own row");
         assert_eq!(g.state.lock().unwrap().logins.get("a").unwrap().play.iter().filter(|p| p.key == "movie|2").count(), 1);
     }
@@ -1131,7 +1137,7 @@ mod tests {
     #[test]
     fn closing_an_unknown_key_changes_nothing() {
         let g = playing();
-        assert!(g.play("a", "movie|1", HERE, 2));
+        assert!(g.play("a", "movie|1", HERE, 2, true));
         let first = g.held()[0].id;
         g.heard("a", "movie|9", true);
         g.heard("b", "movie|1", true);
@@ -1148,24 +1154,68 @@ mod tests {
         let g = quiet();
         let look = g.background("a", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         look.stop.spawn(&mut sleeper()).unwrap();
-        assert!(g.play("a", "movie|1", HERE, 1));
+        assert!(g.play("a", "movie|1", HERE, 1, true));
         assert!(look.stop.stopped(), "background work yields to a pane");
-        assert!(g.play("a", "movie|2", HERE, 1));
+        assert!(g.play("a", "movie|2", HERE, 1, true));
         let state = g.state.lock().unwrap();
         let keys: Vec<&str> = state.logins.get("a").unwrap().play.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, vec!["movie|1", "movie|2"], "a second pane replaces no other");
     }
 
     #[test]
+    fn five_channels_one_after_another_leave_one_row() {
+        let g = playing();
+        for n in 1..=5 {
+            assert!(g.play("a", &format!("live|{n}"), HERE, 1, false));
+        }
+        let state = g.state.lock().unwrap();
+        let keys: Vec<&str> = state.logins.get("a").unwrap().play.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["live|5"], "an ordinary play replaces the player's last row");
+        drop(state);
+        assert_eq!(g.held().len(), 1, "the household sees one channel");
+    }
+
+    #[test]
+    fn an_ordinary_play_clears_the_panes_before_it() {
+        let g = playing();
+        assert!(g.play("a", "live|1", HERE, 2, true));
+        assert!(g.play("a", "live|2", HERE, 2, true));
+        assert_eq!(g.held().len(), 2, "panes stay beside each other");
+        assert!(g.play("a", "live|3", HERE, 2, false));
+        let state = g.state.lock().unwrap();
+        let keys: Vec<&str> = state.logins.get("a").unwrap().play.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["live|3"], "an ordinary play clears the player's panes");
+        drop(state);
+        assert_eq!(g.held().len(), 1);
+    }
+
+    #[test]
+    fn a_beside_stream_clears_only_its_own_pane() {
+        let g = quiet();
+        assert!(g.play("a", "movie|1", HERE, 2, true));
+        assert!(g.play("a", "movie|2", HERE, 2, true));
+        let _stream = g.stream(Some("a"), "movie|2", HERE, 2, true).unwrap();
+        let state = g.state.lock().unwrap();
+        let keys: Vec<&str> = state.logins.get("a").unwrap().play.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["movie|1"], "the other pane stays");
+        drop(state);
+        let g = quiet();
+        assert!(g.play("a", "movie|1", HERE, 2, true));
+        assert!(g.play("a", "movie|2", HERE, 2, true));
+        let _stream = g.stream(Some("a"), "movie|2", HERE, 2, false).unwrap();
+        assert!(g.state.lock().unwrap().logins.get("a").unwrap().play.is_empty(), "without beside the player's rows go");
+    }
+
+    #[test]
     fn core_looks_up_an_address_only_when_the_login_is_free() {
         let g = playing();
-        assert!(g.play("a", "ep|1", HERE, 1), "first play");
-        assert!(!g.play("a", "ep|1", HERE, 1), "the same title again: it may be streaming");
-        assert!(g.play("a", "ep|2", HERE, 1), "the same player moved on to the next episode");
-        assert!(!g.play("a", "ep|3", THERE, 1), "another device: the first may be streaming");
-        assert!(!g.stream(Some("a"), HERE, 1).unwrap().look);
+        assert!(g.play("a", "ep|1", HERE, 1, false), "first play");
+        assert!(!g.play("a", "ep|1", HERE, 1, false), "the same title again: it may be streaming");
+        assert!(g.play("a", "ep|2", HERE, 1, false), "the same player moved on to the next episode");
+        assert!(!g.play("a", "ep|3", THERE, 1, false), "another device: the first may be streaming");
+        assert!(!g.stream(Some("a"), "ep|1", HERE, 1, false).unwrap().look);
         let q = quiet();
-        assert!(q.play("a", "ep|1", HERE, 1) && q.play("a", "ep|1", HERE, 1), "nothing played lately");
+        assert!(q.play("a", "ep|1", HERE, 1, false) && q.play("a", "ep|1", HERE, 1, false), "nothing played lately");
     }
 
     #[test]
@@ -1176,11 +1226,11 @@ mod tests {
         assert!(g.in_use("a", false) && !g.in_use("b", false));
         drop(lease);
         assert!(!g.in_use("a", false));
-        drop(g.stream(Some("a"), HERE, 1).map(|s| {
+        drop(g.stream(Some("a"), "live|1", HERE, 1, false).map(|s| {
             assert!(g.in_use("a", false));
             s
         }));
-        g.play("a", "live|1", HERE, 1);
+        g.play("a", "live|1", HERE, 1, false);
         assert!(g.in_use("a", false), "sent there a moment ago");
         assert!(!g.in_use("a", true), "unless the only player there is asks");
         g.state.lock().unwrap().logins.get_mut("a").unwrap().play[0].at -= HANDED;
@@ -1190,7 +1240,7 @@ mod tests {
     #[test]
     fn an_ffmpeg_that_falls_silent_ends() {
         let g = quiet();
-        let s = g.stream(None, HERE, 1).unwrap();
+        let s = g.stream(None, "movie|1", HERE, 1, false).unwrap();
         let mut c = Command::new("sh");
         c.args(["-c", "echo hi; exec sleep 30"]).stdout(Stdio::piped());
         let out = s.stop.spawn(&mut c).unwrap().unwrap();

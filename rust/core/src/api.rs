@@ -601,6 +601,11 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     (200, settings_view(core))
 }
 
+/// Whether a player's request asks for a pane beside the others it has (`beside=1`).
+fn beside_request(request: &tiny_http::Request) -> bool {
+    request.url().split_once('?').is_some_and(|(_, q)| crate::parse_query(q).get("beside").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -3150,7 +3155,7 @@ impl Api {
         let printed = match (login.as_deref(), ask) {
             (None, _) => run(&gate::Stop::default(), &mut c)?,
             (Some(login), Ask::Play) => {
-                let playing = GATE.stream(Some(login), by, core.provider.streams_allowed(login))?;
+                let playing = GATE.stream(Some(login), key, by, core.provider.streams_allowed(login), false)?;
                 run(&playing.stop, &mut c)?
             }
             (Some(login), Ask::Look(wait)) => {
@@ -3285,7 +3290,7 @@ impl Api {
         }
         let by = request.remote_addr().map(|a| a.ip());
         // What core itself runs on this login ends here, before the player is told where to go.
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login)));
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, by, core.provider.streams_allowed(&login), beside_request(&request)));
         crate::skips::note_playback();
         if let Some(id) = key.strip_prefix("own:") {
             if id.starts_with("jf-") {
@@ -3407,7 +3412,7 @@ impl Api {
         let by = request.remote_addr().map(|a| a.ip());
         let login = login_of(core, key);
         let allowed = login.as_deref().map_or(1, |l| core.provider.streams_allowed(l));
-        let playing = GATE.stream(login.as_deref(), by, allowed);
+        let playing = GATE.stream(login.as_deref(), key, by, allowed, beside_request(&request));
         crate::skips::note_playback();
         let Some(playing) = playing else {
             let _ = request.respond(tiny_http::Response::from_string("too many streams").with_status_code(503));
@@ -4102,7 +4107,7 @@ impl Api {
     /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
     pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
         let ix = self.index()?;
-        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, None, core.provider.streams_allowed(&login)));
+        let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, None, core.provider.streams_allowed(&login), false));
         crate::skips::note_playback();
         let (url, agent) = self.source(core, &ix, key)?;
         let url = match url.starts_with("http") {
