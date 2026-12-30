@@ -1139,6 +1139,17 @@ pub struct State {
     pub playlists: Option<Vec<model::PlaylistRow>>,
     pub playlist_note: Option<String>,
     pub adding_playlist: bool,
+    /// The page a phone fills the TV's form in on: its address, code and what was added (core's phone_form.rs).
+    pub phone_form: Option<serde_json::Value>,
+    pub phone_form_at: f64,
+    pub playlists_at: f64,
+    /// Whether core is asked about a playlist now, and the one it took last.
+    pub playlist_busy: bool,
+    pub playlist_added: Option<String>,
+    /// Adding a source, by its step (ui/setup.rs).
+    pub(crate) setup: Option<ui::setup::Step>,
+    /// What there is to watch without any source (core's free.rs).
+    pub free: Option<model::Free>,
     /// Add-playlist form: 0 Xtream, 1 M3U, 2 Stalker.
     pub pl_kind: u8,
     pub pl_name: TextEdit,
@@ -1583,7 +1594,10 @@ pub struct State {
     /// Held Left/Right seek repeats in the TV player, for acceleration.
     tv_seek_repeat: u32,
     /// Phone search mode (compact bars): the bottom pill swaps to a search field + close circle.
-    pub phone_search: bool,
+    /// The search page is up, with or without anything typed. A TV's is while its keys are (`ui::tv_finding`).
+    pub search_open: bool,
+    /// What it was opened over: the title that was open, and how far down its page was.
+    search_over: (Vec<Open>, f32),
     pub waves_time: rune::Live<f32>,
     /// Whether the Discovery waves backdrop is currently on screen (set by its on_visible).
     /// Waves animate and re-tint only while this is true and a Discovery page is showing.
@@ -3290,7 +3304,7 @@ fn compute_sorted_owned(cards: &[Card], idx: &[u32], genres: &[String], match_al
 /// inline predicate in `search_page`).
 fn compute_search(cards: &[Card], scope: u8, ty: u8) -> Vec<u32> {
     cards.iter().enumerate().filter(|(_, c)| {
-        (scope == 0 || (scope == 1 && c.owned))
+        (scope == 0 || (scope == 1) == c.owned)
             && (ty == 0 || (ty == 1 && !c.show) || (ty == 2 && c.show))
     }).map(|(i, _)| i as u32).collect()
 }
@@ -3345,7 +3359,7 @@ impl State {
     /// The one-time welcome: nothing configured yet (no playlists, no account, no hand-entered server), or just logged in
     /// to an account with nothing to watch from.
     pub fn welcome_shown(&self) -> bool {
-        self.wants_source() || !self.prefs.welcomed && self.account.is_some() && !self.in_account()
+        self.setup.is_some() || self.wants_source() || !self.prefs.welcomed && self.account.is_some() && !self.in_account()
             && self.playlists.as_ref().is_some_and(|p| p.is_empty()) && self.prefs.server_base.is_empty()
     }
 
@@ -3507,8 +3521,9 @@ impl State {
         if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(Self::dest_nav_key(self.dest), true); }
     }
 
-    pub fn sign_out(&mut self) {
-        net::post_then(&self.handle, "/account/logout", "{}".to_string(), |s: &mut State, r, tx| {
+    /// Signs this device out. `keep`: what the account had stays on it, as this device's own.
+    pub fn sign_out(&mut self, keep: bool) {
+        net::post_then(&self.handle, "/account/logout", serde_json::json!({ "keep": keep }).to_string(), move |s: &mut State, r, tx| {
             // Always clear the local account state, whatever core answered: a failed or
             // unreachable logout must not leave this device believing it is signed in.
             // Core's logout clears locally and returns ok even if the account server
@@ -3526,7 +3541,7 @@ impl State {
             s.sign_in_note = None;
             s.account_note = None;
             match r {
-                Ok(v) if v["ok"] == true => {}
+                Ok(v) if v["ok"] == true => if !keep { s.forget_account() },
                 Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("Couldn't sign out").to_string()),
                 Err(e) => s.account_note = Some(format!("Couldn't sign out ({e})")),
             }
@@ -3536,6 +3551,12 @@ impl State {
             s.load_settings_keys();
             s.load_home(0, tx.clock());
             s.load_home(1, tx.clock());
+            s.load_library();
+            s.load_owned();
+            s.load_profiles();
+            s.load_addons();
+            s.load_jellyfin();
+            s.load_reminders();
             // On TV, sign-out goes straight to re-authentication: the sign-in page (QR +
             // 8-digit pairing code), focused on its Back button. Phone/desktop keep the
             // normal Settings Account flow.
@@ -3546,9 +3567,35 @@ impl State {
         });
     }
 
+    /// What the account that was left had, out of the app: the next person mustn't see it, meet its PIN or be given its keys.
+    pub(crate) fn forget_account(&mut self) {
+        self.live = Default::default();
+        (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
+        self.watching.clear();
+        self.profiles.clear();
+        let p = &mut self.prefs;
+        p.pin.clear();
+        p.hidden.clear();
+        p.hidden_unlocked = false;
+        p.tmdb_key.clear();
+        p.omdb_key.clear();
+        self.save_prefs_checked();
+    }
+
     pub fn load_playlists(&mut self) {
         net::get(&self.handle, "/api/playlists", |s: &mut State, r: Result<Vec<model::PlaylistRow>, String>, _| {
             if let Ok(rows) = r { s.playlists = Some(rows); }
+        });
+    }
+
+    /// What is free to watch, which isn't shown beside a playlist unless it's asked for.
+    pub fn load_free(&mut self) {
+        net::get(&self.handle, "/api/free", |s: &mut State, r: Result<model::Free, String>, _| if let Ok(f) = r { s.free = Some(f); });
+    }
+
+    pub fn set_free(&mut self, on: bool) {
+        net::post_then(&self.handle, "/api/free", serde_json::json!({ "on": on }).to_string(), |s: &mut State, r, _| {
+            if let Some(f) = r.ok().and_then(|v| serde_json::from_value(v).ok()) { s.free = Some(f); }
         });
     }
 
@@ -3638,7 +3685,7 @@ impl State {
             match done {
                 Ok(a) => {
                     s.addons = Some(a);
-                    if action == "add" { s.addon_edit = TextEdit::new(""); s.settings_form = None; }
+                    if action == "add" { s.addon_edit = TextEdit::new(""); s.settings_form = None; s.set_up_added(ui::setup::Added::Addon, tx); }
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
                 Err(e) => s.addon_note = Some(e),
@@ -3695,6 +3742,7 @@ impl State {
                         s.jellyfin_password = TextEdit::new("").secure();
                         if matches!(action, "password" | "quick-check") { s.settings_form = None; }
                         s.jellyfin_note = Some(catalog_error.unwrap_or_else(|| "Jellyfin connected.".into()));
+                        if matches!(action, "password" | "quick-check") { s.set_up_added(ui::setup::Added::Jellyfin, tx); }
                         s.load_owned(); s.load_library(); s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                     }
                 }
@@ -3859,19 +3907,24 @@ impl State {
             "STALKER" => { body["macAddress"] = self.pl_mac.text.trim().into(); }
             _ => {}
         }
+        if self.playlist_busy { return; }
+        (self.playlist_busy, self.playlist_note) = (true, None);
         net::post_then(&self.handle, "/api/playlists/add", body.to_string(), |s: &mut State, r, tx| {
+            s.playlist_busy = false;
             match r {
                 Ok(v) if v["ok"] == true => {
+                    s.playlist_added = v["uid"].as_str().map(str::to_owned);
                     s.pl_name = TextEdit::new(""); s.pl_url = TextEdit::new(""); s.pl_user = TextEdit::new("");
                     s.pl_pass = TextEdit::new("").secure(); s.pl_mac = TextEdit::new("");
                     s.adding_playlist = false;
-                    s.playlist_note = Some("Playlist added — its lists are loading.".into());
-                    s.mark_welcomed();
+                    s.playlist_note = Some("Playlist added. Its lists are loading.".into());
+                    s.set_up_added(ui::setup::Added::Playlist, tx);
                     s.load_playlists();
+                    s.load_free();
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
                 Ok(v) => s.playlist_note = Some(v["error"].as_str().unwrap_or("Couldn't add that playlist").to_string()),
-                Err(e) => s.playlist_note = Some(format!("Couldn't add that playlist ({e})")),
+                Err(e) => { eprintln!("jasktv: add playlist: {e}"); s.playlist_note = Some("Couldn’t add that playlist. Try again.".into()); }
             }
         });
     }
@@ -4265,11 +4318,12 @@ impl State {
                 }
                 s.account = Some(a);
             }
-            if !s.signed_in() {
+            // Another account's channels and server. With no account at all both work, so only a change clears them.
+            if identity_changed {
                 s.server_request += 1;
-                s.server = ServerState::Checking;
+                (s.server, s.server_due) = (ServerState::Checking, 0.0);
+                s.live = Default::default();
             }
-            if !s.signed_in() { s.live = Default::default(); }
             // The transition into the account also covers states `joined` misses
             // (standalone/waiting -> signed_in never passed through `signing_in`,
             // and `signed_in()` is true for standalone): open the catch-up window
@@ -4314,7 +4368,7 @@ impl State {
             if s.dest == Dest::Settings && s.in_account() && !was_in_account { s.approve_code_edit = TextEdit::new(""); s.account_note = None; }
             // At the start too: whether it has Premium is shown on every page.
             if s.in_account() && !was_in_account { s.load_account_devices(); }
-            if s.signed_in() && (joined || s.server_due == 0.0) { s.check_servers(); }
+            if joined || s.server_due == 0.0 { s.check_servers(); }
             if s.pending_open_url.is_some() { s.consume_pending_open_url(tx); }
         });
     }
@@ -4340,7 +4394,7 @@ impl State {
             // A device being set up hears of its server at any moment.
             s.server_due = tx.clock() + if s.syncing.settling && !matches!(&s.server, ServerState::Connected(_)) { 2.0 }
                 // A device that plays from a server notices at once when there's one, as after the PC was started.
-                else if !matches!(&s.server, ServerState::Connected(_)) && !s.keeps_library() { 4.0 } else { 30.0 };
+                else if !matches!(&s.server, ServerState::Connected(_)) && !s.keeps_library() && s.signed_in() { 4.0 } else { 30.0 };
             tx.wake_at_key(rune::WakeKey::new(0x53525652), s.server_due);
         });
     }
@@ -4356,8 +4410,7 @@ impl State {
             && self.personal_collection.is_none()
             && !self.show_sign_in
             && !self.welcome_shown()
-            && self.results.is_none()
-            && self.searched.is_empty()
+            && self.search_closed()
     }
 
     fn load_home(&mut self, i: usize, clock: f64) {
@@ -4641,6 +4694,7 @@ impl State {
         self.load_profiles();
         self.load_reminders();
         self.load_known_scores();
+        self.load_free();
         net::get(&self.handle, &format!("/api/library?{}", self.source_query()), move |s: &mut State, r: Result<Library, String>, _| {
             if s.library_request != request { return; }
             if let Ok(l) = r {
@@ -4900,13 +4954,15 @@ impl State {
 
     /// The search page's filtered titles (scope/type chips), cached per results revision and chip selection: the first
     /// `n`, or with `rest` those after them. Result order is preserved.
-    pub(crate) fn search_listing(&self, n: usize, rest: bool) -> std::rc::Rc<[Card]> {
+    pub(crate) fn search_listing(&self, n: usize, rest: bool) -> std::rc::Rc<[Card]> { self.search_listing_in(self.search_scope, self.search_type, n, rest) }
+
+    /// The same for a `scope` (0 everything, 1 what is owned, 2 what isn't) and kind of its own.
+    pub(crate) fn search_listing_in(&self, scope: u8, ty: u8, n: usize, rest: bool) -> std::rc::Rc<[Card]> {
         let source: &[Card] = self.results.as_deref().unwrap_or(&[]);
-        let (scope, ty) = (self.search_scope, self.search_type);
         let key = ListingKey {
             rev: self.listing_rev,
             src: (source.as_ptr() as usize, source.len()),
-            kind: LIST_SEARCH, a: scope, b: ty, c: n.min(127) as u8 * 2 + u8::from(rest),
+            kind: LIST_SEARCH, a: scope + if self.search_going().is_empty() { 0 } else { 10 }, b: ty, c: n.min(127) as u8 * 2 + u8::from(rest),
             show_anime: false, show_nsfw: false, match_all: false, genres: Vec::new(),
         };
         self.listing(key, || {
@@ -5098,7 +5154,7 @@ impl State {
         self.skip_row_memory_once = None;
         let was = self.dest;
         let route_changed = was != d || !self.open.is_empty() || self.personal_collection.is_some()
-            || self.results.is_some() || !self.searched.is_empty();
+            || !self.search_closed();
         if route_changed { self.images.on_route_change(); }
         // A route change invalidates the async startup cached-view preload: its results
         // were read for the route/account at launch and must not land on this one.
@@ -5112,7 +5168,7 @@ impl State {
             self.carousel_active.clear();
         }
         self.personal_collection = None;
-        self.phone_search = false;
+        (self.search_open, self.search_over) = (false, Default::default());
         if self.tv_keys && self.tv_field_key == "search" { self.close_tv_keyboard(); }
         // Live TV opens on its tab, not on the page last left inside it.
         self.live.close();
@@ -5122,11 +5178,8 @@ impl State {
         self.focus_back = None;
         self.dismiss_show_sources();
         self.open.clear();
-        // Search text carries between the two homes (the same title search), re-routed by the
-        // next poll; anywhere else it clears, as before, so Settings/Library stay reachable
-        // from a search.
-        let carry = was != d && was.home().is_some() && d.home().is_some();
-        if !carry { self.query = TextEdit::new(""); }
+        // Going to a page leaves the search, whichever page it is.
+        self.query = TextEdit::new("");
         self.searched.clear();
         self.search_due = None;
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -5451,7 +5504,7 @@ impl State {
     fn sync_header_opacity(&mut self) {
         if ui::tv_layout() {
             let engaged = self.search_focus
-                || self.phone_search
+                || self.search_open
                 || self.tv_keys
                 || !self.searched.is_empty()
                 || self.results.is_some()
@@ -5479,7 +5532,7 @@ impl State {
         // Desktop browse: the title/back block fades to 0 with scroll; search and the circle beside it dim.
         // Nothing scrolls under it on the Live guide, so there it stays as it is.
         let scroll_y = if self.live_guide_shown() { 0.0 } else { self.page_scroll_y };
-        let engaged = self.search_focus || !self.searched.is_empty() || self.results.is_some();
+        let engaged = self.search_focus || !self.search_closed();
         let (header, target) = desktop_header_targets(false, false, scroll_y, engaged);
         let tabs = ui::live_header_tabs(self);
         let target = if tabs { desktop_header_title_opacity_target(scroll_y * 96.0 / LIVE_TITLE_GONE) } else { target };
@@ -5760,7 +5813,51 @@ impl State {
     pub(crate) fn tv_typing(&self) -> bool { self.tv_keys && (self.tv_field_key != "search" || self.tv_keyboard_system) }
 
     /// A TV's search, with the remote on its first key.
+    /// No search is up.
+    pub(crate) fn search_closed(&self) -> bool { !self.search_open && self.results.is_none() && self.searched.is_empty() }
+
+    /// The search page, over whatever is there now.
+    pub(crate) fn begin_search(&mut self) {
+        // From a title it found, back to what was found.
+        if self.search_open { self.open.clear(); return; }
+        self.search_open = true;
+        self.search_over = (std::mem::take(&mut self.open), self.page_scroll_y);
+        self.filter_search();
+        self.dismiss_show_sources();
+        self.images.on_route_change();
+        self.set_tv_scroll(0.0);
+        self.sync_desktop_header();
+    }
+
+    /// What a search looks through at first: in the Library what is there, everywhere else everything.
+    fn filter_search(&mut self) {
+        self.search_type = ui::FIND_ALL;
+        self.search_scope = u8::from(self.dest == Dest::Library && self.library.as_ref().is_some_and(|l| !l.owned.is_empty()));
+    }
+
+    /// Out of the search, to the page it was opened over, where it was.
+    pub(crate) fn close_search(&mut self, tx: &mut Tx) {
+        self.search_open = false;
+        self.search_focus = false;
+        self.query = TextEdit::new("");
+        self.searched.clear();
+        (self.search_due, self.search_waits, self.search_whole) = (None, 0, false);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        net::cancel_search();
+        (self.results, self.found) = (None, Found::default());
+        let (open, y) = std::mem::take(&mut self.search_over);
+        self.open = open;
+        self.bump_listing_rev();
+        self.images.on_route_change();
+        if tx.text_focused() { tx.blur(); }
+        tx.instant();
+        if y > 0.0 { tx.scroll_to_y("page", y); }
+        self.set_tv_scroll(y);
+        self.sync_desktop_header();
+    }
+
     pub(crate) fn open_tv_search(&mut self, tx: &mut Tx) {
+        if self.search_closed() { self.filter_search(); }
         self.open_tv_keyboard("search");
         tx.focus_when_shown("kb-a", true);
     }
@@ -8056,9 +8153,8 @@ fn poll_search(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let q = s.query.text.trim().to_string();
     let mut changed = false;
     if q != s.searched {
-        // A search is over everything, whichever page it's typed on; the kind picked on the results page stays while the
-        // words are changed.
-        if s.searched.is_empty() { s.search_scope = 0; s.search_type = 0; }
+        // The filters picked stay while the words are changed.
+        if !q.is_empty() && !ui::on_tv() && !s.search_open { s.begin_search(); }
         s.searched = q.clone();
         s.images.on_route_change();
         s.search_generation = s.search_generation.wrapping_add(1);
@@ -8255,7 +8351,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // card itself (row path + bare key) and must not be overridden by the stale saved
     // offset. The flag is consumed here exactly once and only within its grace window.
     let back_reveal_suppress = s.back_reveal_at.take().is_some_and(|at| up_flag_fresh(at, now));
-    if !back_reveal_suppress && s.open.len() < s.prev_open_len && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() {
+    if !back_reveal_suppress && s.open.len() < s.prev_open_len && s.open.is_empty() && s.search_closed() {
         let y = if s.personal_collection.is_some() { s.personal_scroll } else { s.page_scroll[s.scroll_slot()] };
         if y > 0.0 { tx.scroll_to_y("page", y); }
     }
@@ -8536,6 +8632,12 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if !s.syncing_asked && now - s.syncing_at >= every { s.load_syncing(now); }
         if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     }
+    s.follow_phone_form(now, tx);
+    // How much of a playlist just added is here.
+    if s.setup == Some(ui::setup::Step::Added(ui::setup::Added::Playlist)) {
+        if now - s.playlists_at >= 1.0 { s.playlists_at = now; s.load_playlists(); }
+        tx.wake_after(std::time::Duration::from_secs(1));
+    }
     // A sign-in nobody answered goes when the other device has stopped waiting.
     if let Some(left) = s.asks.first().map(|a| (a.until - net::wall_ms() as f64) / 1000.0) {
         if left <= 0.0 { s.asks.remove(0); } else { tx.wake_after(std::time::Duration::from_secs_f64(left.min(600.0) + 0.1)); }
@@ -8582,7 +8684,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let discovery = s.play.is_none() && s.open.is_empty() && s.personal_collection.is_none()
         && !s.show_sign_in && !s.welcome_shown()
-        && s.results.is_none() && s.searched.is_empty()
+        && s.search_closed()
         && s.dest.home_index().is_some_and(|i| s.scope[i] == 0 && s.homes[i].as_ref().is_some_and(|h| !h.featured.is_empty()));
     if !discovery { s.hero_visible = [false; 2]; }
     // 0.25 s, not 0.1: the TV tick is 100 ms and a Fire TV frame can take ~0.33 s, so a
@@ -8592,7 +8694,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let waves_mode = s.waves_mode();
     // The waves are behind Discovery alone, on every device.
     let waves_page = if ui::tv_layout() {
-        s.open.is_empty() && s.personal_collection.is_none() && s.results.is_none() && s.searched.is_empty() && s.dest.home_index().is_some()
+        s.open.is_empty() && s.personal_collection.is_none() && s.search_closed() && s.dest.home_index().is_some()
     } else { ui::page_waves(s) };
     let waves_on_screen = waves_page && s.waves_visible && s.play.is_none() && !s.scanning_qr
         && !s.show_sign_in && !s.welcome_shown() && s.handle.is_minimized() != Some(true);
@@ -9712,14 +9814,17 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Let the modal TV keyboard dismiss itself and restore focus to its trigger.
         return false;
     }
+    if matches!(&ev.key, Key::Escape) && s.setup.is_some() && !s.show_sign_in {
+        if !tx.key_repeat() { s.setup_back(tx); }
+        return true;
+    }
     if matches!(&ev.key, Key::Escape) && s.show_sign_in && !s.scanning_qr {
         if !tx.key_repeat() { s.sign_in_back(tx); }
         return true;
     }
-    if matches!(&ev.key, Key::Escape) && std::mem::take(&mut s.phone_search) { s.query = TextEdit::new(""); return true; }
     #[cfg(target_os = "android")]
     if matches!(&ev.key, Key::Escape) && s.scanning_qr { s.stop_qr_scan(); s.account_note = None; s.sign_in_note = None; return true; }
-    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) {
+    if s.dest.is_live_page() && matches!(&ev.key, Key::Escape) && (!s.search_open || s.live.listing()) {
         if s.live.close_picker() { tx.instant(); return true; }
         if s.open.is_empty() && (s.close_week_game(tx) || s.live_back(tx)) { return true; }
     }
@@ -9736,6 +9841,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // there instead of exiting the page or, on Android, the app.
     if s.open.last().is_some_and(|o| o.sources.is_some()) || s.show_sources_open || s.show_season_download_open
         || s.downloads_open || s.syncing_open || s.account_open || s.files_open() || s.menu.is_some() || s.tv_context.is_some() || s.tv_typing() || s.pin_entry.is_some() || s.asking() { return false; }
+    if matches!(&ev.key, Key::Escape) && s.search_open && s.open.is_empty() { s.close_search(tx); return true; }
     // Desktop inline search: Escape clears the query and drops focus in one press so arrows
     // leave the field instead of staying trapped in the text editor.
     if matches!(&ev.key, Key::Escape) && (tx.focused() == Some("search") || tx.focused_path().is_some_and(|p| p.split('/').any(|k| k == "search"))) {
@@ -10203,7 +10309,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         query: TextEdit::new(""),
         account: None, account_at: -10.0, account_sync_until: 0.0, syncing: Default::default(), syncing_open: false, syncing_at: -30.0, just_joined: false, syncing_asked: false,
         sign_in_note: None, sign_up_open: false, show_sign_in: false, pending_open_url: None,
-        playlists: None, playlist_note: None, adding_playlist: false, pl_kind: 0,
+        playlists: None, playlist_note: None, adding_playlist: false, phone_form: None, phone_form_at: -10.0, playlists_at: 0.0, playlist_busy: false, playlist_added: None, setup: None, free: None, pl_kind: 0,
         pl_name: TextEdit::new(""), pl_url: TextEdit::new(""), pl_user: TextEdit::new(""),
         pl_pass: TextEdit::new("").secure(), pl_mac: TextEdit::new(""),
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, title_pressed: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
@@ -10293,7 +10399,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         tv_focus_ctx: None, tv_context: None, tv_context_restore: None, play_focus_pending: false, tv_ok_down: None, tv_long_fired: false,
         tv_hold_ring: None, tv_hold_progress: rune::Live::new(0.0), tv_pointer_hold: None, tv_up_hold: TvUpHold::Idle, up_to_nav_pending: None, back_reveal_at: None, title_entry_at: None, title_entry_touched: false, tv_repeat_at: None, tv_repeat_steps: 0, tv_last_move: None,
         tv_synthetic_enter: false, tv_seek_repeat: 0,
-        phone_search: false,
+        search_open: false, search_over: (Vec::new(), 0.0),
         waves_time: rune::Live::new(0.0),
         waves_visible: false,
         waves_opacity: rune::Live::new(0.0),

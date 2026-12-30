@@ -9,8 +9,10 @@ pub(crate) mod shortcuts;
 #[cfg(test)]
 mod parity;
 pub(crate) mod anime;
+pub(crate) mod setup;
 mod sign_in;
 mod syncing;
+mod free;
 pub(crate) mod tv_metrics;
 mod tv;
 
@@ -686,7 +688,7 @@ fn nav_exit_returns_to_top(within: bool, tv: bool, live_page: bool, focused: Opt
 /// control, with no heading pill to intercept. Key construction mirrors
 /// `personal_sections`/`home_page`/`home_dest_page` here; keep the three in step.
 pub(crate) fn tv_topbar_down_target(s: &State) -> Option<(String, bool)> {
-    if !s.open.is_empty() || s.personal_collection.is_some() || s.results.is_some() || !s.searched.is_empty()
+    if !s.open.is_empty() || s.personal_collection.is_some() || !s.search_closed()
         || s.show_sign_in || s.welcome_shown() {
         return None;
     }
@@ -1630,7 +1632,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     if s.welcome_shown() {
-        return welcome_page(s, w, h).children(desktop_layout().then(|| drag_strip(0.0))).tv_scope();
+        let page = setup::page(s, w, h).children(desktop_layout().then(|| drag_strip(0.0))).tv_scope();
+        return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     // Desktop pages scroll behind the header, all but the Live guide, whose controls and time ruler stay put below it.
     settings::lay_out(w);
@@ -1670,7 +1673,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let page_dest = s.dest;
     let page_collection = s.personal_collection;
     let page_slot = s.scroll_slot();
-    let save_scroll = s.open.is_empty() && s.results.is_none() && s.searched.is_empty();
+    let save_scroll = s.open.is_empty() && s.search_closed();
     let content = if s.dest.is_live_page() && s.open.is_empty() && !searching(s) {
         page // Live owns both scroll axes and keeps its toolbar outside the viewport;
              // wrapping it in the page scroll too would double-scroll the guide (and duplicate
@@ -1693,7 +1696,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                 // route no longer saves scroll.
                 s.set_tv_scroll(pos.offset[1]);
                 // Ignore a final offset from a route which has just been unmounted.
-                if save_scroll && s.open.is_empty() && s.results.is_none() && s.searched.is_empty()
+                if save_scroll && s.open.is_empty() && s.search_closed()
                     && s.dest == page_dest && s.personal_collection == page_collection && s.scroll_slot() == page_slot {
                     if page_collection.is_some() { s.personal_scroll = pos.offset[1]; }
                     else { s.page_scroll[page_slot] = pos.offset[1]; }
@@ -1707,7 +1710,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
         row().w_full().h_full().child(tv::find_keys(s)).child(el().grow(1.0).shrink().min_w(0.0).h_full().child(content))
     } else { content };
     // Settings keeps its list of pages beside the one that's open.
-    let content = if s.dest == Dest::Settings && s.open.is_empty() && s.results.is_none() && s.searched.is_empty() && s.personal_collection.is_none() && settings::beside() {
+    let content = if s.dest == Dest::Settings && s.open.is_empty() && s.search_closed() && s.personal_collection.is_none() && settings::beside() {
         row().w_full().h_full().child(settings::list(s, header_height, under_header)).child(el().grow(1.0).shrink().min_w(0.0).h_full().child(content))
     } else { content };
     // Keep chrome and the background mounted across navigation. A route owns its whole
@@ -1715,7 +1718,8 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let route = if let Some(open) = s.open.last() {
         format!("title-{}", open.card.key)
     } else if searching(s) {
-        "search".to_string()
+        // Not the field's own key, which is what is gone to by name.
+        "search-page".to_string()
     } else if s.dest.is_live_page() {
         format!("live-{}", s.live.route())
     } else if let Some(collection) = s.personal_collection {
@@ -2441,7 +2445,7 @@ fn sidebar(s: &State, h: f32) -> El {
             .pin(Some(0.0), Some((logo_height - logo_width) / 2.0), None, None));
     bar = bar.child(row().key("sidebar-brand").w_full().h(brand_h).center().child(logo)).child(el().h(SPACE));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
-        let selected = d == s.dest && s.searched.is_empty() && s.open.is_empty();
+        let selected = d == s.dest && s.search_closed() && s.open.is_empty();
         // Greyed out where there's nothing in it and nothing can be added here. On a computer, this is where it's added.
         let greyed = d == Dest::Library && !s.library_available() && !s.keeps_library();
         let ic = match d { Dest::Home => &icons::HOME, Dest::Movies => &icons::MOVIE, Dest::Shows => &icons::TV, Dest::Live => &icons::LIVE, Dest::Library => &icons::SERVER, Dest::Settings => &icons::GEAR };
@@ -2486,7 +2490,7 @@ fn sidebar(s: &State, h: f32) -> El {
             bar = bar.child(if pictures { keep_watching_picture(s, w, i, across) } else { keep_watching_row(s, w, i, across) });
         }
     }
-    let on = s.dest == Dest::Settings && s.searched.is_empty() && s.open.is_empty();
+    let on = s.dest == Dest::Settings && s.search_closed() && s.open.is_empty();
     let settings_row = row().key("nav-settings").w_full().h(nav).radius(11.0).px(10.0).gap(10.0).items_center()
         .fill(if on { white(0.17) } else { white(0.0) }).hover_fill(if on { white(0.17) } else { white(0.08) }).cursor(Cursor::Pointer)
         .help(shortcuts::key_of(shortcuts::Do::Page(Dest::Settings))).on_press(|s: &mut State, tx: &mut Tx| s.select(Dest::Settings, tx))
@@ -2681,7 +2685,7 @@ fn download_speed_bars(s: &State, height: f32) -> El {
 /// JASKTV_PHONE phone-layout test override in forced_phone().)
 fn bars(s: &State, w: f32, root: El) -> El {
     let small = compact();
-    let on = |d: Dest| d == s.dest && s.searched.is_empty() && s.open.is_empty();
+    let on = |d: Dest| d == s.dest && s.search_closed() && s.open.is_empty();
     // Live glass; Rune blurs the page once for all the pills and circles side by side.
     let mut tabs = glass_live(row().key("tabs").h(if small { 56.0 } else { 54.0 }).radius(if small { 28.0 } else { 27.0 }).padding(4.0).gap(2.0).items_center(), 36.0, 0.42)
         .directional_focus();
@@ -2753,15 +2757,14 @@ fn bars(s: &State, w: f32, root: El) -> El {
         // circles clear glass_circle's help (it ghosted after a tap); the label keeps the name.
         let search_circle = glass_circle(&icons::SEARCH, "Search", 56.0).help("").label("Search").key("nav-search")
             .tv().on_press(|s: &mut State, tx: &mut Tx| {
-                s.phone_search = true;
-                s.sync_desktop_header();
+                s.begin_search();
                 // Land keyboard focus in the field that just mounted (the circle's own focus
                 // stop unmounts with it), so typing works immediately on keyboard/D-pad too.
                 tx.focus_when_shown("search", true);
             });
         let close_circle = glass_circle(&icons::CLOSE, "Close search", 56.0).help("").label("Close search").key("nav-search-close")
-            .tv().on_press(|s: &mut State, _tx: &mut Tx| { s.phone_search = false; s.search_focus = false; s.query = rune::TextEdit::new(""); s.sync_desktop_header(); });
-        let bottom = if s.phone_search {
+            .tv().on_press(|s: &mut State, tx: &mut Tx| s.close_search(tx));
+        let bottom = if s.search_open {
             let placeholder = SEARCH_WORDS;
             let field = text_input(&s.query, TextStyle::new(15.0, 400.0))
                 .key("search").label(placeholder).placeholder(placeholder, c(0xB0B0B0))
@@ -2882,7 +2885,7 @@ fn watchlist_card(s: &State, card: &Card, width: f32, key: String, line: Option<
 const SEARCH_WORDS: &str = "Movies, shows, channels, games";
 
 /// A search's results are up, whichever page it was asked from.
-pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (s.results.is_some() || !s.searched.is_empty() || tv_finding(s)) }
+pub(crate) fn searching(s: &State) -> bool { s.open.is_empty() && (!s.search_closed() || tv_finding(s)) }
 
 /// A TV's search is what shows: its keys at the left, and beside them what they find.
 pub(crate) fn tv_finding(s: &State) -> bool {
@@ -2901,9 +2904,18 @@ fn first_found(s: &State) -> Option<String> {
         .or_else(|| s.search_listing(1, false).first().map(|x| format!("search-0-{}", x.key)));
     match s.search_type {
         FIND_CHANNELS => row("channels"), FIND_GAMES => row("games"), FIND_PEOPLE => row("people"),
-        FIND_ALL if s.search_scope == 0 => s.found.order.iter().map(String::as_str).chain(["people"]).find_map(|k| if k == "titles" { title() } else { row(k) }).or_else(title),
+        FIND_ALL if s.search_scope == 0 => search_order(s).into_iter().find_map(|k| if k == "titles" { title() } else { row(k) }),
         _ => title(),
-    }
+    }.or_else(|| search_order(s).into_iter().find_map(|k| if k == "titles" { s.search_listing_in(2, FIND_ALL, 1, false).first().map(|x| format!("search-else-0-{}", x.key)) } else { row(k) }))
+}
+
+/// The kinds found, in the order they're shown: as core says, but channels and games first where someone was in Live TV.
+fn search_order(s: &State) -> Vec<&str> {
+    // Core hasn't said yet which kind comes first.
+    let unsaid = !s.found.order.iter().any(|k| k == "titles");
+    let mut all: Vec<&str> = unsaid.then_some("titles").into_iter().chain(s.found.order.iter().map(String::as_str)).chain(["people"]).collect();
+    if s.dest.is_live_page() { all.sort_by_key(|k| match *k { "channels" => 0, "games" => 1, _ => 2 }); }
+    all
 }
 
 /// Whether posters have their titles under them: always among a search's results, which are read rather than recognised.
@@ -2956,8 +2968,8 @@ fn search_field(s: &State, wide: f32) -> El {
         .grow(1.0)
         .shrink()
         .on_edit(|s: &mut State| &mut s.query)
-        // Engaging search undims the TV bar and the desktop header.
-        .on_focus_change(|s: &mut State, on, _| { s.search_focus = on; s.sync_desktop_header(); });
+        // Going past it with Tab isn't asking for it.
+        .on_focus_change(|s: &mut State, on, tx: &mut Tx| { s.search_focus = on; if on && !tx.focus_visible() { s.begin_search(); } s.sync_desktop_header(); });
     let r = row()
         .w_full()
         .h(SEARCH_H)
@@ -2973,16 +2985,16 @@ fn search_field(s: &State, wide: f32) -> El {
         .cursor(Cursor::Text)
         .child(icon(&icons::SEARCH, 18.0).color(c(0xD8D8D8)).live_opacity(&s.desktop_header_opacity))
         .child(field.live_opacity(&s.desktop_header_opacity));
-    if !s.query.text.is_empty() {
+    if s.search_open || !s.query.text.is_empty() {
         r = r.child(
-            el().size(24.0, 24.0)
+            el().key("search-close").size(24.0, 24.0)
                 .radius(12.0)
                 .center()
                 .cursor(Cursor::Pointer)
                 .hover_fill(white(0.1))
-                .help("Clear search")
+                .help("Close search")
                 .tv()
-                .on_press(|s: &mut State| s.query = rune::TextEdit::new(""))
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_search(tx))
                 .child(icon(&icons::CLOSE, 14.0).color(c(0xD0D0D0))),
         );
     } else if wide >= 275.0 && !cfg!(target_os = "android") && !forced_phone() {
@@ -3130,6 +3142,12 @@ struct CardOpts<'a> {
     rotating: bool,
 }
 
+/// A network's logo in `b`: in white, or as it is when it fills its whole box (NHK G's red one), which in white is only a box.
+fn network_logo(b: El, img: &rune::Image, url: &str) -> El {
+    let b = b.pixels_fit(img.pixels(), SurfaceFit::Fit);
+    if net::solid_logo(url) { b.radius(1.0) } else { b.pixels_tint(Color::WHITE) }
+}
+
 /// The frosted quality/network pill, hung over the art's top-right corner by `overhang`.
 /// The quality wordmark and the network logo stand the same height, centred in the pill.
 fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> Option<El> {
@@ -3139,16 +3157,16 @@ fn network_quality_pill(s: &State, card: &Card, overhang: f32, owner: &str) -> O
     // whose slot is gone and falls back to this card's last-good logo.
     let logo = card.network_logo.as_deref().filter(|l| !l.is_empty())
         .map(|l| net::image(l, "w154"))
-        .and_then(|u| s.images.visible_image_fb(&s.handle, &art_owner_base(owner, &card.key, "logo"), &u));
+        .and_then(|u| Some((s.images.visible_image_fb(&s.handle, &art_owner_base(owner, &card.key, "logo"), &u)?, u)));
     if quality(card.quality).is_none() && logo.is_none() { return None; }
     let mut pill = frost(row().pin(None, Some(-overhang), Some(-overhang), None).h(tv_metrics::PILL_H).px(tv_metrics::PILL_PX).gap(tv_metrics::PILL_GAP).radius(tv_metrics::PILL_RADIUS).items_center());
     if let Some(q) = quality(card.quality) {
         pill = pill.child(quality_wordmark(q, tv_metrics::PILL_MARK_H));
     }
-    if let Some(img2) = logo {
+    if let Some((img2, url)) = logo {
         // Height matched to the wordmark, width capped so wide marks stay inside the pill:
         // Rune takes the width from the image's own aspect ratio within that cap.
-        pill = pill.child(el().h(tv_metrics::PILL_MARK_H).max_w(tv_metrics::PILL_LOGO_MAX_W).pixels_fit(img2.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE));
+        pill = pill.child(network_logo(el().h(tv_metrics::PILL_MARK_H).max_w(tv_metrics::PILL_LOGO_MAX_W), &img2, &url));
     }
     Some(pill)
 }
@@ -4487,6 +4505,11 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
     let Some(home) = &s.homes[i] else {
         return page.child(your_content).child(discovery_section(s, discovery_content.child(el().pl(page_start() + content_inset()).pr(right_pad()).child(label("Loading your catalogue…", 15.0, 500.0, c(DIM)).wrap())), w));
     };
+    // Nothing to browse here yet: how to get something, and what is free.
+    let bare = home.shelves.is_empty() && home.all.is_empty() && home.featured.is_empty();
+    if bare && s.playlists.as_ref().is_some_and(|p| p.is_empty()) {
+        return page.child(your_content.child(free::add_source(i)).children((i == 0).then(|| free::rows(s, w, Some(false))).flatten()));
+    }
     // Vertical virtualization of the Discovery shelves: TV only, rotation off (the
     // rotating rail keeps its exact eager shelves), and only with at least three
     // non-empty Discovery shelves — below that the eager column is already small and
@@ -4705,7 +4728,7 @@ fn discovery_section(s: &State, content: El, w: f32) -> El {
 /// scroller repaints the whole page every frame), and `page_head` and the hero's own wash cover them down to the first
 /// shelf. Every other page is plain black.
 pub(crate) fn page_waves(s: &State) -> bool {
-    !on_tv() && s.waves_mode() != "off" && s.open.is_empty() && s.results.is_none() && s.searched.is_empty()
+    !on_tv() && s.waves_mode() != "off" && s.open.is_empty() && s.search_closed()
         && s.personal_collection.is_none()
         && s.dest.home_index().is_some_and(|i| s.homes[i].as_ref().is_some_and(|home| !home.featured.is_empty()))
 }
@@ -4989,69 +5012,86 @@ const FIND_PEOPLE: u8 = 5;
 fn search_page(s: &State, w: f32) -> El {
     let q = s.query.text.trim().to_string();
     let inset = page_start() + content_inset();
-    // A TV's search opens before there is anything to look for.
-    if q.is_empty() {
-        let saved: std::rc::Rc<[Card]> = s.library.as_ref().map_or(&[][..], |l| &l.watchlist).iter().take(12).cloned().collect();
-        let page = col().w_full().pt(page_header() + 8.0).pb(40.0).gap(14.0);
-        return if saved.is_empty() { page.child(el().pl(inset).pr(right_pad()).child(label(SEARCH_WORDS, 14.0, 400.0, c(DIM)).wrap())) }
-            else { page.child(el().pl(inset).pr(right_pad()).child(section_title("Your watchlist"))).child(card_grid(s, saved, w, "search-saved")) };
-    }
-    let mut page = col().w_full().pt(page_header() + 8.0).pb(40.0).gap(14.0).child(el().pl(inset).pr(right_pad()).child(section_title(&format!("Results for “{q}”")).wrap()));
-    let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
-    let Some(results) = &s.results else { return page.child(words("Searching…".into())) };
-    let (games, channels, people) = (s.found.games.len(), s.found.channels.len(), s.found.people.len());
-    let has = |kind: u8| match kind { FIND_FILMS => results.iter().any(|x| !x.show), FIND_SHOWS => results.iter().any(|x| x.show), FIND_CHANNELS => channels > 0, FIND_GAMES => games > 0, FIND_PEOPLE => people > 0, _ => true };
-    if results.is_empty() && games + channels + people == 0 { return page.child(words(format!("Nothing matches “{q}”"))); }
-    // Only the kinds there are. One picked for the last words stays while these have none, so there is a way off it.
+    let page = col().w_full().pt(page_header() + 8.0).pb(40.0).gap(14.0);
+    // Always all of them: they say what is looked through.
     let kinds = [(FIND_ALL, "All"), (FIND_FILMS, "Movies"), (FIND_SHOWS, "Shows"), (FIND_CHANNELS, "Channels"), (FIND_GAMES, "Games"), (FIND_PEOPLE, "People")];
-    let mut chips = row().gap(8.0).items_center().scroll_x().pl(inset).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
-        .children(kinds.into_iter().filter(|(k, _)| has(*k) || s.search_type == *k).map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_press(move |s: &mut State| s.search_type = k)));
-    if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || results.iter().any(|x| x.owned)) {
-        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), if s.keeps_library() { "On this PC" } else { "On your server" }, s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = u8::from(s.search_scope != 1)));
+    let mut chips = row().key("search-filters").gap(8.0).items_center().scroll_x().pl(inset).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
+        .children(kinds.map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_press(move |s: &mut State| { s.search_type = k; if k > FIND_SHOWS { s.search_scope = 0; } })));
+    let owned = if s.keeps_library() { "On this PC" } else { "On your server" };
+    if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || s.library.as_ref().is_some_and(|l| !l.owned.is_empty())) {
+        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), owned, s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
     }
-    page = page.child(chips);
+    let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
+    // It opens before there is anything to look for.
+    if q.is_empty() {
+        let fits = |x: &&Card| match s.search_type { FIND_ALL => true, FIND_FILMS => !x.show, FIND_SHOWS => x.show, _ => false } && (s.search_scope == 0 || x.owned);
+        let saved: std::rc::Rc<[Card]> = s.library.as_ref().map_or(&[][..], |l| &l.watchlist).iter().filter(fits).take(12).cloned().collect();
+        let page = page.child(chips);
+        return if saved.is_empty() { page } else { page.child(el().pl(inset).pr(right_pad()).child(section_title("Your watchlist"))).child(card_grid(s, saved, w, "search-saved")) };
+    }
+    let page = page.child(el().pl(inset).pr(right_pad()).child(section_title(&format!("Results for “{q}”")))).child(chips);
+    let Some(results) = &s.results else { return page.child(words("Searching…".into())) };
+    if results.is_empty() && s.found.games.len() + s.found.channels.len() + s.found.people.len() == 0 { return page.child(words(format!("Nothing matches “{q}”"))); }
+    if s.search_type == FIND_ALL && s.search_scope == 0 { return search_everything(s, w, page, 0); }
+    let found = match s.search_type {
+        FIND_CHANNELS => found_row(s, "channels"),
+        FIND_GAMES => found_row(s, "games"),
+        FIND_PEOPLE => found_row(s, "people"),
+        _ => { let all = s.search_listing(0, true); (!all.is_empty()).then(|| card_grid(s, all, w, "search")) }
+    };
+    let none = found.is_none();
+    let what = match s.search_type { FIND_FILMS => "movies", FIND_SHOWS => "shows", FIND_CHANNELS => "channels", FIND_GAMES => "games", FIND_PEOPLE => "people", _ => "titles" };
+    let page = page.children(found).children(none.then(|| words(match (s.search_whole, s.search_scope) {
+        (false, _) => "Searching…".into(),
+        (_, 1) => format!("Nothing {} matches “{q}”", owned.to_lowercase().replace("pc", "PC")),
+        _ => format!("No {what} match “{q}”"),
+    })));
+    // A filter never hides that there is something: with nothing of its own, and always beside one's own files.
+    let elsewhere = s.search_listing_in(2, FIND_ALL, 1, false).len() + s.found.games.len() + s.found.channels.len() + s.found.people.len() > 0 || s.search_scope == 0;
+    if !(none || s.search_scope == 1) || !elsewhere { return page; }
+    let page = page.child(el().key("search-elsewhere").pl(inset).pr(right_pad()).pt(10.0).child(section_title("Everywhere else")));
+    search_everything(s, w, page, if s.search_scope == 1 { 2 } else { 0 })
+}
+
+/// A row of what was found of a kind that isn't a title.
+fn found_row(s: &State, kind: &str) -> Option<El> {
+    let inset = page_start() + content_inset();
+    let (games, channels, people) = (s.found.games.len(), s.found.channels.len(), s.found.people.len());
     let shelf = |name: &'static str, key: &str, keys: Vec<String>, cards: Vec<El>| col().key(format!("found-{key}")).w_full().gap(8.0)
         .child(el().pl(inset).pr(right_pad()).child(section_title(name))).child(carousel_keys(s, format!("found-{key}-row"), keys, cards));
     let keyed = |key: &str, n: usize| (0..n).map(|i| format!("found-{key}-{i}")).collect::<Vec<_>>();
     let each = live::found_width();
-    let one = |kind: &str| -> Option<El> { match kind {
+    match kind {
         "games" if games > 0 => { let k = keyed("game", games); let cards = s.found.games.iter().zip(&k).map(|(g, k)| live::found_game(s, g, k.clone(), each)).collect(); Some(shelf("Games", "games", k, cards)) }
         "channels" if channels > 0 => { let k = keyed("channel", channels); let cards = s.found.channels.iter().zip(&k).map(|(x, k)| live::found_channel(s, x, k.clone(), each)).collect(); Some(shelf("Channels", "channels", k, cards)) }
         "people" if people > 0 => { let cards = s.found.people.iter().enumerate().map(|(n, p)| cast_card(s, p, n, false)).collect(); Some(shelf("People", "people", (0..people).map(|n| format!("cast-{n}")).collect(), cards)) }
         _ => None,
-    } };
-    let grid_words = "Nothing matches these filters.";
-    let going = s.search_going();
-    match s.search_type {
-        FIND_CHANNELS => page.child(one("channels").unwrap_or_else(|| words(grid_words.into()))),
-        FIND_GAMES => page.child(one("games").unwrap_or_else(|| words(grid_words.into()))),
-        FIND_PEOPLE => page.child(one("people").unwrap_or_else(|| words(grid_words.into()))),
-        // With only films and shows too, so that they stay where they are when the others come.
-        FIND_ALL if s.search_scope == 0 => {
-            // Enough to see the likeliest without scrolling past them to the rest.
-            let first = grid_columns(w - (right_pad() - content_inset())).0 * if on_tv() || desktop_layout() { 1 } else { 2 };
-            let (top, rest) = (s.search_listing(first, false), s.search_listing(first, true));
-            // Core hasn't said yet which kind comes first.
-            let unsaid = !s.found.order.iter().any(|k| k == "titles");
-            for kind in unsaid.then_some("titles").into_iter().chain(s.found.order.iter().map(String::as_str)).chain(["people"]) {
-                if kind != "titles" { page = page.children(one(kind)); continue; }
-                if !going.is_empty() {
-                    let each = watch_width(w);
-                    let line = "found-watching";
-                    let keys = going.iter().enumerate().map(|(n, item)| format!("{}-poster", watching_key(item, n))).collect();
-                    let cards = going.iter().enumerate().map(|(n, item)| continue_card(s, item, each, watching_key(item, n), Some(line), false)).collect();
-                    page = page.child(col().key(line).w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Continue watching"))).child(carousel_keys(s, "found-watching-row".into(), keys, cards)));
-                }
-                if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("Movies and shows"))).child(card_grid(s, top.clone(), w, "search"))); }
-            }
-            if !rest.is_empty() { page = page.child(col().w_full().gap(8.0).child(el().pl(inset).pr(right_pad()).child(section_title("More movies and shows"))).child(card_grid(s, rest, w, "search-more"))); }
-            page
-        }
-        _ => {
-            let all = s.search_listing(0, true);
-            page.child(if all.is_empty() { words(grid_words.into()) } else { card_grid(s, all, w, "search") })
-        }
     }
+}
+
+/// Every kind that was found, on `page`. `scope`: of the titles, all (0) or those not owned (2).
+fn search_everything(s: &State, w: f32, mut page: El, scope: u8) -> El {
+    let inset = page_start() + content_inset();
+    let going = s.search_going();
+    // Under a filter's own results they are cards of their own.
+    let (near, far) = if s.search_type == FIND_ALL && s.search_scope == 0 { ("search", "search-more") } else { ("search-else", "search-else-more") };
+    // Enough to see the likeliest without scrolling past them to the rest.
+    let first = grid_columns(w - (right_pad() - content_inset())).0 * if on_tv() || desktop_layout() { 1 } else { 2 };
+    let (top, rest) = (s.search_listing_in(scope, FIND_ALL, first, false), s.search_listing_in(scope, FIND_ALL, first, true));
+    let heading = |t: &str| el().pl(inset).pr(right_pad()).child(section_title(t));
+    for kind in search_order(s) {
+        if kind != "titles" { page = page.children(found_row(s, kind)); continue; }
+        if !going.is_empty() {
+            let each = watch_width(w);
+            let line = "found-watching";
+            let keys = going.iter().enumerate().map(|(n, item)| format!("{}-poster", watching_key(item, n))).collect();
+            let cards = going.iter().enumerate().map(|(n, item)| continue_card(s, item, each, watching_key(item, n), Some(line), false)).collect();
+            page = page.child(col().key(line).w_full().gap(8.0).child(heading("Continue watching")).child(carousel_keys(s, "found-watching-row".into(), keys, cards)));
+        }
+        if !top.is_empty() { page = page.child(col().w_full().gap(8.0).child(heading("Movies and shows")).child(card_grid(s, top.clone(), w, near))); }
+    }
+    if !rest.is_empty() { page = page.child(col().w_full().gap(8.0).child(heading("More movies and shows")).child(card_grid(s, rest, w, far))); }
+    page
 }
 
 /// What Home shows as recently added: the 24 newest, newest first, and of those as old as each other the first come. Every
@@ -5120,10 +5160,10 @@ fn home_dest_page(s: &State, w: f32, _h: f32) -> El {
         }
         if bare && s.library.is_some() {
             page = page.child(row().pl(page_start() + content_inset()).child(pill("Add a source", &icons::PLUS, true).key("home-add-source").tv()
-                .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(settings::Page::Sources, tx))));
+                .on_press(|s: &mut State, tx: &mut Tx| s.set_up(setup::Step::Choose, tx))));
         }
     }
-    page
+    page.children(free::rows(s, w, None))
 }
 
 /// The Library page's downloads area. Files still in flight or failed stay as detailed rows so
@@ -5520,7 +5560,7 @@ fn title_badges(s: &State, card: &Card, page: Option<&TitlePage>, d: Option<&Det
     let logo = logo_url.as_ref().and_then(|u| s.images.get(&s.handle, u));
     if let Some((img, [iw, ih])) = logo.as_ref().and_then(|img| img.size().map(|size| (img, size))) {
         let width = (14.0 * iw as f32 / ih.max(1) as f32).min(64.0);
-        let mut mark = el().size(width, 14.0).pixels_fit(img.pixels(), SurfaceFit::Fit).pixels_tint(Color::WHITE);
+        let mut mark = network_logo(el().size(width, 14.0), img, logo_url.as_deref().unwrap_or_default());
         if let (Some(owner), Some(url)) = (logo_owner, logo_url) {
             mark = mark.on_shown(move |s: &mut State, visible, _| {
                 s.images.set_visible(&s.handle, &owner, &url, visible);
@@ -8734,6 +8774,47 @@ mod viewport_tests {
 }
 
 #[cfg(test)]
+mod network_logo_tests {
+    use super::*;
+    use crate::{first_state, prefs, ImageSlot};
+
+    /// The first title found, as its page and as a card have it.
+    fn both(s: &State, _: &mut Cx<State>) -> El {
+        let card = &s.results.as_ref().unwrap()[0];
+        col().size(400.0, 200.0).gap(60.0).child(title_badges(s, card, None, None)).child(el().size(200.0, 60.0).child(network_quality_pill(s, card, 0.0, "t").unwrap()))
+    }
+
+    /// In white, a logo with nothing see-through in it is a plain white box: it shows as it is, on a card and on its title's page.
+    #[test]
+    fn a_solid_network_logo_is_never_a_white_box() {
+        let png = |solid: bool, alpha: bool| {
+            let img = ::image::RgbaImage::from_fn(154, 77, |x, _| ::image::Rgba([220, 20, 30, if solid || x % 20 < 8 { 255 } else { 0 }]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            let img = ::image::DynamicImage::ImageRgba8(img);
+            let img = if alpha { img } else { ::image::DynamicImage::ImageRgb8(img.to_rgb8()) };
+            img.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        for (name, bytes, white) in [("clear", png(false, true), true), ("full", png(true, true), false), ("rgb", png(true, false), false)] {
+            let card = Card { key: "show:1".into(), title: "Show".into(), show: true, quality: 400, network: Some("Net".into()), network_logo: Some(format!("/{name}-logo.png")), ..Default::default() };
+            let url = net::image(card.network_logo.as_ref().unwrap(), "w154");
+            net::note_solid_logo(&url, &bytes);
+            let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+            let image = cache.load(bytes);
+            image.wait().unwrap();
+            let app = rune::App::new(rune::AppSpec::without_init("t", (400.0, 200.0), crate::ui::view));
+            let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+            s.images.slots.borrow_mut().insert(url, ImageSlot { image: Some(image), prev: None, used: 0, generation: 0, epoch: 0, retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 0 });
+            s.results = Some(vec![card]);
+            let mut rt = rune::Runtime::new(s, both, (400.0, 200.0), rune::Env::new(true, 1.5));
+            for _ in 0..40 { rt.frame(1.0 / 60.0); }
+            let logos: Vec<bool> = rt.core().instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::Image)).map(|i| i.fill[0] > 0.5).collect();
+            assert_eq!(logos, [white, white], "{name}: drawn in white");
+        }
+    }
+}
+
+#[cfg(test)]
 mod focus_ring_tests {
     use super::{
         TV_CARD_RING_DARK_W, TV_CARD_RING_W, TV_CHIP_RADIUS, TV_FOCUS_RING_GAP, TV_FOCUS_RING_W, TV_RING_ROW_PY,
@@ -11539,57 +11620,6 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
         .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text)
         .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
             .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().min_w(0.0).on_edit(pick))
-}
-
-/// The one-time first-open choice: log in (which signs up too), add one of the sources, or go in. Every way out sets
-/// Prefs::welcomed, so this never comes back.
-fn welcome_page(s: &State, w: f32, h: f32) -> El {
-    let (tv, phone) = (on_tv(), !on_tv() && w < 560.0);
-    let k: f32 = if tv { 0.85 } else { 1.0 };
-    let short = h < 620.0;
-    let wide = if phone { (w - 48.0).max(240.0) } else { (620.0 * k).min(w - 48.0) };
-    // The drawing has empty room above and under the letters.
-    let mark_w = if phone { 216.0 } else { 280.0 * k };
-    let mark = el().w(mark_w).h(mark_w * 0.17).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some(-mark_w * 0.414), None, None));
-    let enter = |s: &mut State, tx: &mut Tx| {
-        s.mark_welcomed();
-        s.stir(tx);
-        let key = format!("nav-{}", Dest::ALL.iter().position(|&x| x == s.dest).unwrap_or(0));
-        tx.focus_when_shown(key, true);
-    };
-    let log_in = row().key("welcome-signin").w(if phone { wide } else { 300.0 * k }).h(54.0 * k).radius(27.0 * k).center().cursor(Cursor::Pointer).fill(white(0.96)).hover_fill(Color::WHITE).press_fill(white(0.82)).tv()
-        .on_press(|s: &mut State, tx: &mut Tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); })
-        .child(label("Log in to jaskTV", 16.0 * k, 700.0, Color::BLACK));
-    // Logged in already, with nothing to watch from: only that is left to choose.
-    let logged_in = s.wants_source();
-    let source = |key: &'static str, name: &'static str, face: &'static rune::Icon, press: fn(&mut State, &mut Tx)| {
-        let gap = 12.0;
-        let each = ((wide - if phone { gap } else { 3.0 * gap }) / if phone { 2.0 } else { 4.0 }).floor();
-        glass(col().key(key).w(each).h(if short { 92.0 } else { 116.0 } * k).radius(20.0 * k).gap(12.0 * k).center().cursor(Cursor::Pointer).tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-            .child(icon(face, 26.0 * k).color(Color::WHITE)).child(label(name, 14.0 * k, 600.0, Color::WHITE)), 24.0, 0.42)
-    };
-    fn open(s: &mut State, tx: &mut Tx, page: settings::Page, form: Option<&'static str>) {
-        s.mark_welcomed();
-        s.open_settings(page, tx);
-        s.settings_form = form;
-    }
-    let sources = [
-        { let p = source("welcome-playlist", "IPTV", &icons::LIVE, |s, tx| { s.adding_playlist = true; open(s, tx, settings::Page::Sources, None); }); if logged_in { p.tv_first() } else { p } },
-        source("welcome-addon", "Stremio", &icons::PLUS, |s, tx| open(s, tx, settings::Page::Sources, Some("addon"))),
-        source("welcome-jellyfin", "Jellyfin", &icons::LIBRARY, |s, tx| open(s, tx, settings::Page::Sources, Some("jellyfin"))),
-        // On a computer, its own films and shows. Elsewhere those are on a server.
-        if s.keeps_library() { source("welcome-files", "Your files", &icons::FOLDER, |s, tx| { s.mark_welcomed(); s.select(Dest::Library, tx); }) }
-        else { source("welcome-server", "jaskTV server", &icons::SERVER, |s, tx| open(s, tx, settings::Page::Server, None)) },
-    ];
-    let skip = el().key("welcome-skip").h(44.0 * k).px(22.0).radius(22.0 * k).center().cursor(Cursor::Pointer).hover_fill(white(0.08)).press_fill(white(0.14)).tv().on_press(enter)
-        .child(label("Enter jaskTV", 15.0 * k, 600.0, white(0.8)));
-    let gap = if short { 16.0 } else { 26.0 } * k;
-    el().key("welcome").w_full().h_full().fill(c(CANVAS))
-        .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })
-            .child(col().w_full().min_h(h).py(24.0).items_center().justify_center().gap(gap)
-                .child(mark.mb(gap * 0.6)).children((!logged_in).then(|| log_in.tv_first()))
-                .child(if logged_in { label("Where do you watch from?", 19.0 * k, 700.0, c(INK)) } else { label("or add a source", 13.5 * k, 500.0, c(DIM)) })
-                .child(row().w(wide).gap(12.0).flex_wrap().children(sources)).child(skip)))
 }
 
 // ---- Sign in ---------------------------------------------------------------------------------------------------
