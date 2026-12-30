@@ -2,11 +2,8 @@
 //! `State::ext` holds and call its actions; nothing is asked until a control is pressed.
 use super::*;
 use super::settings::{inset, opener, small};
-use crate::model::{ImportPreview, ImportReport};
 
 const SERVICES: [(&str, &str); 3] = [("torbox", "TorBox"), ("premiumize", "Premiumize"), ("realdebrid", "Real-Debrid")];
-
-fn source_name(source: &str) -> &str { match source { "stremio" => "Stremio", "iptv" => "IPTV", "nuvio" => "Nuvio", "tivimate" => "TiviMate", other => other } }
 
 /// The Stremio add-ons section's checklist of catalog rows: which rows show on Home, Movies and Shows.
 pub(super) fn catalog_rows(s: &State) -> Vec<El> {
@@ -88,132 +85,10 @@ pub(super) fn debrid(s: &State) -> Vec<El> {
     rows
 }
 
-/// "Bring things over": the entry row, and while open the wizard's current step. Preview writes nothing;
-/// Confirm is only offered when core says the preview can be applied.
+/// "Bring things over": the entry row, which opens the wizard overlay (import.rs) without asking core anything yet.
 pub(super) fn bring_over(s: &State) -> Vec<El> {
-    let mut rows = vec![setting("Bring things over", Some("Add-ons, lists, saved titles and history from Stremio, IPTV, Nuvio or TiviMate"),
-        button("import-open", "Open", |s, _| { s.ext.import.reset(); s.settings_form = Some("import"); }))];
-    if s.settings_form == Some("import") { rows.extend(wizard(s)); }
-    rows
-}
-
-fn summary_line(summary: &serde_json::Value) -> String {
-    let n = |k: &str| summary[k].as_u64().unwrap_or(0);
-    format!("Add-ons {} · Playlists {} · Saved {} · Watched {} · Progress {} · Secrets {} · Skipped {}",
-        n("addons"), n("playlists"), n("saved"), n("watched"), n("progress"), n("secrets"), n("skipped"))
-}
-
-fn close_button(s: &State) -> El {
-    button("import-close", "Close", |s, _| {
-        if s.ext.import.busy { return; }
-        if let Some(plan) = s.ext.import.preview.as_ref().map(|p| p.plan.clone()) { s.import_cancel(&plan); }
-        s.ext.import.reset();
-        s.settings_form = None;
-    })
-}
-
-fn wizard(s: &State) -> Vec<El> {
-    let ui = &s.ext.import;
-    let mut rows = Vec::new();
-    if let Some(p) = &ui.preview {
-        if let Some(rep) = &ui.report { return result_rows(s, p, rep); }
-        rows.push(inset(small(format!("From {}", source_name(&p.source)))));
-        rows.push(inset(small(summary_line(&p.summary))));
-        for w in &p.warnings { rows.push(inset(label(w.clone(), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 500.0, c(0xFF9A8A)).wrap())); }
-        if !p.samples.is_empty() {
-            let mut list = col().w_full().gap(3.0);
-            for sm in p.samples.iter().take(12) { list = list.child(small(format!("{}: {}", sm.what, sm.name))); }
-            rows.push(inset(list));
-        }
-        if p.source.eq_ignore_ascii_case("nuvio") {
-            rows.push(setting("Include saved passwords and keys", Some("Unchecked: they are left out of the import"),
-                toggle("import-secrets", "Include saved passwords and keys", ui.include_secrets, |s, _| s.ext.import.include_secrets = !s.ext.import.include_secrets)));
-        }
-        if let Some(note) = &ui.note { rows.push(inset(small(note.clone()))); }
-        let mut go = row().w_full().gap(10.0).flex_wrap();
-        if p.apply {
-            let plan = p.plan.clone();
-            go = go.child(main_button("import-confirm", if ui.busy && ui.applying { "Applying…" } else { "Confirm" }, move |s, _| s.import_apply(&plan)));
-        } else {
-            go = go.child(inset(small("This preview can’t be applied. Nothing has been changed.")));
-        }
-        let plan = p.plan.clone();
-        go = go.child(button("import-cancel", "Cancel", move |s, _| s.import_cancel(&plan))).child(close_button(s));
-        rows.push(inset(go));
-        return rows;
-    }
-    let src = ui.source.as_str();
-    let mut choose = row().w_full().gap(8.0).flex_wrap();
-    for (id, name) in [("stremio", "Stremio"), ("iptv", "IPTV"), ("nuvio", "Nuvio"), ("tivimate", "TiviMate")] {
-        choose = choose.child(if src == id { main_button(format!("import-src-{id}"), name, move |s, _| pick_source(s, id)) }
-            else { button(format!("import-src-{id}"), name, move |s, _| pick_source(s, id)) });
-    }
-    rows.push(inset(choose));
-    match src {
-        "stremio" => {
-            rows.push(inset(col().w_full().gap(8.0)
-                .child(row().w_full().child(text_field(&ui.email, "import-email", "Stremio email", |s| &mut s.ext.import.email)))
-                .child(row().w_full().child(text_field(&ui.password, "import-password", "Stremio password", |s| &mut s.ext.import.password)))));
-            rows.push(inset(row().w_full().gap(10.0).pt(2.0).child(preview_button(s)).child(close_button(s))));
-        }
-        "iptv" => {
-            rows.push(inset(col().w_full().gap(8.0)
-                .child(row().w_full().child(text_field(&ui.link, "import-link", "M3U, Xtream or Stalker link", |s| &mut s.ext.import.link)))
-                .child(row().w_full().child(text_field(&ui.url, "import-url", "Or server address", |s| &mut s.ext.import.url)))
-                .child(row().w_full().child(text_field(&ui.username, "import-user", "Username", |s| &mut s.ext.import.username)))
-                .child(row().w_full().child(text_field(&ui.password, "import-password", "Password", |s| &mut s.ext.import.password)))
-                .child(row().w_full().child(text_field(&ui.mac, "import-mac", "MAC address, for Stalker (AA:BB:CC:DD:EE:FF)", |s| &mut s.ext.import.mac)))));
-            rows.push(inset(row().w_full().gap(10.0).pt(2.0).child(preview_button(s)).child(close_button(s))));
-        }
-        "nuvio" | "tivimate" => {
-            if on_tv() { rows.push(inset(small("Open this on your phone or computer; it syncs here"))); }
-            else { rows.push(inset(small("Choose the backup file in the import window."))); }
-            if src == "nuvio" {
-                rows.push(setting("Include saved passwords and keys", Some("Unchecked: they are left out of the import"),
-                    toggle("import-secrets", "Include saved passwords and keys", ui.include_secrets, |s, _| s.ext.import.include_secrets = !s.ext.import.include_secrets)));
-            }
-            rows.push(inset(row().w_full().gap(10.0).pt(2.0).child(close_button(s))));
-        }
-        _ => rows.push(inset(row().w_full().gap(10.0).pt(2.0).child(close_button(s)))),
-    }
-    if let Some(note) = &ui.note { rows.push(inset(small(note.clone()))); }
-    rows
-}
-
-fn pick_source(s: &mut State, id: &str) {
-    s.ext.import.source = id.to_string();
-    s.ext.import.preview = None;
-    s.ext.import.report = None;
-    s.ext.import.note = None;
-}
-
-fn preview_button(s: &State) -> El {
-    main_button("import-preview", if s.ext.import.busy { "Checking…" } else { "Preview" }, |s, _| {
-        let body = s.ext.import.body();
-        s.import_preview(body);
-    })
-}
-
-fn result_rows(s: &State, p: &ImportPreview, rep: &ImportReport) -> Vec<El> {
-    let mut rows = Vec::new();
-    rows.push(inset(small("Imported")));
-    let added = rep.added.as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_u64().map(|n| format!("{k}: {n}"))).collect::<Vec<_>>().join(" · ")).unwrap_or_default();
-    if !added.is_empty() { rows.push(inset(small(added))); }
-    if rep.unchanged > 0 { rows.push(inset(small(format!("Already there: {}", rep.unchanged)))); }
-    for f in &rep.failed {
-        let (what, name, why) = (f["what"].as_str().unwrap_or("item"), f["name"].as_str().unwrap_or(""), f["why"].as_str().unwrap_or(""));
-        rows.push(inset(label(format!("{what} {name} didn’t import: {why}"), if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.5 }, 500.0, c(0xFF9A8A)).wrap()));
-    }
-    if let Some(note) = &s.ext.import.note { rows.push(inset(small(note.clone()))); }
-    let mut go = row().w_full().gap(10.0).flex_wrap();
-    if !rep.failed.is_empty() {
-        let plan = p.plan.clone();
-        go = go.child(main_button("import-retry", if s.ext.import.busy { "Retrying…" } else { "Retry failed" }, move |s, _| s.import_apply(&plan)));
-    }
-    let plan = p.plan.clone();
-    go = go.child(button("import-cancel", "Cancel", move |s, _| s.import_cancel(&plan))).child(close_button(s));
-    rows.push(inset(go));
-    rows
+    vec![setting("Bring things over", Some("Add-ons, lists, saved titles and history from Stremio, IPTV, Nuvio or TiviMate"),
+        button("import-open", "Open", |s, tx| super::import::open(s, tx)))]
 }
 
 #[cfg(test)]
@@ -246,13 +121,13 @@ mod tests {
         assert!(says(&rt, "No add-ons yet"));
         assert!(!has(&rt, "open-addon-rows"), "no row checklist with no add-ons");
         // With one whose catalogs declare two rows, the checklist opens and names each row as the add-on and catalog.
-        rt.state.addons = Some(Addons {
+        rt.update(|s, _| s.addons = Some(Addons {
             addons: vec![Addon { id: "a".into(), name: "Lists".into(), host: "lists.example".into() }], largest_gb: 0,
             catalogs: vec![
                 AddonCatalog { addon: "a".into(), id: "top".into(), name: "Top".into(), kind: "movie".into(), on: true },
                 AddonCatalog { addon: "a".into(), id: "new".into(), name: "New".into(), kind: "series".into(), on: false },
             ],
-        });
+        }));
         frames(&mut rt, 10);
         assert!(has(&rt, "open-addon-rows"));
         click(&mut rt, "open-addon-rows");

@@ -63,7 +63,7 @@ fn with_event(s: &mut State) {
 fn with_tv(s: &mut State) {
     let g = &mut s.live;
     let card = Card { key: "GB:one".into(), name: "One".into(), keys: vec!["p|1".into()], on: vec![(g.now - 10 * MIN, g.now + 50 * MIN, "A programme".into())], ..Default::default() };
-    g.tv = TvFeed { regions: vec!["GB".into()], mine: true, cards: vec![card], lead: vec![0], main: vec![0], ..Default::default() };
+    g.tv = TvFeed { regions: vec!["GB".into()], mine: true, cards: vec![card], lead: vec![0], ..Default::default() };
     g.tv.loaded = true;
 }
 
