@@ -1,0 +1,1121 @@
+//! Trakt: device sign-in, single-use token refresh, watched history pull/push and playback scrobbles for one profile.
+//!
+//! The client id comes from the build (`JASKTV_TRAKT_CLIENT_ID`, like the OpenSubtitles key) and is never a person's
+//! secret. Tokens live only in the account "st" record `traktConnection:<profile>`; refresh exchanges serialise and
+//! replace both tokens in one write because Trakt's refresh token is single-use. No token, URL or device code is put in
+//! an error, a log line or a request sent anywhere else. Pull uses `/sync/last_activities` to skip an unchanged watched
+//! read, pushes only after the sync worker's pull, and treats a duplicate scrobble's 409 as already recorded.
+
+use super::state::Connection;
+use super::{Ack, HistoryService, Play, Pull, Service};
+use crate::link::Link;
+use crate::Core;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const API: &str = "https://api.trakt.tv";
+const AUTH: &str = "https://auth.trakt.tv";
+const CLIENT_ID: Option<&str> = option_env!("JASKTV_TRAKT_CLIENT_ID");
+/// Trakt requires a redirect_uri when refreshing even for an app signed in by the device flow; set it to the URI
+/// registered for the app when it isn't the out-of-band one.
+fn redirect_uri() -> &'static str {
+    option_env!("JASKTV_TRAKT_REDIRECT_URI").unwrap_or("urn:ietf:wg:oauth:2.0:oob")
+}
+const UA: &str = concat!("zedTV/", env!("CARGO_PKG_VERSION"));
+const BODY_MOST: usize = 4 << 20;
+/// Refresh a minute before expiry so a request in flight doesn't race the expiry.
+const REFRESH_MARGIN_MS: i64 = 60_000;
+const COOLDOWN_MOST_S: u64 = 86_400;
+
+fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(at) = TEST_NOW.with(|c| c.get()) {
+        return at;
+    }
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+fn env_client_id() -> Option<String> {
+    CLIENT_ID.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn epoch_ms(text: &str) -> Option<i64> {
+    let t = time::OffsetDateTime::parse(text.trim(), &time::format_description::well_known::Rfc3339).ok()?;
+    let ms = t.unix_timestamp().checked_mul(1000)?.checked_add(i64::from(t.millisecond()))?;
+    (ms >= 0).then_some(ms)
+}
+
+/// Trakt takes UTC ISO 8601 dates; format one without needing the time crate's formatting feature.
+fn rfc3339(at_ms: i64) -> Option<String> {
+    if at_ms < 0 {
+        return None;
+    }
+    let secs = at_ms / 1000;
+    let millis = at_ms % 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"))
+}
+
+/// `GET /sync/watched/movies` or `/sync/watched/shows`: each watched movie is one play at its last watch, and each
+/// watched episode under a show's seasons is one play at its own (or its season's/show's) last watch.
+pub(crate) fn parse_watched(v: Value) -> Vec<Play> {
+    let mut out = Vec::new();
+    let Some(items) = v.as_array() else { return out };
+    for item in items {
+        if let Some(movie) = item.get("movie") {
+            let Some(tmdb) = movie["ids"]["tmdb"].as_i64().filter(|id| *id > 0) else { continue };
+            if item["plays"].as_i64().unwrap_or(1) <= 0 {
+                continue;
+            }
+            let Some(at_ms) = item["last_watched_at"].as_str().and_then(epoch_ms) else { continue };
+            out.push(Play { tmdb, show: false, season: None, episode: None, at_ms });
+            continue;
+        }
+        let Some(show) = item.get("show") else { continue };
+        let Some(tmdb) = show["ids"]["tmdb"].as_i64().filter(|id| *id > 0) else { continue };
+        let show_at = item["last_watched_at"].as_str().and_then(epoch_ms);
+        for season in item["seasons"].as_array().into_iter().flatten() {
+            let Some(s) = season["number"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n >= 0) else { continue };
+            let season_at = season["last_watched_at"].as_str().and_then(epoch_ms);
+            for episode in season["episodes"].as_array().into_iter().flatten() {
+                let Some(e) = episode["number"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0) else { continue };
+                if episode["plays"].as_i64().unwrap_or(1) <= 0 {
+                    continue;
+                }
+                let Some(at_ms) = episode["last_watched_at"].as_str().and_then(epoch_ms).or(season_at).or(show_at) else { continue };
+                out.push(Play { tmdb, show: true, season: Some(s), episode: Some(e), at_ms });
+            }
+        }
+    }
+    out
+}
+
+/// `GET /sync/playback`: the paused positions Trakt keeps, as each play and its progress percentage (1–100).
+pub(crate) fn parse_playback(v: Value) -> Vec<(Play, f64)> {
+    let mut out = Vec::new();
+    let Some(items) = v.as_array() else { return out };
+    for item in items {
+        let Some(progress) = item["progress"].as_f64().filter(|p| p.is_finite() && *p > 0.0 && *p <= 100.0) else { continue };
+        let Some(at_ms) = item["paused_at"].as_str().and_then(epoch_ms) else { continue };
+        if let Some(movie) = item.get("movie") {
+            let Some(tmdb) = movie["ids"]["tmdb"].as_i64().filter(|id| *id > 0) else { continue };
+            out.push((Play { tmdb, show: false, season: None, episode: None, at_ms }, progress));
+            continue;
+        }
+        let Some(show) = item.get("show") else { continue };
+        let Some(episode) = item.get("episode") else { continue };
+        let Some(tmdb) = show["ids"]["tmdb"].as_i64().filter(|id| *id > 0) else { continue };
+        let Some(s) = episode["season"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n >= 0) else { continue };
+        let Some(e) = episode["number"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0) else { continue };
+        out.push((Play { tmdb, show: true, season: Some(s), episode: Some(e), at_ms }, progress));
+    }
+    out
+}
+
+/// `POST /sync/history` (and `/sync/history/remove`): films by TMDB id and episodes grouped under their show's TMDB
+/// id and season, each with the real `watched_at` so Trakt records when it was watched instead of now.
+pub(crate) fn history_body(plays: &[Play]) -> Value {
+    let mut movies: BTreeSet<(i64, String)> = BTreeSet::new();
+    let mut shows: BTreeMap<i64, BTreeMap<i32, BTreeMap<i32, BTreeSet<String>>>> = BTreeMap::new();
+    for play in plays {
+        if play.tmdb <= 0 || play.at_ms < 0 {
+            continue;
+        }
+        let Some(at) = rfc3339(play.at_ms) else { continue };
+        if play.show {
+            let (Some(season), Some(episode)) = (play.season, play.episode) else { continue };
+            if season < 0 || episode <= 0 {
+                continue;
+            }
+            shows.entry(play.tmdb).or_default().entry(season).or_default().entry(episode).or_default().insert(at);
+        } else {
+            movies.insert((play.tmdb, at));
+        }
+    }
+    let movie_items: Vec<Value> = movies.into_iter().map(|(tmdb, at)| json!({ "ids": { "tmdb": tmdb }, "watched_at": at })).collect();
+    let show_items: Vec<Value> = shows
+        .into_iter()
+        .map(|(tmdb, seasons)| {
+            let seasons: Vec<Value> = seasons
+                .into_iter()
+                .map(|(number, episodes)| {
+                    let episodes: Vec<Value> = episodes
+                        .into_iter()
+                        .flat_map(|(number, times)| times.into_iter().map(move |at| json!({ "number": number, "watched_at": at })))
+                        .collect();
+                    json!({ "number": number, "episodes": episodes })
+                })
+                .collect();
+            json!({ "ids": { "tmdb": tmdb }, "seasons": seasons })
+        })
+        .collect();
+    json!({ "movies": movie_items, "shows": show_items })
+}
+
+fn cooldowns() -> &'static Mutex<HashMap<String, Instant>> {
+    static COOLS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    COOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn still_waiting(key: &str) -> bool {
+    let now = Instant::now();
+    let mut map = cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(key) {
+        Some(until) if now < *until => true,
+        Some(_) => {
+            map.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn pause_for(key: &str, retry_after: Option<&str>) {
+    let secs = retry_after.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(30).clamp(1, COOLDOWN_MOST_S);
+    let until = Instant::now() + Duration::from_secs(secs);
+    cooldowns().lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), until);
+}
+
+fn clear_pause(key: &str) {
+    cooldowns().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+}
+
+fn agent() -> ureq::Agent {
+    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .user_agent(UA)
+            .build()
+    })
+    .clone()
+}
+
+struct Answer {
+    status: u16,
+    body: Value,
+    retry_after: Option<String>,
+}
+
+#[derive(Clone)]
+struct Pending {
+    device_code: String,
+    user_code: String,
+    interval_ms: i64,
+    expires_at: i64,
+    next_poll: i64,
+    api: String,
+    auth: String,
+    client_id: String,
+}
+
+fn devices() -> &'static Mutex<HashMap<String, Pending>> {
+    static DEVICES: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
+    DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
+pub(crate) struct Trakt {
+    link: Arc<Link>,
+    api: String,
+    auth: String,
+    client_id: String,
+}
+
+fn read_connection(link: &Link, profile: &str) -> Result<Connection, String> {
+    let key = Service::Trakt.connection_key(profile);
+    let value = link.synced(|s| s.settings.get(&key).cloned()).ok_or_else(|| "Trakt isn't connected.".to_string())?;
+    serde_json::from_value::<Connection>(value).map_err(|_| "Trakt's connection is unreadable; connect again.".to_string())
+}
+
+fn token_connection(body: &Value, user: &str, now: i64) -> Result<Connection, String> {
+    let token = body.get("access_token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Trakt didn't return an access token.".to_string())?;
+    let refresh = body.get("refresh_token").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Trakt didn't return a refresh token.".to_string())?;
+    let expires_in = body.get("expires_in").and_then(Value::as_i64).filter(|n| *n > 0 && *n <= 30 * 86_400)
+        .ok_or_else(|| "Trakt returned an unexpected token lifetime.".to_string())?;
+    Ok(Connection {
+        token: token.to_string(),
+        refresh: refresh.to_string(),
+        expires_at: now.saturating_add(expires_in.saturating_mul(1000)),
+        user: user.to_string(),
+    })
+}
+
+impl Trakt {
+    fn configured(core: &Arc<Core>) -> Result<Self, String> {
+        let client_id = env_client_id().ok_or_else(|| "Trakt isn't set up in this build.".to_string())?;
+        Ok(Trakt { link: core.link.clone(), api: API.to_string(), auth: AUTH.to_string(), client_id })
+    }
+
+    fn write_connection(&self, profile: &str, conn: &Connection) -> Result<(), String> {
+        let value = serde_json::to_value(conn).map_err(|_| "couldn't save the Trakt connection.".to_string())?;
+        self.link.put_record("st", &Service::Trakt.connection_key(profile), value)
+    }
+
+    fn call(&self, method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Answer, String> {
+        let http = agent();
+        let mut req = match method {
+            "GET" => http.get(url),
+            "POST" => http.post(url),
+            _ => return Err("Trakt request method isn't supported.".into()),
+        };
+        req = req
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .set("User-Agent", UA)
+            .set("trakt-api-key", &self.client_id)
+            .set("trakt-api-version", "2");
+        if let Some(token) = token {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+        let sent = match (method, body) {
+            ("POST", Some(value)) => req.send_string(&value.to_string()),
+            ("POST", None) => req.send_string(""),
+            _ => req.call(),
+        };
+        let response = match sent {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(_)) => return Err("Couldn't reach Trakt.".into()),
+        };
+        let status = response.status();
+        let retry_after = response.header("Retry-After").map(str::to_string);
+        let mut bytes = Vec::new();
+        if response.into_reader().take(BODY_MOST as u64 + 1).read_to_end(&mut bytes).is_err() {
+            return Err("Trakt didn't answer properly.".into());
+        }
+        if bytes.len() > BODY_MOST {
+            return Err("Trakt returned too much data.".into());
+        }
+        let body = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap_or(Value::Null) };
+        Ok(Answer { status, body, retry_after })
+    }
+
+    fn request(&self, profile: &str, method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Answer, String> {
+        let key = format!("{}|{profile}", self.api);
+        if still_waiting(&key) {
+            return Err("Trakt is busy; try again later.".into());
+        }
+        let answer = self.call(method, url, token, body)?;
+        if answer.status == 429 {
+            pause_for(&key, answer.retry_after.as_deref());
+            return Err("Trakt is busy; try again later.".into());
+        }
+        if (200..300).contains(&answer.status) {
+            clear_pause(&key);
+        }
+        Ok(answer)
+    }
+
+    fn api_call(&self, profile: &str, method: &str, path: &str, token: Option<&str>, body: Option<&Value>) -> Result<Answer, String> {
+        self.request(profile, method, &format!("{}{}", self.api.trim_end_matches('/'), path), token, body)
+    }
+
+    fn auth_call(&self, profile: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Answer, String> {
+        self.request(profile, method, &format!("{}{}", self.auth.trim_end_matches('/'), path), None, body)
+    }
+
+    fn status_error(&self, status: u16) -> String {
+        match status {
+            401 | 403 => "Trakt needs you to connect again.".into(),
+            429 => "Trakt is busy; try again later.".into(),
+            code => format!("Trakt answered with HTTP {code}."),
+        }
+    }
+
+    /// Exchange the single-use refresh token under a lock, replacing both tokens in the stored connection. If another
+    /// caller already rotated the token we saw, use that newer connection instead of spending the old refresh token.
+    fn exchange_refresh(&self, profile: &str, seen_token: Option<&str>) -> Result<Connection, String> {
+        static REFRESH: Mutex<()> = Mutex::new(());
+        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = read_connection(&self.link, profile)?;
+        if conn.token.trim().is_empty() {
+            return Err("Trakt isn't connected.".into());
+        }
+        if let Some(seen) = seen_token {
+            if conn.token != seen {
+                return Ok(conn);
+            }
+        }
+        if conn.refresh.trim().is_empty() {
+            return Err("Trakt needs signing in again.".into());
+        }
+        let body = json!({
+            "client_id": self.client_id.clone(),
+            "refresh_token": conn.refresh.clone(),
+            "grant_type": "refresh_token",
+            "redirect_uri": redirect_uri(),
+        });
+        let answer = self.auth_call(profile, "POST", "/oauth/token", Some(&body))?;
+        if answer.status == 400 || answer.status == 401 {
+            return Err("Trakt needs signing in again.".into());
+        }
+        if !(200..300).contains(&answer.status) {
+            return Err(format!("Trakt couldn't refresh the sign-in (HTTP {}).", answer.status));
+        }
+        let fresh = token_connection(&answer.body, &conn.user, now_ms())?;
+        self.write_connection(profile, &fresh)?;
+        Ok(fresh)
+    }
+
+    fn token_for(&self, profile: &str) -> Result<Connection, String> {
+        let conn = read_connection(&self.link, profile)?;
+        if conn.token.trim().is_empty() {
+            return Err("Trakt isn't connected.".into());
+        }
+        let due = conn.expires_at > 0 && now_ms().saturating_add(REFRESH_MARGIN_MS) >= conn.expires_at;
+        if due && !conn.refresh.trim().is_empty() {
+            return self.exchange_refresh(profile, Some(&conn.token));
+        }
+        Ok(conn)
+    }
+
+    /// An authenticated API call; on a 401, refresh once and try again with the new access token.
+    fn api_json(&self, profile: &str, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+        let first = self.token_for(profile)?;
+        let mut answer = self.api_call(profile, method, path, Some(&first.token), body)?;
+        if answer.status == 401 {
+            let fresh = self.exchange_refresh(profile, Some(&first.token))?;
+            answer = self.api_call(profile, method, path, Some(&fresh.token), body)?;
+        }
+        Ok((answer.status, answer.body))
+    }
+
+    pub(crate) fn refresh(&self, profile: &str) -> Result<Connection, String> {
+        self.exchange_refresh(profile, None)
+    }
+
+    /// `GET /sync/playback`: paused films and episodes with their progress, for resume positions.
+    pub(crate) fn playback_positions(&self, profile: &str) -> Result<Vec<(Play, f64)>, String> {
+        let (status, body) = self.api_json(profile, "GET", "/sync/playback", None)?;
+        if status != 200 {
+            return Err(self.status_error(status));
+        }
+        if !body.is_array() {
+            return Err("Trakt returned an unexpected response.".into());
+        }
+        Ok(parse_playback(body))
+    }
+
+    /// `POST /oauth/device/code`; stores the pending flow for this profile and returns what the UI may show.
+    pub(crate) fn device_start(&self, profile: &str) -> Result<Value, String> {
+        if self.client_id.trim().is_empty() {
+            return Err("Trakt isn't set up in this build.".into());
+        }
+        let body = json!({ "client_id": self.client_id.clone() });
+        let answer = self.auth_call(profile, "POST", "/oauth/device/code", Some(&body))?;
+        if !(200..300).contains(&answer.status) {
+            return Err(format!("Trakt couldn't start sign-in (HTTP {}).", answer.status));
+        }
+        let text = |key: &str| answer.body.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let Some(device_code) = text("device_code") else { return Err("Trakt returned an unexpected sign-in answer.".into()) };
+        let Some(user_code) = text("user_code") else { return Err("Trakt returned an unexpected sign-in answer.".into()) };
+        let Some(url) = text("verification_url") else { return Err("Trakt returned an unexpected sign-in answer.".into()) };
+        let expires_in = answer.body["expires_in"].as_i64().filter(|n| *n > 0 && *n <= 86_400)
+            .ok_or_else(|| "Trakt returned an unexpected sign-in lifetime.".to_string())?;
+        let interval = answer.body["interval"].as_i64().filter(|n| *n > 0 && *n <= 3600)
+            .ok_or_else(|| "Trakt returned an unexpected polling interval.".to_string())?;
+        let now = now_ms();
+        let expires_at = now.saturating_add(expires_in.saturating_mul(1000));
+        let interval_ms = interval.saturating_mul(1000);
+        let pending = Pending {
+            device_code,
+            user_code: user_code.clone(),
+            interval_ms,
+            expires_at,
+            next_poll: now.saturating_add(interval_ms),
+            api: self.api.clone(),
+            auth: self.auth.clone(),
+            client_id: self.client_id.clone(),
+        };
+        devices().lock().unwrap_or_else(|e| e.into_inner()).insert(profile.to_string(), pending);
+        Ok(json!({ "code": user_code, "url": url, "interval": interval, "expiresAt": expires_at }))
+    }
+
+    /// Poll once for the pending device code, never before its interval and never at or after its expiry. A 200 saves
+    /// the connection and returns state "connected"; an unapproved code returns state "pending" and waits one interval.
+    pub(crate) fn device_poll(&self, profile: &str) -> Result<Value, String> {
+        let pending = devices().lock().unwrap_or_else(|e| e.into_inner()).get(profile).cloned()
+            .ok_or_else(|| "No Trakt sign-in is waiting.".to_string())?;
+        let now = now_ms();
+        if now >= pending.expires_at {
+            let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(profile).is_some_and(|p| p.device_code == pending.device_code) {
+                map.remove(profile);
+            }
+            return Err("That Trakt code has expired; start again.".into());
+        }
+        if now < pending.next_poll {
+            return Ok(json!({ "state": "pending", "code": pending.user_code }));
+        }
+        let client = Trakt {
+            link: self.link.clone(),
+            api: pending.api.clone(),
+            auth: pending.auth.clone(),
+            client_id: pending.client_id.clone(),
+        };
+        let body = json!({ "code": pending.device_code.clone(), "client_id": pending.client_id.clone() });
+        let answer = client.auth_call(profile, "POST", "/oauth/device/token", Some(&body))?;
+        let same_pending = |map: &HashMap<String, Pending>| map.get(profile).is_some_and(|p| p.device_code == pending.device_code);
+        match answer.status {
+            200 => {
+                let token = token_connection(&answer.body, "", now)?;
+                if !same_pending(&devices().lock().unwrap_or_else(|e| e.into_inner())) {
+                    return Err("That Trakt sign-in was cancelled.".into());
+                }
+                let user = match client.api_call(profile, "GET", "/users/settings", Some(&token.token), None) {
+                    Ok(answer) if answer.status == 200 => answer.body["user"]["username"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let conn = Connection { user, ..token };
+                if !same_pending(&devices().lock().unwrap_or_else(|e| e.into_inner())) {
+                    return Err("That Trakt sign-in was cancelled.".into());
+                }
+                client.write_connection(profile, &conn)?;
+                let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+                if same_pending(&map) {
+                    map.remove(profile);
+                }
+                Ok(json!({ "state": "connected", "user": conn.user }))
+            }
+            400 => {
+                let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = map.get_mut(profile).filter(|p| p.device_code == pending.device_code) {
+                    p.next_poll = now.saturating_add(p.interval_ms);
+                }
+                Ok(json!({ "state": "pending", "code": pending.user_code }))
+            }
+            404 | 409 | 410 => {
+                let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(profile).is_some_and(|p| p.device_code == pending.device_code) {
+                    map.remove(profile);
+                }
+                Err("That Trakt code is no longer valid; start again.".into())
+            }
+            418 => {
+                let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(profile).is_some_and(|p| p.device_code == pending.device_code) {
+                    map.remove(profile);
+                }
+                Err("Trakt sign-in was refused.".into())
+            }
+            _ => Err(client.status_error(answer.status)),
+        }
+    }
+
+    /// Send start, pause or stop to Trakt's scrobble route. Stop at 80% or more makes Trakt record the watch; 1–79%
+    /// pauses. A 409 is Trakt saying the same item was just scrobbled, which is an acceptance for our history sync.
+    pub(crate) fn scrobble_action(&self, profile: &str, action: &str, play: &Play, progress: f64) -> Result<(), String> {
+        let path = match action {
+            "start" | "pause" | "stop" => format!("/scrobble/{action}"),
+            _ => return Err("unknown Trakt scrobble action".into()),
+        };
+        if play.tmdb <= 0 {
+            return Err("that title has no TMDB id for Trakt".into());
+        }
+        if !progress.is_finite() {
+            return Err("invalid playback progress".into());
+        }
+        let progress = progress.clamp(0.0, 100.0);
+        let body = if play.show {
+            let (Some(season), Some(episode)) = (play.season, play.episode) else {
+                return Err("that episode has no season or episode number".into());
+            };
+            if season < 0 || episode <= 0 {
+                return Err("that episode has no season or episode number".into());
+            }
+            let (status, found) = self.api_json(profile, "GET", &format!("/search/tmdb/{}?type=show", play.tmdb), None)?;
+            if status != 200 {
+                return Err(self.status_error(status));
+            }
+            let show_trakt = found
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|hit| hit["show"]["ids"]["trakt"].as_i64().filter(|id| *id > 0))
+                .ok_or_else(|| "Trakt didn't recognize that show.".to_string())?;
+            let (status, info) = self.api_json(profile, "GET", &format!("/shows/{show_trakt}/seasons/{season}/episodes/{episode}"), None)?;
+            if status != 200 {
+                return Err(self.status_error(status));
+            }
+            let Some(episode_trakt) = info["ids"]["trakt"].as_i64().filter(|id| *id > 0) else {
+                return Err("Trakt didn't recognize that episode.".into());
+            };
+            json!({ "episode": { "ids": { "trakt": episode_trakt } }, "progress": progress })
+        } else {
+            json!({ "movie": { "ids": { "tmdb": play.tmdb } }, "progress": progress })
+        };
+        let (status, _) = self.api_json(profile, "POST", &path, Some(&body))?;
+        match status {
+            200..=299 | 409 | 422 => Ok(()),
+            _ => Err(self.status_error(status)),
+        }
+    }
+}
+
+impl HistoryService for Trakt {
+    fn pull(&self, profile: &str, cursor: Option<&Value>) -> Result<Pull, String> {
+        let (status, activities) = self.api_json(profile, "GET", "/sync/last_activities", None)?;
+        if status != 200 {
+            return Err(self.status_error(status));
+        }
+        if !activities.is_object() {
+            return Err("Trakt returned an unexpected response.".into());
+        }
+        let marker = json!({
+            "movies": activities["movies"]["watched_at"].clone(),
+            "episodes": activities["episodes"]["watched_at"].clone(),
+        });
+        if cursor == Some(&marker) {
+            return Ok(Pull { plays: Vec::new(), cursor: Some(marker) });
+        }
+        let mut plays = Vec::new();
+        for kind in ["movies", "shows"] {
+            let (status, body) = self.api_json(profile, "GET", &format!("/sync/watched/{kind}"), None)?;
+            if status != 200 {
+                return Err(self.status_error(status));
+            }
+            if !body.is_array() {
+                return Err("Trakt returned an unexpected response.".into());
+            }
+            plays.extend(parse_watched(body));
+        }
+        Ok(Pull { plays, cursor: Some(marker) })
+    }
+
+    fn push(&self, profile: &str, plays: &[Play]) -> Result<Ack, String> {
+        if plays.is_empty() {
+            return Ok(Ack::default());
+        }
+        let body = history_body(plays);
+        let (status, _) = self.api_json(profile, "POST", "/sync/history", Some(&body))?;
+        match status {
+            200..=299 | 409 => Ok(Ack::default()),
+            _ => Err(self.status_error(status)),
+        }
+    }
+
+    fn remove(&self, profile: &str, plays: &[Play]) -> Result<Ack, String> {
+        if plays.is_empty() {
+            return Ok(Ack::default());
+        }
+        let body = history_body(plays);
+        let (status, _) = self.api_json(profile, "POST", "/sync/history/remove", Some(&body))?;
+        match status {
+            200..=299 | 404 | 409 => Ok(Ack::default()),
+            _ => Err(self.status_error(status)),
+        }
+    }
+}
+
+/// Register the Trakt opener with the history sync worker; the profile's connection must already exist.
+pub(crate) fn open(core: &Arc<Core>, profile: &str) -> Option<Box<dyn HistoryService>> {
+    let conn = read_connection(&core.link, profile).ok()?;
+    if conn.token.trim().is_empty() {
+        return None;
+    }
+    let client_id = env_client_id()?;
+    Some(Box::new(Trakt { link: core.link.clone(), api: API.to_string(), auth: AUTH.to_string(), client_id }))
+}
+
+pub(crate) fn device_start(core: &Arc<Core>, profile: &str) -> Result<Value, String> {
+    Trakt::configured(core)?.device_start(profile)
+}
+
+pub(crate) fn device_poll(core: &Arc<Core>, profile: &str) -> Result<Value, String> {
+    let client = Trakt { link: core.link.clone(), api: API.to_string(), auth: AUTH.to_string(), client_id: env_client_id().unwrap_or_default() };
+    client.device_poll(profile)
+}
+
+pub(crate) fn refresh(core: &Arc<Core>, profile: &str) -> Result<Connection, String> {
+    Trakt::configured(core)?.refresh(profile)
+}
+
+pub(crate) fn scrobble(core: &Arc<Core>, profile: &str, action: &str, play: &Play, progress: f64) -> Result<(), String> {
+    Trakt::configured(core)?.scrobble_action(profile, action, play, progress)
+}
+
+/// The user code of a pending sign-in for status reads, or None when there is none or it has expired.
+pub(crate) fn pending_code(profile: &str) -> Option<String> {
+    let now = now_ms();
+    let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(profile).is_some_and(|p| now >= p.expires_at) {
+        map.remove(profile);
+    }
+    map.get(profile).map(|p| p.user_code.clone())
+}
+
+pub(crate) fn cancel(profile: &str) {
+    devices().lock().unwrap_or_else(|e| e.into_inner()).remove(profile);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Clock;
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+        }
+    }
+    fn clock(ms: i64) -> Clock {
+        TEST_NOW.with(|c| c.set(Some(ms)));
+        Clock
+    }
+
+    #[derive(Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: Value,
+    }
+
+    struct Fake {
+        base: String,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        stop: Arc<AtomicBool>,
+        server: Arc<tiny_http::Server>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Fake {
+        fn start(handler: impl Fn(&str, &str, &Value, &HashMap<String, String>) -> (u16, Value, Vec<(String, String)>) + Send + Sync + 'static) -> Self {
+            let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+            let base = format!("http://{}", server.server_addr());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (srv, log, running) = (server.clone(), seen.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                while !running.load(Ordering::SeqCst) {
+                    let Ok(Some(mut request)) = srv.recv_timeout(Duration::from_millis(20)) else { continue };
+                    let method = request.method().as_str().to_string();
+                    let path = request.url().split('?').next().unwrap_or("").to_string();
+                    let headers: HashMap<String, String> = request
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string()))
+                        .collect();
+                    let mut text = String::new();
+                    let _ = request.as_reader().read_to_string(&mut text);
+                    let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                    log.lock().unwrap().push(Seen { method: method.clone(), path: path.clone(), headers: headers.clone(), body: body.clone() });
+                    let (status, value, extra) = handler(&method, &path, &body, &headers);
+                    let mut reply = tiny_http::Response::from_string(value.to_string())
+                        .with_status_code(status)
+                        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+                    for (name, value) in extra {
+                        reply = reply.with_header(tiny_http::Header::from_bytes(name.into_bytes(), value.into_bytes()).unwrap());
+                    }
+                    let _ = request.respond(reply);
+                }
+            });
+            Fake { base, seen, stop, server, thread: Some(thread) }
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.server.unblock();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn folder(name: &str) -> (Arc<Link>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jasktv-trakt-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (Link::load(dir.join("state.json"), "", 7000, "full", vec![]), dir)
+    }
+
+    fn client(base: &str, link: Arc<Link>) -> Trakt {
+        Trakt { link, api: base.to_string(), auth: base.to_string(), client_id: "cid".into() }
+    }
+
+    fn connect(link: &Link, profile: &str, token: &str, refresh: &str, expires_at: i64) {
+        link.put_record("st", &Service::Trakt.connection_key(profile), json!({ "token": token, "refresh": refresh, "expiresAt": expires_at, "user": "sam" })).unwrap();
+    }
+
+    fn stored(link: &Link, profile: &str) -> Connection {
+        let value = link.synced(|s| s.settings.get(&Service::Trakt.connection_key(profile)).cloned()).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn film(tmdb: i64, at_ms: i64) -> Play {
+        Play { tmdb, show: false, season: None, episode: None, at_ms }
+    }
+
+    fn episode(tmdb: i64, season: i32, episode: i32, at_ms: i64) -> Play {
+        Play { tmdb, show: true, season: Some(season), episode: Some(episode), at_ms }
+    }
+
+    #[test]
+    fn watched_fixture_parses_movies_and_nested_episodes() {
+        let fixture = json!([
+            {
+                "plays": 2,
+                "last_watched_at": "2024-10-11T17:00:54.000Z",
+                "movie": { "title": "Guardians of the Galaxy", "year": 2014, "ids": { "trakt": 28, "slug": "guardians-of-the-galaxy-2014", "imdb": "tt2015381", "tmdb": 118340 } }
+            },
+            {
+                "plays": 4,
+                "last_watched_at": "2026-12-30T10:00:00.000Z",
+                "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388, "slug": "breaking-bad", "imdb": "tt0903747", "tmdb": 1396 } },
+                "seasons": [
+                    { "number": 1, "plays": 2, "last_watched_at": "2026-12-30T10:00:00.000Z", "episodes": [
+                        { "number": 1, "plays": 1, "last_watched_at": "2026-12-30T10:00:00.000Z" },
+                        { "number": 2, "plays": 1, "last_watched_at": "2026-01-02T03:04:05.250Z" }
+                    ] }
+                ]
+            },
+            { "plays": 1, "last_watched_at": "2026-12-30T10:00:00.000Z", "movie": { "title": "No id", "year": 2020, "ids": {} } },
+            { "plays": 0, "last_watched_at": "2026-12-30T10:00:00.000Z", "movie": { "ids": { "tmdb": 9 } } },
+            { "plays": 1, "last_watched_at": "not a date", "movie": { "ids": { "tmdb": 10 } } }
+        ]);
+        let got = parse_watched(fixture);
+        assert_eq!(
+            got,
+            vec![
+                film(118340, 1_728_666_054_000),
+                episode(1396, 1, 1, 1_798_624_800_000),
+                episode(1396, 1, 2, 1_767_323_045_250),
+            ]
+        );
+    }
+
+    #[test]
+    fn history_fixture_groups_shows_and_episodes_with_their_watched_at() {
+        let body = history_body(&[
+            film(42, 1_798_624_800_000),
+            episode(1396, 1, 2, 1_767_323_045_250),
+            episode(1396, 1, 1, 1_798_624_800_000),
+            episode(1396, 1, 2, 1_767_323_045_250),
+            film(42, 1_798_624_800_000),
+            episode(1396, 1, 0, 1_798_624_800_000),
+            film(0, 1_798_624_800_000),
+        ]);
+        assert_eq!(
+            body,
+            json!({
+                "movies": [{ "ids": { "tmdb": 42 }, "watched_at": "2026-12-30T10:00:00.000Z" }],
+                "shows": [{
+                    "ids": { "tmdb": 1396 },
+                    "seasons": [{
+                        "number": 1,
+                        "episodes": [
+                            { "number": 1, "watched_at": "2026-12-30T10:00:00.000Z" },
+                            { "number": 2, "watched_at": "2026-01-02T03:04:05.250Z" }
+                        ]
+                    }]
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn playback_fixture_parses_paused_progress_and_skips_nonsense() {
+        let fixture = json!([
+            {
+                "progress": 42.5,
+                "paused_at": "2024-10-11T17:00:54.000Z",
+                "id": 13,
+                "type": "movie",
+                "movie": { "title": "Dune", "year": 2021, "ids": { "trakt": 1, "slug": "dune-2021", "imdb": "tt1160419", "tmdb": 438631 } }
+            },
+            {
+                "progress": 12.0,
+                "paused_at": "2026-01-02T03:04:05.250Z",
+                "id": 14,
+                "type": "episode",
+                "episode": { "season": 1, "number": 2, "title": "Cat's in the Bag...", "ids": { "trakt": 16, "tmdb": 62086 } },
+                "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388, "slug": "breaking-bad", "imdb": "tt0903747", "tmdb": 1396 } }
+            },
+            { "progress": 0, "paused_at": "2026-01-02T03:04:05.250Z", "movie": { "ids": { "tmdb": 1 } } },
+            { "progress": 150, "paused_at": "2026-01-02T03:04:05.250Z", "movie": { "ids": { "tmdb": 1 } } }
+        ]);
+        let fake = Fake::start(move |method, path, _, _| match (method, path) {
+            ("GET", "/sync/playback") => (200, fixture.clone(), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("playback");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        assert_eq!(
+            trakt.playback_positions("main").unwrap(),
+            vec![(film(438631, 1_728_666_054_000), 42.5), (episode(1396, 1, 2, 1_767_323_045_250), 12.0)]
+        );
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].headers.get("authorization").map(String::as_str), Some("Bearer a1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_parses_both_watched_fixtures_and_skips_an_unchanged_activity_marker() {
+        let movies = json!([{
+            "plays": 1, "last_watched_at": "2024-10-11T17:00:54.000Z",
+            "movie": { "title": "Guardians of the Galaxy", "year": 2014, "ids": { "trakt": 28, "tmdb": 118340 } }
+        }]);
+        let shows = json!([{
+            "plays": 1, "last_watched_at": "2026-01-02T03:04:05.250Z",
+            "show": { "title": "Breaking Bad", "year": 2008, "ids": { "trakt": 1388, "tmdb": 1396 } },
+            "seasons": [{ "number": 1, "episodes": [{ "number": 2, "plays": 1, "last_watched_at": "2026-01-02T03:04:05.250Z" }] }]
+        }]);
+        let fake = Fake::start(move |method, path, _, _| match (method, path) {
+            ("GET", "/sync/last_activities") => (200, json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }), vec![]),
+            ("GET", "/sync/watched/movies") => (200, movies.clone(), vec![]),
+            ("GET", "/sync/watched/shows") => (200, shows.clone(), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("pull");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let first = trakt.pull("main", None).unwrap();
+        assert_eq!(first.plays, vec![film(118340, 1_728_666_054_000), episode(1396, 1, 2, 1_767_323_045_250)]);
+        assert!(first.cursor.is_some());
+        let watched_count = |seen: &[Seen]| seen.iter().filter(|r| r.path.starts_with("/sync/watched/")).count();
+        let seen = fake.seen();
+        assert_eq!(watched_count(&seen), 2);
+        let second = trakt.pull("main", first.cursor.as_ref()).unwrap();
+        assert!(second.plays.is_empty(), "unchanged activities skip watching the watched endpoints again");
+        assert_eq!(second.cursor, first.cursor);
+        let seen = fake.seen();
+        assert_eq!(watched_count(&seen), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_syncs_push_the_same_play_once_with_its_watched_at() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("GET", "/sync/last_activities") => (200, json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }), vec![]),
+            ("GET", "/sync/watched/movies") | ("GET", "/sync/watched/shows") => (200, json!([]), vec![]),
+            ("POST", "/sync/history") => (201, json!({ "added": { "movies": 1, "episodes": 0 }, "updated": { "movies": 0, "episodes": 0 }, "not_found": { "movies": [], "episodes": [] } }), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("two-syncs");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        link.put_positions(vec![("main|movie|tmdb|42".into(), json!({ "p": 1, "d": 1, "t": 1_798_624_800_000i64 }))], |_| {});
+        let base = fake.base.clone();
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("matcher.db"), link.clone(), provider.clone(), false).unwrap();
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let search = crate::search::Search::new(Config::default(), services.clone());
+        let core = Arc::new(Core {
+            account_panel: String::new(),
+            listen: String::new(),
+            tickets: Default::default(),
+            hosts: Vec::new(),
+            shared,
+            guides,
+            status_now: Default::default(),
+            search,
+            link: link.clone(),
+            provider,
+            matcher,
+            services,
+            lan,
+            tv: Default::default(),
+            images: Arc::new(crate::images::Images::new(dir.join("images"), 1 << 20)),
+            meta: Arc::new(crate::meta::Meta::new(dir.join("meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("anime")),
+            library: None,
+            media: None,
+            api: crate::api::Api::new(dir.join("api")),
+        });
+        let store = super::super::state::LinkStore::new(&core);
+        let trakt = client(&base, link.clone());
+        super::super::state::sync_job(&store, Service::Trakt, "main", &trakt).unwrap();
+        super::super::state::sync_job(&store, Service::Trakt, "main", &trakt).unwrap();
+        let pushes: Vec<Seen> = fake.seen().into_iter().filter(|r| r.method == "POST" && r.path == "/sync/history").collect();
+        assert_eq!(pushes.len(), 1, "the second sync has the sent mark and must not push again");
+        assert_eq!(
+            pushes[0].body,
+            json!({ "movies": [{ "ids": { "tmdb": 42 }, "watched_at": "2026-12-30T10:00:00.000Z" }], "shows": [] })
+        );
+        assert_eq!(pushes[0].headers.get("authorization").map(String::as_str), Some("Bearer a1"));
+        assert_eq!(pushes[0].headers.get("trakt-api-key").map(String::as_str), Some("cid"));
+        assert_eq!(pushes[0].headers.get("trakt-api-version").map(String::as_str), Some("2"));
+        let state = link.synced(|s| s.settings.get(&Service::Trakt.state_key("main")).cloned()).unwrap();
+        assert!(state["sent"].get("movie:42|1798624800000").is_some(), "the acked play is marked sent: {state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_409_is_acknowledged_for_history_and_duplicate_scrobbles() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("POST", "/sync/history") => (409, json!({ "watched_at": "2026-12-30T10:00:00.000Z", "expires_at": "2026-12-30T10:10:00.000Z" }), vec![]),
+            ("POST", "/scrobble/stop") => (409, json!({ "watched_at": "2026-12-30T10:00:00.000Z", "expires_at": "2026-12-30T10:10:00.000Z" }), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("409");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        assert_eq!(trakt.push("main", &[film(42, 1_798_624_800_000)]), Ok(Ack::default()));
+        assert_eq!(trakt.scrobble_action("main", "stop", &film(42, 1_798_624_800_000), 85.0), Ok(()));
+        let seen = fake.seen();
+        let history = seen.iter().find(|r| r.path == "/sync/history").unwrap();
+        let scrobble = seen.iter().find(|r| r.path == "/scrobble/stop").unwrap();
+        assert_eq!(history.body["movies"][0]["watched_at"], json!("2026-12-30T10:00:00.000Z"));
+        assert_eq!(scrobble.body, json!({ "movie": { "ids": { "tmdb": 42 } }, "progress": 85.0 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refreshing_replaces_both_single_use_tokens_and_an_expired_pull_uses_the_new_one() {
+        let fake = Fake::start(|method, path, body, _| match (method, path) {
+            ("POST", "/oauth/token") => match body["refresh_token"].as_str() {
+                Some("r1") => (200, json!({ "access_token": "a2", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r2", "scope": "public", "created_at": 1 }), vec![]),
+                Some("r2") => (200, json!({ "access_token": "a3", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r3", "scope": "public", "created_at": 2 }), vec![]),
+                _ => (400, json!({ "error": "invalid_grant", "error_description": "session not found" }), vec![]),
+            },
+            ("GET", "/sync/last_activities") if body.is_null() => (200, json!({ "movies": { "watched_at": "2026-01-01T00:00:00.000Z" }, "episodes": { "watched_at": "2026-01-01T00:00:00.000Z" } }), vec![]),
+            ("GET", "/sync/watched/movies") | ("GET", "/sync/watched/shows") => (200, json!([]), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = folder("refresh");
+        connect(&link, "main", "a1", "r1", 1_800_000_000_000 + 30_000);
+        let trakt = client(&fake.base, link.clone());
+        let got = trakt.pull("main", None).unwrap();
+        assert!(got.plays.is_empty());
+        let first = stored(&link, "main");
+        assert_eq!((first.token.as_str(), first.refresh.as_str(), first.user.as_str()), ("a2", "r2", "sam"));
+        assert_eq!(first.expires_at, 1_800_000_000_000 + 604_800_000);
+        let refreshed = trakt.refresh("main").unwrap();
+        assert_eq!((refreshed.token.as_str(), refreshed.refresh.as_str()), ("a3", "r3"));
+        let second = stored(&link, "main");
+        assert_eq!((second.token.as_str(), second.refresh.as_str()), ("a3", "r3"), "the old refresh token must not remain");
+        let calls: Vec<Seen> = fake.seen().into_iter().filter(|r| r.path == "/oauth/token").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].body["grant_type"], json!("refresh_token"));
+        assert_eq!(calls[0].body["refresh_token"], json!("r1"));
+        assert_eq!(calls[0].body["client_id"], json!("cid"));
+        assert!(calls[0].body["redirect_uri"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(calls[1].body["refresh_token"], json!("r2"), "the second refresh uses the rotated token");
+        let watched = fake.seen().into_iter().find(|r| r.path == "/sync/last_activities").unwrap();
+        assert_eq!(watched.headers.get("authorization").map(String::as_str), Some("Bearer a2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polling_stops_at_the_device_code_expiry_and_never_before_its_interval() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("POST", "/oauth/device/code") => (200, json!({ "device_code": "d1", "user_code": "ABCD1234", "verification_url": "https://auth.trakt.tv/activate", "expires_in": 5, "interval": 2 }), vec![]),
+            ("POST", "/oauth/device/token") => (200, json!({ "access_token": "a1", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r1", "scope": "public", "created_at": 1 }), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = folder("poll-expiry");
+        let trakt = client(&fake.base, link.clone());
+        let started = trakt.device_start("expiry").unwrap();
+        assert_eq!(started["code"], json!("ABCD1234"));
+        assert_eq!(started["url"], json!("https://auth.trakt.tv/activate"));
+        assert!(started.get("device_code").is_none(), "the device code stays local");
+        assert_eq!(pending_code("expiry").as_deref(), Some("ABCD1234"));
+        // Still inside the returned interval, then at expiry: neither poll reaches Trakt.
+        TEST_NOW.with(|c| c.set(Some(1_800_000_000_000 + 1_999)));
+        assert_eq!(trakt.device_poll("expiry").unwrap()["state"], json!("pending"));
+        TEST_NOW.with(|c| c.set(Some(1_800_000_005_000)));
+        assert_eq!(trakt.device_poll("expiry").unwrap_err(), "That Trakt code has expired; start again.");
+        assert!(pending_code("expiry").is_none());
+        assert!(fake.seen().iter().all(|r| r.path != "/oauth/device/token"), "no poll at or after expiry or before the interval");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_poll_waits_for_approval_then_saves_the_connection_and_user() {
+        let fake = Fake::start(|method, path, body, _| match (method, path) {
+            ("POST", "/oauth/device/code") => (200, json!({ "device_code": "d1", "user_code": "WXYZ5678", "verification_url": "https://auth.trakt.tv/activate", "expires_in": 600, "interval": 2 }), vec![]),
+            ("POST", "/oauth/device/token") if body["code"] == json!("d1") => (200, json!({ "access_token": "a1", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r1", "scope": "public", "created_at": 10 }), vec![]),
+            ("GET", "/users/settings") => (200, json!({ "user": { "username": "sam", "private": false } }), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = folder("poll-flow");
+        let trakt = client(&fake.base, link.clone());
+        trakt.device_start("flow").unwrap();
+        TEST_NOW.with(|c| c.set(Some(1_800_000_002_000)));
+        let connected = trakt.device_poll("flow").unwrap();
+        assert_eq!(connected, json!({ "state": "connected", "user": "sam" }));
+        let conn = stored(&link, "flow");
+        assert_eq!((conn.token.as_str(), conn.refresh.as_str(), conn.user.as_str()), ("a1", "r1", "sam"));
+        assert_eq!(conn.expires_at, 1_800_000_002_000 + 604_800_000);
+        assert_eq!(pending_code("flow"), None);
+        assert!(trakt.device_poll("flow").is_err(), "the finished flow is gone");
+        let seen = fake.seen();
+        let start = seen.iter().find(|r| r.path == "/oauth/device/code").unwrap();
+        assert_eq!(start.body["client_id"], json!("cid"));
+        let poll = seen.iter().find(|r| r.path == "/oauth/device/token").unwrap();
+        assert_eq!(poll.body, json!({ "code": "d1", "client_id": "cid" }));
+        let settings = seen.iter().find(|r| r.path == "/users/settings").unwrap();
+        assert_eq!(settings.headers.get("authorization").map(String::as_str), Some("Bearer a1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_poll_still_pending_waits_for_its_own_next_interval() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("POST", "/oauth/device/code") => (200, json!({ "device_code": "d1", "user_code": "WAIT1234", "verification_url": "https://auth.trakt.tv/activate", "expires_in": 600, "interval": 2 }), vec![]),
+            ("POST", "/oauth/device/token") => (400, json!({}), vec![]),
+            _ => (404, json!({}), vec![]),
+        });
+        let _clock = clock(1_800_000_000_000);
+        let (link, dir) = folder("poll-pending");
+        let trakt = client(&fake.base, link.clone());
+        trakt.device_start("pending").unwrap();
+        TEST_NOW.with(|c| c.set(Some(1_800_000_002_000)));
+        assert_eq!(trakt.device_poll("pending").unwrap()["state"], json!("pending"));
+        assert_eq!(fake.seen().iter().filter(|r| r.path == "/oauth/device/token").count(), 1);
+        TEST_NOW.with(|c| c.set(Some(1_800_000_003_000)));
+        assert_eq!(trakt.device_poll("pending").unwrap()["state"], json!("pending"));
+        assert_eq!(fake.seen().iter().filter(|r| r.path == "/oauth/device/token").count(), 1, "not polled again before the next interval");
+        TEST_NOW.with(|c| c.set(Some(1_800_000_004_000)));
+        assert_eq!(trakt.device_poll("pending").unwrap()["state"], json!("pending"));
+        assert_eq!(fake.seen().iter().filter(|r| r.path == "/oauth/device/token").count(), 2);
+        assert!(stored_opt(&link, "pending").is_none(), "a pending poll saves no connection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stored_opt(link: &Link, profile: &str) -> Option<Connection> {
+        link.synced(|s| s.settings.get(&Service::Trakt.connection_key(profile)).cloned()).and_then(|v| serde_json::from_value(v).ok())
+    }
+}
