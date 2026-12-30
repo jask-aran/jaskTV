@@ -1568,6 +1568,14 @@ impl Api {
                 });
             }
             ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
+            // Several panes on this device (multiview.rs): GET reads cached accounts and local rows; POST claims panes.
+            ["multiview"] => {
+                return Some(match body {
+                    Some(b) => multiview_claim(Some(b), |session, max, panes| crate::multiview::claim(core, session, max, panes)),
+                    None => multiview_capacity(query, |max| crate::multiview::capacity(core, max)),
+                });
+            }
+            ["multiview", "end"] => return Some(multiview_end(body, |session| crate::multiview::release(core, session))),
             ["devices", id, "command"] => {
                 return Some(
                     match body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
@@ -4744,6 +4752,65 @@ impl Ask {
     }
 }
 
+/// The most panes any device may claim at once, as multiview.rs has it: a phone sends 2, anything else 4.
+const MOST_PANES: usize = 4;
+
+/// The device's pane cap, clamped to 1..4; missing or unreadable means four.
+fn multiview_max(query: &HashMap<String, String>) -> usize {
+    query.get("max").and_then(|v| v.parse::<usize>().ok()).unwrap_or(MOST_PANES).clamp(1, MOST_PANES)
+}
+
+/// GET /api/multiview: the capacity read, which reads cached accounts and local rows and asks no provider or server.
+fn multiview_capacity(query: &HashMap<String, String>, read: impl FnOnce(usize) -> crate::multiview::Capacity) -> (u16, Value) {
+    (200, json!(read(multiview_max(query))))
+}
+
+/// The session, cap and panes of POST /api/multiview, or None when the body is not that shape.
+fn multiview_ask(body: Option<&[u8]>) -> Option<(String, usize, Vec<crate::multiview::Asked>)> {
+    #[derive(Deserialize)]
+    struct Ask {
+        session: String,
+        #[serde(default)]
+        max: Option<usize>,
+        panes: Vec<crate::multiview::Asked>,
+    }
+    let ask = body.and_then(|b| serde_json::from_slice::<Ask>(b).ok())?;
+    let session_ok = !ask.session.is_empty() && ask.session.len() <= 80 && !ask.session.chars().any(char::is_control);
+    if !session_ok || ask.panes.len() > MOST_PANES {
+        return None;
+    }
+    Some((ask.session, ask.max.unwrap_or(MOST_PANES).clamp(1, MOST_PANES), ask.panes))
+}
+
+/// The claim answer in the shape the app reads: `reject` puts `why` and its `holder` side by side (the in-use card).
+fn multiview_claimed(claimed: crate::multiview::Claimed) -> Value {
+    use crate::multiview::{Capacity, Why};
+    let accept: Vec<Value> = claimed.accepted.into_iter().map(|a| json!({ "id": a.id, "k": a.key, "source": a.source })).collect();
+    let reject: Vec<Value> = claimed.rejected.into_iter().map(|(id, why)| match why {
+        Why::Holder(holder) => json!({ "id": id, "why": "holder", "holder": holder }),
+        Why::Limit => json!({ "id": id, "why": "limit", "holder": null }),
+        Why::Busy => json!({ "id": id, "why": "busy", "holder": null }),
+    }).collect();
+    let Capacity { panes, limits, note, .. } = claimed.capacity;
+    json!({ "accept": accept, "reject": reject, "limits": limits, "panes": panes, "note": claimed.note.or(note) })
+}
+
+/// POST /api/multiview: judge and keep the proposed panes; a malformed body is refused before anything is claimed.
+fn multiview_claim(body: Option<&[u8]>, claim: impl FnOnce(&str, usize, Vec<crate::multiview::Asked>) -> crate::multiview::Claimed) -> (u16, Value) {
+    let Some((session, max, panes)) = multiview_ask(body) else { return (400, json!({ "error": "expected {session, max, panes}" })); };
+    (200, multiview_claimed(claim(&session, max, panes)))
+}
+
+/// POST /api/multiview/end: releases the session named in {session}; a body without one is refused.
+fn multiview_end(body: Option<&[u8]>, release: impl FnOnce(&str)) -> (u16, Value) {
+    let session = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["session"].as_str().map(str::to_string));
+    let Some(session) = session.filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control)) else {
+        return (400, json!({ "error": "expected {session}" }));
+    };
+    release(&session);
+    (200, json!({ "ok": true }))
+}
+
 /// The playlist login a media key plays from (`provider::source_key`). None: your own files, a server of yours or a
 /// torrent, which have no limit on streams.
 fn login_of(core: &Core, key: &str) -> Option<String> {
@@ -6700,5 +6767,146 @@ mod position_tests {
         let at = |p: i64, own: bool| json!({"p": p, "d": 5_685_696, "t": 1, "own": own});
         assert!(meaningful(&at(30_322, true)) && !meaningful(&at(30_322, false)));
         assert!(!meaningful(&at(12_000, true)) && meaningful(&at(120_000, false)));
+    }
+}
+
+#[cfg(test)]
+mod multiview_route_tests {
+    use super::*;
+    use crate::multiview::{Accepted, Asked, Capacity, Claimed, Limit, Source, Why};
+
+    fn query(max: Option<&str>) -> HashMap<String, String> {
+        max.map(|v| HashMap::from([("max".to_string(), v.to_string())])).unwrap_or_default()
+    }
+
+    fn capacity(device_max: usize) -> Capacity {
+        Capacity { panes: 2, device_max, limits: vec![Limit { name: "Playlist A".into(), allowed: 2, used: 1 }], note: Some("one free stream".into()) }
+    }
+
+    fn asked(id: &str) -> Asked {
+        Asked { id: id.into(), key: format!("movie|p|{id}"), title: "Film".into(), detail: String::new(), live: false, kind: "film".into() }
+    }
+
+    #[test]
+    fn a_capacity_read_clamps_the_cap_and_keeps_the_answers_shape() {
+        for (asked_max, want) in [(None, 4), (Some("0"), 1), (Some("2"), 2), (Some("4"), 4), (Some("99"), 4), (Some("x"), 4)] {
+            let calls = std::cell::Cell::new(0);
+            let (code, v) = multiview_capacity(&query(asked_max), |max| {
+                calls.set(calls.get() + 1);
+                Capacity { device_max: max, ..capacity(max) }
+            });
+            assert_eq!((code, calls.get()), (200, 1), "one read, no second ask, for {asked_max:?}");
+            assert_eq!((v["panes"].as_u64(), v["deviceMax"].as_u64()), (Some(2), Some(want as u64)), "{asked_max:?}");
+            assert_eq!(v["limits"][0], json!({ "name": "Playlist A", "allowed": 2, "used": 1 }));
+            assert_eq!(v["note"], "one free stream");
+        }
+        let (_, none_notes) = multiview_capacity(&query(None), |max| Capacity { note: None, ..capacity(max) });
+        assert!(none_notes["note"].is_null(), "no note is null, not left out");
+    }
+
+    #[test]
+    fn a_malformed_proposal_is_refused_before_anything_is_claimed() {
+        let many = json!({ "session": "s1", "panes": (0..5).map(|i| json!({ "id": format!("p{i}"), "k": "movie|p|1" })).collect::<Vec<_>>() });
+        let bad: Vec<Option<String>> = vec![
+            None,
+            Some(String::new()),
+            Some("not json".into()),
+            Some("{}".into()),
+            Some(r#"{"session":"s1"}"#.into()),
+            Some(r#"{"panes":[]}"#.into()),
+            Some(r#"{"session":"","panes":[]}"#.into()),
+            Some(r#"{"session":"s1","panes":{}}"#.into()),
+            Some(r#"{"session":"s\n1","panes":[]}"#.into()),
+            Some(many.to_string()),
+        ];
+        for body in bad {
+            let refusals = std::cell::Cell::new(0);
+            let (code, v) = multiview_claim(body.as_deref().map(str::as_bytes), |_, _, _| {
+                refusals.set(refusals.get() + 1);
+                panic!("nothing may be claimed from a malformed body");
+            });
+            assert_eq!((code, refusals.get()), (400, 0), "{body:?}");
+            assert!(v["error"].as_str().is_some_and(|e| e.contains("session")), "{v}");
+        }
+        let seen = std::cell::RefCell::new((String::new(), 0usize, Vec::new()));
+        let body = json!({ "session": "s1", "max": 12, "chosen": "p0", "panes": [{ "id": "p0", "k": "live|p|7", "title": "One", "detail": "S1", "live": true, "kind": "live" }] });
+        let (code, _) = multiview_claim(Some(body.to_string().as_bytes()), |session, max, panes| {
+            *seen.borrow_mut() = (session.to_string(), max, panes);
+            Claimed { accepted: Vec::new(), rejected: Vec::new(), capacity: capacity(max), note: None }
+        });
+        assert_eq!(code, 200);
+        let (session, max, panes) = seen.into_inner();
+        assert_eq!((session.as_str(), max), ("s1", 4), "max is clamped to 1..4");
+        assert_eq!(panes, vec![Asked { id: "p0".into(), key: "live|p|7".into(), title: "One".into(), detail: "S1".into(), live: true, kind: "live".into() }]);
+        for (asked, want) in [(0, 1), (2, 2), (9, 4)] {
+            let mut text = body.clone();
+            text["max"] = json!(asked);
+            let sent = std::cell::Cell::new(0);
+            let (code, _) = multiview_claim(Some(text.to_string().as_bytes()), |_, max, _| {
+                sent.set(max);
+                Claimed { accepted: Vec::new(), rejected: Vec::new(), capacity: capacity(max), note: None }
+            });
+            assert_eq!((code, sent.get()), (200, want), "max {asked} clamps to {want}");
+        }
+    }
+
+    #[test]
+    fn a_claim_answer_lists_accept_and_reject_with_a_holder_beside_its_reason() {
+        let holder = json!({ "device": "tv-1", "name": "Living room TV", "title": "Dune", "detail": "", "paused": false, "canStop": true, "who": {}, "mine": false, "art": null });
+        let claimed = Claimed {
+            accepted: vec![
+                Accepted { id: "p0".into(), key: "live|p|7".into(), source: Source::Login },
+                Accepted { id: "p2".into(), key: "live|free|nasa".into(), source: Source::Free },
+            ],
+            rejected: vec![
+                ("p1".into(), Why::Limit),
+                ("p3".into(), Why::Holder(holder.clone())),
+                ("p4".into(), Why::Busy),
+            ],
+            capacity: Capacity { panes: 1, device_max: 4, limits: vec![Limit { name: "Playlist A".into(), allowed: 1, used: 1 }], note: Some("room".into()) },
+            note: Some("one at a time".into()),
+        };
+        let body = json!({ "session": "s1", "max": 4, "panes": [asked("p0")] }).to_string();
+        let (code, v) = multiview_claim(Some(body.as_bytes()), |_, _, _| claimed.clone());
+        assert_eq!(code, 200);
+        assert_eq!(v["accept"], json!([
+            { "id": "p0", "k": "live|p|7", "source": "login" },
+            { "id": "p2", "k": "live|free|nasa", "source": "free" },
+        ]));
+        assert_eq!(v["reject"], json!([
+            { "id": "p1", "why": "limit", "holder": null },
+            { "id": "p3", "why": "holder", "holder": holder },
+            { "id": "p4", "why": "busy", "holder": null },
+        ]), "why and holder sit side by side, the shape the app's Rejected reads");
+        assert_eq!(v["limits"], json!([{ "name": "Playlist A", "allowed": 1, "used": 1 }]));
+        assert_eq!((v["panes"].as_u64(), v["note"].as_str()), (Some(1), Some("one at a time")));
+        // With no note on the claim, the capacity's note stands.
+        let claimed = Claimed { note: None, ..claimed };
+        assert_eq!(multiview_claimed(claimed)["note"], "room");
+        assert!(multiview_claimed(Claimed { accepted: vec![], rejected: vec![], capacity: Capacity { note: None, ..capacity(4) }, note: None })["note"].is_null());
+    }
+
+    #[test]
+    fn ending_a_session_needs_a_session_name_and_releases_just_that_one() {
+        let released = std::cell::RefCell::new(Vec::<String>::new());
+        let (code, v) = multiview_end(Some(br#"{"session":"s1"}"#.as_slice()), |s| released.borrow_mut().push(s.to_string()));
+        assert_eq!((code, v["ok"].as_bool()), (200, Some(true)));
+        assert_eq!(released.into_inner(), ["s1"]);
+        let long = "s".repeat(81);
+        let bad: Vec<Option<String>> = vec![
+            None,
+            Some(String::new()),
+            Some("not json".into()),
+            Some("{}".into()),
+            Some(r#"{"session":""}"#.into()),
+            Some(r#"{"session":1}"#.into()),
+            Some(r#"{"session":"s\n1"}"#.into()),
+            Some(json!({ "session": long }).to_string()),
+        ];
+        for body in bad {
+            let called = std::cell::Cell::new(false);
+            let got = multiview_end(body.as_deref().map(str::as_bytes), |_| called.set(true));
+            assert_eq!((got.0, called.get()), (400, false), "{body:?}");
+        }
     }
 }

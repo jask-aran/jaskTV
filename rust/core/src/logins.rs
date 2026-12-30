@@ -12,7 +12,7 @@ use crate::api::gate::{Kind, GATE};
 use crate::{handoff::CastItem, Core};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -167,6 +167,15 @@ struct KeptEnd {
 
 /// The id a row from a device's presence has: its core tells of the same player under the same id.
 const PLAYER: &str = "player";
+/// A Multiview pane's row carries its pane id after this prefix, so presence and the core's words share an id.
+const PANE: &str = "mv:";
+/// One presence cannot make more rows than this: a device has at most four panes, a newer one a few to spare.
+const MOST_PANES: usize = 8;
+
+/// Whether `id` is one of the device's own player rows (the old single player or a Multiview pane).
+fn app_row(id: &str) -> bool {
+    id == PLAYER || id.starts_with(PANE)
+}
 
 impl State {
     /// `device` has exactly `open` open, of what it tells itself (`mine`: which ids those are).
@@ -208,10 +217,17 @@ impl State {
         self.sweep(now);
     }
 
-    /// What is shown of `device`'s player: when this is the same, there is no news.
-    fn shown(&self, device: &str) -> Option<(String, Value, bool)> {
-        let r = self.rows.values().flatten().find(|r| r.device == device && r.open.id == PLAYER)?;
-        Some((r.open.title.clone(), r.open.who["id"].clone(), r.paused.is_some()))
+    /// What is shown of `device`'s player, one entry per pane: when this is the same, there is no news.
+    fn shown(&self, device: &str) -> Vec<(String, String, Value, bool)> {
+        let mut rows: Vec<_> = self
+            .rows
+            .values()
+            .flatten()
+            .filter(|r| r.device == device && app_row(&r.open.id))
+            .map(|r| (r.open.id.clone(), r.open.title.clone(), r.open.who["id"].clone(), r.paused.is_some()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
     }
 
     fn sweep(&mut self, now: Instant) {
@@ -239,7 +255,8 @@ impl State {
     /// The stop button asks about a play, just like in_the_way. The gate can still
     /// report a live preview after the player has closed.
     fn play_on(&self, login: &str, device: &str) -> Option<&Row> {
-        self.rows.get(login)?.iter().find(|r| r.device == device && r.open.kind == Use::Play)
+        let rows: Vec<&Row> = self.rows.get(login)?.iter().filter(|r| r.device == device && r.open.kind == Use::Play).collect();
+        rows.iter().find(|r| r.paused.is_none()).copied().or_else(|| rows.first().copied())
     }
 
     /// Whether a device other than `but` uses `login` in a way background work must leave alone.
@@ -398,40 +415,110 @@ fn clip(s: &str, most: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(most).collect()
 }
 
-/// What a presence says is open: a player with one of the account's playlists' titles.
-fn player(p: &Value) -> Option<Open> {
-    let item: CastItem = serde_json::from_value(p["item"].clone()).ok()?;
-    item.media_key()?;
-    let live = item.kind == "live";
-    let text = |k: &str| p[k].as_str().unwrap_or("").to_string();
+/// One stream in a presence: `item` as a CastItem, or a plain `mediaKey` for a catch-up key a CastItem can't hold.
+fn present_key(v: &Value) -> Option<(String, String, bool)> {
+    if let Ok(item) = serde_json::from_value::<CastItem>(v["item"].clone()) {
+        if let Some(key) = item.media_key() {
+            return Some((item.playlist, key, item.kind == "live"));
+        }
+    }
+    let key = v["mediaKey"].as_str()?;
+    let mut parts = key.splitn(3, '|');
+    let (kind, playlist, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    (matches!(kind, "movie" | "ep" | "live" | "past") && !playlist.is_empty() && !rest.is_empty())
+        .then(|| (playlist.to_string(), key.to_string(), kind == "live"))
+}
+
+/// A presence's streams, one per pane, or its old single item when it has no usable panes. The second value is the row id.
+fn pane_views(p: &Value) -> Vec<(&Value, String)> {
+    let mut out = Vec::new();
+    if let Some(panes) = p["panes"].as_array() {
+        let mut ids = HashSet::new();
+        for pane in panes.iter().take(MOST_PANES) {
+            if present_key(pane).is_none() {
+                continue;
+            }
+            let Some(id) = pane["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+            let id = clip(id, 32);
+            if ids.insert(id.clone()) {
+                out.push((pane, format!("{PANE}{id}")));
+            }
+        }
+    }
+    if out.is_empty() && present_key(p).is_some() {
+        out.push((p, PLAYER.to_string()));
+    }
+    out
+}
+
+/// One presence row as a logins row; each pane inherits the device's who and art from the top-level presence.
+fn open_of(p: &Value, v: &Value, id: String) -> Option<Open> {
+    let (playlist, _key, key_live) = present_key(v)?;
+    let item: Option<CastItem> = serde_json::from_value(v["item"].clone()).ok();
+    let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let title = if text("title").is_empty() { item.map_or_else(String::new, |i| i.title) } else { text("title") };
+    let pick = |k: &str| if v.get(k).is_some_and(|x| !x.is_null()) { v[k].clone() } else { p[k].clone() };
     Some(Open {
-        id: PLAYER.into(),
+        id,
         kind: Use::Play,
-        title: if text("title").is_empty() { item.title } else { text("title") },
-        playlist: item.playlist,
+        title,
+        playlist,
         detail: text("detail"),
-        live,
-        paused: (p["playing"] == false).then_some(0),
-        who: p["who"].clone(),
-        art: p["art"].clone(),
+        live: key_live || v["kind"].as_str() == Some("live"),
+        paused: (v["playing"] == false).then_some(0),
+        who: pick("who"),
+        art: pick("art"),
     })
 }
 
-/// What this app's player has open, as (playlist, media key).
-fn playing_here() -> Option<(String, String)> {
-    let item: CastItem = serde_json::from_value(crate::lanpeer::local_presence()["item"].clone()).ok()?;
-    let key = item.media_key()?;
-    Some((item.playlist, key))
+/// What a presence says is open: a row per pane (`mv:<id>`), falling back to the old single player.
+fn players(p: &Value) -> Vec<Open> {
+    pane_views(p).into_iter().filter_map(|(v, id)| open_of(p, v, id)).collect()
+}
+
+/// The local presence's media keys once each: (playlist, key, live).
+fn present_keys(p: &Value) -> Vec<(String, String, bool)> {
+    let mut seen = HashSet::new();
+    pane_views(p).into_iter().filter_map(|(v, _)| present_key(v)).filter(|(_, key, _)| seen.insert(key.clone())).collect()
+}
+
+/// The local player's keys with their login: one per pane, or the old single player's.
+fn local_keys(core: &Core, p: &Value) -> Vec<(String, String, bool)> {
+    present_keys(p).into_iter().filter_map(|(playlist, key, live)| Some((core.api.login_of_playlist(core, &playlist)?, key, live))).collect()
+}
+
+/// Keep the rows whose playlist belongs to a login; free channels, own files and unknown playlists have none.
+fn with_login(open: Vec<Open>, login_of: impl Fn(&str) -> Option<String>) -> Vec<(String, Open)> {
+    open.into_iter().filter_map(|o| Some((login_of(&o.playlist)?, o))).collect()
+}
+
+/// One played key's hold: its login, when this core first heard it, whether it was live.
+type PlayingKey = (String, Instant, bool);
+
+/// Add `now`'s keys and return those that left, with their login and how long they were open. Pure.
+fn track_keys(playing: &mut HashMap<String, PlayingKey>, now: &[(String, String, bool)], at: Instant) -> Vec<(String, String, Duration, bool)> {
+    let mut gone = Vec::new();
+    playing.retain(|key, (login, since, live)| {
+        if now.iter().any(|(_, k, _)| k == key) {
+            return true;
+        }
+        gone.push((login.clone(), key.clone(), at.saturating_duration_since(*since), *live));
+        false
+    });
+    for (login, key, live) in now {
+        playing.entry(key.clone()).or_insert_with(|| (login.clone(), at, *live));
+    }
+    gone
 }
 
 /// A linked device's presence.
 fn heard(core: &Core, device: &str, p: &Value) {
-    let open = player(p).and_then(|o| Some((core.api.login_of_playlist(core, &o.playlist)?, tidy(o))));
+    let open: Vec<(String, Open)> = with_login(players(p), |pl| core.api.login_of_playlist(core, pl)).into_iter().map(|(l, o)| (l, tidy(o))).collect();
     let name = clip(p["name"].as_str().unwrap_or("Device"), 60);
     let changed = {
         let mut state = LOGINS.state.lock().unwrap();
         let was = state.shown(device);
-        state.set(device, &name, open.into_iter().collect(), |id| id == PLAYER, Instant::now());
+        state.set(device, &name, open, app_row, Instant::now());
         was != state.shown(device)
     };
     news();
@@ -441,7 +528,7 @@ fn heard(core: &Core, device: &str, p: &Value) {
 
 /// What `device` plays, it plays on another network.
 pub(crate) fn is_far(device: &str) {
-    for r in LOGINS.state.lock().unwrap().rows.values_mut().flatten().filter(|r| r.device == device && r.open.id == PLAYER) { r.far = true; }
+    for r in LOGINS.state.lock().unwrap().rows.values_mut().flatten().filter(|r| r.device == device && app_row(&r.open.id)) { r.far = true; }
 }
 
 /// The app around this core shows who watches elsewhere: it asks again now, not every few seconds.
@@ -449,15 +536,32 @@ fn say_who_watches() {
     crate::lanpeer::receive(json!({ "type": "watching" }));
 }
 
+/// One presence per far device, with its active player rows: the first row also fills the old top-level fields.
+fn far_values(state: &State, now: Instant) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for r in state.rows.values().flatten().filter(|r| r.far && app_row(&r.open.id) && !r.released) {
+        let pane = json!({ "id": r.open.id.trim_start_matches(PANE), "title": r.open.title, "detail": r.open.detail,
+            "kind": if r.open.live { "live" } else { "movie" }, "playing": r.paused.is_none() });
+        if let Some((_, p)) = out.iter_mut().find(|(d, _)| *d == r.device) {
+            if let Some(panes) = p["panes"].as_array_mut() {
+                panes.push(pane);
+            }
+        } else {
+            out.push((r.device.clone(), json!({
+                "title": r.open.title, "detail": r.open.detail, "playing": r.paused.is_none(), "who": r.open.who, "art": r.open.art, "name": r.name,
+                "received": crate::link::now_ms() - now.saturating_duration_since(r.heard).as_millis() as i64, "panes": [pane],
+            })));
+        }
+    }
+    out
+}
+
 /// What the account's devices that aren't on this network say they play, in the shape of a presence.
 pub(crate) fn far() -> Vec<(String, Value)> {
     let now = Instant::now();
     let mut state = LOGINS.state.lock().unwrap();
     state.sweep(now);
-    state.rows.values().flatten().filter(|r| r.far && r.open.id == PLAYER && !r.released).map(|r| (r.device.clone(), json!({
-        "title": r.open.title, "detail": r.open.detail, "playing": r.paused.is_none(), "who": r.open.who, "art": r.open.art, "name": r.name,
-        "received": crate::link::now_ms() - now.saturating_duration_since(r.heard).as_millis() as i64,
-    }))).collect()
+    far_values(&state, now)
 }
 
 /// The link to `device` closed. It may have gone, or only left the network: what it played counts for a few seconds
@@ -478,7 +582,7 @@ pub(crate) fn link_closed(device: &str) {
 pub(crate) fn heard_far(core: &Core, device: &str, p: &Value) {
     heard(core, device, p);
     let mut state = LOGINS.state.lock().unwrap();
-    for r in state.rows.values_mut().flatten().filter(|r| r.device == device && r.open.id == PLAYER) {
+    for r in state.rows.values_mut().flatten().filter(|r| r.device == device && app_row(&r.open.id)) {
         r.far = true;
         crate::skips::note_away();
     }
@@ -502,6 +606,11 @@ fn give_way() {
 /// POST /api/logins/use on the server: {device, name, open: [..]}, everything that device has open. The answer says on
 /// which playlists someone else is watching, so its background work leaves them.
 pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
+    used_with(core.link.serves(), |pl| core.api.login_of_playlist(core, pl), body)
+}
+
+/// [`used`] with the two things it reads of the core passed in, so a test can stand in for a server's playlists.
+fn used_with(serves: bool, login_of: impl Fn(&str) -> Option<String>, body: Option<&[u8]>) -> (u16, Value) {
     #[derive(Deserialize)]
     struct Told {
         device: String,
@@ -513,13 +622,13 @@ pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(told) = body.and_then(|b| serde_json::from_slice::<Told>(b).ok()).filter(|t| !t.device.is_empty() && t.open.len() <= 32) else {
         return (400, json!({ "error": "expected {device, name, open}" }));
     };
-    if !core.link.serves() {
+    if !serves {
         return (404, json!({ "error": "only a server keeps this" }));
     }
     let device = clip(&told.device, 80);
     let playlists: Vec<String> = told.open.iter().map(|o| o.playlist.clone()).collect();
     let watching = told.open.iter().any(|o| o.kind.watched());
-    let open = told.open.into_iter().filter_map(|o| Some((core.api.login_of_playlist(core, &o.playlist)?, tidy(o)))).collect();
+    let open = with_login(told.open, &login_of).into_iter().map(|(l, o)| (l, tidy(o))).collect();
     let now = Instant::now();
     // This and the device's presence say the same, and either may come first.
     let (watched, changed) = {
@@ -538,7 +647,7 @@ pub fn used(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let watched: Vec<String> = watched.into_iter().chain(here).collect();
     let leave: Vec<String> = playlists
         .into_iter()
-        .filter(|uid| core.api.login_of_playlist(core, uid).is_some_and(|l| watched.contains(&l)))
+        .filter(|uid| login_of(uid).is_some_and(|l| watched.contains(&l)))
         .collect();
     (200, json!({ "leave": leave }))
 }
@@ -671,17 +780,30 @@ const ASKED: Duration = Duration::from_secs(30);
 
 /// Everything this core has open, as (login, what). In an app its player's own word comes first: the gate only knows
 /// that a player was sent somewhere, not that it closed.
-fn here(core: &Core) -> Vec<(String, Open)> {
-    let playing = core.link.in_app().then(|| player(&crate::lanpeer::local_presence())).flatten();
+pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
     let mut out: Vec<(String, Open)> = Vec::new();
-    if let Some(mut o) = playing {
-        o.who = core.link.who();
-        if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
-            out.push((login, tidy(o)));
+    let mut add = |login: String, o: Open| {
+        let o = tidy(o);
+        if !out.iter().any(|(l, old)| *l == login && old.id == o.id) {
+            out.push((login, o));
+        }
+    };
+    if core.link.in_app() {
+        for mut o in players(&crate::lanpeer::local_presence()) {
+            o.who = core.link.who();
+            if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
+                add(login, o);
+            }
         }
     }
+    for o in crate::multiview::opens(core) {
+        if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
+            add(login, o);
+        }
+    }
+    drop(add);
     for h in GATE.held() {
-        let shown = |(l, o): &(String, Open)| *l == h.login && o.id == PLAYER;
+        let shown = |(l, o): &(String, Open)| *l == h.login && app_row(&o.id);
         // Sent to a stream, but no player says it is there: it never began, or it is a preview.
         let unowned = if h.live { SILENT } else { BEGUN };
         if h.kind.watched() && (out.iter().any(shown) || (core.link.in_app() && h.since.elapsed() > unowned)) {
@@ -877,7 +999,7 @@ pub(crate) fn passed(core: &Core, key: &str) -> Option<String> {
 
 /// Whether one of the devices, or this one, plays on `login`, or stands still in what it plays.
 pub(crate) fn plays_on(core: &Core, login: &str) -> bool {
-    watching(login) > 0 || playing_here().and_then(|(playlist, _)| core.api.login_of_playlist(core, &playlist)).is_some_and(|l| l == login)
+    watching(login) > 0 || local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(l, ..)| l.as_str() == login)
 }
 
 /// The connection this server had for all of them is closed: the provider counts it from now (pass.rs).
@@ -888,31 +1010,25 @@ pub(crate) fn line_ended(core: &Core, login: &str, live: bool, held: Duration) {
 
 /// An app's core: tells the server what is open here when that changes, and again while anything is.
 fn tell(core: &Core) {
-    let (mut seen, mut told, mut at, mut paused) = (0, Vec::<Open>::new(), Instant::now(), None::<Instant>);
+    let (mut seen, mut told, mut at, mut paused) = (0, Vec::<Open>::new(), Instant::now(), HashMap::<String, Instant>::new());
     // With no server to tell, it is looked for again after a while; the player is followed all the same.
     let mut again = Instant::now();
     let mut server = 0;
-    let mut player = None::<(String, String)>;
-    let mut began = Instant::now();
+    let mut playing = HashMap::<String, PlayingKey>::new();
     loop {
         {
             let n = LOGINS.news.lock().unwrap();
             seen = *LOGINS.changed.wait_timeout_while(n, TELL, |n| *n == seen).unwrap().0;
         }
-        // The player closed what it had: the gate only knew that it was sent there.
-        let now = playing_here();
-        if player != now {
-            if let Some((playlist, key)) = player {
-                if let Some(login) = core.api.login_of_playlist(core, &playlist) {
-                    GATE.heard(&login, &key, true);
-                    // This device's own is in no row, but it is counted as long as any other's.
-                    let e = Ended { name: core.link.name(), live: key.starts_with("live|"), at: Instant::now(), held: began.elapsed(), told: true, read: false };
-                    ended(&mut LOGINS.state.lock().unwrap().ended, &login, e);
-                }
-            }
-            began = Instant::now();
+        // Each pane that closed: the gate only knew that it was sent there.
+        let at_now = Instant::now();
+        let now = local_keys(core, &crate::lanpeer::local_presence());
+        for (login, key, held, live) in track_keys(&mut playing, &now, at_now) {
+            GATE.heard(&login, &key, true);
+            // This device's own is in no row, but it is counted as long as any other's.
+            let e = Ended { name: core.link.name(), live, at: at_now, held, told: true, read: false };
+            ended(&mut LOGINS.state.lock().unwrap().ended, &login, e);
         }
-        player = now;
         // A server's `watch` does this.
         if !core.link.serves() {
             note_reads(core);
@@ -928,10 +1044,11 @@ fn tell(core: &Core) {
             continue;
         }
         let mut open: Vec<Open> = here(core).into_iter().map(|(_, o)| o).collect();
-        match open.iter_mut().find(|o| o.id == PLAYER) {
-            Some(o) if o.paused.is_some() => o.paused = Some(paused.get_or_insert_with(Instant::now).elapsed().as_secs()),
-            _ => paused = None,
+        for o in open.iter_mut().filter(|o| app_row(&o.id) && o.paused.is_some()) {
+            let since = *paused.entry(o.id.clone()).or_insert_with(Instant::now);
+            o.paused = Some(since.elapsed().as_secs());
         }
+        paused.retain(|id, _| open.iter().any(|o| o.id == *id && o.paused.is_some()));
         let same = open.len() == told.len()
             && open.iter().zip(&told).all(|(a, b)| (&a.id, a.kind, &a.title, a.paused.is_some()) == (&b.id, b.kind, &b.title, b.paused.is_some()));
         if same && (open.is_empty() || at.elapsed() < TELL) {
@@ -1558,7 +1675,11 @@ mod tests {
     fn whose_profile_watches_comes_with_what_it_watches() {
         let item = json!({ "kind": "movie", "playlist": "p1", "id": "7", "title": "X", "positionMs": 1, "durationMs": 2 });
         let who = |id: &str| json!({ "id": id, "name": "Sam", "colour": 2 });
-        let said = |who: Value, art: &str| tidy(player(&json!({ "title": "X", "playing": true, "item": item, "who": who, "art": art })).unwrap());
+        let said = |who: Value, art: &str| {
+            let rows = players(&json!({ "title": "X", "playing": true, "item": item, "who": who, "art": art }));
+            assert_eq!(rows.len(), 1);
+            tidy(rows.into_iter().next().unwrap())
+        };
         let o = said(who("ab"), "/poster.jpg");
         assert_eq!((&o.who["name"], &o.art), (&json!("Sam"), &json!("/poster.jpg")));
         for bad in ["https://elsewhere.example/x.jpg", "//elsewhere.example/x.jpg", "/a/b.jpg", "x.jpg"] { assert!(said(who("ab"), bad).art.is_null(), "{bad}"); }
@@ -1577,10 +1698,153 @@ mod tests {
     fn older_apps_presence_is_understood() {
         let p = json!({ "device": "tv", "name": "Living room TV", "title": "X", "detail": "S1 · E2", "kind": "episode", "playing": true,
             "item": { "kind": "episode", "playlist": "p1", "id": "7", "series": "3", "title": "X", "positionMs": 1, "durationMs": 2 } });
-        let o = player(&p).unwrap();
-        assert_eq!((o.playlist.as_str(), o.title.as_str(), o.detail.as_str(), o.paused), ("p1", "X", "S1 · E2", None));
+        let rows = players(&p);
+        assert_eq!(rows.len(), 1, "the old single player is one row");
+        let o = &rows[0];
+        assert_eq!((o.id.as_str(), o.playlist.as_str(), o.title.as_str(), o.detail.as_str(), o.paused), ("player", "p1", "X", "S1 · E2", None));
         assert!(o.who.is_null() && o.art.is_null(), "it doesn't say who");
-        assert!(player(&json!({ "device": "tv", "remote": true })).is_none(), "nothing playing");
-        assert!(player(&json!({ "title": "A recording", "kind": "recording" })).is_none(), "not from a playlist");
+        assert!(players(&json!({ "device": "tv", "remote": true })).is_empty(), "nothing playing");
+        assert!(players(&json!({ "title": "A recording", "kind": "recording" })).is_empty(), "not from a playlist");
+    }
+
+    fn presence(panes: Value) -> Value {
+        json!({ "title": "Chosen", "detail": "S1 · E1", "playing": true, "who": { "id": "ab", "name": "Sam" }, "art": "/poster.jpg", "panes": panes })
+    }
+
+    fn pane(id: &str, item: Value, playing: bool) -> Value {
+        let (title, kind) = (item["title"].clone(), item["kind"].clone());
+        json!({ "id": id, "item": item, "title": title, "detail": "S1 · E1", "kind": kind, "playing": playing })
+    }
+
+    fn live(id: &str, uid: &str, n: &str) -> Value { json!({ "kind": "live", "playlist": uid, "id": n, "title": id }) }
+    fn film(id: &str, uid: &str, n: &str) -> Value { json!({ "kind": "movie", "playlist": uid, "id": n, "title": id }) }
+
+    #[test]
+    fn two_panes_become_two_rows_with_distinct_ids_and_their_own_state() {
+        let p = presence(json!([pane("p0", live("One", "p1", "7"), true), pane("p1", film("Two", "p1", "8"), false)]));
+        let rows = players(&p);
+        assert_eq!(rows.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["mv:p0", "mv:p1"]);
+        assert_eq!(rows.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+        assert_eq!(rows.iter().map(|o| (o.playlist.as_str(), o.live, o.paused)).collect::<Vec<_>>(), [("p1", true, None), ("p1", false, Some(0))]);
+        assert!(rows.iter().all(|o| o.who["name"] == "Sam" && o.art == "/poster.jpg"), "each pane takes the device's profile and poster");
+        // A catch-up key arrives as a plain mediaKey (no CastItem can hold `past|`).
+        let past = presence(json!([{ "id": "p2", "mediaKey": "past|p1|5|1700000000|60", "title": "Catch-up", "playing": true }]));
+        let rows = players(&past);
+        assert_eq!((rows.len(), rows[0].playlist.as_str(), rows[0].live), (1, "p1", false));
+        // A broken pane is skipped; with no usable pane the old top-level item still stands for one row.
+        let mixed = json!({ "playing": true, "item": { "kind": "movie", "playlist": "p1", "id": "9", "title": "Old" },
+            "panes": [{ "id": "p0", "item": { "kind": "movie", "playlist": "p1", "id": "" } }, { "id": "", "item": film("Two", "p1", "8") }] });
+        assert_eq!(players(&mixed).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["player"], "falls back to the old item");
+    }
+
+    #[test]
+    fn removing_one_pane_ends_only_that_row() {
+        let (mut s, t) = (State::default(), Instant::now());
+        let rows = |p: &Value| with_login(players(p), |pl| (pl == "p1").then(|| "a".to_string()));
+        let both = presence(json!([pane("p0", live("One", "p1", "7"), true), pane("p1", film("Two", "p1", "8"), true)]));
+        s.set("tv", "TV", rows(&both), app_row, t);
+        assert_eq!(names(&s), ["tv Play One", "tv Play Two"]);
+        let one = presence(json!([pane("p1", film("Two", "p1", "8"), true)]));
+        s.set("tv", "TV", rows(&one), app_row, t);
+        assert_eq!(names(&s), ["tv Play Two"], "the pane that left is gone, the other stayed");
+        let gone = &s.ended["a"];
+        assert_eq!(gone.len(), 1, "only the removed pane ended");
+        assert!(gone[0].live && gone[0].told && !gone[0].read, "the live pane ended and told the server");
+        // A different pane with the same id on the same login updates its row; a different login ends and adds.
+        let moved = presence(json!([pane("p1", live("Three", "p2", "1"), true)]));
+        s.set("tv", "TV", with_login(players(&moved), |pl| (pl == "p2").then(|| "b".to_string())), app_row, t);
+        assert_eq!(names(&s), [], "nothing left on login a");
+        assert_eq!(s.rows["b"].len(), 1);
+        assert_eq!(s.rows["b"][0].open.title, "Three");
+        assert_eq!(s.ended["a"].len(), 2, "the old login-A row ended too");
+    }
+
+    #[test]
+    fn a_pane_that_leaves_is_ended_with_its_own_hold_and_the_others_keep_theirs() {
+        let t = Instant::now();
+        let mut playing = HashMap::new();
+        let key = |k: &str, live: bool| ("a".to_string(), k.to_string(), live);
+        assert!(track_keys(&mut playing, &[key("live|a|1", true), key("live|a|2", true)], t).is_empty());
+        let later = t + Duration::from_secs(5);
+        let gone = track_keys(&mut playing, &[key("live|a|2", true), key("movie|a|3", false)], later);
+        assert_eq!(gone, vec![("a".to_string(), "live|a|1".to_string(), Duration::from_secs(5), true)]);
+        assert_eq!(playing.len(), 2, "the pane that stayed and the one added");
+        assert_eq!(playing["live|a|2"], ("a".to_string(), t, true), "its hold started when it was first heard");
+        assert_eq!(playing["movie|a|3"], ("a".to_string(), later, false));
+        let gone = track_keys(&mut playing, &[], later + Duration::from_secs(1));
+        assert_eq!(gone.len(), 2, "closing everything ends each pane once");
+        assert!(gone.contains(&("a".to_string(), "live|a|2".to_string(), Duration::from_secs(6), true)));
+        assert!(gone.contains(&("a".to_string(), "movie|a|3".to_string(), Duration::from_secs(1), false)));
+        assert!(playing.is_empty());
+    }
+
+    #[test]
+    fn free_and_own_rows_have_no_login_so_used_and_presence_leave_them_out() {
+        let open = |id: &str, playlist: &str| Open { id: id.into(), kind: Use::Play, playlist: playlist.into(), title: String::new(),
+            detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
+        let rows = vec![open("mv:p0", "p1"), open("mv:p1", "free"), open("mv:p2", "own"), open("mv:p3", "own:film")];
+        let kept = with_login(rows, |pl| (pl == "p1").then(|| "login-a".to_string()));
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].0.as_str(), kept[0].1.id.as_str()), ("login-a", "mv:p0"));
+        // What a free/own pane's presence says also keeps no playlist login.
+        let free_film = json!({ "id": "p1", "mediaKey": "add|free|1", "title": "Free film", "playing": true });
+        let free = presence(json!([pane("p0", live("Free", "free", "nasa"), true), free_film]));
+        let mapped = with_login(players(&free), |pl| (pl == "p1").then(|| "login-a".to_string()));
+        assert!(mapped.is_empty(), "free rows never become counting rows");
+    }
+
+    #[test]
+    fn used_keeps_a_row_per_pane_ignores_free_and_own_and_ends_only_the_removed_pane() {
+        let device = format!("mv-test-{}", std::process::id());
+        let login = format!("mv-login-{}", std::process::id());
+        let login_of = |pl: &str| (pl == "p1" || pl == "p2").then(|| login.clone());
+        let row = |id: &str, playlist: &str| json!({ "id": id, "kind": "play", "playlist": playlist, "title": id, "live": id == "mv:p0" });
+        let body = |open: Value| json!({ "device": device, "name": "Test TV", "open": open }).to_string();
+        let ids = |s: &State| s.rows.get(&login).into_iter().flatten().map(|r| r.open.id.clone()).collect::<Vec<_>>();
+        let (code, _) = used_with(true, &login_of, Some(body(json!([row("mv:p0", "p1"), row("mv:p1", "p2"), row("mv:p2", "free"), row("mv:p3", "own:film")])).as_bytes()));
+        assert_eq!(code, 200);
+        let rows: Vec<(String, bool)> = {
+            let state = LOGINS.state.lock().unwrap();
+            state.rows[&login].iter().map(|r| (r.open.id.clone(), r.open.live)).collect()
+        };
+        assert_eq!(rows, [("mv:p0".to_string(), true), ("mv:p1".to_string(), false)], "two paid panes; free and own take no row");
+        // Removing a pane takes its row with it, and only that row.
+        let (code, _) = used_with(true, &login_of, Some(body(json!([row("mv:p1", "p2")])).as_bytes()));
+        assert_eq!(code, 200);
+        {
+            let state = LOGINS.state.lock().unwrap();
+            assert_eq!(ids(&state), ["mv:p1"]);
+            assert_eq!(state.ended.get(&login).map_or(0, Vec::len), 1, "the removed pane was ended");
+        }
+        // Removing the last one clears the device; malformed bodies are refused before any lookup.
+        let (code, _) = used_with(true, &login_of, Some(body(json!([])).as_bytes()));
+        assert_eq!(code, 200);
+        let malformed: [&[u8]; 4] = [b"not json", b"{}", br#"{"device":""}"#, br#"{"device":"d","open":"no"}"#];
+        let no_lookup = |_: &str| -> Option<String> { panic!("no lookup for a bad body") };
+        for bad in malformed {
+            assert_eq!(used_with(true, no_lookup, Some(bad)).0, 400, "{:?}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(used_with(false, no_lookup, Some(body(json!([])).as_bytes())).0, 404);
+        let mut state = LOGINS.state.lock().unwrap();
+        assert!(ids(&state).is_empty());
+        state.ended.remove(&login);
+    }
+
+    #[test]
+    fn far_devices_show_each_active_pane_once() {
+        let (mut s, t) = (State::default(), Instant::now());
+        for (id, title, paused) in [("mv:p0", "One", false), ("mv:p1", "Two", true), ("player", "Old", false)] {
+            let mut o = open(id, Use::Play, title).1;
+            o.paused = paused.then_some(0);
+            let rows = s.rows.entry("a".into()).or_default();
+            rows.push(Row { device: "tv".into(), name: "TV".into(), open: o, since: t, heard: t, paused: paused.then_some(t), released: false, far: true });
+        }
+        let far = far_values(&s, t);
+        assert_eq!(far.len(), 1, "one entry per device");
+        assert_eq!(far[0].0, "tv");
+        assert_eq!(far[0].1["panes"].as_array().unwrap().len(), 3);
+        assert_eq!(far[0].1["panes"][0]["id"], "p0", "the pane id loses its row prefix");
+        assert_eq!((far[0].1["title"].as_str(), far[0].1["playing"].as_bool()), (Some("One"), Some(true)));
+        assert_eq!(far[0].1["panes"][1]["playing"], false);
     }
 }
