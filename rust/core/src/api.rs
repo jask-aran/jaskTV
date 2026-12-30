@@ -3746,18 +3746,28 @@ impl Api {
 
     fn read_probe(&self, core: &Core, ix: &Index, key: &str, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         // The player's play probe goes through the active debrid service first, as playing the torrent does.
-        let (input, agent) = if key.starts_with("tor|") && matches!(ask, Ask::Play) {
+        let torrent = key.starts_with("tor|") && matches!(ask, Ask::Play);
+        let (input, agent) = if torrent {
             self.play_torrent(core, key, "127.0.0.1", &self.debrid).map(|u| (u, None))?
         } else {
             self.source(core, ix, key)?
         };
+        let read = self.probe_file(core, key, &input, agent.as_deref(), ask, by);
+        // A link the prober couldn't read is dead or expired: the next play must ask the service again.
+        if read.is_none() && torrent {
+            self.forget_torrent_link(key);
+        }
+        read
+    }
+
+    fn probe_file(&self, core: &Core, key: &str, input: &str, agent: Option<&str>, ask: Ask, by: Option<std::net::IpAddr>) -> Option<Value> {
         let (_, ffprobe) = crate::skips::tools()?;
         let mut c = std::process::Command::new(ffprobe);
         c.args(["-v", "error", "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,profile,width,height,color_transfer,channels,channel_layout:stream_tags=language:chapter=start_time,end_time:chapter_tags=title", "-of", "json"]);
-        if let Some(a) = &agent {
+        if let Some(a) = agent {
             c.args(["-user_agent", a]);
         }
-        c.arg(&input);
+        c.arg(input);
         no_window(&mut c);
         let run = |stop: &gate::Stop, c: &mut std::process::Command| stop.output(c, Duration::from_secs(30));
         let login = login_of(core, key);

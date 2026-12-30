@@ -1310,11 +1310,11 @@ impl Api {
         let service = active.as_ref().map(|(service, _)| service.as_str());
         let scope = active.as_ref().map(|(service, scope)| format!("{service}|{scope}")).unwrap_or_default();
         {
-            // The player probes a torrent with play=1, then asks where to open it: share the provider's link.
+            // The player probes a torrent with play=1, then asks where to open it: share the provider's link once.
             let mut links = self.torrent_links.lock().unwrap();
             links.retain(|(_, _, _, at)| at.elapsed() < TORRENT_LINK_KEPT);
-            if let Some((_, _, url, _)) = links.iter().find(|(k, s, _, _)| k.as_str() == key && s == &scope) {
-                return Some(url.to_string());
+            if let Some(i) = links.iter().position(|(k, s, _, _)| k.as_str() == key && s == &scope) {
+                return Some(links.remove(i).2);
             }
         }
         let known = self.known_torrent(key, &hash).unwrap_or_else(|| Torrent {
@@ -1386,6 +1386,11 @@ impl Api {
             all.retain(|_, t| t.at >= oldest);
         }
         save_opened(core, &all);
+    }
+
+    /// Drops a torrent's kept debrid link after the prober couldn't read it.
+    pub(super) fn forget_torrent_link(&self, key: &str) {
+        self.torrent_links.lock().unwrap().retain(|(k, _, _, _)| k != key);
     }
 
     /// Forgets a key's torrent when its add-on gives a direct link: the old torrent no longer describes what plays.
@@ -1797,6 +1802,91 @@ mod tests {
         });
         assert_eq!(second.as_deref(), Some("https://cdn.example/again"));
         assert_eq!(tried.load(std::sync::atomic::Ordering::SeqCst), 1, "a failed open was kept instead of asking the service again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torrent_link_that_was_unusable_is_not_served_again() {
+        let (core, dir) = core_at("play-consumed", config("", "http://127.0.0.1:1"));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        let key = format!("tor|movie:77|{}", "1".repeat(40));
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = opens.clone();
+        let first = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/dead".into(), headers: Vec::new() }
+        });
+        assert_eq!(first.as_deref(), Some("https://cdn.example/dead"));
+        // The probe's saved link is handed to the player once, then dropped; a failed play asks again.
+        let seen = opens.clone();
+        let second = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/never-asked".into(), headers: Vec::new() }
+        });
+        assert_eq!(second.as_deref(), Some("https://cdn.example/dead"));
+        let seen = opens.clone();
+        let third = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/fresh".into(), headers: Vec::new() }
+        });
+        assert_eq!(third.as_deref(), Some("https://cdn.example/fresh"));
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2, "a link that failed to read was served again instead of asking the service");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torrent_link_ffprobe_could_not_read_is_not_kept_for_the_next_play() {
+        let (base, _asked) = {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.server_addr());
+            let asked = Arc::new(Mutex::new(0usize));
+            let seen = asked.clone();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                for mut r in server.incoming_requests() {
+                    let url = r.url().to_string();
+                    let path = url.split('?').next().unwrap_or(&url);
+                    let mut body = String::new();
+                    let _ = r.as_reader().read_to_string(&mut body);
+                    *seen.lock().unwrap() += 1;
+                    if r.method().as_str() == "POST" && path == "/torrents/addMagnet" {
+                        let _ = r.respond(tiny_http::Response::from_string(json!({ "id": "rd1" }).to_string()).with_status_code(201));
+                    } else if r.method().as_str() == "GET" && path == "/torrents/info/rd1" {
+                        let v = json!({ "status": "downloaded", "files": [{ "id": 4, "path": "Film.mkv", "bytes": 100, "selected": 1 }], "links": ["https://real.example/dl"] });
+                        let _ = r.respond(tiny_http::Response::from_string(v.to_string()));
+                    } else if r.method().as_str() == "POST" && path == "/unrestrict/link" {
+                        let _ = r.respond(tiny_http::Response::from_string(json!({ "download": "http://127.0.0.1:1/dead.mkv" }).to_string()));
+                    } else if (r.method().as_str() == "POST" && path == "/torrents/selectFiles/rd1") || (r.method().as_str() == "DELETE" && path == "/torrents/delete/rd1") {
+                        let _ = r.respond(tiny_http::Response::empty(204));
+                    } else {
+                        let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                    }
+                }
+            });
+            (base, asked)
+        };
+        let (mut core, dir) = core_at("play-probe-dead", config("", "http://127.0.0.1:1"));
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        {
+            let core_mut = Arc::get_mut(&mut core).expect("the test owns the only core");
+            let api_mut = Arc::get_mut(&mut core_mut.api).expect("the test owns the only api");
+            api_mut.debrid = Debrid::at(&base);
+        }
+        let key = format!("tor|movie:77|{}", "3".repeat(40));
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        assert!(core.api.read_probe(&core, &ix, &key, Ask::Play, None).is_none(), "ffprobe could not read the dead link");
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = opens.clone();
+        let next = core.api.play_torrent_run(&core, &key, "127.0.0.1", &Debrid::new(), move |_: &Core, _: &TorrentRef, _: Option<(u32, u32)>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Play::Link { url: "https://cdn.example/fresh".into(), headers: Vec::new() }
+        });
+        assert_eq!(next.as_deref(), Some("https://cdn.example/fresh"));
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1, "a link ffprobe could not read was kept for the next play");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
