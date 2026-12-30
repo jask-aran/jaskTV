@@ -1,0 +1,554 @@
+//! The player engine on macOS: libmpv (its C API, declared by hand below; no crate) decoding with `hwdec=auto-copy` and
+//! drawing through its software render API into CPU pictures that Rune shows as a `NativeSurface`. mpv plays the sound
+//! itself (CoreAudio) and burns the subtitles into the picture. The first Mac build: working matters more than speed.
+//!
+//! The provider allows one connection at a time and counts a closed one for minutes, so a film that `backend::film`
+//! gives is read through film.rs (as video.rs does with its hooks): mpv is handed the made-up address `jtv://film`
+//! and asks this file's `stream_cb` for its bytes. Anything else (live, playlists, files on this device) is given to
+//! mpv as an address. No address is ever logged: they contain logins.
+
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
+use rune::{NativeSurface, Waker};
+
+use crate::backend::{self, Backend, Place, Reading, Track};
+use crate::film::Film;
+use crate::remote::Got;
+use crate::subs::{How, Subtitles};
+
+// ---- libmpv (client.h, render.h, stream_cb.h) ----
+
+#[repr(C)] struct MpvHandle { _p: [u8; 0] }
+#[repr(C)] struct MpvRender { _p: [u8; 0] }
+#[repr(C)] struct RenderParam { kind: c_int, data: *mut c_void }
+#[repr(C)] struct Event { id: c_int, error: c_int, reply_userdata: u64, data: *mut c_void }
+#[repr(C)] struct EndFile { reason: c_int, error: c_int }
+#[repr(C)] struct StreamInfo {
+    cookie: *mut c_void,
+    read_fn: extern "C" fn(*mut c_void, *mut c_char, u64) -> i64,
+    seek_fn: extern "C" fn(*mut c_void, i64) -> i64,
+    size_fn: extern "C" fn(*mut c_void) -> i64,
+    close_fn: extern "C" fn(*mut c_void),
+    cancel_fn: extern "C" fn(*mut c_void),
+}
+
+const FORMAT_FLAG: c_int = 3;
+const FORMAT_INT64: c_int = 4;
+const FORMAT_DOUBLE: c_int = 5;
+const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_END_FILE: c_int = 7;
+const EVENT_FILE_LOADED: c_int = 8;
+const END_EOF: c_int = 0;
+const END_ERROR: c_int = 4;
+const RENDER_API_TYPE: c_int = 1;
+const RENDER_SW_SIZE: c_int = 17;
+const RENDER_SW_FORMAT: c_int = 18;
+const RENDER_SW_STRIDE: c_int = 19;
+const RENDER_SW_POINTER: c_int = 20;
+const UPDATE_FRAME: u64 = 1;
+const ERROR_UNSUPPORTED: i64 = -18;
+
+#[link(name = "mpv")]
+unsafe extern "C" {
+    fn mpv_create() -> *mut MpvHandle;
+    fn mpv_initialize(h: *mut MpvHandle) -> c_int;
+    fn mpv_terminate_destroy(h: *mut MpvHandle);
+    fn mpv_set_option_string(h: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
+    fn mpv_command(h: *mut MpvHandle, args: *const *const c_char) -> c_int;
+    fn mpv_command_async(h: *mut MpvHandle, reply: u64, args: *const *const c_char) -> c_int;
+    fn mpv_set_property_async(h: *mut MpvHandle, reply: u64, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    fn mpv_get_property(h: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    fn mpv_get_property_string(h: *mut MpvHandle, name: *const c_char) -> *mut c_char;
+    fn mpv_free(data: *mut c_void);
+    fn mpv_wait_event(h: *mut MpvHandle, timeout: f64) -> *mut Event;
+    fn mpv_error_string(code: c_int) -> *const c_char;
+    fn mpv_stream_cb_add_ro(h: *mut MpvHandle, protocol: *const c_char, user: *mut c_void,
+        open: extern "C" fn(*mut c_void, *mut c_char, *mut StreamInfo) -> c_int) -> c_int;
+    fn mpv_render_context_create(res: *mut *mut MpvRender, h: *mut MpvHandle, params: *mut RenderParam) -> c_int;
+    fn mpv_render_context_set_update_callback(ctx: *mut MpvRender, cb: Option<extern "C" fn(*mut c_void)>, data: *mut c_void);
+    fn mpv_render_context_update(ctx: *mut MpvRender) -> u64;
+    fn mpv_render_context_render(ctx: *mut MpvRender, params: *mut RenderParam) -> c_int;
+    fn mpv_render_context_free(ctx: *mut MpvRender);
+}
+
+fn c(s: &str) -> CString { CString::new(s.replace('\0', "")).unwrap_or_default() }
+fn why(code: c_int) -> String {
+    // SAFETY: mpv returns a static string for any code.
+    unsafe { CStr::from_ptr(mpv_error_string(code)).to_string_lossy().into_owned() }
+}
+
+/// An mpv handle that may be used from any thread (libmpv's client API is thread safe).
+#[derive(Clone, Copy)]
+struct H(*mut MpvHandle);
+unsafe impl Send for H {}
+unsafe impl Sync for H {}
+
+impl H {
+    fn option(self, name: &str, value: &str) { unsafe { mpv_set_option_string(self.0, c(name).as_ptr(), c(value).as_ptr()); } }
+    fn command(self, args: &[&str]) {
+        let owned: Vec<CString> = args.iter().map(|a| c(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|a| a.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // Asked, not waited for: the UI thread never blocks on the player.
+        unsafe { mpv_command_async(self.0, 0, ptrs.as_ptr()); }
+    }
+    fn set_flag(self, name: &str, on: bool) { let mut v: c_int = on as c_int; unsafe { mpv_set_property_async(self.0, 0, c(name).as_ptr(), FORMAT_FLAG, (&mut v as *mut c_int).cast()); } }
+    fn set_double(self, name: &str, value: f64) { let mut v = value; unsafe { mpv_set_property_async(self.0, 0, c(name).as_ptr(), FORMAT_DOUBLE, (&mut v as *mut f64).cast()); } }
+    fn set_text(self, name: &str, value: &str) { self.command(&["set", name, value]); }
+    fn double(self, name: &str) -> Option<f64> {
+        let mut v = 0.0f64;
+        (unsafe { mpv_get_property(self.0, c(name).as_ptr(), FORMAT_DOUBLE, (&mut v as *mut f64).cast()) } >= 0).then_some(v)
+    }
+    fn int(self, name: &str) -> Option<i64> {
+        let mut v = 0i64;
+        (unsafe { mpv_get_property(self.0, c(name).as_ptr(), FORMAT_INT64, (&mut v as *mut i64).cast()) } >= 0).then_some(v)
+    }
+    fn flag(self, name: &str) -> Option<bool> {
+        let mut v: c_int = 0;
+        (unsafe { mpv_get_property(self.0, c(name).as_ptr(), FORMAT_FLAG, (&mut v as *mut c_int).cast()) } >= 0).then_some(v != 0)
+    }
+    fn text(self, name: &str) -> Option<String> {
+        let p = unsafe { mpv_get_property_string(self.0, c(name).as_ptr()) };
+        if p.is_null() { return None; }
+        let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        unsafe { mpv_free(p.cast()); }
+        Some(s)
+    }
+}
+
+// ---- reading the film for mpv ----
+
+/// What `jtv://film` opens: the film, and the flag that ends every wait when the player is closed.
+struct Source { film: Arc<Film>, quit: Arc<AtomicBool> }
+struct Reader { film: Arc<Film>, quit: Arc<AtomicBool>, pos: u64, cancelled: AtomicBool }
+
+extern "C" fn stream_open(user: *mut c_void, uri: *mut c_char, info: *mut StreamInfo) -> c_int {
+    // SAFETY: `user` is the Arc<Source> leaked by `play` until the player is gone; `info` is mpv's, to fill in.
+    let (src, uri) = unsafe { (&*user.cast::<Source>(), CStr::from_ptr(uri).to_string_lossy().into_owned()) };
+    if uri != "jtv://film" { return -13; }
+    let reader = Box::new(Reader { film: src.film.clone(), quit: src.quit.clone(), pos: 0, cancelled: AtomicBool::new(false) });
+    unsafe {
+        *info = StreamInfo { cookie: Box::into_raw(reader).cast(), read_fn: stream_read, seek_fn: stream_seek, size_fn: stream_size,
+            close_fn: stream_close, cancel_fn: stream_cancel };
+    }
+    0
+}
+
+extern "C" fn stream_read(cookie: *mut c_void, buf: *mut c_char, n: u64) -> i64 {
+    // SAFETY: the cookie is the Reader made by `stream_open`, and mpv gives `n` writable bytes at `buf`.
+    let r = unsafe { &mut *cookie.cast::<Reader>() };
+    let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), (n as usize).min(1 << 20)) };
+    loop {
+        if r.quit.load(Ordering::Acquire) || r.cancelled.load(Ordering::Acquire) { return -1; }
+        match r.film.read(r.pos, out) {
+            Ok(Got::Bytes(0)) | Ok(Got::Waiting) => continue,
+            Ok(Got::Bytes(k)) => { r.pos += k as u64; return k as i64; }
+            Ok(Got::End) => return 0,
+            Err(_) => return -1,
+        }
+    }
+}
+
+extern "C" fn stream_seek(cookie: *mut c_void, to: i64) -> i64 {
+    let r = unsafe { &mut *cookie.cast::<Reader>() };
+    if to < 0 { return -1; }
+    r.pos = to as u64;
+    to
+}
+
+extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
+    let r = unsafe { &*cookie.cast::<Reader>() };
+    r.film.size().map_or(ERROR_UNSUPPORTED, |s| s as i64)
+}
+
+extern "C" fn stream_close(cookie: *mut c_void) { drop(unsafe { Box::from_raw(cookie.cast::<Reader>()) }); }
+extern "C" fn stream_cancel(cookie: *mut c_void) { unsafe { &*cookie.cast::<Reader>() }.cancelled.store(true, Ordering::Release); }
+
+// ---- one stream at a time ----
+
+static ACTIVE: Mutex<bool> = Mutex::new(false);
+static CLOSED: Condvar = Condvar::new();
+struct Lease;
+impl Lease {
+    fn acquire(quit: &AtomicBool) -> Option<Lease> {
+        let mut active = ACTIVE.lock().unwrap();
+        while *active && !quit.load(Ordering::Acquire) { active = CLOSED.wait_timeout(active, Duration::from_millis(100)).unwrap().0; }
+        if quit.load(Ordering::Acquire) { return None; }
+        *active = true;
+        Some(Lease)
+    }
+}
+impl Drop for Lease { fn drop(&mut self) { *ACTIVE.lock().unwrap() = false; CLOSED.notify_all(); } }
+
+// ---- the player ----
+
+/// What the UI thread reads: filled by the poll thread, so no getter ever waits on mpv.
+#[derive(Default, Clone)]
+struct Snap {
+    time: f64, duration: f64, speed: f64, paused: bool, ended: bool, waiting: bool, loaded: bool, picture: bool,
+    audio: i32, subtitle: i32, size: (u32, u32), cache_time: f64, fps: f64, dropped: u64,
+    tracks: Option<Arc<[Track]>>, error: Option<String>,
+}
+
+struct Shared {
+    quit: Arc<AtomicBool>,
+    snap: Mutex<Snap>,
+    mpv: Mutex<Option<H>>,
+    waker: Option<Waker>,
+    frames: AtomicU64,
+    opened: Instant,
+}
+
+impl Shared {
+    fn wake(&self) { if let Some(w) = &self.waker { w(); } }
+    fn with(&self, f: impl FnOnce(H)) { if let Some(h) = *self.mpv.lock().unwrap() { f(h); } }
+}
+
+pub struct Mac { surface: NativeSurface, shared: Arc<Shared>, volume: Mutex<f32> }
+
+/// Pictures handed back by Rune, to draw the next into without allocating 8 MB each time.
+struct Pool(Mutex<Vec<Vec<u8>>>);
+impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, _] = planes; let mut p = self.0.lock().unwrap(); if p.len() < 6 { p.push(a); } } }
+
+/// The app's settings that need a folder: macOS keeps them in Application Support, where Windows has %APPDATA%. Every
+/// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
+pub fn init() {
+    if std::env::var_os("APPDATA").is_some() { return; }
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = std::path::PathBuf::from(home).join("Library").join("Application Support");
+        // SAFETY: before the app starts any thread of its own.
+        unsafe { std::env::set_var("APPDATA", dir); }
+    }
+}
+
+/// The local time `seconds` from now ("9:41 PM"), as the other engines show it.
+pub fn wall_time(seconds: f64) -> String {
+    // SAFETY: plain C time calls on values of ours.
+    unsafe {
+        let t = libc::time(std::ptr::null_mut()) + seconds.max(0.0) as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() { return String::new(); }
+        let hour = tm.tm_hour;
+        format!("{}:{:02} {}", (hour + 11) % 12 + 1, tm.tm_min, if hour < 12 { "AM" } else { "PM" })
+    }
+}
+
+impl Mac {
+    pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Mac {
+        let surface = NativeSurface::new();
+        if let Some(w) = &waker { surface.set_waker(w.clone()); }
+        let quit = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared { quit: quit.clone(), snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
+            mpv: Mutex::new(None), waker, frames: AtomicU64::new(0), opened: Instant::now() });
+        let (s, surf, vol) = (shared.clone(), surface.clone(), prefs.volume);
+        std::thread::Builder::new().name("mpv-open".into()).spawn(move || {
+            std::thread::sleep(delay);
+            if s.quit.load(Ordering::Acquire) { return; }
+            if let Err(e) = play(&url, start, &s, surf, prefs) {
+                if !s.quit.load(Ordering::Acquire) && e != "closed" { s.snap.lock().unwrap().error = Some(e); }
+            }
+            s.wake();
+        }).ok();
+        Mac { surface, shared, volume: Mutex::new(vol) }
+    }
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        // Everything that waits looks at this flag; the threads of `play` then let go of mpv and of the provider.
+        self.shared.quit.store(true, Ordering::Release);
+        self.surface.clear();
+    }
+}
+
+/// Opens the film and plays it until `quit`: runs on its own thread, returns when the player is closed or failed.
+fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: crate::prefs::Prefs) -> Result<(), String> {
+    let quit = s.quit.clone();
+    let _lease = Lease::acquire(&quit).ok_or("closed")?;
+    let key = backend::media_key(url);
+    let live = key.is_some_and(|k| k.starts_with("live%7C"));
+    let kept = !prefs.disk_cache && backend::kept(url);
+    let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::find(url)? };
+    if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+    let memory = prefs.film_memory(false);
+    let mut film = backend::film(url, &resolved, place, memory, Duration::ZERO).map(Arc::new);
+    if let Some(f) = &film {
+        // Wait for the size, as video.rs's hooks do; a server that can't give parts of a file is read from end to end.
+        let begun = Instant::now();
+        let mut fall_back = false;
+        loop {
+            if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+            match f.head() {
+                Ok(Got::Bytes(_)) => break,
+                Ok(_) => if begun.elapsed() > Duration::from_secs(90) { return Err(f.said().unwrap_or_else(|| "the provider didn't answer".into())); },
+                Err(_) => { if let Some(said) = f.said() { return Err(said); } fall_back = true; break; }
+            }
+        }
+        if fall_back { film = None; }
+    }
+
+    // mpv formats numbers by the locale: "1.5" must not become "1,5".
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
+    let h = H(unsafe { mpv_create() });
+    if h.0.is_null() { return Err("couldn't start the player".into()); }
+    for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "jaskTV"),
+        ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::QUEUES.to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
+    if start > 0.5 { h.option("start", &format!("{start:.3}")); }
+    h.option("volume", &format!("{:.0}", prefs.volume.clamp(0.0, 2.0) * 100.0));
+    let code = unsafe { mpv_initialize(h.0) };
+    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(format!("couldn't start the player: {}", why(code))); }
+
+    // The film's bytes come from film.rs; its Arc<Source> stays leaked until the end of this function.
+    let source = film.as_ref().map(|f| Arc::into_raw(Arc::new(Source { film: f.clone(), quit: quit.clone() })));
+    if let Some(p) = source { unsafe { mpv_stream_cb_add_ro(h.0, c"jtv".as_ptr(), p.cast_mut().cast(), stream_open); } }
+
+    // The software renderer: pictures arrive on this thread's wait for mpv's update callback.
+    let mut render: *mut MpvRender = std::ptr::null_mut();
+    let kind = c"sw";
+    let mut params = [RenderParam { kind: RENDER_API_TYPE, data: kind.as_ptr().cast_mut().cast() }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
+    let code = unsafe { mpv_render_context_create(&mut render, h.0, params.as_mut_ptr()) };
+    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(format!("couldn't start the picture: {}", why(code))); }
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    extern "C" fn updated(data: *mut c_void) {
+        // SAFETY: the pointer is the Arc's, alive until the render context is freed.
+        let (flag, cv) = unsafe { &*data.cast::<(Mutex<bool>, Condvar)>() };
+        *flag.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    unsafe { mpv_render_context_set_update_callback(render, Some(updated), Arc::as_ptr(&signal).cast_mut().cast()); }
+    *s.mpv.lock().unwrap() = Some(h);
+
+    let target = if film.is_some() { "jtv://film".to_string() } else { resolved };
+    let owned = c(&target);
+    let args = [c"loadfile".as_ptr(), owned.as_ptr(), std::ptr::null()];
+    let code = unsafe { mpv_command(h.0, args.as_ptr()) };
+    if code < 0 { *s.mpv.lock().unwrap() = None; unsafe { mpv_render_context_free(render); mpv_terminate_destroy(h.0); } return Err(format!("couldn't open it: {}", why(code))); }
+
+    // The picture thread.
+    let drawer = {
+        let (s, signal, surface, render) = (s.clone(), signal.clone(), surface, render as usize);
+        std::thread::Builder::new().name("mpv-draw".into()).spawn(move || draw(&s, &signal, &surface, render as *mut MpvRender)).ok()
+    };
+
+    // This thread: events and the numbers the UI reads, until the player is closed.
+    let mut last_mark = Instant::now();
+    let english_first = prefs.audio_language;
+    'run: while !quit.load(Ordering::Acquire) {
+        // SAFETY: mpv_wait_event returns an event valid until the next call, on this thread only.
+        let e = unsafe { &*mpv_wait_event(h.0, 0.1) };
+        match e.id {
+            EVENT_SHUTDOWN => break 'run,
+            EVENT_FILE_LOADED => {
+                let tracks: Arc<[Track]> = read_tracks(h).into();
+                let audio = tracks.iter().filter(|t| t.kind == 1);
+                let preferred = match english_first { 1 => audio.clone().find(|t| t.english), 2 => audio.clone().find(|t| t.original).or_else(|| audio.clone().next()), _ => None };
+                if let Some(t) = preferred { h.set_text("aid", &t.index.to_string()); }
+                let aid = preferred.map(|t| t.index).or_else(|| h.int("aid").map(|v| v as i32)).unwrap_or(-1);
+                let english_audio = tracks.iter().any(|t| t.index == aid && t.english);
+                let sid = backend::first_subtitles(&tracks, prefs.subtitles, english_audio);
+                h.set_text("sid", &if sid >= 0 { sid.to_string() } else { "no".into() });
+                let mut sn = s.snap.lock().unwrap();
+                sn.tracks = Some(tracks); sn.audio = aid; sn.subtitle = sid; sn.loaded = true;
+                drop(sn);
+                s.wake();
+            }
+            EVENT_END_FILE => {
+                // SAFETY: an end-of-file event carries an EndFile.
+                let end = unsafe { &*e.data.cast::<EndFile>() };
+                let mut sn = s.snap.lock().unwrap();
+                if end.reason == END_EOF { sn.ended = true; }
+                else if end.reason == END_ERROR {
+                    sn.error = Some(match film.as_ref().and_then(|f| f.said()) { Some(said) => said, None => format!("couldn't play it: {}", why(end.error)) });
+                }
+                drop(sn);
+                s.wake();
+            }
+            _ => {}
+        }
+        // The numbers.
+        let mut sn = s.snap.lock().unwrap().clone();
+        if let Some(t) = h.double("time-pos") { sn.time = t; }
+        if let Some(d) = h.double("duration") { sn.duration = if live { 0.0 } else { d }; }
+        if let Some(p) = h.flag("pause") { sn.paused = p; }
+        if let Some(w) = h.flag("paused-for-cache") { sn.waiting = w; }
+        if let Some(v) = h.flag("eof-reached") { if v { sn.ended = true; } }
+        if let Some(sp) = h.double("speed") { sn.speed = sp; }
+        if sn.loaded {
+            if let Some(a) = h.int("aid") { sn.audio = a as i32; } else { sn.audio = -1; }
+            if let Some(v) = h.int("sid") { sn.subtitle = v as i32; } else { sn.subtitle = -1; }
+        }
+        sn.cache_time = h.double("demuxer-cache-time").unwrap_or(sn.cache_time);
+        sn.fps = h.double("estimated-vf-fps").unwrap_or(0.0);
+        sn.dropped = h.int("frame-drop-count").unwrap_or(0).max(0) as u64;
+        let (w, hh) = (h.int("dwidth").unwrap_or(0), h.int("dheight").unwrap_or(0));
+        if w > 0 && hh > 0 { sn.size = (w as u32, hh as u32); }
+        {
+            let mut cur = s.snap.lock().unwrap();
+            // What the UI set meanwhile (a pause, a seek) stays until mpv says the same.
+            let (error, tracks) = (cur.error.take().or(sn.error.take()), cur.tracks.clone());
+            let changed = cur.paused != sn.paused || cur.waiting != sn.waiting || cur.ended != sn.ended;
+            *cur = Snap { error, tracks, picture: cur.picture, ..sn };
+            drop(cur);
+            if changed { s.wake(); }
+        }
+        if film.is_some() && last_mark.elapsed() > Duration::from_secs(1) {
+            let sn = s.snap.lock().unwrap().clone();
+            if let Some(f) = &film { f.mark(sn.time, sn.cache_time.max(sn.time), sn.duration); }
+            last_mark = Instant::now();
+        }
+    }
+
+    // Closing: end every wait, then let go of mpv and so of the provider.
+    quit.store(true, Ordering::Release);
+    { let (flag, cv) = &*signal; *flag.lock().unwrap() = true; cv.notify_all(); }
+    if let Some(d) = drawer { let _ = d.join(); }
+    *s.mpv.lock().unwrap() = None;
+    unsafe {
+        mpv_render_context_set_update_callback(render, None, std::ptr::null_mut());
+        mpv_render_context_free(render);
+        mpv_terminate_destroy(h.0);
+        if let Some(p) = source { drop(Arc::from_raw(p)); }
+    }
+    drop(film);
+    Ok(())
+}
+
+fn read_tracks(h: H) -> Vec<Track> {
+    let count = h.int("track-list/count").unwrap_or(0).clamp(0, 256);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let get = |k: &str| h.text(&format!("track-list/{i}/{k}")).unwrap_or_default();
+        let kind = match get("type").as_str() { "video" => 0, "audio" => 1, "sub" => 2, _ => continue };
+        if kind == 0 { continue; }
+        let Some(index) = h.int(&format!("track-list/{i}/id")) else { continue };
+        let (lang, title, codec) = (get("lang"), get("title"), get("codec"));
+        let forced = get("forced") == "yes";
+        let english = crate::subs::language_name(&lang) == Some("English");
+        let picture = matches!(codec.as_str(), "dvd_subtitle" | "hdmv_pgs_subtitle" | "dvb_subtitle" | "xsub");
+        let label = if kind == 2 { crate::subs::track_name(&lang, &title, forced) } else {
+            let mut label = if !title.is_empty() { title } else if !lang.is_empty() { crate::subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { format!("Track {index}") };
+            if let Some(ch) = h.int(&format!("track-list/{i}/demux-channel-count")) {
+                let ch = match ch { 1 => "Mono".to_string(), 2 => "Stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") };
+                if !label.contains(&ch) { label = format!("{label} · {ch}"); }
+            }
+            if !codec.is_empty() { label = format!("{label} · {}", codec.to_uppercase()); }
+            if get("default") == "yes" { label.push_str(" · Default"); }
+            label
+        };
+        out.push(Track { index: index as i32, kind, label, readable: true, picture, english, original: false, forced });
+    }
+    out
+}
+
+/// Draws each picture mpv has for us and gives it to Rune: at the video's own size, within 1920x1080.
+fn draw(s: &Shared, signal: &(Mutex<bool>, Condvar), surface: &NativeSurface, render: *mut MpvRender) {
+    let pool = Arc::new(Pool(Mutex::new(Vec::new())));
+    let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: rune::image::ColorGamut::Srgb };
+    let mut id = 0u64;
+    loop {
+        {
+            let (flag, cv) = signal;
+            let mut on = flag.lock().unwrap();
+            while !*on && !s.quit.load(Ordering::Acquire) { on = cv.wait_timeout(on, Duration::from_millis(200)).unwrap().0; }
+            *on = false;
+        }
+        if s.quit.load(Ordering::Acquire) { return; }
+        // SAFETY: the context lives until this thread is joined.
+        if unsafe { mpv_render_context_update(render) } & UPDATE_FRAME == 0 { continue; }
+        let (mut w, mut h) = s.snap.lock().unwrap().size;
+        if w == 0 || h == 0 { (w, h) = (1280, 720); }
+        if w > 1920 || h > 1080 {
+            let k = (1920.0 / w as f64).min(1080.0 / h as f64);
+            (w, h) = (((w as f64 * k) as u32).max(2), ((h as f64 * k) as u32).max(2));
+        }
+        let (w, h) = (w & !1, h & !1);
+        let len = w as usize * h as usize * 4;
+        let mut buf = pool.0.lock().unwrap().pop().unwrap_or_default();
+        buf.resize(len, 0);
+        let mut size = [w as c_int, h as c_int];
+        let mut stride = w as usize * 4;
+        let mut params = [
+            RenderParam { kind: RENDER_SW_SIZE, data: size.as_mut_ptr().cast() },
+            RenderParam { kind: RENDER_SW_FORMAT, data: c"rgb0".as_ptr().cast_mut().cast() },
+            RenderParam { kind: RENDER_SW_STRIDE, data: (&mut stride as *mut usize).cast() },
+            RenderParam { kind: RENDER_SW_POINTER, data: buf.as_mut_ptr().cast() },
+            RenderParam { kind: 0, data: std::ptr::null_mut() },
+        ];
+        // SAFETY: `buf` holds w*h*4 bytes, as the size, stride and format say.
+        if unsafe { mpv_render_context_render(render, params.as_mut_ptr()) } < 0 { pool.0.lock().unwrap().push(buf); continue; }
+        id += 1;
+        let pushed = surface.push_bytes_with_recycler(ByteFrame::new(w, h, Format::Rgbx, color, [buf, Vec::new()]), id, pool.clone());
+        match pushed {
+            Ok(()) => { s.frames.fetch_add(1, Ordering::Relaxed); s.snap.lock().unwrap().picture = true; }
+            Err(e) => { s.snap.lock().unwrap().error.get_or_insert(format!("picture import failed: {e}")); s.wake(); }
+        }
+    }
+}
+
+impl Backend for Mac {
+    fn surface(&self) -> &NativeSurface { &self.surface }
+    fn picture_aspect(&self) -> Option<f32> {
+        let (w, h) = self.shared.snap.lock().unwrap().size;
+        (w > 0 && h > 0).then(|| w as f32 / h as f32)
+    }
+    fn failed(&self) -> Option<String> { self.shared.snap.lock().unwrap().error.clone() }
+    fn loading(&self) -> bool { let s = self.shared.snap.lock().unwrap(); !s.picture && s.error.is_none() }
+    fn open_timed_out(&self) -> bool { self.loading() && self.shared.opened.elapsed() > Duration::from_secs(120) }
+    fn stalled(&self) -> bool { let s = self.shared.snap.lock().unwrap(); s.picture && s.waiting }
+    fn ended(&self) -> bool { self.shared.snap.lock().unwrap().ended }
+    fn playing(&self) -> bool { let s = self.shared.snap.lock().unwrap(); s.loaded && !s.paused && !s.ended }
+    fn going(&self) -> bool { let s = self.shared.snap.lock().unwrap(); !s.paused && !s.ended && s.error.is_none() }
+    fn time(&self) -> f64 { self.shared.snap.lock().unwrap().time }
+    fn duration(&self) -> f64 { self.shared.snap.lock().unwrap().duration }
+    fn speed(&self) -> f64 { self.shared.snap.lock().unwrap().speed }
+
+    fn set_playing(&self, play: bool) {
+        { let mut s = self.shared.snap.lock().unwrap(); s.paused = !play; if play { s.ended = false; } }
+        self.shared.with(|h| h.set_flag("pause", !play));
+    }
+    fn seek(&self, to: f64) {
+        let to = to.max(0.0);
+        { let mut s = self.shared.snap.lock().unwrap(); s.time = to; s.ended = false; }
+        self.shared.with(|h| h.command(&["seek", &format!("{to:.3}"), "absolute+exact"]));
+    }
+    fn set_speed(&self, speed: f64) {
+        self.shared.snap.lock().unwrap().speed = speed;
+        self.shared.with(|h| h.set_double("speed", speed.clamp(0.25, 4.0)));
+    }
+    fn set_volume(&self, volume: f32) {
+        *self.volume.lock().unwrap() = volume;
+        self.shared.with(|h| h.set_double("volume", f64::from(volume.clamp(0.0, 2.0)) * 100.0));
+    }
+    fn tracks(&self) -> Arc<[Track]> { self.shared.snap.lock().unwrap().tracks.clone().unwrap_or_else(|| Arc::from(Vec::new())) }
+    fn audio_track(&self) -> i32 { self.shared.snap.lock().unwrap().audio }
+    fn select_audio(&self, index: i32) {
+        self.shared.snap.lock().unwrap().audio = index;
+        self.shared.with(|h| h.set_text("aid", &if index >= 0 { index.to_string() } else { "no".into() }));
+    }
+    fn subtitle_track(&self) -> i32 { self.shared.snap.lock().unwrap().subtitle }
+    fn select_subtitle(&self, index: i32) {
+        self.shared.snap.lock().unwrap().subtitle = index;
+        self.shared.with(|h| h.set_text("sid", &if index >= 0 { index.to_string() } else { "no".into() }));
+    }
+    // mpv draws the subtitles into the picture itself, so there is nothing for the app to draw over it.
+    fn subtitles(&self, _at: f64) -> Subtitles { Subtitles::default() }
+    fn set_subtitles(&self, how: How) { let ms = how.later_ms; self.shared.with(|h| h.set_double("sub-delay", f64::from(ms) / 1000.0)); }
+
+    fn badge(&self) -> Option<String> {
+        let (_, h) = self.shared.snap.lock().unwrap().size;
+        (h >= 2000).then(|| "4K".to_string())
+    }
+    fn reading(&self) -> Option<Reading> {
+        let s = self.shared.snap.lock().unwrap();
+        Some(Reading { read_to: s.cache_time, fps: s.fps, shown: self.shared.frames.load(Ordering::Relaxed), dropped: s.dropped, ..Default::default() })
+    }
+    fn facts(&self, _fps: f64) -> Vec<(&'static str, String)> {
+        let (w, h) = self.shared.snap.lock().unwrap().size;
+        vec![("Engine", "libmpv".to_string()), ("Size", format!("{w}x{h}"))]
+    }
+}
