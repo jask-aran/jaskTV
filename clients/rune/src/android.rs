@@ -748,6 +748,15 @@ pub extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeDeviceState(_en
     jasktv_core::set_device_state(tv != 0, Some(power != 0), Some(metered != 0));
 }
 
+/// Called by JaskActivity as it starts, with where downloads can be kept: a line each, "<name>\t<folder>". The device's own
+/// storage has no folder, which is core's.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_jasktv_rune_JaskActivityKt_nativeStorages(env: *mut c_void, _class: *mut c_void, all: *mut c_void) {
+    // SAFETY: Android calls this with its thread's own environment and a string.
+    let Ok(all) = (unsafe { Jni(env as Env).string_value(all as Obj) }) else { return };
+    jasktv_core::set_storages(all.lines().filter_map(|l| l.split_once('\t')).map(|(name, path)| (name.to_string(), path.to_string())).collect());
+}
+
 // The film in memory (film.rs) for ExoPlayer: Provider.kt reads it through these.
 
 /// The films being played, by the number Provider.kt knows them by: normally one.
