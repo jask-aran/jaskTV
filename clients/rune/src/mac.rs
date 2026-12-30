@@ -172,21 +172,22 @@ extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
 extern "C" fn stream_close(cookie: *mut c_void) { drop(unsafe { Box::from_raw(cookie.cast::<Reader>()) }); }
 extern "C" fn stream_cancel(cookie: *mut c_void) { unsafe { &*cookie.cast::<Reader>() }.cancelled.store(true, Ordering::Release); }
 
-// ---- one stream at a time ----
+// ---- one stream at a time on each lane ----
 
-static ACTIVE: Mutex<bool> = Mutex::new(false);
+static ACTIVE: Mutex<[bool; backend::LANES as usize]> = Mutex::new([false; backend::LANES as usize]);
 static CLOSED: Condvar = Condvar::new();
-struct Lease;
+struct Lease { lane: usize }
 impl Lease {
-    fn acquire(quit: &AtomicBool) -> Option<Lease> {
+    fn acquire(lane: u8, quit: &AtomicBool) -> Option<Lease> {
+        let lane = usize::from(lane).min(backend::LANES as usize - 1);
         let mut active = ACTIVE.lock().unwrap();
-        while *active && !quit.load(Ordering::Acquire) { active = CLOSED.wait_timeout(active, Duration::from_millis(100)).unwrap().0; }
+        while active[lane] && !quit.load(Ordering::Acquire) { active = CLOSED.wait_timeout(active, Duration::from_millis(100)).unwrap().0; }
         if quit.load(Ordering::Acquire) { return None; }
-        *active = true;
-        Some(Lease)
+        active[lane] = true;
+        Some(Lease { lane })
     }
 }
-impl Drop for Lease { fn drop(&mut self) { *ACTIVE.lock().unwrap() = false; CLOSED.notify_all(); } }
+impl Drop for Lease { fn drop(&mut self) { ACTIVE.lock().unwrap()[self.lane] = false; CLOSED.notify_all(); } }
 
 // ---- the player ----
 
@@ -198,10 +199,14 @@ struct Snap {
     tracks: Option<Arc<[Track]>>, error: Option<String>,
 }
 
+/// What the UI asked of this pane's sound, kept with the player so a handle opened later starts with it.
+struct Sound { volume: f32, audible: bool }
+
 struct Shared {
     quit: Arc<AtomicBool>,
     snap: Mutex<Snap>,
     mpv: Mutex<Option<H>>,
+    sound: Mutex<Sound>,
     waker: Option<Waker>,
     frames: AtomicU64,
     opened: Instant,
@@ -212,7 +217,7 @@ impl Shared {
     fn with(&self, f: impl FnOnce(H)) { if let Some(h) = *self.mpv.lock().unwrap() { f(h); } }
 }
 
-pub struct Mac { surface: NativeSurface, shared: Arc<Shared>, volume: Mutex<f32> }
+pub struct Mac { surface: NativeSurface, shared: Arc<Shared> }
 
 /// Pictures handed back by Rune, to draw the next into without allocating 8 MB each time.
 struct Pool(Mutex<Vec<Vec<u8>>>);
@@ -221,6 +226,8 @@ impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, 
 /// The app's settings that need a folder: macOS keeps them in Application Support and Linux in ~/.local/share, where Windows has %APPDATA%. Every
 /// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
 pub fn init() {
+    // mpv formats numbers by the locale: "1.5" must not become "1,5". Once, before any player thread runs.
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     app_folder();
     keep_log();
 }
@@ -262,23 +269,38 @@ pub fn wall_time(seconds: f64) -> String {
     }
 }
 
+fn new_shared(quit: Arc<AtomicBool>, start: f64, volume: f32, waker: Option<Waker>) -> Arc<Shared> {
+    Arc::new(Shared {
+        quit,
+        snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
+        mpv: Mutex::new(None),
+        sound: Mutex::new(Sound { volume, audible: true }),
+        waker,
+        frames: AtomicU64::new(0),
+        opened: Instant::now(),
+    })
+}
+
 impl Mac {
     pub fn open_after(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Mac {
+        Self::open_after_lane(0, url, start, waker, prefs, delay)
+    }
+
+    pub fn open_after_lane(lane: u8, url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Mac {
         let surface = NativeSurface::new();
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Shared { quit: quit.clone(), snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
-            mpv: Mutex::new(None), waker, frames: AtomicU64::new(0), opened: Instant::now() });
-        let (s, surf, vol) = (shared.clone(), surface.clone(), prefs.volume);
+        let shared = new_shared(quit.clone(), start, prefs.volume, waker);
+        let (s, surf) = (shared.clone(), surface.clone());
         std::thread::Builder::new().name("mpv-open".into()).spawn(move || {
             std::thread::sleep(delay);
             if s.quit.load(Ordering::Acquire) { return; }
-            if let Err(e) = play(&url, start, &s, surf, prefs) {
+            if let Err(e) = play(&url, start, &s, surf, prefs, lane) {
                 if !s.quit.load(Ordering::Acquire) && e != "closed" { s.snap.lock().unwrap().error = Some(e); }
             }
             s.wake();
         }).ok();
-        Mac { surface, shared, volume: Mutex::new(vol) }
+        Mac { surface, shared }
     }
 }
 
@@ -291,9 +313,9 @@ impl Drop for Mac {
 }
 
 /// Opens the film and plays it until `quit`: runs on its own thread, returns when the player is closed or failed.
-fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: crate::prefs::Prefs) -> Result<(), String> {
+fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: crate::prefs::Prefs, lane: u8) -> Result<(), String> {
     let quit = s.quit.clone();
-    let _lease = Lease::acquire(&quit).ok_or("closed")?;
+    let _lease = Lease::acquire(lane, &quit).ok_or("closed")?;
     let key = backend::media_key(url);
     let live = key.is_some_and(|k| k.starts_with("live%7C"));
     let kept = !prefs.disk_cache && backend::kept(url);
@@ -318,8 +340,6 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         if fall_back { film = None; }
     }
 
-    // mpv formats numbers by the locale: "1.5" must not become "1,5".
-    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
@@ -356,6 +376,12 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     }
     unsafe { mpv_render_context_set_update_callback(render, Some(updated), Arc::as_ptr(&signal).cast_mut().cast()); }
     *s.mpv.lock().unwrap() = Some(h);
+    // The pane may already have been made silent or given a volume before its handle existed.
+    {
+        let sound = s.sound.lock().unwrap();
+        h.set_double("volume", f64::from(sound.volume.clamp(0.0, 2.0)) * 100.0);
+        h.set_flag("mute", !sound.audible);
+    }
 
     let target = if film.is_some() { "jtv://film".to_string() } else { resolved };
     let owned = c(&target);
@@ -651,8 +677,19 @@ impl Backend for Mac {
         self.shared.with(|h| h.set_double("speed", speed.clamp(0.25, 4.0)));
     }
     fn set_volume(&self, volume: f32) {
-        *self.volume.lock().unwrap() = volume;
+        let mut sound = self.shared.sound.lock().unwrap();
+        sound.volume = volume;
         self.shared.with(|h| h.set_double("volume", f64::from(volume.clamp(0.0, 2.0)) * 100.0));
+    }
+    // A silent pane stays muted whatever volume it is given: setting one pane's volume to 0 can never unmute another.
+    fn set_audible(&self, on: bool, volume: f32) {
+        let mut sound = self.shared.sound.lock().unwrap();
+        sound.volume = volume;
+        sound.audible = on;
+        self.shared.with(|h| {
+            h.set_double("volume", f64::from(volume.clamp(0.0, 2.0)) * 100.0);
+            h.set_flag("mute", !on);
+        });
     }
     fn tracks(&self) -> Arc<[Track]> { self.shared.snap.lock().unwrap().tracks.clone().unwrap_or_else(|| Arc::from(Vec::new())) }
     fn audio_track(&self) -> i32 { self.shared.snap.lock().unwrap().audio }
@@ -735,7 +772,141 @@ mod tests {
     }
     fn shown(v: &Mac) -> u64 { v.reading().map_or(0, |r| r.shown) }
 
-    // One at a time, as in the app: the players share the one stream (`Lease`).
+    static TEST_LANES: Mutex<()> = Mutex::new(());
+
+    fn silent_mac(volume: f32) -> Mac {
+        Mac { surface: NativeSurface::new(), shared: new_shared(Arc::new(AtomicBool::new(false)), 0.0, volume, None) }
+    }
+
+    fn bare_shared(start: f64) -> Arc<Shared> {
+        new_shared(Arc::new(AtomicBool::new(false)), start, 1.0, None)
+    }
+
+    fn until_property(what: &str, mut done: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !done() {
+            assert!(t.elapsed() < Duration::from_secs(5), "mpv never {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Lanes open side by side; a second lease on one lane waits, and quitting wakes it without taking the lane.
+    #[test]
+    fn lanes_open_together_and_one_lane_waits_or_cancels() {
+        let _serial = TEST_LANES.lock().unwrap();
+        let quit = Arc::new(AtomicBool::new(false));
+        let one = Lease::acquire(1, &quit).expect("lane 1");
+        let two = Lease::acquire(2, &quit).expect("lane 2 opens while lane 1 is held");
+        let done = Arc::new(AtomicBool::new(false));
+        let (q, d) = (quit.clone(), done.clone());
+        let waiter = std::thread::spawn(move || {
+            let lease = Lease::acquire(1, &q).expect("lane 1 after it is let go");
+            d.store(true, Ordering::Release);
+            drop(lease);
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!done.load(Ordering::Acquire), "a second lease on lane 1 waited");
+        drop(one);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::Acquire), "lane 1 opened after the first let go");
+        drop(two);
+
+        let quit = Arc::new(AtomicBool::new(false));
+        let held = Lease::acquire(3, &quit).expect("lane 3");
+        let started = Arc::new(AtomicBool::new(false));
+        let got = Arc::new(AtomicBool::new(true));
+        let (q, st, g) = (quit.clone(), started.clone(), got.clone());
+        let waiter = std::thread::spawn(move || {
+            st.store(true, Ordering::Release);
+            let lease = Lease::acquire(3, &q);
+            g.store(lease.is_some(), Ordering::Release);
+        });
+        while !started.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(1)); }
+        quit.store(true, Ordering::Release);
+        waiter.join().unwrap();
+        assert!(!got.load(Ordering::Acquire), "quitting woke the wait without taking the lane");
+        drop(held);
+    }
+
+    // An open that fails before mpv still gives its lane back, with no handle left behind.
+    #[test]
+    fn a_failed_open_gives_its_lane_back() {
+        let _serial = TEST_LANES.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let (mut ask, mut one) = (Vec::new(), [0u8; 1]);
+            while !ask.ends_with(b"\r\n\r\n") { if tcp.read(&mut one).unwrap_or(0) == 0 { break; } ask.push(one[0]); }
+            let _ = tcp.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let quit = AtomicBool::new(false);
+        let s = bare_shared(0.0);
+        let url = format!("http://127.0.0.1:{port}/api/direct?k=live%7C9");
+        let err = super::play(&url, 0.0, &s, NativeSurface::new(), Default::default(), 2).unwrap_err();
+        assert!(err.contains("404"), "the refusal is passed on: {err}");
+        assert!(s.mpv.lock().unwrap().is_none());
+        server.join().unwrap();
+        let lease = Lease::acquire(2, &quit).expect("a failed open lets go of its lane");
+        drop(lease);
+    }
+
+    // Closing a pane clears its mpv handle before its lane is free, and its sound is mpv mute and volume.
+    #[test]
+    fn a_closed_pane_clears_its_handle_before_its_lane_is_free() {
+        let _serial = TEST_LANES.lock().unwrap();
+        let v = Mac::open_after_lane(3, "http://127.0.0.1:9/never.m3u8".into(), 0.0, None, Default::default(), Duration::ZERO);
+        let shared = v.shared.clone();
+        let start = Instant::now();
+        while shared.mpv.lock().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(15), "mpv did not start: {:?}", v.failed());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ACTIVE.lock().unwrap()[3], "the lane is held while mpv has a handle");
+        let h = shared.mpv.lock().unwrap().unwrap();
+        v.set_audible(false, 0.75);
+        until_property("muted", || h.flag("mute") == Some(true));
+        v.set_audible(true, 0.55);
+        until_property("unmuted at its volume", || h.flag("mute") == Some(false) && h.double("volume").is_some_and(|v| (v - 55.0).abs() < 0.5));
+        v.set_audible(false, 0.55);
+        until_property("muted again", || h.flag("mute") == Some(true));
+        drop(v);
+        let start = Instant::now();
+        loop {
+            let free = !ACTIVE.lock().unwrap()[3];
+            if free {
+                assert!(shared.mpv.lock().unwrap().is_none(), "the mpv handle was cleared before the lane was let go");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "the lane was not let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Muting or zeroing one pane's volume never unmutes another pane, and unmuting restores the volume asked for.
+    #[test]
+    fn zero_volume_does_not_unmute_another_pane() {
+        let chosen = silent_mac(0.8);
+        let other = silent_mac(0.8);
+        other.set_audible(false, 0.5);
+        chosen.set_audible(true, 0.0);
+        chosen.set_volume(0.0);
+        {
+            let s = other.shared.sound.lock().unwrap();
+            assert!(!s.audible && s.volume == 0.5, "the silent pane stays silent");
+        }
+        {
+            let s = chosen.shared.sound.lock().unwrap();
+            assert!(s.audible && s.volume == 0.0, "a chosen pane at volume 0 is unmuted but silent");
+        }
+        other.set_volume(0.0);
+        assert!(!other.shared.sound.lock().unwrap().audible, "changing a silent pane's volume never unmutes it");
+        other.set_audible(true, 0.7);
+        let s = other.shared.sound.lock().unwrap();
+        assert!(s.audible && s.volume == 0.7, "unmuting restores the volume asked for");
+    }
+
+    // One at a time on one lane, as in the app: the players share that lane's stream (`Lease`).
     #[test]
     fn plays_as_the_others_do() {
         let (port, _) = provider(Does::Refuses(2));
