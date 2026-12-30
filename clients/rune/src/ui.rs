@@ -7113,7 +7113,7 @@ fn sources_sheet(
                 let names = |l: &[String]| l.join(" and ");
                 let said = if asking { Some("Asking your add-ons…".to_string()) }
                     else if !l.silent_addons.is_empty() { Some(format!("{} didn’t answer", names(&l.silent_addons))) }
-                    else if !l.torrent_addons.is_empty() { Some(format!("{} only has torrents for this. They play on your PC, or through a home server.", names(&l.torrent_addons))) }
+                    else if !l.torrent_addons.is_empty() { Some(format!("{} only has torrents for this. They play on your computer, or through a home server.", names(&l.torrent_addons))) }
                     else { None };
                 if let Some(said) = said {
                     body = body.child(label(said, 12.0, 500.0, c(0x9A9A9A)).wrap().px(12.0).pt(12.0));

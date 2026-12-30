@@ -822,6 +822,20 @@ fn keys_are_named_only_where_there_is_one() {
     assert_eq!(help(&rt, "close-show-sources"), wants("Close", "Esc"));
 }
 
+/// Add-ons with torrents only say where they play without calling this computer a PC on a Mac or Linux.
+#[test]
+fn torrent_only_addons_say_computer_not_pc() {
+    let mut rt = runtime(|s| {
+        let mut open = library_title(false);
+        open.sources = Some(crate::SourcesSheet { episode: None, expanded: false });
+        s.open.push(open);
+        s.sources = Some(("movie|p|1".into(), Sources { addons: "done".into(), torrent_addons: vec!["An add-on".into()], ..Default::default() }));
+    });
+    frames(&mut rt, 20);
+    let said = rt.elements().into_iter().filter_map(|e| e.text).find(|t| t.contains("only has torrents"));
+    assert_eq!(said.as_deref(), Some("An add-on only has torrents for this. They play on your computer, or through a home server."));
+}
+
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old
 /// settings card there was from before the TV bar had one.
 #[cfg(linked)]
