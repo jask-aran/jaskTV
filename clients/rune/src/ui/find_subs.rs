@@ -32,11 +32,13 @@ impl Clone for OfferRow {
 }
 
 /// What add-ons offered for the copy playing, and how asking and fetching it went. Kept per copy: a new copy
-/// asks afresh, and nothing is asked before the Subtitles menu is opened.
+/// asks afresh, nothing is asked before the Subtitles menu is opened, and core's two-minute tokens are renewed.
 #[derive(Default)]
 struct AddonOffers {
     of: String,
     asked: bool,
+    /// When the last offer list arrived; core forgets its tokens two minutes later.
+    asked_at: Option<rune::time::Instant>,
     asking: bool,
     offers: Vec<OfferRow>,
     fetching: Option<String>,
@@ -46,24 +48,33 @@ struct AddonOffers {
 
 thread_local! {
     static ADDON_OFFERS: std::cell::RefCell<AddonOffers> = const {
-        std::cell::RefCell::new(AddonOffers { of: String::new(), asked: false, asking: false, offers: Vec::new(), fetching: None, trouble: None, seq: 0 })
+        std::cell::RefCell::new(AddonOffers { of: String::new(), asked: false, asked_at: None, asking: false, offers: Vec::new(), fetching: None, trouble: None, seq: 0 })
     };
+}
+
+/// Core's offer tokens live two minutes; ask again once an answer is that old.
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn asked_fresh(asked: bool, at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
+    asked && at.is_some_and(|t| now.saturating_duration_since(t) < ASK_AGAIN)
 }
 
 /// A get that tests intercept, so no request leaves the machine.
 fn ask_get(handle: &rune::AppHandle<State>, path: &str, apply: impl FnOnce(&mut State, Result<serde_json::Value, String>) + Send + 'static) {
+    let done = move |s: &mut State, r: Result<serde_json::Value, String>, _tx: &mut Tx| apply(s, r);
     #[cfg(test)]
-    { let _ = handle; wire::push("GET", path.to_string(), String::new(), Box::new(apply)); }
+    { let _ = handle; wire::push("GET", path.to_string(), String::new(), Box::new(done)); }
     #[cfg(not(test))]
-    net::get(handle, path, move |s: &mut State, r: Result<serde_json::Value, String>, tx: &mut Tx| { apply(s, r); tx.live_only(); });
+    net::get(handle, path, done);
 }
 
 /// The post that fetches the one chosen. Also intercepted in tests.
 fn ask_post(handle: &rune::AppHandle<State>, path: &str, body: String, apply: impl FnOnce(&mut State, Result<serde_json::Value, String>) + Send + 'static) {
+    let done = move |s: &mut State, r: Result<serde_json::Value, String>, _tx: &mut Tx| apply(s, r);
     #[cfg(test)]
-    { let _ = handle; wire::push("POST", path.to_string(), body, Box::new(apply)); }
+    { let _ = handle; wire::push("POST", path.to_string(), body, Box::new(done)); }
     #[cfg(not(test))]
-    net::post_then(handle, path, body, move |s: &mut State, r, tx: &mut Tx| { apply(s, r); tx.live_only(); });
+    net::post_then(handle, path, body, done);
 }
 
 #[cfg(test)]
@@ -73,16 +84,16 @@ mod wire {
         pub method: &'static str,
         pub path: String,
         pub body: String,
-        apply: Option<Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>)>>,
+        apply: Option<Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx)>>,
     }
     impl Sent {
         pub fn json(&self) -> serde_json::Value { serde_json::from_str(&self.body).expect("a JSON body") }
-        pub fn answer(mut self, s: &mut State, result: Result<serde_json::Value, String>) {
-            if let Some(f) = self.apply.take() { f(s, result); }
+        pub fn answer(mut self, s: &mut State, tx: &mut Tx, result: Result<serde_json::Value, String>) {
+            if let Some(f) = self.apply.take() { f(s, result, tx); }
         }
     }
     thread_local! { static SENT: std::cell::RefCell<Vec<Sent>> = const { std::cell::RefCell::new(Vec::new()) }; }
-    pub(super) fn push(method: &'static str, path: String, body: String, apply: Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>)>) {
+    pub(super) fn push(method: &'static str, path: String, body: String, apply: Box<dyn FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx)>) {
         SENT.with(|q| q.borrow_mut().push(Sent { method, path, body, apply: Some(apply) }));
     }
     pub(super) fn take() -> Vec<Sent> { SENT.with(|q| std::mem::take(&mut *q.borrow_mut())) }
@@ -193,20 +204,31 @@ impl State {
         let Some(seq) = seq else { return };
         let (path_of, body) = (of.to_string(), serde_json::json!({ "k": of, "offer": id }).to_string());
         ask_post(&self.handle, "/api/subtitles/addons/get", body, move |s: &mut State, r: Result<serde_json::Value, String>| {
+            if s.found_of(&path_of).is_none() {
+                // The copy changed while this was on its way; let a later menu on the old copy ask again.
+                ADDON_OFFERS.with(|a| {
+                    let mut a = a.borrow_mut();
+                    if a.seq == seq && a.of == path_of { a.fetching = None; }
+                });
+                return;
+            }
             let trouble = refusal(&r);
             let v = r.unwrap_or_default();
             let track = if trouble.is_none() { Track::of(&v["track"]) } else { None };
-            ADDON_OFFERS.with(|a| {
+            let expired = matches!(&trouble, Some((_, words)) if words.contains("expired"));
+            let accepted = ADDON_OFFERS.with(|a| {
                 let mut a = a.borrow_mut();
-                if a.seq != seq || a.of != path_of { return; }
+                if a.seq != seq || a.of != path_of { return false; }
                 a.fetching = None;
+                if expired { a.asked = false; a.asked_at = None; }
                 a.trouble = match (trouble, track.is_some()) {
                     (Some((_, words)), _) => Some(words),
                     (None, true) => None,
                     (None, false) => Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or("That subtitle couldn’t be fetched. Try again.").to_string()),
                 };
+                true
             });
-            if let Some(t) = track { s.show_found_subtitles(t); }
+            if accepted { if let Some(t) = track { s.show_found_subtitles(t); } }
         });
     }
 
@@ -328,12 +350,17 @@ pub(super) fn rows(s: &State, p: &Play) -> Vec<El> {
 }
 
 /// Asks the installed add-ons' manifests what subtitles they have for the copy `of`. Only called when the
-/// Subtitles menu is opened; the answer is kept per copy until another is played.
+/// Subtitles menu is opened; the answer is kept per copy until its core tokens are two minutes old.
 fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
     let seq = ADDON_OFFERS.with(|a| {
         let mut a = a.borrow_mut();
         if a.of != of { *a = AddonOffers { of: of.to_string(), ..Default::default() }; }
-        if a.asked || a.asking { return None; }
+        if a.asking || a.fetching.is_some() { return None; }
+        if asked_fresh(a.asked, a.asked_at, rune::time::Instant::now()) { return None; }
+        if a.asked {
+            a.asked = false;
+            a.asked_at = None;
+        }
         a.asking = true;
         a.seq = a.seq.wrapping_add(1);
         Some(a.seq)
@@ -341,6 +368,7 @@ fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
     let Some(seq) = seq else { return };
     let (path_of, path) = (of.to_string(), format!("/api/subtitles/addons?k={}", crate::enc(of)));
     ask_get(handle, &path, move |_s: &mut State, r: Result<serde_json::Value, String>| {
+        let fresh = r.as_ref().is_ok_and(|v| v.get("error").is_none());
         let offers = r.ok().filter(|v| v.get("error").is_none())
             .and_then(|v| serde_json::from_value::<Vec<OfferRow>>(v["offers"].clone()).ok());
         ADDON_OFFERS.with(|a| {
@@ -348,7 +376,9 @@ fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
             if a.seq != seq || a.of != path_of { return; }
             a.asking = false;
             a.asked = true;
+            a.asked_at = Some(rune::time::Instant::now());
             a.offers = offers.unwrap_or_default();
+            if fresh { a.trouble = None; }
         });
     });
 }

@@ -97,7 +97,7 @@ pub(super) fn bring_over(s: &State) -> Vec<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Addon, AddonCatalog, Addons, DebridService, DebridStatus, ImportPreview, ImportSample};
+    use crate::model::{Addon, AddonCatalog, Addons, DebridService, DebridStatus};
 
     fn runtime() -> rune::Runtime<State> {
         let size = (1200.0, 2600.0);
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn no_add_ons_says_so_and_there_are_no_rows_to_choose() {
         let mut rt = runtime();
-        rt.state.addons = Some(Addons { addons: vec![], largest_gb: 0, catalogs: vec![] });
+        rt.update(|s, _| s.addons = Some(Addons { addons: vec![], largest_gb: 0, catalogs: vec![] }));
         frames(&mut rt, 10);
         assert!(says(&rt, "No add-ons yet"));
         assert!(!has(&rt, "open-addon-rows"), "no row checklist with no add-ons");
@@ -151,17 +151,20 @@ mod tests {
     #[test]
     fn the_key_field_is_never_filled_from_a_status() {
         let mut rt = runtime();
-        rt.state.ext.debrid = Some(DebridStatus { active: Some("torbox".into()), services: vec![
-            DebridService { service: "torbox".into(), set: true },
-            DebridService { service: "premiumize".into(), set: false },
-            DebridService { service: "realdebrid".into(), set: false },
-        ] });
-        rt.state.ext.debrid_key = rune::TextEdit::new("").secure();
+        rt.update(|s, _| {
+            s.ext.debrid = Some(DebridStatus { active: Some("torbox".into()), services: vec![
+                DebridService { service: "torbox".into(), set: true },
+                DebridService { service: "premiumize".into(), set: false },
+                DebridService { service: "realdebrid".into(), set: false },
+            ] });
+            s.ext.debrid_key = rune::TextEdit::new("").secure();
+        });
         frames(&mut rt, 10);
         assert!(says(&rt, "TorBox") && says(&rt, "Connected"));
         assert!(has(&rt, "debrid-remove-torbox") && !has(&rt, "debrid-key"), "a set service offers remove, not a field");
         // Opening a set key for another service starts with an empty field, not the previous key.
-        rt.state.ext.debrid_key = rune::TextEdit::new("old-secret").secure();
+        rt.update(|s, _| s.ext.debrid_key = rune::TextEdit::new("old-secret").secure());
+        frames(&mut rt, 2);
         click(&mut rt, "debrid-set-premiumize");
         frames(&mut rt, 5);
         assert!(has(&rt, "debrid-key"));
@@ -200,25 +203,22 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_that_cannot_be_applied_has_no_confirm_button() {
+    fn opening_bring_things_over_draws_one_wizard_without_duplicate_keys() {
         let mut rt = runtime();
-        rt.state.settings_form = Some("import");
-        rt.state.ext.import.preview = Some(ImportPreview {
-            plan: "p1".into(), source: "stremio".into(),
-            summary: serde_json::json!({ "addons": 1, "playlists": 0, "saved": 0, "watched": 0, "progress": 0, "secrets": 0, "skipped": 0 }),
-            warnings: vec!["One add-on wasn’t valid".into()],
-            samples: vec![ImportSample { what: "addon".into(), name: "lists.example".into() }],
-            apply: false,
-        });
-        frames(&mut rt, 10);
-        assert!(says(&rt, "One add-on wasn’t valid") && says(&rt, "lists.example"));
-        assert!(!has(&rt, "import-confirm"), "nothing to confirm when the preview can't be applied");
-        assert!(has(&rt, "import-cancel"));
-        // When core says it can be applied, Confirm is shown and asks core to apply the plan.
-        rt.update(|s, _| s.ext.import.preview.as_mut().unwrap().apply = true);
         frames(&mut rt, 5);
-        assert!(has(&rt, "import-confirm"));
-        click(&mut rt, "import-confirm");
-        assert!(rt.state.ext.import.busy && rt.state.ext.import.applying, "Confirm asked the plan to apply");
+        rt.update(|_, tx| tx.scroll_into_view("import-open"));
+        frames(&mut rt, 10);
+        rt.click("import-open");
+        frames(&mut rt, 5);
+        assert_eq!(rt.state.settings_form.as_deref(), Some("import"));
+        rt.update(|_, tx| tx.scroll_into_view("import-source-stremio"));
+        frames(&mut rt, 8);
+        rt.click("import-source-stremio");
+        frames(&mut rt, 5);
+        // The import panel overlay is mounted once; the Settings page must not draw a second copy of its fields.
+        for key in ["import-panel", "import-email", "import-password", "import-preview", "import-cancel"] {
+            let n = rt.elements().iter().filter(|e| e.path.split('/').any(|k| k == key)).count();
+            assert_eq!(n, 1, "{key} drawn once");
+        }
     }
 }

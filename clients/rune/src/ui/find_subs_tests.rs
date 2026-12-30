@@ -165,19 +165,31 @@ fn settings_have_the_switch_and_the_login() {
 }
 
 fn addon_view(s: &State, _: &mut rune::Cx<State>) -> rune::El {
-    match s.play.as_ref() { Some(p) => rune::col().w_full().children(super::rows(s, p)), None => rune::el() }
+    match s.play.as_ref() {
+        Some(p) if p.player_menu == Some(PlayerMenu::Tracks) => rune::col().w_full().children(super::rows(s, p)),
+        _ => rune::el(),
+    }
 }
 
-/// A film ready to play, with its Subtitles menu not opened yet.
+/// A film ready to play, with its Subtitles menu open, and the next episode queued.
 fn addon_state() -> State {
     let size = (900.0, 700.0);
     let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
     let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
     let item = crate::Playing { media_key: "movie|x|1".into(), title: "Pilot".into(), tmdb: Some(5), ..Default::default() };
-    s.play(item, vec![]);
+    let next = crate::Playing { media_key: "movie|x|2".into(), title: "Pilot".into(), tmdb: Some(5), episode: Some(2), ..Default::default() };
+    s.play(item, vec![next]);
     let p = s.play.as_mut().unwrap();
+    p.player_menu = Some(PlayerMenu::Tracks);
     p.found = Found { of: p.item.media_key.clone(), ..Default::default() };
     s
+}
+
+fn reset_offers() { super::ADDON_OFFERS.with(|a| *a.borrow_mut() = super::AddonOffers::default()); }
+
+fn answer(rt: &mut Rt, req: super::wire::Sent, result: Result<serde_json::Value, String>) {
+    rt.update(move |s, tx| req.answer(s, tx, result));
+    frames(rt, 2);
 }
 
 fn click(rt: &mut Rt, key: &str) {
@@ -189,16 +201,20 @@ fn click(rt: &mut Rt, key: &str) {
 #[test]
 fn add_on_subtitles_are_asked_for_only_when_the_menu_opens_and_hidden_when_none_offered() {
     super::wire::take();
-    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    reset_offers();
+    let mut s = addon_state();
+    s.play.as_mut().unwrap().player_menu = None;
+    let mut rt = rune::Runtime::new(s, addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
     assert!(super::wire::take().is_empty(), "nothing is asked before the Subtitles menu is opened");
+    rt.update(|s, _| s.play.as_mut().unwrap().player_menu = Some(PlayerMenu::Tracks));
     frames(&mut rt, 2);
     let reqs = super::wire::take();
     assert_eq!(reqs.len(), 1);
     let req = reqs.into_iter().next().unwrap();
     assert_eq!((req.method, req.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
     assert!(!says(&rt, "Add-on subtitles"), "nothing to show while asking");
-    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [], "silent": [] })));
-    frames(&mut rt, 2);
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [], "silent": [] })));
     assert!(!says(&rt, "Add-on subtitles"), "hidden when no add-on offered anything");
     assert!(super::wire::take().is_empty(), "asked once, not on every frame");
 }
@@ -206,31 +222,34 @@ fn add_on_subtitles_are_asked_for_only_when_the_menu_opens_and_hidden_when_none_
 #[test]
 fn drawing_the_add_on_offers_does_not_copy_the_whole_list_every_frame() {
     super::wire::take();
+    reset_offers();
     let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
     frames(&mut rt, 2);
     let req = super::wire::take().into_iter().next().expect("offers asked");
-    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [
         { "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" },
         { "id": "o2", "language": "fr", "name": "Pilot.fr.srt", "addon": "Subs" },
     ], "silent": [] })));
-    frames(&mut rt, 2);
     assert!(says(&rt, "Pilot.en.srt") && says(&rt, "Pilot.fr.srt"));
     super::OFFER_CLONES.with(|c| c.set(0));
     for _ in 0..5 { let _ = super::rows(&rt.state, rt.state.play.as_ref().unwrap()); }
     assert_eq!(super::OFFER_CLONES.with(|c| c.get()), 0, "drawing the menu copied the offer rows on every frame");
+    click(&mut rt, "addon-offer-o2");
+    let req = super::wire::take().into_iter().next().expect("the second offer fetched");
+    assert_eq!(req.json(), serde_json::json!({ "k": "movie|x|1", "offer": "o2" }));
 }
 
 #[test]
 fn a_failed_add_on_fetch_keeps_the_track_that_was_on_and_a_good_one_replaces_it() {
     super::wire::take();
+    reset_offers();
     let mut s = addon_state();
     let on = Arc::new(track(7, "From outside"));
     s.play.as_mut().unwrap().found.on = Some(on);
     let mut rt = rune::Runtime::new(s, addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
     frames(&mut rt, 2);
     let req = super::wire::take().into_iter().next().expect("offers asked");
-    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [{ "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" }], "silent": [] })));
-    frames(&mut rt, 2);
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" }], "silent": [] })));
     assert!(says(&rt, "Add-on subtitles") && says(&rt, "Subs") && says(&rt, "Pilot.en.srt"));
     click(&mut rt, "addon-offer-o1");
     let req = super::wire::take().into_iter().next().expect("the chosen one fetched");
@@ -238,8 +257,7 @@ fn a_failed_add_on_fetch_keeps_the_track_that_was_on_and_a_good_one_replaces_it(
     assert_eq!(req.json(), serde_json::json!({ "k": "movie|x|1", "offer": "o1" }));
     frames(&mut rt, 2);
     assert!(says(&rt, "Fetching…"));
-    req.answer(&mut rt.state, Ok(serde_json::json!({ "error": "Subtitle file couldn’t be read." })));
-    frames(&mut rt, 2);
+    answer(&mut rt, req, Ok(serde_json::json!({ "error": "Subtitle file couldn’t be read." })));
     assert!(says(&rt, "Subtitle file couldn’t be read.") && !says(&rt, "Fetching…"));
     let kept = rt.state.play.as_ref().unwrap().found.on.clone().expect("the track that was on stays on");
     assert_eq!(kept.meta.file, 7, "a failed fetch leaves the current track alone");
@@ -247,9 +265,60 @@ fn a_failed_add_on_fetch_keeps_the_track_that_was_on_and_a_good_one_replaces_it(
     let req = super::wire::take().into_iter().next().expect("fetched again");
     assert_eq!(req.json(), serde_json::json!({ "k": "movie|x|1", "offer": "o1" }));
     let good = serde_json::json!({ "track": { "meta": { "file": 0, "language": "en", "name": "Pilot.en.srt" }, "cues": [[0.0, 2000.0, "0,0,Default,,0,0,0,,Hello"]] } });
-    req.answer(&mut rt.state, Ok(good));
-    frames(&mut rt, 2);
+    answer(&mut rt, req, Ok(good));
     let now = rt.state.play.as_ref().unwrap().found.on.clone().expect("the fetched track is on");
     assert_eq!((now.meta.file, now.meta.name.as_str()), (0, "Pilot.en.srt"));
     assert!(!says(&rt, "Subtitle file couldn’t be read."));
+}
+
+#[test]
+fn an_add_on_reply_for_the_episode_just_left_does_not_land_on_the_next() {
+    super::wire::take();
+    reset_offers();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" }], "silent": [] })));
+    click(&mut rt, "addon-offer-o1");
+    let fetch = super::wire::take().into_iter().next().expect("the chosen one fetched");
+    rt.update(|s, tx| s.next(tx));
+    frames(&mut rt, 3);
+    rt.update(|s, _| s.tend_found_subtitles());
+    let p = rt.state.play.as_ref().unwrap();
+    assert_eq!((p.item.media_key.as_str(), p.found.of.as_str()), ("movie|x|2", "movie|x|2"));
+    let good = serde_json::json!({ "track": { "meta": { "file": 0, "language": "en", "name": "Pilot.en.srt" }, "cues": [[0.0, 2000.0, "0,0,Default,,0,0,0,,Hello"]] } });
+    answer(&mut rt, fetch, Ok(good));
+    let p = rt.state.play.as_ref().unwrap();
+    assert!(p.found.on.is_none(), "the episode 1 track must not be put on episode 2");
+}
+
+#[test]
+fn offers_are_asked_again_once_their_tokens_are_old_or_an_offer_has_expired() {
+    let t = rune::time::Instant::now();
+    assert!(super::asked_fresh(true, Some(t), t));
+    assert!(!super::asked_fresh(true, Some(t), t + std::time::Duration::from_secs(120)), "two minutes old is not fresh");
+    assert!(!super::asked_fresh(false, Some(t), t));
+    super::wire::take();
+    reset_offers();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" }], "silent": [] })));
+    assert!(says(&rt, "Pilot.en.srt"));
+    // No timestamp counts as stale, so the next draw asks again rather than keeping expired tokens forever.
+    super::ADDON_OFFERS.with(|a| a.borrow_mut().asked_at = None);
+    rt.update(|_, _| {});
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("old offers asked again");
+    assert_eq!((req.method, req.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o2", "language": "en", "name": "Fresh.srt", "addon": "Subs" }], "silent": [] })));
+    assert!(says(&rt, "Fresh.srt"));
+    // Selecting an expired token clears the answer and asks core for fresh offers.
+    click(&mut rt, "addon-offer-o2");
+    let fetch = super::wire::take().into_iter().next().expect("the chosen one fetched");
+    answer(&mut rt, fetch, Ok(serde_json::json!({ "error": "That subtitle offer has expired. Look again." })));
+    let req = super::wire::take().into_iter().next().expect("expired offers asked again");
+    assert_eq!((req.method, req.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o3", "language": "en", "name": "Again.srt", "addon": "Subs" }], "silent": [] })));
+    assert!(says(&rt, "Again.srt") && !says(&rt, "expired"));
 }
