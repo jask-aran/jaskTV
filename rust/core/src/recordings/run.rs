@@ -11,7 +11,7 @@ use super::{Airing, Clash, Device, Done, Job, Recorder, Rule, State as JobState,
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -493,27 +493,6 @@ impl Coordinator {
                                 p.bytes = *bytes;
                             }
                             run.bytes = run.parts.iter().map(|p| p.bytes).sum();
-                        }
-                    }
-                    let key = (job.clone(), *epoch);
-                    let check = self.captures.get_mut(&key).is_some_and(|r| {
-                        *bytes > 0 && (r.shown.is_none() || r.checked.elapsed() >= Duration::from_millis(500))
-                    });
-                    if check {
-                        let (found, prev) = match self.captures.get_mut(&key) {
-                            Some(r) => {
-                                r.checked = Instant::now();
-                                (newest_part(&r.folder, &r.name), r.shown.clone())
-                            }
-                            None => (None, None),
-                        };
-                        if let Some(path) = found {
-                            if prev.as_deref() != Some(path.as_path()) {
-                                if let Some(r) = self.captures.get_mut(&key) {
-                                    r.shown = Some(path);
-                                }
-                                self.core.keep_downloads();
-                            }
                         }
                     }
                 }
@@ -2152,6 +2131,7 @@ fn run_loop(core: Arc<crate::Core>) {
             let free = crate::library::free_bytes_kept(&machine.active_folder());
             inputs.push(Input::Disk { free });
         }
+        machine.sync_library_progress(&inputs);
         let acts = machine.coord.step(now, &inputs);
         for act in acts {
             machine.carry(act);
@@ -2184,6 +2164,35 @@ impl Machine {
         let folder_ok = kind != Device::Tv || self.core.library.is_some();
         let recorder = Recorder { id: self.me.clone(), kind, able: true, main: false, free, folder: folder_ok };
         record_inputs_for(&self.core.link, &self.me, recorder, &mut self.seen_acts, &mut self.seen_done, last, inputs);
+    }
+
+    /// A growing part the media library has not seen yet, or a newer one after a break, goes into it once.
+    fn sync_library_progress(&mut self, inputs: &[Input]) {
+        for input in inputs {
+            let Input::Progress { job, epoch, bytes } = input else { continue };
+            let key = (job.clone(), *epoch);
+            let check = self.captures.get_mut(&key).is_some_and(|r| {
+                *bytes > 0 && (r.shown.is_none() || r.checked.elapsed() >= Duration::from_millis(500))
+            });
+            if !check {
+                continue;
+            }
+            let (found, prev) = match self.captures.get_mut(&key) {
+                Some(r) => {
+                    r.checked = Instant::now();
+                    (newest_part(&r.folder, &r.name), r.shown.clone())
+                }
+                None => (None, None),
+            };
+            if let Some(path) = found {
+                if prev.as_deref() != Some(path.as_path()) {
+                    if let Some(r) = self.captures.get_mut(&key) {
+                        r.shown = Some(path);
+                    }
+                    self.core.keep_downloads();
+                }
+            }
+        }
     }
 
     fn use_inputs(&mut self, inputs: &mut Vec<Input>) {
@@ -3229,7 +3238,7 @@ mod tests {
         let old = std::fs::read_to_string(&active_path).unwrap_or_default();
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
-            active_path: active_path.clone(), seen_acts: Default::default(), followers: HashMap::new(),
+            active_path: active_path.clone(), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
         };
         let in_list = |name: &str| core.media.as_ref().unwrap().list()["files"].as_array().is_some_and(|fs| fs.iter().any(|f| f["filename"].as_str() == Some(name)));
         std::fs::write(folder.join("Show.ts"), vec![0x47u8; 188]).unwrap();
