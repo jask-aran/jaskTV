@@ -1089,7 +1089,7 @@ mod tests {
         focus(&mut rt, "mv-chooser-row-1");
         press(&mut rt, Key::Enter);
         settle(&mut rt);
-        assert_eq!(rt.state.mv_holder, Some(holder));
+        assert_eq!(rt.state.mv_holder, Some(holder.clone()));
         press(&mut rt, Key::Escape);
         settle(&mut rt);
         rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });

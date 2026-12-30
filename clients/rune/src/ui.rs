@@ -24,7 +24,7 @@ mod tv;
 mod discovery;
 mod rooms;
 #[cfg(engine)]
-mod multiview;
+pub(crate) mod multiview;
 
 use rune::{
     col, el, icon, row, text, text_input, Align, Color, Cursor, Cx, El,
@@ -10016,6 +10016,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     if !shown || ((centre || tv) && (s.player_sources || s.player_episodes)) {
         // A phone's centre play/pause stays up over Multiview after the ordinary chrome hides: the bottom row has
         // no pause pill there, and the Multiview bar has no play action of its own.
+        #[cfg(engine)]
         if !shown && centre && s.multiview.is_some() && !panels_any && p.error.is_none() && p.waits.is_none() {
             root = root.child(centre_transport(p, playing, phone, span.is_some()));
         }
@@ -10461,7 +10462,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         let room = player_circle(&icons::DEVICES, "Watch together", btn).label("Watch together")
             .key("player-room").tv()
             .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx));
-        let room = if rooms::chrome(s).in_room { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
+        let room = if crate::rooms::chrome(s).in_room { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
         buttons = buttons.child(room);
     }
     #[cfg(engine)]
@@ -11062,7 +11063,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     }
     {
         rooms::note_room_button();
-        let lit = rooms::chrome(s).in_room;
+        let lit = crate::rooms::chrome(s).in_room;
         let mut room = row_btn("more-room", &icons::DEVICES, "Watch together", None, "Watch together")
             .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }

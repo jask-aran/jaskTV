@@ -811,7 +811,7 @@ mod tests {
     }
 
     fn push(shared: &Arc<(Mutex<State>, Condvar)>, chunk: Vec<u8>) {
-        let (lock, cv) = &*shared;
+        let (lock, cv) = &**shared;
         lock.lock().unwrap_or_else(|e| e.into_inner()).chunks.push_back(chunk);
         cv.notify_all();
     }
