@@ -6,7 +6,7 @@
 
 use super::state::{Down, Follower, Has, Media, Member, No, Room, To, Up, View};
 use crate::Core;
-use iroh::endpoint::{presets, Connection};
+use iroh::endpoint::{presets, Connection, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +28,8 @@ const HELLO_MOST: usize = 4096;
 const CHAT_KEEP: usize = 100;
 /// How long a connection has to answer its first frame or a room request.
 const WITHIN: Duration = Duration::from_secs(8);
+/// How long the other side has in all to receive a last frame before the connection closes.
+const LAST_WAIT: Duration = Duration::from_secs(2);
 /// A guest's clock is kept fresh by a ping this often, which also keeps the connection alive.
 const PING_EVERY: Duration = Duration::from_secs(2);
 /// How long a long poll for changes waits before answering with the same snapshot.
@@ -115,6 +117,23 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> io::Resu
     if bytes.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty frame")); }
     w.write_all(bytes).await?;
     w.flush().await
+}
+
+/// Finishes a stream and waits, within `within`, until the other side has the bytes; closing a connection at once would lose them.
+async fn finish_stream(send: &mut SendStream, within: Duration) -> io::Result<()> {
+    send.finish().map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the stream was already closed"))?;
+    match tokio::time::timeout(within, send.stopped()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the last frame was not read in time")),
+    }
+}
+
+/// Writes one last frame and gives the other side [LAST_WAIT] in all to receive it.
+async fn write_last(send: &mut SendStream, bytes: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + LAST_WAIT;
+    write_frame(send, bytes).await?;
+    finish_stream(send, deadline.saturating_duration_since(Instant::now())).await
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, most: usize) -> io::Result<Option<Vec<u8>>> {
@@ -1116,7 +1135,7 @@ async fn guest_dial(node: Arc<Node>, addr: EndpointAddr, guest_secret: String, r
             if send.write_all(&bytes).await.is_err() { break; }
             if send.flush().await.is_err() { break; }
         }
-        let _ = send.shutdown().await;
+        let _ = finish_stream(&mut send, LAST_WAIT).await;
     });
     let token = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1236,8 +1255,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
     };
     let Some((id, name, device)) = admitted else {
         let no = frame_bytes(&Ack { ok: false });
-        let _ = tokio::time::timeout(Duration::from_secs(2), write_frame(&mut send, &no)).await;
-        let _ = send.shutdown().await;
+        let _ = write_last(&mut send, &no).await;
         let _ = conn.close(1u8.into(), b"refused");
         return;
     };
@@ -1253,7 +1271,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             if send.write_all(&bytes).await.is_err() { break; }
             if send.flush().await.is_err() { break; }
         }
-        let _ = send.shutdown().await;
+        let _ = finish_stream(&mut send, LAST_WAIT).await;
     });
     let (token, old) = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
