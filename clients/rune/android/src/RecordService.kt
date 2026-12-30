@@ -219,7 +219,10 @@ class RecordService : Service() {
         }
 
         private fun notification(context: Context, title: String): Notification =
-            Notices.builder(context, Notices.Kind.RECORDING, title.ifEmpty { "Recording" }, if (title.isEmpty()) "Recording now" else "Recording", "library")
+            Notices.builder(
+                context, Notices.Kind.RECORDING, title.ifEmpty { Strings.recordRecording(context) },
+                if (title.isEmpty()) Strings.recordRecordingNow(context) else Strings.recordRecording(context), "library",
+            )
                 .setAutoCancel(false).setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
                 .setCategory(Notification.CATEGORY_PROGRESS).setProgress(0, 0, true)
                 .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }

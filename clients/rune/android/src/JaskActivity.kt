@@ -58,10 +58,11 @@ private fun tellStorages(context: Context) {
     kotlin.concurrent.thread {
         runCatching {
             val volumes = app.getSystemService(Context.STORAGE_SERVICE) as StorageManager
+            val words = AppLanguage.localized(app)
             val cards = app.getExternalFilesDirs(null).filterNotNull()
                 .filter { runCatching { Environment.isExternalStorageRemovable(it) && Environment.getExternalStorageState(it) == Environment.MEDIA_MOUNTED }.getOrDefault(false) }
-                .map { (volumes.getStorageVolume(it)?.getDescription(app) ?: "SD card") to it.absolutePath }
-            nativeStorages((listOf("Internal storage" to "") + cards).joinToString("\n") { (name, path) -> "${name.replace('\t', ' ').replace('\n', ' ')}\t$path" })
+                .map { (volumes.getStorageVolume(it)?.getDescription(words) ?: Strings.storageSdCard(words)) to it.absolutePath }
+            nativeStorages((listOf(Strings.storageInternal(words) to "") + cards).joinToString("\n") { (name, path) -> "${name.replace('\t', ' ').replace('\n', ' ')}\t$path" })
         }.onFailure { Log.w("jaskTV", "the storages can't be read", it) }
     }
 }
@@ -381,6 +382,7 @@ class JaskActivity : RuneActivity() {
         // The id Android gives this app on this device: installing it again keeps it, so signing in again is the same device.
         val install = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ANDROID_ID).orEmpty()
         clientIdentity = "$kind\n${name.replace('\n', ' ')}\n$install"
+        app = applicationContext
         super.onCreate(savedInstanceState)
         current = WeakReference(this)
         display()?.mode?.let { m -> runCatching { nativeDisplayLines(minOf(m.physicalWidth, m.physicalHeight)) } }
@@ -804,6 +806,13 @@ class JaskActivity : RuneActivity() {
         @JvmStatic
         fun nowPicture(bytes: ByteArray) { PlayerService.nowPicture(current.get(), bytes) }
 
+        /** The app's effective language tag (i18n::install), for Android's notifications, shortcuts and track choice; any thread. */
+        @JvmStatic
+        fun set_language(tag: String) {
+            val context = current.get()?.applicationContext ?: app ?: return
+            AppLanguage.install(context, tag)
+        }
+
         /** Something for a phone's notifications (Notices.kt), from android.rs `notice`; any thread. */
         @JvmStatic
         fun notice(what: String, text: String) {
@@ -947,10 +956,12 @@ class JaskActivity : RuneActivity() {
             }
         }
 
-        private fun openUnavailable(gen: Int): String =
+        private fun openUnavailable(gen: Int, context: Context?): String {
+            val text = context?.let { Strings.exoUnavailable(it) }.orEmpty()
             // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error directly
             // instead of spending its retries on it.
-            "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||"
+            return "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|$text||"
+        }
 
         @JvmStatic
         fun exoOpen(
@@ -964,7 +975,7 @@ class JaskActivity : RuneActivity() {
                     return@post
                 }
                 if (a == null) {
-                    setExoError(slot, openUnavailable(gen))
+                    setExoError(slot, openUnavailable(gen, current.get()?.applicationContext ?: app))
                     return@post
                 }
                 // A close that arrived before the slot had a host must reject this open before
@@ -989,7 +1000,7 @@ class JaskActivity : RuneActivity() {
                         host.open(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill, audible, volume)
                     }.onFailure { Log.e("jasktv-exo", "exoOpen slot=$slot failed", it) }.isSuccess
                 }
-                setExoError(slot, if (opened) "" else openUnavailable(gen))
+                setExoError(slot, if (opened) "" else openUnavailable(gen, a.applicationContext))
             }
         }
 

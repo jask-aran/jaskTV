@@ -36,9 +36,9 @@ internal object AppIcon {
         if (title == null) forget(context, manager) else runCatching { manager.enableShortcuts(listOf(TITLE)) }
         val all = listOfNotNull(
             title?.let { entry(context, TITLE, it.optString("name"), open, poster ?: icon(context, "ic_open_title")) },
-            entry(context, "live", "Live TV", "live", icon(context, "ic_open_live")),
-            entry(context, "search", "Search", "search", icon(context, "ic_open_search")),
-            if (o.optBoolean("remote")) entry(context, "remote", "Remote", "remote", icon(context, "ic_open_remote")) else null,
+            entry(context, "live", Strings.shortcutLiveTv(context), "live", icon(context, "ic_open_live")),
+            entry(context, "search", Strings.shortcutSearch(context), "search", icon(context, "ic_open_search")),
+            if (o.optBoolean("remote")) entry(context, "remote", Strings.shortcutRemote(context), "remote", icon(context, "ic_open_remote")) else null,
         )
         manager.dynamicShortcuts = all.take(manager.maxShortcutCountPerActivity).mapIndexed { i, s -> s.setRank(i).build() }
     }
@@ -48,8 +48,22 @@ internal object AppIcon {
         runCatching {
             if (manager.pinnedShortcuts.none { it.id == TITLE && it.isEnabled }) return
             manager.updateShortcuts(listOf(entry(context, TITLE, "zedTV", "home", icon(context, "ic_open_title")).build()))
-            manager.disableShortcuts(listOf(TITLE), "Nothing is being watched")
+            manager.disableShortcuts(listOf(TITLE), Strings.shortcutNothingWatched(context))
         }.onFailure { Log.w(TAG, "the title may still be on the home screen", it) }
+    }
+
+    /** Keeps the static shortcuts' labels in the chosen language; the title shortcut keeps its title and poster. */
+    fun relabel(context: Context) {
+        val manager = context.getSystemService(ShortcutManager::class.java) ?: return
+        val old = manager.dynamicShortcuts
+        if (old.isEmpty()) return
+        val ranks = old.associate { it.id to it.rank }
+        val updated = buildList {
+            if ("live" in ranks) add(entry(context, "live", Strings.shortcutLiveTv(context), "live", icon(context, "ic_open_live")).setRank(ranks.getValue("live")).build())
+            if ("search" in ranks) add(entry(context, "search", Strings.shortcutSearch(context), "search", icon(context, "ic_open_search")).setRank(ranks.getValue("search")).build())
+            if ("remote" in ranks) add(entry(context, "remote", Strings.shortcutRemote(context), "remote", icon(context, "ic_open_remote")).setRank(ranks.getValue("remote")).build())
+        }
+        if (updated.isNotEmpty()) manager.updateShortcuts(updated)
     }
 
     private fun link(open: String): Uri = Uri.parse("jasktv://open/$open")

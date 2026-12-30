@@ -233,7 +233,7 @@ class ExoHost internal constructor(
 
     private val trackSelector = DefaultTrackSelector(context).apply {
         parameters = buildUponParameters()
-            .setPreferredTextLanguage(Locale.getDefault().language)
+            .setPreferredTextLanguage(AppLanguage.locale(context).language)
             .setSelectUndeterminedTextLanguage(true)
             .build()
     }
@@ -455,7 +455,7 @@ class ExoHost internal constructor(
         httpFactory.setDefaultRequestProperties(props)
         trackSelector.parameters = trackSelector.buildUponParameters()
             .setPreferredAudioLanguage(audioLang.takeIf { it.isNotBlank() })
-            .setPreferredTextLanguage(if (subsMode == 1 || subsMode == 2) "en" else Locale.getDefault().language)
+            .setPreferredTextLanguage(if (subsMode == 1 || subsMode == 2) "en" else AppLanguage.locale(context).language)
             .setSelectUndeterminedTextLanguage(true)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subsMode == 0)
             .build()
@@ -737,7 +737,7 @@ class ExoHost internal constructor(
             buildPlayer()
         } catch (t: Throwable) {
             Log.e("jasktv-exo", "ExoPlayer build failed", t)
-            errorText = "ExoPlayer unavailable on this device"
+            errorText = Strings.exoUnavailable(context)
             // Decoder-init code: Rust reports this unsupported error directly, without retries.
             errorCode = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
             null
@@ -1097,14 +1097,14 @@ class ExoHost internal constructor(
                 // subs.rs `track_name` calls a subtitle track by its language and what the file calls it.
                 var label = if (kind == 2) format.label.orEmpty() else format.label?.takeIf { it.isNotBlank() }
                     ?: languageName(lang).takeIf { it.isNotEmpty() }
-                    ?: "Track $index"
+                    ?: Strings.exoTrack(context, index.toString())
                 if (kind == 1) {
                     val ch = when (format.channelCount) {
-                        1 -> "Mono"
-                        2 -> "Stereo"
+                        1 -> Strings.exoMono(context)
+                        2 -> Strings.exoStereo(context)
                         6 -> "5.1"
                         8 -> "7.1"
-                        else -> format.channelCount.let { n -> if (n > 0) "$n ch" else "" }
+                        else -> format.channelCount.let { n -> if (n > 0) Strings.exoChannels(context, n.toString()) else "" }
                     }
                     if (ch.isNotEmpty() && !label.contains(ch)) label = "$label · $ch"
                 }
@@ -1139,9 +1139,8 @@ class ExoHost internal constructor(
     }
 
     // ---------------------------------------------------------------------------------------------------
-    // Error text. Mirrors the Compose app's PlaybackErrors wording, hard-coded English: the
-    // Rune APK has no string resources for these yet (TODO: localise with the app strings).
-    // 5xx keeps a leading "5XX: <code>" so Rust poll's busy-provider retry recognises it.
+    // Error text. Mirrors the Compose app's PlaybackErrors wording, localised through the generated
+    // Android strings. 5xx keeps a leading "5XX: <code>" so Rust poll's busy-provider retry recognises it.
 
     private fun httpCode(error: PlaybackException): Int =
         (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
@@ -1167,43 +1166,43 @@ class ExoHost internal constructor(
     private fun describe(error: PlaybackException): String {
         (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
             return when (val code = it.responseCode) {
-                401 -> "Sign-in required (401)"
-                403 -> "The provider refused this stream (403)"
-                404 -> "This stream was not found (404)"
-                405 -> "The provider refused this stream (405)"
+                401 -> Strings.exoSignInRequired(context)
+                403 -> Strings.exoRefused403(context)
+                404 -> Strings.exoNotFound404(context)
+                405 -> Strings.exoRefused405(context)
                 // 5XX-tagged on purpose: Rust poll treats any "5XX" error as provider-busy and
                 // retries with backoff instead of failing the play outright.
                 429, 456, 458, 460 -> "5XX: $code"
                 in 500..599 -> "5XX: $code"
-                else -> "Playback failed (HTTP $code)"
+                else -> Strings.exoHttpFailed(context, code.toString())
             }
         }
-        if (error.cause is UnknownHostException) return "Couldn't reach the stream"
-        if (error.cause is SocketTimeoutException) return "The stream timed out"
+        if (error.cause is UnknownHostException) return Strings.exoCouldNotReach(context)
+        if (error.cause is SocketTimeoutException) return Strings.exoTimedOut(context)
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Couldn't reach the stream"
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> Strings.exoCouldNotReach(context)
 
             PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ->
-                "The server didn't send a video stream"
+                Strings.exoNoVideo(context)
 
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
-                "This stream is malformed"
+                Strings.exoMalformed(context)
 
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
-                "No decoder for this stream on this device"
+                Strings.exoNoDecoder(context)
 
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_DECODING_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
-                "This stream format isn't supported on this device"
+                Strings.exoUnsupportedFormat(context)
 
             PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ->
-                "Behind the live window"
+                Strings.exoBehindLive(context)
 
-            else -> "Playback failed (${error.errorCodeName})"
+            else -> Strings.exoFailed(context, error.errorCodeName)
         }
     }
 
@@ -1211,22 +1210,22 @@ class ExoHost internal constructor(
         s.replace('|', ' ').replace('\n', ' ').replace('\r', ' ').trim()
 
     private fun languageName(code: String): String = when (code.lowercase(Locale.ROOT)) {
-        "en", "eng" -> "English"
-        "es", "spa" -> "Spanish"
-        "fr", "fra" -> "French"
-        "de", "deu" -> "German"
-        "it", "ita" -> "Italian"
-        "pt", "por" -> "Portuguese"
-        "ja", "jpn" -> "Japanese"
-        "ko", "kor" -> "Korean"
-        "zh", "chi", "zho" -> "Chinese"
-        "ru", "rus" -> "Russian"
-        "hi" -> "Hindi"
-        "ar", "ara" -> "Arabic"
-        "nl", "nld" -> "Dutch"
-        "pl", "pol" -> "Polish"
-        "sv", "swe" -> "Swedish"
-        "und" -> "Unknown"
+        "en", "eng" -> Strings.langEnglish(context)
+        "es", "spa" -> Strings.langSpanish(context)
+        "fr", "fra" -> Strings.langFrench(context)
+        "de", "deu" -> Strings.langGerman(context)
+        "it", "ita" -> Strings.langItalian(context)
+        "pt", "por" -> Strings.langPortuguese(context)
+        "ja", "jpn" -> Strings.langJapanese(context)
+        "ko", "kor" -> Strings.langKorean(context)
+        "zh", "chi", "zho" -> Strings.langChinese(context)
+        "ru", "rus" -> Strings.langRussian(context)
+        "hi" -> Strings.langHindi(context)
+        "ar", "ara" -> Strings.langArabic(context)
+        "nl", "nld" -> Strings.langDutch(context)
+        "pl", "pol" -> Strings.langPolish(context)
+        "sv", "swe" -> Strings.langSwedish(context)
+        "und" -> Strings.langUnknown(context)
         else -> code.lowercase(Locale.ROOT)
     }
 

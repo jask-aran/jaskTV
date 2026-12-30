@@ -75,24 +75,24 @@ class CastService : Service() {
 
     private fun notification(): Notification {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Casting", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, Strings.notificationCastingChannel(this), NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
         val opens = PendingIntent.getActivity(this, 0, Intent(this, JaskActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         fun button(name: String, action: String, code: Int) = Notification.Action.Builder(
             null as Icon?, name,
             PendingIntent.getService(this, code, Intent(this, CastService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE),
         ).build()
         val small = resources.getIdentifier("ic_launcher_monochrome", "drawable", packageName)
-        return Notification.Builder(this, CHANNEL)
+        return Notification.Builder(AppLanguage.localized(this), CHANNEL)
             .setSmallIcon(if (small != 0) small else android.R.drawable.ic_media_play)
             .setContentTitle(title.ifEmpty { "zedTV" })
-            .setContentText(if (playing) "Playing on $tv" else "Paused on $tv")
+            .setContentText(if (playing) Strings.castPlayingOn(this, tv) else Strings.castPausedOn(this, tv))
             .setContentIntent(opens)
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .addAction(button(if (playing) "Pause" else "Play", TOGGLE, 1))
-            .addAction(button("Stop", STOP, 2))
+            .addAction(button(if (playing) Strings.actionPause(this) else Strings.actionPlay(this), TOGGLE, 1))
+            .addAction(button(Strings.actionStop(this), STOP, 2))
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
             .build()
     }

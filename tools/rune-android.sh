@@ -16,6 +16,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
+# Android strings and the typed Strings helper, generated from clients/rune/i18n/android; a missing translation stops here.
+python3 clients/rune/android/gen_strings.py
 abi=arm64-v8a; profile=release; cargo_profile=(--release)
 cargo_features=(); tooling_suffix=
 if [ "${RUNE_TOOLING:-0}" = "1" ]; then cargo_features=(--features tooling); tooling_suffix=-tooling; fi

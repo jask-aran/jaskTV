@@ -57,14 +57,23 @@ object Notices {
     private const val HOUR = 3_600_000L
 
     /** The kinds, one to one with the switches in Settings. */
-    enum class Kind(val channel: String, val title: String, val importance: Int, val silent: Boolean) {
-        GAME("games", "Games", NotificationManager.IMPORTANCE_HIGH, false),
-        PROGRAMME("programmes", "Programmes", NotificationManager.IMPORTANCE_HIGH, false),
-        EPISODE("episodes", "New episodes", NotificationManager.IMPORTANCE_LOW, true),
+    enum class Kind(val channel: String, val importance: Int, val silent: Boolean) {
+        GAME("games", NotificationManager.IMPORTANCE_HIGH, false),
+        PROGRAMME("programmes", NotificationManager.IMPORTANCE_HIGH, false),
+        EPISODE("episodes", NotificationManager.IMPORTANCE_LOW, true),
         // Someone at the TV picked this phone and waits, so it shows over what is on. Without a sound, but it can be felt.
-        TYPING("typing-asked", "Typing for a TV", NotificationManager.IMPORTANCE_HIGH, true),
-        DOWNLOAD("downloads", "Downloads", NotificationManager.IMPORTANCE_LOW, true),
-        RECORDING("recordings", "Recordings", NotificationManager.IMPORTANCE_LOW, true),
+        TYPING("typing-asked", NotificationManager.IMPORTANCE_HIGH, true),
+        DOWNLOAD("downloads", NotificationManager.IMPORTANCE_LOW, true),
+        RECORDING("recordings", NotificationManager.IMPORTANCE_LOW, true);
+
+        fun title(context: Context): String = when (this) {
+            GAME -> Strings.notificationGames(context)
+            PROGRAMME -> Strings.notificationProgrammes(context)
+            EPISODE -> Strings.notificationEpisodes(context)
+            TYPING -> Strings.notificationTyping(context)
+            DOWNLOAD -> Strings.notificationDownloads(context)
+            RECORDING -> Strings.notificationRecordings(context)
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -184,7 +193,7 @@ object Notices {
 
     private fun starts(context: Context, e: Entry, now: Long) {
         val late = now - e.at > 10 * 60_000
-        val text = if (late) "Started at ${android.text.format.DateFormat.getTimeFormat(context).format(Date(e.at))}" else e.text
+        val text = if (late) Strings.noticeStartedAt(context, android.text.format.DateFormat.getTimeFormat(AppLanguage.localized(context)).format(Date(e.at))) else e.text
         val n = builder(context, e.kind, e.title, text, e.open).setWhen(e.at).setShowWhen(true).setCategory(Notification.CATEGORY_REMINDER)
             // Over by then, and nothing to be told.
             .setTimeoutAfter(e.until - now)
@@ -202,7 +211,7 @@ object Notices {
             val names = lines.map { it.substringBefore('\n') }.distinct()
             val style = Notification.InboxStyle()
             for (l in lines.take(6)) style.addLine(l.replace("\n", "  "))
-            builder(context, Kind.EPISODE, "${lines.size} new episodes", names.joinToString(", "), "home").setStyle(style)
+            builder(context, Kind.EPISODE, Strings.noticeNewEpisodes(context, lines.size), names.joinToString(", "), "home").setStyle(style)
         }
         n.extras.putStringArrayList("lines", lines)
         manager(context).notify("episodes", 1, n.build())
@@ -221,9 +230,9 @@ object Notices {
         if (!allowed(context)) return
         // The channel from when every phone was told of every box. How much a channel shows can't be changed, so this is another.
         manager(context).deleteNotificationChannel("typing")
-        val tv = o.optString("name").ifEmpty { "your TV" }
+        val tv = o.optString("name").ifEmpty { Strings.noticeYourTv(context) }
         val label = o.optString("label")
-        val n = builder(context, Kind.TYPING, "Type for $tv", label, o.optString("open"))
+        val n = builder(context, Kind.TYPING, Strings.noticeTypeFor(context, tv), label, o.optString("open"))
         // What is typed in a notification can be read there, and stays in it: a password is typed in the app.
         if (!o.optBoolean("secure")) n.addAction(typingAction(context, o, label))
         manager(context).notify("typing", 1, n.setCategory(Notification.CATEGORY_MESSAGE).setOnlyAlertOnce(true).setTimeoutAfter(10 * 60_000).build())
@@ -236,8 +245,8 @@ object Notices {
             .putExtra("name", o.optString("name")).putExtra("open", o.optString("open"))
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val sends = PendingIntent.getBroadcast(context, 0, to, mutable or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Action.Builder(Icon.createWithResource(context, android.R.drawable.ic_menu_edit), "Type", sends)
-            .addRemoteInput(RemoteInput.Builder(TypingReceiver.TEXT).setLabel(label.ifEmpty { "Text" }).build())
+        return Notification.Action.Builder(Icon.createWithResource(context, android.R.drawable.ic_menu_edit), Strings.noticeType(context), sends)
+            .addRemoteInput(RemoteInput.Builder(TypingReceiver.TEXT).setLabel(label.ifEmpty { Strings.noticeText(context) }).build())
             .setAllowGeneratedReplies(false).build()
     }
 
@@ -246,19 +255,19 @@ object Notices {
 
     /** What became of it, shown for a moment. Any thread. */
     fun typingSent(context: Context, name: String, open: String, how: Int) {
-        val tv = name.ifEmpty { "the TV" }
+        val tv = name.ifEmpty { Strings.noticeTheTv(context) }
         val words = when (how) {
-            0 -> "Sent to $tv"
-            1 -> "$tv no longer waits for text"
-            2 -> "$tv couldn’t be reached"
-            else -> "zedTV was closed. Tap to type in the app"
+            0 -> Strings.noticeSentTo(context, tv)
+            1 -> Strings.noticeNoLongerWaits(context, tv)
+            2 -> Strings.noticeCouldNotReach(context, tv)
+            else -> Strings.noticeClosed(context)
         }
         val time = if (how == 0) 3_000L else 10_000L
         main.post {
             runCatching {
                 answerUntil = SystemClock.elapsedRealtime() + time
                 // The same notification again: until it is, Android shows the answer as being sent.
-                val n = builder(context, Kind.TYPING, "Type for $tv", words, open).setOnlyAlertOnce(true).setTimeoutAfter(time)
+                val n = builder(context, Kind.TYPING, Strings.noticeTypeFor(context, tv), words, open).setOnlyAlertOnce(true).setTimeoutAfter(time)
                 manager(context).notify("typing", 1, n.build())
             }.onFailure { Log.w(TAG, "typing", it) }
         }
@@ -267,19 +276,20 @@ object Notices {
     /** A download that ended. The app shows it itself while it's in front. */
     private fun saved(context: Context, o: JSONObject) {
         if (!allowed(context) || inFront()) return
-        val words = if (o.optBoolean("done")) "Downloaded" else "Couldn’t be downloaded"
+        val words = if (o.optBoolean("done")) Strings.downloadDownloaded(context) else Strings.downloadFailed(context)
         manager(context).notify("saved|${o.optString("id")}", 1, builder(context, Kind.DOWNLOAD, o.optString("title"), words, o.optString("open")).build())
     }
 
     fun builder(context: Context, kind: Kind, title: String, text: String, open: String): Notification.Builder {
-        val channel = NotificationChannel(kind.channel, kind.title, kind.importance).apply {
+        val ui = AppLanguage.localized(context)
+        val channel = NotificationChannel(kind.channel, kind.title(ui), kind.importance).apply {
             if (kind.silent) { setSound(null, null); enableVibration(kind == Kind.TYPING); setShowBadge(false) }
         }
         manager(context).createNotificationChannel(channel)
-        val small = context.resources.getIdentifier("ic_launcher_monochrome", "drawable", context.packageName)
+        val small = ui.resources.getIdentifier("ic_launcher_monochrome", "drawable", context.packageName)
         // It names its activity, so the link needs no filter that a web page could use.
         val opens = Intent(Intent.ACTION_VIEW, Uri.parse("jasktv://open/$open"), context, JaskActivity::class.java)
-        return Notification.Builder(context, kind.channel)
+        return Notification.Builder(ui, kind.channel)
             .setSmallIcon(if (small != 0) small else android.R.drawable.ic_media_play)
             .setContentTitle(title).setContentText(text).setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(context, 0, opens, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))

@@ -110,10 +110,10 @@ class DownloadService : Service() {
             val percent = if (o.isNull("percent")) -1 else o.optInt("percent", -1)
             val more = o.optInt("more")
             val words = listOfNotNull(
-                if (o.optBoolean("waits")) "Waiting" else if (percent >= 0) "$percent%" else "Downloading",
-                if (more > 0) "$more more after it" else null,
+                if (o.optBoolean("waits")) Strings.downloadWaiting(context) else if (percent >= 0) Strings.downloadProgress(context, percent.toString()) else Strings.downloadDownloading(context),
+                if (more > 0) Strings.downloadMoreAfter(context, more) else null,
             ).joinToString(", ")
-            return Notices.builder(context, Notices.Kind.DOWNLOAD, o.optString("title").ifEmpty { "Downloads" }, words, "library")
+            return Notices.builder(context, Notices.Kind.DOWNLOAD, o.optString("title").ifEmpty { Strings.notificationDownloads(context) }, words, "library")
                 .setAutoCancel(false).setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false).setCategory(Notification.CATEGORY_PROGRESS)
                 .setProgress(if (o.optBoolean("waits")) 0 else 100, maxOf(percent, 0), percent < 0 && !o.optBoolean("waits"))
                 .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }

@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="android_action_back_10_seconds" formatted="false">Retroceder 10 s</string>
+    <string name="android_action_forward_10_seconds" formatted="false">Avanzar 10 s</string>
+    <string name="android_action_next_episode" formatted="false">Próximo episodio</string>
+    <string name="android_action_pause" formatted="false">Pausar</string>
+    <string name="android_action_play" formatted="false">Reproducir</string>
+    <string name="android_action_stop" formatted="false">Detener</string>
+    <string name="android_cast_paused_on" formatted="false">En pausa en {{tv}}</string>
+    <string name="android_cast_playing_on" formatted="false">Reproduciendo en {{tv}}</string>
+    <string name="android_download_downloaded" formatted="false">Descargado</string>
+    <string name="android_download_downloading" formatted="false">Descargando</string>
+    <string name="android_download_failed" formatted="false">No se pudo descargar</string>
+    <plurals name="android_download_more_after">
+        <item quantity="one">{{count}} más después</item>
+        <item quantity="other">{{count}} más después</item>
+    </plurals>
+    <string name="android_download_progress" formatted="false">{{percent}} %</string>
+    <string name="android_download_waiting" formatted="false">En espera</string>
+    <string name="android_exo_behind_live" formatted="false">Fuera de la ventana en directo</string>
+    <string name="android_exo_channels" formatted="false">{{count}} can.</string>
+    <string name="android_exo_could_not_reach" formatted="false">No se pudo conectar con la señal</string>
+    <string name="android_exo_failed" formatted="false">Error de reproducción ({{code}})</string>
+    <string name="android_exo_http_failed" formatted="false">Error de reproducción (HTTP {{code}})</string>
+    <string name="android_exo_malformed" formatted="false">Esta señal está mal formada</string>
+    <string name="android_exo_mono" formatted="false">Mono</string>
+    <string name="android_exo_no_decoder" formatted="false">No hay decodificador para esta señal en este dispositivo</string>
+    <string name="android_exo_no_video" formatted="false">El servidor no envió una señal de vídeo</string>
+    <string name="android_exo_not_found_404" formatted="false">No se encontró esta señal (404)</string>
+    <string name="android_exo_refused_403" formatted="false">El proveedor rechazó esta señal (403)</string>
+    <string name="android_exo_refused_405" formatted="false">El proveedor rechazó esta señal (405)</string>
+    <string name="android_exo_sign_in_required" formatted="false">Inicio de sesión necesario (401)</string>
+    <string name="android_exo_stereo" formatted="false">Estéreo</string>
+    <string name="android_exo_timed_out" formatted="false">Se agotó el tiempo de espera de la señal</string>
+    <string name="android_exo_track" formatted="false">Pista {{index}}</string>
+    <string name="android_exo_unavailable" formatted="false">ExoPlayer no está disponible en este dispositivo</string>
+    <string name="android_exo_unsupported_format" formatted="false">Este formato de señal no es compatible con este dispositivo</string>
+    <string name="android_lang_arabic" formatted="false">Árabe</string>
+    <string name="android_lang_chinese" formatted="false">Chino</string>
+    <string name="android_lang_dutch" formatted="false">Neerlandés</string>
+    <string name="android_lang_english" formatted="false">Inglés</string>
+    <string name="android_lang_french" formatted="false">Francés</string>
+    <string name="android_lang_german" formatted="false">Alemán</string>
+    <string name="android_lang_hindi" formatted="false">Hindi</string>
+    <string name="android_lang_italian" formatted="false">Italiano</string>
+    <string name="android_lang_japanese" formatted="false">Japonés</string>
+    <string name="android_lang_korean" formatted="false">Coreano</string>
+    <string name="android_lang_polish" formatted="false">Polaco</string>
+    <string name="android_lang_portuguese" formatted="false">Portugués</string>
+    <string name="android_lang_russian" formatted="false">Ruso</string>
+    <string name="android_lang_spanish" formatted="false">Español</string>
+    <string name="android_lang_swedish" formatted="false">Sueco</string>
+    <string name="android_lang_unknown" formatted="false">Desconocido</string>
+    <string name="android_notice_closed" formatted="false">zedTV se cerró. Toca para escribir en la app</string>
+    <string name="android_notice_could_not_reach" formatted="false">No se pudo contactar con {{tv}}</string>
+    <plurals name="android_notice_new_episodes">
+        <item quantity="one">{{count}} episodio nuevo</item>
+        <item quantity="other">{{count}} episodios nuevos</item>
+    </plurals>
+    <string name="android_notice_no_longer_waits" formatted="false">{{tv}} ya no espera texto</string>
+    <string name="android_notice_sent_to" formatted="false">Enviado a {{tv}}</string>
+    <string name="android_notice_started_at" formatted="false">Empezó a las {{time}}</string>
+    <string name="android_notice_text" formatted="false">Texto</string>
+    <string name="android_notice_the_tv" formatted="false">la TV</string>
+    <string name="android_notice_type" formatted="false">Escribir</string>
+    <string name="android_notice_type_for" formatted="false">Escribir para {{tv}}</string>
+    <string name="android_notice_your_tv" formatted="false">tu TV</string>
+    <string name="android_notification_casting_channel" formatted="false">Emitiendo</string>
+    <string name="android_notification_downloads" formatted="false">Descargas</string>
+    <string name="android_notification_episodes" formatted="false">Nuevos episodios</string>
+    <string name="android_notification_games" formatted="false">Partidos</string>
+    <string name="android_notification_playing_channel" formatted="false">Reproduciendo</string>
+    <string name="android_notification_programmes" formatted="false">Programas</string>
+    <string name="android_notification_recordings" formatted="false">Grabaciones</string>
+    <string name="android_notification_typing" formatted="false">Escribir para una TV</string>
+    <string name="android_record_recording" formatted="false">Grabación</string>
+    <string name="android_record_recording_now" formatted="false">Grabando ahora</string>
+    <string name="android_shortcut_live_tv" formatted="false">TV en directo</string>
+    <string name="android_shortcut_nothing_watched" formatted="false">No se está viendo nada</string>
+    <string name="android_shortcut_remote" formatted="false">Mando</string>
+    <string name="android_shortcut_search" formatted="false">Buscar</string>
+    <string name="android_storage_internal" formatted="false">Almacenamiento interno</string>
+    <string name="android_storage_sd_card" formatted="false">Tarjeta SD</string>
+    <string name="android_update_allow_unknown" formatted="false">Permite que zedTV instale apps y vuelve a intentarlo.</string>
+    <string name="android_update_allow_unknown_settings" formatted="false">En los ajustes del dispositivo, permite que zedTV instale apps desconocidas y vuelve a intentarlo.</string>
+    <string name="android_update_android_didnt_ask" formatted="false">Android no preguntó por ello. Inténtalo de nuevo.</string>
+    <string name="android_update_android_didnt_install" formatted="false">Android no lo instaló.</string>
+    <string name="android_update_android_didnt_take" formatted="false">Android no lo aceptó.</string>
+    <string name="android_update_conflict" formatted="false">Este zedTV no está firmado con la misma clave, así que no se puede actualizar. Quítalo e instálalo desde la web.</string>
+    <string name="android_update_no_room" formatted="false">No hay espacio suficiente.</string>
+</resources>

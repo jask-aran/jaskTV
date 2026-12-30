@@ -24,7 +24,7 @@ object Updates {
                     // The switch for it, once. Some TVs have no page for one app.
                     val page = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     val opened = runCatching { context.startActivity(page) }.isSuccess
-                    updateSaid(if (opened) "Allow zedTV to install apps, then try again." else "In the device’s settings, allow zedTV to install unknown apps, then try again.")
+                    updateSaid(if (opened) Strings.updateAllowUnknown(context) else Strings.updateAllowUnknownSettings(context))
                     return@thread
                 }
                 val file = File(path)
@@ -36,7 +36,7 @@ object Updates {
                     val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
                     session.commit(PendingIntent.getBroadcast(context, id, Intent(context, UpdateReceiver::class.java), flags).intentSender)
                 }
-            }.onFailure { Log.w("jaskTV", "the update wasn't handed over", it); updateSaid("Android didn’t take it.") }
+            }.onFailure { Log.w("jaskTV", "the update wasn't handed over", it); updateSaid(Strings.updateAndroidDidntTake(context)) }
         }
     }
 }
@@ -46,7 +46,7 @@ class UpdateReceiver : BroadcastReceiver() {
         when (val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 @Suppress("DEPRECATION") val ask = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
-                runCatching { context.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.onFailure { runCatching { updateSaid("Android didn’t ask about it. Try again.") } }
+                runCatching { context.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.onFailure { runCatching { updateSaid(Strings.updateAndroidDidntAsk(context)) } }
             }
             PackageInstaller.STATUS_SUCCESS -> Unit
             // The app may have been closed meanwhile, and its library with it.
@@ -54,9 +54,9 @@ class UpdateReceiver : BroadcastReceiver() {
                 Log.w("jaskTV", "the update wasn't installed: $status ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
                 runCatching { updateSaid(when (status) {
                     PackageInstaller.STATUS_FAILURE_ABORTED -> ""
-                    PackageInstaller.STATUS_FAILURE_STORAGE -> "There isn’t enough room for it."
-                    PackageInstaller.STATUS_FAILURE_CONFLICT -> "This zedTV wasn’t signed with the same key, so it can’t be updated. Remove it and install it from the website."
-                    else -> "Android didn’t install it."
+                    PackageInstaller.STATUS_FAILURE_STORAGE -> Strings.updateNoRoom(context)
+                    PackageInstaller.STATUS_FAILURE_CONFLICT -> Strings.updateConflict(context)
+                    else -> Strings.updateAndroidDidntInstall(context)
                 }) }
             }
         }

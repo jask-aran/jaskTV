@@ -122,10 +122,10 @@ class PlayerService : Service() {
             val state = asState(now)
             // Android 13 and later draw the buttons from here rather than from the notification.
             if (now.seeks) {
-                state.addCustomAction(BACK.toString(), "Back 10 seconds", drawable(this, "ic_player_back"))
-                state.addCustomAction(FORWARD.toString(), "Forward 10 seconds", drawable(this, "ic_player_forward"))
+                state.addCustomAction(BACK.toString(), Strings.actionBack10Seconds(this), drawable(this, "ic_player_back"))
+                state.addCustomAction(FORWARD.toString(), Strings.actionForward10Seconds(this), drawable(this, "ic_player_forward"))
             }
-            state.addCustomAction(STOP.toString(), "Stop", drawable(this, "ic_player_stop"))
+            state.addCustomAction(STOP.toString(), Strings.actionStop(this), drawable(this, "ic_player_stop"))
             s.setPlaybackState(state.build())
         }.onFailure { Log.w(TAG, "the media controls weren't told", it) }
     }
@@ -141,11 +141,11 @@ class PlayerService : Service() {
 
     private fun notification(): Notification {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Playing", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, Strings.notificationPlayingChannel(this), NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
         val now = now ?: Now()
         val buttons = buttons(this, now, stop = true)
         val small = resources.getIdentifier("ic_launcher_monochrome", "drawable", packageName)
-        return Notification.Builder(this, CHANNEL)
+        return Notification.Builder(AppLanguage.localized(this), CHANNEL)
             .setSmallIcon(if (small != 0) small else android.R.drawable.ic_media_play)
             .setLargeIcon(picture)
             .setContentTitle(now.title.ifEmpty { "zedTV" })
@@ -231,11 +231,11 @@ class PlayerService : Service() {
                 context, 20 + code, Intent(context, PlayerService::class.java).setAction(code.toString()), PendingIntent.FLAG_IMMUTABLE,
             ))
             return buildList {
-                if (now.seeks) add(button(BACK, "Back 10 seconds", "ic_player_back"))
-                add(if (now.going) button(TOGGLE, "Pause", "ic_player_pause") else button(TOGGLE, "Play", "ic_player_play"))
-                if (now.seeks) add(button(FORWARD, "Forward 10 seconds", "ic_player_forward"))
-                if (stop && now.next) add(button(NEXT, "Next episode", "ic_player_next"))
-                if (stop) add(button(STOP, "Stop", "ic_player_stop"))
+                if (now.seeks) add(button(BACK, Strings.actionBack10Seconds(context), "ic_player_back"))
+                add(if (now.going) button(TOGGLE, Strings.actionPause(context), "ic_player_pause") else button(TOGGLE, Strings.actionPlay(context), "ic_player_play"))
+                if (now.seeks) add(button(FORWARD, Strings.actionForward10Seconds(context), "ic_player_forward"))
+                if (stop && now.next) add(button(NEXT, Strings.actionNextEpisode(context), "ic_player_next"))
+                if (stop) add(button(STOP, Strings.actionStop(context), "ic_player_stop"))
             }
         }
 
