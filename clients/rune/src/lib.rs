@@ -1750,6 +1750,11 @@ pub struct Images {
     /// `queue_retry_delay`; binding the token makes a reissued/replaced slot miss.
     #[cfg(not(target_arch = "wasm32"))]
     decode_retry_slots: RefCell<HashMap<String, u64>>,
+    /// Set when a slot may need poll's retry/decode sweep (an image arrived or was
+    /// replaced, a retry was scheduled, or the route changed); cleared once a sweep
+    /// leaves nothing pending, so settled slots are not scanned every poll.
+    #[cfg(not(target_arch = "wasm32"))]
+    retry_scan: Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1877,20 +1882,26 @@ fn retry_sweep<'a>(
     cache: Option<&ImageCache>,
     decode_retry_slots: &mut HashMap<String, u64>,
     now: rune::time::Instant,
-) -> (Vec<(String, net::ImagePriority)>, Option<rune::time::Instant>) {
+) -> (Vec<(String, net::ImagePriority)>, Option<rune::time::Instant>, bool) {
     let mut due = Vec::new();
     let mut earliest: Option<rune::time::Instant> = None;
+    let mut again = false;
     for (url, slot) in slots {
+        #[cfg(test)]
+        RETRY_SLOTS_VISITED.with(|c| c.set(c.get() + 1));
         if slot.image.as_ref().is_some_and(|image| image.error().is_some()) {
             if let (Some(image), Some(cache)) = (slot.image.take(), cache) { cache.evict(image.id()); }
             slot.retry_at = Some(now + decode_retry_delay(slot.retries));
             decode_retry_slots.insert(url.clone(), slot.token);
         }
+        if slot.retry_at.is_some() || slot.image.as_ref().is_some_and(|image| !decoded_successfully(image)) {
+            again = true;
+        }
         let Some(at) = slot.retry_at.filter(|_| slot.image.is_none()) else { continue };
         if now >= at { due.push((url.clone(), slot.priority)); }
         else { earliest = Some(earliest.map_or(at, |e| e.min(at))); }
     }
-    (due, earliest)
+    (due, earliest, again)
 }
 
 impl Images {
@@ -1913,6 +1924,8 @@ impl Images {
             pending_candidates: RefCell::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             decode_retry_slots: RefCell::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            retry_scan: Cell::new(true),
         }
     }
 
@@ -2588,6 +2601,7 @@ impl Images {
                 if let Some(slot) = slots.get_mut(url) {
                     let decode_failure = self.decode_retry_slots.borrow().get(url) == Some(&slot.token);
                     defer_refused_retry(slot, retry_attempts, decode_failure, rune::time::Instant::now());
+                    self.retry_scan.set(true);
                     return self.slot_view(Some(handle), url, slot, owner);
                 }
             }
@@ -2615,6 +2629,7 @@ impl Images {
                     if let Some(slot) = self.slots.borrow_mut().get_mut(url) {
                         let decode_failure = self.decode_retry_slots.borrow().get(url) == Some(&slot.token);
                         defer_refused_retry(slot, retry_attempts, decode_failure, rune::time::Instant::now());
+                        self.retry_scan.set(true);
                         return self.slot_view(Some(handle), url, slot, owner);
                     }
                     return None;
@@ -2661,6 +2676,7 @@ impl Images {
                     let mut slots = s.images.slots.borrow_mut();
                     let mut loaded = None;
                     if let Some(slot) = slots.get_mut(&key).filter(|slot| slot.token == token) {
+                        s.images.retry_scan.set(true);
                         // Apply the completion however the view generation has moved since
                         // the ask: the token guards only against a dropped-and-recreated
                         // slot, never against the passage of builds while still wanted.
@@ -2728,6 +2744,8 @@ impl Images {
                     self.slots.borrow_mut().remove(url);
                     self.decode_retry_slots.borrow_mut().remove(url);
                     self.visible_dirty.set(true);
+                } else {
+                    self.retry_scan.set(true);
                 }
             }
             display
@@ -2743,13 +2761,15 @@ impl Images {
     /// (`on_route_change`) and `prune` bounds how many can remain.
     #[cfg(not(target_arch = "wasm32"))]
     fn retry_due(&self, handle: &AppHandle<State>) -> Option<std::time::Duration> {
+        if !self.retry_scan.replace(false) { return None; }
         let now = rune::time::Instant::now();
         // Decode-failure sweep and due-retry scan share one pass over the slots (see `retry_sweep`).
-        let (due, mut earliest) = {
+        let (due, mut earliest, again) = {
             let mut slots = self.slots.borrow_mut();
             let mut decode_retry = self.decode_retry_slots.borrow_mut();
             retry_sweep(slots.iter_mut(), self.cache.as_ref(), &mut decode_retry, now)
         };
+        if again { self.retry_scan.set(true); }
         // A fresh deadline set while issuing retries (queue full again) may beat the scanned one.
         for (url, priority) in due {
             self.request_prio(handle, &url, priority);
@@ -2785,7 +2805,10 @@ impl Images {
         self.fallback.borrow_mut().clear();
         self.pending_candidates.borrow_mut().clear();
         #[cfg(not(target_arch = "wasm32"))]
-        self.decode_retry_slots.borrow_mut().clear();
+        {
+            self.decode_retry_slots.borrow_mut().clear();
+            self.retry_scan.set(true);
+        }
         self.slots.borrow_mut().retain(|_, slot| slot.image.is_some());
     }
 
@@ -2937,6 +2960,8 @@ fn prune_visible_pin() -> bool {
 thread_local! { static PRUNE_ENTRIES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static VISIBLE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static RETRY_SLOTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Whether the prune set is over budget or the entry cap; `min_keep` is a hard floor either way.
 fn prune_needed(bytes: u64, count: usize, budget: u64, max_entries: usize, min_keep: usize) -> bool {
@@ -12180,7 +12205,7 @@ mod tests {
         slots.insert("later".into(), slot(None, Some(now + std::time::Duration::from_secs(30)), 33));
         let visited = std::cell::Cell::new(0usize);
         let mut decode_retry = HashMap::new();
-        let (due, earliest) = retry_sweep(
+        let (due, earliest, again) = retry_sweep(
             slots.iter_mut().inspect(|_| visited.set(visited.get() + 1)),
             Some(&cache), &mut decode_retry, now,
         );
@@ -12190,6 +12215,44 @@ mod tests {
         assert!(slots["bad"].image.is_none());
         assert_eq!(slots["bad"].retry_at, Some(now + decode_retry_delay(1)));
         assert_eq!(earliest, slots["bad"].retry_at, "the earlier of the decode retry and the later deadline");
+        assert!(again, "a retry is pending after the sweep");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retry_due_skips_the_slot_scan_until_a_slot_changes() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut images = Images::blank();
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let ok = cache.rgba(1, 1, vec![1u8; 4]);
+        ok.wait().unwrap();
+        images.cache = Some(cache);
+        images.slots.borrow_mut().insert("ok".into(), ImageSlot {
+            image: Some(ok), prev: None, used: 0, generation: 0, epoch: 0,
+            retry_at: None, retries: 0, priority: net::ImagePriority::Visible, token: 1,
+        });
+        RETRY_SLOTS_VISITED.with(|c| c.set(0));
+        assert!(images.retry_due(&app.handle()).is_none());
+        assert_eq!(RETRY_SLOTS_VISITED.with(|c| c.get()), 1, "the first poll checks the settled slot once");
+        RETRY_SLOTS_VISITED.with(|c| c.set(0));
+        assert!(images.retry_due(&app.handle()).is_none());
+        assert_eq!(RETRY_SLOTS_VISITED.with(|c| c.get()), 0, "a healthy slot is not rescanned every poll");
+        // A retry scheduled by the request path (cache gone, retry due) arms the scan
+        // again, and its deadline still reaches poll.
+        let now = rune::time::Instant::now();
+        images.cache = None;
+        images.slots.borrow_mut().insert("due".into(), ImageSlot {
+            image: None, prev: None, used: 0, generation: 0, epoch: 0,
+            retry_at: Some(now - std::time::Duration::from_millis(1)), retries: 0,
+            priority: net::ImagePriority::Visible, token: 2,
+        });
+        assert!(images.request_prio(&app.handle(), "due", net::ImagePriority::Visible).is_none());
+        RETRY_SLOTS_VISITED.with(|c| c.set(0));
+        assert!(images.retry_due(&app.handle()).is_some(), "the deferred retry keeps its wake");
+        assert_eq!(RETRY_SLOTS_VISITED.with(|c| c.get()), 2, "both slots are scanned after a retry was scheduled");
+        RETRY_SLOTS_VISITED.with(|c| c.set(0));
+        assert!(images.retry_due(&app.handle()).is_some(), "and the pending deadline is still found next poll");
+        assert_eq!(RETRY_SLOTS_VISITED.with(|c| c.get()), 2);
     }
 
     #[test]
