@@ -191,6 +191,20 @@ struct SourcesSheet {
 }
 
 /// Windows plays directly with FFmpeg. Server streams report time relative to their start offset.
+/// Core's figures for the torrent that is playing (`/api/torrent/stats`), asked while Stream info is open.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct TorrentStats {
+    pub found: bool,
+    pub name: Option<String>,
+    pub peers: Option<u64>,
+    pub known: Option<u64>,
+    pub speed: Option<f64>,
+    pub size: Option<u64>,
+    pub have: Option<u64>,
+    pub ahead: Option<u64>,
+}
+
 /// The stats panel's measurements, sampled once a second while playing.
 #[derive(Default)]
 pub struct StreamStats {
@@ -209,6 +223,10 @@ pub struct StreamStats {
     pub bitrate: f32,
     pub download: f32,
     pub recent_drops: u64,
+    /// The torrent's own figures, while Stream info is open for one.
+    pub torrent: Option<TorrentStats>,
+    pub torrent_at: f64,
+    pub torrent_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7745,9 +7763,9 @@ haptics::answered(&r);
 }
 
 /// One stream sample: bitrate as bits read per second of video read (right even while the read-ahead is full and
-/// reading pauses), download as bits per wall second, drops over the last 10 s.
+/// reading pauses), download as bits per wall second, drops over the last 10 s. A torrent's figures win when known.
 #[cfg(engine)]
-fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
+fn sample(st: &mut StreamStats, r: backend::Reading, now: f64, duration: f64) {
     st.at = now;
     st.last = r;
     // Download rate over a minute of wall samples: bursty loaders (ExoPlayer's deep buffer
@@ -7766,6 +7784,16 @@ fn sample(st: &mut StreamStats, r: backend::Reading, now: f64) {
     }
     if let (Some(&(w0, b0)), Some(&(w1, b1))) = (st.wall.front(), st.wall.back()) {
         st.download = if w1 > w0 { ((b1 - b0).max(0) as f64 * 8.0 / (w1 - w0)) as f32 } else { 0.0 };
+    }
+    if let Some(t) = &st.torrent {
+        if let Some(speed) = t.speed { st.download = (speed.max(0.0) * 8.0) as f32; }
+        if let (Some(size), true) = (t.size, duration.is_finite() && duration > 0.0) {
+            let expected = (size as f64 * 8.0 / duration) as f32;
+            // The first seconds' read rate is a burst, not the film's: its size over its length is the bitrate.
+            if expected.is_finite() && expected > 0.0 && (!st.bitrate.is_finite() || st.bitrate <= 0.0 || st.bitrate < expected * 0.25 || st.bitrate > expected * 4.0) {
+                st.bitrate = expected;
+            }
+        }
     }
     if st.bitrate > 0.0 {
         st.history.push_back(st.bitrate); st.down_hist.push_back(st.download);
@@ -8633,7 +8661,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if p.told_filled.unwrap_or(p.fill) != filled { p.told_filled = Some(filled); if let Some(v) = &p.video { v.set_fill(filled); } }
         if now - p.stream.at >= 1.0 {
             if net::embedded() && p.video.is_some() { jasktv_core::note_playback(); }
-            if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now); }
+            if let Some(r) = p.video.as_ref().and_then(|v| v.reading()) { sample(&mut p.stream, r, now, p.duration); }
             if p.stats_open_active() { changed_stats = true; }
             // Ten seconds in, its size and rate are known: kept, for the list of streams.
             // One that only drew its first picture hasn't played.
@@ -8656,6 +8684,30 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     (p.kept_at, p.stops) = (now, 0);
                 }
             }
+        }
+    }
+    #[cfg(engine)]
+    {
+        let ask = s.play.as_ref().filter(|p| {
+            p.stats_open_active() && p.item.media_key.starts_with("tor|") && !p.stream.torrent_pending && now - p.stream.torrent_at >= 1.0
+        }).map(|p| p.item.media_key.clone());
+        if let Some(key) = ask {
+            if let Some(p) = s.play.as_mut() { p.stream.torrent_at = now; p.stream.torrent_pending = true; }
+            let handle = s.handle.clone();
+            let asked = key.clone();
+            let path = format!("/api/torrent/stats?k={}", enc(&key));
+            net::get(&handle, &path, move |s: &mut State, r: Result<TorrentStats, String>, _| {
+                let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == asked) else { return; };
+                p.stream.torrent_pending = false;
+                match r {
+                    Ok(t) if t.found => {
+                        if let Some(speed) = t.speed { p.stream.download = (speed.max(0.0) * 8.0) as f32; }
+                        p.stream.torrent = Some(t);
+                    }
+                    Ok(_) => p.stream.torrent = None,
+                    Err(_) => {}
+                }
+            });
         }
     }
     s.drop_stray_streams();

@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a torrent has to say what's in it, and to bring the next piece.
@@ -43,16 +43,30 @@ pub struct Options {
 pub struct File { pub index: usize, pub path: String, pub len: u64 }
 
 #[derive(Default, Clone, Debug)]
-pub struct Stats { pub peers: usize, pub known: usize, pub fetched: u64, pub given: u64, pub speed: f64 }
+pub struct Stats {
+    pub peers: usize, pub known: usize, pub fetched: u64, pub given: u64, pub speed: f64,
+    /// Of the file asked about: its size, what is here, and how far ahead of the reader it reaches without a gap.
+    pub size: Option<u64>, pub have: Option<u64>, pub ahead: Option<u64>,
+}
+
+impl Stats {
+    /// What a torrent running here is doing, by its hash as hex, and one of its files when asked.
+    pub fn live(hash: &str, file: Option<usize>) -> Option<Stats> { live_stats(hash, file) }
+}
 
 /// Is a piece here: no, it was when we last looked, or yes, checked.
 #[derive(Clone, Copy, PartialEq)]
 enum Here { No, Before, Yes }
 
-struct Now { store: Option<Arc<Store>>, here: Vec<Here>, stats: Stats }
+struct Now { store: Option<Arc<Store>>, here: Vec<Here>, stats: Stats, reads: HashMap<usize, u64> }
 
 /// What a torrent's players and the engine's thread share.
 struct Live { hash: Hash, now: Mutex<Now>, came: Condvar }
+
+/// The live torrents of this process, by hash, so core can ask how one is doing without holding a player.
+static LIVES: OnceLock<Mutex<HashMap<Hash, Weak<Live>>>> = OnceLock::new();
+
+fn lives() -> &'static Mutex<HashMap<Hash, Weak<Live>>> { LIVES.get_or_init(Default::default) }
 
 enum Order {
     Open { live: Arc<Live>, trackers: Vec<String>, peers: Vec<SocketAddr> },
@@ -125,9 +139,14 @@ impl Engine {
                 else if let Some(m) = &meta { let _ = store::save_info(&dir, &m.info, &trackers); }
                 let store = meta.map(|m| Arc::new(Store::new(&dir, Arc::new(m))));
                 let here = store.as_ref().map(|s| (0..s.meta.hashes.len()).map(|i| if have.get(i) == Some(&true) { Here::Before } else { Here::No }).collect()).unwrap_or_default();
-                Arc::new(Live { hash, now: Mutex::new(Now { store, here, stats: Stats::default() }), came: Condvar::new() })
+                Arc::new(Live { hash, now: Mutex::new(Now { store, here, stats: Stats::default(), reads: HashMap::new() }), came: Condvar::new() })
             }).clone()
         };
+        {
+            let mut all = lives().lock().unwrap();
+            all.retain(|_, w| w.strong_count() > 0);
+            all.insert(hash, Arc::downgrade(&live));
+        }
         line.send(Order::Open { live: live.clone(), trackers, peers });
         Ok(Torrent { engine: self.clone(), live })
     }
@@ -179,18 +198,67 @@ impl Torrent {
         let f = store.meta.files.get(index).filter(|f| !f.filler).ok_or("it has no such file")?;
         let (start, len) = (f.offset, f.len);
         let id = self.engine.0.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut r = Reader { line: self.engine.line()?, live: self.live.clone(), store, start, len, at: from.min(len), id, piece: None };
+        let mut r = Reader { line: self.engine.line()?, live: self.live.clone(), store, start, len, at: from.min(len), id, file: index, piece: None };
         r.tell();
         Ok(r)
     }
 }
 
+/// What a torrent running here is doing, by its hash as hex, and one of its files when asked.
+fn live_stats(hash: &str, file: Option<usize>) -> Option<Stats> {
+    if hash.len() != 40 || !hash.is_ascii() { return None; }
+    let mut h = [0u8; 20];
+    for (i, b) in h.iter_mut().enumerate() { *b = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).ok()?; }
+    let live = lives().lock().unwrap().get(&h)?.upgrade()?;
+    let now = live.now.lock().unwrap();
+    let mut out = now.stats.clone();
+    let (store, index) = match (&now.store, file) {
+        (Some(store), Some(index)) => (store, index),
+        _ => return Some(out),
+    };
+    let meta = &store.meta;
+    let Some(f) = meta.files.get(index) else { return Some(out) };
+    let piece_len = u64::from(meta.piece_len);
+    let piece_here = |p: u64| usize::try_from(p).ok().and_then(|i| now.here.get(i)).is_some_and(|h| *h != Here::No);
+    let (offset, len) = (f.offset, f.len);
+    let first = offset / piece_len;
+    let last = if len == 0 { first } else { (offset + len - 1) / piece_len };
+    let mut have = 0u64;
+    for p in first..=last {
+        if piece_here(p) {
+            let start = offset.max(p.saturating_mul(piece_len));
+            let end = (offset + len).min((p + 1).saturating_mul(piece_len));
+            have += end.saturating_sub(start);
+        }
+    }
+    let at = now.reads.get(&index).copied().unwrap_or(0).min(len);
+    let mut ahead = 0u64;
+    if at < len {
+        let abs = offset + at;
+        let p = abs / piece_len;
+        if piece_here(p) {
+            let mut end = (p + 1).saturating_mul(piece_len).min(offset + len);
+            while end < offset + len {
+                let next = end / piece_len;
+                if !piece_here(next) { break; }
+                end = (next + 1).saturating_mul(piece_len).min(offset + len);
+            }
+            ahead = end.saturating_sub(abs);
+        }
+    }
+    out.size = Some(len);
+    out.have = Some(have);
+    out.ahead = Some(ahead);
+    Some(out)
+}
+
 /// A file as a player reads it: it waits for each part to be there.
-pub struct Reader { line: Line, live: Arc<Live>, store: Arc<Store>, start: u64, len: u64, at: u64, id: u64, piece: Option<u32> }
+pub struct Reader { line: Line, live: Arc<Live>, store: Arc<Store>, start: u64, len: u64, at: u64, id: u64, file: usize, piece: Option<u32> }
 
 impl Reader {
     /// Says where the player is.
     fn tell(&mut self) -> u32 {
+        self.live.now.lock().unwrap().reads.insert(self.file, self.at);
         let size = u64::from(self.store.meta.piece_len);
         let piece = ((self.start + self.at) / size) as u32;
         if self.piece != Some(piece) && self.at < self.len {
@@ -230,6 +298,7 @@ impl Read for Reader {
         let n = (size - at % size).min(self.len - self.at).min(buf.len() as u64) as usize;
         self.store.read(at, &mut buf[..n])?;
         self.at += n as u64;
+        self.live.now.lock().unwrap().reads.insert(self.file, self.at);
         Ok(n)
     }
 }
@@ -719,4 +788,35 @@ fn write(p: &mut Peer) -> bool {
     p.out.clear();
     p.out_at = 0;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_torrent_reports_what_is_here_and_how_far_ahead_without_a_gap() {
+        let dir = std::env::temp_dir().join(format!("jasktv-torrent-stats-{}-{}", std::process::id(), random::<4>().iter().map(|b| *b as u32).sum::<u32>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut info = b"d6:lengthi40000e4:name4:file12:piece lengthi16384e6:pieces60:".to_vec();
+        info.extend(std::iter::repeat_n(0u8, 60));
+        info.push(b'e');
+        let torrent = [b"d4:info".as_slice(), &info, b"e"].concat();
+        let engine = Engine::new(Options { dir: dir.clone(), keep: 0, memory: 0, dht: false });
+        let t = engine.open_torrent(&torrent).unwrap();
+        let hash = t.hash();
+        {
+            let mut now = t.live.now.lock().unwrap();
+            now.here = vec![Here::Yes, Here::Yes, Here::No];
+            now.reads.insert(0, 5_000);
+            now.stats.peers = 3;
+            now.stats.known = 12;
+        }
+        let live = Stats::live(&hash, Some(0)).unwrap();
+        assert_eq!((live.peers, live.known, live.size, live.have, live.ahead), (3, 12, Some(40_000), Some(32_768), Some(27_768)));
+        t.live.now.lock().unwrap().reads.insert(0, 33_000);
+        assert_eq!(Stats::live(&hash, Some(0)).unwrap().ahead, Some(0), "a gap stops the lead");
+        engine.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

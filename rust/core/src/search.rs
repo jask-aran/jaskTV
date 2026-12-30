@@ -192,6 +192,57 @@ impl Search {
         ranked
     }
 
+    /// What the torrent playing a key is doing: core's own engine by hash and file, else TorrServer as far as it says.
+    /// `link`, `season` and `episode` are the ones `play` chose the file with, so its cache knows the file index.
+    pub fn torrent_stats(&self, link: &str, season: u32, episode: u32, hash: &str) -> Value {
+        let index = match self.cache.get(&format!("file|{link}|{season}|{episode}")) {
+            Some(Cached::File(i)) => Some(i as usize),
+            _ => None,
+        };
+        if self.engine.is_some() {
+            return match jasktv_torrent::Stats::live(hash, index) {
+                Some(live) => json!({
+                    "found": true, "source": "engine", "name": null,
+                    "peers": live.peers, "known": live.known,
+                    "fetched": live.fetched, "given": live.given, "speed": live.speed,
+                    "size": live.size, "have": live.have, "ahead": live.ahead,
+                }),
+                None => json!({ "found": false }),
+            };
+        }
+        self.torrserver_stats(hash, index)
+    }
+
+    /// TorrServer's own figures for a torrent, as far as its /torrents says: file bytes and speed when it gives them.
+    fn torrserver_stats(&self, hash: &str, index: Option<usize>) -> Value {
+        let base = self.cfg.torrserver_url.trim_end_matches('/');
+        if base.is_empty() { return json!({ "found": false }); }
+        static HTTP: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let http = HTTP.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(1)).timeout(Duration::from_secs(2)).build());
+        let answer: Value = match http.get(&format!("{base}/torrents")).call() {
+            Ok(r) => match r.into_json::<Value>() { Ok(v) => v, Err(_) => return json!({ "found": false }) },
+            Err(_) => return json!({ "found": false }),
+        };
+        let Some(t) = answer.as_array().and_then(|all| all.iter().find(|t| t["hash"].as_str().is_some_and(|h| h.eq_ignore_ascii_case(hash)))) else {
+            return json!({ "found": false });
+        };
+        let file = index.and_then(|i| t["file_stats"].as_array()?.iter().find(|f| f["id"].as_u64() == Some(i as u64)));
+        let size = file.and_then(|f| f["length"].as_u64()).or_else(|| t["torrent_size"].as_u64());
+        let have = file
+            .and_then(|f| f["bytes_completed"].as_u64().or_else(|| f["downloaded"].as_u64()))
+            .or_else(|| t["loaded_size"].as_u64())
+            .or_else(|| t["stat"].as_u64());
+        let known = t["total_peers"].as_u64().or_else(|| Some(t["seeders"].as_u64()?.saturating_add(t["leechers"].as_u64()?)));
+        json!({
+            "found": true, "source": "torrserver",
+            "name": t["name"].as_str().or_else(|| t["title"].as_str()).filter(|s| !s.is_empty()),
+            "peers": t["peers"].as_u64(), "known": known,
+            "fetched": null, "given": null,
+            "speed": t["speed"].as_f64(),
+            "size": size, "have": have, "ahead": null,
+        })
+    }
+
     /// Whether Prowlarr is set up at all (so a client can say "no torrent search" rather than "nothing found").
     pub fn can_search(&self) -> bool {
         !self.prowlarr_url().is_empty() && !self.prowlarr_key().is_empty()

@@ -41,6 +41,8 @@ use crate::model::*;
 use crate::net;
 use crate::PlayerMenu;
 use crate::{Dest, PersonalCollection, Play, State};
+#[cfg(engine)]
+use crate::TorrentStats;
 pub(crate) use downloads::{download_frac, download_status_text};
 
 /// Compose-style TV focus ring geometry at native scale (960x540pt, density 2): controls get a
@@ -11087,6 +11089,166 @@ mod stats_phone_tests {
     }
 }
 
+#[cfg(all(test, engine))]
+mod torrent_stats_tests {
+    use super::{stats_fact_value_lines, stats_span, stats_view, torrent_bitrate, STATS_FACT_MAX_LINES};
+    use crate::backend::{Place, Reading};
+    use crate::{StreamStats, TorrentStats};
+
+    fn sample() -> (StreamStats, TorrentStats) {
+        let t = TorrentStats { found: true, name: Some("Film.2020.1080p.mkv".into()), peers: Some(3), known: Some(12), speed: Some(1_000_000.0),
+            size: Some(4_000_000_000), have: Some(1_000_000_000), ahead: Some(50_000_000) };
+        let mut st = StreamStats::default();
+        st.bitrate = 0.4e6;
+        st.download = 8e6;
+        st.last = Reading { place: Place::Internet, cache_size: 2_000_000_000, ram_bytes: Some(12_000_000), ram_limit: 448 << 20, read_to: 100.0, ahead: 30.0, ..Default::default() };
+        st.torrent = Some(t.clone());
+        (st, t)
+    }
+
+    #[test]
+    fn a_torrents_stream_info_rows_are_the_same_on_pc_phone_and_tv() {
+        let (st, _) = sample();
+        let duration = 10_473.0;
+        let expected_bitrate = 4_000_000_000f64 * 8.0 / duration;
+        let expected_ahead = stats_span(50_000_000f64 * 8.0 / expected_bitrate);
+        let want = vec![
+            ("Video".to_string(), "HEVC".to_string()),
+            ("Playing from".to_string(), "Torrent".to_string()),
+            ("Release".to_string(), "Film.2020.1080p.mkv".to_string()),
+            ("Peers".to_string(), "3 of 12".to_string()),
+            ("File here".to_string(), "1.00 of 4.00 GB · 25%".to_string()),
+            ("Ahead of place".to_string(), expected_ahead),
+        ];
+        for (name, overlay) in [("PC", false), ("phone", false), ("TV", false)] {
+            let view = stats_view(vec![("Video", "HEVC".to_string())], &st, duration, 10.0, false, true, 1.0, overlay);
+            assert_eq!(view.rows, want, "{name}");
+            assert_eq!((view.health, view.show_disk, view.down_label, view.torrent), ("Smooth", false, "Download", true), "{name}");
+            assert!((view.bitrate as f64 - expected_bitrate).abs() < 1000.0, "{name}: the measured start rate gives way to size over length");
+            assert!(!view.rows.iter().any(|(k, _)| k.contains("RAM") || k.contains("Disk")), "{name}: rows that mean nothing for a torrent are left out");
+            for (_, value) in &view.rows {
+                assert!(stats_fact_value_lines(value, 127.0) <= STATS_FACT_MAX_LINES, "{name}: {value:?} fits the narrowest phone cell");
+            }
+        }
+        // A measured bitrate that agrees with the file is kept.
+        assert_eq!(torrent_bitrate(3.0e6, Some(&sample().1), duration), 3.0e6);
+    }
+
+    #[test]
+    fn a_torrent_with_nothing_arriving_is_waiting_for_peers_not_smooth() {
+        let (mut st, _) = sample();
+        st.torrent.as_mut().unwrap().speed = Some(0.0);
+        st.torrent.as_mut().unwrap().ahead = Some(0);
+        let view = stats_view(Vec::new(), &st, 10_473.0, 50.0, false, true, 1.0, false);
+        assert_eq!((view.health, view.color), ("Waiting for peers", 0xFFB74D), "the player's own buffer may look full while the torrent has run dry");
+        // Nothing missing: a finished file isn't waiting for anyone.
+        st.torrent.as_mut().unwrap().have = Some(4_000_000_000);
+        assert_eq!(stats_view(Vec::new(), &st, 10_473.0, 50.0, false, true, 1.0, false).health, "Smooth");
+    }
+}
+
+/// A span of seconds as minutes:seconds, or seconds under a minute.
+#[cfg(engine)]
+fn stats_span(s: f64) -> String {
+    if s >= 60.0 {
+        format!("{}:{:02}", (s / 60.0) as i64, (s % 60.0) as i64)
+    } else {
+        format!("{s:.0} s")
+    }
+}
+
+/// The bitrate a torrent's stats panel shows: the measured one unless it is nonsense at the start, then size over length.
+#[cfg(engine)]
+fn torrent_bitrate(measured: f32, torrent: Option<&TorrentStats>, duration: f64) -> f32 {
+    if let (Some(t), true) = (torrent, duration.is_finite() && duration > 0.0) {
+        if let Some(size) = t.size {
+            let expected = (size as f64 * 8.0 / duration) as f32;
+            if expected.is_finite() && expected > 0.0 && (!measured.is_finite() || measured <= 0.0 || measured < expected * 0.25 || measured > expected * 4.0) {
+                return expected;
+            }
+        }
+    }
+    measured
+}
+
+/// What a torrent's Stream info says beyond the player's own facts: release, peers, how much is here, how far ahead.
+#[cfg(engine)]
+fn torrent_rows(t: &TorrentStats, bitrate: f32) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(name) = t.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        rows.push(("Release", name.to_string()));
+    }
+    match (t.peers, t.known) {
+        (Some(peers), Some(known)) => rows.push(("Peers", format!("{peers} of {known}"))),
+        (Some(peers), None) => rows.push(("Peers", peers.to_string())),
+        _ => {}
+    }
+    if let (Some(size), Some(have)) = (t.size, t.have) {
+        let pct = if size > 0 { (have as f64 / size as f64 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+        rows.push(("File here", format!("{:.2} of {:.2} GB · {:.0}%", have as f64 / 1e9, size as f64 / 1e9, pct)));
+    }
+    if let Some(ahead) = t.ahead {
+        let seconds = if ahead == 0 { 0.0 } else if bitrate > 0.0 { ahead as f64 * 8.0 / bitrate as f64 } else { f64::NAN };
+        rows.push(("Ahead of place", if seconds.is_finite() { stats_span(seconds) } else { format!("{:.2} GB", ahead as f64 / 1e9) }));
+    }
+    rows
+}
+
+/// The Stream info's health and fact rows, the same on PC, phone and TV; only the layout around them differs.
+#[cfg(engine)]
+struct StatsView {
+    health: &'static str,
+    color: u32,
+    bitrate: f32,
+    rows: Vec<(&'static str, String)>,
+    show_disk: bool,
+    down_label: &'static str,
+    torrent: bool,
+}
+
+#[cfg(engine)]
+fn stats_view(facts: Vec<(&'static str, String)>, st: &StreamStats, duration: f64, ahead: f64, loading: bool, torrent_key: bool, rate: f64, overlay: bool) -> StatsView {
+    let torrent = st.torrent.as_ref().filter(|t| t.found);
+    let torrent_playing = torrent_key || torrent.is_some();
+    let bitrate = torrent_bitrate(st.bitrate, torrent, duration);
+    let remaining = torrent.and_then(|t| t.size.zip(t.have)).is_some_and(|(size, have)| have < size);
+    let torrent_ahead = torrent.and_then(|t| t.ahead.map(|a| if a == 0 { 0.0 } else if bitrate > 0.0 { a as f64 * 8.0 / bitrate as f64 } else { f64::INFINITY }));
+    let waiting = remaining && torrent.and_then(|t| t.speed).is_some_and(|s| s < 1000.0) && torrent_ahead.is_some_and(|s| s < 15.0);
+    let (health, color) = if loading {
+        ("Buffering", 0xFFB74D)
+    } else if st.recent_drops > 5 {
+        ("Dropping frames", 0xFFB74D)
+    } else if waiting {
+        ("Waiting for peers", 0xFFB74D)
+    } else if (st.last.read_to > 0.0 && ahead < 2.0) || (remaining && torrent_ahead.is_some_and(|s| s < 2.0)) {
+        ("Low buffer", 0xFFB74D)
+    } else {
+        ("Smooth", 0x66BB6A)
+    };
+    let mut rows = facts;
+    if torrent_playing {
+        rows.push(("Playing from", "Torrent".into()));
+        if let Some(t) = torrent { rows.extend(torrent_rows(t, bitrate)); }
+    } else {
+        rows.push(("Playing from", st.last.place.label().to_string()));
+    }
+    if st.last.shown > 0 {
+        rows.push(("Dropped frames", format!("{} of {}", st.last.dropped, st.last.shown + st.last.dropped)));
+    }
+    if rate != 1.0 {
+        rows.push(("Speed", format!("{rate}×")));
+    }
+    StatsView {
+        health,
+        color,
+        bitrate,
+        rows,
+        show_disk: !torrent_playing && !overlay && st.last.cache_size > 0,
+        down_label: if torrent_playing || st.last.network_bytes.is_some() { "Download" } else { "Read rate" },
+        torrent: torrent_playing,
+    }
+}
+
 /// Stream info, laid out as the Android player's: a header with how healthily it plays, the stream's own bitrate
 /// with its last minute drawn, then what is playing.
 #[cfg(engine)]
@@ -11110,15 +11272,8 @@ fn stats_panel(
     let phone_facts_cols = phone_layout.as_ref().map_or(1, |l| l.facts_cols);
     let phone_wide = phone_layout.as_ref().is_some_and(|l| l.wide);
     let ahead = (st.last.read_to + st.last.ahead - t).max(0.0);
-    let (health, color) = if p.loading() {
-        ("Buffering", c(0xFFB74D))
-    } else if st.recent_drops > 5 {
-        ("Dropping frames", c(0xFFB74D))
-    } else if st.last.read_to > 0.0 && ahead < 2.0 {
-        ("Low buffer", c(0xFFB74D))
-    } else {
-        ("Smooth", c(0x66BB6A))
-    };
+    let view = stats_view(v.facts(st.last.fps), st, p.duration, ahead, p.loading(), p.item.media_key.starts_with("tor|"), v.speed(), v.overlay());
+    let (health, color) = (view.health, c(view.color));
     let mbps = |b: f32| format!("{:.1}", b / 1e6);
     let mut close_stats = player_circle(&icons::CLOSE, "Close stream info", if on_tv() { tv_metrics::STATS_CLOSE } else if phone { 26.0 } else { 30.0 })
         .key("close-stats").tv()
@@ -11196,23 +11351,13 @@ fn stats_panel(
     } else {
         st.history.iter().sum::<f32>() / st.history.len() as f32
     };
-    let fmt_ahead = |s: f64| {
-        if s >= 60.0 {
-            format!("{}:{:02}", (s / 60.0) as i64, (s % 60.0) as i64)
-        } else {
-            format!("{s:.0} s")
-        }
-    };
     let disk_ahead = st.last.disk_ahead.max(0.0);
     // Overlay engines (ExoPlayer) have no Rune disk cache — their Reading leaves
     // disk_ahead/cache at zero — so the disk-ahead row, the cache row and the disk
     // graph below would only show dead zeros there. mpv/FFmpeg keep all three.
-    let show_disk = !v.overlay() && st.last.cache_size > 0;
-    let down_label = if st.last.network_bytes.is_some() {
-        "Download"
-    } else {
-        "Read rate"
-    };
+    // A torrent's own figures replace them: the player's RAM and disk cache say nothing of it.
+    let show_disk = view.show_disk;
+    let down_label = view.down_label;
     let mut left = col()
         .w(if on_tv() { tv_metrics::STATS_LEFT_W } else { phone_left_w })
         .gap(if on_tv() { 5.0 } else if phone { 3.0 } else { 6.0 })
@@ -11225,8 +11370,8 @@ fn stats_panel(
                         .gap(if on_tv() { 2.0 } else if phone { 1.0 } else { 2.0 })
                         .child(label("Bitrate", if on_tv() { 11.0 } else if phone { 10.5 } else { 13.0 }, 500.0, white(0.55)))
                         .child(label(
-                            if st.bitrate > 0.0 {
-                                format!("{} Mb/s", mbps(st.bitrate))
+                            if view.bitrate > 0.0 {
+                                format!("{} Mb/s", mbps(view.bitrate))
                             } else {
                                 "Measuring…".into()
                             },
@@ -11240,7 +11385,7 @@ fn stats_panel(
                         .gap(if on_tv() { 2.0 } else if phone { 1.0 } else { 2.0 })
                         .child(label(down_label, if on_tv() { 11.0 } else if phone { 10.5 } else { 13.0 }, 500.0, white(0.55)))
                         .child(label(
-                            if st.download > 0.0 || st.last.network_bytes.is_some() {
+                            if view.torrent || st.download > 0.0 || st.last.network_bytes.is_some() {
                                 format!("{} Mb/s", mbps(st.download))
                             } else {
                                 "—".into()
@@ -11255,33 +11400,34 @@ fn stats_panel(
     if show_disk {
         left = left.child(disk_graph);
     }
-    left = left
-        .child(label(
-            if st.history.is_empty() {
-                "Last minute · blue: download"
-                    .to_string()
-            } else {
-                format!(
-                    "Avg {} · peak {} Mb/s",
-                    mbps(avg),
-                    mbps(st.history.iter().copied().fold(0.0, f32::max))
-                )
-            },
-            if on_tv() { 10.0 } else if phone { 11.0 } else { 12.0 },
-            500.0,
-            white(0.55),
-        ).wrap())
-        .child(label(
+    left = left.child(label(
+        if st.history.is_empty() {
+            "Last minute · blue: download"
+                .to_string()
+        } else {
+            format!(
+                "Avg {} · peak {} Mb/s",
+                mbps(avg),
+                mbps(st.history.iter().copied().fold(0.0, f32::max))
+            )
+        },
+        if on_tv() { 10.0 } else if phone { 11.0 } else { 12.0 },
+        500.0,
+        white(0.55),
+    ).wrap());
+    if !view.torrent {
+        left = left.child(label(
             match st.last.ram_bytes {
-                Some(bytes) => format!("RAM buffer  {} · {:.0} / {:.0} MiB", fmt_ahead(ahead), bytes as f64 / 1048576.0, st.last.ram_limit as f64 / 1048576.0),
-                None => format!("RAM buffer  {}", fmt_ahead(ahead)),
+                Some(bytes) => format!("RAM buffer  {} · {:.0} / {:.0} MiB", stats_span(ahead), bytes as f64 / 1048576.0, st.last.ram_limit as f64 / 1048576.0),
+                None => format!("RAM buffer  {}", stats_span(ahead)),
             },
             if on_tv() { 11.0 } else if phone { 11.5 } else { 13.0 }, 600.0, Color::WHITE,
         ).wrap());
+    }
     if show_disk {
         left = left
             .child(label(
-                format!("Disk ahead  {} · total {} (est.)", fmt_ahead(disk_ahead), fmt_ahead(ahead + disk_ahead)),
+                format!("Disk ahead  {} · total {} (est.)", stats_span(disk_ahead), stats_span(ahead + disk_ahead)),
                 if on_tv() { 11.0 } else if phone { 11.5 } else { 13.0 }, 600.0, Color::WHITE,
             ).wrap())
             .child(label(
@@ -11291,18 +11437,7 @@ fn stats_panel(
                 if on_tv() { 10.0 } else if phone { 11.0 } else { 12.0 }, 500.0, white(0.55),
             ).wrap());
     }
-    let mut rows = v.facts(st.last.fps);
-    rows.push(("Playing from", st.last.place.label().to_string()));
-    if st.last.shown > 0 {
-        rows.push((
-            "Dropped frames",
-            format!("{} of {}", st.last.dropped, st.last.shown + st.last.dropped),
-        ));
-    }
-    let rate = v.speed();
-    if rate != 1.0 {
-        rows.push(("Speed", format!("{rate}×")));
-    }
+    let rows = view.rows;
     let mut right = col().grow(1.0).gap(5.0).min_w(0.0);
     if phone_layout.is_some() {
         // Phone: the facts as a two-column grid of label-over-value cells, so Video/HEVC and the
