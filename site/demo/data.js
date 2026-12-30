@@ -143,7 +143,7 @@ const gamesFor = (on, typed) => on.listings.filter((g) => fits(typed, ...g.event
 /** A game with numbers to show, a team of it that's quick to type, and where a search for that has it: near the front. */
 const soughtIn = (on, over) => [...on.listings.filter((g) => g.on && ["nba", "nfl", "mlb"].includes(g.sport)), ...[over].filter(Boolean), ...on.listings.filter((g) => g.finished)].flatMap((g) => g.event.sides.map((s) => {
   const word = words(s.short).filter(Boolean).at(-1) ?? "", at = gamesFor(on, word).findIndex((x) => x.id === g.id); return { id: g.id, word, at };
-})).find((x) => /^[a-z]{4,7}$/.test(x.word) && x.at >= 0 && x.at < 2 && !ALL.some((t) => fits(x.word, t.title))) ?? null;
+})).filter((x) => /^[a-z]{4,7}$/.test(x.word) && x.at >= 0 && x.at < 2 && !ALL.some((t) => fits(x.word, t.title))).sort((a, b) => a.word.length - b.word.length)[0] ?? null;
 /** What a search finds: whatever has a word that begins as it's typed, as core's does (rust/core/src/api/find.rs). */
 async function search(what, typed) {
   const titles = ALL.filter((t) => fits(typed, t.title)).map(card), order = ["titles", "games", "channels"];
