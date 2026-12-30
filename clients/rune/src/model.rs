@@ -695,6 +695,55 @@ pub struct TitlePage {
     pub torrents: bool,
     /// What core didn't have at hand, which a second answer brings: "details" (TMDB's), "files" (all that can be played).
     pub coming: Vec<String>,
+    #[serde(skip)]
+    pub(crate) merged_cache: std::cell::RefCell<MergedCache>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MergedCache { key: Option<u64>, rows: Vec<(Episode, usize)> }
+impl PartialEq for MergedCache { fn eq(&self, _: &Self) -> bool { true } }
+
+#[cfg(test)]
+thread_local! { static MERGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn take_merge_builds() -> usize { MERGE_BUILDS.with(|c| c.replace(0)) }
+
+impl TitlePage {
+    fn merge_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.own.len(), self.episodes.len()).hash(&mut h);
+        for e in self.own.iter().chain(&self.episodes) {
+            (e.season, e.episode).hash(&mut h);
+            e.position.as_ref().map(|p| (p.p, p.d, p.t)).hash(&mut h);
+            for s in [Some(&e.label), e.name.as_ref(), e.overview.as_ref(), e.still.as_ref(), Some(&e.url), Some(&e.media_key)] {
+                s.map(|s| (s.as_ptr() as usize, s.len())).hash(&mut h);
+            }
+            e.intro.map(|v| [v[0].to_bits(), v[1].to_bits()]).hash(&mut h);
+            e.credits.map(|v| [v[0].to_bits(), v[1].to_bits()]).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn merged_rows(&self) -> Vec<(Episode, usize)> {
+        #[cfg(test)]
+        MERGE_BUILDS.with(|c| c.set(c.get() + 1));
+        // There can be several library files for the same episode too. Keep their individual
+        // playback keys in own/episodes for Sources, and just one entry in the queue.
+        let mut out = std::collections::BTreeMap::new();
+        for e in self.own.iter().chain(&self.episodes) {
+            let key = (e.season == 0, e.season, e.episode); // Specials last
+            let (o, n) = out.entry(key).or_insert_with(|| (e.clone(), 0));
+            *n += 1;
+            if o.name.is_none() { o.name = e.name.clone(); }
+            if o.still.is_none() { o.still = e.still.clone(); }
+            if o.overview.is_none() { o.overview = e.overview.clone(); }
+            let at = |e: &Episode| e.position.as_ref().filter(|p| p.meaningful()).map_or(0, |p| p.t);
+            if at(e) > at(o) { *o = e.clone(); }
+        }
+        out.into_values().collect()
+    }
 }
 
 /// The media servers zedTV can connect to, matching core's `Kind` (`rust/core/src/api/media_servers.rs`).
@@ -846,21 +895,17 @@ impl TitlePage {
     /// playlist's. Each comes with how many sources have it. In season and episode order.
     pub fn waits_for(&self, what: &str) -> bool { self.coming.iter().any(|c| c == what) }
 
-    pub fn merged(&self) -> Vec<(Episode, usize)> {
-        // There can be several library files for the same episode too. Keep their individual
-        // playback keys in own/episodes for Sources, and just one entry in the queue.
-        let mut out = std::collections::BTreeMap::new();
-        for e in self.own.iter().chain(&self.episodes) {
-            let key = (e.season == 0, e.season, e.episode); // Specials last
-            let (o, n) = out.entry(key).or_insert_with(|| (e.clone(), 0));
-            *n += 1;
-            if o.name.is_none() { o.name = e.name.clone(); }
-            if o.still.is_none() { o.still = e.still.clone(); }
-            if o.overview.is_none() { o.overview = e.overview.clone(); }
-            let at = |e: &Episode| e.position.as_ref().filter(|p| p.meaningful()).map_or(0, |p| p.t);
-            if at(e) > at(o) { *o = e.clone(); }
+    pub fn merged(&self) -> Vec<(Episode, usize)> { self.merged_rows() }
+
+    /// The merged episodes, rebuilt only when the page's episodes or their positions change.
+    pub fn merged_ref(&self) -> std::cell::RefMut<'_, Vec<(Episode, usize)>> {
+        let mut cache = self.merged_cache.borrow_mut();
+        let key = self.merge_key();
+        if cache.key != Some(key) {
+            cache.rows = self.merged_rows();
+            cache.key = Some(key);
         }
-        out.into_values().collect()
+        std::cell::RefMut::map(cache, |c| &c.rows)
     }
 }
 

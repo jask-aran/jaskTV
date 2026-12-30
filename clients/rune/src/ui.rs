@@ -5461,7 +5461,8 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     let card = &open.card;
     let page = open.page.as_ref();
     let d = page.and_then(|p| p.details.as_ref());
-    let eps = page.filter(|_| card.show).map(TitlePage::merged).unwrap_or_default();
+    let eps_guard = page.filter(|_| card.show).map(TitlePage::merged_ref);
+    let eps: &[(Episode, usize)] = eps_guard.as_deref().map_or(&[], |rows| rows.as_slice());
     let phone = compact();
     // TV aligns the title page with Home's 16pt inner inset (page_start() + 16); desktop keeps 44.
     let inset = if phone { 16.0 } else if on_tv() { tv_metrics::PAGE_CONTENT_INSET } else { 44.0 };
@@ -5500,7 +5501,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
             } else { label(card.title.clone(), 24.0, 700.0, c(INK)).wrap().max_lines(2) }))
             // As high as they are once TMDB’s are among them: a show’s are two lines, and the ratings one more.
             .child(title_badges(s, card, page, d, width, open.late).key("title-facts").min_h(match (open.late, card.show) { (false, _) => 0.0, (_, false) => 45.0, _ => 72.0 }));
-        info = info.child(title_actions(s, page, card, &eps, width));
+        info = info.child(title_actions(s, page, card, eps, width));
         let mut body = col().w_full().fill(wash).pb(60.0).gap(16.0)
             .child(artwork).child(info);
         if let Some(o) = overview {
@@ -5581,7 +5582,7 @@ fn title_page(s: &State, open: &crate::Open, w: f32, h: f32) -> El {
     // Above the episodes: under a long season nobody would find it, and it is a way to the right one.
     body = body.children(anime::order(s, open, inset).or_else(|| anime::order_room(s, open, inset)));
     if card.show && page.is_some() {
-        if !eps.is_empty() { body = body.child(episodes(s, &eps, open.season, open.downloaded_only, card, d, w)); }
+        if !eps.is_empty() { body = body.child(episodes(s, eps, open.season, open.downloaded_only, card, d, w)); }
         else if !open.guide.is_empty() { body = body.child(guide(s, open, d, w)); }
     }
     if let Some(d) = d {
@@ -6936,9 +6937,9 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
             )
         }
         Some(page) => {
-            let merged = page.merged();
+            let merged = page.merged_ref();
             let mut seasons: Vec<i64> = Vec::new();
-            for (ep, _) in &merged {
+            for (ep, _) in merged.iter() {
                 if !seasons.contains(&ep.season) {
                     seasons.push(ep.season);
                 }
@@ -7208,8 +7209,8 @@ fn sources_sheet(
                         .and_then(|w| w.play.as_ref()).map(|p| p.media_key.clone());
                     let rec = page.recommended.as_ref().filter(|w| w.season == Some(se) && w.episode == Some(ep))
                         .and_then(|w| w.play.as_ref()).map(|p| p.media_key.clone());
-                    let merged = page.merged().into_iter().find(|(e, _)| e.season == se && e.episode == ep)
-                        .map(|(e, _)| e.media_key);
+                    let merged = page.merged_ref().iter().find(|(e, _)| e.season == se && e.episode == ep)
+                        .map(|(e, _)| e.media_key.clone());
                     default_key = cont.or(rec).or(merged);
                 } else {
                     default_key = page.continuation.as_ref().and_then(|w| w.play.as_ref()).map(|p| p.media_key.clone())
