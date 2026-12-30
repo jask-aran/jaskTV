@@ -736,10 +736,13 @@ fn genre_word(g: Genre) -> &'static str {
 pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     let (stations, guide_loading) = core.api.live.stations(core);
     let Some(all) = core.api.whats_on.channels() else { return json!({"loading": true}) };
-    if all.channels.is_empty() && core.api.whats_on.sorting(core) { return json!({"loading": true}); }
+    // Asked with channels here too: they are sorted again when a playlist is turned off.
+    if core.api.whats_on.sorting(core) && all.channels.is_empty() { return json!({"loading": true}); }
     let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
     let homes = homes(core, &all);
-    let region = region.cloned().or_else(|| homes.first().cloned()).unwrap_or_default();
+    // Channels of no country, as the free ones are, have the page to themselves when there are no others.
+    let most = || all.regions().into_iter().max_by_key(|(r, n)| (*n, std::cmp::Reverse(*r))).map(|(r, _)| r.to_string());
+    let region = region.cloned().or_else(|| homes.first().cloned()).or_else(most).unwrap_or_default();
     let mut list: Vec<_> = (0..all.channels.len())
         .filter(|&i| *all.channels[i].region == *region && !shown.version(i) && all.channels[i].side_feed.is_none())
         .map(|i| (shown.rank(i), i))
@@ -992,7 +995,8 @@ pub(super) fn tv(core: &Core) -> Value {
         last["loading"] = json!(true);
         return last;
     };
-    if all.channels.is_empty() && core.api.whats_on.sorting(core) { return json!({"loading": true}); }
+    // Asked with channels here too: they are sorted again when a playlist is turned off.
+    if core.api.whats_on.sorting(core) && all.channels.is_empty() { return json!({"loading": true}); }
     let index = core.api.index();
     let mine = mine(core, &all);
     let from = TvFrom {

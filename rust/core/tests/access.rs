@@ -20,9 +20,11 @@ fn only_the_app_that_started_core_can_use_it() {
     assert_ne!(app, port, "the address carries a token");
 
     // The app itself.
-    for path in ["/health", "/api/playlists", "/api/settings", "/web/", "/media", "/admin"] {
+    for path in ["/health", "/api/playlists", "/api/settings", "/web/", "/media"] {
         assert_eq!(status(ureq::get(&format!("{app}{path}")).call()).0, 200, "{path}");
     }
+    // Settings has all the dashboard did, so inside an app there is none.
+    assert_eq!(status(ureq::get(&format!("{app}/admin")).call()).0, 404);
     let bearer = format!("Bearer {}", app.rsplit('/').next().unwrap());
     let api = ureq::get(&format!("{port}/api/playlists")).set("Authorization", &bearer);
     assert_eq!(status(api.call()).0, 200);
