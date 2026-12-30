@@ -574,6 +574,8 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
             };
             tx.send_key(KeyEvent { key, mods: Default::default() });
         }
+        // Settings changed on this account from another device: refresh only what it named.
+        "settingsChanged" => crate::ext::settings_changed(s, tx.clock(), cmd["what"].as_str().unwrap_or("")),
         _ => if let Some(p) = &mut s.play {
             match kind {
                 "playPause" => p.toggle(),

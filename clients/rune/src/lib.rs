@@ -55,6 +55,7 @@ mod telling;
 mod small;
 mod smtc;
 mod found_subs;
+mod ext;
 mod subs;
 #[cfg(windows)]
 mod tray;
@@ -1459,6 +1460,8 @@ pub struct State {
     pub server_addr_edit: TextEdit,
     pub server_secret_edit: TextEdit,
     pub addons: Option<model::Addons>,
+    /// Add-on rows, debrid keys and imports, by `ext.rs`.
+    pub(crate) ext: ext::Ext,
     pub addon_edit: TextEdit,
     pub addon_note: Option<String>,
     pub addon_busy: bool,
@@ -4001,6 +4004,7 @@ impl State {
     pub(crate) fn forget_account(&mut self) {
         self.someone_left();
         self.live = Default::default();
+        self.ext = Default::default();
         (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
         self.watching.clear();
         app_icon::tell(self);
@@ -4071,6 +4075,7 @@ impl State {
         self.profiles = new;
         self.take_subtitle_style(moved);
         if !moved { return; }
+        self.ext.import = Default::default();
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
         self.library = None;
@@ -4108,11 +4113,7 @@ impl State {
         self.change_profile(body);
     }
 
-    pub fn load_addons(&mut self) {
-        net::get(&self.handle, "/api/addons", |s: &mut State, r: Result<model::Addons, String>, _| {
-            if let Ok(a) = r { s.addons = Some(a); }
-        });
-    }
+    pub fn load_addons(&mut self) { self.load_catalogs(); }
 
     /// Adds or removes a Stremio add-on, on every device of the account.
     pub fn addon_action(&mut self, action: &'static str, body: serde_json::Value) {
@@ -4705,6 +4706,7 @@ impl State {
     }
 
     fn reload_all(&mut self, clock: f64) {
+        self.ext = Default::default();
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         self.account_epoch = self.account_epoch.wrapping_add(1);
         self.account = None;
@@ -5685,7 +5687,7 @@ impl State {
                 self.settings_page = None; self.settings_form = None; self.settings_remove = None;
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
-                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_addons(); self.load_found_service(); }
+                self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered(); self.load_jellyfin(); self.load_catalogs(); self.load_debrid(); self.load_found_service(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -12064,7 +12066,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         tmdb_key_edit: TextEdit::new("").secure(), tmdb_hint: None, pair_code_edit: TextEdit::new(""), approve_code_edit: TextEdit::new(""), approve_pending: None, approve_scanned: None, title_pressed: None, page_retry: None, join_showing: None, join_poll_at: 0.0, scanning_qr: false, qr_for_server: false, qr_started_at: 0.0, qr_last_frame: 0.0, qr_camera_since: 0.0, qr_camera_try: 0.0, qr_preview: None, qr_preview_ver: 0,
         omdb_key_edit: TextEdit::new("").secure(), omdb_hint: None, server_health: None, discovered: Vec::new(),
         server_addr_edit: TextEdit::new(""), server_secret_edit: TextEdit::new("").secure(),
-        addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false,
+        addons: None, addon_edit: TextEdit::new(""), addon_note: None, addon_busy: false, ext: Default::default(),
         jellyfin_address: TextEdit::new(""), jellyfin_user: TextEdit::new(""), jellyfin_password: TextEdit::new("").secure(),
         jellyfin_status: None, jellyfin_found: Vec::new(), jellyfin_note: None, jellyfin_busy: false, jellyfin_check_at: 0.0,
         account_note: None, found_service: found_subs::Service::new(), manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
