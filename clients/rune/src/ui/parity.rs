@@ -580,6 +580,52 @@ fn a_streamed_title_on_a_linked_computer_keeps_no_room_for_manage_files() {
     assert!(apart < 2.0 * line, "an empty line was reserved above the overview: {apart} apart with {line}-high lines");
 }
 
+/// One title's room through the whole wait: no page, then files still coming, then the finished page. Its facts,
+/// Watch together and overview stay put and Manage files never shows for either a streamed or a media-server title.
+fn title_room_as_files_arrive(size: (f32, f32), name: &str, card: Card, finished: TitlePage) {
+    let open = crate::Open { card: card.clone(), page: None, season: 1, downloaded_only: false, guide: vec![], late: true, sources: None, person: None };
+    let mut rt = runtime_of(size, |s| s.open.push(open));
+    let places = |rt: &Runtime<State>| ["title-facts", "title-overview", "watch-together"].map(|k| { let r = at(rt, k); (r[1].round(), k) });
+    let before = places(&rt);
+    assert!(rt.presented("title-files").is_none(), "{name}: no Manage files before the page");
+    let waiting = TitlePage { card: card.clone(), coming: vec!["files".into()], ..Default::default() };
+    rt.update(move |s, tx| { s.open[0].page = Some(waiting); tx.instant(); });
+    frames(&mut rt, 30);
+    assert_eq!(places(&rt), before, "{name}: moved while the files were still coming");
+    assert!(rt.presented("title-files").is_none(), "{name}: no Manage files while waiting");
+    rt.update(move |s, tx| { s.open[0].page = Some(finished); tx.instant(); });
+    frames(&mut rt, 30);
+    assert_eq!(places(&rt), before, "{name}: moved when the files arrived");
+    assert!(rt.presented("title-files").is_none(), "{name}: nothing here to manage");
+}
+
+fn title_room_cases() -> [(&'static str, Card, TitlePage); 2] {
+    let streamed = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), overview: Some("Its story.".into()), ..Default::default() };
+    let server = Card { key: "own-own:jf-1".into(), title: "A title".into(), tmdb: Some(7), mine: true, owned: true,
+        overview: Some("Its story.".into()), ..Default::default() };
+    [
+        ("streamed", streamed.clone(), TitlePage { card: streamed.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() }),
+        ("media server", server.clone(), TitlePage { card: server.clone(), own: vec![Episode { media_key: "own:jf-1".into(), label: "Film".into(), ..Default::default() }], ..Default::default() }),
+    ]
+}
+
+/// On a 360pt phone a streamed-only and a Jellyfin/Plex/Emby title keep their room from no page through waiting files to
+/// the finished page; the extra line Manage files used to reserve is gone.
+#[test]
+fn streamed_and_server_titles_keep_their_room_as_files_arrive_on_a_phone() {
+    if !compact() { return; }
+    for (name, card, finished) in title_room_cases() { title_room_as_files_arrive((360.0, 900.0), name, card, finished); }
+}
+
+/// The same on a linked computer near the action row's 980pt limit, where the Manage files line used to come and go.
+#[cfg(linked)]
+#[test]
+fn streamed_and_server_titles_keep_their_room_as_files_arrive_on_a_linked_computer() {
+    if !desktop_layout() { return; }
+    crate::devices::pretend();
+    for (name, card, finished) in title_room_cases() { title_room_as_files_arrive((1400.0, 900.0), name, card, finished); }
+}
+
 /// A long season builds only the rows near the screen. It looks as a short one does, and every episode can be reached, from
 /// both ends.
 #[test]
