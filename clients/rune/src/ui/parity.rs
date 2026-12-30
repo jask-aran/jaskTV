@@ -1044,22 +1044,29 @@ fn the_more_sheet_names_the_same_keys_as_the_row() {
     });
     frames(&mut rt, 10);
     let help = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some(key) { e.help } else { None });
-    let wants = |words: &str, key: &str| Some(if desktop_layout() { format!("{words} ({key})") } else { words.to_string() });
-    assert_eq!(help(&rt, "more-next"), wants("Next episode", "N"));
-    assert_eq!(help(&rt, "more-sources"), wants("Sources", "S"));
-    assert_eq!(help(&rt, "more-episodes"), wants("Episodes", "E"));
+    let wants = |words: &str, what: shortcuts::Do| Some(if desktop_layout() { format!("{words} ({})", shortcuts::key_of(what)) } else { words.to_string() });
+    assert_eq!(help(&rt, "more-next"), wants("Next episode", shortcuts::Do::Next));
+    assert_eq!(help(&rt, "more-sources"), wants("Sources", shortcuts::Do::Copies));
+    assert_eq!(help(&rt, "more-episodes"), wants("Episodes", shortcuts::Do::Episodes));
+    #[cfg(linked)]
+    {
+        crate::devices::pretend();
+        frames(&mut rt, 5);
+        assert_eq!(help(&rt, "more-devices"), wants("Play on another device", shortcuts::Do::Devices));
+    }
 }
 
 /// The More sheet's keys do its rows' work: the sheet closes and the thing the row names opens, or the setting changes.
 #[test]
 fn the_more_sheets_keys_do_what_its_rows_do() {
     if !on_computer() { return; }
-    let key = |rt: &mut Runtime<State>, text: &str| {
-        let ev = rune::KeyEvent { key: rune::Key::Text(text.to_string()), mods: Default::default() };
+    let chord = |rt: &mut Runtime<State>, text: &str, mods: rune::Mods| {
+        let ev = rune::KeyEvent { key: rune::Key::Text(text.to_string()), mods };
         rt.key(ev.clone());
         rt.key_up(ev);
         frames(rt, 5);
     };
+    let key = |rt: &mut Runtime<State>, text: &str| chord(rt, text, Default::default());
     let film = |rt: &mut Runtime<State>, tmdb: Option<i64>, show: bool, queue: Vec<crate::Playing>| {
         rt.update(move |s, _| {
             s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), tmdb, show, ..Default::default() }, queue);
@@ -1108,8 +1115,8 @@ fn the_more_sheets_keys_do_what_its_rows_do() {
         crate::devices::pretend();
         let mut rt = runtime(|_| {});
         film(&mut rt, Some(7), true, vec![]);
-        key(&mut rt, "d");
-        assert!(rt.state.devices.open && sheet_closed(&rt), "Play on another device (D)");
+        chord(&mut rt, "d", rune::Mods { cmd: true, ..Default::default() });
+        assert!(rt.state.devices.open && sheet_closed(&rt), "Play on another device ({})", shortcuts::key_of(shortcuts::Do::Devices));
     }
 
     #[cfg(engine)]
