@@ -253,7 +253,7 @@ impl Share {
     }
 }
 
-type Chunks = Arc<Mutex<Vec<SyncSender<Vec<u8>>>>>;
+type Chunk = Arc<[u8]>;
 
 /// One live channel being pulled from the provider once for all the guests watching it.
 struct Pass {
@@ -267,9 +267,9 @@ struct Pass {
 
 struct PassInner {
     /// Kept so that a second guest joins this pull instead of opening another upstream connection.
-    guests: HashMap<String, SyncSender<Vec<u8>>>,
+    guests: HashMap<String, SyncSender<Chunk>>,
     /// The last chunks read, replayed to a guest that joins just after the pull started.
-    history: Vec<Vec<u8>>,
+    history: Vec<Chunk>,
 }
 
 /// Live pulls keyed by channel. Each channel has at most one upstream reader until its last guest leaves.
@@ -292,7 +292,7 @@ impl Taps {
         guest: &str,
         channel: &str,
         source: impl FnOnce() -> io::Result<Box<dyn Read + Send>>,
-    ) -> io::Result<Receiver<Vec<u8>>> {
+    ) -> io::Result<Receiver<Chunk>> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let pass = match self.open.get(channel) {
             Some(p) => p.clone(),
@@ -361,7 +361,7 @@ fn pump(reader: &mut dyn Read, pass: &Arc<Pass>) {
         if pass.stopped.load(Ordering::Acquire) {
             return;
         }
-        let chunk = buf[..n].to_vec();
+        let chunk: Chunk = Arc::from(&buf[..n]);
         let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.history.len() >= HISTORY {
             inner.history.remove(0);
@@ -458,36 +458,68 @@ mod tests {
 
     /// Two guests of one live channel share one pull from the provider; a slow guest dropping does not stop the
     /// other, and after the last guest leaves a later guest opens one new pull.
+    struct Gate {
+        bytes: Vec<u8>,
+        at: usize,
+        go: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Read for Gate {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.go;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(open);
+            let left = &self.bytes[self.at..];
+            if left.is_empty() {
+                return Ok(0);
+            }
+            let n = left.len().min(out.len());
+            out[..n].copy_from_slice(&left[..n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
     #[test]
     fn two_guests_of_one_live_channel_make_one_stream_at_the_provider() {
         let opened = Arc::new(AtomicUsize::new(0));
         let bytes: Vec<u8> = (0..(3 << 18)).map(|i| (i % 251) as u8).collect();
+        let go = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let mut taps = Taps::new();
-        let make = |opened: Arc<AtomicUsize>, bytes: &[u8]| {
+        let make = |opened: Arc<AtomicUsize>, bytes: &[u8], go: Arc<(Mutex<bool>, std::sync::Condvar)>| {
             let bytes = bytes.to_vec();
             move || -> io::Result<Box<dyn Read + Send>> {
                 opened.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(io::Cursor::new(bytes)))
+                Ok(Box::new(Gate { bytes: bytes.clone(), at: 0, go: go.clone() }))
             }
         };
-        let mut a = taps.watch("ada", "live|p|game", make(opened.clone(), &bytes)).unwrap();
-        let mut b = taps.watch("bea", "live|p|game", make(opened.clone(), &bytes)).unwrap();
+        let mut a = taps.watch("ada", "live|p|game", make(opened.clone(), &bytes, go.clone())).unwrap();
+        let mut b = taps.watch("bea", "live|p|game", make(opened.clone(), &bytes, go.clone())).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 1, "two guests, one provider connection");
-        let take = |rx: &mut Receiver<Vec<u8>>| {
-            let mut got = Vec::new();
-            while got.len() < bytes.len() {
+        *go.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        go.1.notify_all();
+        let take = |rx: &mut Receiver<Chunk>| {
+            let mut got: Vec<Chunk> = Vec::new();
+            let mut total = 0;
+            while total < bytes.len() {
                 match rx.recv_timeout(Duration::from_secs(5)) {
-                    Ok(c) => got.extend(c),
+                    Ok(c) => { total += c.len(); got.push(c); }
                     Err(_) => break,
                 }
             }
             got
         };
+        let flat = |chunks: &[Chunk]| chunks.iter().flat_map(|c| c.iter().copied()).collect::<Vec<u8>>();
         let (ga, gb) = (take(&mut a), take(&mut b));
-        assert_eq!(ga, bytes, "the first guest gets the channel whole");
-        assert_eq!(gb, bytes, "the second guest gets the same bytes from the same pull");
+        assert_eq!(flat(&ga), bytes, "the first guest gets the channel whole");
+        assert_eq!(flat(&gb), bytes, "the second guest gets the same bytes from the same pull");
+        assert_eq!(ga.len(), gb.len());
+        assert!(ga.iter().zip(gb.iter()).all(|(x, y)| Arc::ptr_eq(x, y)), "each chunk is copied once for all guests");
         // Another channel is its own pull.
-        let mut c = taps.watch("cy", "live|p|other", make(opened.clone(), &bytes)).unwrap();
+        let mut c = taps.watch("cy", "live|p|other", make(opened.clone(), &bytes, go.clone())).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 2);
         let _ = c.recv_timeout(Duration::from_secs(5));
         drop((a, b));
@@ -495,7 +527,7 @@ mod tests {
         assert!(taps.pulling("live|p|game"), "bea is still watching");
         taps.leave("bea", "live|p|game");
         assert!(!taps.pulling("live|p|game"), "the last guest closes the pull");
-        let mut d = taps.watch("dan", "live|p|game", make(opened.clone(), &bytes)).unwrap();
+        let mut d = taps.watch("dan", "live|p|game", make(opened.clone(), &bytes, go.clone())).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 3, "a later guest opens a new pull");
         let _ = d.recv_timeout(Duration::from_secs(5));
         taps.leave("dan", "live|p|game");
