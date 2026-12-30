@@ -433,69 +433,71 @@ pub(crate) fn note_room_button() {
 pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
-    let chrome = rooms::chrome(s);
-    let in_room = chrome.in_room;
     let layer_open = rooms::is_open(s);
     let shown = s.play.as_ref().is_some_and(|p| p.controls_shown(s.clock, playing));
-    if !shown && chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
+    let out = rooms::with_chrome(s, |chrome| {
+        let in_room = chrome.in_room;
+        if !shown && chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
+        let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
+        let top = (safe[0] + 12.0).max(16.0);
+        let right = (safe[1] + 14.0).max(16.0);
+        if let Some(text) = chrome.toast {
+            root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
+                .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
+                .child(icon(&icons::PAUSE, 14.0).color(Color::WHITE))
+                .child(label(text, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate()));
+        }
+        if in_room && !layer_open {
+            match chrome.situation {
+                Own::OtherVersion(words) => {
+                    let nudge = words;
+                    root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
+                        .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
+                        .child(label(nudge, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
+                }
+                Own::Missing if own_has_none() => {
+                    root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
+                        .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
+                        .child(label("Not in your sources. Stay in the room?", if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
+                }
+                _ => {}
+            }
+            if let Some(title) = chrome.live_title {
+                root = root.child(row().key("room-live-badge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
+                    .px(11.0).py(6.0).radius(10.0).gap(6.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
+                    .child(icon(&icons::LIVE, 14.0).color(Color::WHITE))
+                    .child(label(format!("Shared live · {title}"), if tv { tv_metrics::CAPTION } else { 12.0 }, 600.0, Color::WHITE).truncate()));
+            }
+            if tv || !phone {
+                // At the side on a TV and a computer: a narrow column that keeps the picture whole.
+                let side_w = if tv { (w * 0.29).clamp(240.0, 300.0) } else { 288.0 };
+                let side = rooms::with_snapshot(|snap| side_chat(snap, side_w, h, tv));
+                root = root.child(side.pin(None, Some(top + 52.0), Some(right), Some(90.0)));
+            } else {
+                // Over the lower edge of a phone's picture, with a drag handle; the sheet opens for more.
+                let over = rooms::with_snapshot(|snap| bottom_chat(snap, w, h, safe));
+                root = root.child(over.pin(Some(12.0), None, Some(12.0), Some((safe[2] + 86.0).max(86.0))));
+            }
+            if let Some(r) = chrome.reaction {
+                let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
+                // On a phone it pins to the left edge near the top; beside a TV or computer picture it pins to the right
+                // edge only, so its width is its own label and not a bar across the picture.
+                let bubble = row().key("room-reaction-bubble").pin(
+                    if phone { Some((safe[3] + 16.0).max(16.0)) } else { None },
+                    if phone { Some(top + 46.0) } else { None },
+                    if phone { None } else { Some(right + 8.0) },
+                    if phone { None } else { Some((h * 0.5).max(90.0)) })
+                    .px(10.0).py(6.0).radius(12.0).fill(black(0.62)).border(1.0, white(0.16))
+                    .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::CAPTION } else { 12.5 }, 600.0, Color::WHITE));
+                root = root.child(bubble);
+            }
+        }
+        let _ = (playing, live);
+        Some(root)
+    });
     #[cfg(test)]
-    ROOM_LAYERS.with(|c| c.set(c.get() + 1));
-    let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
-    let top = (safe[0] + 12.0).max(16.0);
-    let right = (safe[1] + 14.0).max(16.0);
-    if let Some(text) = chrome.toast {
-        root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
-            .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
-            .child(icon(&icons::PAUSE, 14.0).color(Color::WHITE))
-            .child(label(text, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate()));
-    }
-    if in_room && !layer_open {
-        match chrome.situation {
-            Own::OtherVersion(words) => {
-                let nudge = words;
-                root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                    .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
-                    .child(label(nudge, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
-            }
-            Own::Missing if own_has_none() => {
-                root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                    .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
-                    .child(label("Not in your sources. Stay in the room?", if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
-            }
-            _ => {}
-        }
-        if let Some(title) = chrome.live_title {
-            root = root.child(row().key("room-live-badge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                .px(11.0).py(6.0).radius(10.0).gap(6.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
-                .child(icon(&icons::LIVE, 14.0).color(Color::WHITE))
-                .child(label(format!("Shared live · {title}"), if tv { tv_metrics::CAPTION } else { 12.0 }, 600.0, Color::WHITE).truncate()));
-        }
-        if tv || !phone {
-            // At the side on a TV and a computer: a narrow column that keeps the picture whole.
-            let side_w = if tv { (w * 0.29).clamp(240.0, 300.0) } else { 288.0 };
-            let side = rooms::with_snapshot(|snap| side_chat(snap, side_w, h, tv));
-            root = root.child(side.pin(None, Some(top + 52.0), Some(right), Some(90.0)));
-        } else {
-            // Over the lower edge of a phone's picture, with a drag handle; the sheet opens for more.
-            let over = rooms::with_snapshot(|snap| bottom_chat(snap, w, h, safe));
-            root = root.child(over.pin(Some(12.0), None, Some(12.0), Some((safe[2] + 86.0).max(86.0))));
-        }
-        if let Some(r) = chrome.reaction {
-            let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
-            // On a phone it pins to the left edge near the top; beside a TV or computer picture it pins to the right
-            // edge only, so its width is its own label and not a bar across the picture.
-            let bubble = row().key("room-reaction-bubble").pin(
-                if phone { Some((safe[3] + 16.0).max(16.0)) } else { None },
-                if phone { Some(top + 46.0) } else { None },
-                if phone { None } else { Some(right + 8.0) },
-                if phone { None } else { Some((h * 0.5).max(90.0)) })
-                .px(10.0).py(6.0).radius(12.0).fill(black(0.62)).border(1.0, white(0.16))
-                .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::CAPTION } else { 12.5 }, 600.0, Color::WHITE));
-            root = root.child(bubble);
-        }
-    }
-    let _ = (playing, live);
-    Some(root)
+    if out.is_some() { ROOM_LAYERS.with(|c| c.set(c.get() + 1)); }
+    out
 }
 
 fn side_chat(snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
@@ -1049,6 +1051,21 @@ mod tests {
         rooms::clear_snapshot_clones();
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         assert_eq!(rooms::snapshot_clones(), 0, "the player copied the room snapshot on each frame");
+    }
+
+    /// An active reaction and the room's chrome are read in place while drawing the player, not copied each frame.
+    #[test]
+    fn drawing_the_player_in_a_room_copies_no_chrome_per_frame() {
+        let mut rt = full_runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            let mut snap = room_snapshot("guest", "joined", false, false, false);
+            snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
+            rooms::adopt(s, snap);
+        }, false);
+        assert!(has(&rt, "player") && has(&rt, "room-reaction-bubble"), "the active reaction shows over the picture");
+        rooms::clear_room_clones();
+        for _ in 0..20 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert_eq!(rooms::reaction_clones(), 0, "the player copied the active reaction on each frame");
     }
 
     /// The open room sheet reads the snapshot in place too: its chat and members are not copied on every frame.
