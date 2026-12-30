@@ -236,6 +236,9 @@ mod tests {
     use rune::{App, AppSpec};
 
     fn runtime(fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        // The sheet hangs off the Devices button, drawn only when linked; without it the anchored panel is suppressed.
+        #[cfg(linked)]
+        crate::devices::pretend();
         let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 900.0) } else { (1440.0, 900.0) };
         let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
@@ -246,10 +249,10 @@ mod tests {
         rt
     }
 
-    fn away(s: &mut State) {
+    fn away(s: &mut State, straight: bool) {
         s.prefs.server_base = "http://home.invalid".into();
         s.server = crate::model::ServerState::Connected(crate::model::ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
-        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(42.0), bps: None }];
+        *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = vec![crate::ui::downloads::AwayLine { device: "home".into(), straight, ms: Some(42.0), bps: None }];
         if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
     }
 
@@ -259,7 +262,7 @@ mod tests {
     #[test]
     fn a_serving_row_with_something_on_still_shows_the_line() {
         let mut rt = runtime(|s| {
-            away(s);
+            away(s, false);
             s.dl.away.lock().unwrap_or_else(|e| e.into_inner())[0].device = "pc1".into();
             s.devices.rows = Some(vec![json!({ "id": "pc1", "name": "DESKTOP", "kind": "desktop", "near": false,
                 "presence": { "title": "Dune", "playing": true, "positionMs": 0, "durationMs": 1000 } })]);
@@ -272,9 +275,15 @@ mod tests {
     /// The line sits in the name column, leaving the server's name and status usable on every layout.
     #[test]
     fn the_name_keeps_room_beside_the_line() {
-        let rt = runtime(|s| { away(s); s.devices.open = true; });
-        assert!(rt.presented("away-line-home").is_some());
-        let width = rt.elements().iter().filter(|e| e.text.as_deref() == Some("DESKTOP")).map(|e| e.rect[2]).fold(0.0, f32::max);
+        let rt = runtime(|s| { away(s, true); s.devices.open = true; });
+        assert!(rt.presented("away-line-home").is_some(), "the home server's row carries the line");
+        assert!(says(&rt, "Straight to your home"), "the longest away line is the one drawn");
+        let all = rt.elements();
+        let row = all.iter().position(|e| e.key.as_deref() == Some("device-server")).expect("the home server's row");
+        let inside = |e: &rune::ElementInfo| std::iter::successors(e.parent, |&p| all[p].parent).any(|p| p == row);
+        let names = all.iter().filter(|e| inside(e) && e.text.as_deref() == Some("DESKTOP")).collect::<Vec<_>>();
+        assert_eq!(names.len(), 1, "the home server's name is drawn once in its row");
+        let width = names[0].rect[2];
         assert!(width >= 60.0, "the server name keeps a usable width: {width}");
     }
 }
