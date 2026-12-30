@@ -229,6 +229,11 @@ impl RuleWhat {
     }
 }
 
+/// Splits a live stream key ("playlist|stream") into the source and stream a recording rule names.
+pub(crate) fn stream_parts(key: &str) -> (&str, &str) {
+    key.split_once('|').unwrap_or(("", key))
+}
+
 /// The default pad, in the words the screens show: 2 min early, 5 min late, 30 min late for sport.
 pub(crate) const EARLY_MS: i64 = 120_000;
 pub(crate) const LATE_MS: i64 = 300_000;
@@ -304,6 +309,10 @@ impl Recordings {
         self.done = snap.done;
         self.devices = snap.devices;
         self.server = snap.server;
+        // A series rule already on the account marks its show as recorded after a restart too.
+        for j in &self.upcoming {
+            if j.kind == "series" && !j.title.is_empty() { self.rules.insert(format!("series|{}", j.title)); }
+        }
     }
 
     /// The job due nearest with a clash, if any is due now.
@@ -510,6 +519,12 @@ impl State {
     /// Opens a warning for an action, unless this action goes straight away (`record`, `send`, `replay`).
     pub(crate) fn record_ask(&mut self, job: &str, action: &str, title: &str, warning: String, confirm: &'static str, to: Option<String>) {
         self.rec.ask = Some(Ask { job: job.to_string(), action: action.to_string(), title: title.to_string(), warning, confirm, to });
+    }
+
+    /// Plays a recording through core's file route: finished, or still growing while the job records.
+    pub(crate) fn play_recording(&mut self, job: &str, title: &str, episode: Option<&str>) {
+        let title = match episode.filter(|e| !e.is_empty()) { Some(e) => format!("{title} · {e}"), None => title.to_string() };
+        self.play(crate::Playing { media_key: format!("rec|{job}"), title, ..Default::default() }, vec![]);
     }
 }
 

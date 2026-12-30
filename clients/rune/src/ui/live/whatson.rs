@@ -324,6 +324,10 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
     b = b.child(row().w_full().gap(12.0).items_center().child(label(x.2.clone(), 25.0, 700.0, c(INK)).wrap().max_lines(3).grow(1.0).shrink()).children(cd.logo.is_some().then(|| mark(s, &cd.logo, &cd.name, 48.0, 42.0, 13.0))))
         .child(label(on, 14.0, 400.0, c(DIM)).wrap());
     if live { b = b.child(el().w_full().py(4.0).child(bar(done_bar(g.now, x), 4.0))); }
+    if let Some(k) = cd.keys.first() {
+        let (source, stream) = crate::recordings::stream_parts(k);
+        b = b.child(row().w_full().pt(4.0).child(crate::ui::recordings::programme_button(s, "prog-record", &x.2, source, stream, &cd.name, x.0, x.1)));
+    }
     let mut first = true;
     let mut add = |b: El, key: &str, title: String, sub: String, f: Box<dyn Fn(&mut State, &mut Tx)>| {
         let l = line(Line { key: key.to_string(), title: title.clone(), sub, note: None, first, play: true }).role("button").label(title);
@@ -493,6 +497,10 @@ fn phone_page(s: &State, p: Page) -> El {
             let mut words = col().grow(1.0).shrink().gap(4.0).child(label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone()), 16.0, 600.0, c(INK)).wrap().min_w(0.0));
             words = words.child(label(now.map(|x| tf!("live.programmeLeft", "title" => &cd.name, "time" => length(x.1 - g.now))).unwrap_or_else(|| t!("Watch live").to_owned()), 13.0, 400.0, c(DIM)).wrap().min_w(0.0));
             if let Some(x) = now { words = words.child(el().w_full().pt(3.0).child(bar(done_bar(g.now, x), 4.0))); }
+            if let (Some(x), Some(k)) = (now, cd.keys.first()) {
+                let (source, stream) = crate::recordings::stream_parts(k);
+                words = words.child(crate::ui::recordings::programme_button(s, &format!("rec-tv-{}", cd.key), &x.2, source, stream, &cd.name, x.0, x.1));
+            }
             let (me, start) = (format!("phone-{}", cd.key), now.map(|x| x.0));
             let options = { let (key, me) = (cd.key.clone(), me.clone()); move |s: &State| programme_menu(s, &key, start, &me) };
             let held = options.clone();
@@ -640,4 +648,34 @@ mod tests {
         assert!(rt.state.mv_chooser && rt.state.multiview.is_some(), "OK opens the chooser");
         assert!(rt.state.play.is_none(), "OK starts nothing before a chooser row is picked");
     }
+
+    fn programme_panel_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let t = s.live.now;
+        let x = (t - 10 * MIN, t + 50 * MIN, "News".to_string());
+        programme(s, Page::of(1400.0), 0, &x, &[0])
+    }
+
+    /// The TV page's programme panel records with the channel's stream and shows the default pad.
+    #[test]
+    fn a_programme_panel_records_with_its_stream_and_pad() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, programme_panel_view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        let t = crate::net::wall_ms();
+        s.live.now = t;
+        s.live.tv.cards = vec![Card { key: "GB:one".into(), name: "One".into(), keys: vec!["p|1".into()], on: vec![(t - 10 * MIN, t + 50 * MIN, "News".into())], ..Default::default() }];
+        let mut rt = rune::Runtime::new(s, programme_panel_view, size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(has(&rt, "prog-record"), "the programme panel has Record");
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Starts 2 min early · Ends 5 min late"))), "the pad is shown");
+        rt.update(|_, tx| tx.focus("prog-record", true));
+        frames(&mut rt, 4);
+        let ev = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        rt.key(ev.clone());
+        rt.key_up(ev);
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains(&format!("programme|p|1|{}", t - 10 * MIN)), "the programme rule was set: {:?}", rt.state.rec.rules);
+    }
+
 }

@@ -5790,6 +5790,8 @@ impl State {
         self.last_card_row = None;
         self.skip_row_memory_once = None;
         let was = self.dest;
+        if d != Dest::Settings { self.rec.streams_open = false; }
+        if was != d { self.rec.ask = None; self.rec.open = None; }
         let route_changed = was != d || !self.open.is_empty() || self.personal_collection.is_some()
             || !self.search_closed();
         if route_changed { self.images.on_route_change(); }
@@ -7949,7 +7951,7 @@ haptics::answered(&r);
         // Asked for all the same, a stream the other device has only just let go of was shown as still in use there.
         let take = self.devices.taking.take().is_some_and(|key| key == item.media_key);
         #[cfg(engine)]
-        let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+        let video = previewed.unwrap_or_else(|| backend::open(play_address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
         #[cfg(engine)]
         {
             let play = self.make_play(item, queue, video, start, take);
@@ -7999,11 +8001,12 @@ haptics::answered(&r);
             if carried { p.apply_volume(); }
         }
         #[cfg(engine)]
-        if !carried { self.ask_who_plays(); }
+        if !carried && !self.play.as_ref().is_some_and(|p| p.item.media_key.starts_with("rec|")) { self.ask_who_plays(); }
         #[cfg(not(engine))]
         if !cfg!(all(target_arch = "wasm32", feature = "demo")) && self.play.as_ref().is_some_and(Play::is_live) {
             let p = self.play.as_mut().unwrap();
-            let player = Player::url(net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))));
+            let url = match p.item.media_key.strip_prefix("rec|") { Some(job) => recording_route(job), None => net::url(&format!("/api/direct?k={}", enc(&p.item.media_key))) };
+            let player = Player::url(url);
             if let Some(w) = self.waker.clone() { player.set_waker(w); }
             player.play();
             p.player = Some(player);
@@ -8082,10 +8085,11 @@ haptics::answered(&r);
             flush_tap(p);
             reset_tap(p);
             self.mv_play_lane = 0;
-            p.video = Some(backend::open(p.address(), at,
+            let recording = p.item.media_key.starts_with("rec|");
+            p.video = Some(backend::open(play_play_address(p), at,
                 self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
             p.apply_volume();
-            self.ask_who_plays();
+            if !recording { self.ask_who_plays(); }
         }
         #[cfg(not(engine))]
         self.fall_back(at);
@@ -8709,7 +8713,7 @@ impl State {
         let take = if self.mv_take.as_deref() == Some(p.item.media_key.as_str()) { self.mv_take.take(); true } else { false };
         let backend = previewed.unwrap_or_else(|| {
             let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
-            self.open_pane_lane(lane, in_use::address(&p.item.media_key, take), start, prefs)
+            self.open_pane_lane(lane, play_address(&p.item.media_key, take), start, prefs)
         });
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
         let state = pane_state(&**shared);
@@ -9054,7 +9058,7 @@ impl State {
             }
         }
         let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
-        let url = in_use::address(&key, take);
+        let url = play_address(&key, take);
         let backend = self.open_pane_lane(lane, url, at, prefs);
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
         let state = pane_state(&**shared);
@@ -9361,11 +9365,30 @@ fn update_checkpoint(p: &mut Play) {
     }
 }
 
+/// Where the player opens a media key: a recording's file route (a finished file's ranges, or a growing one), else the
+/// direct address every other key uses.
+fn recording_route(job: &str) -> String { net::url(&format!("/api/recordings/file/{}", crate::enc(job))) }
+
+fn play_address(key: &str, take: bool) -> String {
+    match key.strip_prefix("rec|") {
+        Some(job) => recording_route(job),
+        None => in_use::address(key, take),
+    }
+}
+
+/// The same for a `Play` that is already open, keeping the take/normal address for other keys.
+fn play_play_address(p: &Play) -> String {
+    match p.item.media_key.strip_prefix("rec|") {
+        Some(job) => recording_route(job),
+        None => p.address(),
+    }
+}
+
 /// [final_]: playback paused, stopped or moved on. Core sends a final position to the account at once; others it
 /// keeps locally and shares nearby at once, and sends to the account at most once a minute (every save here is 5 s
 /// apart while playing, and each account write reaches every signed-in device).
 fn position_body(p: &mut Play, force: bool, final_: bool) -> Option<String> {
-    if p.is_live() || p.is_past() || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
+    if p.is_live() || p.is_past() || p.item.media_key.starts_with("rec|") || p.item.media_key.is_empty() || (!p.opened && p.last_saved.is_none()) { return None; }
     update_checkpoint(p);
     let at = if p.duration > 0.0 { p.checkpoint.min(p.duration) } else { p.checkpoint };
     let (t, d) = ((at * 1000.0) as i64, (p.duration * 1000.0) as i64);
@@ -9382,7 +9405,7 @@ fn position_body(p: &mut Play, force: bool, final_: bool) -> Option<String> {
 #[cfg(engine)]
 fn pane_position_body(item: &Playing, at: f64, duration: f64, final_: bool) -> Option<(String, (i64, i64))> {
     let key = item.media_key.as_str();
-    if key.is_empty() || key.starts_with("live|") || key.starts_with("past|") { return None; }
+    if key.is_empty() || key.starts_with("live|") || key.starts_with("past|") || key.starts_with("rec|") { return None; }
     if !at.is_finite() || at < 0.0 { return None; }
     let d = if duration.is_finite() && duration > 0.0 { duration } else { 0.0 };
     let at = if d > 0.0 { at.min(d) } else { at };
@@ -11012,7 +11035,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     reset_tap(p);
                     // Asked for as the first time: another device may have taken the stream, and is not cut off.
                     s.mv_play_lane = 0;
-                    p.video = Some(backend::open(p.address(), at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
+                    p.video = Some(backend::open(play_play_address(p), at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
@@ -11028,7 +11051,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
                     let at = if p.is_live() { 0.0 } else { p.checkpoint };
-                    let url = p.address();
+                    let url = play_play_address(p);
                     flush_tap(p);
                     reset_tap(p);
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
@@ -11075,7 +11098,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     flush_tap(p);
                     reset_tap(p);
                     s.mv_play_lane = 0;
-                    p.video = Some(backend::open(p.address(), 0.0, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
+                    p.video = Some(backend::open(play_play_address(p), 0.0, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                 } else if p.is_live() {
                     p.error = Some(BROADCAST_ENDED.into());
@@ -11435,6 +11458,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if !hold { play_tv_sound(s, sound::SELECT); }
         }
     }
+    if ev.key == Key::Escape && !tx.key_repeat() && s.rec.ask.take().is_some() { return true; }
+    if ev.key == Key::Escape && !tx.key_repeat() && s.dest == Dest::Library && s.rec.open.take().is_some() { return true; }
     if s.account_open && !ui::on_tv() && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
     #[cfg(engine)]
     if s.play.is_none() && s.multiview.is_some() && ev.key == Key::Escape && !tx.key_repeat() {
@@ -12556,6 +12581,15 @@ fn ink_tones(accent: [f32; 3]) -> [[f32; 4]; 4] {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// A recording plays through core's file route (which serves ranges and waits for a growing file), not `/api/direct`.
+    #[test]
+    fn a_recordings_media_key_opens_the_recordings_file_route() {
+        assert!(play_address("rec|job-1", true).ends_with("/api/recordings/file/job-1"), "a recording's route");
+        assert!(play_address("rec|a b", true).ends_with("/api/recordings/file/a%20b"), "ids are escaped in the address");
+        assert!(play_address("movie|p|1", true).contains("/api/direct?k=movie%7Cp%7C1"), "other keys keep the direct route");
+        assert!(!play_address("rec|job-1", false).contains("/api/direct"), "recordings never ask the provider's stream");
+    }
 
     /// ExoPlayer that failed isn't loading: taken for open, a stream that isn't there was asked for four more times and the
     /// others never were.

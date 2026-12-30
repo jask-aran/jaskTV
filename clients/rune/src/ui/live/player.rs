@@ -406,16 +406,28 @@ pub(crate) fn ways_out(s: &State) -> Vec<El> {
 /// Over the player's buttons, where a film has its seek bar: how far through the programme is and what's next. `k`: how large, 1 on a desktop.
 pub(crate) fn player_strip(s: &State, w: f32, k: f32) -> Option<El> {
     // Not a game's score: the broadcast has its own, and ours is behind it or, worse, ahead of the picture.
-    if s.playing_game().is_some() { return None; }
+    if let Some(e) = s.playing_game() {
+        let way = e.best()?;
+        let key = way.keys.first()?;
+        let (source, stream) = crate::recordings::stream_parts(key);
+        let channel = if way.title == "Event stream" { "" } else { way.title.as_str() };
+        return Some(col().key("player-programme").w(w).gap(4.0 * k)
+            .child(row().w_full().justify_end().child(crate::ui::recordings::game_button(s, "rec-player", &e.title, source, stream, channel, e.start, e.start.saturating_add(3 * HOUR)))));
+    }
     let card = s.playing_channel()?;
     let (on, next) = around(&card.on, now());
+    let record = || on.and_then(|x| card.keys.first().map(|key| {
+        let (source, stream) = crate::recordings::stream_parts(key);
+        crate::ui::recordings::programme_button(s, "rec-player", &x.2, source, stream, &card.name, x.0, x.1)
+    }));
     let after = |out: El| match next { Some(n) => out.child(label(tf!("live.nextProgramme", "title" => &n.2, "time" => clock(n.0)), 13.0 * k, 400.0, white(0.75)).wrap().min_w(0.0)), None => out };
-    if let Some(r) = recording(s) { return Some(after(col().key("player-programme").w(w).gap(4.0 * k).child(recorded_bar(s, &r, w, k)))); }
+    let with_record = |out: El| match record() { Some(b) => out.child(row().w_full().pt(4.0 * k).justify_end().child(b)), None => out };
+    if let Some(r) = recording(s) { return Some(with_record(after(col().key("player-programme").w(w).gap(4.0 * k).child(recorded_bar(s, &r, w, k))))); }
     let x = on?;
     let time = |t: i64| label(clock(t), 12.5 * k, 500.0, white(0.75));
     let out = col().key("player-programme").w(w).gap(6.0 * k)
         .child(row().w_full().gap(12.0 * k).items_center().child(time(x.0)).child(el().grow(1.0).child(bar(done_bar(now(), x), 4.0))).child(time(x.1)));
-    Some(after(out))
+    Some(with_record(after(out)))
 }
 
 /// A channel its provider records, as far back as its bar goes.
@@ -614,4 +626,37 @@ mod tests {
         assert_eq!(titles(100), (Some("Late"), None));
         assert_eq!(around(&[], 0), (None, None));
     }
+
+    /// The player's programme strip offers Record for the programme on now on the playing channel.
+    #[test]
+    fn the_player_records_the_programme_on_now() {
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        s.dest = crate::Dest::Live;
+        let t = now();
+        s.live.now = t;
+        s.live.refresh = f64::MAX;
+        s.live.sport_at = f64::MAX;
+        s.live.tv_at = f64::MAX;
+        s.live.browse_at = f64::MAX;
+        s.live.now_at = f64::MAX;
+        s.asked.at = f64::MAX;
+        s.server_due = f64::MAX;
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "News".into(), ..Default::default() }, vec![]);
+        s.live.watching = Some(Card { key: "one".into(), name: "One".into(), keys: vec!["p|1".into()], on: vec![(t - 10 * MIN, t + 50 * MIN, "News".into())], ..Default::default() });
+        s.live.watching_for = "p|1".into();
+        s.live.watching_at = f64::MAX;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("rec-player").is_some(), "the player strip has Record for the programme on now");
+        rt.update(|_, tx| tx.focus("rec-player", true));
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        for _ in 0..6 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.rec.rules.contains(&format!("programme|p|1|{}", t - 10 * MIN)), "the playing programme was recorded: {:?}", rt.state.rec.rules);
+    }
+
 }

@@ -126,6 +126,15 @@ fn others_warning(s: &State, verb: &str, job: &str, device: &str) -> String {
 
 fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done: Option<&DoneRow>) -> El {
     let mut acts = row().w_full().flex_wrap().gap(8.0).items_center().pt(4.0);
+    let playable = match kind {
+        Tab::Now => s.rec.now.iter().find(|r| r.job == job).is_some_and(|r| r.state == "recording" || r.bytes > 0 || !r.parts.is_empty()),
+        Tab::Done => done.is_some_and(|d| d.bytes > 0 && d.state != "missed"),
+        Tab::Upcoming => false,
+    };
+    if playable {
+        let (j, t, ep) = (job.to_string(), done.map(|d| d.title.clone()).unwrap_or_else(|| title.to_string()), done.and_then(|d| d.episode.clone()));
+        acts = acts.child(main_button("rec-play", "Play", move |s, _| s.play_recording(&j, &t, ep.as_deref())));
+    }
     let stop_action = if kind == Tab::Upcoming { "cancel" } else { "stop" };
     if kind != Tab::Done {
         let (j, t, dev) = (job.to_string(), title.to_string(), device.to_string());
@@ -780,4 +789,71 @@ mod tests {
         assert!(rt.state.rec.ask.is_none() && rt.presented("rec-clash").is_none(), "the answer clears the card");
         assert!(rt.state.rec.note.is_some(), "the answer is acknowledged");
     }
+
+    /// The Recordings list plays a finished recording and one that is still being written, through the file route core streams.
+    #[test]
+    fn the_recordings_list_plays_finished_and_growing_recordings() {
+        let mut rt = runtime("", |s| rec::sample(s, ""));
+        press(&mut rt, "rec-tab-done");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-done-0");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-play").is_some(), "a finished recording has Play");
+        press(&mut rt, "rec-play");
+        frames(&mut rt, 6);
+        let play = rt.state.play.as_ref().expect("the finished recording plays");
+        assert_eq!(play.item.media_key, "rec|done-1");
+
+        let mut rt = runtime("", |s| { rec::sample(s, ""); s.rec.tab = Tab::Now; });
+        press(&mut rt, "rec-now-0");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-play").is_some(), "a recording being written has Play");
+        press(&mut rt, "rec-play");
+        frames(&mut rt, 6);
+        let play = rt.state.play.as_ref().expect("the growing recording plays");
+        assert_eq!(play.item.media_key, "rec|job-now");
+    }
+
+    /// Back closes a warning over the player before the player stops, closes an open Library row first, and leaving Settings
+    /// drops its streams view.
+    #[test]
+    fn back_closes_a_warning_and_a_row_before_leaving() {
+        let mut rt = runtime("clash", |_| {});
+        press(&mut rt, "clash-keep");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_some());
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };
+        rt.key(esc.clone());
+        rt.key_up(esc.clone());
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.is_none(), "Back closes the clash warning");
+        assert!(rt.state.play.is_some(), "and does not stop the recording answer's player");
+        assert!(rt.presented("rec-clash").is_some(), "the clash card stays");
+
+        let mut rt = runtime("", |s| rec::sample(s, ""));
+        press(&mut rt, "rec-upcoming-0");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.open.is_some());
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        rt.key(esc.clone());
+        rt.key_up(esc);
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.open.is_none(), "Back closes the open row");
+
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Recordings);
+            s.rec.streams_open = true;
+            s.live.refresh = f64::MAX; s.live.sport_at = f64::MAX; s.live.tv_at = f64::MAX; s.live.browse_at = f64::MAX; s.live.now_at = f64::MAX;
+            s.asked.at = f64::MAX; s.server_due = f64::MAX;
+        });
+        rt.update(|s, tx| s.select(Dest::Live, tx));
+        frames(&mut rt, 6);
+        assert!(!rt.state.rec.streams_open, "leaving Settings closes its streams view");
+    }
+
 }

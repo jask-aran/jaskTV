@@ -829,13 +829,28 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .help(tf!("live.programmeInfo", "title" => title, "info" => info));
             let ahead = *start > g.now;
             let set = ahead && !s.asked.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
-            if w > 60.0 {
+            if w > 170.0 {
+                let (source, stream) = crate::recordings::stream_parts(&ch.key);
+                let record = crate::ui::recordings::programme_button(s, &format!("rec-guide-{}-{start}", ch.key), title, source, stream, &ch.name, *start, *stop);
+                block = block.px(10.0).justify_center().child(row().w_full().gap(8.0).items_center()
+                    .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                        .child(label(title, 14.0, 600.0, c(INK)).truncate())
+                        .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink())))
+                    .child(record));
+            } else if w > 60.0 {
+                let (source, stream) = crate::recordings::stream_parts(&ch.key);
+                let what = crate::recordings::RuleWhat::Programme { title: title.clone(), source: source.to_string(), stream: stream.to_string(), channel: ch.name.clone(), at: *start, end: *stop };
+                let help = format!("{} · {}", what.label(), crate::recordings::pad_text(false));
+                let rec = el().key(format!("rec-guide-{}-{start}", ch.key)).size(24.0, 24.0).radius(12.0).center()
+                    .focusable(true).press_on_return().tv().focus_fill(white(0.18)).help(help)
+                    .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
+                    .child(icon(&icons::CALENDAR, 13.0).color(Color::WHITE));
                 block = block
                     .px(10.0)
                     .justify_center()
                     .gap(4.0)
                     .child(label(title, 14.0, 600.0, c(INK)).truncate())
-                    .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink()));
+                    .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink()).child(rec));
             }
             if ahead {
                 let start = *start;
@@ -2977,6 +2992,45 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.item.media_key.as_str()).collect::<Vec<_>>(), ["live|u|chan", "live|u|two", "live|u|three-a"]);
         assert_eq!(take_channel_work(), (3, 2), "two TV cards and the open card indexed, only its two stream keys copied");
     }
+
+    /// A guide programme carries its Record button, stream and pad; a remote press sets the rule.
+    #[test]
+    fn a_guide_programme_records_with_its_stream_and_pad() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Guide, size, |g| {
+            g.refresh = f64::MAX;
+            g.sport_at = f64::MAX;
+            g.tv_at = f64::MAX;
+            g.browse_at = f64::MAX;
+            g.now_at = f64::MAX;
+        });
+        let mut start = 0;
+        rt.update(|s, _| {
+            s.rec.made_up = true;
+            let t = s.live.now;
+            start = t - 30 * MIN;
+            let stop = start + 60 * MIN;
+            s.live.data = Window {
+                channels: vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: Some(0), saved_order: None, group: None, header: false }],
+                groups: vec![], schedules: vec![vec![(start, stop, "Long Show".into())]], from: start - DAY, until: stop + DAY,
+                stale: false, preferred_regions: vec![], guide_loading: false, sorting: false, cached: false, categories: Default::default(),
+            };
+            s.live.origin = t - t % (30 * MIN);
+            s.live.x = 0.0;
+            s.live.group = Group::All;
+            s.live.filter();
+        });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        let key = format!("rec-guide-p|1-{start}");
+        assert!(rt.presented(&key).is_some(), "the wide enough guide programme shows its Record button: {key}");
+        rt.update(|_, tx| tx.focus(key.as_str(), true));
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        for _ in 0..6 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.rec.rules.contains(&format!("programme|p|1|{start}")), "the guide rule was recorded: {:?}", rt.state.rec.rules);
+    }
+
 }
 
 #[cfg(test)]

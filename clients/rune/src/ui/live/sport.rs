@@ -483,8 +483,13 @@ fn week_panel(s: &State, e: Ev, w: f32, flush: (bool, bool)) -> El {
     let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
     let full = table && s.prefs.game_detail;
     remote_panel(s, e, w - 32.0, full);
+    let record = e.best().and_then(|way| way.keys.first()).map(|key| {
+        let (source, stream) = crate::recordings::stream_parts(key);
+        crate::ui::recordings::game_button(s, "rec-game", &e.title, source, stream, "", e.start, e.start.saturating_add(3 * HOUR))
+    });
     let head = row().w_full().min_h(36.0).gap(12.0).items_center().child(label(e.title.clone(), 17.0, 700.0, c(INK)).wrap().min_w(0.0).shrink())
         .children(if e.live { Some(tag(t!("Live"), 0xC9323A, Color::WHITE)) } else if e.done { Some(tag(t!("Ended"), 0xEFECE6, Color::BLACK)) } else { None }).child(label(note, 13.0, 400.0, c(DIM)).wrap().min_w(0.0).shrink()).child(el().grow(1.0))
+        .children(record)
         .children(table.then(|| lit(row().key("week-panel-more").role("button").label(if full { t!("Less") } else { t!("More detail") }).h(32.0).pl(14.0).pr(10.0).gap(6.0).radius(16.0).items_center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).cursor(Cursor::Pointer)
             .child(lit_ink(label(if full { t!("Less") } else { t!("More detail") }, 13.0, 600.0, c(INK)))).child(lit_ink(icon(if full { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 14.0).color(c(INK)))), false).stop().on_press(flip_detail)))
         // A remote has Back, and OK on the game.
@@ -1477,6 +1482,20 @@ fn game_alongside_button(h: f32) -> El {
     button
 }
 
+/// Record this game, and every game of each side: the stream the best way plays from is the rule's stream.
+fn record_controls(s: &State, e: Ev) -> Option<El> {
+    let way = e.best()?;
+    let key = way.keys.first()?;
+    let (source, stream) = crate::recordings::stream_parts(key);
+    let channel = if way.title == "Event stream" { "" } else { way.title.as_str() };
+    let mut out = col().w_full().gap(6.0).pt(4.0)
+        .child(row().w_full().child(crate::ui::recordings::game_button(s, "rec-game", &e.title, source, stream, channel, e.start, e.start.saturating_add(3 * HOUR))));
+    let teams: Vec<El> = e.sides.iter().filter(|x| !x.id.is_empty() && !x.name.is_empty())
+        .map(|x| crate::ui::recordings::team_button(s, &format!("rec-team-{}", x.id), &x.id, &x.name, source, stream)).collect();
+    if !teams.is_empty() { out = out.child(row().w_full().gap(8.0).flex_wrap().children(teams)); }
+    Some(out)
+}
+
 pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
@@ -1507,6 +1526,7 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     };
     body = body.child(label(e.title.clone(), 24.0, 700.0, c(INK)).wrap()).child(row().gap(10.0).items_center().child(label(when, 14.0, 400.0, c(DIM)).wrap().shrink()).children(e.close.then(close_tag)))
         .children(show_score(e).map(|b| row().child(b)));
+    if let Some(record) = record_controls(s, e) { body = body.children(record); }
     if e.live && !two {
         if let Some(b) = e.best() {
             let (offer, ask, words) = (offer_way(e, b), !b.stations.is_empty(), tf!("live.watchOn", "name" => &b.title));
@@ -2007,4 +2027,30 @@ mod tests {
         let rt = runtime((412.0, 900.0), game(true, false, true));
         assert!(!has(&rt, "game-alongside"), "without an engine the entry is hidden instead of a dead button");
     }
+
+    /// A game's page records the game and every game of each side with the pad shown.
+    #[test]
+    fn a_games_page_records_the_game_and_its_sides_by_remote() {
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut e = game(false, false, true);
+        let start = crate::net::wall_ms() + 60 * MIN;
+        e.start = start;
+        e.sides = vec![
+            Club { id: "a".into(), name: "Alpha".into(), short: "A".into(), ..Default::default() },
+            Club { id: "b".into(), name: "Beta".into(), short: "B".into(), ..Default::default() },
+        ];
+        let mut rt = runtime(size, e);
+        rt.update(|s, _| s.rec.made_up = true);
+        assert!(has(&rt, "rec-game"), "a game with a stream has Record");
+        focus_press(&mut rt, "rec-game");
+        assert!(rt.state.rec.rules.contains(&format!("game|p|1|{start}")), "the game rule was set: {:?}", rt.state.rec.rules);
+        for side in ["a", "b"] {
+            let key = format!("rec-team-{side}");
+            assert!(has(&rt, &key), "{key}");
+            focus_press(&mut rt, &key);
+            assert!(rt.state.rec.rules.contains(&format!("team|{side}")), "every game of {side} is recorded: {:?}", rt.state.rec.rules);
+        }
+        assert!(rt.state.rec.note.is_some(), "the screen acknowledges the rule");
+    }
+
 }
