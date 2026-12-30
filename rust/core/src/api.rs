@@ -5213,7 +5213,8 @@ impl Api {
         // They aren't cut by the positions' cap either: the sort below and visible_watching's take decide the 24.
         for show in [false, true] {
             for row in self.titles.imported(core, show) {
-                if row["completed"] == true || row["p"].as_i64().unwrap_or(0) <= 0 {
+                // Completed rows stay for the watchlist's activity; still_watching keeps them out of Continue watching.
+                if row["completed"] != true && row["p"].as_i64().unwrap_or(0) <= 0 {
                     continue;
                 }
                 let identity = row["identity"].as_str().unwrap_or("").to_string();

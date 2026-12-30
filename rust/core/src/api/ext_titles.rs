@@ -486,7 +486,7 @@ impl ExtTitles {
             s.shared.iter().filter(|((c, k), _)| c == "xp" && k.starts_with(&prefix)).map(|((_, k), v)| (k.clone(), xp_value(v))).collect()
         });
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        struct Sum { meta: Value, initialized: bool, p: i64, d: i64, t: i64, saved: bool, watched: bool, completed: bool, at: Option<(i64, i64)> }
+        struct Sum { meta: Value, initialized: bool, p: i64, d: i64, t: i64, progress_t: Option<i64>, saved: bool, watched: bool, completed: bool, at: Option<(i64, i64)> }
         let mut groups: HashMap<String, Sum> = HashMap::new();
         for (key, v) in entries {
             let Some(rest) = key.strip_prefix(&prefix) else { continue };
@@ -510,17 +510,24 @@ impl ExtTitles {
             let saved = v["saved"] == true;
             let watched = v["watched"] == true;
             let completed = watched || (d > 0 && p as f64 / d as f64 > 0.95);
-            let sum = groups.entry(item.to_string()).or_insert_with(|| Sum { meta: json!({}), initialized: false, p: 0, d: 0, t: 0, saved: false, watched: false, completed: false, at: None });
+            let has_place = p > 0 || at.is_some() || completed;
+            let sum = groups.entry(item.to_string()).or_insert_with(|| Sum {
+                meta: json!({}), initialized: false, p: 0, d: 0, t: 0, progress_t: None, saved: false, watched: false, completed: false, at: None,
+            });
             sum.saved |= saved;
             sum.watched |= watched;
             if !sum.initialized || t > sum.t {
                 sum.meta = compact_meta(stored);
+                sum.t = t;
+                sum.initialized = true;
+            }
+            // A newer library save carries no place of its own: keep the newest episode or position the user actually has.
+            if has_place && sum.progress_t.is_none_or(|old| t > old) {
                 sum.p = p;
                 sum.d = d;
-                sum.t = t;
                 sum.completed = completed;
                 sum.at = at;
-                sum.initialized = true;
+                sum.progress_t = Some(t);
             }
         }
         let mut out: Vec<(i64, String, Value)> = groups.into_iter().map(|(item, s)| {

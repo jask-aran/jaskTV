@@ -350,6 +350,35 @@ fn a_nuvio_series_progress_takes_its_name_from_the_same_titles_library_row() {
     assert_eq!(stored["meta"]["name"].as_str(), Some("Saved Show"), "the progress row borrows the library row's name");
     let rows = core.api.titles.imported(&core, true);
     assert!(rows.iter().any(|r| r["card"]["title"] == "Saved Show"), "{rows:?}");
+    // The newer library save carries no place, so the older S1E1 progress still shows in Continue watching.
+    let local = ext_titles::local_id(true, "tt0903747");
+    let (code, lib) = core.api.handle(&core, &["library"], &HashMap::new(), None).unwrap();
+    assert_eq!(code, 200, "{lib}");
+    let row = lib["watching"].as_array().unwrap().iter()
+        .find(|r| r["card"]["tmdb"].as_i64() == Some(local)).expect("the show with its place is in Continue watching");
+    assert_eq!((row["season"].as_i64(), row["episode"].as_i64(), row["p"].as_i64()), (Some(1), Some(1), Some(120000)), "{row}");
+    assert_eq!(row["detail"].as_str(), Some("S1 E1"), "{row}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_watched_imported_title_keeps_its_completed_activity_on_the_watchlist() {
+    let dir = temp_dir("watched-saved");
+    let core = core_at(&dir);
+    *core.api.index.write().unwrap() = Some(Arc::new(catalogue::Made::new(vec![]).index()));
+    let item = "ttwatchedsaved";
+    let local = core.api.titles.put(false, item, json!({ "id": item, "type": "movie", "name": "Watched Saved" })).unwrap();
+    let row = ext_titles::ImportedRow { show: false, item: item.into(), at: None, p: 0, d: 0, t: 4_000_000_000_000,
+        saved: true, watched: true, meta: json!({ "id": item, "type": "movie", "name": "Watched Saved" }) };
+    core.api.titles.remember(&core, row).unwrap();
+    let (code, lib) = core.api.handle(&core, &["library"], &HashMap::new(), None).unwrap();
+    assert_eq!(code, 200, "{lib}");
+    assert!(lib["watching"].as_array().unwrap().iter().all(|r| r["card"]["tmdb"].as_i64() != Some(local)),
+        "a completed title is not Continue watching: {lib}");
+    let card = lib["watchlist"].as_array().unwrap().iter()
+        .find(|c| c["tmdb"].as_i64() == Some(local)).expect("the saved title is on the watchlist");
+    assert_eq!(card["activity"]["completed"].as_bool(), Some(true), "{card}");
+    assert_eq!(card["activity"]["state"].as_str(), Some("watched"), "{card}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
