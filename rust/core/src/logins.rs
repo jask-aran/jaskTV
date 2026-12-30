@@ -823,7 +823,30 @@ fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value
 }
 
 fn get(core: &Core, within: Duration) -> Option<Value> {
-    ask(core, |base| AGENT.get(&format!("{base}/api/logins")), None, within)
+    let at = std::cell::RefCell::new(String::new());
+    let v = ask(core, |base| { *at.borrow_mut() = base.to_string(); AGENT.get(&format!("{base}/api/logins")) }, None, within)?;
+    crate::pass::PASSES.store(v["passes"] == true && crate::api::at_home(&at.borrow()), Ordering::Relaxed);
+    Some(v)
+}
+
+/// Where the home server passes `key` on, for this device's player (pass.rs). None: it doesn't.
+pub(crate) fn passed(core: &Core, key: &str) -> Option<String> {
+    let at = std::cell::RefCell::new(String::new());
+    let v: Value = ask(core, |base| { *at.borrow_mut() = base.to_string(); AGENT.post(&format!("{base}/api/pass")) }, Some(&json!({ "k": key })), Duration::from_secs(8))?;
+    let base = at.into_inner();
+    let secret = servers(core).into_iter().find(|(_, b)| *b == base)?.0;
+    crate::api::at_home(&base).then(|| Some(format!("{base}/s/{secret}{}", v["path"].as_str()?)))?
+}
+
+/// Whether one of the devices, or this one, plays on `login`, or stands still in what it plays.
+pub(crate) fn plays_on(core: &Core, login: &str) -> bool {
+    watching(login) > 0 || playing_here().and_then(|(playlist, _)| core.api.login_of_playlist(core, &playlist)).is_some_and(|l| l == login)
+}
+
+/// The connection this server had for all of them is closed: the provider counts it from now (pass.rs).
+pub(crate) fn line_ended(core: &Core, login: &str, live: bool, held: Duration) {
+    let e = Ended { name: core.link.name(), live, at: Instant::now(), held, told: true, read: false };
+    ended(&mut LOGINS.state.lock().unwrap().ended, login, e);
 }
 
 /// An app's core: tells the server what is open here when that changes, and again while anything is.
@@ -1182,7 +1205,7 @@ fn table(core: &Core) -> Value {
         .collect();
     drop(state);
     core.provider.count_soon(ASK);
-    json!({ "server": core.link.serves(), "logins": logins })
+    json!({ "server": core.link.serves(), "passes": crate::pass::on(core), "logins": logins })
 }
 
 #[cfg(test)]

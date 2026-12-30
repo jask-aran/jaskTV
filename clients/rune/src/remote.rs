@@ -405,7 +405,7 @@ impl Remote {
             }
             200 | 416 => { self.drop_connection(); return Err(Fail::Unsupported); }
             // Where the film's address led has expired: ask the address itself again.
-            401 | 403 | 404 | 410 if self.found.is_some() && (self.size.is_some() || self.waited) && self.failures == 0 => {
+            401 | 403 | 404 | 410 if self.found.is_some() && (self.size.is_some() || self.waited || status == 410) && self.failures == 0 => {
                 self.drop_connection();
                 self.found = None;
                 self.hops = 0;
