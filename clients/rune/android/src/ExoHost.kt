@@ -90,6 +90,7 @@ import java.util.concurrent.atomic.AtomicLong
 class ExoHost(
     context: Context,
     private val onOverlay: (Boolean) -> Unit,
+    private val fence: PaneFence = PaneFence(),
 ) : FrameLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -247,18 +248,12 @@ class ExoHost(
     private var audible = true
     private var focusHandled = false
     private var volume = 1f
-
-    // Main-thread confined below; the two strings are the cross-thread hand-off to Rust.
+    // The slot's generation fence lives in JaskActivity so a close before the first open is kept.
     private var currentGen = 0
+    // Latest cues of this generation, for replaying when the pane becomes the chosen one.
+    private val cueLatch = CueLatch<CueGroup>()
+    private var surfaceOverlay = false
 
-    // Generations closed before (or without) their open landing: a late open(gen) for one of
-    // these is rejected, so a close racing ahead of a delayed open (recovery sleep, instant
-    // back-out) can never resurrect audio/overlay after the user already left.
-    private val closedGens = mutableSetOf<Int>()
-
-    // Monotonic watermark of the highest generation ever opened: generations below it are
-    // outdated even if their tombstone was pruned (a slow opener must not resurrect).
-    private var highestGen = 0
     @Volatile private var currentRequest: Request? = null
     private var failures = 0
 
@@ -356,9 +351,8 @@ class ExoHost(
 
     // The user's current play intent, so a tune (playRequest) applies it instead of always
     // forcing play: a pause issued before/during open (or before an error restart) survives.
-    // Reset to true per fresh open; Rust replays its stored intent after open to cover the
-    // resolve-probe window before this host even existed.
-    private var wantPlaying = true
+    // A hold (PiP, background) is separate and keeps playback off through opens and restarts.
+    private val gate = PlayGate()
 
     // HDR kind from the decoder's output MediaFormat (frame-metadata listener below): the
     // container Format.colorInfo is often null (MKV/MP4/TS without colr), while the codec
@@ -416,13 +410,23 @@ class ExoHost(
     // ---------------------------------------------------------------------------------------------------
     // Commands (main thread only; the JaskActivity statics post here).
 
-    fun open(gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
-        if (gen in closedGens || gen < highestGen) {
+    fun open(
+        gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String,
+        fill: Boolean, audible: Boolean, volume: Float,
+    ) {
+        if (!fence.open(gen)) {
             Log.i("jasktv-exo", "open rejected gen=$gen (closed/outdated)")
             return
         }
-        highestGen = gen
-        closedGens.removeAll { it < highestGen }
+        // The initial sound state must be in place before prepare: a silent pane must not ask
+        // for audio focus, or it would take it from the chosen pane while buffering.
+        val wasAudible = this.audible
+        this.audible = audible
+        this.volume = if (volume.isNaN()) 0f else volume.coerceIn(0f, 1f)
+        cueLatch.clear()
+        pictureCues = emptyList()
+        if (wasAudible && !audible) pictureCues = Subtitles.show(0, emptyList(), 0L)
+        fitPictures()
         subtitles.reset()
         handler.removeCallbacks(restartRunnable)
         // Generation/request/error state first, so even a player-build failure publishes a
@@ -432,8 +436,7 @@ class ExoHost(
         began = false
         soundless = false
         manualText = false
-        wantPlaying = true
-        audible = true
+        gate.opened()
         firstFrame = false
         errorText = ""
         errorCode = 0
@@ -461,9 +464,9 @@ class ExoHost(
             startPublisher()
             return
         }
-        // A fresh item is audible until the multiview controller says otherwise; restore focus
-        // if a previous close or mute released it.
-        applyAudio(p, true)
+        // Set the requested sound state now, before playRequest prepares: audible panes take
+        // focus, silent ones stay at zero volume with focus handling off.
+        applyAudio(p, audible)
         // Per-open preferences/state: push the freshly built selector parameters to the player
         // (this also drops any stale track overrides from the previous item) and reset speed.
         // Speed is reset here only, so error restarts in playRequest keep the user's speed.
@@ -474,12 +477,12 @@ class ExoHost(
         startPublisher()
     }
 
-    fun close(gen: Int) {
+    /** Closes [gen] if it is the open generation; returns whether it was, so bounds reset only on a matching close. */
+    fun close(gen: Int): Boolean {
         // Tombstone first, even when stale: a late open(gen) must never resurrect this item.
         // Pruned against the watermark: below-highest generations are rejected regardless.
-        closedGens += gen
-        closedGens.removeAll { it < highestGen }
-        if (gen != currentGen) return // a newer open already replaced this opener
+        fence.close(gen)
+        if (currentGen == 0 || gen != currentGen) return false // a newer open already replaced this opener
         currentGen = 0
         currentRequest = null
         failures = 0
@@ -487,20 +490,16 @@ class ExoHost(
         firstFrame = false
         errorText = ""
         errorCode = 0
-        // Drop any cue the player had up: nothing clears SubtitleView on stop(), so
-        // the last line would otherwise freeze over the next item/title screen. A silent pane
-        // never drew subtitles, so it leaves Rune's shown line alone.
-        if (audible) { pictureCues = Subtitles.show(0, emptyList(), 0L); fitPictures() }
-        else { pictureCues = emptyList(); fitPictures() }
-        audible = false
+        cueLatch.clear()
         handler.removeCallbacks(restartRunnable)
-        player?.let { applyAudio(it, false) }
+        muteNow()
         player?.stop()
         player?.clearMediaItems()
         mediaTracks = Tracks.EMPTY
         tracksText = ""
         hideOverlay()
         publishSnapshot()
+        return true
     }
 
     // Mutating commands carry the caller's generation: a stale opener's play/seek/track/volume
@@ -508,8 +507,8 @@ class ExoHost(
     // through every call; pause_now uses the currently open generation.
     fun setPlaying(gen: Int, on: Boolean) {
         if (gen != currentGen) return
-        wantPlaying = on
-        player?.playWhenReady = on
+        gate.setWant(on)
+        player?.playWhenReady = gate.playWhenReady
         publishSnapshot()
     }
 
@@ -519,14 +518,28 @@ class ExoHost(
         publishSnapshot()
     }
 
-    /** Restores the user's own play or pause after a hold (display switch or picture in picture). */
-    fun resumeAfterHold() {
-        player?.playWhenReady = wantPlaying
+    /** Holds or releases the pane while the app is out of sight or in picture in picture; user intent is untouched. */
+    fun setHeld(on: Boolean) {
+        if (!gate.setHeld(on)) return
+        player?.playWhenReady = gate.playWhenReady
         publishSnapshot()
+    }
+
+    /** Raises or lowers this host's video surface on the window's media layer (RuneView stays above both). */
+    fun setSurfaceOverlay(on: Boolean) {
+        if (surfaceOverlay == on) return
+        surfaceOverlay = on
+        // SurfaceView applies the sublayer on its next surface update; keep the view and surface attached.
+        surfaceView.setZOrderMediaOverlay(on)
+        surfaceView.requestLayout()
+        surfaceView.invalidate()
     }
 
     /** Whether this slot currently has an item (open, playing or paused). */
     fun hasItem(): Boolean = currentRequest != null
+
+    /** Whether [gen] is the open generation of this slot. */
+    fun isCurrent(gen: Int): Boolean = currentGen != 0 && gen == currentGen
 
     fun seek(gen: Int, ms: Long) {
         val p = player ?: return
@@ -565,25 +578,59 @@ class ExoHost(
 
     fun setVolume(gen: Int, volume: Float) {
         if (gen != currentGen) return
-        this.volume = volume.coerceIn(0f, 1f)
-        if (audible) player?.volume = this.volume
+        this.volume = if (volume.isNaN()) 0f else volume.coerceIn(0f, 1f)
+        if (audible) player?.volume = audioTargetFor(true, this.volume).volume
     }
 
     /** Sound only for the chosen pane: audible ones take audio focus and their volume; others mute and let focus go. */
     fun setAudible(gen: Int, on: Boolean, volume: Float) {
         if (gen != currentGen) return
-        this.volume = volume.coerceIn(0f, 1f)
-        applyAudio(player, on)
+        this.volume = if (volume.isNaN()) 0f else volume.coerceIn(0f, 1f)
+        val was = audible
+        if (on) {
+            applyAudio(player, true)
+            // Switching to this pane replays the cues that came while it was silent.
+            if (!was) replayCues()
+        } else {
+            muteNow()
+        }
+    }
+
+    /** Drops sound and focus before another pane is chosen; the cue cache is kept for replay. */
+    fun muteForOther() {
+        if (currentGen == 0 || !audible) return
+        muteNow()
+    }
+
+    private fun muteNow() {
+        val was = audible
+        applyAudio(player, false)
+        if (was) {
+            // Clear the old chosen pane's picture and text at once, not at its next cue.
+            pictureCues = Subtitles.show(0, emptyList(), 0L)
+            fitPictures()
+        }
+    }
+
+    private fun replayCues() {
+        val group = runCatching { player?.currentCues }.getOrNull() ?: cueLatch.cached
+        if (group != null) {
+            cueLatch.heard(group)
+            showCues(group.cues, group.presentationTimeUs)
+        } else {
+            showCues(emptyList(), 0L)
+        }
     }
 
     private fun applyAudio(p: ExoPlayer?, on: Boolean) {
         audible = on
         if (p == null) return
-        if (focusHandled != on) {
-            p.setAudioAttributes(audioAttributes, on)
-            focusHandled = on
+        val target = audioTargetFor(on, volume)
+        if (focusHandled != target.focus) {
+            p.setAudioAttributes(audioAttributes, target.focus)
+            focusHandled = target.focus
         }
-        p.volume = if (on) volume else 0f
+        p.volume = target.volume
     }
 
     /** Closes whatever item this slot has open, keeping the host attached and its player warm. */
@@ -615,6 +662,12 @@ class ExoHost(
         }
         pictureCues = Subtitles.show(currentGen, cues, atUs)
         fitPictures()
+    }
+
+    private fun rememberCues(group: CueGroup) {
+        cueLatch.heard(group)
+        // Only the audible pane draws; a silent pane keeps its latest group for selection replay.
+        if (audible) showCues(group.cues, group.presentationTimeUs)
     }
 
     private fun fitPictures() {
@@ -665,6 +718,7 @@ class ExoHost(
         handler.removeCallbacksAndMessages(null)
         currentGen = 0
         currentRequest = null
+        cueLatch.clear()
         player?.let { applyAudio(it, false) }
         player?.release()
         player = null
@@ -713,9 +767,11 @@ class ExoHost(
                 ),
             )
             .build()
-        // Audio focus: duck/pause with other apps instead of talking over them.
-        p.setAudioAttributes(audioAttributes, true)
-        focusHandled = true
+        // Audio focus: duck/pause with other apps instead of talking over them. Silent panes are
+        // built with focus handling off and volume zero so prepare never asks for focus.
+        p.setAudioAttributes(audioAttributes, audible)
+        focusHandled = audible
+        p.volume = audioTargetFor(audible, volume).volume
         // Headphones pulled out: the room doesn't get to hear it. A TV's sound goes another way.
         if ((resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_TELEVISION) p.setHandleAudioBecomingNoisy(true)
         p.setVideoSurfaceView(surfaceView)
@@ -784,7 +840,7 @@ class ExoHost(
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                showCues(cueGroup.cues, cueGroup.presentationTimeUs)
+                rememberCues(cueGroup)
                 // Delivery diagnostic: log only on count transitions (0<->N), never per cue
                 // text, so a silent subtitle track is distinguishable from a layout problem.
                 val n = cueGroup.cues.size
@@ -818,6 +874,7 @@ class ExoHost(
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
         // item's last line while the new one buffers.
+        cueLatch.clear()
         showCues(emptyList(), 0L)
         // Until the new video's size arrives on prepare (onVideoSizeChanged) assume 16:9, not the
         // previous item's shape and not "no ratio", which stretches the first picture to the screen; and apply this request's fill preference (restarts keep it).
@@ -844,8 +901,9 @@ class ExoHost(
             .build()
         p.setMediaItem(item)
         if (!req.isLive && req.startMs > 0) p.seekTo(req.startMs)
-        // Apply the stored intent (fresh opens reset it to true; error restarts keep a pause).
-        p.playWhenReady = wantPlaying
+        // Apply the stored intent (fresh opens reset it to true; error restarts keep a pause) and
+        // any hold, so a restart or late open during PiP/background never starts sound.
+        p.playWhenReady = gate.playWhenReady
         p.prepare()
         publishSnapshot()
     }
@@ -1442,5 +1500,121 @@ private class KeepingSources(private val inner: MediaSource.Factory, private val
         /** [positionUs] is already [LoadRate.KEEP_MILLIS] behind the picture. */
         override fun discardBuffer(positionUs: Long, toKeyframe: Boolean) =
             inner.discardBuffer(positionUs + LoadRate.KEEP_MILLIS * 1_000 - rate.keepUs, toKeyframe)
+    }
+}
+
+/**
+ * One slot's generation fence: closes are recorded even before the slot has a host, so a close
+ * racing ahead of the first open still stops it. Generations below the highest admitted open
+ * are stale and pruned from the tombstone set.
+ */
+internal class PaneFence {
+    private var highest = 0
+    private val closed = mutableSetOf<Int>()
+
+    fun close(gen: Int) {
+        closed += gen
+        closed.removeAll { it < highest }
+    }
+
+    fun allows(gen: Int): Boolean = gen !in closed && gen >= highest
+
+    fun open(gen: Int): Boolean {
+        if (!allows(gen)) return false
+        highest = gen
+        closed.removeAll { it < highest }
+        return true
+    }
+}
+
+/** What an open or sound change asks of Media3: output volume and whether it handles audio focus. */
+internal data class AudioTarget(val volume: Float, val focus: Boolean)
+
+internal fun audioTargetFor(on: Boolean, volume: Float): AudioTarget {
+    val v = if (volume.isNaN()) 0f else volume.coerceIn(0f, 1f)
+    return AudioTarget(if (on) v else 0f, on)
+}
+
+/** User play intent and a separate hold (PiP, background); a hold never consumes the intent. */
+internal class PlayGate {
+    var want: Boolean = true
+        private set
+    var held: Boolean = false
+        private set
+    val playWhenReady: Boolean get() = want && !held
+
+    /** A fresh open wants to play again, but does not release a hold already in place. */
+    fun opened() { want = true }
+
+    fun setWant(on: Boolean) { want = on }
+
+    fun setHeld(on: Boolean): Boolean {
+        if (held == on) return false
+        held = on
+        return true
+    }
+}
+
+/** The latest subtitle group of a generation, kept across mute so choosing the pane again replays it. */
+internal class CueLatch<T> {
+    private var latest: T? = null
+    val cached: T? get() = latest
+    fun heard(cue: T) { latest = cue }
+    fun clear() { latest = null }
+}
+
+/** Checks for the pure multiview rules above; no device needed. */
+internal object ExoHostRulesTest {
+    fun closeBeforeFirstOpenRejectsTheLateOpen() {
+        val fence = PaneFence()
+        fence.close(12)
+        check(!fence.allows(12))
+        check(!fence.open(12))
+        check(fence.open(13))
+    }
+
+    fun fencePrunesTombstonesBelowTheWatermark() {
+        val fence = PaneFence()
+        fence.close(3)
+        check(fence.open(4))
+        fence.close(2)
+        // 2 and 3 are below the watermark; only a new open is allowed, and the old tombstone is gone.
+        check(fence.open(5))
+        check(!fence.open(4))
+    }
+
+    fun silentOpenStartsAtZeroVolumeWithoutFocus() {
+        val silent = audioTargetFor(false, 0.7f)
+        check(!silent.focus && silent.volume == 0f)
+        val heard = audioTargetFor(true, 0.7f)
+        check(heard.focus && heard.volume == 0.7f)
+    }
+
+    fun holdKeepsPlaybackPausedThroughPlayCommandsAndRestarts() {
+        val gate = PlayGate()
+        gate.setHeld(true)
+        check(!gate.playWhenReady)
+        // A Play command during the hold is remembered but does not start playback.
+        gate.setWant(true)
+        check(!gate.playWhenReady)
+        // A fresh open/restart during the hold still stays paused.
+        gate.opened()
+        check(!gate.playWhenReady)
+        // Releasing the hold resumes the remembered intent.
+        gate.setHeld(false)
+        check(gate.playWhenReady)
+        // A user pause before the hold is not undone by releasing it.
+        gate.setWant(false)
+        gate.setHeld(true)
+        gate.setHeld(false)
+        check(!gate.playWhenReady)
+    }
+
+    fun cueLatchReplaysAfterMuteAndClearsOnTune() {
+        val latch = CueLatch<String>()
+        latch.heard("line")
+        check(latch.cached == "line")
+        latch.clear()
+        check(latch.cached == null)
     }
 }

@@ -125,11 +125,15 @@ class JaskActivity : RuneActivity() {
     // Main thread only; the statics below read the array from Rust threads.
     private var exoFrame: FrameLayout? = null
     private val exoHosts = AtomicReferenceArray<ExoHost?>(EXO_SLOTS)
-    // Fractional pane bounds per slot (x, y, width, height of the frame); null until set, so a
-    // single item keeps filling the frame as before. Main thread only.
-    private val exoBounds = arrayOfNulls<FloatArray>(EXO_SLOTS)
-    // Whether entering picture in picture held the hosts (multiview only; one pane keeps playing).
+    // Per-slot generation fences live here so a close before the slot's first host is remembered.
+    private val exoFences = Array(EXO_SLOTS) { PaneFence() }
+    // Fractional pane bounds per slot; an unset slot fills the frame as single playback always did.
+    private val exoBounds = Array(EXO_SLOTS) { PaneBounds() }
+    // Slot whose video surface is raised on the media layer for full screen; -1 for none.
+    private var raisedSlot = -1
+    // Multiview holds: picture in picture, and the app going out of sight (single playback keeps its policy).
     private var heldForPicture = false
+    private var heldForAway = false
 
     /**
      * The Exo host for [slot], created on the main thread under RuneView (just below it, so
@@ -144,7 +148,7 @@ class JaskActivity : RuneActivity() {
         exoHosts.get(slot)?.let { return it }
         val frame = exoFrame ?: return null
         return runCatching {
-            ExoHost(this) { _ -> }.also { host ->
+            ExoHost(this, { _ -> }, exoFences[slot]).also { host ->
                 val at = frame.indexOfChild(runeView).coerceAtLeast(0)
                 frame.addView(
                     host, at,
@@ -162,22 +166,34 @@ class JaskActivity : RuneActivity() {
 
     private fun activeHosts(): Int = (0 until EXO_SLOTS).count { exoHosts.get(it)?.hasItem() == true }
 
+    private fun soleActiveHost(): ExoHost? {
+        val active = BooleanArray(EXO_SLOTS) { exoHosts.get(it)?.hasItem() == true }
+        val slot = soleActiveSlot(active)
+        return if (slot >= 0) exoHosts.get(slot) else null
+    }
+
     /** Stores fractional pane bounds for [slot] and applies them in pixels to the host, if made. */
     private fun setBounds(slot: Int, x: Float, y: Float, w: Float, h: Float) {
         if (slot !in 0 until EXO_SLOTS) return
-        fun unit(v: Float): Float = if (v.isNaN()) 0f else v.coerceIn(0f, 1f)
-        val bx = unit(x)
-        val by = unit(y)
-        val bw = unit(w).coerceAtMost(1f - bx)
-        val bh = unit(h).coerceAtMost(1f - by)
-        exoBounds[slot] = floatArrayOf(bx, by, bw, bh)
+        exoBounds[slot].set(x, y, w, h)
         applyBounds(slot)
     }
 
     private fun applyBounds(slot: Int) {
         val frame = exoFrame ?: return
         val host = exoHosts.get(slot) ?: return
-        val b = exoBounds[slot] ?: return
+        val b = exoBounds[slot].fractions()
+        if (b == null) {
+            val lp = host.layoutParams
+            if (lp?.width != ViewGroup.LayoutParams.MATCH_PARENT || lp?.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                host.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            if (raisedSlot == slot) lowerSurface(slot)
+            return
+        }
         val fw = frame.width
         val fh = frame.height
         if (fw <= 0 || fh <= 0) return
@@ -193,21 +209,45 @@ class JaskActivity : RuneActivity() {
         lp.topMargin = top
         lp.gravity = Gravity.TOP or Gravity.START
         host.layoutParams = lp
-        // A full-frame pane goes above the other hosts (still under the translucent RuneView)
-        // so full screen covers them; reordering siblings keeps their surfaces attached.
-        if (b[0] <= 0.0001f && b[1] <= 0.0001f && b[0] + b[2] >= 0.9999f && b[1] + b[3] >= 0.9999f) raiseHost(frame, host)
+        // Raise the actual SurfaceView sublayer for a full-frame pane, not just the view order:
+        // Android stacks equal media layers by creation order. RuneView stays on top in its panel layer.
+        if (exoBounds[slot].full) raiseSurface(slot) else if (raisedSlot == slot) lowerSurface(slot)
     }
 
     private fun applyAllBounds() {
         for (slot in 0 until EXO_SLOTS) if (exoHosts.get(slot) != null) applyBounds(slot)
     }
 
-    private fun raiseHost(frame: FrameLayout, host: ExoHost) {
-        val rune = frame.indexOfChild(runeView)
-        if (rune < 0 || frame.indexOfChild(host) == rune - 1) return
-        // Reorder siblings without detaching: a SurfaceView keeps its surface while attached.
-        frame.bringChildToFront(host)
-        frame.bringChildToFront(runeView)
+    private fun raiseSurface(slot: Int) {
+        if (raisedSlot == slot) return
+        raisedSlot = slot
+        val flags = surfaceOverlayFlags(EXO_SLOTS, slot)
+        for (i in 0 until EXO_SLOTS) exoHosts.get(i)?.setSurfaceOverlay(flags[i])
+    }
+
+    private fun lowerSurface(slot: Int) {
+        if (raisedSlot != slot) return
+        raisedSlot = -1
+        val flags = surfaceOverlayFlags(EXO_SLOTS, -1)
+        for (i in 0 until EXO_SLOTS) exoHosts.get(i)?.setSurfaceOverlay(flags[i])
+    }
+
+    /** A matching close or session end forgets the slot's bounds so a plain single open fills the frame again. */
+    private fun resetBounds(slot: Int) {
+        exoBounds[slot].closed()
+        val host = exoHosts.get(slot)
+        if (host != null) {
+            host.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        if (raisedSlot == slot) lowerSurface(slot)
+    }
+
+    private fun refreshHold() {
+        val held = heldForPicture || heldForAway
+        for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.setHeld(held)
     }
 
     /**
@@ -389,6 +429,11 @@ class JaskActivity : RuneActivity() {
     override fun onStart() {
         super.onStart()
         started = true
+        // Back in sight: release the away hold, restoring each pane's own play/pause intent.
+        if (heldForAway) {
+            heldForAway = false
+            refreshHold()
+        }
         TvVoice.here()
         PlayerService.back(this)
         diagLine("onStart")
@@ -424,10 +469,13 @@ class JaskActivity : RuneActivity() {
         for (slot in 0 until EXO_SLOTS) {
             exoHosts.get(slot)?.release()
             exoHosts.set(slot, null)
-            exoBounds[slot] = null
+            exoBounds[slot].closed()
+            exoFences[slot] = PaneFence()
         }
         exoErrors = List(EXO_SLOTS) { "" }
+        raisedSlot = -1
         heldForPicture = false
+        heldForAway = false
         exoFrame = null
         soundEffectsObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         soundEffectsObserver = null
@@ -602,16 +650,14 @@ class JaskActivity : RuneActivity() {
         if (isInPictureInPictureMode) {
             // Several panes don't play on in the little window; hold them all and keep the hosts
             // and session for the return. One pane keeps playing as before.
-            if (activeHosts() > 1) {
-                heldForPicture = true
-                for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.holdForSwitch()
-            }
+            if (holdsMultiview(activeHosts())) heldForPicture = true
+            refreshHold()
             runeView.onResume()
         } else {
             applySystemBars(hidden = playing)
             if (heldForPicture) {
                 heldForPicture = false
-                for (slot in 0 until EXO_SLOTS) exoHosts.get(slot)?.resumeAfterHold()
+                refreshHold()
             }
             if (started) leftPicture = true else PlayerService.gone(isTv(), closed = true)
         }
@@ -629,7 +675,15 @@ class JaskActivity : RuneActivity() {
         diagLine("onStop changingConfigurations=$isChangingConfigurations")
         started = false
         TvVoice.gone()
-        if (!isChangingConfigurations) PlayerService.gone(isTv(), closed = leftPicture)
+        if (!isChangingConfigurations) {
+            // Multiview is held on going out of sight even under Sound only, where outside.rs keeps
+            // the service and skips pause_now. Single playback keeps its existing policy.
+            if (holdsMultiview(activeHosts())) {
+                heldForAway = true
+                refreshHold()
+            }
+            PlayerService.gone(isTv(), closed = leftPicture)
+        }
         leftPicture = false
         super.onStop()
     }
@@ -824,10 +878,13 @@ class JaskActivity : RuneActivity() {
                 val a = current.get()
                 var waiting = false
                 if (a != null && a.isTv() && fps > 0f) {
-                    val id = runCatching { a.pickMode(fps) }.getOrNull()
-                    if (id != null) {
+                    // Only one active pane may drive a display-mode change: with two panes the
+                    // other would stay paused after the matching opener resumes its own generation.
+                    val only = a.soleActiveHost()
+                    val id = if (only != null) runCatching { a.pickMode(fps) }.getOrNull() else null
+                    if (only != null && id != null) {
                         // Only now: pausing before knowing whether a switch is needed made every film hitch as it began.
-                        for (slot in 0 until EXO_SLOTS) runCatching { a.exoHosts.get(slot)?.holdForSwitch() }
+                        runCatching { only.holdForSwitch() }
                         runCatching { a.preferMode(id) }
                         switching = true
                         waiting = true
@@ -884,30 +941,63 @@ class JaskActivity : RuneActivity() {
             }
         }
 
+        private fun openUnavailable(gen: Int): String =
+            // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error directly
+            // instead of spending its retries on it.
+            "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||"
+
         @JvmStatic
-        fun exoOpen(slot: Int, gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String, subsMode: Int, headers: String, fill: Boolean) {
+        fun exoOpen(
+            slot: Int, gen: Int, url: String, userAgent: String, startMs: Long, isLive: Boolean, audioLang: String,
+            subsMode: Int, headers: String, fill: Boolean, audible: Boolean, volume: Float,
+        ) {
             main.post {
-                val host = if (slot in 0 until EXO_SLOTS) {
-                    runCatching { current.get()?.exoHostOrNull(slot) }
-                        .onFailure { Log.e("jasktv-exo", "exo host $slot create failed", it) }
-                        .getOrNull()
-                } else {
+                val a = current.get()
+                if (slot !in 0 until EXO_SLOTS) {
                     Log.e("jasktv-exo", "exoOpen bad slot=$slot")
-                    null
+                    return@post
                 }
-                val opened = host != null && runCatching {
-                    host.open(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill)
-                }.onFailure { Log.e("jasktv-exo", "exoOpen slot=$slot failed", it) }.isSuccess
-                if (slot in 0 until EXO_SLOTS) {
-                    // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error
-                    // directly instead of spending its retries on it. Only this slot's snapshot.
-                    setExoError(slot, if (opened) "" else "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|ExoPlayer unavailable on this device||")
+                if (a == null) {
+                    setExoError(slot, openUnavailable(gen))
+                    return@post
                 }
+                // A close that arrived before the slot had a host must reject this open before
+                // the host is built or any media is prepared.
+                if (!a.exoFences[slot].allows(gen)) {
+                    Log.i("jasktv-exo", "open rejected slot=$slot gen=$gen (closed/outdated)")
+                    return@post
+                }
+                val host = runCatching { a.exoHostOrNull(slot) }
+                    .onFailure { Log.e("jasktv-exo", "exo host $slot create failed", it) }
+                    .getOrNull()
+                val opened = if (host == null) {
+                    false
+                } else {
+                    // Carry an active PiP/background hold into a late open before preparing it.
+                    host.setHeld(a.heldForPicture || a.heldForAway)
+                    // An audible open releases the old chosen pane's focus before the new one asks for it.
+                    for (i in slotsToMuteBefore(EXO_SLOTS, slot, audible)) a.exoHosts.get(i)?.muteForOther()
+                    runCatching {
+                        host.open(gen, url, userAgent, startMs, isLive, audioLang, subsMode, headers, fill, audible, volume)
+                    }.onFailure { Log.e("jasktv-exo", "exoOpen slot=$slot failed", it) }.isSuccess
+                }
+                setExoError(slot, if (opened) "" else openUnavailable(gen))
             }
         }
 
         @JvmStatic
-        fun exoClose(slot: Int, gen: Int) = withExoHost(slot, "exoClose") { it.close(gen) }
+        fun exoClose(slot: Int, gen: Int) {
+            main.post {
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    if (slot !in 0 until EXO_SLOTS) return@runCatching
+                    // Record the tombstone even when this slot has no host yet (close racing first open).
+                    a.exoFences[slot].close(gen)
+                    val host = a.exoHosts.get(slot)
+                    if (host != null && host.close(gen)) a.resetBounds(slot)
+                }.onFailure { Log.e("jasktv-exo", "exoClose slot=$slot failed", it) }
+            }
+        }
 
         /** Closes every slot's current item, leaving the hosts attached and their players warm. */
         @JvmStatic
@@ -915,7 +1005,10 @@ class JaskActivity : RuneActivity() {
             main.post {
                 runCatching {
                     val a = current.get() ?: return@runCatching
-                    for (slot in 0 until EXO_SLOTS) a.exoHosts.get(slot)?.closeCurrent()
+                    for (slot in 0 until EXO_SLOTS) {
+                        a.exoHosts.get(slot)?.closeCurrent()
+                        a.resetBounds(slot)
+                    }
                     exoErrors = List(EXO_SLOTS) { "" }
                 }.onFailure { Log.e("jasktv-exo", "exoCloseAll failed", it) }
             }
@@ -944,10 +1037,22 @@ class JaskActivity : RuneActivity() {
         fun exoSelectTrack(slot: Int, gen: Int, kind: Int, groupIndex: Int, index: Int) =
             withExoHost(slot, "exoSelectTrack") { it.selectTrack(gen, kind, groupIndex, index) }
 
-        /** Only the chosen pane is audible; the others mute and drop audio focus. */
+        /** Only the chosen pane is audible; the others mute and drop audio focus before the new one asks. */
         @JvmStatic
-        fun exoSetAudible(slot: Int, gen: Int, on: Boolean, volume: Float) =
-            withExoHost(slot, "exoSetAudible") { it.setAudible(gen, on, volume) }
+        fun exoSetAudible(slot: Int, gen: Int, on: Boolean, volume: Float) {
+            main.post {
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    if (slot !in 0 until EXO_SLOTS) return@runCatching
+                    val host = a.exoHosts.get(slot)
+                    if (on) {
+                        if (host == null || !host.isCurrent(gen)) return@runCatching
+                        for (i in slotsToMuteBefore(EXO_SLOTS, slot, true)) a.exoHosts.get(i)?.muteForOther()
+                    }
+                    host?.setAudible(gen, on, volume)
+                }.onFailure { Log.e("jasktv-exo", "exoSetAudible slot=$slot failed", it) }
+            }
+        }
 
         /** Fractional pane bounds (x, y, width, height of the frame), converted to pixels on the main thread. */
         @JvmStatic
@@ -978,5 +1083,94 @@ class JaskActivity : RuneActivity() {
             if (slot !in 0 until EXO_SLOTS) return ""
             return runCatching { current.get()?.exoHosts?.get(slot)?.tracksString ?: "" }.getOrDefault("")
         }
+    }
+}
+
+/** Fractional pane bounds for one slot; null means fill the frame, as single playback always did. */
+internal class PaneBounds {
+    private var bounds: FloatArray? = null
+
+    fun set(x: Float, y: Float, w: Float, h: Float) {
+        fun unit(v: Float): Float = if (v.isNaN()) 0f else v.coerceIn(0f, 1f)
+        val bx = unit(x)
+        val by = unit(y)
+        val bw = unit(w).coerceAtMost(1f - bx)
+        val bh = unit(h).coerceAtMost(1f - by)
+        bounds = floatArrayOf(bx, by, bw, bh)
+    }
+
+    /** Matching close or session end forgets the slot's bounds so the next single open fills the frame. */
+    fun closed() { bounds = null }
+
+    fun fractions(): FloatArray? = bounds?.copyOf()
+
+    val full: Boolean
+        get() {
+            val b = bounds ?: return true
+            return b[0] <= 0.0001f && b[1] <= 0.0001f && b[0] + b[2] >= 0.9999f && b[1] + b[3] >= 0.9999f
+        }
+}
+
+/** Which hosts' video surfaces are raised on the media layer: only the full-screen slot, if any. */
+internal fun surfaceOverlayFlags(slots: Int, raised: Int): BooleanArray = BooleanArray(slots) { it == raised }
+
+/** The one active slot, or -1 when zero or several panes are active. */
+internal fun soleActiveSlot(active: BooleanArray): Int {
+    var found = -1
+    for (i in active.indices) {
+        if (!active[i]) continue
+        if (found >= 0) return -1
+        found = i
+    }
+    return found
+}
+
+/** Multiview (two or more panes) holds on leaving; one pane keeps the existing single-player policy. */
+internal fun holdsMultiview(activePanes: Int): Boolean = activePanes > 1
+
+/** Slots whose sound must be released before [chosen] takes audio focus; none when muting. */
+internal fun slotsToMuteBefore(slots: Int, chosen: Int, on: Boolean): IntArray =
+    if (!on) IntArray(0) else IntArray(slots) { it }.filter { it != chosen }.toIntArray()
+
+/** Checks for the JaskActivity multiview rules above; no device needed. */
+internal object JaskActivityRulesTest {
+    fun matchingCloseResetsStaleBoundsForTheNextSingleOpen() {
+        val bounds = PaneBounds()
+        bounds.set(0f, 0f, 0.5f, 1f)
+        check(bounds.fractions() != null && !bounds.full)
+        bounds.closed()
+        check(bounds.fractions() == null && bounds.full)
+    }
+
+    fun explicitBoundsForTheNextOpenSurviveAfterClose() {
+        val bounds = PaneBounds()
+        bounds.set(0f, 0f, 0.5f, 1f)
+        bounds.closed()
+        bounds.set(0f, 0f, 1f, 0.5f) // supplied for the next open
+        check(bounds.fractions()?.get(3) == 0.5f)
+    }
+
+    fun surfaceOverlayFollowsTheChosenFullScreenSlotNotCreationOrder() {
+        check(surfaceOverlayFlags(4, 0).contentEquals(booleanArrayOf(true, false, false, false)))
+        check(surfaceOverlayFlags(4, 1).contentEquals(booleanArrayOf(false, true, false, false)))
+        check(surfaceOverlayFlags(4, -1).contentEquals(booleanArrayOf(false, false, false, false)))
+    }
+
+    fun frameRateSwitchOnlyWithOneActivePane() {
+        check(soleActiveSlot(booleanArrayOf(false, true, false, false)) == 1)
+        check(soleActiveSlot(booleanArrayOf(true, true, false, false)) == -1)
+        check(soleActiveSlot(booleanArrayOf(false, false, false, false)) == -1)
+    }
+
+    fun multiviewHoldsAwayAndInPictureButSingleDoesNot() {
+        check(holdsMultiview(2))
+        check(holdsMultiview(3))
+        check(!holdsMultiview(1))
+        check(!holdsMultiview(0))
+    }
+
+    fun soundChangeMutesOldPanesBeforeTheNewChosenOne() {
+        check(slotsToMuteBefore(4, 1, true).contentEquals(intArrayOf(0, 2, 3)))
+        check(slotsToMuteBefore(4, 1, false).isEmpty())
     }
 }
