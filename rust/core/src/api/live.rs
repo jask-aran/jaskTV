@@ -711,6 +711,29 @@ impl Guide {
         out.into_iter().collect()
     }
 
+    /// Whether a station is in the cached lists, including whether an Xtream id is a number.
+    pub(super) fn cached(&self, core: &Core, key: &str) -> bool {
+        let Some(rest) = key.strip_prefix("live|") else { return false };
+        let Some((uid, id)) = rest.split_once('|') else { return false };
+        let kind = core.link.synced(|s| {
+            let p = s.playlists.get(uid)?;
+            if p["enabled"] == false { return None; }
+            p["kind"].as_str().map(str::to_string)
+        });
+        match kind.as_deref() {
+            Some("XTREAM") => id.parse::<u64>().is_ok(),
+            Some("M3U" | "STALKER") => {
+                let source = core.link.synced(|s| {
+                    let p = s.playlists.get(uid)?;
+                    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                    Some(crate::provider::source_key(text("kind"), text("url"), text("username")))
+                });
+                source.is_some_and(|source| self.link(&source, id).is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Where a station plays from in a list that says so (an M3U's address, a Stalker portal's command), by stream id.
     fn link(&self, source: &str, id: &str) -> Option<String> {
         let listings = self.listings.lock().unwrap();

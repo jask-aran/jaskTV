@@ -1070,18 +1070,46 @@ pub fn holder(core: &Core, key: &str) -> Option<Value> {
     login_for(core, key)?.1
 }
 
-/// The login `key` is played on, as the home server or this core has it, and who is in the way there.
-fn login_for(core: &Core, key: &str) -> Option<(Value, Option<Value>)> {
-    let playlist = key.split('|').nth(1)?.to_string();
-    core.api.login_of_playlist(core, &playlist)?;
-    let me = core.link.identity()?.0;
+/// The home server's view of the logins when it answers: it sees other networks too.
+fn located(core: &Core) -> Option<Value> {
     let told = core.link.in_app().then(|| core.api.core()).flatten().and_then(|core| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(get(&core, Duration::from_secs(2))));
         rx.recv_timeout(if crate::far::server().is_some() { PATIENCE_FAR } else { PATIENCE }).ok().flatten()
     });
+    told.filter(|t| t["logins"].is_array())
+}
+
+/// What other devices are watching, from the home server if it answers, else this core's cached rows. Asks no provider.
+pub(crate) fn snapshot(core: &Core) -> Value {
+    located(core).unwrap_or_else(|| table_mode(core, false))
+}
+
+/// This core's cached rows alone, without asking the home server or refreshing any provider's count.
+pub(crate) fn snapshot_local(core: &Core) -> Value {
+    table_mode(core, false)
+}
+
+/// How many fresh other-device watchers `playlist` has in `table`, and the first row (the holder card, before its name).
+pub(crate) fn watchers(table: &Value, core: &Core, playlist: &str) -> Option<(usize, Option<Value>)> {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let mut login = table["logins"].as_array()?.iter().find(|l| l["playlists"].as_array().is_some_and(|p| p.iter().any(|u| u.as_str() == Some(playlist))))?.clone();
+    // One that this device had stopped itself is out of the way, whatever the server still says.
+    let ours = login["ours"].as_array_mut()?;
+    let state = LOGINS.state.lock().unwrap();
+    ours.retain(|o| !state.rows.values().flatten().any(|r| r.released && o["device"] == r.device));
+    drop(state);
+    let watching = fresh_watchers(&login, &me);
+    Some((watching.len(), watching.first().map(|r| (**r).clone())))
+}
+
+/// The login `key` is played on, as the home server or this core has it, and who is in the way there.
+fn login_for(core: &Core, key: &str) -> Option<(Value, Option<Value>)> {
+    let playlist = key.split('|').nth(1)?.to_string();
+    core.api.login_of_playlist(core, &playlist)?;
+    let me = core.link.identity()?.0;
     // No server, or none that answers: the devices linked to this one say themselves what they play.
-    let table = told.filter(|t| t["logins"].is_array()).unwrap_or_else(|| table(core));
+    let table = located(core).unwrap_or_else(|| table(core));
     let mut login = table["logins"].as_array()?.iter().find(|l| l["playlists"].as_array().is_some_and(|p| p.iter().any(|u| *u == playlist)))?.clone();
     // One that this device had stopped itself is out of the way, whatever the server still says.
     let ours = login["ours"].as_array_mut()?;
@@ -1100,21 +1128,26 @@ pub(crate) fn by(core: &Core) -> Value {
     json!({ "name": core.link.name(), "who": core.link.who() })
 }
 
-/// Whoever of `login`'s watchers must be asked before `me` plays: none while the account has a stream to spare. A
-/// channel's preview is nobody's film: it isn't asked about.
-fn in_the_way(login: &Value, me: &str) -> Option<Value> {
+/// The fresh rows of other devices watching `login`.
+fn fresh_watchers<'a>(login: &'a Value, me: &str) -> Vec<&'a Value> {
     // Its account has nothing open, asked just now, though it has "played" for a while: it closed without a word.
     let nothing_open = login["streams"] == 0 && login["asked"].as_u64().is_some_and(|s| s <= 10);
-    let mut watching = login["ours"].as_array()?.iter().filter(|o| {
+    login["ours"].as_array().into_iter().flatten().filter(|o| {
         o["device"] != me
             && o["blocks"] == true
             && o["kind"] == "play"
             && o["heard"].as_u64().is_some_and(|s| s <= if o["far"] == true { FRESH_FAR } else { FRESH })
             && (o["paused"] == true || !nothing_open || o["seconds"].as_u64().unwrap_or(0) < 30)
-    });
+    }).collect()
+}
+
+/// Whoever of `login`'s watchers must be asked before `me` plays: none while the account has a stream to spare. A
+/// channel's preview is nobody's film: it isn't asked about.
+fn in_the_way(login: &Value, me: &str) -> Option<Value> {
+    let watching = fresh_watchers(login, me);
+    let first = watching.first().map(|r| (**r).clone())?;
     let allowed = login["allowed"].as_u64().unwrap_or(1).max(1) as usize;
-    let first = watching.next()?.clone();
-    (1 + watching.count() >= allowed).then_some(first)
+    (watching.len() >= allowed).then_some(first)
 }
 
 /// POST /api/logins/stop {k, device}: has that device let go of its stream, and answers once it has: {"ok": true}, or
@@ -1207,6 +1240,18 @@ pub fn rest_for(strangers: bool, again: bool) -> Duration {
 }
 
 fn table(core: &Core) -> Value {
+    table_mode(core, true)
+}
+
+/// Schedules the provider's next count only for a view that asks for one; a cached holder lookup passes false.
+pub(crate) fn refresh_counts(refresh: bool, count_soon: impl FnOnce()) {
+    if refresh {
+        count_soon();
+    }
+}
+
+/// `refresh`: ask the provider to count again in the background. Never when only a holder is being looked up.
+fn table_mode(core: &Core, refresh: bool) -> Value {
     let now = Instant::now();
     let own = here(core);
     let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
@@ -1243,7 +1288,7 @@ fn table(core: &Core) -> Value {
         })
         .collect();
     drop(state);
-    core.provider.count_soon(ASK);
+    refresh_counts(refresh, || core.provider.count_soon(ASK));
     json!({ "server": core.link.serves(), "passes": crate::pass::on(core), "logins": logins })
 }
 

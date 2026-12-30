@@ -3032,6 +3032,50 @@ impl Api {
         Some((self.redirected(&input, agent.as_deref()), agent.unwrap_or_default()))
     }
 
+    /// Whether cached playlists, catalogue, channels or own files can play `key`; asks no provider and opens nothing.
+    pub(crate) fn known_key(&self, core: &Core, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("own:") {
+            if id.starts_with("jf-") && self.jellyfin.contains(core, id) {
+                return true;
+            }
+            if core.media.as_ref().is_some_and(|m| m.file(id).is_some()) || core.library.as_ref().is_some_and(|l| l.file(id).is_some()) {
+                return true;
+            }
+            return core.link.in_app() && self.remote_media.contains(core, id);
+        }
+        if key.starts_with("tor|") {
+            return addons::Key::parse(key).is_some();
+        }
+        if key.starts_with("add|") {
+            let Some(k) = addons::Key::parse(key) else { return false };
+            return if k.addon == crate::free::ADDON { crate::free::film(k.tmdb).is_some() } else { true };
+        }
+        if key.starts_with("live|") {
+            return self.live.cached(core, key);
+        }
+        let mut parts = key.splitn(3, '|');
+        let (kind, uid, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let Some(ix) = self.index() else { return false };
+        let Some(li) = ix.logins.iter().position(|l| l.uid == uid) else { return false };
+        match kind {
+            "movie" => ix.film_of(li, rest).is_some_and(|id| ix.films(id).iter().any(|c| c.login == li && c.stream.as_str() == rest)),
+            "ep" => {
+                let Some((series_id, id)) = rest.split_once('/') else { return false };
+                if ix.show_of(li, series_id).is_none() {
+                    return false;
+                }
+                let Some(l) = ix.logins.get(li) else { return false };
+                let held = self.series.lock().unwrap().get(&format!("{}|{series_id}", l.uid)).cloned();
+                let eps = held.or_else(|| {
+                    let file = self.series_file(l, series_id);
+                    serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok().map(|v| (Instant::now(), Arc::new(series::read(&v))))
+                });
+                eps.is_none_or(|(_, eps)| eps.iter().any(|e| &*e.id == id))
+            }
+            _ => false,
+        }
+    }
+
     /// One of the account's playlists on a login.
     pub(crate) fn playlist_of_login(&self, core: &Core, login: &str) -> Option<String> {
         core.provider.logins().into_iter().find(|(k, ..)| k == login).and_then(|(_, _, uids)| uids.into_iter().next())
