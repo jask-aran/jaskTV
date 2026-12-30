@@ -28,7 +28,7 @@ impl Page {
         let tells = crate::notices::tells().then_some(Page::Notifications);
         let preview = preview();
         Page::EVERY.into_iter()
-            .filter(|p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || preview))
+            .filter(move |p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || preview))
                 && (*p != Page::Recordings || crate::recordings::enabled()))
             .flat_map(move |p| [Some(p), tells.filter(|_| p == Page::Playback)]).flatten()
     }
