@@ -5776,11 +5776,16 @@ fn time_left(pos: &Position) -> Option<String> {
     Some(if m >= 60 { format!("{}h {}m left", m / 60, m % 60) } else { format!("{m}m left") })
 }
 
+/// The words on the watchlist pill, shared with the room kept for it before the files arrive.
+fn watchlist_words(s: &State, card: &Card) -> &'static str {
+    if s.watchlist_pending { "Saving…" } else if s.watchlisted(card) { "On Watchlist" } else { "Watchlist" }
+}
+
 /// The show's button names the episode Play will start, so Sources counts copies of just that episode.
 fn watchlist_action(s: &State, card: &Card) -> El {
     let saved = s.watchlisted(card);
     let target = card.clone();
-    let text = if s.watchlist_pending { "Saving…" } else if saved { "On Watchlist" } else { "Watchlist" };
+    let text = watchlist_words(s, card);
     title_growth_slot(s, "watchlist-toggle", 58.0 + text.chars().count() as f32 * 9.0,
         title_action(s, "watchlist-toggle", text, if saved { &icons::STAR_FILLED } else { &icons::STAR }, saved)
         .on_press(move |s: &mut State| s.toggle_watchlist(target.clone())))
@@ -5890,17 +5895,118 @@ fn title_action(s: &State, key: &str, text: &str, glyph: &'static rune::Icon, ac
         .child(label(text, if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).truncate())
 }
 
+/// The gap between title action pills, including between wrapped lines.
+const TITLE_ACTION_GAP: f32 = 10.0;
+
+/// A title action pill's fixed height: TV keeps its shorter native control, a computer or phone 48pt.
+fn title_action_pill_h() -> f32 { if on_tv() { tv_metrics::TITLE_PILL_H } else { 48.0 } }
+
+/// The width a title action's label needs, from conservative per-letter shares as `stats_fact_value_lines` does: Rune
+/// measures as it draws, so a wider estimate keeps a translated label's wrapped pill inside the room kept for it.
+fn title_action_text_w(text: &str, size: f32) -> f32 {
+    let em = |c: char| match c {
+        ' ' => 0.34, '·' | ':' | '.' | ',' | '\'' | '’' | '!' | '|' => 0.38, 'i' | 'I' | 'l' => 0.34,
+        'm' | 'M' | 'w' | 'W' => 0.95, '0'..='9' => 0.70, 'A'..='Z' => 0.72,
+        't' | 'f' | 'r' | 'j' => 0.44, 'a' | 'c' | 'e' | 'o' | 's' | 'n' | 'u' | 'v' | 'x' | 'y' | 'z' => 0.58,
+        'b' | 'd' | 'g' | 'h' | 'k' | 'p' | 'q' => 0.62, _ => 0.72,
+    };
+    text.chars().map(|c| em(c) * size).sum()
+}
+
+/// A labelled title action pill's own width (padding, icon, gap and label).
+fn title_action_pill_w(text: &str) -> f32 {
+    let (pad, icon, gap, size) = if on_tv() { (28.0, 15.0, 7.0, tv_metrics::BODY) } else { (32.0, 18.0, 8.0, 14.0) };
+    pad + icon + gap + title_action_text_w(text, size)
+}
+
+/// A title action slot's width including its horizontal growth pad: TV keeps the pad constantly, off TV only focus moves it.
+fn title_action_slot_w(s: &State, pill: f32, est: f32) -> f32 {
+    let extra = (card_grow(s) - 1.0).max(0.0);
+    if on_tv() { pill + est * extra } else { pill }
+}
+
+/// The Play slot keeps its named width and its growth only on its inside edge, as `title_growth_slot` pads it.
+fn title_play_slot_w(s: &State, width: f32) -> f32 {
+    let extra = (card_grow(s) - 1.0).max(0.0);
+    if on_tv() { width * (1.0 + extra * 0.5) } else { width }
+}
+
+/// How many lines a wrapping row of `widths` takes in `width`, `gap` apart; a button wider than the row keeps a line of
+/// its own. An empty row still keeps one line.
+fn title_action_lines(widths: &[f32], width: f32, gap: f32) -> usize {
+    let mut lines = 1usize;
+    let mut used = 0.0f32;
+    for &w in widths {
+        if used > 0.0 && used + gap + w > width { lines += 1; used = w; } else { used = if used == 0.0 { w } else { used + gap + w }; }
+    }
+    lines
+}
+
+/// The height one line of title action slots takes, vertical growth pad included.
+fn title_action_line_h(s: &State) -> f32 {
+    let pill = title_action_pill_h();
+    pill + 2.0 * (pill * (card_grow(s) - 1.0).max(0.0) * 0.5 + 1.0)
+}
+
+/// The action row's Play and Sources widths, shared by the row and the room kept before the files arrive.
+fn title_play_widths(card: &Card, width: f32) -> (f32, f32) {
+    let phone = compact();
+    let source = if phone { if card.show { 156.0 } else { (width * 0.43).clamp(128.0, 150.0) } } else { 150.0 };
+    let play = if card.tmdb.is_some() && phone { (width - source - 10.0).max(0.0) }
+        else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W }
+        else if width < 900.0 { 230.0 } else { 310.0 };
+    (source, play)
+}
+
+/// The height the title's action row keeps before and after its files are known: every control that row can hold, and
+/// its room for a longer label wrapping onto another line. The Watch together pill shares this row only on a computer;
+/// on a phone and a TV it keeps its own line below.
+fn title_actions_reserve_h(s: &State, card: &Card, width: f32) -> f32 {
+    let phone = compact();
+    let tv = on_tv();
+    let (source_width, play_width) = title_play_widths(card, width);
+    let mut widths: Vec<f32> = vec![title_play_slot_w(s, play_width)];
+    let source_est = if phone { source_width } else if tv { 153.0 } else { 180.0 };
+    if card.tmdb.is_some() {
+        if phone {
+            widths.push(source_width);
+        } else {
+            let sources = if card.show { "Show sources" } else { "Sources · 999" };
+            let pill = title_action_pill_w(sources).max(title_action_pill_w("Find a torrent") + 4.0);
+            widths.push(title_action_slot_w(s, pill, source_est));
+        }
+        let words = watchlist_words(s, card);
+        let est = 58.0 + words.chars().count() as f32 * 9.0;
+        widths.push(title_action_slot_w(s, title_action_pill_w(words), est));
+    }
+    let side = title_action_pill_h();
+    widths.push(title_action_slot_w(s, side, side));
+    if cfg!(linked) && crate::devices::linked() {
+        let words = "Play on";
+        widths.push(title_action_slot_w(s, title_action_pill_w(words), 58.0 + words.chars().count() as f32 * 9.0));
+    }
+    if desktop_layout() {
+        widths.push(title_action_slot_w(s, side, side));
+        let (words, _) = rooms::title_words(s);
+        let est = (70.0 + words.chars().count() as f32 * 9.0).min(260.0);
+        widths.push(title_action_slot_w(s, title_action_pill_w(&words), est));
+    } else {
+        let est = 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0;
+        widths.push(title_action_slot_w(s, title_action_pill_w(MANAGE_FILES), est));
+    }
+    let lines = title_action_lines(&widths, width, TITLE_ACTION_GAP).max(if phone { 2 } else { 1 });
+    title_action_line_h(s) * lines as f32 + TITLE_ACTION_GAP * (lines - 1) as f32
+}
+
 /// The room of [`play_buttons`] until it's known what can be played, so nothing under them moves when they come.
-fn actions_room(s: &State, page: Option<&TitlePage>, width: f32) -> El {
-    let pill = if on_tv() { tv_metrics::TITLE_PILL_H } else { 48.0 };
-    let line = pill + 2.0 * (pill * (card_grow(s) - 1.0).max(0.0) * 0.5 + 1.0);
-    // A phone has Play and Sources on one line and Watchlist on the next.
-    let high = if compact() { 2.0 * line + 10.0 } else { line };
-    let mut room = row().key("title-room").w(width).h(high).items_center();
+fn actions_room(s: &State, page: Option<&TitlePage>, width: f32, high: f32) -> El {
+    let mut room = row().key("title-room").w(width).min_h(high).items_center();
     if compact() { room = room.justify_center(); }
     // What is at hand comes within a frame or two: no words for that long.
     let said = if s.page_retry.is_some() { "Couldn’t load this. Trying again…" } else if page.is_some() { "Loading…" } else { return room };
-    room.child(label(said, 14.0, 400.0, c(DIM)).wrap())
+    room = room.child(label(said, 14.0, 400.0, c(DIM)).wrap());
+    if desktop_layout() { room = room.gap(TITLE_ACTION_GAP).child(rooms::title_button(s)); }
+    room
 }
 
 /// The room a show's Record control takes below the actions row, and the gap above it; both the room made while a
@@ -5908,15 +6014,22 @@ fn actions_room(s: &State, page: Option<&TitlePage>, width: f32) -> El {
 const TITLE_RECORD_H: f32 = 60.0;
 const TITLE_RECORD_GAP: f32 = 10.0;
 
-/// A title's Play row (or its room while the files are still coming) and, for a show, Record under it.
+/// A title's Play row (or its room while the files are still coming), the Watch together pill on its own line on a phone
+/// and a TV, and, for a show, Record under it.
 fn title_actions(s: &State, page: Option<&TitlePage>, card: &Card, eps: &[(Episode, usize)], width: f32) -> El {
+    let high = title_actions_reserve_h(s, card, width);
     let actions = match page.filter(|p| !p.waits_for("files")) {
-        Some(p) => play_buttons(s, p, card, eps, width),
-        None => actions_room(s, page, width),
+        Some(p) => col().w(width).min_h(high).child(play_buttons(s, p, card, eps, width)),
+        None => actions_room(s, page, width, high),
     };
-    let Some(record) = recordings::title_control(s, card) else { return actions };
-    col().w(width).gap(TITLE_RECORD_GAP).child(actions)
-        .child(row().w(width).h(TITLE_RECORD_H).items_center().justify_center().child(record))
+    let mut out = col().w(width).gap(TITLE_RECORD_GAP).child(actions);
+    if !desktop_layout() {
+        // It took its own wrapped line before; keeping that line outside the Play row means its room is the same
+        // whether the files are known yet, and a translated label can use the line's height without moving anything.
+        out = out.child(row().w(width).h(title_action_line_h(s)).items_center().child(rooms::title_button(s)));
+    }
+    let Some(record) = recordings::title_control(s, card) else { return out };
+    out.child(row().w(width).h(TITLE_RECORD_H).items_center().justify_center().child(record))
 }
 
 /// What a title's Play button plays.
@@ -5972,7 +6085,7 @@ fn play_buttons(
     let Some(ToPlay { item, pos, episode, count }) = to_play(page, card, eps) else {
         // Nothing playable: the note and the Watchlist pill share the one actions row (wrapping and
         // centring on a phone), instead of stacking as two loose rows.
-        let mut actions = row().w(width).gap(10.0).items_center().flex_wrap();
+        let mut actions = row().w(width).gap(TITLE_ACTION_GAP).items_center().flex_wrap();
         if compact() { actions = actions.justify_center(); }
         actions = actions.child(label(
             "Not in your library or on your server",
@@ -5991,7 +6104,7 @@ fn play_buttons(
         if card.tmdb.is_some() {
             actions = actions.child(watchlist_action(s, card));
         }
-        actions = actions.child(rooms::title_button(s));
+        if desktop_layout() { actions = actions.child(rooms::title_button(s)); }
         return actions;
     };
     let resume = pos
@@ -6017,16 +6130,10 @@ fn play_buttons(
     // included) and apply `source_width` to the Sources pill below. A show's pill is wider (156pt)
     // and, with the tighter phone padding/icon below, its "Show sources" label gets ~110pt — it
     // truncated at the old 150pt/16pt-padding sizing ("Show sourc…") — while Play keeps the rest.
-    let source_width = if phone {
-        if card.show { 156.0 } else { (width * 0.43).clamp(128.0, 150.0) }
-    } else { 150.0 };
+    let (source_width, play_width) = title_play_widths(card, width);
     // A show's top button opens the show-wide overview; a movie's opens its own sheet directly.
     let show_card = whole_show(page, card);
     let sources_label = if show_card { "Show sources".to_string() } else if page.addons { "Sources".to_string() } else { format!("Sources · {count}") };
-    let play_width = if card.tmdb.is_some() && phone { (width - source_width - 10.0).max(0.0) }
-        else if phone { width } else if on_tv() { tv_metrics::TITLE_PLAY_W }
-        // Small windows keep the row's buttons on one line.
-        else if width < 900.0 { 230.0 } else { 310.0 };
     // Strong white primary pill: the one action that starts playback.
     let mut play = row()
         .key("play")
@@ -6084,7 +6191,7 @@ fn play_buttons(
         .child(icon(&icons::LAYERS, if phone { 16.0 } else if on_tv() { 15.0 } else { 18.0 }).color(Color::WHITE))
         .child(label(sources_label, if phone { 13.0 } else if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).truncate());
     if phone { sources = sources.w(source_width).center(); }
-    let mut actions = row().w(width).gap(10.0).items_center().flex_wrap();
+    let mut actions = row().w(width).gap(TITLE_ACTION_GAP).items_center().flex_wrap();
     if phone { actions = actions.justify_center(); }
     actions = actions.child(title_growth_slot(s, "play", play_width, play));
     if card.tmdb.is_some() {
@@ -6108,7 +6215,7 @@ fn play_buttons(
         let card = card.clone();
         actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
-    actions = actions.child(rooms::title_button(s));
+    if desktop_layout() { actions = actions.child(rooms::title_button(s)); }
     actions
 }
 
@@ -12266,5 +12373,28 @@ mod sources_instant_tests {
         assert_eq!(super::PILL_FORMATS.with(|c| c.get()), 0, "known services were formatted on every frame");
         assert_eq!(instant_pill(&src("otherbox")).as_deref(), Some("Instant · otherbox"));
         assert_eq!(super::PILL_FORMATS.with(|c| c.get()), 1, "an unknown service is still formatted once");
+    }
+}
+
+#[cfg(test)]
+mod title_action_room_tests {
+    use super::{title_action_lines, title_action_pill_w, title_action_text_w, TITLE_ACTION_GAP};
+
+    #[test]
+    fn a_longer_action_label_takes_a_line_its_room_counts() {
+        let short = ["Watchlist", "Manage files"];
+        let long = ["Watchlist", "Manage all the files of this title"];
+        let row = |labels: &[&str]| { let widths: Vec<f32> = labels.iter().map(|l| title_action_pill_w(l)).collect(); title_action_lines(&widths, 300.0, TITLE_ACTION_GAP) };
+        assert_eq!(row(&short), 1, "the two short pills fit one line at this width");
+        assert_eq!(row(&long), 2, "a longer translated label takes a line the room must keep");
+        assert_eq!(title_action_lines(&[], 300.0, TITLE_ACTION_GAP), 1, "an empty row still keeps one line");
+    }
+
+    #[test]
+    fn a_wide_label_is_measured_wider_than_a_narrow_one() {
+        assert!(title_action_text_w("WMWM", 14.0) > title_action_text_w("iiii", 14.0) + 20.0);
+        let (a, b) = (title_action_pill_w("Sources"), title_action_pill_w("Sources and episodes"));
+        assert_eq!(title_action_lines(&[a, b], a + b + TITLE_ACTION_GAP + 1.0, TITLE_ACTION_GAP), 1);
+        assert_eq!(title_action_lines(&[a, a], a * 2.0 + TITLE_ACTION_GAP - 1.0, TITLE_ACTION_GAP), 2);
     }
 }

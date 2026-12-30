@@ -8,12 +8,17 @@ use crate::rooms::{Snapshot, View};
 use crate::rooms::{self, Own, Stage};
 use rune::{Cx, ScrollSpec};
 
-/// The title page's Watch together pill. It opens the sheet without asking core anything.
-pub(crate) fn title_button(s: &State) -> El {
-    let (words, open) = rooms::with_snapshot(|snap| {
+/// The words on the title page's Watch together pill, and whether a room is open: shared with the page's room estimate.
+pub(super) fn title_words(s: &State) -> (String, bool) {
+    rooms::with_snapshot(|snap| {
         let words = if snap.open && !snap.code.is_empty() { format!("Room · {}", snap.code) } else { "Watch together".into() };
         (words, snap.open)
-    });
+    })
+}
+
+/// The title page's Watch together pill. It opens the sheet without asking core anything.
+pub(crate) fn title_button(s: &State) -> El {
+    let (words, open) = title_words(s);
     let est = 70.0 + words.chars().count() as f32 * 9.0;
     let base = super::title_action(s, "watch-together", &words, &icons::DEVICES, open)
         .on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx));
