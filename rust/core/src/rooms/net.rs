@@ -31,23 +31,23 @@ const WITHIN: Duration = Duration::from_secs(8);
 /// How long the other side has in all to receive a last frame before the connection closes.
 const LAST_WAIT: Duration = Duration::from_secs(2);
 /// A guest's clock is kept fresh by a ping this often, which also keeps the connection alive.
-const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
+const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(2) };
 /// How long the host may stay silent before a guest cancels the connection and rejoins.
-const HEARTBEAT: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(7) };
+const HEARTBEAT: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(7) };
 /// The most unanswered pings kept at once; a full set already means the host is silent.
 const PING_KEEP: usize = 8;
 /// How long a connection waits for its first Hello after the account server's answer.
-const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_millis(350) } else { Duration::from_secs(8) };
+const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_millis(1000) } else { Duration::from_secs(8) };
 /// The most bytes waiting for one connection, and how long a frame may wait in it before the peer is dropped.
 const OUT_MOST: usize = 256 * 1024;
-const OUT_WAIT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(8) };
+const OUT_WAIT: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_secs(8) };
 /// The most incoming control frames a connection may send in one window.
 const IN_BURST: usize = if cfg!(test) { 400 } else { 40 };
 const IN_WINDOW: Duration = Duration::from_secs(5);
 /// How long a guest waits for the host's first answer before closing the endpoint.
 const WAIT_HOST: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(600) };
 /// How long a joined guest may resume its old seat without another knock.
-const RESUME_FOR: Duration = if cfg!(test) { Duration::from_millis(900) } else { Duration::from_secs(50) };
+const RESUME_FOR: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_secs(50) };
 /// The account server keeps a room for twelve hours; the app enforces the same limit locally.
 const ROOM_LIFE_MS: i64 = 12 * 60 * 60 * 1000;
 /// How long a long poll for changes waits before answering with the same snapshot.
@@ -750,31 +750,27 @@ impl Node {
             match &s.me { Me::Host(h) => !h.ended && h.expires_at.is_some_and(|e| self.now() >= e), _ => false }
         };
         if !due { return false; }
-        let outs = {
+        let links = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return false; };
             if h.ended || !h.expires_at.is_some_and(|e| self.now() >= e) { return false; }
             h.ended = true;
             h.share.ended();
-            let outs = h.room.end();
+            h.taps.cancel_all();
+            let _ = h.room.end();
+            h.chat.clear();
+            h.reaction = None;
             h.pending.clear();
             h.admissions.clear();
             h.resumes.clear();
+            let links: Vec<Link> = h.conns.drain().map(|(_, l)| l).collect();
             self.bump_locked(&mut s);
-            outs
+            links
         };
-        deliver_host(self, outs);
-        let links: Vec<Link> = {
-            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            match &mut s.me { Me::Host(h) => h.conns.drain().map(|(_, l)| l).collect(), _ => Vec::new() }
-        };
-        // finish lets each writer send its queued End before closing; the endpoint follows shortly after.
-        for l in links {
-            l.out.finish();
-        }
+        let wait = if end_host_links(links) { LAST_WAIT } else { Duration::from_millis(150) };
         let net = self.net.clone();
         self.net.handle.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(wait).await;
             net.signal_close();
         });
         true
@@ -1326,37 +1322,27 @@ impl Node {
     }
 
     fn end_room(&self) -> Result<(), Fail> {
-        let outs = {
+        let links = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can end the room.")); };
             if h.ended { return Ok(()); }
             h.ended = true;
             h.share.ended();
             h.taps.cancel_all();
-            let outs = h.room.end();
-            self.bump_locked(&mut s);
-            outs
-        };
-        deliver_host(self, outs);
-        let links = {
-            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let links = if let Me::Host(h) = &mut s.me {
-                h.chat.clear();
-                h.reaction = None;
-                h.pending.clear();
-                h.admissions.clear();
-                h.resumes.clear();
-                h.conns.drain().map(|(_, l)| l).collect::<Vec<_>>()
-            } else { Vec::new() };
+            let _ = h.room.end();
+            h.chat.clear();
+            h.reaction = None;
+            h.pending.clear();
+            h.admissions.clear();
+            h.resumes.clear();
+            let links: Vec<Link> = h.conns.drain().map(|(_, l)| l).collect();
             self.bump_locked(&mut s);
             links
         };
-        for l in links {
-            l.out.finish();
-        }
+        let wait = if end_host_links(links) { LAST_WAIT } else { Duration::from_millis(150) };
         let net = self.net.clone();
         self.net.handle.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(wait).await;
             net.signal_close();
         });
         Ok(())
@@ -1812,22 +1798,47 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         deliver_host(&node, outs);
         if refused || bye { break; }
     }
-    let outs = {
+    let (outs, ended) = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return; };
+        let ended = h.ended;
         let current = h.conns.get(&id).is_some_and(|l| l.token == token);
-        if current {
+        // An ended room drained the map and queued End itself under the lock, so this connection only waits for it.
+        if current && !ended {
             h.conns.remove(&id);
             h.share.left(&id);
-            if !h.ended { let outs = h.room.lost(&id, node.now()); node.bump_locked(&mut s); outs } else { Vec::new() }
-        } else { Vec::new() }
+            let outs = h.room.lost(&id, node.now());
+            node.bump_locked(&mut s);
+            (outs, ended)
+        } else {
+            (Vec::new(), ended)
+        }
     };
     deliver_host(&node, outs);
     node.ensure_tick();
-    out.drop_now();
-    writer.abort();
-    let _ = tokio::time::timeout(LAST_WAIT, writer).await;
-    let _ = conn.close(1u8.into(), b"gone");
+    if ended {
+        let _ = tokio::time::timeout(LAST_WAIT, writer).await;
+        let _ = conn.close(1u8.into(), b"ended");
+    } else {
+        out.drop_now();
+        writer.abort();
+        let _ = tokio::time::timeout(LAST_WAIT, writer).await;
+        let _ = conn.close(1u8.into(), b"gone");
+    }
+}
+
+/// Queues the last End on each drained connection and finishes its writer, so nothing can follow it. True if any.
+fn end_host_links(links: Vec<Link>) -> bool {
+    let bytes = frame_bytes(&Down::End);
+    let any = !links.is_empty();
+    for l in links {
+        if !l.out.push(down_kind(&Down::End), bytes.clone()) {
+            l.out.drop_now();
+            let _ = l.conn.close(1u8.into(), b"slow");
+        }
+        l.out.finish();
+    }
+    any
 }
 
 fn deliver_host(node: &Node, outs: Vec<(To, Down)>) {
