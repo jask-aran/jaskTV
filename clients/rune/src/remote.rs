@@ -63,7 +63,7 @@ impl Write for Wire {
     }
 }
 
-pub struct Conn { wire: Wire, origin: (bool, String), early: Vec<u8>, taken: usize, used: bool }
+struct Conn { wire: Wire, origin: (bool, String), early: Vec<u8>, taken: usize, used: bool }
 
 impl Conn {
     fn open(url: &Url) -> std::io::Result<Conn> {
@@ -193,28 +193,6 @@ impl Remote {
 
     /// Where the address is known to lead: asked directly, until that has run out and the address itself is asked again.
     pub fn leads_to(&mut self, to: &str) { self.found = Url::parse(to); }
-
-    /// A connection another film was read on. For another server it is closed when this first asks.
-    pub fn carry_on(&mut self, conn: Conn) { self.conn = Some(conn); self.connections += 1; }
-
-    /// Reads what is left of the piece it is in, so the connection can carry another film. None when it can't, when that
-    /// takes longer than `limit`, or once `wanted` says no.
-    pub fn finish(mut self, limit: Duration, wanted: impl Fn() -> bool) -> Option<Conn> {
-        let until = Instant::now() + limit;
-        let mut waste = vec![0u8; 64 * 1024];
-        while Instant::now() < until && wanted() {
-            match self.phase {
-                Phase::Idle => return self.conn.take().filter(|c| c.used && !self.closes),
-                Phase::Head { .. } => { self.answer().ok()?; }
-                Phase::Body { at, end, reusable, .. } => {
-                    if !reusable { return None; }
-                    let n = waste.len().min(usize::try_from(end - at).unwrap_or(usize::MAX));
-                    self.take(&mut waste[..n]).ok()?;
-                }
-            }
-        }
-        None
-    }
 
     pub fn size(&self) -> Option<u64> { self.size }
 
@@ -537,21 +515,6 @@ pub(crate) mod tests {
         // The end of the file, and past it.
         pull(&mut r, SIZE - 1000, 1000);
         assert_eq!(r.read(SIZE, &mut [0; 8]), Ok(Got::End));
-    }
-
-    #[test]
-    fn a_connection_carries_the_next_film() {
-        let p = provider(true, Duration::from_secs(60), 40 << 20);
-        let url = format!("http://127.0.0.1:{}/real", p.port);
-        let mut first = Remote::new(&url, "t").unwrap();
-        // In the middle of a piece.
-        pull(&mut first, 0, 300_000);
-        let conn = first.finish(Duration::from_secs(5), || true).expect("the piece ends and the connection stays");
-        let mut next = Remote::new(&url, "t").unwrap();
-        next.carry_on(conn);
-        pull(&mut next, 7 << 20, 300_000);
-        assert_eq!((p.refused.load(SeqCst), next.connections), (0, 1));
-        assert!(next.finish(Duration::from_secs(5), || false).is_none(), "not wanted any more");
     }
 
     /// A provider's address that ran out while it was busy: core's own is asked for another. And core's "in use" is an answer.

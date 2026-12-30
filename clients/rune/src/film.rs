@@ -7,7 +7,7 @@
 //! starts from that at once, while the connection is made behind it.
 #![cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
 
-use crate::remote::{Conn, Fail, Got, Remote};
+use crate::remote::{Fail, Got, Remote};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -79,77 +79,8 @@ pub struct Film(Arc<Shared>);
 /// Those being played, so quitting or going to the background can keep them.
 static OPEN: Mutex<Vec<(String, Arc<Shared>)>> = Mutex::new(Vec::new());
 
-/// The connection of a playlist's film that gives way to another one. The provider counts a closed one for minutes, and lets
-/// one that stays open ask for any file: so the next film is asked for on the same connection.
-struct Handover { until: Option<Instant>, conn: Option<Conn> }
-static HANDOVER: (Mutex<Handover>, Condvar) = (Mutex::new(Handover { until: None, conn: None }), Condvar::new());
-/// How long one is kept for the next film, how long that waits for it, and how long the end of a piece may take.
-const HANDED_FOR: Duration = Duration::from_secs(10);
-const COMES_WITHIN: Duration = Duration::from_secs(5);
-const DRAIN: Duration = Duration::from_secs(3);
-
 /// Whether a film (its media key, as in an address) comes from a playlist, which has one stream.
 fn one_stream(key: &str) -> bool { ["movie%7C", "ep%7C", "past%7C"].iter().any(|kind| key.starts_with(kind)) }
-
-/// `next` is about to play in place of what does: another film of a playlist gets its connection, before anything else it is
-/// closed at once.
-pub fn give_way(next: &str) {
-    if !one_stream(next) { return let_go(); }
-    let mut h = lock(&HANDOVER.0);
-    let now = Instant::now();
-    let coming = h.until.is_some_and(|t| t > now) || lock(&OPEN).iter().any(|(key, s)| one_stream(key) && {
-        let st = lock(&s.state);
-        !st.quit && st.connections > 0 && st.busy.is_none()
-    });
-    h.until = coming.then(|| now + HANDED_FOR);
-}
-
-/// Playing is over, or goes on elsewhere: no connection is kept.
-pub fn let_go() {
-    let mut h = lock(&HANDOVER.0);
-    h.until = None;
-    let conn = h.conn.take();
-    drop(h);
-    HANDOVER.1.notify_all();
-    drop(conn);
-}
-
-/// A film that ended has its connection here for the next, if one was said to come.
-fn hand_on(remote: Remote) {
-    let wanted = || lock(&HANDOVER.0).until.is_some_and(|t| t > Instant::now());
-    if remote.connections == 0 || !wanted() { return; }
-    let conn = remote.finish(DRAIN, wanted);
-    let mut h = lock(&HANDOVER.0);
-    if h.until.is_none() { return; }
-    let Some(conn) = conn else {
-        h.until = None;
-        HANDOVER.1.notify_all();
-        return;
-    };
-    h.conn = Some(conn);
-    HANDOVER.1.notify_all();
-    while h.conn.is_some() {
-        let Some(left) = h.until.and_then(|t| t.checked_duration_since(Instant::now())) else { break };
-        h = HANDOVER.1.wait_timeout(h, left).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    if h.conn.take().is_some() { h.until = None; }
-}
-
-/// The connection of the film before, if it gives it.
-fn handed(quit: impl Fn() -> bool) -> Option<Conn> {
-    let from = Instant::now();
-    let mut h = lock(&HANDOVER.0);
-    loop {
-        let now = Instant::now();
-        if h.until.is_none_or(|t| t <= now) || quit() { return None; }
-        if h.conn.is_some() || now - from > COMES_WITHIN {
-            h.until = None;
-            HANDOVER.1.notify_all();
-            return h.conn.take();
-        }
-        h = HANDOVER.1.wait_timeout(h, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-    }
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -262,19 +193,8 @@ impl Shared {
         let mut st = lock(&self.state);
         let until = Instant::now() + delay;
         while !st.quit && Instant::now() < until { st = self.wait(st, Duration::from_millis(50)); }
-        if one {
-            drop(st);
-            let conn = handed(|| lock(&self.state).quit);
-            if let Some(conn) = conn { remote.carry_on(conn); }
-            st = lock(&self.state);
-            st.connections = remote.connections;
-        }
         loop {
-            if st.quit {
-                drop(st);
-                if one { hand_on(remote); }
-                return;
-            }
+            if st.quit { return; }
             // After a failure, only when the player needs what isn't there.
             let at = if st.failed.is_none() && !st.refused { st.next() } else { None };
             let Some(at) = at else { st = self.wait(st, Duration::from_millis(500)); continue; };
@@ -412,7 +332,7 @@ impl Film {
 }
 
 impl Drop for Film {
-    /// Lets go of the connection at once, unless the next film gets it (`give_way`), and keeps the film in the background.
+    /// Lets go of the connection at once, and keeps the film in the background.
     fn drop(&mut self) {
         lock(&self.0.state).quit = true;
         self.0.moved.notify_all();
@@ -650,31 +570,6 @@ mod tests {
         drop(first);
         pull(&f, 0, 100_000);
         assert_eq!(busy(key), None);
-    }
-
-    /// The provider would count the first film for a minute; the second is asked for on its connection. One test for all of it:
-    /// there is one handover in the app.
-    #[test]
-    fn the_next_film_takes_over_the_connection_and_stop_closes_it() {
-        let p = serve(SIZE, Arc::new(|at, n| (at..at + n as u64).map(byte).collect()), true, Duration::from_secs(60), 60 << 20);
-        let url = format!("http://127.0.0.1:{}/real", p.port);
-        let first = Film::open_in(None, "movie%7Cb%7C1", &url, 24 << 20, Duration::ZERO);
-        pull(&first, 0, 100_000);
-        give_way("movie%7Cb%7C2");
-        let second = Film::open_in(None, "movie%7Cb%7C2", &url, 24 << 20, Duration::ZERO);
-        drop(first);
-        pull(&second, 0, 100_000);
-        assert_eq!((p.refused.load(SeqCst), busy("movie%7Cb%7C2")), (0, None));
-        // A channel isn't read on it, and Stop closes it.
-        give_way("movie%7Cb%7C3");
-        assert!(lock(&HANDOVER.0).until.is_some());
-        give_way("live%7Cb%7C1");
-        assert!(lock(&HANDOVER.0).until.is_none());
-        give_way("movie%7Cb%7C3");
-        let_go();
-        drop(second);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(lock(&HANDOVER.0).conn.is_none());
     }
 
     #[test]

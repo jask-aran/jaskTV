@@ -253,18 +253,11 @@ struct Shared {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-/// When the last backend's jp_close finished (its provider connection released). A new open waits
-/// for this plus a beat before connecting: providers allow one stream per account, and opening
-/// while the previous backend is still tearing down stalls the new open indefinitely — which
-/// then looked exactly like a dead source and failed over to another one.
-static LAST_JP_CLOSE: Mutex<Option<Instant>> = Mutex::new(None);
-
 impl Drop for Shared {
     fn drop(&mut self) {
         // Last reference, including both workers. The interrupt token lives through jp_close.
         self.quit.store(true, Ordering::Release);
         unsafe { jp_close(self.j) };
-        if let Ok(mut last) = LAST_JP_CLOSE.lock() { *last = Some(Instant::now()); }
     }
 }
 
@@ -632,8 +625,8 @@ fn slow_copy(elapsed: Duration) -> bool {
 fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
     let stream = StreamLease::acquire(&quit).ok_or("closed")?;
-    // How long the last connection still counts as one, asked under the lease, after the previous backend has closed.
-    let cooldown = || LAST_JP_CLOSE.lock().unwrap().map_or(Duration::ZERO, |last| Duration::from_secs(1).saturating_sub(last.elapsed()));
+    // The previous backend has closed. That the provider may count it for minutes yet is no reason to wait: it often lets the
+    // next one in all the same, and one it refuses is asked for again.
     log(t0, "acquired provider connection");
     // Cache only finite movie/episode streams; live and HLS retain their normal demux path.
     let media_key = backend::media_key(url);
@@ -641,10 +634,6 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
     let live = media_key.is_some_and(|key| key.starts_with("live%7C"));
     // What was kept of it is enough to start on, and leads to the rest by itself, so nothing waits for the provider.
     let kept = !prefs.disk_cache && backend::kept(url);
-    while !kept && !cooldown().is_zero() {
-        if quit.load(Ordering::Acquire) { return Err("closed".into()); }
-        std::thread::sleep(cooldown().min(Duration::from_millis(100)));
-    }
     let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::find(url)? };
     let path = resolved.split('?').next().unwrap_or("").to_ascii_lowercase();
     // The disk cache is off unless asked for, and never for your own server's files (own:): a copy buys nothing there.
@@ -654,7 +643,7 @@ fn start_playing(url: &str, start: f64, surface: NativeSurface, waker: Option<Wa
             .and_then(|dir| crate::disk_cache::DiskCache::open(dir.join("jaskTV").join("video-cache"), media_key.unwrap_or(&resolved)))
     } else { None };
     let memory = prefs.film_memory(false);
-    let mut film = if cache.is_none() { backend::film(url, &resolved, place, memory, cooldown()).map(Box::new) } else { None };
+    let mut film = if cache.is_none() { backend::film(url, &resolved, place, memory, Duration::ZERO).map(Box::new) } else { None };
     let url = resolved;
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
     log(t0, "found the file");

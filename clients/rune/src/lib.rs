@@ -7057,7 +7057,7 @@ impl State {
         self.play(item, queue);
         if let Some(p) = &mut self.play { p.tried_sources = tried; }
         // No open delay needed here: the new backend's open thread waits for the old backend's
-        // jp_close (provider slot released) before connecting — see LAST_JP_CLOSE in video.rs.
+        // jp_close (provider slot released) before connecting — see StreamLease in video.rs.
     }
 
     /// The screen stays on while something plays, or is about to: not while it is paused.
@@ -7157,8 +7157,6 @@ impl State {
         self.flush_volume();
         #[cfg(linked)]
         devices::playback_changed(self);
-        #[cfg(not(target_arch = "wasm32"))]
-        film::give_way(&enc(&item.media_key));
         if self.play.is_none() { self.live.played_from = self.last_focus_key.clone(); }
         if let Some(mut old) = self.play.take() {
             save_position(&self.handle, &mut old, true);
@@ -7437,8 +7435,6 @@ impl State {
         // The sleep timer is for the evening, not the episode: the next one starting keeps it, leaving the player ends it.
         self.sleep = None;
         self.flush_volume();
-        #[cfg(not(target_arch = "wasm32"))]
-        film::let_go();
         #[cfg(linked)]
         devices::playback_changed(self);
         self.images.on_route_change();
