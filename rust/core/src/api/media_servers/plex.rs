@@ -546,7 +546,8 @@ impl Plex {
     }
 
     fn stream_url_at(&self, conn: &Connection, client_id: &str, item: &str) -> (String, bool) {
-        let key = (conn.key.clone(), item.to_string());
+        // `item` arrives stripped of the connection prefix; `info` is keyed by the full media file id.
+        let key = (conn.key.clone(), format!("{}{item}", prefix(Kind::Plex, conn)));
         let cached = self.info.lock().unwrap().get(&key).cloned();
         let part = match cached {
             Some(info) => info.part,
@@ -567,7 +568,12 @@ impl Plex {
     }
 
     fn report_at(&self, conn: &Connection, client_id: &str, item: &str, ms: i64, final_: bool) {
-        let duration = self.info.lock().unwrap().get(&(conn.key.clone(), item.to_string())).map_or(0, |info| info.duration);
+        let duration = self
+            .info
+            .lock()
+            .unwrap()
+            .get(&(conn.key.clone(), format!("{}{item}", prefix(Kind::Plex, conn))))
+            .map_or(0, |info| info.duration);
         let report = Report { connection: conn.clone(), client_id: client_id.to_string(), item: item.to_string(), ms: ms.max(0), final_, duration };
         {
             let mut state = self.reports.0.lock().unwrap();
