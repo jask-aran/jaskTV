@@ -55,6 +55,26 @@ fn every_language_reaches_the_settings_screens_in_its_own_words() {
     }
 }
 
+/// A personal collection's back control is named in the chosen language as the other layouts name theirs.
+#[test]
+fn a_collections_back_control_is_named_in_the_chosen_language_on_every_layout() {
+    let _locale = lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _english = English::guard();
+    install(LanguagePref::Fr);
+    let back = crate::t!("Back");
+    assert_ne!(back, "Back", "the catalogue is French");
+    let rt = crate::ui::downloads::testkit::view(|s| {
+        s.dest = Dest::Home;
+        s.personal_collection = Some(crate::PersonalCollection::Watching);
+    }, crate::ui::view);
+    let key = if crate::ui::desktop_layout() { "header-back" } else { "collection-back" };
+    let control = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} is drawn"));
+    let words: Vec<&str> = [control.label.as_deref(), control.help.as_deref(), control.accessible_name.as_deref()].into_iter().flatten().collect();
+    assert!(words.iter().any(|w| w.contains(back)), "{key} is named {back:?}: {words:?}");
+    assert!(!words.iter().any(|w| w.contains("Back")), "{key} kept its English name: {words:?}");
+}
+
 /// A live broadcast that has ended shows its translated line at once, not the internal English marker, on every
 /// layout.
 #[test]

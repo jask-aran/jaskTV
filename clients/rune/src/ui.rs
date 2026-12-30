@@ -4124,7 +4124,7 @@ fn personal_collection_page(s: &State, collection: PersonalCollection, w: f32) -
     let mut page = col().w_full().pt(page_header() + 8.0).pb(if desktop_layout() { 20.0 } else { 48.0 }).gap(16.0);
     // Android keeps its existing navigation bars, so the collection needs a title in the page.
     if cfg!(target_os = "android") || forced_phone() || on_tv() { page = page.child(row().w_full().pl(page_start() + content_inset()).gap(12.0).items_center()
-        .child(glass_circle_in_page(&icons::BACK, "Back", if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
+        .child(glass_circle_in_page(&icons::BACK, &shortcuts::hint(crate::t!("Back"), shortcuts::Do::Close), if on_tv() { tv_metrics::BACK_CIRCLE } else { 36.0 }).key("collection-back").tv().on_press(|s: &mut State, tx: &mut Tx| s.back(tx)))
         .child(section_title(collection.label()))); }
     if s.dest == Dest::Home {
         page = page.child(row().w_full().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).gap(8.0).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).children(["All", "Movies", "Shows"].iter().enumerate().map(|(i, name)| {
