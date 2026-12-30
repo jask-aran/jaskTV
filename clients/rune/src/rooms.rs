@@ -497,10 +497,9 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
     let now = s.clock;
     let changed = ui(|u| {
         if u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.rev > snap.rev { return false; }
-        let old = std::mem::replace(&mut u.snapshot, snap.clone());
         u.polling = false;
         u.snap_at = now;
-        let same_room = old.open && old.code == snap.code && old.state == snap.state;
+        let same_room = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == snap.state;
         if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; }
         match snap.view.as_ref().map(|v| &v.playback) {
             Some(p) if p.media.is_some() => {
@@ -510,7 +509,7 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
             }
             _ => u.anchor = None,
         }
-        let old_seq = old.view.as_ref().map_or(0, |v| v.playback.seq);
+        let old_seq = u.snapshot.view.as_ref().map_or(0, |v| v.playback.seq);
         let new_seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
         if old_seq > 0 && new_seq > old_seq {
             if let Some(v) = &snap.view {
@@ -529,7 +528,7 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
                 }
             }
         }
-        if snap.reaction.is_some() && snap.reaction != old.reaction {
+        if snap.reaction.is_some() && snap.reaction != u.snapshot.reaction {
             u.reaction = snap.reaction.clone();
             u.reaction_at = Some(now);
         } else if snap.reaction.is_none() {
@@ -543,8 +542,10 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
             u.reaction_at = None;
             u.told_has = None;
         }
-        if snap.state != old.state || snap.code != old.code { u.told_has = None; }
-        old != snap
+        if snap.state != u.snapshot.state || snap.code != u.snapshot.code { u.told_has = None; }
+        let changed = u.snapshot != snap;
+        u.snapshot = snap;
+        changed
     });
     changed
 }
@@ -1819,6 +1820,23 @@ mod tests {
             let _ = chrome(&s);
             assert_eq!(media_builds(), 0, "{role}: a quiet poll, situation or chrome built a media copy");
         }
+    }
+
+    #[test]
+    fn adopting_the_same_snapshot_again_copies_nothing_and_reports_no_change() {
+        let mut s = state();
+        let snap = Snapshot { open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 4, ..Default::default() };
+        s.clock = 1.0;
+        assert!(adopt(&mut s, snap.clone()), "the first snapshot is a change");
+        let again = snap.clone();
+        clear_snapshot_clones();
+        s.clock = 2.0;
+        assert!(!adopt(&mut s, again));
+        assert_eq!(snapshot_clones(), 0, "adopting an unchanged snapshot copied it");
+        let mut newer = snap;
+        newer.rev = 5;
+        assert!(adopt(&mut s, newer), "a newer snapshot is a change");
+        assert_eq!(snapshot(&s).rev, 5);
     }
 
 }
