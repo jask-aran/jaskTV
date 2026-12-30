@@ -8286,6 +8286,24 @@ fn changed_copy<'a>(kept: Option<&str>, now: Option<&'a str>, copy: impl FnOnce(
     (kept != now).then(|| now.map(copy))
 }
 
+/// In tests, counts the copies `poll` makes of the focus key, the artwork URL and a live channel's key.
+#[cfg(test)]
+pub(crate) mod copy_watch {
+    use std::cell::Cell;
+    thread_local! {
+        static FOCUS: Cell<usize> = const { Cell::new(0) };
+        static ART: Cell<usize> = const { Cell::new(0) };
+        static LIVE_KEY: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn bump_focus() { FOCUS.with(|n| n.set(n.get() + 1)); }
+    pub(crate) fn bump_art() { ART.with(|n| n.set(n.get() + 1)); }
+    pub(crate) fn bump_live_key() { LIVE_KEY.with(|n| n.set(n.get() + 1)); }
+    pub(crate) fn focus() -> usize { FOCUS.with(|c| c.get()) }
+    pub(crate) fn art() -> usize { ART.with(|c| c.get()) }
+    pub(crate) fn live_key() -> usize { LIVE_KEY.with(|c| c.get()) }
+    pub(crate) fn reset() { FOCUS.with(|n| n.set(0)); ART.with(|n| n.set(0)); LIVE_KEY.with(|n| n.set(0)); }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -8591,7 +8609,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_reminders(tx);
     changed |= s.poll_preview(tx);
     // TV focus ticks: a D-pad move that actually changes the focused key plays the nav tick.
-    let focus = changed_copy(s.last_focus_key.as_deref(), tx.focused(), |k| k.to_owned());
+    let focus = changed_copy(s.last_focus_key.as_deref(), tx.focused(), |k| {
+        #[cfg(test)]
+        crate::copy_watch::bump_focus();
+        k.to_owned()
+    });
     crate::trace::note_focus(match &focus { Some(f) => f.as_deref(), None => s.last_focus_key.as_deref() });
     if let Some(focus) = focus {
         let prev_focus = s.last_focus_key.take();
@@ -8906,7 +8928,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.waves_last = now;
     let mut tint_moving = false;
     if waves_mode != "off" && waves_on_screen {
-        if let Some(art) = changed_copy(s.art.as_deref(), s.current_art(), |u| u.to_owned()) {
+        if let Some(art) = changed_copy(s.art.as_deref(), s.current_art(), |u| {
+            #[cfg(test)]
+            crate::copy_watch::bump_art();
+            u.to_owned()
+        }) {
             s.art = art.clone();
             if let Some(url) = art { s.tint(url); } else { s.ink_target = ink_tones([0.16, 0.17, 0.18]); }
         }
@@ -12868,8 +12894,11 @@ mod tests {
         }
         assert_eq!(copies, 0, "same focus and artwork were copied");
         assert_eq!(changed_copy(Some("hero-0"), Some("hero-1"), |s| { copies += 1; s.to_owned() }).flatten().as_deref(), Some("hero-1"));
+        assert_eq!(copies, 1, "a changed Some value is copied once");
         assert_eq!(changed_copy(Some("hero-0"), None, |s| { copies += 1; s.to_owned() }), Some(None::<String>));
-        assert_eq!(copies, 2, "a changed focus or artwork is copied once");
+        assert_eq!(copies, 1, "clearing to None allocates no String");
+        assert_eq!(changed_copy(None, Some("hero-0"), |s| { copies += 1; s.to_owned() }).flatten().as_deref(), Some("hero-0"));
+        assert_eq!(copies, 2, "an appearing Some value is copied once");
     }
 
     #[test]
@@ -12877,13 +12906,69 @@ mod tests {
         let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), ui::view));
         let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.dest = Dest::Settings;
+        s.asked.at = f64::MAX;
+        s.server_due = f64::MAX;
         let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
-        rt.frame(1.0 / 60.0);
-        assert!(rt.state.clock > 0.0, "the frame polled");
+        let tick = |rt: &mut rune::Runtime<State>| { rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); }); rt.frame(1.0 / 60.0); };
+        tick(&mut rt);
+        assert!(rt.state.clock > 0.0, "polled");
         let copies = rt.state.prefs.clone_watch.handle();
         copies.store(0, std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        for _ in 0..30 { tick(&mut rt); }
         assert_eq!(copies.load(std::sync::atomic::Ordering::Relaxed), 0, "polling without a player copied the settings");
+    }
+
+    fn two_stops(_: &State, _: &mut rune::Cx<State>) -> rune::El {
+        rune::col()
+            .child(rune::el().key("one").w(100.0).h(40.0).focusable(true))
+            .child(rune::el().key("two").w(100.0).h(40.0).focusable(true))
+    }
+
+    /// Polls through `poll_inner` with focus and artwork changing: copies are counted at the polling path itself.
+    #[test]
+    fn polling_copies_focus_and_artwork_only_when_they_change() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), two_stops));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, background: 1, background_chosen: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Movies;
+        s.account = Some(Account { account: "standalone".into(), ..Default::default() });
+        s.account_at = 0.0;
+        s.server_due = f64::MAX;
+        s.asked.at = f64::MAX;
+        s.playlists = Some(Vec::new());
+        s.library = Some(Library::default());
+        s.homes[0] = Some(Home { featured: vec![Card { key: "movie:1".into(), title: "One".into(), poster: Some("/first.jpg".into()), ..Default::default() }], catalogue_ready: true, ..Default::default() });
+        s.accents.insert("/first.jpg".into(), [0.5; 3]);
+        s.accents.insert("/second.jpg".into(), [0.4; 3]);
+        s.waves_visible = true;
+        let mut rt = rune::Runtime::new(s, two_stops, (960.0, 540.0), rune::Env::new(true, 2.0));
+        let tick = |rt: &mut rune::Runtime<State>| { rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); }); rt.frame(1.0 / 60.0); };
+        rt.update(|_, tx| tx.focus_when_shown("one", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); if rt.core().focused_key().as_deref() == Some("one") { break; } }
+        assert_eq!(rt.core().focused_key().as_deref(), Some("one"), "the first stop can be focused");
+        tick(&mut rt);
+        assert_eq!(rt.state.last_focus_key.as_deref(), Some("one"), "the focus landed");
+        assert_eq!(rt.state.art.as_deref(), Some("/first.jpg"), "the background took its art");
+
+        copy_watch::reset();
+        for _ in 0..30 { tick(&mut rt); }
+        assert_eq!((copy_watch::focus(), copy_watch::art()), (0, 0), "unchanged focus and artwork were copied every poll");
+
+        rt.update(|_, tx| tx.focus_when_shown("two", true));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); if rt.core().focused_key().as_deref() == Some("two") { break; } }
+        assert_eq!(rt.core().focused_key().as_deref(), Some("two"), "the second stop can be focused");
+        tick(&mut rt);
+        for _ in 0..5 { tick(&mut rt); }
+        assert_eq!(rt.state.last_focus_key.as_deref(), Some("two"));
+        assert_eq!(copy_watch::focus(), 1, "a focus change was copied once");
+        assert_eq!(copy_watch::art(), 0, "unchanged artwork was not copied with it");
+
+        copy_watch::reset();
+        rt.update(|s, _| s.homes[0].as_mut().unwrap().featured[0].poster = Some("/second.jpg".into()));
+        tick(&mut rt);
+        for _ in 0..5 { tick(&mut rt); }
+        assert_eq!(rt.state.art.as_deref(), Some("/second.jpg"));
+        assert_eq!(copy_watch::art(), 1, "an artwork change was copied once");
+        assert_eq!(copy_watch::focus(), 0, "unchanged focus was not copied with it");
     }
 }
 

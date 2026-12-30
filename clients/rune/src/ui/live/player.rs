@@ -64,7 +64,11 @@ impl State {
                 if self.live.been.len() > BEEN { self.live.been.remove(0); }
             }
         }
-        let Some(key) = watching_key(self.live_key(), &self.live.watching_for, self.live.watching_at, clock, |k| k.to_owned()) else { return; };
+        let Some(key) = watching_key(self.live_key(), &self.live.watching_for, self.live.watching_at, clock, |k| {
+            #[cfg(test)]
+            crate::copy_watch::bump_live_key();
+            k.to_owned()
+        }) else { return; };
         if self.live.watching_for != key { self.live.watching = None; }
         // Here before it's wanted, so On now opens with everything in it.
         self.load_now();
@@ -560,6 +564,39 @@ mod tests {
         assert_eq!(watching_key(Some("live|one"), "live|one", 10.0, 10.0, |k| { copies += 1; k.to_owned() }).as_deref(), Some("live|one"));
         assert!(watching_key(None, "live|one", 10.0, 10.0, |k| { copies += 1; k.to_owned() }).is_none());
         assert_eq!(copies, 2, "a new channel or a stale one is copied once");
+    }
+
+    /// Runs `poll_watching` on a State: the key is copied only on a new channel or a deadline.
+    #[test]
+    fn poll_watching_copies_the_live_key_only_when_due() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "standalone".into(), ..Default::default() });
+        s.account_at = 0.0;
+        s.server_due = f64::MAX;
+        s.asked.at = f64::MAX;
+        s.live.now_at = f64::MAX;
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "A game".into(), ..Default::default() }, vec![]);
+        if let Some(p) = &mut s.play { p.was_shown = false; }
+        s.live.watching_for = "p|1".into();
+        s.live.watching_at = f64::MAX;
+        s.clock = 100.0;
+        crate::copy_watch::reset();
+        for _ in 0..30 { s.poll_watching(); }
+        assert_eq!(crate::copy_watch::live_key(), 0, "an unchanged channel was copied every poll");
+
+        s.live.watching_at = 0.0;
+        s.poll_watching();
+        assert_eq!(crate::copy_watch::live_key(), 1, "a stale channel was copied once");
+        s.clock = 101.0;
+        s.live.watching_for = "p|1".into();
+        s.live.watching_at = f64::MAX;
+        s.poll_watching();
+        assert_eq!(crate::copy_watch::live_key(), 1, "the refreshed channel wasn't copied again");
+
+        s.play.as_mut().unwrap().item.media_key = "live|p|2".into();
+        s.poll_watching();
+        assert_eq!(crate::copy_watch::live_key(), 2, "a new channel was copied once");
     }
 
     /// What's next is the programme after the one that's on, or the first to come in a gap.
