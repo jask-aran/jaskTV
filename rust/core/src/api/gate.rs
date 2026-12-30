@@ -242,8 +242,8 @@ struct Running {
 struct State {
     logins: HashMap<String, Login>,
     streams: Vec<Running>,
-    /// Logins someone watches on from another device of the account, and when that was last heard.
-    away: HashMap<String, Instant>,
+    /// Logins someone watches on from another device of the account: device, and when that was last heard.
+    away: HashMap<String, HashMap<String, Instant>>,
     /// Connections of core's own that closed since [`Gate::closed_since`] was last asked: login, when, open for how long.
     closed: Vec<(String, Instant, Duration)>,
 }
@@ -263,37 +263,30 @@ impl State {
         self.logins.get(login).into_iter().flat_map(|l| l.play.iter()).filter(|p| p.heard.elapsed() < HEARD)
     }
 
-    /// How many other players or streams hold `login`: another player's direct rows only while `wanted` says playback
-    /// may still be running, and a remote viewer always. This player's own earlier stream/pane is not counted.
-    fn occupied_by_others(&self, login: &str, key: &str, by: &Player, wanted: bool, beside: bool) -> usize {
-        let away = usize::from(self.away(Some(login)));
-        if !wanted {
-            return away;
-        }
+    /// How many other players or streams hold `login`: every fresh direct row and running stream counts, whether or
+    /// not playback was recently noted, and each remote viewer counts once. This player's own earlier stream/pane is
+    /// not counted.
+    fn occupied_by_others(&self, login: &str, key: &str, by: &Player, beside: bool) -> usize {
         let here = |s: &Running| s.login.as_deref() == Some(login);
         let own = |s: &Running| &s.by == by && (!beside || s.key == key);
         let streams = self.streams.iter().filter(|s| here(s) && !own(s)).count();
         let plays = self.at_play(login).filter(|p| &p.by != by || (beside && p.key != key)).count();
-        streams + plays + away
+        streams + plays + self.away_count(login, by)
     }
 
     /// Makes room on a login for `key` at `by`: ends the background work core runs there and that pane's own earlier
-    /// stream (all of the player's without `beside`), then the oldest others while there would be more than `allowed`.
-    /// Called only after admission has refused any other player whose playback `wanted` protects.
-    fn clear(&mut self, login: &str, key: &str, by: &Player, allowed: usize, wanted: bool, beside: bool) {
+    /// stream (all of the player's without `beside`). Other players' streams are never cut off here: admission refused
+    /// them already.
+    fn clear(&mut self, login: &str, key: &str, by: &Player, beside: bool) {
         if let Some(h) = self.logins.get(login).and_then(|l| l.holder.as_ref()) {
             h.stop.end();
         }
-        let theirs = usize::from(self.elsewhere(login, by, wanted));
         let here = |s: &Running| s.login.as_deref() == Some(login);
         let own = |s: &Running| &s.by == by && (!beside || s.key == key);
-        let others = self.streams.iter().filter(|s| here(s) && !own(s)).count();
-        let mut over = (others + theirs + 1).saturating_sub(allowed.max(1));
         let mut ended = Vec::new();
         self.streams.retain(|s| {
-            let ends = here(s) && (own(s) || over > 0);
+            let ends = here(s) && own(s);
             if ends {
-                if !own(s) { over -= 1; }
                 if s.stop.ran() {
                     ended.push(s.since);
                 }
@@ -305,10 +298,23 @@ impl State {
             self.note_closed(login, since);
         }
     }
+
+    /// How many other devices of the account are watching on this login, as last heard.
+    fn away_count(&self, login: &str, by: &Player) -> usize {
+        let me = match by {
+            Player::Away(id) => Some(id.as_str()),
+            Player::Near(_) => None,
+        };
+        self.away.get(login).map_or(0, |devices| devices.iter()
+            .filter(|(device, at)| at.elapsed() < AWAY && Some(device.as_str()) != me)
+            .count())
+    }
+
     /// Whether another device of the account is watching on this login (any login, with None).
     fn away(&self, login: Option<&str>) -> bool {
         let fresh = |at: &Instant| at.elapsed() < AWAY;
-        login.map_or_else(|| self.away.values().any(fresh), |l| self.away.get(l).is_some_and(fresh))
+        login.map_or_else(|| self.away.values().flatten().any(fresh),
+            |l| self.away.get(l).is_some_and(|d| d.values().any(fresh)))
     }
 
     fn note_closed(&mut self, login: &str, since: Instant) {
@@ -318,8 +324,8 @@ impl State {
     }
 
     /// Whether a player at another address may still be on this login: its stream isn't ours to look past.
-    fn elsewhere(&self, login: &str, by: &Player, wanted: bool) -> bool {
-        wanted && self.at_play(login).any(|p| &p.by != by)
+    fn elsewhere(&self, login: &str, by: &Player) -> bool {
+        self.at_play(login).any(|p| &p.by != by)
     }
 }
 
@@ -354,9 +360,14 @@ impl Gate {
 
     /// Another device of the account is watching on `login`: work in the background leaves it, and fingerprinting rests
     /// on every login, as for a player here. Never waits.
-    pub fn away(&self, login: &str) {
+    pub fn away(&self, login: &str, device: &str) {
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        state.away.insert(login.to_string(), Instant::now());
+        for devices in state.away.values_mut() {
+            devices.retain(|_, at| at.elapsed() < AWAY);
+        }
+        state.away.retain(|_, devices| !devices.is_empty());
+        state.away.entry(login.to_string()).or_default().insert(device.to_string(), now);
         for (l, held) in &state.logins {
             if let Some(h) = held.holder.as_ref().filter(|h| l == login || h.kind == Kind::Idle) {
                 h.stop.stop();
@@ -480,12 +491,12 @@ impl Gate {
             h.stop.end();
         }
         state = self.closed(login, state);
-        if state.occupied_by_others(login, key, &by, wanted, beside) >= allowed.max(1) {
+        if state.occupied_by_others(login, key, &by, beside) >= allowed.max(1) {
             return None;
         }
-        state.clear(login, key, &by, allowed, wanted, beside);
+        state.clear(login, key, &by, beside);
         let before = wanted && state.at_play(login).any(|p| p.key == key);
-        let elsewhere = state.elsewhere(login, &by, wanted) || state.streaming(login) || state.away(Some(login));
+        let elsewhere = state.elsewhere(login, &by) || state.streaming(login) || state.away(Some(login));
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
         // Replace this key's row and drop ones that went quiet, so panes from earlier films don't pile up.
@@ -517,17 +528,24 @@ impl Gate {
         self.state.lock().unwrap().logins.get(login)?.play.iter().find(|p| p.key == key).map(|p| p.heard.elapsed())
     }
 
-    /// Stops this core's own player or gate stream for `key` on `login`: an explicit takeover of a server's own
-    /// player. Returns once the program (if one ran) is gone.
-    pub fn stop_playing(&self, login: &str, key: &str) {
+    /// Whether a gate stream of `key` runs on `login` now: the one kind of server player a stop can really end.
+    pub(crate) fn has_stream(&self, login: &str, key: &str) -> bool {
+        self.streams_on(login, key)
+    }
+
+    fn streams_on(&self, login: &str, key: &str) -> bool {
+        self.state.lock().unwrap().streams.iter().any(|s| s.login.as_deref() == Some(login) && s.key == key)
+    }
+
+    /// Stops the gate stream for `key` on `login`, and only that one; returns whether one ran.
+    pub fn stop_stream(&self, login: &str, key: &str) -> bool {
         let mut state = self.state.lock().unwrap();
-        if let Some(l) = state.logins.get_mut(login) {
-            l.play.retain(|p| p.key != key);
-        }
+        let mut stopped = false;
         let mut ended = Vec::new();
         state.streams.retain(|s| {
             let ends = s.login.as_deref() == Some(login) && s.key == key;
             if ends {
+                stopped = true;
                 if s.stop.ran() {
                     ended.push(s.since);
                 }
@@ -538,8 +556,11 @@ impl Gate {
         for since in ended {
             state.note_closed(login, since);
         }
-        crate::logins::news();
-        self.changed.notify_all();
+        if stopped {
+            crate::logins::news();
+            self.changed.notify_all();
+        }
+        stopped
     }
 
     /// A place for an ffmpeg that feeds a player at `by`. Its own earlier one on the login is gone when this returns (a
@@ -549,7 +570,6 @@ impl Gate {
     /// player asking for a core stream gave up the address of `key`; `beside`: keep its other pane rows, otherwise
     /// clear every row of its `by`.
     pub fn stream(&'static self, login: Option<&str>, key: &str, by: Player, allowed: usize, beside: bool) -> Option<Streaming> {
-        let wanted = (self.wanted)();
         let mut state = self.state.lock().unwrap();
         let mut look = true;
         if let Some(login) = login {
@@ -557,11 +577,11 @@ impl Gate {
                 h.stop.end();
             }
             state = self.closed(login, state);
-            if state.occupied_by_others(login, key, &by, wanted, beside) >= allowed.max(1) {
+            if state.occupied_by_others(login, key, &by, beside) >= allowed.max(1) {
                 return None;
             }
-            state.clear(login, key, &by, allowed, wanted, beside);
-            look = !state.elsewhere(login, &by, wanted) && !state.streaming(login) && !state.away(Some(login));
+            state.clear(login, key, &by, beside);
+            look = !state.elsewhere(login, &by) && !state.streaming(login) && !state.away(Some(login));
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             if beside {
@@ -579,17 +599,24 @@ impl Gate {
         Some(Streaming { gate: self, id, stop, look })
     }
 
-    /// An explicit takeover of `login` has finished: the device that was watching let go. What was heard of another
-    /// device there is over, and core's own stream on it is ended before the new play opens another.
-    pub fn took_over(&self, login: &str) {
+    /// An explicit takeover of `login` has finished: `device` let go of `key`. Only that device's word and that key's
+    /// core stream are let go; other devices and streams on the login stay.
+    pub fn took_over(&self, login: &str, device: &str, key: &str) {
         let mut state = self.state.lock().unwrap();
-        state.away.remove(login);
+        let empty = state.away.get_mut(login).is_some_and(|devices| {
+            devices.remove(device);
+            devices.is_empty()
+        });
+        if empty {
+            state.away.remove(login);
+        }
+        let away_player = Player::Away(device.to_string());
         if let Some(l) = state.logins.get_mut(login) {
-            l.play.clear();
+            l.play.retain(|p| p.key != key && &p.by != &away_player);
         }
         let mut ended = Vec::new();
         state.streams.retain(|s| {
-            let ends = s.login.as_deref() == Some(login);
+            let ends = s.login.as_deref() == Some(login) && (s.key == key || &s.by == &away_player);
             if ends {
                 if s.stop.ran() {
                     ended.push(s.since);
@@ -1087,11 +1114,12 @@ mod tests {
         assert!(!film.stop.stopped() && !other.look, "someone else's film goes on, and isn't risked for a look");
         let sought = g.stream(Some("a"), "movie|2", THERE, 2, false).unwrap();
         assert!(!film.stop.stopped() && other.stop.stopped(), "a seek replaces only one's own");
-        let third = g.stream(Some("a"), "movie|3", Player::Near(None), 2, false).unwrap();
-        assert!(film.stop.stopped() && !sought.stop.stopped() && !third.stop.stopped(), "past the limit the oldest ends");
-        assert!(!g.play("a", "movie|1", HERE, 3, false) && !sought.stop.stopped());
-        g.play("a", "movie|1", HERE, 1, false);
-        assert!(sought.stop.stopped() && third.stop.stopped());
+        assert!(g.stream(Some("a"), "movie|3", Player::Near(None), 2, false).is_none(), "past the limit another device is refused");
+        assert!(!film.stop.stopped() && !sought.stop.stopped(), "neither existing stream is cut off");
+        assert!(g.play_checked("a", "movie|1", HERE, 3, false).is_some() && !sought.stop.stopped(), "another slot admits a player without ending the other's stream");
+        assert!(film.stop.stopped(), "only its own earlier stream is replaced");
+        g.took_over("a", "tv", "movie|2");
+        assert!(sought.stop.stopped());
     }
 
     #[test]
@@ -1138,17 +1166,17 @@ mod tests {
         let look = g.background("b", Kind::Look, NOW, |_| Leave::Yes).unwrap();
         idle.stop.spawn(&mut sleeper()).unwrap();
         assert_eq!(g.held().len(), 2);
-        g.away("b");
+        g.away("b", "tv");
         assert!(!idle.ok() && !look.ok(), "fingerprinting rests whatever is watched");
         assert!(!idle.stop.wait(Duration::from_secs(5)));
         drop((idle, look));
         assert!(g.background("b", Kind::Look, NOW, |free| if free { Leave::Yes } else { panic!("no need to ask") }).is_none() && g.in_use("b", true));
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_some(), "another login's details can be read");
         assert!(!g.play("b", "movie|1", HERE, 1, false) && g.held().is_empty(), "a busy login refuses until a takeover");
-        g.took_over("b");
+        g.took_over("b", "tv", "movie|1");
         assert!(g.play("b", "movie|1", HERE, 1, false), "after the takeover the play goes ahead");
-        g.state.lock().unwrap().away.insert("a".into(), Instant::now() - AWAY);
-        g.state.lock().unwrap().away.insert("b".into(), Instant::now() - AWAY);
+        g.state.lock().unwrap().away.insert("a".into(), std::iter::once(("tv".to_string(), Instant::now() - AWAY)).collect());
+        g.state.lock().unwrap().away.insert("b".into(), std::iter::once(("tv".to_string(), Instant::now() - AWAY)).collect());
         assert!(g.background("a", Kind::Idle, NOW, |_| Leave::Yes).is_some());
     }
 
@@ -1186,9 +1214,9 @@ mod tests {
         let save = g.background("a", Kind::Save, NOW, |_| Leave::Yes).unwrap();
         assert!(g.background("a", Kind::Look, NOW, |_| Leave::Yes).is_none() && save.ok(), "a page waits its turn");
         assert!(!g.make_way("a", Kind::Look) && save.ok());
-        g.away("b");
+        g.away("b", "tv");
         assert!(save.ok(), "another login");
-        g.away("a");
+        g.away("a", "tv");
         assert!(!save.ok(), "someone watches on another device");
         drop(save);
         let g = quiet();
@@ -1454,13 +1482,13 @@ mod tests {
         assert!(second.look);
         drop(second);
         let g = playing();
-        g.away("a");
+        g.away("a", "tv");
         assert!(g.stream(Some("a"), "movie|1", HERE, 1, false).is_none(), "a remote viewer is counted too");
-        g.took_over("a");
+        g.took_over("a", "tv", "movie|1");
         assert!(g.stream(Some("a"), "movie|1", HERE, 1, false).is_some(), "an explicit takeover frees the login");
         let g = playing();
         assert!(g.play("a", "movie|1", HERE, 2, false));
-        g.away("a");
+        g.away("a", "tv");
         assert!(g.stream(Some("a"), "movie|2", THERE, 2, false).is_none(), "a direct player, a remote viewer and a new stream are three");
         let g = quiet();
         assert!(g.play("a", "movie|1", HERE, 2, false));
@@ -1474,15 +1502,44 @@ mod tests {
         assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_none(), "another device's stream refuses the play");
         assert!(!stream.stop.stopped(), "the other viewer's ffmpeg is not cut off");
         assert!(g.held().iter().all(|h| h.key.as_deref() != Some("movie|2")), "and no row is left for the refused play");
-        g.took_over("a");
+        g.took_over("a", "tv", "movie|1");
         assert!(stream.stop.stopped() && stream.stop.child.lock().unwrap().is_none(), "the takeover stopped the gate stream");
         assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_some(), "and then admits the new play");
     }
 
     #[test]
-    fn another_players_stopped_direct_row_does_not_block() {
+    fn another_players_fresh_direct_row_holds_the_login_until_it_goes_quiet() {
         let g = quiet();
         assert!(g.play("a", "movie|1", HERE, 1, false));
-        assert!(g.play("a", "movie|2", THERE, 1, false), "with nothing played lately the old row is not counted");
+        assert!(!g.play("a", "movie|2", THERE, 1, false), "a fresh direct row holds the one stream even with nothing played lately");
+        g.age_play("a", "movie|1", HEARD);
+        assert!(g.play("a", "movie|2", THERE, 1, false), "once it went quiet the login is free");
+    }
+
+    #[test]
+    fn a_stream_and_a_direct_play_are_counted_before_playback_is_wanted() {
+        let g = quiet();
+        let stream = g.stream(Some("a"), "movie|1", HERE, 1, false).unwrap();
+        stream.stop.spawn(&mut sleeper()).unwrap();
+        assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_none(), "the running stream holds the login without wanted");
+        assert!(!stream.stop.stopped(), "and is not cut off by a refused play");
+        assert!(g.stream(Some("a"), "movie|2", Player::Near(None), 1, false).is_none(), "nor does a second stream get it");
+        assert!(!stream.stop.stopped());
+        drop(stream);
+        let g = quiet();
+        assert!(g.play_checked("a", "movie|1", HERE, 1, false).is_some());
+        assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_none(), "the first direct play holds the login before wanted");
+        assert!(g.stream(Some("a"), "movie|2", Player::Near(None), 1, false).is_none(), "a stream is refused too");
+    }
+
+    #[test]
+    fn each_away_device_occupies_its_own_slot() {
+        let g = quiet();
+        g.away("a", "tv");
+        g.away("a", "phone");
+        assert!(g.play_checked("a", "movie|1", HERE, 2, false).is_none(), "two remote viewers fill a two-stream login");
+        g.took_over("a", "tv", "movie|1");
+        assert!(g.play_checked("a", "movie|1", HERE, 2, false).is_some(), "stopping one leaves one slot free");
+        assert!(g.play_checked("a", "movie|2", THERE, 2, false).is_none(), "the remaining away device still holds the other slot");
     }
 }

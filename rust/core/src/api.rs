@@ -624,6 +624,29 @@ fn beside_request(request: &tiny_http::Request) -> bool {
     request.url().split_once('?').is_some_and(|(_, q)| crate::parse_query(q).get("beside").is_some_and(|v| v == "1"))
 }
 
+/// Removes the play row a request inserted if it fails before giving the player anything to play.
+struct Opening<'a> {
+    login: Option<&'a str>,
+    key: &'a str,
+    committed: bool,
+}
+
+impl Opening<'_> {
+    fn done(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(login) = self.login {
+                GATE.heard(login, self.key, true);
+            }
+        }
+    }
+}
+
 /// Who is playing: the account device behind a carried away tunnel, or the address at home.
 fn player(request: &tiny_http::Request) -> Player {
     let Some(addr) = request.remote_addr() else { return Player::Near(None) };
@@ -4042,15 +4065,23 @@ impl Api {
             let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(409).with_header(json));
             return;
         };
-        crate::skips::note_playback();
+        // Resolution may still fail (a dead key, an offline channel): the play row goes with the 404, and playback is
+        // only noted once there is something to play.
+        let mut opening = Opening { login: login.as_deref(), key, committed: false };
         if let Some(id) = key.strip_prefix("own:") {
             if self.servers.contains(core, id) {
                 if resolve_only {
-                    let _ = request.respond(match self.servers.base(core, id) {
-                        Some(base) => play_from_here(&base),
-                        None => tiny_http::Response::empty(404),
-                    });
+                    match self.servers.base(core, id) {
+                        Some(base) => {
+                            crate::skips::note_playback();
+                            opening.done();
+                            let _ = request.respond(play_from_here(&base));
+                        }
+                        None => { let _ = request.respond(tiny_http::Response::empty(404)); }
+                    }
                 } else {
+                    crate::skips::note_playback();
+                    opening.done();
                     self.servers.serve(core, request, id);
                 }
                 return;
@@ -4067,8 +4098,12 @@ impl Api {
                     // The client can open this URL directly. Avoid starting the remote
                     // response body just to discover that there is no redirect.
                     let base = self.remote_media.base().unwrap_or_default();
+                    crate::skips::note_playback();
+                    opening.done();
                     let _ = request.respond(play_from_here(&base));
                 } else {
+                    crate::skips::note_playback();
+                    opening.done();
                     self.remote_media.serve(core, request, id);
                 }
                 return;
@@ -4079,6 +4114,8 @@ impl Api {
             if let (Some(login), false) = (login.as_deref(), resolve_only) {
                 crate::logins::bound_opening(core, login, key);
             }
+            crate::skips::note_playback();
+            opening.done();
             let _ = request.respond(tiny_http::Response::empty(302).with_header(to));
             return;
         }
@@ -4088,8 +4125,12 @@ impl Api {
             if let Some((url, headers)) = added.as_ref().filter(|(_, h)| !h.is_empty()) {
                 if resolve_only {
                     // "Play it from this address": core asks with the headers it wants.
+                    crate::skips::note_playback();
+                    opening.done();
                     let _ = request.respond(tiny_http::Response::empty(204));
                 } else {
+                    crate::skips::note_playback();
+                    opening.done();
                     self.addons.serve(request, url, headers);
                 }
                 return;
@@ -4132,18 +4173,23 @@ impl Api {
                     })
                 })
         };
+        let to = to.and_then(|to| location(&crate::located(prefix, &to)));
         if let Some(login) = login.as_deref() {
-            if !resolve_only && to.as_deref().is_some_and(|t| t.starts_with("http")) {
+            if !resolve_only && to.is_some() && matches!(key.split('|').next(), Some("movie" | "ep" | "live" | "past")) {
                 crate::logins::bound_opening(core, login, key);
             }
         }
-        let reply = match to.and_then(|to| location(&crate::located(prefix, &to))) {
-            Some(to) => tiny_http::Response::from_string("")
-                .with_status_code(302)
-                .with_header(to)
-                .with_header(
-                    tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
-                ),
+        let reply = match to {
+            Some(to) => {
+                crate::skips::note_playback();
+                opening.done();
+                tiny_http::Response::from_string("")
+                    .with_status_code(302)
+                    .with_header(to)
+                    .with_header(
+                        tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap(),
+                    )
+            }
             None => {
                 let reply = tiny_http::Response::from_string("can't open that").with_status_code(404);
                 match tiny_http::Header::from_bytes(&b"X-Why"[..], why.as_bytes()) {
@@ -4915,21 +4961,22 @@ impl Api {
     /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
     pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
         let ix = self.index()?;
-        let login = login_of(core, key);
-        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
-        let free = login.as_deref().map_or(Some(true), |login| GATE.play_checked(login, key, Player::Near(None), allowed, false))?;
-        crate::skips::note_playback();
+        // Resolve first: an unknown key hands nothing to the TV, so it must leave no play row behind.
         let (url, agent) = if key.starts_with("tor|") {
             (self.play_torrent(core, key, "127.0.0.1", &self.debrid)?, None)
         } else {
             self.source(core, &ix, key)?
         };
+        let login = login_of(core, key);
+        let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
+        let free = login.as_deref().map_or(Some(true), |login| GATE.play_checked(login, key, Player::Near(None), allowed, false))?;
         let url = self.resolved_url(&url, agent.as_deref(), login.as_deref(), free, allowed, |login, held| {
             crate::logins::read_closed(core, login, held)
         });
         if let Some(login) = login.as_deref() {
             crate::logins::bound_opening(core, login, key);
         }
+        crate::skips::note_playback();
         Some((url, agent))
     }
 
@@ -7690,12 +7737,117 @@ mod playback_tests {
         assert_eq!(told[0].0, "login-a");
     }
 
+    /// A signed-in core with one M3U playlist in its synced records, so login keys and its device id are known.
+    fn signed_core(dir: &Path, uid: &str, url: &str) -> Arc<Core> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let saved = json!({
+            "access_secret": "test-secret", "server": "https://account.example.invalid", "token": "jt1.test.token",
+            "device_id": "device-1", "email": "tv@example.invalid", "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "record_rev": 0, "tag": "tagtag12"
+        });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+        let mut pls = serde_json::Map::new();
+        pls.insert(uid.to_string(), json!({ "kind": "M3U", "url": url, "username": "u", "name": "P", "enabled": true }));
+        std::fs::write(dir.join("synced.json"), json!({ "profiles": true, "reminders": true, "pl": pls }).to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "https://account.example.invalid", 0, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache/guides"));
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        let core = Arc::new(crate::Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images,
+            meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
+            library: None, media: None, api: Api::new(dir.join("cache/api")),
+        });
+        core.api.hold(&core);
+        core
+    }
+
     #[test]
     fn a_blocked_play_probe_is_a_409_with_the_holder() {
-        let holder = json!({ "device": "me", "name": "A web player", "title": "Dune", "paused": false, "canStop": true });
-        let (code, v) = Api::probe_answered(None, Some(holder.clone()));
-        assert_eq!((code, &v["holder"]), (409, &holder), "the player is asked who is watching instead of a bare 404");
-        assert_eq!(Api::probe_answered(None, None).0, 404, "a genuine missing file is still 404");
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-probe-409-{tag}"));
+        let core = signed_core(&dir, "plprobe", &format!("http://p-probe-{tag}.invalid"));
+        let key = "movie|plprobe|1";
+        let body = json!({ "device": "tv-1", "name": "TV", "open": [{
+            "id": "player", "kind": "play", "playlist": "plprobe", "key": key, "title": "Dune", "detail": "",
+            "paused": null, "live": false, "who": {}, "art": null
+        }] });
+        assert_eq!(crate::logins::used(&core, Some(body.to_string().as_bytes())).0, 200);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let c = core.clone();
+        let served = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            let mut q = HashMap::new();
+            q.insert("k".to_string(), key.to_string());
+            q.insert("play".to_string(), "1".to_string());
+            c.api.probe_reply(request, &q);
+        });
+        let url = format!("http://{addr}/api/probe?k={}&play=1", crate::search::enc(key));
+        let (code, v) = match ureq::get(&url).call() {
+            Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(Value::Null)),
+            Err(e) => panic!("probe request failed: {e}"),
+        };
+        served.join().unwrap();
+        assert_eq!(code, 409, "the player is asked who is watching instead of a bare 404: {v}");
+        assert_eq!(v["error"], "in use");
+        assert_eq!(v["holder"]["device"], "tv-1");
+        assert_eq!(v["holder"]["title"], "Dune");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_direct_open_leaves_no_play_row_on_the_login() {
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-direct-dead-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = super::position_tests::test_core(&dir);
+        let url = format!("http://p-dead-{tag}.invalid");
+        core.link.put_record("pl", "pldead", json!({ "kind": "M3U", "url": url, "username": "u", "name": "P", "enabled": true })).unwrap();
+        let key = "movie|pldead|missing";
+        let login = core.api.login_of_key(&core, key).unwrap();
+        let request = tiny_http::Request::from(tiny_http::TestRequest::new()
+            .with_path(&format!("/api/direct?k={}", crate::search::enc(key)))
+            .with_remote_addr("127.0.0.1:23456".parse().unwrap()));
+        core.api.direct(&core, request, key, false, "", false);
+        assert!(GATE.play_age(&login, key).is_none(), "a 404 key leaves no phantom play row");
+        let other = Player::Near(Some("127.0.0.2".parse().unwrap()));
+        assert!(GATE.play_checked(&login, "movie|pldead|next", other, 1, false).is_some(), "another player may take the free login");
+        GATE.heard(&login, "movie|pldead|next", true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tv_hand_on_that_cannot_resolve_leaves_no_play_row() {
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-fortv-dead-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = super::position_tests::test_core(&dir);
+        let url = format!("http://p-tv-{tag}.invalid");
+        core.link.put_record("pl", "pltv", json!({ "kind": "M3U", "url": url.clone(), "username": "u", "name": "P", "enabled": true })).unwrap();
+        let login_row = Login { uid: "pltv".into(), url: "http://p-tv.invalid".into(), user: "u".into(), pass: String::new(), agent: String::new(), name: "P".into() };
+        let made = catalogue::Made::new(vec![login_row]);
+        *core.api.index.write().unwrap() = Some(Arc::new(made.index()));
+        let key = "movie|pltv|missing";
+        let login = core.api.login_of_key(&core, key).unwrap();
+        assert!(core.api.for_tv(&core, key).is_none(), "an unknown key resolves to nothing");
+        assert!(GATE.play_age(&login, key).is_none(), "and leaves no phantom play row");
+        let other = Player::Near(Some("127.0.0.2".parse().unwrap()));
+        assert!(GATE.play_checked(&login, "movie|pltv|next", other, 1, false).is_some(), "another player may take the free login");
+        GATE.heard(&login, "movie|pltv|next", true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
