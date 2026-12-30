@@ -13,6 +13,27 @@ include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
 static I18N: I18n = I18n::new(&CATALOG);
 static SYSTEM_LANGUAGES: OnceLock<Vec<String>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// A test thread has its own language, so tests running side by side never read one another's words.
+    static THREAD_I18N: I18n = I18n::new(&CATALOG);
+}
+
+/// Runs `f` on the translator in use: the thread's under test, the app's otherwise.
+#[cfg(test)]
+fn active<R>(f: impl FnOnce(&I18n) -> R) -> R { THREAD_I18N.with(f) }
+
+#[cfg(not(test))]
+fn active<R>(f: impl FnOnce(&I18n) -> R) -> R { f(&I18N) }
+
+/// Switches the translator in use. Tests only change their own thread; the app changes its catalogue.
+fn set_active_locale(index: usize) -> bool {
+    #[cfg(test)]
+    { active(|i18n| i18n.set_locale(index)) }
+    #[cfg(not(test))]
+    { I18N.set_locale(index) }
+}
+
 const KEY_LANGUAGE_AUTO: Key = Key::named(KEYS, "language.auto");
 const NEGOTIATED: [&str; 4] = ["en", "es", "fr", "de"];
 
@@ -171,35 +192,35 @@ pub fn install(pref: LanguagePref) -> bool {
         LanguagePref::Auto => resolve(pref, SYSTEM_LANGUAGES.get_or_init(rune_i18n::system_languages)),
         _ => resolve(pref, &[]),
     };
-    let changed = I18N.set_locale(index);
-    rune::labels::set_locale(I18N.info().tag());
+    let changed = set_active_locale(index);
+    rune::labels::set_locale(tag());
     rune::set_labels(|label| rune_label(label));
     changed
 }
 
 /// The active locale's BCP 47 tag (`en`, `es`, `fr`, `de`, `pt-BR`), for `.lang(...)` and subtitle searches.
 pub fn tag() -> &'static str {
-    I18N.info().tag()
+    active(|i18n| i18n.info().tag())
 }
 
 /// The message for `key` in the active locale, walking its BCP 47 parents and the source locale on a miss.
 pub fn text(key: Key) -> &'static str {
-    I18N.text(key)
+    active(|i18n| i18n.text(key))
 }
 
 /// The message for `key` with its `{{name}}` placeholders filled.
 pub fn format(key: Key, args: &[(&str, &dyn Display)]) -> String {
-    I18N.format(key, args)
+    active(|i18n| i18n.format(key, args))
 }
 
 /// The plural form of `base` for `count`'s CLDR category in the active locale, with placeholders filled.
 pub fn plural_format(key: PluralKey, count: u64, args: &[(&str, &dyn Display)]) -> String {
-    I18N.plural_format(key, count, args)
+    active(|i18n| i18n.plural_format(key, count, args))
 }
 
 /// The ICU MessageFormat message for `key` with typed arguments (`plural`, `select`, numbers).
 pub fn format_args(key: Key, args: &[(&str, Arg<'_>)]) -> String {
-    I18N.format_args(key, args)
+    active(|i18n| i18n.format_args(key, args))
 }
 
 /// Rune's own labels in the active language. None keeps Rune's English (or the platform's words) for menu names,
@@ -321,14 +342,14 @@ mod tests {
 
     impl RestoreEnglish {
         fn new() -> Self {
-            I18N.set_locale(0);
+            set_active_locale(0);
             Self
         }
     }
 
     impl Drop for RestoreEnglish {
         fn drop(&mut self) {
-            I18N.set_locale(0);
+            set_active_locale(0);
         }
     }
 
@@ -614,7 +635,7 @@ mod tests {
     fn templates_and_plurals_follow_the_active_locale() {
         let _lock = lock_locale();
         let _restore = RestoreEnglish::new();
-        I18N.set_locale(locale("fr"));
+        set_active_locale(locale("fr"));
         assert_eq!(LanguagePref::Auto.label(), "Langue de l’appareil");
         assert_eq!(t!("Close"), "Fermer");
         assert_eq!(tf!("label.about", "app" => "zedTV"), "À propos de zedTV");
@@ -640,7 +661,6 @@ mod tests {
         assert_eq!(rune::labels::label(rune::Label::Minimize), "Minimize");
         assert_eq!(rune::labels::locale().as_deref(), Some("en"));
         assert!(install(LanguagePref::Fr));
-        assert_eq!(I18N.info().tag(), "fr");
         assert_eq!(tag(), "fr");
         assert_eq!(rune::labels::locale().as_deref(), Some("fr"));
         assert_eq!(rune::labels::label(rune::Label::Cut), "Couper");
@@ -657,8 +677,30 @@ mod tests {
         assert_eq!(rune_label(rune::Label::Key("Ctrl")), None);
         assert!(!install(LanguagePref::Fr), "installing the same language changes nothing");
         assert!(install(LanguagePref::En));
-        assert_eq!(I18N.info().tag(), "en");
+        assert_eq!(tag(), "en");
         assert_eq!(rune::labels::locale().as_deref(), Some("en"));
         assert_eq!(rune::labels::label(rune::Label::Minimize), "Minimize");
+    }
+
+    /// One test thread installing a language leaves every other thread's words as they were.
+    #[test]
+    fn a_language_installed_on_one_thread_leaves_anothers_alone() {
+        let _rune = rune::labels::test_lock();
+        let _restore = RestoreEnglish::new();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other_barrier = barrier.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            install(LanguagePref::De);
+            other_barrier.wait();
+            tx.send((tag(), t!("Close").to_owned())).unwrap();
+        });
+        install(LanguagePref::Fr);
+        barrier.wait();
+        let here = (tag(), t!("Close").to_owned());
+        let there = rx.recv().unwrap();
+        other.join().unwrap();
+        assert_eq!(here, ("fr", "Fermer".to_owned()), "this thread keeps French");
+        assert_eq!(there, ("de", "Schließen".to_owned()), "the other thread keeps German");
     }
 }

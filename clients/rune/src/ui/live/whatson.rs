@@ -290,8 +290,9 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
     if !any {
         let me = format!("prog-none-{}", cd.key);
         stops.push((me.clone(), 0.0));
-        line = line.child(holds(row().key(me.clone()).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
-            .child(label(if g.tv.guide_loading { t!("Loading guide…").to_owned() } else { tf!("live.watchName", "name" => &cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
+        let words = if g.tv.guide_loading { t!("Loading guide…").to_owned() } else { tf!("live.watchName", "name" => &cd.name) };
+        line = line.child(holds(row().key(me.clone()).label(words.clone()).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
+            .child(label(words, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
     }
     // On a TV the trailing Watch alongside button is a stop after the programmes, so Right reaches it.
     if on_tv() && cfg!(engine) && !cd.keys.is_empty() { stops.push((format!("watch-alongside-{}", cd.key), width + row_action_w() / 2.0)); }

@@ -524,7 +524,7 @@ fn run_chart(s: &State, r: &Run, w: f32, h: f32) -> El {
 fn points(s: &State, x: &Season, on: usize, w: f32, top: usize) -> El {
     let t = &x.tables[on];
     let names = x.tables.iter().enumerate().map(|(n, t)| {
-        lit(el().key(format!("season-table-{n}")).h(tall(30.0)).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
+        lit(el().key(format!("season-table-{n}")).role("button").label(t.name.clone()).h(tall(30.0)).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
             .stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.season_table = n; s.live.run_at = None; tx.instant(); })
     });
     remote_row(s, "season-tables".into(), (0..x.tables.len()).map(|n| format!("season-table-{n}")).collect(), None, None);
@@ -813,7 +813,7 @@ fn year_page(s: &State, p: Page, page: El) -> El {
         remote_line(s, "season-soon".into(), soon.iter().enumerate().map(|(n, e)| (format!("soon-{}", e.sport), (n as f32 + 0.5) * (each + 10.0))).collect(), None);
         let cards = soon.into_iter().map(|e| {
             let logo = g.sport_info(e.sport).and_then(|i| i.logo.as_deref());
-            let b = col().key(format!("soon-{}", e.sport)).w(each).h(124.0).px(14.0).py(12.0).radius(14.0);
+            let b = col().key(format!("soon-{}", e.sport)).role("button").label(e.title.clone()).w(each).h(124.0).px(14.0).py(12.0).radius(14.0);
             let when = |ink: Color| row().gap(8.0).items_center().child(image(s, logo, 26.0, 16.0)).child(label(range(e.from, e.to), 12.5, 500.0, ink).truncate());
             if let Some(r) = e.round.filter(|r| r.pictured()) {
                 return entry(s, photo_card(s, r, 14.0, b).border(1.5, white(0.0)).hover_border(white(0.45)).child(when(white(0.85))).child(card_foot(s, r, 15.0, 46.0, None, true)), e, format!("soon-{}", e.sport));

@@ -783,6 +783,9 @@ mod tests {
     use rune::{App, AppSpec};
 
     fn runtime(fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        // The Devices sheet hangs off the Devices button, drawn only when linked; without it the anchored panel is suppressed.
+        #[cfg(linked)]
+        crate::devices::pretend();
         let size = if on_tv() { (960.0, 540.0) } else if forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) };
         let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);

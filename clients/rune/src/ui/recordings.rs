@@ -290,7 +290,7 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
     let asking_keep = s.rec.ask.as_ref().filter(|a| a.job == clash.job && a.action == "keep");
     let mut card = col().gap(8.0);
     if let Some(ask) = asking_keep {
-        card = card.child(warn_box(s, ask, "clash-warn"));
+        card = card.child(warn_box(s, ask, "clash-warn").key("clash-warn-box"));
     } else {
         let watchers = clash.watchers.iter().map(|x| if x.name.trim().is_empty() { "a device".to_string() } else { x.name.clone() }).collect::<Vec<_>>().join(", ");
         let mut buttons = row().gap(8.0).items_center().flex_wrap();
@@ -305,9 +305,9 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
         let mut record = main_button("clash-record", "Let it record", move |s, _| s.record_act(&j, "record", None));
         if on_tv() { record = record.autofocus(); }
         buttons = buttons.child(keep).child(record);
-        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap())
-            .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap())
-            .child(buttons);
+        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().key("clash-title"))
+            .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap().key("clash-when"))
+            .child(buttons.key("clash-buttons"));
     }
     let card = glass_menu(row().key("rec-clash").w((w - 32.0).min(560.0)).padding(if on_tv() { 14.0 } else { 16.0 }).radius(if on_tv() { 16.0 } else { 20.0 }).child(card), 32.0, if on_tv() { 0.92 } else { 0.78 });
     // A banner at the top on a computer or phone; a bottom card on a TV, clear of the system bars.

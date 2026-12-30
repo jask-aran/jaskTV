@@ -705,14 +705,15 @@ mod i18n_tests {
         });
     }
 
+    // Rune sizes a view's root to the window, so the narrow column sits inside a full-size root; the label shrinks to wrap in the row.
     fn fixed_row_view(_: &State, _: &mut rune::Cx<State>) -> El {
-        col().w(160.0).padding(8.0).child(row().w_full().h(18.0).child(
-            label(crate::t!("Choose the folders they’re in, and zedTV works out what each one is."), 14.0, 400.0, Color::WHITE).wrap()))
+        col().w_full().h_full().items_start().child(col().w(160.0).padding(8.0).child(row().w_full().h(18.0).child(
+            label(crate::t!("Choose the folders they’re in, and zedTV works out what each one is."), 14.0, 400.0, Color::WHITE).wrap().shrink())))
     }
 
     fn growing_row_view(_: &State, _: &mut rune::Cx<State>) -> El {
-        col().w(160.0).padding(8.0).child(row().w_full().min_h(18.0).child(
-            label(crate::t!("Choose the folders they’re in, and zedTV works out what each one is."), 14.0, 400.0, Color::WHITE).wrap()))
+        col().w_full().h_full().items_start().child(col().w(160.0).padding(8.0).child(row().w_full().min_h(18.0).child(
+            label(crate::t!("Choose the folders they’re in, and zedTV works out what each one is."), 14.0, 400.0, Color::WHITE).wrap().shrink())))
     }
 
     /// A fixed-height row that clips wrapped text is caught; the same row allowed to grow is not.

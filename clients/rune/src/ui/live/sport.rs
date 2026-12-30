@@ -458,7 +458,8 @@ fn game_lines(s: &State, p: Page, games: &[Vec<Ev>], day_w: f32, sport: &str) ->
         out.push(row().w_full().pb(8.0).children(games.iter().enumerate().map(|(n, d)| {
             let day = today + n as i64;
             let (k, next) = (more.clone(), d.get(most).map(|e| format!("cell-{}", e.id)).unwrap_or_default());
-            el().w(day_w).px(4.0).children((d.len() > most).then(|| el().key(format!("cell-more-{sport}-{day}")).role("button").w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(tf!("live.moreCount", "n" => d.len() - most), 12.0, 600.0, c(DIM)))
+            let more_words = tf!("live.moreCount", "n" => d.len() - most);
+            el().w(day_w).px(4.0).children((d.len() > most).then(|| el().key(format!("cell-more-{sport}-{day}")).role("button").label(more_words.clone()).w_full().h(28.0).radius(8.0).center().hover_fill(white(0.1)).cursor(Cursor::Pointer).child(label(more_words, 12.0, 600.0, c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, &k, &next))))
         })));
     }
@@ -1105,7 +1106,7 @@ fn day_strip(s: &State, p: Page) -> El {
             })
     });
     // Solid to a finger too: a press between two days isn't one on the game behind.
-    el().on_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).items_center().fill(Color::BLACK).children(days))
+    el().on_background_press(|_: &mut State, tx: &mut Tx| tx.live_only()).w(p.width + 2.0 * p.inset).ml(-p.inset).pt(8.0).sticky_top(live_page_top() - 8.0).child(row().w_full().h(STRIP).px(p.inset).items_center().fill(Color::BLACK).children(days))
 }
 
 /// What runs over days, as bars under the days it covers: a Test, a race weekend.
@@ -1508,9 +1509,9 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
         .children(show_score(e).map(|b| row().child(b)));
     if e.live && !two {
         if let Some(b) = e.best() {
-            let (offer, ask) = (offer_way(e, b), !b.stations.is_empty());
-            let button = row().key("game-watch").h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
-                .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(tf!("live.watchOn", "name" => &b.title), 16.0, 600.0, Color::BLACK).wrap().min_w(0.0).shrink());
+            let (offer, ask, words) = (offer_way(e, b), !b.stations.is_empty(), tf!("live.watchOn", "name" => &b.title));
+            let button = row().key("game-watch").label(words.clone()).h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
+                .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(words, 16.0, 600.0, Color::BLACK).wrap().min_w(0.0).shrink());
             let watch = holds(presses(button.stop(), offer.clone(), ask), "game-watch", offer);
             if alongside_game(e) {
                 body = body.child(row().w_full().gap(10.0).items_center().child(watch.grow(1.0)).child(game_alongside_button(52.0)));
