@@ -262,7 +262,7 @@ pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
 /// Fields whose preview is masked with bullets (the same set `text_field` treats as secure).
 pub(super) fn secure_field(key: &str) -> bool {
     matches!(key, "jellyfin-password" | "server-password" | "plex-token" | "mdblist-key" | "opensubtitles-password"
-        | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "pair-code" | "approve-code" | "debrid-key")
+        | "tmdb-key" | "omdb-key" | "server-secret" | "pl-pass" | "debrid-key")
 }
 
 /// A keyboard key's element key. Punctuation gets a named segment so no key ever contains `/`

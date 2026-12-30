@@ -1121,6 +1121,24 @@ fn every_origin_has_its_own_label() {
 }
 }
 
+/// A TV shows a pairing code as it is typed, as the other layouts do; its field preview and keyboard mask the same fields.
+#[test]
+fn a_tv_keyboard_shows_a_pairing_code_as_typed() {
+    let mut rt = runtime(|s| {
+        s.dest = Dest::Settings;
+        s.settings_page = Some(settings::Page::Server);
+        s.settings_form = Some("server");
+        s.pair_code_edit = TextEdit::new("ABCD23");
+    });
+    frames(&mut rt, 20);
+    if !on_tv() { return; }
+    rt.update(|s, _| s.open_tv_keyboard("pair-code"));
+    frames(&mut rt, 20);
+    let shown = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("ABCD23"), "the pairing code is drawn as typed: {shown}");
+    assert!(!shown.contains(&"•".repeat(6)), "the TV keyboard does not mask a pairing code the other layouts show");
+}
+
 /// A TV's keyboard edits the debrid key on its own keys, the system keyboard and another device, and masks it.
 #[test]
 fn a_tv_types_the_debrid_key_and_masks_it() {
