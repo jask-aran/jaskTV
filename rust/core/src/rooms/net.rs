@@ -1498,19 +1498,23 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Guest(g) = &mut s.me else { return; };
         if matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) {
-            drop(s);
-            out.drop_now();
-            let _ = conn.close(1u8.into(), b"gone");
-            writer.abort();
-            let _ = tokio::time::timeout(LAST_WAIT, writer).await;
-            return;
+            None
+        } else {
+            g.conn_token = g.conn_token.wrapping_add(1);
+            let token = g.conn_token;
+            g.conn = Some(conn.clone());
+            g.tx = Some(out.clone());
+            node.bump_locked(&mut s);
+            Some(token)
         }
-        g.conn_token = g.conn_token.wrapping_add(1);
-        let token = g.conn_token;
-        g.conn = Some(conn.clone());
-        g.tx = Some(out.clone());
-        node.bump_locked(&mut s);
-        token
+    };
+    // The room ended while this was on its way.
+    let Some(token) = token else {
+        out.drop_now();
+        let _ = conn.close(1u8.into(), b"gone");
+        writer.abort();
+        let _ = tokio::time::timeout(LAST_WAIT, writer).await;
+        return;
     };
     let queued = out.push(0, frame_bytes(&Up::Hello { name, device }));
     let hello_sent = {
@@ -1736,7 +1740,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         return;
     };
     let out = Outbox::new();
-    let (token, old, outs) = {
+    let taken = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return; };
         if h.ended { drop(s); let _ = conn.close(1u8.into(), b"ended"); return; }
@@ -1746,17 +1750,23 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             _ => None,
         });
         if let Some(why) = refused {
-            drop(s);
+            Err(why)
+        } else {
+            h.next_token = h.next_token.wrapping_add(1);
+            let token = h.next_token;
+            let old = h.conns.insert(id.clone(), Link { out: out.clone(), token, conn: conn.clone() });
+            node.bump_locked(&mut s);
+            Ok((token, old, outs))
+        }
+    };
+    let (token, old, outs) = match taken {
+        Ok(taken) => taken,
+        Err(why) => {
             let no = frame_bytes(&Down::No { why });
             let _ = write_last(&mut send, &no).await;
             let _ = conn.close(1u8.into(), b"refused");
             return;
         }
-        h.next_token = h.next_token.wrapping_add(1);
-        let token = h.next_token;
-        let old = h.conns.insert(id.clone(), Link { out: out.clone(), token, conn: conn.clone() });
-        node.bump_locked(&mut s);
-        (token, old, outs)
     };
     let writer = tokio::spawn(writer_loop(send, out.clone(), conn.clone(), b"gone"));
     if let Some(old) = old {
