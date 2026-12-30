@@ -242,7 +242,16 @@ pub struct Line {
 
 /// The lines of `now`, top to bottom as they're to stack. `own`: they keep the look they came with. Signs an ASS file
 /// puts on a spot of the picture keep it either way: anywhere else they'd say nothing.
+#[cfg(test)]
+thread_local! { static LINES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// How many times [`lines`] parsed a cue set since the last call.
+#[cfg(test)]
+pub(crate) fn take_lines_built() -> usize { LINES_BUILT.with(|c| c.replace(0)) }
+
 pub fn lines(now: &Subtitles, own: bool) -> Vec<Line> {
+    #[cfg(test)]
+    LINES_BUILT.with(|c| c.set(c.get() + 1));
     let mut events: Vec<(i64, i64, &Cue, Event)> = now.cues.iter().enumerate().filter_map(|(i, c)| {
         // Read twice, as after going back a little.
         if now.cues[..i].iter().any(|x| x.event == c.event) { return None; }

@@ -87,6 +87,35 @@ fn a_film_with_subtitles_off_reads_no_timing_while_drawing() {
     assert_eq!(super::TIMING_READS.with(|c| c.get()), 0, "drawing a film with subtitles off read the timing every frame");
 }
 
+/// A cue that stays up is parsed once, not again on every frame; a new cue is parsed once for itself.
+#[test]
+fn an_unchanged_cue_is_parsed_once_across_frames() {
+    let _lock = crate::i18n::lock_locale();
+    let engine = engine();
+    engine.subtitle.set(4);
+    *engine.up.borrow_mut() = said("Who is there?");
+    let mut rt = runtime();
+    let rt = &mut rt;
+    film(rt);
+    rt.update(|s, _| { let clock = s.clock; if let Some(p) = s.play.as_mut() { p.shown_until = clock + 60.0; } });
+    let _ = crate::subs::take_lines_built();
+    let mut drawn = 0;
+    for _ in 0..20 {
+        rt.update(|_, tx| tx.instant());
+        rt.frame(1.0 / 60.0);
+        if rect(rt, "Who is there?").is_some() { drawn += 1; }
+    }
+    assert!(drawn > 0, "the subtitle was drawn");
+    assert_eq!(crate::subs::take_lines_built(), 1, "the same cue was parsed on every frame");
+    *engine.up.borrow_mut() = said("Someone else");
+    for _ in 0..5 {
+        rt.update(|_, tx| tx.instant());
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(crate::subs::take_lines_built(), 1, "a new cue is parsed once");
+    assert!(rect(rt, "Someone else").is_some(), "the new cue is drawn");
+}
+
 #[test]
 fn the_panel_sets_the_time_and_the_size() {
     let _lock = crate::i18n::lock_locale();

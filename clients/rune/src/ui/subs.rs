@@ -110,6 +110,28 @@ fn words(line: &Line, style: &Style, size: f32, tall: f32, room: f32, column: Co
     match ground { Some(fill) => e.px(size * 0.4).py(size * 0.16).radius(size * 0.22).fill(fill), None => e }
 }
 
+/// The lines of a cue set, parsed once while its cues, language, saved look and ASS script stay the same:
+/// the player draws them every frame.
+fn held_lines(now: &crate::subs::Subtitles, own: bool) -> std::rc::Rc<Vec<Line>> {
+    struct Key { cues: Vec<crate::subs::Cue>, language: String, own: bool, script: Option<std::sync::Arc<crate::subs::Script>> }
+    impl Key {
+        fn matches(&self, now: &crate::subs::Subtitles, own: bool) -> bool {
+            self.own == own && self.language == now.language && self.cues == now.cues
+                && match (&self.script, &now.script) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        }
+    }
+    thread_local! { static LAST: std::cell::RefCell<Option<(Key, std::rc::Rc<Vec<Line>>)>> = const { std::cell::RefCell::new(None) }; }
+    if let Some(rows) = LAST.with(|c| c.borrow().as_ref().filter(|(k, _)| k.matches(now, own)).map(|(_, rows)| rows.clone())) { return rows; }
+    let rows = std::rc::Rc::new(subs::lines(now, own));
+    let key = Key { cues: now.cues.clone(), language: now.language.clone(), own, script: now.script.clone() };
+    LAST.with(|c| *c.borrow_mut() = Some((key, rows.clone())));
+    rows
+}
+
 fn plain(words: &str) -> Line {
     Line { from: 0.0, to: f64::INFINITY, language: "en".into(), words: words.into(), marks: vec![], row: Row::Bottom, column: Column::Centre, look: None, second: None }
 }
@@ -135,10 +157,15 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
         })));
     }
     let style = s.subtitle_style();
-    let mut lines = subs::lines(&now, style.own);
-    if lines.is_empty() && setting && !v.tracks().iter().any(|t| t.index == track && t.picture) { lines.push(plain(crate::t!("Subtitles look like this"))); }
-    if lines.is_empty() { return None; }
-    Some(draw(&lines, &style, subs::text_size(screen(), s.prefs.subtitle_size, w, h), s.prefs.subtitle_height, &f))
+    let size = subs::text_size(screen(), s.prefs.subtitle_size, w, h);
+    let lines = held_lines(&now, style.own);
+    if lines.is_empty() {
+        if setting && !v.tracks().iter().any(|t| t.index == track && t.picture) {
+            return Some(draw(&[plain(crate::t!("Subtitles look like this"))], &style, size, s.prefs.subtitle_height, &f));
+        }
+        return None;
+    }
+    Some(draw(lines.as_ref().as_slice(), &style, size, s.prefs.subtitle_height, &f))
 }
 
 // ---- what they're set with ------------------------------------------------------------------------------------------
