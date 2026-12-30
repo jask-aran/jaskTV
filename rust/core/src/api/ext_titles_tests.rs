@@ -240,3 +240,28 @@ fn imported_rows_copy_only_the_active_profiles_imported_rows() {
     drop(link);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+
+#[test]
+fn a_card_is_made_from_stored_metadata_without_copying_it() {
+    let d = dir("card");
+    let titles = ExtTitles::at(&d);
+    let meta = json!({
+        "id": "tt-card", "type": "movie", "name": "Card Film", "poster": "https://img.example/p.jpg",
+        "background": "https://img.example/b.jpg", "description": "About it", "releaseInfo": "2024",
+        "imdbRating": "11", "rating": 7.5, "genres": ["Drama"], "language": "en",
+        "imdb_id": "tt-card", "originalTitle": "Card Original"
+    });
+    let local = titles.put(false, "tt-card", meta).unwrap();
+    let _ = count_title_clones(true);
+    let card = titles.card(false, local).expect("a card from the stored title");
+    assert_eq!(count_title_clones(false), 0, "making a card copied the stored title");
+    assert_eq!(card["title"].as_str(), Some("Card Film"));
+    assert_eq!(card["poster"].as_str(), Some("https://img.example/p.jpg"));
+    assert_eq!(card["rating"].as_f64(), Some(7.5), "the page's rating falls back when IMDb is out of range");
+    assert_eq!(card["overview"].as_str(), Some("About it"));
+    assert_eq!(card["genres"], json!(["Drama"]));
+    assert_eq!(card["originalLanguage"].as_str(), Some("en"));
+    assert_eq!(card["originalTitle"].as_str(), Some("Card Original"));
+    let _ = std::fs::remove_dir_all(&d);
+}

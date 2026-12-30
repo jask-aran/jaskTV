@@ -90,14 +90,7 @@ fn declares_meta(m: &Manifest, kind: &str, id: &str) -> bool {
 
 /// A card for a stored local title, using the same fields as `ExtTitles::imported`.
 fn card_of(titles: &ExtTitles, show: bool, local: i64) -> Option<Value> {
-    let d = titles.details(show, local)?;
-    Some(json!({
-        "key": format!("{}:{local}", if show { "show" } else { "movie" }),
-        "title": d["title"], "poster": d["poster"], "backdrop": d["backdrop"], "year": d["year"],
-        "rating": d["tmdbScore"], "overview": d["overview"], "tmdb": local, "show": show,
-        "genres": d["genres"], "originalLanguage": d["originalLanguage"], "nsfw": d["nsfw"],
-        "quality": 0, "originalTitle": d["originalTitle"],
-    }))
+    titles.card(show, local)
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -143,23 +136,18 @@ fn preview_card(titles: &ExtTitles, show: bool, meta: &Value) -> Option<Value> {
         }
     }
     let local = local_id(show, item);
-    if let Some(old) = titles.get(show, local).or_else(|| titles.get(!show, local)) {
-        if old.show != show || old.item != item {
-            return None;
-        }
-        return card_of(titles, show, local);
+    match titles.matches_title(show, local, item) {
+        Some(true) => return card_of(titles, show, local),
+        Some(false) => return None,
+        None => {}
     }
     match titles.put(show, item, meta.clone()) {
-        Ok(local) => card_of(titles, show, local),
-        Err(_) => {
-            if let Some(old) = titles.get(show, local).or_else(|| titles.get(!show, local)) {
-                if old.show != show || old.item != item {
-                    return None;
-                }
-                return card_of(titles, show, local);
-            }
-            Some(bare_card(show, local, item, meta))
-        }
+        Ok(_) => card_of(titles, show, local),
+        Err(_) => match titles.matches_title(show, local, item) {
+            Some(true) => card_of(titles, show, local),
+            Some(false) => None,
+            None => Some(bare_card(show, local, item, meta)),
+        },
     }
 }
 
@@ -891,6 +879,25 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 10, "each add-on with meta is asked once");
         let seen = most.load(Ordering::Relaxed);
         assert!(seen >= 2 && seen <= 4, "meta asks run in parallel, at most four at once: {seen}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn existing_catalog_cards_do_not_copy_stored_title_metadata() {
+        let d = dir("card-clones");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let all = vec![("a".to_string(), "a".to_string(), "A".to_string(),
+            manifest(vec![catalog("movie", "top", "Top")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]))];
+        let ask = |_: &String, _: &str, kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            Ok(json!({ "metas": [meta("tt1", kind, "One"), meta("tt2", kind, "Two"), meta("tt3", kind, "Three")] }))
+        };
+        let first = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        assert_eq!(first.len(), 1);
+        let _ = super::super::ext_titles::count_title_clones(true);
+        let again = addons.rows_from(all, &Value::Null, false, &titles, &ask);
+        assert_eq!(again, first, "an existing title makes the same cards");
+        assert_eq!(super::super::ext_titles::count_title_clones(false), 0, "existing catalog cards copied stored title metadata");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

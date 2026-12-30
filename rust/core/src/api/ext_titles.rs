@@ -30,11 +30,17 @@ static REMEMBER: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 thread_local! {
     static XP_VALUE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TITLE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn count_xp_clones(reset: bool) -> usize {
     XP_VALUE_CLONES.with(|c| if reset { c.replace(0) } else { c.get() })
+}
+
+#[cfg(test)]
+pub(super) fn count_title_clones(reset: bool) -> usize {
+    TITLE_CLONES.with(|c| if reset { c.replace(0) } else { c.get() })
 }
 
 /// Copies one synced xp value when it is the answer; unrelated rows are checked in place, not cloned.
@@ -56,13 +62,21 @@ fn kind_of(show: bool) -> &'static str { if show { "series" } else { "movie" } }
 
 fn is_local(local: i64) -> bool { (LOCAL_BASE..LOCAL_BASE + LOCAL_SPAN).contains(&local) }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ExtTitle {
     pub local: i64,
     pub show: bool,
     pub item: String,
     pub imdb: Option<String>,
     pub meta: Value,
+}
+
+impl Clone for ExtTitle {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        TITLE_CLONES.with(|c| c.set(c.get() + 1));
+        Self { local: self.local, show: self.show, item: self.item.clone(), imdb: self.imdb.clone(), meta: self.meta.clone() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +164,26 @@ impl ExtTitles {
     pub(crate) fn get(&self, show: bool, local: i64) -> Option<ExtTitle> {
         if !is_local(local) { return None; }
         self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).cloned()
+    }
+
+    /// Whether this device has the title under `local`, and if it is this kind and external id; reads without copying.
+    pub(crate) fn matches_title(&self, show: bool, local: i64, item: &str) -> Option<bool> {
+        if !is_local(local) { return None; }
+        let titles = self.titles.lock().unwrap();
+        titles.get(&local).map(|t| t.show == show && t.item == item)
+    }
+
+    /// A Library card for a stored title, made from its metadata without copying it or building the full title page.
+    pub(crate) fn card(&self, show: bool, local: i64) -> Option<Value> {
+        if !is_local(local) { return None; }
+        {
+            let titles = self.titles.lock().unwrap();
+            if let Some(t) = titles.get(&local).filter(|t| t.show == show) {
+                return Some(card_of_meta(show, local, &t.item, &t.meta));
+            }
+        }
+        let t = self.found(show, local)?;
+        Some(card_of_meta(show, local, &t.item, &t.meta))
     }
 
     /// The registry's copy, or else the active profile's imported "xp" row: a title imported on another device (or
@@ -573,6 +607,15 @@ fn card_from_meta(show: bool, local: i64, item: &str, meta: &Value) -> Value {
         "originalLanguage": text(&meta["originalLanguage"]).or_else(|| text(&meta["language"])),
         "nsfw": meta["nsfw"] == true || meta["adult"] == true, "quality": 0, "originalTitle": original,
     })
+}
+
+/// The same card fields as the title page's card_of, with the page's rating order (IMDb first, each in range).
+fn card_of_meta(show: bool, local: i64, item: &str, meta: &Value) -> Value {
+    let mut card = card_from_meta(show, local, item, meta);
+    let score = number(&meta["imdbRating"]).filter(|n| *n > 0.0 && *n <= 10.0)
+        .or_else(|| number(&meta["rating"]).filter(|n| *n > 0.0 && *n <= 10.0));
+    card["rating"] = json!(score);
+    card
 }
 
 fn p_of(v: &Value) -> i64 { v["p"].as_i64().unwrap_or(0).max(0) }
