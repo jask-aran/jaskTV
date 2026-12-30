@@ -430,7 +430,7 @@ fn snapshot(core: &Core, now: i64) -> Value {
     let kind = crate::recordings::Device::of_kind(core.link.device_kind()).kind_name();
     let free = core.library.as_ref().map(|l| l.free()).unwrap_or(0);
     let place = if core.library.is_some() { "Library folder" } else { "Recordings folder" };
-    let devices = vec![json!({
+    let mut devices = vec![json!({
         "id": me,
         "name": core.link.name(),
         "kind": kind,
@@ -439,6 +439,23 @@ fn snapshot(core: &Core, now: i64) -> Value {
         "free": free,
         "main": fleet.main.is_empty() || fleet.main == me,
     })];
+    let mut seen = BTreeSet::from([me.clone()]);
+    for d in core.lan.devices_cached().as_array().into_iter().flatten() {
+        let id = d["id"].as_str().unwrap_or("");
+        if id.is_empty() || !seen.insert(id.to_string()) { continue; }
+        let kind = crate::recordings::Device::of_kind(d["kind"].as_str().unwrap_or("")).kind_name();
+        let p = &d["presence"];
+        let place = p["place"].as_str().filter(|s| !s.is_empty()).unwrap_or(if kind == "tv" { "No folder chosen" } else { "Recordings folder" });
+        devices.push(json!({
+            "id": id,
+            "name": d["name"].as_str().unwrap_or(""),
+            "kind": kind,
+            "canRecord": p["canRecord"].as_bool().unwrap_or(kind != "tv"),
+            "place": place,
+            "free": p["free"].as_u64().unwrap_or(0),
+            "main": fleet.main.as_str() == id,
+        }));
+    }
     json!({
         "fleet": serde_json::to_value(&fleet).unwrap_or(Value::Null),
         "upcoming": upcoming,
@@ -1216,6 +1233,30 @@ mod tests {
         for bad in [secret_stream, "provider.example", "user:pass", "token-secret", "Show.ts", dir.to_str().unwrap()] {
             assert!(!text.contains(bad), "{bad} leaked in {text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshot_lists_the_accounts_other_recording_devices() {
+        let dir = temp("devices");
+        let shared = vec![json!(["rec", "fleet", { "main": "device-1", "order": ["device-1", "phone-1"], "lowBytes": 0 }])];
+        let core = core_at(&dir, true, shared, None);
+        core.lan.test_set_devices(vec![
+            json!({ "id": "device-1", "name": "This PC", "kind": "desktop", "lastSeen": 1 }),
+            json!({ "id": "phone-1", "name": "Alice’s phone", "kind": "phone", "lastSeen": 2 }),
+        ]);
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        let devices = v["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0]["id"].as_str(), Some("device-1"));
+        assert_eq!(devices[1]["id"].as_str(), Some("phone-1"));
+        assert_eq!(devices[1]["name"].as_str(), Some("Alice’s phone"));
+        assert_eq!(devices[1]["kind"].as_str(), Some("phone"));
+        assert_eq!(devices[1]["canRecord"].as_bool(), Some(true));
+        assert_eq!(devices[1]["place"].as_str(), Some("Recordings folder"));
+        assert_eq!(devices[1]["free"].as_u64(), Some(0));
+        assert_eq!(devices[1]["main"].as_bool(), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

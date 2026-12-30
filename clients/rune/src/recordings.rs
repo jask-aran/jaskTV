@@ -260,8 +260,6 @@ pub(crate) struct Recordings {
     pub streams_open: bool,
     /// A warning waiting to be confirmed before Keep, Stop or Remove is sent.
     pub ask: Option<Ask>,
-    /// Where Send goes by default, from this screen session.
-    pub send_to: Option<String>,
     /// The line under the last action ("Stopped by … on …").
     pub last: BTreeMap<String, String>,
     pub note: Option<String>,

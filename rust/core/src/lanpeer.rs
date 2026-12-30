@@ -478,12 +478,20 @@ impl LanPeer {
     }
 
     pub fn devices(&self) -> Value {
-        let (me, _) = self.link.mesh_identity().unzip();
-        if me.is_none() {
+        if self.link.mesh_identity().0.is_none() {
             return json!([]);
         }
         if !self.link.in_app() {
             self.refresh_devices(Duration::from_secs(60));
+        }
+        self.devices_cached()
+    }
+
+    /// The account's devices from the cached list and presence, without asking the account.
+    pub(crate) fn devices_cached(&self) -> Value {
+        let (me, _) = self.link.mesh_identity().unzip();
+        if me.is_none() {
+            return json!([]);
         }
         let (linked, near) = (self.linked(), self.near());
         let mut presence = self.presence.lock().unwrap().clone();
@@ -544,6 +552,11 @@ impl LanPeer {
         }
         crate::device::describe(&mut out, &presence);
         Value::Array(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_devices(&self, rows: Vec<Value>) {
+        self.devices.lock().unwrap().1 = rows;
     }
 
     pub(crate) fn describe_account(&self, mut account: Value) -> Value {

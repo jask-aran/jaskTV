@@ -104,43 +104,15 @@ pub(super) fn game_button(s: &State, key: &str, title: &str, source: &str, strea
 
 // ---- the warning and the actions ----------------------------------------------------------------------------------
 
-/// A device as its own name, or its kind where it has none.
-fn device_word(d: &rec::DeviceRow) -> String { if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() } }
-
-/// The other devices a finished recording can go to, with the default chosen in Settings first so "Send to…" offers
-/// it first and names it in its warning.
-fn send_targets(s: &State) -> Vec<&rec::DeviceRow> {
-    let here = s.rec.devices.first().map(|d| d.id.as_str()).unwrap_or("");
-    let mut others: Vec<&rec::DeviceRow> = s.rec.devices.iter().filter(|d| d.id != here).collect();
-    if let Some(n) = others.iter().position(|d| Some(d.id.as_str()) == s.rec.send_to.as_deref()) {
-        let chosen = others.remove(n);
-        others.insert(0, chosen);
-    }
-    others
-}
-
 /// The short warning under a row or in the clash card: who else sees it, that everyone sees who did it, and Cancel
-/// plus the one confirm. `send` lists the other devices instead of asking to stop.
+/// plus the one confirm.
 fn warn_box(s: &State, ask: &Ask, prefix: &str) -> El {
-    let mut words = col().w_full().gap(6.0)
+    let words = col().w_full().gap(6.0)
         .child(label(ask.warning.clone(), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 500.0, c(INK)).wrap());
     let mut buttons = row().w_full().gap(8.0).flex_wrap().items_center();
     buttons = buttons.child(button(format!("{prefix}-cancel"), "Cancel", |s, _| { s.rec.ask = None; }));
-    if ask.action == "send" {
-        let others = send_targets(s);
-        if others.is_empty() {
-            words = words.child(label("No other device can take it.", 12.0, 400.0, c(DIM)));
-        } else {
-            for (i, d) in others.iter().enumerate() {
-                let (id, job) = (d.id.clone(), ask.job.clone());
-                buttons = buttons.child(button(format!("{prefix}-to-{i}"), &format!("Send to {}", device_word(d)),
-                    move |s, _| s.record_act(&job, "send", Some(&id))));
-            }
-        }
-    } else {
-        let (job, action, to, confirm) = (ask.job.clone(), ask.action.clone(), ask.to.clone(), ask.confirm);
-        buttons = buttons.child(main_button(format!("{prefix}-confirm"), confirm, move |s, _| s.record_act(&job, &action, to.as_deref())));
-    }
+    let (job, action, to, confirm) = (ask.job.clone(), ask.action.clone(), ask.to.clone(), ask.confirm);
+    buttons = buttons.child(main_button(format!("{prefix}-confirm"), confirm, move |s, _| s.record_act(&job, &action, to.as_deref())));
     words.child(buttons)
 }
 
@@ -164,10 +136,6 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
             let j = job.to_string();
             acts = acts.child(button("rec-replay", "Try replay", move |s, _| s.record_act(&j, "replay", None)));
         }
-        let j = job.to_string();
-        let other = send_targets(s).first().map(|d| device_word(d)).unwrap_or_else(|| "another device".into());
-        let warn = format!("Send {} to {}? It is copied there and stays here too.", d.title, other);
-        acts = acts.child(button("rec-send", "Send to…", { let title = d.title.clone(); move |s, _| s.record_ask(&j, "send", &title, warn.clone(), "", None) }));
         let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
         let warn = format!("Remove {} from {}? The recorded file is deleted and cannot be brought back.", t, s.rec.device_name(&dev));
         acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));
@@ -401,8 +369,8 @@ fn logins_view(s: &State) -> El {
     col().key("rec-streams").w_full().gap(12.0).children(out)
 }
 
-/// Settings > Recordings: the main device, the fallback order, where files go and the space warning, the way into
-/// logins and streams, and where finished recordings are sent. On a TV it is the same page, reached by remote.
+/// Settings > Recordings: the main device, the fallback order, where files go and the space warning, and the way
+/// into logins and streams. On a TV it is the same page, reached by remote.
 pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
     if s.rec.streams_open { return vec![logins_view(s)]; }
     let devices = &s.rec.devices;
@@ -439,25 +407,6 @@ pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
             button("rec-folder-change", "Change folder", |s, _| s.toggle_downloads())),
         setting("Space warning", Some(&format!("Warn once when less than {} is left. Recording stops cleanly when the disk is full.", bytes_text(s.rec.fleet.low() as f64))), el()),
     ];
-    let mut others: Vec<&rec::DeviceRow> = devices.iter().collect();
-    let here = others.first().map(|d| d.id.clone()).unwrap_or_default();
-    others.retain(|d| d.id != here);
-    let send_rows = if others.is_empty() {
-        vec![setting("Send finished recordings to", Some("No other device is in your account yet"), el())]
-    } else {
-        let chosen = s.rec.send_to.clone().or_else(|| others.first().map(|d| d.id.clone()));
-        let mut chips = row().gap(8.0).flex_wrap().items_center();
-        for (i, d) in others.iter().enumerate() {
-            let on = chosen.as_deref() == Some(d.id.as_str());
-            let id = d.id.clone();
-            chips = chips.child(el().key(format!("rec-send-pref-{i}")).h(32.0).px(12.0).radius(16.0).center().cursor(Cursor::Pointer)
-                .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
-                .focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
-                .on_press(move |s: &mut State, _: &mut Tx| s.rec.send_to = Some(id.clone()))
-                .child(label(device_word(d), 12.5, 600.0, if on { Color::BLACK } else { Color::WHITE })));
-        }
-        vec![setting_choice("Send finished recordings to", Some("Used as the default for Send to…"), chips)]
-    };
     let streams_sub = format!("{} provider playlist{} · what uses each stream now, and what is due", s.rec.logins.len(), if s.rec.logins.len() == 1 { "" } else { "s" });
     let mut out = Vec::new();
     if let Some(note) = &s.rec.note {
@@ -469,7 +418,6 @@ pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
     out.push(section("Streams and logins", vec![
         setting("Streams and logins", Some(&streams_sub), button("rec-open-streams", "Open", |s, _| s.rec.streams_open = true)),
     ]));
-    out.push(section("Sending", send_rows));
     out
 }
 
@@ -573,7 +521,8 @@ mod tests {
         assert!(text(&rt, "Part recorded") && text(&rt, "Ran out of space") && text(&rt, "Stopped by Alice"));
         press(&mut rt, "rec-done-1");
         frames(&mut rt, 6);
-        for k in ["rec-replay", "rec-send", "rec-remove"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        for k in ["rec-replay", "rec-remove"] { assert!(rt.presented(k).is_some(), "{k}"); }
+        assert!(rt.presented("rec-send").is_none(), "sending is not offered while core refuses it");
         // Try replay is a plain action for a partial recording; core answers whether it can be fetched again.
         press(&mut rt, "rec-replay");
         frames(&mut rt, 6);
@@ -587,15 +536,6 @@ mod tests {
         frames(&mut rt, 6);
         assert!(rt.state.rec.ask.is_none());
         assert!(text(&rt, "Removed by Alice on Living room TV"), "the confirmed removal is shown: {:?}", rt.state.rec.last);
-        // Send lists the other devices and sends to the one chosen.
-        press(&mut rt, "rec-done-0");
-        frames(&mut rt, 6);
-        press(&mut rt, "rec-send");
-        frames(&mut rt, 6);
-        assert!(rt.presented("rec-warn-to-0").is_some(), "another device is offered");
-        press(&mut rt, "rec-warn-to-0");
-        frames(&mut rt, 6);
-        assert!(rt.state.rec.ask.is_none());
     }
 
     fn focused(rt: &mut rune::Runtime<State>) -> Option<String> {
@@ -604,33 +544,30 @@ mod tests {
         out
     }
 
-    /// Settings' send default is what "Send to…" names in its warning and the device whose button it offers first;
-    /// without a choice the first other device is still the default.
+    /// The core snapshot's device rows are the account's: Settings lists both devices in the fallback order,
+    /// and with send unsupported there is no send preference or action to mislead.
     #[test]
-    fn the_send_default_chooses_which_device_send_to_offers_first() {
+    fn the_core_snapshot_lists_the_other_devices_and_send_is_not_offered() {
         let mut rt = runtime("", |s| {
-            rec::sample(s, "");
+            let snap: crate::recordings::Snapshot = serde_json::from_value(serde_json::json!({
+                "fleet": { "main": "desk", "order": ["desk", "phone"], "lowBytes": 0 },
+                "upcoming": [], "now": [], "done": [],
+                "devices": [
+                    { "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 1234, "main": true },
+                    { "id": "phone", "name": "Alice’s phone", "kind": "phone", "canRecord": true, "place": "Recordings folder", "free": 0, "main": false }
+                ],
+                "server": false
+            })).unwrap();
+            s.rec.came(snap, 1.0);
             s.dest = Dest::Settings;
             s.settings_page = Some(crate::ui::settings::Page::Recordings);
         });
-        press(&mut rt, "rec-send-pref-1");
-        frames(&mut rt, 4);
-        assert_eq!(rt.state.rec.send_to.as_deref(), Some("tv"));
-        rt.update(|s, _| { s.dest = Dest::Library; s.rec.tab = Tab::Done; s.rec.open = Some("done-1".into()); });
+        assert!(text(&rt, "Jask’s PC") && text(&rt, "Alice’s phone"));
+        assert!(text(&rt, "1. Jask’s PC") && text(&rt, "2. Alice’s phone"));
+        assert!(!text(&rt, "Send finished recordings to") && rt.presented("rec-send-pref-0").is_none());
+        rt.update(|s, _| { s.dest = Dest::Library; s.library = Some(crate::Library::default()); });
         frames(&mut rt, 6);
-        press(&mut rt, "rec-send");
-        frames(&mut rt, 6);
-        assert!(rt.state.rec.ask.as_ref().is_some_and(|a| a.warning.contains("Send The Repair Shop to Living room TV?")), "{:?}", rt.state.rec.ask);
-        let r = rt.presented("rec-warn-to-0").expect("the first send button").0;
-        let tv = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Send to Living room TV")).expect("the chosen default's button");
-        let (x, y) = (tv.rect[0] + tv.rect[2] / 2.0, tv.rect[1] + tv.rect[3] / 2.0);
-        assert!(x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3], "the first button {r:?} holds {tv:?}");
-        // No choice made: the first other device is the default.
-        rt.update(|s, _| { s.rec.ask = None; s.rec.send_to = None; });
-        frames(&mut rt, 6);
-        press(&mut rt, "rec-send");
-        frames(&mut rt, 6);
-        assert!(rt.state.rec.ask.as_ref().is_some_and(|a| a.warning.contains("Send The Repair Shop to Alice’s phone?")), "{:?}", rt.state.rec.ask);
+        assert!(rt.presented("library-recordings").is_some());
     }
 
     #[test]
@@ -670,7 +607,7 @@ mod tests {
             s.dest = Dest::Settings;
             s.settings_page = Some(crate::ui::settings::Page::Recordings);
         });
-        for k in ["rec-open-streams", "rec-folder-change", "rec-send-pref-0", "rec-send-pref-1"] {
+        for k in ["rec-open-streams", "rec-folder-change"] {
             assert!(rt.presented(k).is_some(), "{k}");
             rt.update(|_, tx| tx.focus(k, true));
             frames(&mut rt, 2);
@@ -692,10 +629,7 @@ mod tests {
         press(&mut rt, "rec-streams-back");
         frames(&mut rt, 6);
         assert!(!rt.state.rec.streams_open && rt.presented("rec-open-streams").is_some());
-        // Sending preference is chosen with the remote.
-        press(&mut rt, "rec-send-pref-1");
-        frames(&mut rt, 4);
-        assert_eq!(rt.state.rec.send_to.as_deref(), Some("tv"));
+        assert!(rt.presented("rec-send-pref-0").is_none() && !text(&rt, "Send finished recordings to"));
     }
 
     fn record_buttons_view(s: &State, _: &mut rune::Cx<State>) -> El {
