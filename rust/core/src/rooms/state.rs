@@ -43,7 +43,10 @@ pub enum Kind {
     Live,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+thread_local! { static MEDIA_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Media {
     pub kind: Kind,
@@ -58,6 +61,23 @@ pub struct Media {
     pub runtime_ms: i64,
     #[serde(default)]
     pub channel: Option<String>,
+}
+
+impl Clone for Media {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        MEDIA_CLONES.with(|c| c.set(c.get() + 1));
+        Media {
+            kind: self.kind,
+            ids: self.ids.clone(),
+            title: self.title.clone(),
+            year: self.year,
+            season: self.season,
+            episode: self.episode,
+            runtime_ms: self.runtime_ms,
+            channel: self.channel.clone(),
+        }
+    }
 }
 
 /// The furthest a position may be: the runtime, or 48 hours when that is unknown or the title is live.
@@ -408,13 +428,12 @@ impl Room {
             return vec![(To::One(self.host_id().into()), Down::No { why: No::Ended })];
         }
         let at_ms = clamp(Some(&media), at_ms);
-        let old = self.playback.clone();
-        let same_media = old.media.as_ref() == Some(&media);
+        let same_media = self.playback.media.as_ref() == Some(&media);
         // Compare with the timeline followers were last told, not the last report: a slow player's small losses add up.
-        let was_at = project(&old, now);
+        let was_at = project(&self.playback, now);
         let what = if !same_media {
-            Some(if old.media.is_none() { What::Started } else { What::Changed })
-        } else if old.playing != playing {
+            Some(if self.playback.media.is_none() { What::Started } else { What::Changed })
+        } else if self.playback.playing != playing {
             Some(if playing { What::Played } else { What::Paused })
         } else if (at_ms - was_at).abs() <= SAME_TIMELINE_MS {
             None
@@ -424,7 +443,7 @@ impl Room {
         let Some(what) = what else {
             return Vec::new();
         };
-        let seq = old.seq + 1;
+        let seq = self.playback.seq + 1;
         let by = self.host_id().to_string();
         self.playback = Playback { media: Some(media), playing, at_ms, host_ms: now, seq, by, what };
         self.seq += 1;
@@ -812,6 +831,18 @@ mod tests {
         assert_eq!(v.title, "Another");
         assert_eq!(r.join("", "Nobody", "phone", 4_000), Err(No::Bad));
         assert_eq!(r.join("x", "  ", "phone", 4_000), Err(No::Bad));
+    }
+
+    #[test]
+    fn reporting_the_same_timeline_copies_no_media_or_playback() {
+        let mut r = room();
+        assert!(matches!(r.host_plays(media("A film"), true, 0, 0).first(), Some((To::All, Down::Playback(_)))));
+        MEDIA_CLONES.with(|c| c.set(0));
+        for i in 1..=60 {
+            let at = i * 50;
+            assert!(r.host_plays(media("A film"), true, at, at).is_empty(), "the same timeline sends nothing");
+        }
+        assert_eq!(MEDIA_CLONES.with(|c| c.get()), 0, "an unchanged host report copied the playback and its media");
     }
 
     #[test]
