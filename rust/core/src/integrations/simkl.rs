@@ -1421,11 +1421,17 @@ mod tests {
             assert!(sent.iter().any(|(k, v)| k == &format!("simklSent:main:{key}") && v == &json!(true)), "missing sent mark {key}");
         }
         assert!(!sent.iter().any(|(k, _)| k.as_str() == "simklSent:main:movie:999|1000"), "the watch mark is pruned by its same-time tie-breaking tombstone");
+        {
+            let calls = seen.lock().unwrap();
+            let remove = calls.iter().filter(|r| path(&r.url) == "/sync/history/remove").collect::<Vec<_>>();
+            assert_eq!(remove.len(), 1, "the confirmed removal runs after the acknowledged push");
+            let body: Value = serde_json::from_str(&remove[0].body).unwrap();
+            assert_eq!(body["movies"][0]["ids"]["tmdb"], "999");
+        }
+        state::sync_job(&store, Service::Simkl, "main", &s).unwrap();
         let calls = seen.lock().unwrap();
-        let remove = calls.iter().filter(|r| path(&r.url) == "/sync/history/remove").collect::<Vec<_>>();
-        assert_eq!(remove.len(), 1, "the confirmed removal runs after the acknowledged push");
-        let body: Value = serde_json::from_str(&remove[0].body).unwrap();
-        assert_eq!(body["movies"][0]["ids"]["tmdb"], "999");
+        assert_eq!(calls.iter().filter(|r| path(&r.url) == "/sync/history").count(), 1, "a later sync does not resend the acknowledged batch");
+        assert_eq!(calls.iter().filter(|r| path(&r.url) == "/sync/history/remove").count(), 1, "the removal is not sent twice");
     }
 
     #[test]
