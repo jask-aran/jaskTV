@@ -36,6 +36,10 @@ mod exo;
 pub mod android;
 mod ui;
 mod outside;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod jump;
+#[cfg(any(windows, test))]
+mod telling;
 mod small;
 mod smtc;
 mod subs;
@@ -1227,6 +1231,9 @@ pub struct State {
     pub(crate) settings_page: Option<ui::settings::Page>,
     /// What the profile this device is on asked to be told of.
     pub(crate) asked: notices::Asked,
+    /// What Windows tells them of, and has told them.
+    #[cfg(any(windows, test))]
+    pub(crate) telling: telling::Telling,
     /// Settings' Library page.
     pub(crate) manage: ui::manage::Manage,
     /// The form or question open on a Settings page, one at a time.
@@ -3399,6 +3406,8 @@ impl State {
     /// Ignored for any foreign link.
     pub fn accept_open_url(&mut self, url: &str, tx: &mut Tx) {
         let trimmed = url.trim();
+        #[cfg(windows)]
+        if crate::tray::notice_clicked(self, trimmed, tx) { return; }
         if self.open_notice(trimmed, tx) { return; }
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
         // A code to approve, or one a signed-in device is showing for this one to use.
@@ -3576,6 +3585,7 @@ impl State {
                 Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("Couldn't sign out").to_string()),
                 Err(e) => s.account_note = Some(format!("Couldn't sign out ({e})")),
             }
+            s.someone_left();
             s.fence_enrolled_sync(false);
             s.check_account();
             s.load_playlists();
@@ -3600,6 +3610,7 @@ impl State {
 
     /// What the account that was left had, out of the app: the next person mustn't see it, meet its PIN or be given its keys.
     pub(crate) fn forget_account(&mut self) {
+        self.someone_left();
         self.live = Default::default();
         (self.library, self.playlists, self.addons, self.jellyfin_status) = (None, None, None, None);
         self.watching.clear();
@@ -3679,6 +3690,7 @@ impl State {
         self.open.clear();
         self.live = Default::default();
         self.forget_reminders();
+        self.someone_left();
         self.refresh_title_lookups();
         self.bump_listing_rev();
         self.load_home(0, tx.clock());
@@ -4725,9 +4737,12 @@ impl State {
 
     /// The Library, saved or live, in place of the one there was.
     fn library_came(&mut self, lib: Library) {
+        let saved = lib.cached;
         self.watching = lib.watching.clone();
         self.library = Some(lib);
         app_icon::tell(self);
+        // A saved one is about to be followed by what is so, and the start has enough to do.
+        if !saved { self.show_jump_list(); }
         self.refresh_title_lookups();
         self.bump_listing_rev();
     }
@@ -4763,6 +4778,9 @@ impl State {
             }
         });
     }
+
+    /// Whose download it is, for core to say so when it has ended.
+    fn asked_by(&self) -> serde_json::Value { serde_json::json!(self.profile().map(|p| &p.id)) }
 
     /// Toggle the reusable downloads popover and refresh its live list when opening.
     pub fn toggle_downloads(&mut self) {
@@ -5072,6 +5090,7 @@ impl State {
                     if let Some(lib) = &mut s.library { lib.watching = rows; }
                     app_icon::tell(s);
                     s.bump_listing_rev();
+                    s.show_jump_list();
                 }
                 Err(e) => {
                     eprintln!("continue watching: {e}");
@@ -6920,7 +6939,7 @@ impl State {
                 continue;
             }
             let title = list.episodes.iter().find(|e| e.episode == file.episode).and_then(|e| e.name.clone()).or_else(|| file.name.clone());
-            let mut item = serde_json::json!({ "key": file.key, "tmdb": tmdb, "show": true, "season": season, "episode": file.episode, "version": src.version });
+            let mut item = serde_json::json!({ "key": file.key, "tmdb": tmdb, "show": true, "season": season, "episode": file.episode, "version": src.version, "by": self.asked_by() });
             if let Some(title) = title { item["episodeTitle"] = title.into(); }
             items.push(item);
         }
@@ -10137,6 +10156,8 @@ pub(crate) fn launch() {
         .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             #[cfg(linked)]
             devices::focus(s, focused);
+            #[cfg(windows)]
+            { s.telling.front = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
         })
         // A volume change still inside poll's coalescing window must not die with the process.
@@ -10354,6 +10375,8 @@ fn fill(s: &mut State) {
 fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option<String>, anime_default: bool, nsfw_default: bool) -> State {
         State {
         asked: notices::asked(&prefs),
+        #[cfg(any(windows, test))]
+        telling: Default::default(),
         #[cfg(linked)]
         devices: Default::default(),
         handle,

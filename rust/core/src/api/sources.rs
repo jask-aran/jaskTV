@@ -1071,7 +1071,7 @@ impl Api {
         let label = v["version"].as_str().unwrap_or("").to_string();
         library.add(&json!({ "kind": if show { "episode" } else { "movie" }, "tmdb": tmdb, "title": title, "key": key,
             "year": info.as_ref().and_then(|i| i.year), "season": season, "episode": episode, "episode_title": v["episodeTitle"],
-            "label": label, "poster": info.and_then(|i| i.poster.clone()), "url": url, "agent": agent }))
+            "label": label, "poster": info.and_then(|i| i.poster.clone()), "url": url, "agent": agent, "by": v["by"] }))
     }
 
     /// Where the library fetches a copy from now, and how the playlist wants its player to call itself.

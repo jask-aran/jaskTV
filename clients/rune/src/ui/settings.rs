@@ -10,11 +10,11 @@ impl Page {
     const EVERY: [Page; 9] = [Page::Account, Page::Sources, Page::Library, Page::Playback, Page::Look, Page::Server, Page::Parental, Page::About, Page::Notifications];
 
     /// The ones this app has, in the list's order. Choosing folders isn't for a remote, and the website's preview has none;
-    /// only a phone tells people things. (That one is the last of `EVERY`, whose places JASKTV_START goes by.)
+    /// only a phone and a Windows PC tell people things. (That one is the last of `EVERY`, whose places JASKTV_START goes by.)
     fn all() -> impl Iterator<Item = Page> {
-        let phone = crate::notices::phone().then_some(Page::Notifications);
+        let tells = crate::notices::tells().then_some(Page::Notifications);
         Page::EVERY.into_iter().filter(|p| *p != Page::Notifications && (*p != Page::Library || !(on_tv() || cfg!(feature = "demo"))))
-            .flat_map(move |p| [Some(p), phone.filter(|_| p == Page::Playback)]).flatten()
+            .flat_map(move |p| [Some(p), tells.filter(|_| p == Page::Playback)]).flatten()
     }
 
     fn name(self) -> &'static str {
@@ -136,7 +136,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         Page::Server => server_labels(s).0.to_string(),
         Page::Parental => (if s.prefs.pin.is_empty() { "No PIN" } else { "PIN set" }).to_string(),
         Page::About => concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
-        Page::Notifications => return Some(if crate::notices::allowed() { for_whom(s) } else { "Not allowed by Android".into() }),
+        Page::Notifications => return Some(if crate::notices::allowed() { for_whom(s) } else { format!("Not allowed by {}", system()) }),
     })
 }
 
@@ -476,27 +476,41 @@ fn playback(s: &State) -> Vec<El> {
     out
 }
 
-// ---- Notifications (a phone) -------------------------------------------------------------------------------------
+// ---- Notifications (a phone and a Windows PC) -------------------------------------------------------------------------------------
 
-/// Whose they are: the profile this phone is on.
+/// What lets the app show them, or doesn't.
+fn system() -> &'static str { if crate::notices::phone() { "Android" } else { "Windows" } }
+
+/// Whose they are: the profile this device is on.
 fn for_whom(s: &State) -> String {
-    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => "On this phone".into() }
+    match s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()) { Some(n) => format!("For {n}"), None => (if crate::notices::phone() { "On this phone" } else { "On this PC" }).into() }
 }
 
 fn notifications(s: &State) -> Vec<El> {
     let n = s.prefs.notify;
+    let phone = crate::notices::phone();
     let mut out = Vec::new();
+    crate::notices::look_again(s);
     if !crate::notices::allowed() {
-        out.push(card(vec![setting("Android isn’t letting jaskTV notify you", None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
+        out.push(card(vec![setting(&format!("{} isn’t letting jaskTV notify you", system()), None, main_button("notify-allow", "Allow", |_, _| crate::notices::allow()))]));
     }
-    out.push(section(&for_whom(s), vec![
+    let mut kinds = vec![
         setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
         setting("Programmes", Some("When one you set a reminder for starts"), toggle("notify-programmes", n.programmes, |s, tx| s.set_notify(|n| n.programmes = !n.programmes, tx))),
         setting("New episodes", Some("Of shows you’re watching or have on your watchlist. Never at night"), toggle("notify-episodes", n.episodes, |s, tx| s.set_notify(|n| n.episodes = !n.episodes, tx))),
-        setting("Typing for a TV", Some("When you’re picked on a TV’s keyboard. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))),
-    ]));
-    out.push(section("From this phone", vec![
-        setting("Downloads", Some(if n.downloads { "While one runs, and when it’s done" } else { "Off, a download only goes on while jaskTV is open" }), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
+    ];
+    // A PC isn't told that a TV waits for text.
+    if phone {
+        kinds.push(setting("Typing for a TV", Some("When you’re picked on a TV’s keyboard. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))));
+    }
+    out.push(section(&for_whom(s), kinds));
+    let downloads = match (n.downloads, phone) {
+        (true, true) => "While one runs, and when it’s done",
+        (false, true) => "Off, a download only goes on while jaskTV is open",
+        (_, false) => "When one you started is done",
+    };
+    out.push(section(if phone { "From this phone" } else { "From this PC" }, vec![
+        setting("Downloads", Some(downloads), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),
     ]));
     out
 }
@@ -543,11 +557,20 @@ fn look(s: &State) -> Vec<El> {
         setting_choice("Continue watching", None, segmented("continue-style", &["Combined", "Poster + episode"], usize::from(p.continue_pair), |s, i, tx| s.set_prefs(|p| p.continue_pair = i == 1, tx))),
     ];
     if on_tv() { posters.push(setting("Rows move, not the selection", None, toggle("rotate-carousels", p.rotate_carousels, |s, tx| s.set_prefs(|p| p.rotate_carousels = !p.rotate_carousels, tx)))); }
-    vec![card(screen), section("Posters", posters), section("Library filters", vec![
+    let mut out = vec![card(screen), section("Posters", posters), section("Library filters", vec![
         setting_choice("Several genres", None, segmented("genre-match", &["Any of them", "All of them"], usize::from(p.genre_match_all), |s, i, tx| s.set_prefs(|p| p.genre_match_all = i == 1, tx))),
         setting("Start with anime shown", None, toggle("anime-default", p.anime_default, |s, tx| { s.set_prefs(|p| p.anime_default = !p.anime_default, tx); s.anime.fill(s.prefs.anime_default); })),
         setting("Start with NSFW shown", None, toggle("nsfw-default", p.nsfw_default, |s, tx| { s.set_prefs(|p| p.nsfw_default = !p.nsfw_default, tx); s.nsfw.fill(s.prefs.nsfw_default); })),
-    ])]
+    ])];
+    if cfg!(any(windows, test)) && desktop_layout() {
+        out.push(section("Taskbar", vec![
+            setting("Continue watching on the taskbar icon", Some("Your last titles when you right-click it. Anyone at this PC can see them"), toggle("taskbar-titles", p.taskbar_titles, |s, tx| {
+                s.set_prefs(|p| p.taskbar_titles = !p.taskbar_titles, tx);
+                s.show_jump_list();
+            })),
+        ]));
+    }
+    out
 }
 
 // ---- Home server -------------------------------------------------------------------------------------------------

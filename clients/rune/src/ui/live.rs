@@ -258,7 +258,7 @@ pub(crate) struct Guide {
     pub(crate) played_from: Option<String>,
     banner: Option<Banner>,
     preview: Option<preview::Preview>,
-    reminded: std::collections::HashSet<String>,
+    pub(crate) reminded: std::collections::HashSet<String>,
     /// Other copies of what's playing, tried when one won't open.
     spare: Vec<(String, String)>,
     /// The live channel a recording of it was gone to from, to go back to.
@@ -300,6 +300,9 @@ fn now() -> i64 {
 
 /// The minute it is, for what only shows times to the minute.
 pub(crate) fn minute() -> i64 { now() / MIN }
+
+#[cfg(any(windows, test))]
+pub(crate) use feed::{clock, zone};
 
 fn local(t: i64) -> i64 {
     #[cfg(windows)]
@@ -1367,8 +1370,11 @@ impl State {
     }
 
     /// Shows a banner when something asked about starts, wherever in the app the user is. With the app closed a phone tells of it
-    /// itself (notices.rs).
+    /// itself (notices.rs), and Windows does while another window is in front (telling.rs).
     pub(crate) fn poll_reminders(&mut self, tx: &mut Tx) -> bool {
+        // Only by the clock: there's no window to show a banner in, and Windows tells instead (telling.rs).
+        #[cfg(windows)]
+        if crate::tray::asleep() { return false; }
         if self.live.banner.as_ref().is_some_and(|b| self.clock > b.until) { self.live.banner = None; tx.animated(); return true; }
         // Another device on this profile may have set one, or taken it back.
         if self.clock >= self.asked.at { self.load_reminders(); }
@@ -1388,6 +1394,9 @@ impl State {
         tx.wake_after_key(rune::WakeKey::new(0x52454d49), Duration::from_secs(20));
         let Some(r) = next else { return self.close_finish(tx) };
         self.live.reminded.insert(r.id.clone());
+        // Windows has told it, or will.
+        #[cfg(any(windows, test))]
+        if !self.telling.window_tells(&r.id, r.at, t) { return false; }
         // Its streams as they are now: they're often named only on the day.
         let offer = self.live.event(&r.id).and_then(sport::best_offer).unwrap_or_else(|| Offer { title: r.title.clone(), ways: if r.keys.is_empty() { vec![] } else { vec![(r.title.clone(), r.keys.clone())] }, channel: r.keys.first().map(|k| format!("stream={}", crate::enc(k))), ..Default::default() });
         self.live.banner = Some(Banner { title: r.title, note: "Starting now".into(), offer, until: self.clock + 45.0 });

@@ -91,6 +91,9 @@ impl State {
     pub(crate) fn save_body(&self, mut body: Value, key: &str) -> (String, String) {
         let there = self.saves_to_server(key);
         if there { body["to"] = "server".into(); }
+        // Whose it is, for core to say so when it has ended.
+        let by = self.asked_by();
+        match body["items"].as_array_mut() { Some(all) => for i in all { i["by"] = by.clone(); }, None => body["by"] = by }
         (body.to_string(), if there { self.dl.all.server.clone().unwrap_or_default() } else { self.here_name() })
     }
 

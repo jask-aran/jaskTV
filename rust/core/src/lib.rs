@@ -1196,7 +1196,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
             }
         });
     }
-    // What a phone tells of with the app closed.
+    // What a phone or a Windows PC tells of with the app closed.
     if notices::wanted() {
         let core = core.clone();
         std::thread::spawn(move || api::coming::run(core));

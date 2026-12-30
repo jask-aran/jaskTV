@@ -13,6 +13,8 @@ use windows::core::{HSTRING, Ref, Result, factory};
 #[cfg(windows)]
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 #[cfg(windows)]
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference};
+#[cfg(windows)]
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
     PlaybackPositionChangeRequestedEventArgs,
@@ -22,7 +24,7 @@ use windows::Media::{
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM};
 #[cfg(windows)]
-use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RO_INIT_SINGLETHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
 
@@ -38,7 +40,9 @@ pub fn sync(_s: &crate::State) {}
 struct Smtc {
     controls: SystemMediaTransportControls,
     title: String,
-    artist: String,
+    subtitle: String,
+    /// The poster's name in the film database.
+    art: Option<String>,
     status: i32,
     next: bool,
     prev: bool,
@@ -161,7 +165,8 @@ fn create(handle: AppHandle<State>) -> Option<Smtc> {
     Some(Smtc {
         controls,
         title: String::new(),
-        artist: String::new(),
+        subtitle: String::new(),
+        art: None,
         status: -1,
         next: false,
         prev: false,
@@ -169,6 +174,37 @@ fn create(handle: AppHandle<State>) -> Option<Smtc> {
         last_dur: -1.0,
         sent: Instant::now(),
     })
+}
+
+/// Gets the poster from core, which has it already when it was on a page, and hands it to Windows off the interface's thread.
+#[cfg(windows)]
+fn fetch(handle: &AppHandle<State>, art: String) {
+    crate::net::image_bytes(handle, crate::net::image(&art, "w342"), false, move |_, bytes| {
+        let Some(bytes) = bytes else { return };
+        std::thread::spawn(move || {
+            // SAFETY: this thread's own, and undone at its end.
+            let ready = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+            if let Err(e) = show_picture(&art, &bytes) { log(&format!("picture: {e}")); }
+            if ready { unsafe { RoUninitialize() }; }
+        });
+    });
+}
+
+#[cfg(windows)]
+fn show_picture(art: &str, bytes: &[u8]) -> Result<()> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    let picture = RandomAccessStreamReference::CreateFromStream(&stream)?;
+    let slot = SMTC.lock().unwrap();
+    // Something else may play by now.
+    let Some(m) = slot.as_ref().filter(|m| m.art.as_deref() == Some(art)) else { return Ok(()) };
+    let up = m.controls.DisplayUpdater()?;
+    up.SetThumbnail(&picture)?;
+    up.Update()
 }
 
 /// Publish the player's current title/status/timeline to the OS session (creating it on first
@@ -185,7 +221,7 @@ pub fn window_gone() {
 pub fn sync(s: &State) {
     let mut slot = SMTC.lock().unwrap();
     // Nothing playing: relinquish the session if we have one, and don't create one at all.
-    let Some(crate::outside::Now { title, detail: artist, going: playing, live, next: queued, at: t, length: duration, .. }) = crate::outside::Now::of(s) else {
+    let Some(crate::outside::Now { title, detail: subtitle, going: playing, live, next: queued, at: t, length: duration, .. }) = crate::outside::Now::of(s) else {
         if let Some(m) = slot.as_mut() {
             if m.status != MediaPlaybackStatus::Closed.0 {
                 let _ = m.controls.SetPlaybackStatus(MediaPlaybackStatus::Closed);
@@ -219,16 +255,23 @@ pub fn sync(s: &State) {
         let _ = m.controls.SetIsPreviousEnabled(prev);
         m.prev = prev;
     }
-    if m.title != title || m.artist != artist {
+    let art = crate::devices::playing_art(s);
+    if m.title != title || m.subtitle != subtitle || m.art != art {
         if let Ok(up) = m.controls.DisplayUpdater() {
-            if let Ok(mp) = up.MusicProperties() {
-                let _ = mp.SetTitle(&HSTRING::from(title.as_str()));
-                let _ = mp.SetArtist(&HSTRING::from(artist.as_str()));
+            if let Ok(v) = up.VideoProperties() {
+                let _ = v.SetTitle(&HSTRING::from(title.as_str()));
+                let _ = v.SetSubtitle(&HSTRING::from(subtitle.as_str()));
             }
+            // The last one's picture, until this one's has come.
+            if m.art != art { let _ = up.SetThumbnail(None::<&RandomAccessStreamReference>); }
             let _ = up.Update();
         }
         m.title = title;
-        m.artist = artist;
+        m.subtitle = subtitle;
+        if m.art != art {
+            m.art = art.clone();
+            if let Some(art) = art { fetch(&s.handle, art); }
+        }
     }
     if !live && duration > 0.0 {
         let due = m.sent.elapsed() >= Duration::from_secs(2);

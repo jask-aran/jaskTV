@@ -4,7 +4,7 @@
 //! the pages had loaded. What runs is core, and the next window starts as the first one did.
 use crate::State;
 use rune::{App, AppHandle, LoginItemOptions, LoginItemStatus, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 
 const ID: &str = "app.jasktv.desktop";
@@ -79,13 +79,20 @@ pub fn attach(app: App<State>) -> App<State> {
     HAD_WINDOW.store(!std::env::args().any(|a| a == QUIET), Ordering::SeqCst);
     follow(app.handle());
     if visiting() { return app; }
-    let _ = rune_notify::register(&rune_notify::Identity::new(ID, "jaskTV"));
-    let (opener, clicked) = (app.handle(), app.handle());
-    rune_notify::on_click(move |_| open(&clicked));
+    *APP.lock().unwrap() = Some(app.handle());
+    let mut who = rune_notify::Identity::new(ID, "jaskTV");
+    if let Some(p) = notice_picture() { who = who.icon(p); }
+    // A click comes back as a link, which finds jaskTV after it started anew, or quit. Without that they still come to this one.
+    if let Err(e) = rune_notify::register(&who.clone().activation(NOTICE)) {
+        eprintln!("jasktv: notifications reach only the app that showed them: {e}");
+        if let Err(e) = rune_notify::register(&who) { eprintln!("jasktv: no notifications: {e}"); }
+    }
+    let (opener, pressed) = (app.handle(), app.handle());
+    rune_notify::on_click(move |click| pressed.update(move |s, tx| clicked(s, &click, tx)));
     // On the interface's thread, which the icon belongs to, once the state is there.
-    app.handle().update(|s: &mut State, _| { chose(&s.prefs); show(&s.handle, s.prefs.stay); start_with_windows(s.prefs.with_windows, false); });
+    app.handle().update(|s: &mut State, _| { remember(s); chose(&s.prefs); show(&s.handle, s.prefs.stay); start_with_windows(s.prefs.with_windows, false); });
     let app = app.keep_running().release_gpu_when_closed().on_close(closed)
-        .on_open_args(move |_, launch, _| if !launch.args.iter().any(|a| a == QUIET) { open(&opener) });
+        .on_open_args(move |_, launch, _| if !launch.args.iter().any(|a| a == QUIET || a.to_string_lossy().starts_with(NOTICE)) { open(&opener) });
     if std::env::args().any(|a| a == QUIET) {
         sleep(true);
         // Its core is what it runs for, and mustn't wait for a window.
@@ -106,6 +113,8 @@ fn closed(s: &mut State, tx: &mut Tx) {
     let prefs = s.prefs.clone();
     let (anime, nsfw) = (prefs.anime_default, prefs.nsfw_default);
     let mut empty = crate::first_state(s.handle.clone(), prefs, None, anime, nsfw);
+    empty.telling = std::mem::take(&mut s.telling);
+    empty.telling.front = false;
     (empty.waker, empty.account, empty.fit_zoom, empty.zoom) = (s.waker.take(), s.account.take(), s.fit_zoom, s.zoom);
     *s = empty;
     sleep(true);
@@ -131,8 +140,133 @@ pub fn wake(s: &mut State) {
 pub fn tell_of_asks(s: &State) {
     if !asleep() { return; }
     let Some(ask) = s.asks.first() else { rune_notify::remove(&["ask"]); return };
-    let note = rune_notify::Notification::new("ask", format!("Is this you signing in on {}?", ask.name)).body("Open jaskTV to answer");
+    let note = rune_notify::Notification::new("ask", format!("Is this you signing in on {}?", ask.name)).body("Open jaskTV to answer").info("key", s.telling.key());
     std::thread::spawn(move || rune_notify::post(&note));
+}
+
+// ---- notifications (what and when: telling.rs) --------------------------------------------------------------------
+
+/// The links a click on a notification comes back as. Any program or page can open one, so ours have a secret in them.
+const NOTICE: &str = "jasktv-notice";
+/// What they're all taken back by.
+const TOLD: &str = "told";
+static APP: Mutex<Option<AppHandle<State>>> = Mutex::new(None);
+/// Core has written its plan anew.
+static NEW_PLAN: AtomicBool = AtomicBool::new(false);
+/// When there may be something to tell (ms): all that is looked at every few seconds.
+static NEXT: AtomicI64 = AtomicI64::new(i64::MAX);
+
+/// Before core starts: has it say what there is to tell.
+pub fn listen(n: crate::prefs::Notify) {
+    if visiting() { return; }
+    jasktv_core::notices::on_plan(|| NEW_PLAN.store(true, Ordering::SeqCst));
+    jasktv_core::on_saving(|_, ended| {
+        let (Some(e), Some(app)) = (ended, APP.lock().unwrap().clone()) else { return };
+        app.update_if(move |s, _| { s.download_ended(&e); NEXT.store(0, Ordering::SeqCst); false });
+    });
+    crate::notices::apply(n);
+}
+
+fn folder() -> Option<std::path::PathBuf> { log_file()?.parent().map(|d| d.to_path_buf()) }
+
+fn remember(s: &mut State) {
+    if let Some(dir) = folder().filter(|_| !visiting()) { s.telling.load(dir.join("telling.json"), jasktv_core::notices::key); }
+}
+
+/// The picture on them: Windows wants a file.
+fn notice_picture() -> Option<std::path::PathBuf> {
+    let at = folder()?.join("notice.png");
+    if !at.exists() {
+        let _ = at.parent().map(std::fs::create_dir_all);
+        std::fs::write(&at, include_bytes!("../assets/tray.png")).ok()?;
+    }
+    Some(at)
+}
+
+/// From `follow`, every few seconds: nothing is done until core's plan has changed or its next time has come.
+fn tell(handle: &AppHandle<State>) {
+    let now = crate::net::wall_ms();
+    let plan = if NEW_PLAN.swap(false, Ordering::SeqCst) { jasktv_core::notices::plan() } else { None };
+    if plan.is_none() && now < NEXT.load(Ordering::SeqCst) { return; }
+    // Until the interface has said better.
+    NEXT.store(now + 30_000, Ordering::SeqCst);
+    let quiet = rune_notify::interruptions_allowed() == Some(false);
+    let app = handle.clone();
+    handle.update_if(move |s, _| {
+        remember(s);
+        if plan.is_some_and(|p| s.telling.take(p)) { jump_list(Vec::new()); take_back(); }
+        let (says, next) = s.tell(now, quiet);
+        NEXT.store(next, Ordering::SeqCst);
+        if says.is_empty() { return false; }
+        // A phone in the account rings.
+        let (key, aloud) = (s.telling.key().to_string(), !s.in_account());
+        std::thread::spawn(move || for say in says {
+            // What a link can have in it.
+            let id: String = say.id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+            let mut n = rune_notify::Notification::new(id, say.title.as_str()).body(say.text.as_str()).info("open", say.open.as_str()).info("key", key.as_str())
+                .group(TOLD).sound(aloud && say.start);
+            if let Some(until) = say.until { n = n.expires_after(std::time::Duration::from_millis((until - now).max(1000) as u64)); }
+            let shown = rune_notify::post(&n);
+            eprintln!("jasktv: told of a {}: {}", say.id.split('|').next().unwrap_or(""), if shown { "shown" } else { "Windows refused" });
+            app.update(move |s: &mut State, _| if shown { s.telling.shown() } else { s.not_shown(&say.id) });
+        });
+        false
+    });
+}
+
+/// Those still up are gone: they were about someone who is no longer the one at this PC.
+/// Core's plan is read again: it may be the same one, for the same profile.
+pub fn take_back() {
+    if visiting() { return; }
+    NEW_PLAN.store(true, Ordering::SeqCst);
+    std::thread::spawn(|| rune_notify::remove_group(TOLD));
+}
+
+/// A link this start or a later one was given. True when it was a notification's; one of the taskbar's goes on to its page.
+pub fn notice_clicked(s: &mut State, url: &str, tx: &mut Tx) -> bool {
+    if let Some(click) = rune_notify::click_from_url(url) { clicked(s, &click, tx); return true; }
+    if url.starts_with("jasktv://open/") { wake(s); }
+    false
+}
+
+fn clicked(s: &mut State, click: &rune_notify::Click, tx: &mut Tx) {
+    remember(s);
+    if s.telling.key().is_empty() || click.get("key") != Some(s.telling.key()) { return; }
+    wake(s);
+    s.handle.open();
+    if let Some(page) = click.get("open") { s.open_notice(&format!("jasktv://open/{page}"), tx); }
+}
+
+static MAY: AtomicBool = AtomicBool::new(true);
+
+/// Whether Windows shows them, as last heard.
+pub fn may_notify() -> bool { MAY.load(Ordering::Relaxed) }
+
+/// Asks Windows, every few seconds at most.
+pub fn ask_whether_allowed(app: &AppHandle<State>) {
+    static ASKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if visiting() { return; }
+    let mut asked = ASKED.lock().unwrap();
+    if asked.is_some_and(|at| at.elapsed().as_secs() < 3) { return; }
+    *asked = Some(std::time::Instant::now());
+    let app = app.clone();
+    rune_notify::permission(move |p| {
+        let may = p != rune_notify::Permission::Denied;
+        if MAY.swap(may, Ordering::Relaxed) != may { app.update(|_: &mut State, _| {}); }
+    });
+}
+
+pub fn notification_settings() {
+    if let Err(e) = rune_notify::open_settings() { eprintln!("jasktv: Windows' notification settings: {e}"); }
+}
+
+/// The taskbar's list (jump.rs). Windows is told off this thread, and only when it's another list than the last.
+pub fn jump_list(titles: Vec<crate::jump::Entry>) {
+    use rune::{JumpItem, JumpList};
+    if visiting() { return; }
+    let titles = titles.into_iter().map(|e| JumpItem::new(e.title, e.link).description(e.detail)).collect();
+    let list = JumpList::new().category("Continue watching", titles);
+    rune::set_jump_list(crate::jump::PAGES.iter().fold(list, |l, (name, link)| l.task(JumpItem::new(*name, *link))));
 }
 
 /// The menu: how things stand, then what can be done. The same words come out until something changes.
@@ -184,8 +318,13 @@ fn follow(handle: AppHandle<State>) {
     std::thread::spawn(move || {
         let (mut last, mut seen) = (String::new(), None);
         let (mut alone, mut trimmed): (Option<std::time::Instant>, bool) = (None, false);
+        let mut signed_in = false;
         loop {
             let g = jasktv_core::glance();
+            if !visiting() { tell(&handle); }
+            // Signed out from another device, with no window to see it.
+            let now = g.as_ref().is_some_and(|g| g["account"] == true);
+            if std::mem::replace(&mut signed_in, now) && !now && asleep() { handle.update(|s: &mut State, _| s.someone_left()); }
             if asleep() {
                 seen = None;
                 let long = alone.get_or_insert_with(std::time::Instant::now).elapsed().as_secs();

@@ -13,7 +13,7 @@ const DAY_MS: i64 = 86_400_000;
 /// Nothing further off is worth keeping: it's looked at again long before.
 const AHEAD: i64 = 21 * DAY_MS;
 
-/// Keeps the plan. Does nothing where nobody listens (a TV, a computer, a server).
+/// Keeps the plan. Does nothing where nobody listens (a TV, a server).
 pub(crate) fn run(core: Arc<Core>) {
     if !notices::wanted() { return; }
     let base = crate::base_dir();

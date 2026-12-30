@@ -1,8 +1,8 @@
 //! What someone asked to be told about, and how a phone tells them. The reminders are the profile's and core keeps them
 //! (rust/core/src/reminders.rs), so they are the same on every device that is on it; every device shows them in the app
-//! while it's open, and a phone as notifications with the app closed too (android/src/Notices.kt).
+//! while it's open, and a phone as notifications with the app closed too (android/src/Notices.kt), as does a Windows PC (telling.rs).
 //!
-//! A tapped notification comes back as a link, `jasktv://open/<page>`: it opens that page, and never starts anything.
+//! A tapped notification, or an entry of the taskbar's list (jump.rs), comes back as a link, `jasktv://open/<page>`: it opens that page, and never starts anything.
 use crate::prefs::Reminder;
 use crate::{net, ui, Card, Dest, State, Tx};
 use serde::Deserialize;
@@ -26,7 +26,12 @@ const AGAIN: f64 = 300.0;
 
 pub(crate) fn asked(p: &crate::prefs::Prefs) -> Asked { Asked { reminders: p.reminders.clone(), teams: p.remind_teams.clone(), ..Default::default() } }
 
-/// Whether this is a phone, which is what tells people things.
+/// Whether this device tells people things with the app closed: a phone, or a Windows PC (telling.rs).
+pub(crate) fn tells() -> bool { phone() || computer() }
+
+fn computer() -> bool { cfg!(any(windows, test)) && ui::desktop_layout() }
+
+/// Whether this is a phone.
 pub(crate) fn phone() -> bool {
     #[cfg(target_os = "android")]
     return !crate::android::television();
@@ -34,11 +39,13 @@ pub(crate) fn phone() -> bool {
     ui::phone_layout()
 }
 
-/// Whether Android lets the app show any.
+/// Whether Android, or Windows, lets the app show any.
 pub(crate) fn allowed() -> bool {
     #[cfg(target_os = "android")]
     return crate::android::may_notify();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    return crate::tray::may_notify();
+    #[cfg(not(any(target_os = "android", windows)))]
     true
 }
 
@@ -59,6 +66,14 @@ pub(crate) fn typing_allowed(s: &State) -> bool { s.prefs.notify.typing && allow
 #[cfg(linked)]
 pub(crate) fn typing_seen() { tell("typing", String::new()); }
 
+/// Settings shows whether they're allowed: on Windows it's asked again, as someone may just have changed it there.
+pub(crate) fn look_again(s: &State) {
+    #[cfg(windows)]
+    crate::tray::ask_whether_allowed(&s.handle);
+    #[cfg(not(windows))]
+    let _ = s;
+}
+
 /// What the phone's own side is to do (Notices.kt `hear`).
 fn tell(what: &'static str, text: String) {
     #[cfg(target_os = "android")]
@@ -71,6 +86,8 @@ fn tell(what: &'static str, text: String) {
 pub(crate) fn told_where(s: &State, programme: bool) -> &'static str {
     let on = if programme { s.prefs.notify.programmes } else { s.prefs.notify.games };
     if phone() { return if on && allowed() { "on this phone, even with jaskTV closed" } else { "while jaskTV is open" } }
+    // Closed, a PC goes on by the clock unless that was turned off.
+    if computer() && on && allowed() && s.prefs.stay { return if s.in_account() { "here and on your phone, even with jaskTV closed" } else { "here, even with jaskTV closed" } }
     if s.in_account() { "here while jaskTV is open, and on your phone" } else { "while jaskTV is open" }
 }
 
@@ -137,7 +154,7 @@ impl State {
         self.send_reminder(json!({ "team": team, "on": on }), on);
     }
 
-    /// Turns a kind of notification on or off on this phone.
+    /// Turns a kind of notification on or off on this device.
     pub(crate) fn set_notify(&mut self, change: impl FnOnce(&mut crate::prefs::Notify), tx: &mut Tx) {
         let mut n = self.prefs.notify;
         change(&mut n);
@@ -194,6 +211,11 @@ impl State {
             #[cfg(linked)]
             "remote" => crate::devices::remote_for_tv(self),
             "library" => self.select(Dest::Library, tx),
+            // The list as it is, over the Library.
+            "downloads" => {
+                self.select(Dest::Library, tx);
+                if !self.downloads_open { self.toggle_downloads(); }
+            }
             _ => self.select(Dest::Home, tx),
         }
         true
@@ -214,17 +236,24 @@ fn plain(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Tells core and the phone's own side which kinds are on. Only a phone has any.
+/// Tells core and the phone's own side which kinds are on. Only a phone and a Windows PC have any.
 pub(crate) fn apply(n: crate::prefs::Notify) {
     #[cfg(target_os = "android")]
     if phone() {
-        jasktv_core::notices::want(jasktv_core::notices::Wants { games: n.games, programmes: n.programmes, episodes: n.episodes });
+        want(n);
         for (is, on) in [(&TYPING, n.typing), (&DOWNLOADS, n.downloads)] { is.store(on, std::sync::atomic::Ordering::Relaxed); }
         if !n.typing { tell("typing", String::new()); }
         if !n.downloads { tell("saving", String::new()); }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    want(n);
+    #[cfg(not(any(target_os = "android", windows)))]
     let _ = n;
+}
+
+#[cfg(any(target_os = "android", windows))]
+fn want(n: crate::prefs::Notify) {
+    jasktv_core::notices::want(jasktv_core::notices::Wants { games: n.games, programmes: n.programmes, episodes: n.episodes });
 }
 
 /// Before core starts, on a phone: has core say what there is to tell. A Fire TV never asks, so none of it runs there.
@@ -267,7 +296,12 @@ fn ended_words(e: &jasktv_core::Saved) -> serde_json::Value {
 }
 
 /// For the buttons of the Notifications page: Android's question again, or its own page when it won't ask any more.
-pub(crate) fn allow() { tell("allow", String::new()) }
+pub(crate) fn allow() {
+    #[cfg(windows)]
+    crate::tray::notification_settings();
+    #[cfg(not(windows))]
+    tell("allow", String::new())
+}
 
 #[cfg(test)]
 #[path = "notices_tests.rs"]

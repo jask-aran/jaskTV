@@ -482,7 +482,7 @@ pub(super) fn plural(n: usize, what: &str) -> String { format!("{n} {what}{}", i
 
 /// Minutes ahead of UTC here at `t`. The platform gives the local time of day; the offset it implies is between
 /// UTC-10 and UTC+14.
-fn zone(t: i64) -> i64 { (local(t) - (t / MIN).rem_euclid(1440) + 600).rem_euclid(1440) - 600 }
+pub(crate) fn zone(t: i64) -> i64 { (local(t) - (t / MIN).rem_euclid(1440) + 600).rem_euclid(1440) - 600 }
 
 /// The local day `t` falls on, counted from 1970.
 pub(super) fn day_of(t: i64) -> i64 { (t / MIN + zone(t)).div_euclid(1440) }
@@ -514,7 +514,7 @@ pub(super) fn day_name(day: i64, today: i64) -> &'static str { match day - today
 pub(super) fn year_after(t: i64) -> i64 { civil(day_of(t) + 7).0 }
 
 /// "12:00 pm"
-pub(super) fn clock(t: i64) -> String { let (a, b) = clock_parts(t); format!("{a} {b}") }
+pub(crate) fn clock(t: i64) -> String { let (a, b) = clock_parts(t); format!("{a} {b}") }
 /// "12:00", "pm"
 pub(super) fn clock_parts(t: i64) -> (String, &'static str) {
     let m = local(t);

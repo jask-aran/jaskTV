@@ -156,6 +156,9 @@ pub struct Item {
     pub source: String,
     /// The source media key it came from (matches a Source.key in /api/sources); not a credential.
     pub source_key: Option<String>,
+    /// The profile that asked for it, where the app said.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
     /// Bytes per second last measured while downloading; 0 when not running.
     pub speed: u64,
     /// Unix ms of the last progress or state update.
@@ -246,7 +249,7 @@ pub enum Saving {
 
 /// One that has ended, for good or in failure.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Saved { pub id: String, pub title: String, pub done: bool, pub tmdb: Option<i64>, pub show: bool, pub name: String }
+pub struct Saved { pub id: String, pub title: String, pub done: bool, pub tmdb: Option<i64>, pub show: bool, pub name: String, pub by: String }
 
 type Tell = Box<dyn Fn(Saving, Option<Saved>) + Send + Sync>;
 static TELL: OnceLock<Tell> = OnceLock::new();
@@ -526,6 +529,7 @@ impl Library {
             source: url.into(),
             source_key,
             agent: body["agent"].as_str().map(Into::into),
+            by: body["by"].as_str().unwrap_or("").into(),
             speed: 0,
             updated_at: now,
             ..Default::default()
@@ -716,7 +720,7 @@ impl Library {
                         }
                     }
                     if matches!(i.state.as_str(), "done" | "failed") {
-                        ended = Some(Saved { id: i.id.clone(), title: called(i), done: i.state == "done", tmdb: i.tmdb, show: i.kind == "episode", name: i.title.clone() });
+                        ended = Some(Saved { id: i.id.clone(), title: called(i), done: i.state == "done", tmdb: i.tmdb, show: i.kind == "episode", name: i.title.clone(), by: i.by.clone() });
                     }
                 }
             }
@@ -1340,6 +1344,19 @@ mod tests {
 
     fn body(title: &str, url: &str) -> Value {
         json!({ "title": title, "url": url, "kind": "movie" })
+    }
+
+    #[test]
+    fn a_copy_remembers_whose_it_is_and_one_from_before_is_nobodys() {
+        let dir = temp_dir("by");
+        let lib = Library::new(dir.clone());
+        lib.add(&json!({ "title": "Mine", "url": "https://example.test/mine", "kind": "movie", "by": "sam" })).unwrap();
+        lib.add(&body("Older", "https://example.test/older")).unwrap();
+        // As it is after a restart.
+        let again = Library::new(dir.clone());
+        let by = |t: &str| again.items.lock().unwrap().iter().find(|i| i.title == t).unwrap().by.clone();
+        assert_eq!((by("Mine").as_str(), by("Older").as_str()), ("sam", ""));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

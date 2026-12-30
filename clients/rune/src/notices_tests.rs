@@ -59,20 +59,33 @@ fn a_tapped_notification_opens_its_page_and_plays_nothing() {
         assert!(s.open.last().is_some_and(|o| !o.card.show && o.card.tmdb == Some(27205)));
         s.accept_open_url("jasktv://open/library", tx);
         assert!(s.dest == Dest::Library && s.open.is_empty() && s.play.is_none());
+        s.accept_open_url("jasktv://open/downloads", tx);
+        assert!(s.dest == Dest::Library && s.downloads_open && s.play.is_none());
         s.accept_open_url("jasktv://open/show/%zz", tx);
         assert!(s.open.is_empty());
     });
 }
 
 #[test]
-fn only_a_phone_has_a_notifications_page_and_the_bells_say_what_is_so() {
+fn a_phone_and_a_pc_have_a_notifications_page_and_the_bells_say_what_is_so() {
     let mut rt = runtime(Default::default());
     rt.update(|s, tx| {
-        assert_eq!(ui::settings::Page::has_notifications(), phone());
+        assert_eq!(ui::settings::Page::has_notifications(), tells());
+        assert_eq!(tells(), !ui::on_tv());
         if phone() {
             assert_eq!(told_where(s, false), "on this phone, even with jaskTV closed");
             s.set_notify(|n| n.games = false, tx);
             assert_eq!((told_where(s, false), told_where(s, true)), ("while jaskTV is open", "on this phone, even with jaskTV closed"));
+        } else if tells() {
+            assert_eq!(told_where(s, false), "here, even with jaskTV closed");
+            s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+            assert_eq!(told_where(s, false), "here and on your phone, even with jaskTV closed");
+            // Closed, it's over.
+            s.prefs.stay = false;
+            assert_eq!(told_where(s, false), "here while jaskTV is open, and on your phone");
+            s.prefs.stay = true;
+            s.set_notify(|n| n.programmes = false, tx);
+            assert_eq!(told_where(s, true), "here while jaskTV is open, and on your phone");
         } else {
             assert_eq!(told_where(s, false), "while jaskTV is open", "without an account it goes nowhere else");
             s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
