@@ -29,6 +29,8 @@ mod integrations;
 mod multiview;
 #[allow(dead_code)]
 pub mod recordings;
+#[path = "recordings/routes.rs"]
+mod recordings_routes;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
@@ -1112,6 +1114,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
         let core = core.clone();
         std::thread::spawn(move || core.api.clone().run(core));
     }
+    recordings_routes::start(&core);
     logins::start(&core);
     tv::start(&core);
     home::start(&core);
@@ -1768,6 +1771,11 @@ impl Core {
                 }
             }
             // The client API (api.rs).
+            // A recording file, finished or still growing: byte ranges and a reader that waits at the end.
+            (["api", "recordings", "file", id], true) => {
+                crate::recordings_routes::file(self, request, id, &query);
+                return;
+            }
             (["api", "stream"], true) => {
                 let start: f64 = query.get("t").and_then(|t| t.parse().ok()).unwrap_or(0.0);
                 self.api.stream(
@@ -1826,7 +1834,7 @@ impl Core {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"multiview" | &"faults" | &"manage" | &"downloads" | &"subtitles"))
+                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"multiview" | &"faults" | &"manage" | &"downloads" | &"subtitles" | &"recordings"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
@@ -1927,7 +1935,11 @@ impl Core {
             (["media", id, _name], true) => {
                 match self.media.as_ref().and_then(|m| m.file(id)) {
                     Some(file) => {
-                        library::serve(request, &file);
+                        if recordings_routes::is_growing(&file) {
+                            recordings_routes::media_growing(self, request, &file);
+                        } else {
+                            library::serve(request, &file);
+                        }
                         return;
                     }
                     None => Response::from_string("not found").with_status_code(404),
@@ -2300,9 +2312,14 @@ impl Core {
         })
     }
 
-    /// Tells the media library which downloads there are: they are your files too.
+    /// Tells the media library which downloads and recordings there are: they are your files too.
     pub(crate) fn keep_downloads(&self) {
-        if let (Some(m), Some(l)) = (&self.media, &self.library) { m.keep(l.kept()); }
+        let Some(m) = &self.media else { return };
+        let mut all = self.library.as_ref().map(|l| l.kept()).unwrap_or_default();
+        if self.link.synced(|s| s.shared.keys().any(|(c, _)| c == "rec")) {
+            all.extend(recordings_routes::kept(self));
+        }
+        m.keep(all);
     }
 
     fn scan_media(&self) {

@@ -1,0 +1,1401 @@
+//! The recording routes: what is scheduled, what is running, what is done, the provider logins in use and the
+//! files themselves. Every answer is JSON without a provider address, login or local path; the file route is
+//! the only one that sends bytes, from a grown recording that waits for more while it is still being written.
+
+use crate::Core;
+use crate::recordings::capture;
+use crate::recordings::plan;
+use crate::recordings::run::{Answer as Choice, Control, Finished, Fleet, Input, Lease, Part};
+use crate::recordings::{Airing, Done, Job, Kind, Rule, Who};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+type Reply = (u16, Value);
+type Query = std::collections::HashMap<String, String>;
+
+const EARLY: i64 = 120_000;
+const LATE: i64 = 300_000;
+const SPORT_LATE: i64 = 1_800_000;
+const SOON: i64 = 5 * 60_000;
+const NOW: i64 = 60_000;
+const FRESH: u64 = 30;
+
+// ---- records, names and safe JSON ----------------------------------------------------------------------------------
+
+fn rec_map(core: &Core) -> BTreeMap<String, Value> {
+    core.link.synced(|s| {
+        s.shared
+            .iter()
+            .filter(|((c, _), _)| c == "rec")
+            .map(|((_, k), v)| (k.clone(), v.clone()))
+            .collect()
+    })
+}
+
+fn parsed<T: DeserializeOwned>(rec: &BTreeMap<String, Value>, prefix: &str) -> Vec<T> {
+    rec.iter()
+        .filter_map(|(k, v)| k.strip_prefix(prefix).and_then(|_| serde_json::from_value::<T>(v.clone()).ok()))
+        .collect()
+}
+
+fn fleet_of(rec: &BTreeMap<String, Value>) -> Fleet {
+    rec.get("fleet").and_then(|v| serde_json::from_value::<Fleet>(v.clone()).ok()).unwrap_or_default()
+}
+
+fn rules_of(rec: &BTreeMap<String, Value>) -> BTreeMap<String, Rule> {
+    parsed::<Rule>(rec, "rule|").into_iter().map(|r| (r.id.clone(), r)).collect()
+}
+
+fn leases_of(rec: &BTreeMap<String, Value>) -> BTreeMap<String, Lease> {
+    let mut out = BTreeMap::new();
+    for lease in parsed::<Lease>(rec, "lease|") {
+        if !lease.job.is_empty() {
+            out.insert(lease.job.clone(), lease);
+        }
+    }
+    out
+}
+
+fn done_set(rec: &BTreeMap<String, Value>) -> BTreeSet<String> {
+    rec.keys().filter_map(|k| k.strip_prefix("done|").map(str::to_string)).collect()
+}
+
+fn done_models(rec: &BTreeMap<String, Value>) -> Vec<Done> {
+    let mut out = Vec::new();
+    for v in rec.iter().filter(|(k, _)| k.starts_with("done|")).map(|(_, v)| v) {
+        if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+            out.push(Done { job: f.job, title: f.title, episode: f.episode, at: f.at, end: f.end, device: f.device, file: String::new(), bytes: f.bytes, state: f.state, why: f.why, by: f.by });
+        } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn planned_jobs(rec: &BTreeMap<String, Value>, now: i64) -> (BTreeMap<String, Job>, BTreeMap<String, Rule>) {
+    let rules = rules_of(rec);
+    let mut jobs: BTreeMap<String, Job> = parsed::<Job>(rec, "job|").into_iter().map(|j| (j.id.clone(), j)).collect();
+    if !rules.is_empty() {
+        let list: Vec<Rule> = rules.values().cloned().collect();
+        let airings: Vec<Airing> = rec.get("airings").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let done = done_models(rec);
+        for j in plan::jobs(&list, &airings, &done, now) {
+            jobs.entry(j.id.clone()).or_insert(j);
+        }
+    }
+    (jobs, rules)
+}
+
+fn me_of(core: &Core) -> String {
+    core.link.identity().map(|(id, _)| id).unwrap_or_else(|| "here".into())
+}
+
+fn actor(core: &Core) -> Who {
+    Who { device: me_of(core), name: core.link.name(), profile: core.link.profile() }
+}
+
+fn who_json(w: &Who) -> Value {
+    serde_json::to_value(w).unwrap_or(Value::Null)
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Once => "programme",
+        Kind::Series => "series",
+        Kind::Team => "team",
+    }
+}
+
+fn why_word(why: Option<&str>) -> Value {
+    let s = why.unwrap_or("").to_ascii_lowercase();
+    if s.is_empty() {
+        return Value::Null;
+    }
+    for w in ["disk", "stream", "network", "stopped", "missed", "kept watching", "restarted", "taken over", "overruled", "removed", "asked", "incomplete", "lost", "refused"] {
+        if s.contains(w) {
+            return json!(w);
+        }
+    }
+    Value::Null
+}
+
+fn rule_json(rule: &Rule) -> Value {
+    json!({
+        "id": rule.id,
+        "kind": kind_name(rule.kind),
+        "key": rule.key,
+        "title": rule.title,
+        "source": rule.source,
+        "channel": rule.channel,
+        "at": rule.at,
+        "end": rule.end,
+        "by": who_json(&rule.by),
+        "to": rule.to,
+        "off": rule.off,
+    })
+}
+
+fn job_json(job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule>, leases: &BTreeMap<String, Lease>, done: &BTreeSet<String>, now: i64) -> Value {
+    let rule = rules.get(&job.rule);
+    let by = rule.map(|r| r.by.clone()).unwrap_or_default();
+    let kind = rule.map(|r| r.kind).unwrap_or(Kind::Once);
+    let state = if done.contains(&job.id) {
+        "done"
+    } else if leases.get(&job.id).is_some_and(|l| !l.holder.is_empty()) {
+        "recording"
+    } else if now >= job.until {
+        "missed"
+    } else if now >= job.from {
+        "waiting"
+    } else {
+        "planned"
+    };
+    json!({
+        "id": job.id,
+        "rule": job.rule,
+        "title": job.title,
+        "episode": job.episode,
+        "kind": kind_name(kind),
+        "source": job.source,
+        "channel": job.channel,
+        "at": job.at,
+        "end": job.end,
+        "from": job.from,
+        "until": job.until,
+        "by": who_json(&by),
+        "state": state,
+        "main": fleet.main.is_empty() || job.to.as_deref().is_none_or(|t| t == fleet.main),
+        "to": job.to,
+        "sport": job.sport,
+        "archive": job.archive,
+    })
+}
+
+fn part_json(p: &Part) -> Value {
+    json!({
+        "index": p.index,
+        "device": p.device,
+        "bytes": p.bytes,
+        "state": serde_json::to_value(p.state).unwrap_or(Value::Null),
+        "started": p.started,
+        "ended": p.ended,
+        "why": why_word(p.why.as_deref()),
+    })
+}
+
+fn done_row(v: &Value) -> Value {
+    if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+        return json!({
+            "id": f.job,
+            "job": f.job,
+            "title": f.title,
+            "episode": f.episode,
+            "at": f.at,
+            "end": f.end,
+            "device": f.device,
+            "state": serde_json::to_value(f.state).unwrap_or(Value::Null),
+            "why": why_word(f.why.as_deref()),
+            "bytes": f.bytes,
+            "by": who_json(&f.by),
+            "parts": f.parts.iter().map(part_json).collect::<Vec<_>>(),
+        });
+    }
+    if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+        let state = serde_json::to_value(d.state).unwrap_or(Value::Null);
+        return json!({
+            "id": d.job,
+            "job": d.job,
+            "title": d.title,
+            "episode": d.episode,
+            "at": d.at,
+            "end": d.end,
+            "device": d.device,
+            "state": state.clone(),
+            "why": why_word(d.why.as_deref()),
+            "bytes": d.bytes,
+            "by": who_json(&d.by),
+            "parts": [{
+                "index": 1,
+                "device": d.device,
+                "bytes": d.bytes,
+                "state": state,
+                "started": d.at,
+                "ended": d.end,
+                "why": why_word(d.why.as_deref()),
+            }],
+        });
+    }
+    Value::Null
+}
+
+// ---- snapshot, logins and plan -------------------------------------------------------------------------------------
+
+fn uses_provider(job: &Job) -> bool {
+    !job.source.is_empty()
+        && !job.stream.is_empty()
+        && !job.source.starts_with("own:")
+        && !job.source.starts_with("tor|")
+        && !job.source.starts_with("add|")
+        && !job.source.starts_with("jf-")
+        && !job.source.starts_with("jellyfin")
+        && !job.stream.starts_with("tor|")
+        && !job.stream.starts_with("add|")
+        && !job.stream.starts_with("own:")
+}
+
+fn folder_of(core: &Core) -> PathBuf {
+    core.library.as_ref().map(|l| l.folder()).unwrap_or_else(|| crate::base_dir().join("recordings"))
+}
+
+fn active_path() -> PathBuf {
+    crate::base_dir().join("recordings").join("active.json")
+}
+
+#[derive(Clone, Deserialize)]
+struct ActiveEntry {
+    #[serde(default)]
+    job: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    started: i64,
+}
+
+fn active_entries() -> Vec<ActiveEntry> {
+    crate::link::read_kept::<Vec<ActiveEntry>>(&active_path()).unwrap_or_default()
+}
+
+fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
+    if e.folder.is_empty() || e.name.is_empty() {
+        return None;
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for ent in std::fs::read_dir(&e.folder).ok()?.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.starts_with(&e.name) {
+            continue;
+        }
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "ts" && ext != "mp4" {
+            continue;
+        }
+        let modified = ent.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn active_for_job(job: &str) -> Option<(ActiveEntry, PathBuf)> {
+    active_entries().into_iter().find_map(|e| {
+        if e.job == job {
+            active_file(&e).map(|p| (e, p))
+        } else {
+            None
+        }
+    })
+}
+
+fn clash_json(core: &Core, job: &Job, now: i64) -> Value {
+    if !uses_provider(job) {
+        return Value::Null;
+    }
+    let Some((key, ..)) = core.provider.logins().into_iter().find(|(_, _, ps)| ps.iter().any(|p| p == &job.source)) else {
+        return Value::Null;
+    };
+    let allowed = core.provider.streams_allowed(&key).max(1);
+    let view = crate::logins::snapshot_local(core);
+    let Some(rows) = view["logins"].as_array() else { return Value::Null };
+    let Some(row) = rows.iter().find(|r| r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some(job.source.as_str())))) else {
+        return Value::Null;
+    };
+    let row_allowed = row["allowed"].as_u64().map(|n| n as usize).unwrap_or(0).max(allowed);
+    let watchers: Vec<Who> = row["ours"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["blocks"].as_bool() == Some(true) || matches!(r["kind"].as_str(), Some("play" | "preview")))
+        .map(|r| Who {
+            device: r["device"].as_str().unwrap_or("").to_string(),
+            name: r["name"].as_str().unwrap_or("").to_string(),
+            profile: r["who"]["id"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+    if watchers.len() < row_allowed {
+        return Value::Null;
+    }
+    let soon = job.from.saturating_sub(SOON);
+    let at = if now < soon { soon } else if now < job.from.saturating_sub(NOW) { job.from.saturating_sub(NOW) } else { job.from };
+    json!({ "at": at, "watchers": watchers.iter().map(who_json).collect::<Vec<_>>() })
+}
+
+fn run_json(core: &Core, job: &Job, fleet: &Fleet, rules: &BTreeMap<String, Rule>, leases: &BTreeMap<String, Lease>, active: &[ActiveEntry], rec: &BTreeMap<String, Value>, now: i64) -> Value {
+    let lease = leases.get(&job.id);
+    let local = active.iter().any(|e| e.job == job.id);
+    let device = lease.map(|l| l.holder.clone()).filter(|s| !s.is_empty()).or_else(|| job.to.clone()).unwrap_or_else(|| me_of(core));
+    let state = if local || lease.is_some() { "recording" } else { "waiting" };
+    let mut parts: Vec<Part> = Vec::new();
+    for v in rec.iter().filter(|(k, _)| k.starts_with("part|")).map(|(_, v)| v) {
+        if let Ok(p) = serde_json::from_value::<Part>(v.clone()) {
+            if p.job == job.id {
+                parts.push(p);
+            }
+        }
+    }
+    if let Some(hb) = rec.get(&format!("hb|{}", job.id)) {
+        if let Some(arr) = hb["parts"].as_array() {
+            for v in arr {
+                if let Ok(p) = serde_json::from_value::<Part>(v.clone()) {
+                    if p.job == job.id {
+                        parts.push(p);
+                    }
+                }
+            }
+        }
+    }
+    parts.sort_by(|a, b| (a.started, a.epoch, a.index).cmp(&(b.started, b.epoch, b.index)));
+    parts.dedup_by(|a, b| !a.file.is_empty() && a.file == b.file);
+    let bytes: u64 = parts.iter().map(|p| p.bytes).sum();
+    let percent = if job.until > job.from && now >= job.from {
+        ((now.saturating_sub(job.from)).saturating_mul(100) / (job.until - job.from)).clamp(0, 99)
+    } else {
+        0
+    };
+    let _ = fleet;
+    let _ = rules;
+    json!({
+        "job": job.id,
+        "state": state,
+        "device": device,
+        "parts": parts.iter().map(part_json).collect::<Vec<_>>(),
+        "bytes": bytes,
+        "percent": percent,
+        "clash": clash_json(core, job, now),
+        "why": Value::Null,
+    })
+}
+
+fn snapshot(core: &Core, now: i64) -> Value {
+    let rec = rec_map(core);
+    let fleet = fleet_of(&rec);
+    let (jobs, rules) = planned_jobs(&rec, now);
+    let leases = leases_of(&rec);
+    let done = done_set(&rec);
+    let active = active_entries();
+    let mut upcoming: Vec<Value> = jobs
+        .values()
+        .filter(|j| !done.contains(&j.id))
+        .map(|j| job_json(j, &fleet, &rules, &leases, &done, now))
+        .collect();
+    upcoming.sort_by(|a, b| (a["at"].as_i64(), a["id"].as_str()).cmp(&(b["at"].as_i64(), b["id"].as_str())));
+    let now_rows: Vec<Value> = jobs
+        .values()
+        .filter(|j| !done.contains(&j.id))
+        .filter(|j| {
+            active.iter().any(|e| e.job == j.id)
+                || leases.get(&j.id).is_some_and(|l| !l.holder.is_empty())
+                || (now >= j.from && now < j.until)
+        })
+        .map(|j| run_json(core, j, &fleet, &rules, &leases, &active, &rec, now))
+        .collect();
+    let done_rows: Vec<Value> = rec
+        .iter()
+        .filter(|(k, _)| k.starts_with("done|"))
+        .map(|(_, v)| done_row(v))
+        .filter(|v| !v.is_null())
+        .collect();
+    let me = me_of(core);
+    let kind = match core.link.device_kind() {
+        "phone" | "android" => "phone",
+        "tv" => "tv",
+        "core" | "server" => "server",
+        _ => "desktop",
+    };
+    let free = core.library.as_ref().map(|l| l.free()).unwrap_or(0);
+    let place = if core.library.is_some() { "Library folder" } else { "Recordings folder" };
+    let devices = vec![json!({
+        "id": me,
+        "name": core.link.name(),
+        "kind": kind,
+        "canRecord": true,
+        "place": place,
+        "free": free,
+        "main": fleet.main.is_empty() || fleet.main == me,
+    })];
+    json!({
+        "fleet": serde_json::to_value(&fleet).unwrap_or(Value::Null),
+        "upcoming": upcoming,
+        "now": now_rows,
+        "done": done_rows,
+        "devices": devices,
+        "server": core.link.serves(),
+    })
+}
+
+fn logins_view(core: &Core, now: i64) -> Value {
+    let rec = rec_map(core);
+    let (jobs, _) = planned_jobs(&rec, now);
+    let leases = leases_of(&rec);
+    let done = done_set(&rec);
+    let table = crate::logins::snapshot_local(core);
+    let rows = table["logins"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    let me = me_of(core);
+    for (key, name, uids) in core.provider.logins() {
+        let row = rows.iter().find(|r| {
+            r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str().is_some_and(|p| uids.iter().any(|u| u == p))))
+        });
+        let due: Vec<Value> = {
+            let mut list: Vec<&Job> = jobs
+                .values()
+                .filter(|j| !done.contains(&j.id) && j.until >= now && uids.iter().any(|u| u == &j.source))
+                .collect();
+            list.sort_by(|a, b| (a.from, &a.id).cmp(&(b.from, &b.id)));
+            list.into_iter()
+                .map(|j| {
+                    let device = leases.get(&j.id).map(|l| l.holder.clone()).filter(|s| !s.is_empty()).or_else(|| j.to.clone()).unwrap_or_else(|| me.clone());
+                    json!({ "job": j.id, "at": j.from, "title": j.title, "device": device })
+                })
+                .collect()
+        };
+        let uses: Vec<Value> = row
+            .and_then(|r| r["ours"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|r| {
+                let device = r["device"].as_str().unwrap_or("").to_string();
+                let job = due.iter().find(|d| d["device"].as_str() == Some(device.as_str())).map(|d| d["job"].clone()).unwrap_or(Value::Null);
+                json!({
+                    "device": device,
+                    "name": r["name"],
+                    "profile": r["who"]["id"].as_str().unwrap_or(""),
+                    "kind": r["kind"].as_str().unwrap_or("play"),
+                    "title": r["title"],
+                    "live": r["live"].as_bool().unwrap_or(false),
+                    "job": job,
+                })
+            })
+            .collect();
+        let counted = row.and_then(|r| r.get("streams")).cloned().unwrap_or(Value::Null);
+        let fresh = row.and_then(|r| r["asked"].as_u64()).is_some_and(|s| s <= FRESH);
+        out.push(json!({
+            "playlist": uids.first().cloned().unwrap_or_default(),
+            "name": name,
+            "allowed": core.provider.streams_allowed(&key),
+            "counted": counted,
+            "fresh": fresh,
+            "uses": uses,
+            "due": due,
+        }));
+    }
+    json!({ "logins": out })
+}
+
+fn plan_view(core: &Core, query: &Query, now: i64) -> Value {
+    let _own = query.get("own");
+    let rec = rec_map(core);
+    let fleet = fleet_of(&rec);
+    let (jobs, _) = planned_jobs(&rec, now);
+    let leases = leases_of(&rec);
+    let done = done_set(&rec);
+    let me = me_of(core);
+    let mut rows: Vec<(i64, String, Value)> = Vec::new();
+    for j in jobs.values().filter(|j| !done.contains(&j.id) && j.until >= now) {
+        let lease = leases.get(&j.id);
+        let device = lease.map(|l| l.holder.clone()).filter(|s| !s.is_empty()).or_else(|| if fleet.main.is_empty() { None } else { Some(fleet.main.clone()) }).or_else(|| j.to.clone()).unwrap_or_else(|| me.clone());
+        let epoch = lease.map(|l| l.epoch).unwrap_or(0);
+        let check = j.from.saturating_sub(SOON);
+        if check > now {
+            rows.push((check, j.id.clone(), json!({ "id": j.id, "at": check, "end": j.until, "action": "check", "device": device, "epoch": epoch })));
+        }
+        if j.from > now {
+            rows.push((j.from, j.id.clone(), json!({ "id": j.id, "at": j.from, "end": j.until, "action": "start", "device": device, "epoch": epoch })));
+        }
+    }
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    json!({
+        "profile": core.link.profile(),
+        "now": now,
+        "jobs": rows.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>(),
+    })
+}
+
+// ---- changing things -----------------------------------------------------------------------------------------------
+
+fn rule_id(kind: Kind, key: &str, source: &str, stream: &str, at: i64, end: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(kind_name(kind).as_bytes());
+    h.update(b"|");
+    h.update(key.as_bytes());
+    h.update(b"|");
+    h.update(source.as_bytes());
+    h.update(b"|");
+    h.update(stream.as_bytes());
+    h.update(format!("|{at}|{end}").as_bytes());
+    let d = h.finalize();
+    format!("r{}", d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+fn rule_post(core: &Core, body: &[u8], now: i64) -> Reply {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return (400, json!({ "error": "expected JSON" })),
+    };
+    if v.get("by").is_some() || v.get("actor").is_some() {
+        return (400, json!({ "error": "the actor comes from the connection" }));
+    }
+    let kind = match v["kind"].as_str() {
+        Some("programme" | "once") => Kind::Once,
+        Some("series") => Kind::Series,
+        Some("team" | "game") => Kind::Team,
+        _ => return (400, json!({ "error": "expected kind programme, series, team or game" })),
+    };
+    if let Some(pad) = v.get("pad").filter(|p| !p.is_null()) {
+        let num = |k: &str, d: i64| pad[k].as_i64().unwrap_or(d);
+        if num("early_ms", EARLY) != EARLY || num("late_ms", LATE) != LATE || num("sport_late_ms", SPORT_LATE) != SPORT_LATE {
+            return (400, json!({ "error": "that padding isn't supported" }));
+        }
+    }
+    let title = v["title"].as_str().unwrap_or("").trim().to_string();
+    if title.is_empty() {
+        return (400, json!({ "error": "title is needed" }));
+    }
+    let mut key = v["key"].as_str().unwrap_or("").trim().to_string();
+    if key.is_empty() && kind != Kind::Once {
+        key = title.clone();
+    }
+    if key.is_empty() && kind == Kind::Team {
+        return (400, json!({ "error": "key is needed" }));
+    }
+    let source = v["source"].as_str().unwrap_or("").to_string();
+    let stream = v["stream"].as_str().unwrap_or("").to_string();
+    let channel = v["channel"].as_str().unwrap_or("").to_string();
+    let at = v["at"].as_i64().unwrap_or(0);
+    let end = v["end"].as_i64().unwrap_or(0);
+    if at < 0 || end < 0 {
+        return (400, json!({ "error": "bad time" }));
+    }
+    if kind == Kind::Once && (at == 0 || end < at) {
+        return (400, json!({ "error": "a programme needs at and end" }));
+    }
+    let by = actor(core);
+    let id = rule_id(kind, &key, &source, &stream, at, end);
+    let rule = Rule { id: id.clone(), kind, key, title, source, stream, channel, at, end, by, to: None, off: false };
+    let rec = rec_map(core);
+    let mut rules = rules_of(&rec);
+    rules.insert(rule.id.clone(), rule.clone());
+    let list: Vec<Rule> = rules.values().cloned().collect();
+    let airings: Vec<Airing> = rec.get("airings").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let done = done_models(&rec);
+    let mine: Vec<Job> = plan::jobs(&list, &airings, &done, now).into_iter().filter(|j| j.rule == rule.id).collect();
+    if let Ok(value) = serde_json::to_value(&rule) {
+        core.link.keep("rec", &format!("rule|{}", rule.id), Some(value));
+    }
+    for job in &mine {
+        if let Ok(value) = serde_json::to_value(job) {
+            core.link.keep("rec", &format!("job|{}", job.id), Some(value));
+        }
+    }
+    if let Some(arc) = core.api.core() {
+        crate::recordings::run::start(&arc);
+        crate::recordings::run::feed(Input::Wake);
+    }
+    let fleet = fleet_of(&rec);
+    let leases = leases_of(&rec);
+    let done = done_set(&rec);
+    let jobs_json: Vec<Value> = mine.iter().map(|j| job_json(j, &fleet, &rules, &leases, &done, now)).collect();
+    (200, json!({ "rule": rule_json(&rule), "jobs": jobs_json }))
+}
+
+fn holder_wins(fleet: &Fleet, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let pos = |id: &str| -> usize {
+        if !fleet.main.is_empty() && id == fleet.main {
+            0
+        } else {
+            fleet.order.iter().position(|x| x == id).map(|i| i + 1).unwrap_or(usize::MAX)
+        }
+    };
+    match pos(a).cmp(&pos(b)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => a < b,
+    }
+}
+
+fn lease_post(core: &Core, body: &[u8], _now: i64) -> Reply {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return (400, json!({ "error": "expected JSON" })),
+    };
+    let Some(job) = v["job"].as_str().filter(|s| !s.is_empty()) else { return (400, json!({ "error": "job is needed" })) };
+    let Some(holder) = v["holder"].as_str().filter(|s| !s.is_empty()) else { return (400, json!({ "error": "holder is needed" })) };
+    let Some(epoch) = v["epoch"].as_u64() else { return (400, json!({ "error": "epoch is needed" })) };
+    let until = match v.get("until") {
+        None | Some(Value::Null) => None,
+        Some(n) => match n.as_i64() {
+            Some(t) => Some(t),
+            None => return (400, json!({ "error": "bad until" })),
+        },
+    };
+    let rec = rec_map(core);
+    let fleet = fleet_of(&rec);
+    let current = rec.get(&format!("lease|{}", job)).and_then(|v| serde_json::from_value::<Lease>(v.clone()).ok());
+    let accept = match &current {
+        None => true,
+        Some(c) => epoch > c.epoch || (epoch == c.epoch && holder_wins(&fleet, holder, &c.holder)),
+    };
+    let lease = Lease { job: job.to_string(), holder: holder.to_string(), epoch, until };
+    if accept {
+        let value = serde_json::to_value(&lease).unwrap_or(Value::Null);
+        core.link.keep("rec", &format!("lease|{}", job), Some(value));
+        if core.api.core().is_some() {
+            crate::recordings::run::feed(Input::Lease(lease.clone()));
+        }
+    }
+    let answer = if accept { lease.clone() } else { current.unwrap_or(lease) };
+    (200, json!({ "accepted": accept, "lease": serde_json::to_value(&answer).unwrap_or(Value::Null) }))
+}
+
+fn feed(core: &Core, input: Input) {
+    if core.api.core().is_some() {
+        crate::recordings::run::feed(input);
+    }
+}
+
+fn action_reply(core: &Core, job: &Job, action: &str, by: &Who, rec: &BTreeMap<String, Value>, now: i64) -> Reply {
+    let fleet = fleet_of(rec);
+    let (_, rules) = planned_jobs(rec, now);
+    let leases = leases_of(rec);
+    let done = done_set(rec);
+    let active = active_entries();
+    let run = run_json(core, job, &fleet, &rules, &leases, &active, rec, now);
+    (200, json!({
+        "job": job.id,
+        "action": action,
+        "by": who_json(by),
+        "accepted": true,
+        "row": job_json(job, &fleet, &rules, &leases, &done, now),
+        "run": run,
+    }))
+}
+
+// ---- files and the media library -----------------------------------------------------------------------------------
+
+fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let full = root.join(p).canonicalize().ok()?;
+    full.starts_with(&root).then_some(full)
+}
+
+fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
+    let rec = rec_map(core);
+    let v = rec.get(&format!("done|{}", id))?;
+    let folder = folder_of(core);
+    if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+        if let Some(n) = query.get("part").and_then(|p| p.parse::<u32>().ok()) {
+            return f.parts.iter().find(|p| p.index == n).and_then(|p| safe_join(&folder, &p.file)).filter(|p| p.is_file());
+        }
+        return f.parts.iter().filter(|p| !p.file.is_empty()).find_map(|p| safe_join(&folder, &p.file).filter(|x| x.is_file()));
+    }
+    if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+        return safe_join(&folder, &d.file).filter(|p| p.is_file());
+    }
+    None
+}
+
+pub(crate) fn is_growing(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else { return false };
+    active_entries().iter().any(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path))
+}
+
+fn serve_closed(request: tiny_http::Request, path: &Path) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        let _ = request.respond(tiny_http::Response::empty(404));
+        return;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    crate::library::serve_from(request, path, len, move |start| {
+        let mut file = file;
+        file.seek(SeekFrom::Start(start)).ok().map(|_| file)
+    });
+}
+
+fn serve_growing(request: tiny_http::Request, path: &Path, job: &str) {
+    let going = Arc::new(AtomicBool::new(true));
+    let monitor_going = going.clone();
+    let monitor_job = job.to_string();
+    let active = active_path();
+    std::thread::spawn(move || {
+        while monitor_going.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+            let still = crate::link::read_kept::<Vec<ActiveEntry>>(&active).unwrap_or_default().iter().any(|e| e.job == monitor_job);
+            if !still {
+                monitor_going.store(false, Ordering::Release);
+                break;
+            }
+        }
+    });
+    let p = path.to_path_buf();
+    let g = going.clone();
+    // From the start with no known end: the player waits at the end for the next packets. Range starts are followed by
+    // serve_from's open(start), and every read waits while the active marker is still there.
+    crate::library::serve_from(request, path, u64::MAX, move |start| capture::follow(&p, Some(start), g.clone()).ok());
+}
+
+fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
+    if let Some((entry, path)) = active_for_job(id) {
+        serve_growing(request, &path, &entry.job);
+        return;
+    }
+    let Some(path) = done_path(core, id, query) else {
+        let _ = request.respond(tiny_http::Response::empty(404));
+        return;
+    };
+    if is_growing(&path) {
+        serve_growing(request, &path, id);
+    } else {
+        serve_closed(request, &path);
+    }
+}
+
+/// Serves a media-library file that is a recording growing right now, from the same stream as `/api/recordings/file`.
+pub(crate) fn media_growing(core: &Core, request: tiny_http::Request, path: &Path) -> bool {
+    let _ = core;
+    if !is_growing(path) {
+        return false;
+    }
+    let job = active_entries()
+        .into_iter()
+        .find(|e| active_file(e).and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == path.canonicalize().unwrap_or_default()))
+        .map(|e| e.job)
+        .unwrap_or_default();
+    serve_growing(request, path, &job);
+    true
+}
+
+fn remove_action(core: &Core, id: &str, job: &Job, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
+    let leases = leases_of(rec);
+    if active_for_job(id).is_some() || (leases.contains_key(id) && now < job.until) {
+        return (400, json!({ "error": "the recording is still running" }));
+    }
+    let Some(v) = rec.get(&format!("done|{}", id)) else { return (404, json!({ "error": "nothing recorded for that job" })) };
+    let folder = folder_of(core);
+    let me = me_of(core);
+    let mut deleted = 0u32;
+    let done = if let Ok(mut f) = serde_json::from_value::<Finished>(v.clone()) {
+        let mut remaining = Vec::new();
+        for p in f.parts.drain(..) {
+            let local = p.device.is_empty() || p.device == me;
+            if local {
+                if !p.file.is_empty() {
+                    if let Some(path) = safe_join(&folder, &p.file) {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => deleted += 1,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
+                        }
+                    }
+                }
+            } else {
+                remaining.push(p);
+            }
+        }
+        if remaining.is_empty() {
+            core.link.keep("rec", &format!("done|{}", id), None);
+            Value::Null
+        } else {
+            f.parts = remaining;
+            f.bytes = f.parts.iter().map(|p| p.bytes).sum();
+            let value = serde_json::to_value(&f).unwrap_or(Value::Null);
+            core.link.keep("rec", &format!("done|{}", id), Some(value.clone()));
+            done_row(&value)
+        }
+    } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+        if d.device.is_empty() || d.device == me {
+            if let Some(path) = safe_join(&folder, &d.file) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
+                }
+            }
+        }
+        core.link.keep("rec", &format!("done|{}", id), None);
+        Value::Null
+    } else {
+        return (404, json!({ "error": "nothing recorded for that job" }));
+    };
+    core.keep_downloads();
+    (200, json!({
+        "job": id,
+        "action": "remove",
+        "by": who_json(by),
+        "accepted": true,
+        "removed": deleted,
+        "done": done,
+    }))
+}
+
+fn action_post(core: &Core, id: &str, action: &str, body: Option<&[u8]>, now: i64) -> Reply {
+    if !matches!(action, "stop" | "keep" | "record" | "cancel" | "send" | "remove") {
+        return (404, json!({ "error": "not found" }));
+    }
+    let v: Value = match body {
+        None => Value::Null,
+        Some(b) if b.is_empty() => Value::Null,
+        Some(b) => match serde_json::from_slice(b) {
+            Ok(v) => v,
+            Err(_) => return (400, json!({ "error": "expected JSON" })),
+        },
+    };
+    if v.get("by").is_some() || v.get("actor").is_some() {
+        return (400, json!({ "error": "the actor comes from the connection" }));
+    }
+    let rec = rec_map(core);
+    let (jobs, _) = planned_jobs(&rec, now);
+    let Some(job) = jobs.get(id).cloned() else { return (404, json!({ "error": "no such job" })) };
+    let by = actor(core);
+    let done = done_set(&rec);
+    match action {
+        "keep" | "record" => {
+            if done.contains(id) {
+                return (400, json!({ "error": "the job has already finished" }));
+            }
+            let choice = if action == "keep" { Choice::Keep } else { Choice::Record };
+            feed(core, Input::Answer { job: id.to_string(), device: by.device.clone(), choice, by: by.clone() });
+            action_reply(core, &job, action, &by, &rec, now)
+        }
+        "stop" | "cancel" => {
+            feed(core, Input::Control { job: id.to_string(), action: Control::Stop, by: by.clone() });
+            action_reply(core, &job, action, &by, &rec, now)
+        }
+        "remove" => remove_action(core, id, &job, &rec, &by, now),
+        "send" => {
+            let Some(to) = v["to"].as_str().filter(|s| !s.is_empty()) else {
+                return (400, json!({ "error": "to is needed" }));
+            };
+            if to == by.device {
+                return (400, json!({ "error": "that is this device" }));
+            }
+            if !done.contains(id) {
+                return (404, json!({ "error": "nothing recorded for that job" }));
+            }
+            (501, json!({ "error": "Sending recordings to another device isn't available on this core." }))
+        }
+        _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+// ---- routes --------------------------------------------------------------------------------------------------------
+
+pub(crate) fn answer(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
+    let now = crate::link::now_ms();
+    match (parts, body) {
+        ([], None) => (200, snapshot(core, now)),
+        (["logins"], None) => (200, logins_view(core, now)),
+        (["plan"], None) => (200, plan_view(core, query, now)),
+        (["rule"], Some(b)) => rule_post(core, b, now),
+        (["lease"], Some(b)) => lease_post(core, b, now),
+        ([id, action], body) if !id.is_empty() && !action.is_empty() => action_post(core, id, action, body, now),
+        _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+/// At startup: only when the account has recording records does anything get registered or start.
+pub(crate) fn start(core: &Arc<Core>) {
+    let any = core.link.synced(|s| s.shared.keys().any(|(c, _)| c == "rec"));
+    if !any {
+        return;
+    }
+    core.keep_downloads();
+    crate::recordings::run::start(core);
+}
+
+/// The finished and running recording files, as the library's own files. No folder is made and no file is opened
+/// unless a recording record already names one.
+pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
+    let rec = rec_map(core);
+    if rec.is_empty() {
+        return Vec::new();
+    }
+    let (jobs, _) = planned_jobs(&rec, crate::link::now_ms());
+    let folder = folder_of(core);
+    let mut out: Vec<crate::library::Kept> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut add = |path: PathBuf, root: PathBuf, title: String, episode: Option<String>, added: i64, size: u64, id: String| {
+        if !seen.insert(path.clone()) {
+            return;
+        }
+        out.push(crate::library::Kept {
+            root,
+            path,
+            item: crate::library::Item {
+                id,
+                kind: if episode.is_some() { "episode".into() } else { "movie".into() },
+                title,
+                episode_title: episode,
+                label: "Recording".into(),
+                state: "done".into(),
+                size,
+                added,
+                ..Default::default()
+            },
+        });
+    };
+    for e in active_entries() {
+        let Some(path) = active_file(&e) else { continue };
+        let meta = std::fs::metadata(&path).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let title = jobs.get(&e.job).map(|j| j.title.clone()).unwrap_or_else(|| "Recording".into());
+        add(path, PathBuf::from(&e.folder), title, None, e.started, size, format!("rec:{}:active", e.job));
+    }
+    for v in rec.iter().filter(|(k, _)| k.starts_with("done|")).map(|(_, v)| v) {
+        if let Ok(f) = serde_json::from_value::<Finished>(v.clone()) {
+            for p in f.parts {
+                let Some(path) = safe_join(&folder, &p.file).filter(|x| x.is_file()) else { continue };
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(p.bytes);
+                add(path, folder.clone(), f.title.clone(), f.episode.clone(), p.started.max(f.at), size, format!("rec:{}:{}", f.job, p.index));
+            }
+        } else if let Ok(d) = serde_json::from_value::<Done>(v.clone()) {
+            let Some(path) = safe_join(&folder, &d.file).filter(|x| x.is_file()) else { continue };
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(d.bytes);
+            add(path, folder.clone(), d.title.clone(), d.episode.clone(), d.at, size, format!("rec:{}", d.job));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const ACCOUNT: &str = "https://account.example.invalid";
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-rec-routes-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn who(name: &str) -> Who {
+        Who { device: "device-1".into(), name: name.into(), profile: "main".into() }
+    }
+
+    fn core_at(dir: &Path, signed: bool, shared: Vec<Value>, playlists: Option<Value>) -> Arc<Core> {
+        if signed {
+            let saved = json!({
+                "access_secret": "test-secret",
+                "server": ACCOUNT,
+                "token": "jt1.test.token",
+                "device_id": "device-1",
+                "email": "tv@example.invalid",
+                "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+                "record_rev": 0,
+                "tag": "tagtag12"
+            });
+            std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+            let mut synced = json!({ "profiles": true, "reminders": true, "shared": shared });
+            if let Some(pl) = playlists {
+                synced["pl"] = pl;
+            }
+            std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
+        }
+        let link = if signed {
+            crate::link::Link::load(dir.join("state.json"), ACCOUNT, 7000, "full", vec![])
+        } else {
+            crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![])
+        };
+        let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache/guides"));
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        Arc::new(crate::Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images,
+            meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
+            library: Some(Arc::new(crate::library::Library::new(dir.join("library")))),
+            media: Some(Arc::new(crate::media::Media::new(dir.join("media")))),
+            api: crate::api::Api::new(dir.join("cache/api")),
+        })
+    }
+
+    fn call(core: &Arc<Core>, parts: &[&str], q: &Query, body: Option<&str>) -> (u16, Value) {
+        answer(core, parts, q, body.map(|b| b.as_bytes()))
+    }
+
+    fn job(id: &str, title: &str, at: i64, end: i64, source: &str, stream: &str) -> Value {
+        serde_json::to_value(Job {
+            id: id.into(), rule: "r1".into(), title: title.into(), source: source.into(), stream: stream.into(),
+            channel: "Channel".into(), at, end, from: at - EARLY, until: end + LATE, ..Default::default()
+        }).unwrap()
+    }
+
+    #[test]
+    fn the_snapshot_lists_fleet_jobs_done_and_devices_without_addresses_logins_or_paths() {
+        let dir = temp("snapshot");
+        let now = crate::link::now_ms();
+        let t0 = now + 3_600_000;
+        let secret_stream = "http://user:pass@provider.example/live/token-secret";
+        let rule = serde_json::to_value(Rule { id: "r1".into(), kind: Kind::Series, key: "Show".into(), title: "Show".into(), source: "p1".into(), stream: secret_stream.into(), channel: "Channel".into(), by: who("Sam"), ..Default::default() }).unwrap();
+        let done = serde_json::to_value(Finished {
+            job: "d1".into(), title: "Earlier".into(), at: now - 2 * 3_600_000, end: now - 3_600_000, device: "device-1".into(),
+            state: crate::recordings::State::Whole, by: who("Sam"), bytes: 188,
+            parts: vec![Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, file: "Show.ts".into(), bytes: 188, started: now - 2 * 3_600_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
+            ..Default::default()
+        }).unwrap();
+        let shared = vec![
+            json!(["rec", "fleet", { "main": "device-1", "order": ["device-1"], "lowBytes": 1234567890 }]),
+            json!(["rec", "rule|r1", rule]),
+            json!(["rec", "job|j1", job("j1", "Show", t0, t0 + 3_600_000, "p1", secret_stream)]),
+            json!(["rec", "done|d1", done]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        assert_eq!(v["fleet"]["main"].as_str(), Some("device-1"));
+        assert_eq!(v["fleet"]["lowBytes"].as_u64(), Some(1_234_567_890));
+        assert!(v["upcoming"].as_array().is_some_and(|a| a.iter().any(|j| j["id"] == "j1")));
+        assert!(v["done"].as_array().is_some_and(|a| a.iter().any(|d| d["id"] == "d1")));
+        assert!(v["devices"].as_array().is_some_and(|a| a.iter().any(|d| d["id"] == "device-1")));
+        assert_eq!(v["server"].as_bool(), Some(true));
+        let text = v.to_string();
+        for bad in [secret_stream, "provider.example", "user:pass", "token-secret", "Show.ts", dir.to_str().unwrap()] {
+            assert!(!text.contains(bad), "{bad} leaked in {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_post_rejects_a_spoofed_actor_and_returns_the_rule_and_planned_jobs_without_urls() {
+        let dir = temp("rule");
+        let core = core_at(&dir, false, vec![], None);
+        let now = crate::link::now_ms();
+        let t0 = now + 3_600_000;
+        let body = json!({ "kind": "programme", "key": "", "source": "p1", "stream": "http://user:pass@provider.example/live?token=secret", "channel": "Channel", "at": t0, "end": t0 + 3_600_000, "title": "Film" });
+        let mut spoof = body.clone();
+        spoof["by"] = json!({ "device": "evil", "name": "Mallory", "profile": "x" });
+        let (code, v) = call(&core, &["rule"], &Query::new(), Some(&spoof.to_string()));
+        assert_eq!(code, 400);
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("connection")));
+        let mut bad_pad = body.clone();
+        bad_pad["pad"] = json!({ "early_ms": 1 });
+        assert_eq!(call(&core, &["rule"], &Query::new(), Some(&bad_pad.to_string())).0, 400);
+        let (code, v) = call(&core, &["rule"], &Query::new(), Some(&body.to_string()));
+        assert_eq!(code, 200);
+        assert_eq!(v["rule"]["title"].as_str(), Some("Film"));
+        assert_eq!(v["rule"]["kind"].as_str(), Some("programme"));
+        assert_eq!(v["rule"]["by"]["device"].as_str(), Some("here"));
+        assert_eq!(v["rule"]["by"]["name"].as_str(), Some(core.link.name().as_str()));
+        let jobs = v["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0]["id"].as_str().unwrap().starts_with("once|"));
+        assert_eq!(jobs[0]["from"].as_i64(), Some(t0 - EARLY));
+        assert_eq!(jobs[0]["until"].as_i64(), Some(t0 + 3_600_000 + LATE));
+        let text = v.to_string();
+        for bad in ["provider.example", "user:pass", "token=secret", "Mallory"] {
+            assert!(!text.contains(bad), "{bad} leaked in {text}");
+        }
+        assert!(v["rule"].get("stream").is_none() && jobs[0].get("stream").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_records_gives_empty_lists_and_an_empty_plan_and_writes_nothing() {
+        let dir = temp("empty");
+        let core = core_at(&dir, false, vec![], None);
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        assert_eq!(code, 200);
+        for k in ["upcoming", "now", "done"] {
+            assert_eq!(v[k].as_array().map(Vec::len), Some(0), "{k}");
+        }
+        assert_eq!(v["fleet"]["lowBytes"].as_u64(), Some(2_000_000_000));
+        assert_eq!(v["devices"].as_array().map(Vec::len), Some(1));
+        let mut q = Query::new();
+        q.insert("own".into(), "1".into());
+        let (code, plan) = call(&core, &["plan"], &q, None);
+        assert_eq!(code, 200);
+        assert_eq!(plan["profile"].as_str(), Some("main"));
+        assert_eq!(plan["jobs"].as_array().map(Vec::len), Some(0));
+        let written: Vec<String> = core.link.synced(|s| s.shared.keys().filter(|(c, _)| c == "rec").map(|(_, k)| k.clone()).collect());
+        assert!(written.is_empty(), "a read started or wrote recording records: {written:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_provider_login_view_joins_limits_and_due_jobs_without_addresses_or_logins() {
+        let dir = temp("logins");
+        let now = crate::link::now_ms();
+        let t0 = now + 3_600_000;
+        let playlists = json!({
+            "p1": { "kind": "XTREAM", "url": "http://user:pass@provider.example:8080", "username": "bob", "password": "secret-pw", "name": "Home TV", "enabled": true }
+        });
+        let shared = vec![json!(["rec", "job|j1", job("j1", "Show", t0, t0 + 3_600_000, "p1", "http://provider.example/stream-secret")])];
+        let core = core_at(&dir, true, shared, Some(playlists));
+        let (code, v) = call(&core, &["logins"], &Query::new(), None);
+        assert_eq!(code, 200);
+        let rows = v["logins"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"].as_str(), Some("Home TV"));
+        assert_eq!(rows[0]["allowed"].as_u64(), Some(1));
+        assert_eq!(rows[0]["counted"], Value::Null);
+        assert_eq!(rows[0]["fresh"].as_bool(), Some(false));
+        let due = rows[0]["due"].as_array().unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0]["job"].as_str(), Some("j1"));
+        assert_eq!(due[0]["device"].as_str(), Some("device-1"));
+        let text = v.to_string();
+        for bad in ["provider.example", "user:pass", "bob", "secret-pw", "stream-secret"] {
+            assert!(!text.contains(bad), "{bad} leaked in {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_with_a_higher_epoch_is_kept_a_stale_one_is_refused_and_a_tie_uses_the_fleet_order() {
+        let dir = temp("lease-old");
+        let now = crate::link::now_ms();
+        let shared = vec![
+            json!(["rec", "fleet", { "main": "main", "order": ["main", "phone"], "lowBytes": 2_000_000_000u64 }]),
+            json!(["rec", "lease|j1", { "job": "j1", "holder": "main", "epoch": 2, "until": now + 3_600_000 }]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        let stale = json!({ "job": "j1", "holder": "phone", "epoch": 1, "until": null });
+        let (code, v) = call(&core, &["lease"], &Query::new(), Some(&stale.to_string()));
+        assert_eq!(code, 200);
+        assert_eq!(v["accepted"].as_bool(), Some(false));
+        assert_eq!(v["lease"]["holder"].as_str(), Some("main"));
+        let tie = json!({ "job": "j1", "holder": "phone", "epoch": 2, "until": null });
+        let (_, v) = call(&core, &["lease"], &Query::new(), Some(&tie.to_string()));
+        assert_eq!(v["accepted"].as_bool(), Some(false));
+        assert!(!v.to_string().contains("provider.example"));
+        let dir2 = temp("lease-new");
+        let core2 = core_at(&dir2, false, vec![], None);
+        let fresh = json!({ "job": "j2", "holder": "phone", "epoch": 1, "until": null, "by": { "device": "x", "name": "Mallory", "profile": "p" } });
+        let (code, v) = call(&core2, &["lease"], &Query::new(), Some(&fresh.to_string()));
+        assert_eq!(code, 200);
+        assert_eq!(v["accepted"].as_bool(), Some(true));
+        assert_eq!(v["lease"]["holder"].as_str(), Some("phone"));
+        assert_eq!(v["lease"]["epoch"].as_u64(), Some(1));
+        assert!(!v.to_string().contains("Mallory"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn stopping_any_job_uses_the_connection_profile_never_a_body_actor() {
+        let dir = temp("stop");
+        let now = crate::link::now_ms();
+        let t0 = now + 3_600_000;
+        let shared = vec![
+            json!(["pr", "p2", { "name": "Ann" }]),
+            json!(["rec", "rule|r1", serde_json::to_value(Rule { id: "r1".into(), kind: Kind::Once, title: "Show".into(), source: "p1".into(), stream: "s1".into(), at: t0, end: t0 + 3_600_000, by: who("Sam"), ..Default::default() }).unwrap()]),
+            json!(["rec", "job|j1", job("j1", "Show", t0, t0 + 3_600_000, "p1", "s1")]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        core.link.set_profile("p2");
+        let spoof = json!({ "by": { "device": "evil", "name": "Mallory", "profile": "x" } });
+        let (code, v) = call(&core, &["j1", "stop"], &Query::new(), Some(&spoof.to_string()));
+        assert_eq!(code, 400);
+        assert!(!v.to_string().contains("Mallory"));
+        let (code, v) = call(&core, &["j1", "stop"], &Query::new(), None);
+        assert_eq!(code, 200);
+        assert_eq!(v["accepted"].as_bool(), Some(true));
+        assert_eq!(v["action"].as_str(), Some("stop"));
+        assert_eq!(v["by"]["device"].as_str(), Some("device-1"));
+        assert_eq!(v["by"]["profile"].as_str(), Some("p2"));
+        assert_eq!(v["by"]["name"].as_str(), Some(core.link.name().as_str()));
+        let (code, v) = call(&core, &["missing", "stop"], &Query::new(), None);
+        assert_eq!(code, 404);
+        assert!(v["error"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ask_file(core: &Arc<Core>, id: &str, range: Option<&str>) -> (String, Vec<u8>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let id2 = id.to_string();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let range = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
+            write!(c, "GET /api/recordings/file/{id2} HTTP/1.1\r\nHost: x\r\n{range}Connection: close\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            c.read_to_end(&mut all).unwrap();
+            all
+        });
+        let request = server.recv().unwrap();
+        file(core, request, id, &Query::new());
+        let all = client.join().unwrap();
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (String::from_utf8(all[..at].to_vec()).unwrap(), all[at + 4..].to_vec())
+    }
+
+    fn done_record(id: &str, file: &str, bytes: u64, at: i64) -> Value {
+        serde_json::to_value(Finished {
+            job: id.into(), title: "Show".into(), at, end: at + 3_600_000, device: "device-1".into(),
+            state: crate::recordings::State::Whole, by: who("Sam"), bytes,
+            parts: vec![Part { job: id.into(), index: 1, device: "device-1".into(), epoch: 1, file: file.into(), bytes, started: at, ended: at + 3_600_000, state: crate::recordings::run::PartState::Whole, why: None }],
+            ..Default::default()
+        }).unwrap()
+    }
+
+    #[test]
+    fn a_finished_recording_plays_with_byte_ranges_and_no_path_is_echoed() {
+        let dir = temp("range");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let bytes: Vec<u8> = (0..100u8).collect();
+        std::fs::write(folder.join("Show.ts"), &bytes).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 100, now - 3_600_000)])], None);
+        let (head, body) = ask_file(&core, "d1", Some("bytes=10-19"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Range: bytes 10-19/100"), "{head}");
+        assert_eq!(body, bytes[10..20].to_vec());
+        assert!(!head.contains(dir.to_str().unwrap()) && !head.contains("Show.ts"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_being_written_streams_past_its_first_end_and_waits_for_more() {
+        let dir = temp("grow");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("grow.ts");
+        std::fs::write(&path, vec![0x47u8; 188 * 2]).unwrap();
+        let job_id = format!("grow-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let ap = active_path();
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let old = std::fs::read_to_string(&ap).unwrap_or_default();
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "grow", "started": crate::link::now_ms() });
+        std::fs::write(&ap, serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
+        let core = core_at(&dir, false, vec![], None);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let path2 = path.clone();
+        let job2 = job_id.clone();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            write!(c, "GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut told_head = false;
+            let mut told_more = false;
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        all.extend_from_slice(&buf[..n]);
+                        if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                            told_head = true;
+                            let _ = tx.send(1);
+                        }
+                        if told_head && !told_more {
+                            let mut extra = vec![0x47u8; 188];
+                            for b in extra.iter_mut().skip(1) { *b = 0xAB; }
+                            if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
+                                told_more = true;
+                                let _ = tx.send(2);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if all.is_empty() { continue; }
+                        if told_head && !told_more {
+                            let mut extra = vec![0x47u8; 188];
+                            for b in extra.iter_mut().skip(1) { *b = 0xAB; }
+                            if all.windows(extra.len()).any(|w| w == extra.as_slice()) {
+                                told_more = true;
+                                let _ = tx.send(2);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            all
+        });
+        let request = server.recv().unwrap();
+        file(&core, request, &job_id, &Query::new());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(1), "headers did not arrive");
+        let mut extra = vec![0x47u8; 188];
+        for b in extra.iter_mut().skip(1) { *b = 0xAB; }
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path2).unwrap();
+            f.write_all(&extra).unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(2), "the grown bytes did not stream");
+        if old.is_empty() {
+            let _ = std::fs::remove_file(&ap);
+        } else {
+            let _ = std::fs::write(&ap, old);
+        }
+        let all = client.join().unwrap();
+        let head_end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&all[..head_end]);
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(all.windows(extra.len()).any(|w| w == extra.as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_recording_is_an_own_file_in_the_media_library_and_remove_deletes_only_that_file() {
+        let dir = temp("own");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 376]).unwrap();
+        let shared = vec![
+            json!(["rec", "job|d1", job("d1", "Show", now - 7_200_000, now - 3_600_000, "p1", "s1")]),
+            json!(["rec", "done|d1", done_record("d1", "Show.ts", 376, now - 7_200_000)]),
+        ];
+        let core = core_at(&dir, true, shared, None);
+        core.keep_downloads();
+        let list = core.media.as_ref().unwrap().list();
+        let found = list["files"].as_array().is_some_and(|fs| fs.iter().any(|f| f["filename"] == "Show.ts"));
+        assert!(found, "recording not in the library: {list}");
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["removed"].as_u64(), Some(1));
+        assert!(v["done"].is_null());
+        assert!(!file.exists(), "the file was kept");
+        let text = v.to_string();
+        assert!(!text.contains("Show.ts") && !text.contains(dir.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

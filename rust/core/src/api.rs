@@ -1318,6 +1318,7 @@ impl Api {
                 return Some((200, crate::reminders::answer(&core.link, &v, now_ms())));
             }
             ["downloads", rest @ ..] => return Some(downloads::answer(core, rest, query, body)),
+            ["recordings", rest @ ..] => return Some(crate::recordings_routes::answer(core, rest, query, body)),
             // For the media server to fetch, which has the lists for it too.
             [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
