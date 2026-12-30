@@ -454,9 +454,6 @@ impl Search {
             .get("name")
             .map(|n| n.chars().take(80).collect())
             .unwrap_or_else(|| "video".into());
-        if self.engine.is_none() {
-            self.link_hash(link);
-        }
         let key = format!("file|{link}|{season}|{episode}");
         let index = match self.cache.get(&key) {
             Some(Cached::File(i)) => i,
@@ -685,6 +682,9 @@ mod torrent_stats_tests {
         let hash: String = Sha1::digest(&info).iter().map(|b| format!("{b:02x}")).collect();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fetched = std::sync::Arc::new(AtomicUsize::new(0));
+        let gets = fetched.clone();
         let (h, bytes) = (hash.clone(), torrent);
         std::thread::spawn(move || {
             for mut r in server.incoming_requests() {
@@ -693,6 +693,7 @@ mod torrent_stats_tests {
                 let mut body = String::new();
                 let _ = r.as_reader().read_to_string(&mut body);
                 let answer = if url == "/film.torrent" {
+                    gets.fetch_add(1, Ordering::Relaxed);
                     let _ = r.respond(tiny_http::Response::from_data(bytes.clone()));
                     continue;
                 } else if url.contains("/stream/stat") {
@@ -717,9 +718,14 @@ mod torrent_stats_tests {
         let q = HashMap::from([("link".to_string(), link.clone()), ("name".to_string(), "Film.2020.1080p.mkv".to_string())]);
         let to = search.play(&q, "127.0.0.1").expect("TorrServer opens the .torrent");
         assert!(to.contains("/stream/"), "{to}");
+        assert_eq!(fetched.load(Ordering::Relaxed), 0, "playing does not fetch the .torrent before Stream info asks");
         let v = search.torrent_stats(&link, 0, 0, "shortkey12");
         assert_eq!((v["found"].as_bool(), v["source"].as_str()), (Some(true), Some("torrserver")), "a short key hash finds the real hash in the .torrent: {v}");
         assert_eq!((v["name"].as_str(), v["have"].as_u64(), v["size"].as_u64()), (Some("Film.2020.1080p.mkv"), Some(3_000_000_000), Some(4_000_000_000)));
+        assert_eq!(fetched.load(Ordering::Relaxed), 1, "Stream info fetched the .torrent once for its real hash");
+        let again = search.torrent_stats(&link, 0, 0, "shortkey12");
+        assert_eq!(again["found"].as_bool(), Some(true));
+        assert_eq!(fetched.load(Ordering::Relaxed), 1, "the real hash is remembered between asks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
