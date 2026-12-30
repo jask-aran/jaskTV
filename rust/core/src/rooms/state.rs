@@ -1577,11 +1577,11 @@ mod tests {
         r.host_plays(media("A film"), true, 0, 0);
         for i in 0..ACT_BURST {
             let has = if i % 2 == 0 { Has::Own } else { Has::OtherVersion };
-            assert!(matches!(r.take("a", Up::Has(has), 1_000), [(To::All, Down::View(_))]), "message {i} is allowed");
+            assert!(matches!(r.take("a", Up::Has(has), 1_000)[..], [(To::All, Down::View(_))]), "message {i} is allowed");
         }
         assert_eq!(r.take("a", Up::Has(Has::Own), 1_000), [(To::One("a".into()), Down::No { why: No::Bad })], "the burst is full");
         assert_eq!(r.take("a", Up::React { what: "heart".into() }, 1_000), [(To::One("a".into()), Down::No { why: No::Bad })], "reactions share the burst");
-        assert!(matches!(r.take("a", Up::Ping { n: 1 }, 1_000), [(To::One(_), Down::Pong { .. })]), "pings still keep the clock");
-        assert!(matches!(r.take("a", Up::Has(Has::Own), 1_000 + ACT_WINDOW_MS), [(To::All, Down::View(_))]), "the window frees the burst");
+        assert!(matches!(r.take("a", Up::Ping { n: 1 }, 1_000)[..], [(To::One(_), Down::Pong { .. })]), "pings still keep the clock");
+        assert!(matches!(r.take("a", Up::Has(Has::Own), 1_000 + ACT_WINDOW_MS)[..], [(To::All, Down::View(_))]), "the window frees the burst");
     }
 }

@@ -3100,14 +3100,14 @@ mod tests {
     fn a_silent_host_triggers_the_heartbeat_deadline_with_bounded_pings() {
         use std::sync::atomic::AtomicUsize;
         let fake = Net::start(RelayMode::Disabled, false).unwrap();
-        let addr = fake.net.addr();
+        let addr = fake.end.addr();
         let pings = Arc::new(AtomicUsize::new(0));
         let count = pings.clone();
         let fake_end = fake.end.clone();
         fake.handle.spawn(async move {
             if let Some(incoming) = fake_end.accept().await {
                 if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(2), async { incoming.await }).await {
-                    if let Ok(Ok((mut send, mut recv))) = conn.accept_bi().await {
+                    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         let _ = read_frame(&mut recv, HELLO_MOST).await;
                         let yes = frame_bytes(&Ack { ok: true, seat: "g-silent".into(), resume: "r-silent".into() });
                         let _ = write_frame(&mut send, &yes).await;
