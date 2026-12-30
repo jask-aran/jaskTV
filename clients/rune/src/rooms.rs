@@ -868,6 +868,10 @@ pub(crate) fn follow_host(s: &mut State, snap: &Snapshot, now: f64) -> bool {
             changed = true;
         }
     }
+    if changed {
+        // Anchor at the state just applied so this guest command isn't echoed back; a later host change still reports.
+        ui(|u| u.anchor = Some(Anchor { seq: p.seq, at_ms: target, playing: want_playing, at: now }));
+    }
     changed
 }
 
@@ -942,8 +946,6 @@ fn report_host(s: &mut State, now: f64, snap: &Snapshot) {
     let old = &v.playback;
     let new_title = old.media.as_ref() != Some(&media);
     let toggled = old.media.is_some() && old.playing != playing;
-    let foreign = !old.by.is_empty() && old.by != snap.you;
-    if foreign && !new_title { return; }
     let anchor = ui(|u| u.anchor);
     let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
     let jumped = old.media.is_some() && media.kind != "live" && (at - expected).abs() > JUMP_MS;
@@ -1401,6 +1403,44 @@ mod tests {
         assert!(poll(&mut s, 1.0, &mut tx));
         assert_eq!(s.play.as_ref().unwrap().offset, 600.0, "the guest's seek moves the host's own player");
         assert!(sent_log().is_empty(), "and is not sent back as the host's jump");
+    }
+
+    #[test]
+    fn the_host_still_reports_its_own_change_after_following_a_guest() {
+        let mut s = state();
+        let item = crate::Playing { media_key: "live|game|1".into(), title: "Final".into(), ..Default::default() };
+        s.play(item, vec![]);
+        #[cfg(engine)]
+        {
+            s.play.as_mut().unwrap().video = Some(Box::new(FakeVideo {
+                surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true),
+            }));
+        }
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let want = !s.play.as_ref().unwrap().playing();
+        let mut snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
+            view: Some(view_of(media.clone())), ..Default::default()
+        };
+        if let Some(v) = &mut snap.view {
+            v.playback = Playback { media: Some(media.clone()), playing: want, at_ms: 10_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() };
+        }
+        s.clock = 1.0;
+        adopt(&mut s, snap.clone());
+        ui(|u| u.next_poll = 100.0);
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, 1.0, &mut tx), "the host follows the guest's pause");
+        assert!(sent_log().is_empty(), "the guest's command is not echoed back");
+        // The host now presses pause/play in their own player; the guest's sequence is still what the room shows.
+        s.play.as_mut().unwrap().toggle();
+        clear_sent();
+        poll(&mut s, 1.1, &mut tx);
+        let log = sent_log();
+        assert!(
+            log.iter().any(|(path, body)| path == "/api/room/play" && body.contains(&format!("\"playing\":{}", !want))),
+            "the host's own change is reported: {log:?}"
+        );
+        let _ = snap;
     }
 
     #[test]
