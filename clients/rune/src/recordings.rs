@@ -279,6 +279,15 @@ pub(crate) struct Ask {
     pub to: Option<String>,
 }
 
+/// The failure notes these state callbacks write, so a later good answer can clear only its own.
+const LOAD_FAILED: &str = "Couldn’t read recordings";
+const LOGINS_FAILED: &str = "Couldn’t read streams and logins";
+
+/// One clash round answered here: the round's deadline (`at`) and whether the answer committed to recording, which
+/// hides the job's card for good rather than until the next round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Answered { at: i64, commits: bool }
+
 /// All the state the screens read. Core's answers replace the lists; `made_up` keeps a photo sample off the network.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Recordings {
@@ -311,18 +320,24 @@ pub(crate) struct Recordings {
     tick: i64,
     /// The clash job whose card was given the remote's focus, so it is focused once, not every redraw.
     focus_clash: Option<String>,
+    /// Clash rounds answered here, by job; core's clash_json keeps sending them after an answer.
+    answered: BTreeMap<String, Answered>,
     snapshot_req: u64,
     logins_req: u64,
+    /// A logins ask is in flight; the first answer changes the loading line.
+    logins_asking: bool,
 }
 
 impl Recordings {
     /// Takes core's snapshot, keeping the tab, the open row and local notes. An unchanged answer still counts as a
-    /// fresh ask, so the poll's pace follows what core last said rather than asking in a loop.
-    pub(crate) fn came(&mut self, snap: Snapshot, now: f64) {
+    /// fresh ask, so the poll's pace follows what core last said rather than asking in a loop. True when something the
+    /// screens draw changed, so a reply with nothing new can use `live_only` instead of rebuilding the view.
+    pub(crate) fn came(&mut self, snap: Snapshot, now: f64) -> bool {
         self.asked_at = Some(now);
-        self.failed = false;
+        let mut changed = std::mem::replace(&mut self.failed, false);
+        if self.note.as_deref().is_some_and(|n| n.starts_with(LOAD_FAILED)) { self.note = None; changed = true; }
         if self.fleet == snap.fleet && self.upcoming == snap.upcoming && self.now == snap.now
-            && self.done == snap.done && self.devices == snap.devices && self.server == snap.server { return; }
+            && self.done == snap.done && self.devices == snap.devices && self.server == snap.server { return changed; }
         self.fleet = snap.fleet;
         self.upcoming = snap.upcoming;
         self.now = snap.now;
@@ -333,11 +348,43 @@ impl Recordings {
         for j in &self.upcoming {
             if j.kind == "series" && !j.title.is_empty() { self.rules.insert(format!("series|{}", j.title)); }
         }
+        self.prune_answered();
+        true
     }
 
-    /// The job due nearest with a clash, if any is due now.
+    /// Takes core's logins answer with the same rules as [`Self::came`]: true when the screen's data changed.
+    pub(crate) fn logins_came(&mut self, rows: Vec<LoginRow>, now: f64) -> bool {
+        let mut changed = self.logins_at.is_none();
+        changed |= std::mem::replace(&mut self.logins_failed, false);
+        self.logins_at = Some(now);
+        if self.note.as_deref().is_some_and(|n| n.starts_with(LOGINS_FAILED)) { self.note = None; changed = true; }
+        if self.logins != rows { self.logins = rows; changed = true; }
+        changed
+    }
+
+    /// Hides the answered clash: `keep` hides this round (the next one asks again), a committed answer hides the job's
+    /// card while it exists, because core's `clash_json` keeps sending it after both.
+    pub(crate) fn answer_clash(&mut self, job: &str, action: &str) {
+        if !matches!(action, "keep" | "record" | "stop" | "cancel") { return; }
+        let Some(at) = self.now.iter().find(|r| r.job == job).and_then(|r| r.clash.as_ref()).map(|c| c.at) else { return };
+        let commits = matches!(action, "record" | "stop" | "cancel");
+        self.answered.insert(job.to_string(), Answered { at, commits });
+        if let Some(r) = self.now.iter_mut().find(|r| r.job == job) { r.clash = None; }
+    }
+
+    /// Forgets answered rounds of jobs that are gone, and of `keep` answers whose next round has come.
+    fn prune_answered(&mut self) {
+        let (upcoming, now) = (&self.upcoming, &self.now);
+        self.answered.retain(|job, a| {
+            let live = upcoming.iter().any(|j| j.id == job.as_str()) || now.iter().any(|r| r.job == job.as_str());
+            let current = now.iter().any(|r| r.job == job.as_str() && r.clash.as_ref().is_some_and(|c| c.at == a.at));
+            live && (a.commits || current)
+        });
+    }
+
+    /// The job due nearest with a clash, if any is due now and has not been answered.
     pub(crate) fn clash(&self) -> Option<ClashOut<'_>> {
-        let run = self.now.iter().filter(|r| r.clash.is_some() && !r.job.is_empty()).min_by(|a, b| {
+        let run = self.now.iter().filter(|r| r.clash.as_ref().is_some_and(|c| !self.answered.get(&r.job).is_some_and(|a| a.commits || a.at == c.at)) && !r.job.is_empty()).min_by(|a, b| {
             (a.clash.as_ref().map_or(i64::MAX, |c| c.at), &a.job).cmp(&(b.clash.as_ref().map_or(i64::MAX, |c| c.at), &b.job))
         })?;
         let c = run.clash.as_ref()?;
@@ -409,9 +456,11 @@ pub(crate) fn warning(verb: &str, watchers: &[Who], devices: &[String]) -> Strin
 /// Whether recording screens and their routes exist here: the website's preview has no core to record or send.
 pub(crate) fn enabled() -> bool { !crate::ui::settings::preview() }
 
-/// On this screen, or while a stream is playing so a clash over any page can be shown.
+/// Where the lists are drawn or a clash could take a viewer's stream: the Library, anywhere in Settings (its list's
+/// line says what is scheduled), while a clash is held over any page, and while a stream is playing so a clash over
+/// any page can be shown. Nothing is asked for on an untouched Home.
 pub(crate) fn recordings_wanted(s: &State) -> bool {
-    enabled() && (s.dest == Dest::Library || s.dest == Dest::Settings && s.settings_page == Some(crate::ui::settings::Page::Recordings) || s.play.is_some())
+    enabled() && (s.dest == Dest::Library || s.dest == Dest::Settings || s.play.is_some() || s.rec.clash().is_some())
 }
 
 impl State {
@@ -423,11 +472,17 @@ impl State {
         self.rec.asked_at = Some(self.clock);
         net::get::<Snapshot>(&self.handle, "/api/recordings", move |s, r, tx| {
             if s.rec.snapshot_req != ask || s.rec.made_up { return; }
-            match r {
-                Ok(snap) => { s.rec.came(snap, s.clock); s.rec.failed = false; }
-                Err(e) => { s.rec.failed = true; s.rec.note = Some(format!("Couldn’t read recordings ({e})")); }
-            }
-            tx.live_only();
+            let changed = match r {
+                Ok(snap) => s.rec.came(snap, s.clock),
+                Err(e) => {
+                    let note = format!("{LOAD_FAILED} ({e})");
+                    let changed = !s.rec.failed || s.rec.note.as_deref() != Some(note.as_str());
+                    s.rec.failed = true;
+                    s.rec.note = Some(note);
+                    changed
+                }
+            };
+            if !changed { tx.live_only(); }
         });
     }
 
@@ -436,14 +491,22 @@ impl State {
         if self.rec.made_up || !enabled() { return; }
         self.rec.logins_req += 1;
         let ask = self.rec.logins_req;
-        self.rec.logins_at = Some(self.clock);
+        self.rec.logins_asking = true;
         net::get::<Logins>(&self.handle, "/api/recordings/logins", move |s, r, tx| {
             if s.rec.logins_req != ask || s.rec.made_up { return; }
-            match r {
-                Ok(v) => { s.rec.logins = v.logins; s.rec.logins_failed = false; }
-                Err(e) => { s.rec.logins_failed = true; s.rec.note = Some(format!("Couldn’t read streams and logins ({e})")); }
-            }
-            tx.live_only();
+            s.rec.logins_asking = false;
+            let changed = match r {
+                Ok(v) => s.rec.logins_came(v.logins, s.clock),
+                Err(e) => {
+                    let note = format!("{LOGINS_FAILED} ({e})");
+                    let changed = s.rec.logins_at.is_none() || !s.rec.logins_failed || s.rec.note.as_deref() != Some(note.as_str());
+                    s.rec.logins_at = Some(s.clock);
+                    s.rec.logins_failed = true;
+                    s.rec.note = Some(note);
+                    changed
+                }
+            };
+            if !changed { tx.live_only(); }
         });
     }
 
@@ -472,7 +535,7 @@ impl State {
                 else if self.play.is_some() { 5.0 } else { 20.0 };
             if self.rec.asked_at.is_none_or(|at| now - at >= every) { self.load_recordings(); }
         }
-        if wanted && self.dest == Dest::Settings && self.settings_page == Some(crate::ui::settings::Page::Recordings) {
+        if wanted && !self.rec.logins_asking && self.dest == Dest::Settings && self.settings_page == Some(crate::ui::settings::Page::Recordings) {
             let every = if self.rec.logins_failed || self.rec.logins_at.is_none() { 2.0 } else { 20.0 };
             if self.rec.logins_at.is_none_or(|at| now - at >= every) { self.load_logins(); }
         }
@@ -488,19 +551,38 @@ impl State {
             return;
         }
         let body = what.body().to_string();
+        let label = what.label();
         net::post_then(&self.handle, "/api/recordings/rule", body, move |s, r, tx| {
-            match r {
-                Ok(v) if v.get("error").is_none() => {
-                    s.rec.rules.insert(mark.clone());
-                    let jobs = v["jobs"].as_array().map_or(0, |a| a.len());
-                    s.rec.note = Some(match jobs { 0 => "Nothing in the guide matches that yet".into(), 1 => what.label().replace("Record", "Recording").to_string(), n => format!("{n} recordings set") });
-                    s.load_recordings();
-                }
-                Ok(v) => s.rec.note = Some(v["error"].as_str().unwrap_or("Couldn’t set the recording").to_string()),
-                Err(e) => s.rec.note = Some(format!("Couldn’t set the recording ({e})")),
-            }
-            tx.live_only();
+            if !s.record_rule_came(&mark, label, r) { tx.live_only(); }
         });
+    }
+
+    /// Applies core's answer to a new rule: marks the button, writes its note and fetches the new jobs. True when
+    /// something drawn changed.
+    pub(crate) fn record_rule_came(&mut self, mark: &str, label: &'static str, r: Result<Value, String>) -> bool {
+        match r {
+            Ok(v) if v.get("error").is_none() => {
+                let fresh = self.rec.rules.insert(mark.to_string());
+                let jobs = v["jobs"].as_array().map_or(0, |a| a.len());
+                let note = match jobs { 0 => "Nothing in the guide matches that yet".to_string(), 1 => label.replace("Record", "Recording"), n => format!("{n} recordings set") };
+                let changed = fresh || self.rec.note.as_deref() != Some(note.as_str());
+                self.rec.note = Some(note);
+                self.load_recordings();
+                changed
+            }
+            Ok(v) => {
+                let note = v["error"].as_str().unwrap_or("Couldn’t set the recording").to_string();
+                let changed = self.rec.note.as_deref() != Some(note.as_str());
+                self.rec.note = Some(note);
+                changed
+            }
+            Err(e) => {
+                let note = format!("Couldn’t set the recording ({e})");
+                let changed = self.rec.note.as_deref() != Some(note.as_str());
+                self.rec.note = Some(note);
+                changed
+            }
+        }
     }
 
     /// Sends one recording action (`stop`, `keep`, `record`, `cancel`, `send`, `remove`, `replay`) for a job. The
@@ -524,25 +606,45 @@ impl State {
         if let Some(t) = to { body["to"] = json!(t); }
         let now = crate::net::wall_ms();
         net::post_then(&self.handle, &path, body.to_string(), move |s, r, tx| {
-            match r {
-                Ok(v) if v.get("error").is_none() => {
-                    s.rec.ask = None;
-                    if let Some(w) = v.get("by").and_then(|b| serde_json::from_value::<Who>(b.clone()).ok()) {
-                        let profile = s.profiles.iter().find(|p| p.id == w.profile).map(|p| p.name.clone());
-                        let verb = match act.as_str() { "keep" | "stop" | "cancel" => "Stopped", "remove" => "Removed", "send" => "Sent", "replay" => "Replay queued", _ => "Kept recording" };
-                        if !matches!(act.as_str(), "record" | "send") { s.rec.last.insert(id.clone(), stopped_line(verb, &w, profile.as_deref(), now)); }
-                    }
-                    let queued = v["removed"].as_u64().unwrap_or(0);
-                    s.rec.note = Some(match act.as_str() { "send" => "Sent to another device".into(), "remove" if queued > 0 => "Recording removed".into(), _ => String::new() });
-                    if s.rec.note.as_deref() == Some("") { s.rec.note = None; }
-                    s.load_recordings();
-                    if act == "remove" { s.load_downloads(); }
-                }
-                Ok(v) => s.rec.note = Some(v["error"].as_str().unwrap_or("Couldn’t do that").to_string()),
-                Err(e) => s.rec.note = Some(format!("Couldn’t do that ({e})")),
-            }
-            tx.live_only();
+            if !s.record_act_came(&id, &act, r, now) { tx.live_only(); }
         });
+    }
+
+    /// Applies core's answer to one recording action. True when something drawn changed, so a hidden or unchanged
+    /// answer can use `live_only` instead of rebuilding the view.
+    fn record_act_came(&mut self, id: &str, act: &str, r: Result<Value, String>, now: i64) -> bool {
+        match r {
+            Ok(v) if v.get("error").is_none() => {
+                let mut changed = self.rec.ask.take().is_some();
+                if matches!(act, "keep" | "record" | "stop" | "cancel") { self.rec.answer_clash(id, act); changed = true; }
+                if let Some(w) = v.get("by").and_then(|b| serde_json::from_value::<Who>(b.clone()).ok()) {
+                    let profile = self.profiles.iter().find(|p| p.id == w.profile).map(|p| p.name.clone());
+                    let verb = match act { "keep" | "stop" | "cancel" => "Stopped", "remove" => "Removed", "send" => "Sent", "replay" => "Replay queued", _ => "Kept recording" };
+                    if !matches!(act, "record" | "send") {
+                        let line = stopped_line(verb, &w, profile.as_deref(), now);
+                        if self.rec.last.get(id) != Some(&line) { self.rec.last.insert(id.to_string(), line); changed = true; }
+                    }
+                }
+                let queued = v["removed"].as_u64().unwrap_or(0);
+                let note = match act { "send" => Some("Sent to another device".to_string()), "remove" if queued > 0 => Some("Recording removed".to_string()), _ => None };
+                if self.rec.note != note { self.rec.note = note; changed = true; }
+                self.load_recordings();
+                if act == "remove" { self.load_downloads(); }
+                changed
+            }
+            Ok(v) => {
+                let note = v["error"].as_str().unwrap_or("Couldn’t do that").to_string();
+                let changed = self.rec.note.as_deref() != Some(note.as_str());
+                self.rec.note = Some(note);
+                changed
+            }
+            Err(e) => {
+                let note = format!("Couldn’t do that ({e})");
+                let changed = self.rec.note.as_deref() != Some(note.as_str());
+                self.rec.note = Some(note);
+                changed
+            }
+        }
     }
 
     /// Opens a warning for an action, unless this action goes straight away (`record`, `send`, `replay`).
@@ -580,7 +682,7 @@ pub(crate) fn sample(s: &mut State, which: &str) {
             { "job": "job-now", "state": "recording", "device": "desk", "parts": [{ "index": 1, "device": "desk", "bytes": 640_000_000u64, "state": "going", "started": now - 12 * min, "ended": 0, "why": null }], "bytes": 640_000_000u64, "percent": 35, "clash": null, "why": null },
         ],
         "done": [
-            { "id": "done-1", "job": "done-1", "title": "The Repair Shop", "episode": null, "at": now - 26 * 60 * min, "end": now - 25 * 60 * min, "device": "desk", "state": "whole", "why": null, "bytes": 1_800_000_000u64, "by": who("desk", "Jask’s PC"), "parts": [{ "index": 1, "device": "desk", "bytes": 1_800_000_000u64, "state": "whole", "started": now - 26 * 60 * min, "ended": now - 25 * 60 * min, "why": null }] },
+            { "id": "done-1", "job": "done-1", "title": "The Repair Shop", "episode": null, "at": now - 2 * min, "end": now - min, "device": "desk", "state": "whole", "why": "stopped", "bytes": 1_800_000_000u64, "by": { "device": "phone", "name": "Alice’s phone", "profile": "pr:Alice" }, "parts": [{ "index": 1, "device": "desk", "bytes": 1_800_000_000u64, "state": "whole", "started": now - 2 * min, "ended": now - min, "why": "stopped" }] },
             { "id": "done-2", "job": "done-2", "title": "Grand Designs", "episode": null, "at": now - 3 * 60 * min, "end": now - 2 * 60 * min, "device": "phone", "state": "part", "why": "disk", "bytes": 410_000_000u64, "by": who("phone", "Alice’s phone"), "parts": [{ "index": 1, "device": "phone", "bytes": 410_000_000u64, "state": "part", "started": now - 3 * 60 * min, "ended": now - 2 * 60 * min, "why": "disk" }] },
         ],
         "server": false,
@@ -599,7 +701,6 @@ pub(crate) fn sample(s: &mut State, which: &str) {
     if let Ok(v) = serde_json::from_value::<Logins>(logins) { s.rec.logins = v.logins; }
     s.rec.made_up = true;
     s.rec.rules.insert("series|Blue Planet II".into());
-    s.rec.last.insert("done-1".into(), format!("Stopped by Alice on Alice’s phone, {}", crate::ui::live::when(now - 25 * 60 * min).rsplit_once(", ").map_or("", |(_, t)| t)));
     match which {
         "streams" => { s.dest = Dest::Settings; s.settings_page = Some(crate::ui::settings::Page::Recordings); s.rec.streams_open = true; }
         "clash" => {
@@ -738,6 +839,109 @@ mod tests {
         assert_eq!(series.mark(), "series|Blue Planet II");
         assert_eq!(pad_text(false), "Starts 2 min early · Ends 5 min late");
         assert_eq!(pad_text(true), "Starts 2 min early · Ends 30 min late");
+    }
+
+    #[test]
+    fn a_good_answer_clears_the_failed_note_and_tells_the_screen_only_when_something_changed() {
+        let mut rec = Recordings::default();
+        rec.failed = true;
+        rec.note = Some(format!("{LOAD_FAILED} (offline)"));
+        let snap: Snapshot = serde_json::from_value(snap_json()).unwrap();
+        assert!(rec.came(snap.clone(), 1.0), "a first answer changes the screen");
+        assert!(!rec.failed && rec.note.is_none(), "the failure note goes when an answer arrives");
+        assert!(!rec.came(snap.clone(), 2.0), "the same answer changes nothing to redraw");
+        let mut different = snap;
+        different.server = false;
+        assert!(rec.came(different, 3.0), "a changed list redraws");
+        let mut rec = Recordings::default();
+        rec.logins_failed = true;
+        rec.note = Some(format!("{LOGINS_FAILED} (offline)"));
+        let rows: Logins = serde_json::from_value(logins_json()).unwrap();
+        assert!(rec.logins_came(rows.logins.clone(), 1.0));
+        assert!(!rec.logins_failed && rec.note.is_none());
+        assert!(!rec.logins_came(rows.logins, 2.0));
+    }
+
+    #[test]
+    fn an_answered_clash_is_hidden_even_when_core_sends_it_again_and_the_next_round_asks() {
+        let snap: Snapshot = serde_json::from_value(snap_json()).unwrap();
+        let mut rec = Recordings::default();
+        rec.came(snap.clone(), 1.0);
+        assert_eq!(rec.clash().unwrap().job, "j1");
+        rec.answer_clash("j1", "record");
+        assert!(rec.clash().is_none(), "a committed answer hides the card at once");
+        rec.came(snap.clone(), 2.0);
+        assert!(rec.clash().is_none(), "core keeps sending the clash; it stays hidden");
+        let mut next = snap.clone();
+        next.now[0].clash.as_mut().unwrap().at = 180;
+        rec.came(next, 3.0);
+        assert!(rec.clash().is_none(), "a committed recording is not asked again");
+        let mut rec = Recordings::default();
+        rec.came(snap.clone(), 1.0);
+        rec.answer_clash("j1", "keep");
+        assert!(rec.clash().is_none());
+        rec.came(snap.clone(), 2.0);
+        assert!(rec.clash().is_none());
+        let mut next = snap;
+        next.now[0].clash.as_mut().unwrap().at = 180;
+        rec.came(next, 3.0);
+        assert_eq!(rec.clash().unwrap().at, 180, "the next round asks again");
+    }
+
+    #[test]
+    fn answering_a_clash_through_the_action_reply_hides_the_card_and_redraws() {
+        use rune::{App, AppSpec};
+        let app = App::new(AppSpec::without_init("t", (800.0, 600.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        s.rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        assert_eq!(s.rec.clash().unwrap().job, "j1");
+        let before = snap_json();
+        let ok = serde_json::json!({ "by": before["now"][0]["clash"]["watchers"][0] });
+        assert!(s.record_act_came("j1", "record", Ok(ok), 1_000), "answering redraws and hides the card");
+        assert!(s.rec.clash().is_none());
+        assert!(s.rec.last.is_empty(), "recording is not a stop line");
+        s.rec.came(serde_json::from_value(snap_json()).unwrap(), 2.0);
+        assert!(s.rec.clash().is_none(), "a later snapshot with the same clash stays hidden");
+        let same = serde_json::json!({ "by": { "device": "d", "name": "N", "profile": "main" } });
+        let mut s2 = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s2.rec.made_up = true;
+        s2.rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        assert!(s2.record_act_came("j1", "stop", Ok(same), 2_000));
+        assert!(s2.rec.last.get("j1").is_some_and(|l| l.starts_with("Stopped on N")));
+    }
+
+    #[test]
+    fn a_rule_reply_with_no_matches_or_an_error_puts_up_a_note_to_redraw() {
+        use rune::{App, AppSpec};
+        let app = App::new(AppSpec::without_init("t", (800.0, 600.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        assert!(s.record_rule_came("series|Blue Planet", "Record new episodes", Ok(serde_json::json!({ "jobs": [] }))), "nothing matched is news to the title page");
+        assert_eq!(s.rec.note.as_deref(), Some("Nothing in the guide matches that yet"));
+        assert!(s.rec.rules.contains("series|Blue Planet"));
+        assert!(s.record_rule_came("series|Other", "Record new episodes", Ok(serde_json::json!({ "error": "the stream is gone" }))), "a refusal puts up its note");
+        assert_eq!(s.rec.note.as_deref(), Some("the stream is gone"));
+    }
+
+    #[test]
+    fn recordings_are_asked_for_where_a_clash_or_a_schedule_can_be_seen() {
+        use rune::{App, AppSpec};
+        let app = App::new(AppSpec::without_init("t", (800.0, 600.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        assert!(!recordings_wanted(&s), "untouched Home asks for nothing");
+        s.dest = Dest::Settings;
+        assert!(recordings_wanted(&s), "Settings' Recordings line needs the lists");
+        s.dest = Dest::Home;
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        s.play(crate::Playing { title: "Film".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
+        assert!(recordings_wanted(&s), "a player on a signed-in account watches for a clash");
+        s.play = None;
+        let mut rec = Recordings::default();
+        rec.came(serde_json::from_value(snap_json()).unwrap(), 1.0);
+        s.rec = rec;
+        s.account = None;
+        assert!(recordings_wanted(&s), "a held clash keeps its poll over any page");
     }
 
     #[test]

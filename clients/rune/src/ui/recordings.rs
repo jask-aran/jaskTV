@@ -30,7 +30,7 @@ fn why_word(why: &str) -> &str {
         "disk" => "Ran out of space",
         "stream" => "Stream was taken",
         "network" => "Connection lost",
-        "stopped" => "Stopped",
+        "stopped" | "kept watching" => "Stopped",
         "removed" => "Removed",
         "missed" => "Missed the start",
         "overruled" => "Overruled",
@@ -103,7 +103,14 @@ pub(super) fn series_button(s: &State, title: &str) -> El {
 
 /// The title page's own hook: a show gets `Record new episodes`; a film has no airing to record without the guide.
 pub(super) fn title_control(s: &State, card: &Card) -> Option<El> {
-    (card.show && rec::enabled()).then(|| series_button(s, &card.title))
+    (card.show && rec::enabled()).then(|| {
+        let pill = series_button(s, &card.title);
+        match &s.rec.note {
+            Some(note) => row().gap(10.0).items_center().child(pill)
+                .child(label(note.clone(), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.75) }).wrap().max_lines(2).max_w(if on_tv() { 240.0 } else { 280.0 }).shrink()),
+            None => pill,
+        }
+    })
 }
 
 /// Record one guide programme (`Record`).
@@ -140,6 +147,13 @@ fn others_warning(s: &State, verb: &str, job: &str, device: &str) -> String {
     let watchers: &[Who] = s.rec.now.iter().find(|r| r.job == job).and_then(|r| r.clash.as_ref()).map_or(&[], |c| &c.watchers);
     let devices: Vec<String> = s.rec.devices.iter().filter(|d| d.id != device).map(|d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }).collect();
     rec::warning(verb, watchers, &devices)
+}
+
+/// The line a finished row carries from core: who stopped, kept watching or overruled it, and when.
+fn stopped_from_row(s: &State, why: Option<&str>, by: &Who, at: i64) -> Option<String> {
+    let verb = match why? { "stopped" | "kept watching" => "Stopped", "overruled" => "Overruled", _ => return None };
+    let profile = profile_name(s, &by.profile);
+    Some(rec::stopped_line(verb, by, profile.as_deref(), at))
 }
 
 fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done: Option<&DoneRow>) -> El {
@@ -260,12 +274,13 @@ fn done_row(s: &State, d: &DoneRow, i: usize, width: f32) -> El {
     };
     let where_ = s.rec.device_name(&d.device);
     let detail = [where_, live::when(d.at), if d.bytes > 0 { bytes_text(d.bytes as f64) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+    let line = s.rec.last.get(&d.job).cloned().or_else(|| stopped_from_row(s, d.why.as_deref(), &d.by, d.at));
     let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
         .child(row().gap(8.0).items_center().child(label(title.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 600.0, c(INK)).truncate().shrink())
             .child(label(state_word(&d.state), 12.0, 600.0, if d.state == "whole" { white(0.7) } else { c(0xFF9A8A) })))
         .child(label(detail, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 400.0, c(DIM)).truncate())
         .children(d.why.as_deref().map(|w| label(why_word(w), 12.0, 500.0, c(0xFF9A8A))))
-        .children(s.rec.last.get(&d.job).map(|l| label(l.clone(), 12.0, 500.0, c(0xFF9A8A))));
+        .children(line.map(|l| label(l, 12.0, 500.0, c(0xFF9A8A))));
     let id = d.job.clone();
     let mut out = col().key(format!("rec-done-{i}-box")).w(width).radius(12.0).fill(white(if open { 0.08 } else { 0.04 })).border(1.0, white(0.07)).gap(0.0);
     out = out.child(row().key(key).w_full().px(12.0).py(9.0).gap(10.0).radius(12.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.05))
@@ -298,7 +313,11 @@ pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
     let body = match s.rec.tab {
         Tab::Upcoming => s.rec.scheduled().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
         Tab::Now => s.rec.now.iter().enumerate().take(60).map(|(i, r)| now_row(s, r, i, width)).collect::<Vec<_>>(),
-        Tab::Done => s.rec.done.iter().enumerate().take(60).map(|(i, d)| done_row(s, d, i, width)).collect::<Vec<_>>(),
+        Tab::Done => {
+            let mut done: Vec<&DoneRow> = s.rec.done.iter().collect();
+            done.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
+            done.into_iter().take(60).enumerate().map(|(i, d)| done_row(s, d, i, width)).collect()
+        }
     };
     let list = if body.is_empty() {
         glass_flat(col().w_full().radius(if on_tv() { 15.0 } else { 18.0 }).child(el().w_full().px(16.0).py(18.0)
@@ -742,6 +761,68 @@ mod tests {
         press(&mut rt, "rec-game");
         frames(&mut rt, 6);
         assert!(rt.state.rec.rules.contains("game|p|s|100"));
+    }
+
+    #[test]
+    fn done_rows_are_newest_first_before_the_sixty_shown() {
+        let mut rt = runtime("", |s| {
+            let mut done = Vec::new();
+            for i in 0..70 {
+                let title = if i == 69 { "Newest" } else if i == 68 { "Second newest" } else { "Old recording" };
+                let at = if i == 69 { 10_000_000 } else if i == 68 { 9_000_000 } else { i as i64 * 1000 };
+                done.push(serde_json::json!({ "id": format!("d{i:02}"), "job": format!("d{i:02}"), "title": format!("{title} {i}"), "episode": null, "at": at, "end": at + 1000, "device": "desk", "state": "whole", "why": null, "bytes": 10, "by": { "device": "desk", "name": "PC", "profile": "main" }, "parts": [] }));
+            }
+            let snap: crate::recordings::Snapshot = serde_json::from_value(serde_json::json!({
+                "fleet": { "main": "desk", "order": [], "lowBytes": 0 }, "upcoming": [], "now": [], "done": done, "devices": [], "server": false })).unwrap();
+            s.rec.came(snap, 1.0);
+            s.rec.made_up = true;
+            s.rec.tab = Tab::Done;
+        });
+        assert!(text(&rt, "Newest 69"), "the newest recording is among the sixty shown");
+        assert!(text(&rt, "Second newest 68"));
+        assert!(!text(&rt, "Old recording 0"), "the oldest falls past the sixty");
+        let top = |words: &str| rt.elements().into_iter().find(|e| e.text.as_deref() == Some(words)).map(|e| e.rect[1]).unwrap_or(f32::MAX);
+        assert!(top("Newest 69") < top("Second newest 68"), "newer recordings stand above older ones");
+        assert!(rt.presented("rec-done-0").is_some());
+    }
+
+    #[test]
+    fn finished_rows_say_who_stopped_kept_or_overruled_them_from_core() {
+        let mut rt = runtime("", |s| {
+            let done = vec![
+                serde_json::json!({ "id": "d1", "job": "d1", "title": "Stopped Show", "episode": null, "at": 5_000, "end": 9_000, "device": "phone", "state": "part", "why": "stopped", "bytes": 5, "by": { "device": "phone", "name": "Alice’s phone", "profile": "pr:Alice" }, "parts": [] }),
+                serde_json::json!({ "id": "d2", "job": "d2", "title": "Kept Show", "episode": null, "at": 4_000, "end": 8_000, "device": "tv", "state": "part", "why": "kept watching", "bytes": 5, "by": { "device": "tv", "name": "Living room TV", "profile": "pr:Bob" }, "parts": [] }),
+                serde_json::json!({ "id": "d3", "job": "d3", "title": "Overruled Show", "episode": null, "at": 3_000, "end": 7_000, "device": "tv", "state": "whole", "why": "overruled", "bytes": 5, "by": { "device": "tv", "name": "Living room TV", "profile": "pr:Bob" }, "parts": [] }),
+            ];
+            let snap: crate::recordings::Snapshot = serde_json::from_value(serde_json::json!({
+                "fleet": { "main": "desk", "order": [], "lowBytes": 0 }, "upcoming": [], "now": [], "done": done, "devices": [], "server": false })).unwrap();
+            s.rec.came(snap, 1.0);
+            s.rec.made_up = true;
+            s.rec.tab = Tab::Done;
+        });
+        assert!(rt.state.rec.last.is_empty(), "nothing came from an action in this session");
+        assert!(text(&rt, "Stopped by Alice on Alice’s phone"), "a stop on another device is named");
+        assert!(text(&rt, "Stopped by Bob on Living room TV"), "kept watching is a stop too");
+        assert!(text(&rt, "Overruled by Bob on Living room TV"));
+    }
+
+    #[test]
+    fn a_title_page_shows_the_record_rule_note_beside_its_pill() {
+        let app = App::new(AppSpec::without_init("t", size(), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.prefs.size = 100;
+        s.rec.made_up = true;
+        let card = crate::Card { key: "show:1".into(), tmdb: Some(1), show: true, title: "Blue Planet II".into(), ..Default::default() };
+        let page = crate::model::TitlePage { own: vec![crate::model::Episode { season: 1, episode: 1, media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
+        s.open = vec![crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }];
+        s.rec.note = Some("Nothing in the guide matches that yet".into());
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size(), rune::Env::new(true, 1.0));
+        frames(&mut rt, 20);
+        assert!(rt.presented("rec-series").is_some());
+        assert!(text(&rt, "Nothing in the guide matches that yet"), "a rule that matched nothing says so by the pill");
+        rt.update(|s, _| s.rec.note = Some("Couldn’t set the recording (offline)".into()));
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Couldn’t set the recording (offline)"), "a failed rule says so by the pill");
     }
 
     /// Settings > Recordings: Back closes its streams view first, then leaves the page (phone) or puts the remote
