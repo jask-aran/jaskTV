@@ -1243,17 +1243,53 @@ mod tests {
         assert_eq!(name_of(&v.members, "h"), "Sam");
         assert_eq!(name_of(&v.members, "nobody"), "Someone");
     }
+    #[cfg(engine)]
+    struct FakeVideo { surface: rune::NativeSurface, playing: std::sync::atomic::AtomicBool }
+    #[cfg(engine)]
+    impl crate::backend::Backend for FakeVideo {
+        fn surface(&self) -> &rune::NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { self.playing.load(std::sync::atomic::Ordering::Relaxed) }
+        fn time(&self) -> f64 { 0.0 }
+        fn duration(&self) -> f64 { 0.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, play: bool) { self.playing.store(play, std::sync::atomic::Ordering::Relaxed); }
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> std::sync::Arc<[crate::backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<crate::backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
     #[test]
     fn a_guest_command_is_applied_to_the_host_and_not_reported_back() {
         let mut s = state();
         let item = crate::Playing { media_key: "live|game|1".into(), title: "Final".into(), ..Default::default() };
         s.play(item.clone(), vec![]);
+        // A loaded engine playing at once, not a real mpv still opening, puts the host's own player in a known state.
+        #[cfg(engine)]
+        {
+            s.play.as_mut().unwrap().video = Some(Box::new(FakeVideo {
+                surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true),
+            }));
+        }
         let media = media_of(&item, 0.0);
         let mut snap = Snapshot {
             open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 3,
             view: Some(view_of(media.clone())), ..Default::default()
         };
         let before = s.play.as_ref().unwrap().playing();
+        assert!(before, "the host's player starts playing");
         let want = !before;
         if let Some(v) = &mut snap.view {
             v.playback = Playback { media: Some(media), playing: want, at_ms: 10_000, host_ms: 0, seq: 4, by: "g".into(), what: "paused".into() };

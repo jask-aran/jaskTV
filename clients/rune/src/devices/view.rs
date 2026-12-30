@@ -268,7 +268,8 @@ mod tests {
                 "presence": { "title": "Dune", "playing": true, "positionMs": 0, "durationMs": 1000 } })]);
             s.devices.open = true;
         });
-        assert!(rt.presented("away-line-pc1").is_some(), "the serving row carries the line");
+        let (rect, opacity) = rt.presented("away-line-pc1").expect("the serving row carries the line");
+        assert!(rect[2] > 0.0 && opacity > 0.0, "the line is drawn in the open sheet: {rect:?} at {opacity}");
         assert!(says(&rt, "Through a relay"));
     }
 
