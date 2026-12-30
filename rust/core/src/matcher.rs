@@ -75,6 +75,14 @@ struct Link_ {
     candidates: String,
 }
 
+/// What the wait after a pass watches for: another sign-in, playlist, copy or TMDB key.
+struct Pass {
+    epoch: u64,
+    sources: Vec<String>,
+    stamp: String,
+    key: Option<String>,
+}
+
 /// `touched`: what was written since the catalogue last looked (api/catalogue.rs), noted by the database itself, so nobody
 /// who writes to it can forget to say so.
 pub(crate) const TABLES: &str = "
@@ -231,6 +239,27 @@ impl Matcher {
         self.link.in_app() && cfg!(target_os = "android")
     }
 
+    /// The provider's VOD lists' stamp, built from the lists directly instead of the whole status.
+    fn provider_stamp(&self) -> String {
+        self.provider.vod_stamp()
+    }
+
+    fn pass_at(&self) -> Pass {
+        Pass {
+            epoch: self.link.sign_in_epoch(),
+            sources: self.provider.vod_sources(),
+            key: self.tmdb_key(),
+            stamp: self.provider_stamp(),
+        }
+    }
+
+    fn pass_changed(&self, at: &Pass) -> bool {
+        self.link.sign_in_epoch() != at.epoch
+            || self.provider.vod_sources() != at.sources
+            || self.provider_stamp() != at.stamp
+            || (at.key.is_none() && self.tmdb_key().is_some())
+    }
+
     /// Runs for the life of core: after each provider refresh (and every half hour), matches what's new.
     pub fn run(self: Arc<Self>) {
         // On embedded Android the first pass (parsing both provider lists and asking
@@ -257,7 +286,7 @@ impl Matcher {
         ) {
             std::thread::sleep(Duration::from_secs(2));
             // A first playlist, added with nobody signed in, is as new as an account's: nothing of it is known yet.
-            let stamp = self.provider.vod_stamp();
+            let stamp = self.provider_stamp();
             if self.link.in_app() && looked != stamp && self.tmdb_key().is_some() {
                 looked = stamp;
                 if self.a_new_playlist() { break; }
@@ -283,10 +312,7 @@ impl Matcher {
             // What this pass can work with, so the wait below ends early when
             // any of it changes (a provider copy finishing, the TMDB key or a
             // source arriving with the account, a sign-in transition).
-            let epoch = self.link.sign_in_epoch();
-            let sources_at_pass = self.provider.vod_sources();
-            let key_at_pass = self.tmdb_key();
-            let stamp_at_pass = self.provider.vod_stamp();
+            let pass = self.pass_at();
             // Only the account's builder asks TMDB (one place at a time does the work; everyone else copies its table).
             let building = self.may_match.load(std::sync::atomic::Ordering::SeqCst);
             if let (true, Some(key)) = (building, self.tmdb_key()) {
@@ -347,11 +373,7 @@ impl Matcher {
                 if !building && self.may_match.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
-                if self.link.sign_in_epoch() != epoch
-                    || self.provider.vod_sources() != sources_at_pass
-                    || self.provider.vod_stamp() != stamp_at_pass
-                    || (key_at_pass.is_none() && self.tmdb_key().is_some())
-                {
+                if self.pass_changed(&pass) {
                     break;
                 }
             }
@@ -1325,5 +1347,39 @@ mod tests {
             worker_count(true) < worker_count(false),
             "an embedded TV/phone matches with a trickle of TMDB workers, not a burst"
         );
+    }
+
+    #[test]
+    fn the_wait_pass_stamps_the_vod_lists_without_serialising_the_status() {
+        let dir = std::env::temp_dir().join(format!("jasktv-matcher-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        provider.put_list_for_test("src1/get_vod_streams", 11, 100, 2);
+        provider.put_list_for_test("src1/get_series", 12, 200, 3);
+        provider.put_list_for_test("src1/get_live_streams", 13, 300, 4);
+        let m = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        provider.reset_status_calls();
+        provider.reset_stamp_calls();
+        crate::provider::reset_list_state_serialised();
+        let at = m.pass_at();
+        assert!(!m.pass_changed(&at), "nothing moved");
+        assert!(provider.stamp_calls() >= 1, "the wait pass read the provider's VOD stamp");
+        assert_eq!(provider.status_calls(), 0, "the wait pass serialised the provider status");
+        assert_eq!(
+            crate::provider::list_state_serialised(),
+            0,
+            "the wait pass serialised the list state"
+        );
+        provider.put_list_for_test("src1/get_vod_streams", 14, 100, 2);
+        assert!(m.pass_changed(&at), "a moved VOD list ends the wait");
+        crate::provider::reset_list_state_serialised();
+        let _ = provider.status();
+        assert!(
+            crate::provider::list_state_serialised() >= 2,
+            "the seam sees a full status build"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

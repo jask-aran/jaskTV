@@ -61,12 +61,42 @@ fn actions_for(p: &Playlist) -> Vec<&'static str> {
 }
 const BUSY_RETRY: Duration = Duration::from_secs(20 * 60);
 
-#[derive(Clone, Default, serde::Serialize)]
+#[derive(Clone, Default)]
+#[cfg_attr(not(test), derive(serde::Serialize))]
 pub struct ListState {
     pub fetched_at: i64,
     pub bytes: u64,
     pub items: usize,
     pub last_error: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIST_STATE_SERIALISED: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+#[cfg(test)]
+impl serde::Serialize for ListState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        LIST_STATE_SERIALISED.with(|n| n.set(n.get() + 1));
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("ListState", 4)?;
+        s.serialize_field("fetched_at", &self.fetched_at)?;
+        s.serialize_field("bytes", &self.bytes)?;
+        s.serialize_field("items", &self.items)?;
+        s.serialize_field("last_error", &self.last_error)?;
+        s.end()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn list_state_serialised() -> usize {
+    LIST_STATE_SERIALISED.with(|n| n.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_list_state_serialised() {
+    LIST_STATE_SERIALISED.with(|n| n.set(0));
 }
 
 #[derive(Clone)]
@@ -121,6 +151,8 @@ pub struct Provider {
     vod_checks: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     status_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    stamp_calls: std::sync::atomic::AtomicUsize,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -201,6 +233,8 @@ impl Provider {
             vod_checks: Default::default(),
             #[cfg(test)]
             status_calls: Default::default(),
+            #[cfg(test)]
+            stamp_calls: Default::default(),
             slots_from: Default::default(),
         })
     }
@@ -211,9 +245,44 @@ impl Provider {
         serde_json::to_value(&*self.state.lock().unwrap()).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn status_calls(&self) -> usize {
+        self.status_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_status_calls(&self) {
+        self.status_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stamp_calls(&self) -> usize {
+        self.stamp_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_stamp_calls(&self) {
+        self.stamp_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_list_for_test(&self, key: &str, fetched_at: i64, bytes: u64, items: usize) {
+        self.state.lock().unwrap().insert(
+            key.into(),
+            ListState { fetched_at, bytes, items, last_error: None },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vod_moved_for_test(&self) {
+        self.vod_moved();
+    }
+
     /// A stamp of the provider's VOD lists (source, bytes, items and fetch time), for a waiter to notice a copy
     /// finished without serialising the whole status on every look.
     pub fn vod_stamp(&self) -> String {
+        #[cfg(test)]
+        self.stamp_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let state = self.state.lock().unwrap();
         let mut parts: Vec<String> = state
             .iter()
@@ -2028,9 +2097,11 @@ mod tests {
             .map(|(k, s)| format!("{k}:{}:{}:{}", s["bytes"], s["items"], s["fetched_at"]))
             .collect();
         parts.sort();
-        p.status_calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        p.reset_status_calls();
+        reset_list_state_serialised();
         assert_eq!(p.vod_stamp(), parts.join(","));
-        assert_eq!(p.status_calls.load(std::sync::atomic::Ordering::Relaxed), 0, "the stamp serialised the provider's status");
+        assert_eq!(p.status_calls(), 0, "the stamp serialised the provider's status");
+        assert_eq!(list_state_serialised(), 0, "the stamp serialised the list state");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
