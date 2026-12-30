@@ -53,6 +53,8 @@ pub(crate) struct Devices {
     play_attempt: u64,
     presence_at: f64,
     playing: Option<bool>,
+    /// Send the next presence even if its playing/typing state did not change (Multiview panes moved).
+    force_say: bool,
     said: Option<typing::Said>,
     /// Typing for a TV, on both sides of it.
     typing: typing::Typing,
@@ -215,11 +217,22 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
     say(s);
 }
 
+/// Multiview panes or their chosen one changed: send the next presence without waiting for the second beat.
+#[cfg(engine)]
+pub(crate) fn presence_changed(s: &mut State) { s.devices.force_say = true; }
+
 /// Tells the other devices what this one does: when that changed, and every second while something plays.
-fn say(s: &mut State) {
+pub(crate) fn say(s: &mut State) {
+    #[cfg(engine)]
+    let playing = match &s.multiview {
+        Some(m) => Some(m.panes.iter().any(|p| p.video.playing() || p.state == crate::multiview::PaneState::Opening)),
+        None => s.play.as_ref().map(|p| p.playing()),
+    };
+    #[cfg(not(engine))]
     let playing = s.play.as_ref().map(|p| p.playing());
     let said = typing::said(s);
-    if s.devices.said.as_ref() == Some(&said) && s.devices.playing == playing && !(playing.is_some() && s.clock >= s.devices.presence_at) { return; }
+    let force = std::mem::take(&mut s.devices.force_say);
+    if !force && s.devices.said.as_ref() == Some(&said) && s.devices.playing == playing && !(playing.is_some() && s.clock >= s.devices.presence_at) { return; }
     s.devices.playing = playing;
     s.devices.presence_at = s.clock + 1.0;
     let art = playing_art(s);
@@ -227,15 +240,47 @@ fn say(s: &mut State) {
         let item = current(s).and_then(|c| c.item());
         json!({"art": art, "title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
             "item":item, "positionMs":(p.time()*1000.0) as i64, "durationMs":(p.duration*1000.0) as i64,
-            "playing":playing, "at":now()})
+            "playing":p.playing(), "at":now()})
     }).unwrap_or_else(|| json!({}));
+    #[cfg(engine)]
+    if let Some(m) = &s.multiview {
+        if !m.panes.is_empty() {
+            let panes: Vec<Value> = m.panes.iter().map(|pane| {
+                let key = pane.item.media_key.as_str();
+                let live = key.starts_with("live|");
+                let t = pane.video.time();
+                let d = pane.video.duration();
+                let position = if t.is_finite() && t >= 0.0 { (t * 1000.0) as i64 } else { 0 };
+                let duration = if d.is_finite() && d > 0.0 { (d * 1000.0) as i64 } else { 0 };
+                let item = jasktv_core::CastItem::from_key(key, &pane.item.title, position, duration);
+                let kind = item.as_ref().map(|i| i.kind.clone())
+                    .unwrap_or_else(|| if live { "live".into() } else if pane.item.show { "episode".into() } else { "movie".into() });
+                json!({
+                    "id": pane.id, "item": item, "mediaKey": key,
+                    "title": pane.item.title, "detail": pane.item.subtitle.clone().unwrap_or_default(),
+                    "kind": kind, "playing": pane.video.playing(), "positionMs": position, "durationMs": duration,
+                })
+            }).collect();
+            presence["panes"] = json!(panes);
+            if let Some(chosen) = m.panes.get(m.chosen) { presence["chosen"] = json!(chosen.id); }
+        }
+    }
     said.put_in(&mut presence);
     s.devices.said = Some(said);
+    #[cfg(all(engine, test))]
+    LAST_PRESENCE.with(|p| *p.borrow_mut() = Some(presence.clone()));
     #[cfg(not(target_arch = "wasm32"))]
     jasktv_core::set_presence(presence);
     #[cfg(target_arch = "wasm32")]
     crate::demo::set_presence(presence);
 }
+
+#[cfg(all(engine, test))]
+thread_local! { static LAST_PRESENCE: std::cell::RefCell<Option<Value>> = std::cell::RefCell::new(None); }
+
+/// The presence last sent by `say` in this test thread.
+#[cfg(all(engine, test))]
+pub(crate) fn last_presence() -> Option<Value> { LAST_PRESENCE.with(|p| p.borrow().clone()) }
 
 /// The app came to the front or left it. Android asks nothing more of an app that left (`poll`), so the others hear it now.
 pub(crate) fn focus(s: &mut State, focused: bool) {

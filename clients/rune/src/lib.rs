@@ -289,6 +289,114 @@ impl SampleBuf {
 /// its side, but not a broadcast, whose scores stand near its edges.
 fn only_edges_lost(screen: f32, picture: f32) -> bool { (screen / picture).min(picture / screen) >= 0.875 }
 
+/// One Multiview pane's backend, shared by the pane and the single `Play` while it is the chosen one: a chosen
+/// change rebinds `State::play` to another pane without handing the engine to a second owner. The engine keeps one
+/// `NativeSurface`; proxies share a clone of it (Rune surfaces are reference counted), so any draw sees the same frames.
+#[cfg(engine)]
+struct SharedBackend {
+    inner: std::rc::Rc<Box<dyn backend::Backend>>,
+    surface: rune::NativeSurface,
+}
+
+#[cfg(engine)]
+impl SharedBackend {
+    fn new(inner: std::rc::Rc<Box<dyn backend::Backend>>) -> Self {
+        let surface = inner.surface().clone();
+        Self { inner, surface }
+    }
+    fn boxed(inner: &std::rc::Rc<Box<dyn backend::Backend>>) -> Box<dyn backend::Backend> {
+        Box::new(Self::new(inner.clone()))
+    }
+}
+
+#[cfg(engine)]
+impl backend::Backend for SharedBackend {
+    fn surface(&self) -> &rune::NativeSurface { &self.surface }
+    fn shown_aspect(&self) -> Option<f32> { self.inner.shown_aspect() }
+    fn overlay(&self) -> bool { self.inner.overlay() }
+    fn engine_unsupported(&self) -> bool { self.inner.engine_unsupported() }
+    fn picture_aspect(&self) -> Option<f32> { self.inner.picture_aspect() }
+    fn set_fill(&self, fill: bool) { self.inner.set_fill(fill) }
+    fn failed(&self) -> Option<String> { self.inner.failed() }
+    fn loading(&self) -> bool { self.inner.loading() }
+    fn open_timed_out(&self) -> bool { self.inner.open_timed_out() }
+    fn stalled(&self) -> bool { self.inner.stalled() }
+    fn ended(&self) -> bool { self.inner.ended() }
+    fn held(&self) -> Option<(f64, f64)> { self.inner.held() }
+    fn black(&self) -> bool { self.inner.black() }
+    fn playing(&self) -> bool { self.inner.playing() }
+    fn going(&self) -> bool { self.inner.going() }
+    fn time(&self) -> f64 { self.inner.time() }
+    fn checkpoint(&self) -> f64 { self.inner.checkpoint() }
+    fn skips(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>) { self.inner.skips() }
+    fn tap_state(&self) -> (u32, u64, u64, f64) { self.inner.tap_state() }
+    fn tap_read(&self, from: u64, max: usize) -> Vec<i16> { self.inner.tap_read(from, max) }
+    fn tap32_read(&self, from: u64, max: usize) -> Vec<i16> { self.inner.tap32_read(from, max) }
+    fn duration(&self) -> f64 { self.inner.duration() }
+    fn speed(&self) -> f64 { self.inner.speed() }
+    fn set_playing(&self, play: bool) { self.inner.set_playing(play) }
+    fn seek(&self, to: f64) { self.inner.seek(to) }
+    fn set_speed(&self, speed: f64) { self.inner.set_speed(speed) }
+    fn volume_max(&self) -> f32 { self.inner.volume_max() }
+    fn set_volume(&self, volume: f32) { self.inner.set_volume(volume) }
+    fn set_audible(&self, on: bool, volume: f32) { self.inner.set_audible(on, volume) }
+    fn tracks(&self) -> std::sync::Arc<[backend::Track]> { self.inner.tracks() }
+    fn audio_track(&self) -> i32 { self.inner.audio_track() }
+    fn select_audio(&self, index: i32) { self.inner.select_audio(index) }
+    fn subtitle_track(&self) -> i32 { self.inner.subtitle_track() }
+    fn select_subtitle(&self, index: i32) { self.inner.select_subtitle(index) }
+    fn subtitles(&self, at: f64) -> crate::subs::Subtitles { self.inner.subtitles(at) }
+    fn subtitles_change(&self, at: f64) -> Option<f64> { self.inner.subtitles_change(at) }
+    fn set_subtitles(&self, how: crate::subs::How) { self.inner.set_subtitles(how) }
+    fn frame_aspect(&self) -> Option<f32> { self.inner.frame_aspect() }
+    fn badge(&self) -> Option<String> { self.inner.badge() }
+    fn reading(&self) -> Option<backend::Reading> { self.inner.reading() }
+    fn facts(&self, fps: f64) -> Vec<(&'static str, String)> { self.inner.facts(fps) }
+}
+
+/// A pane slot's lane and the one backend it owns, keyed by pane id. Lanes are freed when a pane closes so a later
+/// pane can reuse them without waiting on the closed player's old lease.
+#[cfg(engine)]
+struct Lane {
+    lane: u8,
+    shared: std::rc::Rc<Box<dyn backend::Backend>>,
+}
+/// Test hooks: claims answered without the network, mock pane backends, and where sessions ended or positions went.
+#[cfg(all(engine, test))]
+thread_local! {
+    static TEST_CLAIM: std::cell::RefCell<Option<Result<multiview::Claimed, String>>> = std::cell::RefCell::new(None);
+    static TEST_BACKENDS: std::cell::RefCell<std::collections::VecDeque<Box<dyn backend::Backend>>> = std::cell::RefCell::new(std::collections::VecDeque::new());
+    static TEST_ENDED: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    static TEST_POSITIONS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+}
+
+#[cfg(all(engine, test))]
+fn test_claim_reply(reply: Result<multiview::Claimed, String>) { TEST_CLAIM.with(|c| *c.borrow_mut() = Some(reply)); }
+#[cfg(all(engine, test))]
+fn test_backend(b: Box<dyn backend::Backend>) { TEST_BACKENDS.with(|q| q.borrow_mut().push_back(b)); }
+#[cfg(all(engine, test))]
+fn test_take_ended() -> Vec<String> { TEST_ENDED.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+#[cfg(all(engine, test))]
+fn test_take_positions() -> Vec<String> { TEST_POSITIONS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+#[cfg(all(engine, test))]
+fn test_claim_pending() -> bool { TEST_CLAIM.with(|c| c.borrow().is_some()) }
+#[cfg(all(engine, test))]
+fn test_clear_claim() { TEST_CLAIM.with(|c| *c.borrow_mut() = None); }
+
+/// The state a pane is in from what its engine says now.
+#[cfg(engine)]
+fn pane_state(v: &dyn backend::Backend) -> multiview::PaneState {
+    if v.engine_unsupported() {
+        multiview::PaneState::Unsupported
+    } else if let Some(why) = v.failed() {
+        multiview::PaneState::Failed(why)
+    } else if v.loading() {
+        multiview::PaneState::Opening
+    } else {
+        multiview::PaneState::Playing
+    }
+}
+
 pub struct Play {
     /// When Play was pressed (wall clock, ms), for the log's "first picture".
     pressed: i64,
@@ -1484,6 +1592,39 @@ pub struct State {
     /// The media key that fallback fetch is for; cleared with it on success, failure or staleness.
     fallback_for: Option<String>,
     pub play: Option<Play>,
+    /// The Multiview session while several streams play alongside one another. None is the ordinary single player.
+    #[cfg(engine)]
+    pub multiview: Option<multiview::Multiview>,
+    /// The chooser is open over the player or the page it was opened from. J9 draws it while true.
+    #[cfg(engine)]
+    #[allow(dead_code)]
+    pub(crate) mv_chooser: bool,
+    /// Core's last capacity answer for the chooser (cached accounts, no provider ask).
+    #[cfg(engine)]
+    #[allow(dead_code)]
+    pub(crate) mv_capacity: Option<multiview::Capacity>,
+    /// Another device holds the stream a pane asked for, for the existing in-use card.
+    #[cfg(engine)]
+    #[allow(dead_code)]
+    pub(crate) mv_holder: Option<in_use::Holder>,
+    /// Lane and shared backend per pane id (the chosen pane is also what `play` drives).
+    #[cfg(engine)]
+    mv_lanes: HashMap<String, Lane>,
+    /// Panes asked for in the latest claim whose answer has not arrived yet.
+    #[cfg(engine)]
+    mv_pending: Vec<multiview::Proposed>,
+    /// Next pane number for this session.
+    #[cfg(engine)]
+    mv_seq: u32,
+    /// This device's pane cap for the session (2 on a phone, 4 otherwise); 0 before the first session.
+    #[cfg(engine)]
+    mv_max: usize,
+    /// The user's volume last given to the session, so a volume change sends one update.
+    #[cfg(engine)]
+    mv_volume: f32,
+    /// The pane id `play` is currently bound to.
+    #[cfg(engine)]
+    mv_bound: Option<String>,
     pub images: Images,
     pub clock: f64,
     /// When the player volume was last written to prefs (on `clock`), to coalesce drag saves.
@@ -7376,12 +7517,49 @@ haptics::answered(&r);
         for q in queue.iter_mut() { stamp(q, item); }
     }
 
+    /// The player state for one opened stream, shared by the single player and a Multiview pane's first Play.
+    #[cfg(engine)]
+    fn make_play(&self, item: Playing, queue: Vec<Playing>, video: Box<dyn backend::Backend>, start: f64, take: bool) -> Play {
+        Play {
+            player: None, previous: None, opened: false, in_use: in_use::InUse::new(take), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
+            pressed: net::wall_ms(), saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
+            tap_gen: u32::MAX, tap_pts: -1.0, tap_from: 0, head_buf: SampleBuf::default(), head_from: 0.0, head32_from: 0.0, head_done: start >= 30.0, head_uploaded: false, head_sent: 0,
+            tail_buf: SampleBuf::default(), tail_sent: 0, tail_from: 0.0, tail32_from: 0.0, tail_active: false, tail_done: false, skips_checked_at: 0.0, intro_provisional: false, credits_provisional: false,
+            tap32_from: 0, head32_buf: SampleBuf::default(), tail32_buf: SampleBuf::default(), pcm_head_done: start >= 30.0, pcm_head_uploaded: false, pcm_tail_done: false, pcm_head_sent: 0, pcm_tail_sent: 0,
+            intro_ref: std::sync::Arc::from(Vec::<u32>::new()), credits_ref: std::sync::Arc::from(Vec::<u32>::new()),
+            #[cfg(engine)]
+            head_match: LiveMatcher::default(),
+            #[cfg(engine)]
+            tail_match: LiveMatcher::default(),
+            #[cfg(engine)]
+            recovery_tries: 0,
+            #[cfg(engine)]
+            recovered_at: 0.0,
+            #[cfg(engine)]
+            pause_after_recovery: false,
+            shown_until: self.clock + 3.0, controls_pinned: false, tv_controls_hidden: false, scrub: None, hover_at: None, error: None, retry_requested: false, retry_at: 0.0,
+            volume: self.prefs.volume, muted: false, fill: self.prefs.fill, fill_auto: !self.prefs.fill && !self.prefs.fill_chosen, drawn_filled: Default::default(), told_filled: None, player_menu: None, stats_open: false, player_more: false, streams_open: false, stream_noted: false, nothing: "", kept_at: 0.0, stops: 0, was_stalled: false, lead: f64::NEG_INFINITY, stream: StreamStats::default(), was_shown: true, drawn: None, skip_shown: false,
+            #[cfg(engine)]
+            drawn_subtitle: Default::default(),
+            subtitle_clear: Default::default(),
+            found: Default::default(),
+            #[cfg(engine)]
+            video: Some(video),
+            #[cfg(engine)]
+            busy_tries: 0,
+            tried_sources: vec![], fallback_requested: false,
+            copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
+        }
+    }
+
     pub fn play(&mut self, mut item: Playing, mut queue: Vec<Playing>) {
         // The new Play starts from `prefs.volume`: persist a pending change first or it snaps back.
         self.flush_volume();
         #[cfg(linked)]
         devices::playback_changed(self);
         if self.play.is_none() { self.live.played_from = self.last_focus_key.clone(); }
+        #[cfg(engine)]
+        self.release_multiview();
         if let Some(mut old) = self.play.take() {
             save_position(&self.handle, &mut old, true);
             #[cfg(engine)]
@@ -7419,6 +7597,13 @@ haptics::answered(&r);
         let take = self.devices.taking.take().is_some_and(|key| key == item.media_key);
         #[cfg(engine)]
         let video = previewed.unwrap_or_else(|| backend::open(in_use::address(&item.media_key, take), start, self.waker.clone(), self.prefs.clone(), std::time::Duration::ZERO));
+        #[cfg(engine)]
+        {
+            let play = self.make_play(item, queue, video, start, take);
+            self.play = Some(play);
+        }
+        #[cfg(not(engine))]
+        {
         self.play = Some(Play {
             player: None, previous: None, opened: false, in_use: in_use::InUse::new(take), waits: None, refused_at: 0.0, stuck_at: None, has_played: false, unplayable: false, item, queue, offset: start, duration: 0.0,
             pressed: net::wall_ms(), saved_at: self.clock, checkpoint: start, last_saved: None, was_playing: false,
@@ -7449,6 +7634,7 @@ haptics::answered(&r);
             tried_sources: vec![], fallback_requested: false,
             copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
         });
+        }
         // A volume persisted by a boost-capable engine (or an older build) must not
         // sit above this backend's ceiling: Android ExoPlayer clamps at 1.0, so clamp
         // here and let poll's coalesced save persist the clamped value.
@@ -7472,6 +7658,8 @@ haptics::answered(&r);
 
     /// This copy of an add-on's film won't do: core remembers that and has the next one opened, from where this one was.
     pub fn another_copy(&mut self, why: &'static str) {
+        #[cfg(engine)]
+        if self.multiview.is_some() { return; }
         let Some(p) = self.play.as_mut().filter(|p| p.from_addon() && !p.finding) else { return };
         let by_hand = why == "user";
         p.copy_tries = if by_hand { 0 } else { p.copy_tries + 1 };
@@ -7509,6 +7697,8 @@ haptics::answered(&r);
     }
 
     pub fn retry_playback(&mut self) {
+        #[cfg(engine)]
+        if self.multiview.is_some() { return; }
         let Some(p) = &mut self.play else { return };
         let at = if p.is_live() { 0.0 } else { p.checkpoint };
         p.error = None;
@@ -7691,6 +7881,8 @@ haptics::answered(&r);
         self.reset_player_popovers();
         self.account_at = self.clock - 30.0;
         self.leave_full_screen(tx);
+        #[cfg(engine)]
+        self.release_multiview();
         let position = self.play.take().and_then(|mut p| {
             #[cfg(engine)]
             flush_tap(&mut p);
@@ -7700,6 +7892,8 @@ haptics::answered(&r);
         });
         let card_key = self.open.last().filter(|o| o.person.is_none()).map(|o| o.card.key.clone());
         if let Some(body) = position {
+            #[cfg(all(engine, test))]
+            TEST_POSITIONS.with(|v| v.borrow_mut().push(body.clone()));
             net::post_then(&self.handle, "/api/position", body, move |s, _, _| s.refresh_continuation_for(card_key));
         } else { self.refresh_continuation_for(card_key); }
         self.focus_player_exit(tx);
@@ -7889,6 +8083,471 @@ struct OpenedCopy { copy: Option<String>, note: Option<String> }
 const STUCK: f64 = 25.0;
 #[cfg(engine)]
 const NEVER_BEGAN: f64 = 6.0;
+
+#[cfg(engine)]
+impl State {
+    /// The pane cap of the current session: 2 on a phone, 4 otherwise.
+    fn mv_max_panes(&self) -> usize { if self.mv_max == 0 { multiview::max_panes(crate::ui::phone_layout()) } else { self.mv_max } }
+
+    /// A fresh session id for this app process. No address, account or secret: core keys its claims by this string.
+    fn next_mv_session() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("mv-{}-{n}", net::wall_ms())
+    }
+
+    /// The free lane among the pane slots (0..backend::LANES).
+    fn free_lane(&self) -> u8 {
+        (0..backend::LANES).find(|l| !self.mv_lanes.values().any(|x| x.lane == *l)).unwrap_or(backend::LANES - 1)
+    }
+
+    /// A new pane id not used by a live or pending pane.
+    fn next_pane_id(&mut self) -> String {
+        let used: Vec<String> = self.multiview.as_ref().map(|m| m.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+        let pending: Vec<String> = self.mv_pending.iter().map(|p| p.id.clone()).collect();
+        loop {
+            let id = format!("p{}", self.mv_seq);
+            self.mv_seq += 1;
+            if !used.contains(&id) && !pending.contains(&id) { return id; }
+        }
+    }
+
+    /// Opens one backend on `lane`; tests put their mock in front so no engine or network is touched.
+    fn open_pane_lane(&self, lane: u8, url: String, start: f64, prefs: prefs::Prefs) -> Box<dyn backend::Backend> {
+        #[cfg(test)]
+        if let Some(b) = TEST_BACKENDS.with(|q| q.borrow_mut().pop_front()) {
+            let _ = (lane, url, start, prefs);
+            return b;
+        }
+        backend::open_lane(lane, url, start, self.waker.clone(), prefs, std::time::Duration::ZERO)
+    }
+
+    /// Asks core for the whole proposed set (playing panes plus pending ones) and opens only what is accepted.
+    fn request_claim(&mut self, preserve_note: bool, tx: &mut Tx) {
+        let Some(m) = &self.multiview else { return };
+        let session = m.session.clone();
+        let max = self.mv_max_panes();
+        let chosen = m.panes.get(m.chosen).map(|p| p.id.clone());
+        let running: Vec<multiview::Proposed> = m.panes.iter().map(|p| multiview::Proposed::new(p.id.clone(), p.item.clone())).collect();
+        let mut proposed = running.clone();
+        for p in &self.mv_pending {
+            if !proposed.iter().any(|q| q.id == p.id) { proposed.push(p.clone()); }
+        }
+        let link = m.link.clone();
+        #[cfg(test)]
+        if let Some(reply) = TEST_CLAIM.with(|c| c.borrow_mut().take()) {
+            let opens = match &reply {
+                Ok(claimed) => {
+                    let mut opens = Vec::new();
+                    multiview::open_accepted(&proposed, &running, claimed, |p, a| opens.push((p.clone(), a.clone())));
+                    opens
+                }
+                Err(_) => Vec::new(),
+            };
+            for (p, a) in opens { self.open_claimed_pane(&p, &a); }
+            self.finish_claim(&session, &proposed, reply, preserve_note, tx);
+            return;
+        }
+        let handle = self.handle.clone();
+        let sess = session.clone();
+        let processed = proposed.clone();
+        multiview::net::claim_open(&handle, &link, max, &session, chosen.as_deref(), proposed, running,
+            move |s, p, a| s.open_claimed_pane(p, a),
+            move |s, result, tx| s.finish_claim(&sess, &processed, result, preserve_note, tx));
+    }
+
+    /// Opens a pane core accepted with its same id and media key; a rejected or mismatched proposal never calls this.
+    fn open_claimed_pane(&mut self, p: &multiview::Proposed, a: &multiview::Accepted) {
+        if a.id != p.id || a.k != p.item.media_key { return; }
+        let Some(m) = &self.multiview else { return };
+        if m.panes.iter().any(|x| x.id == p.id) || !m.has_room() { return; }
+        let panes = m.panes.len() + 1;
+        let first = m.panes.is_empty();
+        let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
+        let lane = self.free_lane();
+        let start = p.item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
+        let url = in_use::address(&p.item.media_key, false);
+        let backend = self.open_pane_lane(lane, url, start, prefs);
+        let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
+        let state = pane_state(&**shared);
+        let pane = multiview::Pane { id: p.id.clone(), item: p.item.clone(), video: SharedBackend::boxed(&shared), state };
+        self.mv_lanes.insert(p.id.clone(), Lane { lane, shared });
+        if let Some(m) = &mut self.multiview { m.add(pane); }
+        if first { self.mv_bound = None; self.sync_mv_volume(); }
+        self.bind_chosen();
+    }
+
+    /// The answer to a claim: remember capacity and note, keep holders in the card's shape, and drop pending answers.
+    fn finish_claim(&mut self, session: &str, processed: &[multiview::Proposed], result: Result<multiview::Claimed, String>, preserve_note: bool, tx: &mut Tx) {
+        if self.multiview.as_ref().is_none_or(|m| m.session.as_str() != session) { return; }
+        self.mv_pending.retain(|p| !processed.iter().any(|q| q.id == p.id && q.item.media_key == p.item.media_key));
+        let max = self.mv_max_panes();
+        match result {
+            Ok(claimed) => {
+                if !preserve_note || !claimed.rejected.is_empty() {
+                    if let Some(m) = &mut self.multiview { m.note = claimed.note.clone(); }
+                }
+                self.mv_capacity = Some(multiview::Capacity { panes: claimed.panes, device_max: max, limits: claimed.limits.clone(), note: claimed.note.clone() });
+                let mut holder = None;
+                if let Some(r) = claimed.rejected.first() {
+                    match r.why.as_str() {
+                        "holder" => {
+                            if let Some(h) = &r.holder {
+                                holder = Some(h.clone());
+                                if let Some(m) = &mut self.multiview { m.note = Some(h.words()); }
+                            }
+                        }
+                        "limit" => {
+                            if let Some(m) = &mut self.multiview {
+                                if m.note.is_none() {
+                                    m.note = Some("This playlist allows one stream at a time. Close one, or add a free channel or your own file.".into());
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(m) = &mut self.multiview {
+                                if m.note.is_none() { m.note = Some("That stream can’t be added right now.".into()); }
+                            }
+                        }
+                    }
+                }
+                self.mv_holder = holder.clone();
+                if let Some(p) = &mut self.play {
+                    p.in_use.holder = holder;
+                    p.in_use.stopping = false;
+                    p.in_use.failed = None;
+                }
+            }
+            Err(_) => {
+                if let Some(m) = &mut self.multiview { m.note = Some("Couldn’t add that stream. Try again.".into()); }
+            }
+        }
+        #[cfg(linked)]
+        devices::presence_changed(self);
+        tx.instant();
+    }
+
+    /// Gives `State::play` the chosen pane's backend and item, creating the player shell when the session's first
+    /// pane was just accepted from the chooser. The chosen pane stays the one ordinary player controls drive.
+    fn bind_chosen(&mut self) {
+        let Some(m) = &self.multiview else { self.mv_bound = None; return };
+        let Some(pane) = m.panes.get(m.chosen) else { self.mv_bound = None; return };
+        if self.mv_bound.as_deref() == Some(pane.id.as_str()) && self.play.as_ref().is_some_and(|p| p.video.is_some()) { return; }
+        let (id, item, state) = (pane.id.clone(), pane.item.clone(), pane.state.clone());
+        let shared = self.mv_lanes.get(&id).map(|l| l.shared.clone());
+        if self.play.is_none() {
+            let Some(shared) = shared.clone() else { return };
+            self.begin_mv_play(&item, &shared, &state);
+        }
+        if let Some(p) = self.play.as_mut() {
+            let changed = self.mv_bound.as_deref() != Some(id.as_str()) || p.item.media_key != item.media_key;
+            if changed {
+                p.item = item;
+                p.queue.clear();
+                p.offset = 0.0;
+                p.checkpoint = shared.as_ref().map_or(0.0, |s| s.checkpoint());
+                p.duration = shared.as_ref().map_or(0.0, |s| s.duration());
+                p.opened = state == multiview::PaneState::Playing;
+                p.error = match &state { multiview::PaneState::Failed(why) => Some(why.clone()), _ => None };
+                p.last_saved = None;
+                p.in_use = in_use::InUse::new(false);
+                p.waits = None;
+                p.retry_at = 0.0;
+                p.retry_requested = false;
+                p.recovery_tries = 0;
+                p.busy_tries = 0;
+                p.saved_at = self.clock;
+                p.found = Default::default();
+                p.drawn_subtitle = Default::default();
+                p.drawn = None;
+                if let Some(shared) = &shared { p.video = Some(SharedBackend::boxed(shared)); }
+            }
+        }
+        self.mv_bound = Some(id);
+        self.sync_mv_volume();
+        #[cfg(linked)]
+        devices::presence_changed(self);
+    }
+
+    /// Builds the ordinary player around the first pane accepted from an empty Multiview chooser.
+    fn begin_mv_play(&mut self, item: &Playing, shared: &std::rc::Rc<Box<dyn backend::Backend>>, state: &multiview::PaneState) {
+        self.flush_volume();
+        #[cfg(linked)]
+        devices::playback_changed(self);
+        if self.play.is_none() && self.live.played_from.is_none() { self.live.played_from = self.last_focus_key.clone(); }
+        self.reset_player_popovers();
+        self.downloads_open = false;
+        self.menu = None;
+        if self.open.is_empty() && self.personal_collection.is_none() { self.focus_back = None; }
+        self.dismiss_show_sources();
+        self.tv_context = None;
+        self.tv_context_restore = None;
+        self.tv_focus_ctx = None;
+        self.cancel_tv_holds();
+        self.clear_card_grow();
+        self.pin_entry = None;
+        self.play_focus_pending = true;
+        self.images.on_route_change();
+        let start = item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
+        let mut p = self.make_play(item.clone(), vec![], SharedBackend::boxed(shared), start, false);
+        let max = p.volume_max();
+        p.volume = p.volume.clamp(0.0, max);
+        p.offset = 0.0;
+        p.checkpoint = shared.checkpoint();
+        p.duration = shared.duration();
+        p.opened = *state == multiview::PaneState::Playing;
+        p.error = match state { multiview::PaneState::Failed(why) => Some(why.clone()), _ => None };
+        p.apply_volume();
+        self.play = Some(p);
+        self.mv_bound = None;
+    }
+
+    /// Sends the user's volume (or zero while muted) to the chosen pane when it changed; other panes stay silent.
+    fn sync_mv_volume(&mut self) {
+        let desired = self.play.as_ref().map_or(1.0, |p| if p.muted { 0.0 } else { p.volume });
+        if (desired - self.mv_volume).abs() < 1e-6 { return; }
+        self.mv_volume = desired;
+        if let Some(m) = &mut self.multiview { m.set_volume(desired); }
+    }
+
+    /// Gets this device's current Multiview capacity for the chooser (core's cached accounts; no provider ask).
+    fn fetch_mv_capacity(&self) {
+        let max = self.mv_max_panes();
+        let session = self.multiview.as_ref().map(|m| m.session.clone());
+        let handle = self.handle.clone();
+        multiview::net::capacity(&handle, max, move |s, result, tx| {
+            let Ok(cap) = result else { return };
+            if s.multiview.as_ref().map(|m| m.session.clone()) != session { return; }
+            s.mv_capacity = Some(cap.clone());
+            if let Some(m) = &mut s.multiview {
+                if m.note.is_none() { m.note = cap.note; }
+            }
+            tx.instant();
+        });
+    }
+
+    /// Opens the Multiview chooser. A stream already playing becomes the first pane (its backend moves without
+    /// opening another connection); from a game/channel page nothing starts until a chooser row is chosen.
+    /// `from` names the entry it was pressed on, kept as the player's exit origin when there was no player yet.
+    pub fn open_alongside(&mut self, from: &str, tx: &mut Tx) {
+        if self.multiview.is_some() {
+            self.mv_chooser = true;
+            tx.instant();
+            return;
+        }
+        let session = Self::next_mv_session();
+        self.mv_max = multiview::max_panes(crate::ui::phone_layout());
+        self.mv_chooser = true;
+        self.mv_capacity = None;
+        self.mv_holder = None;
+        self.mv_lanes.clear();
+        self.mv_pending.clear();
+        self.mv_bound = None;
+        self.mv_seq = 0;
+        if self.play.is_none() && !from.is_empty() { self.live.played_from = Some(from.to_string()); }
+        let existing = self.play.as_mut().and_then(|p| {
+            let video = p.video.take()?;
+            Some((p.item.clone(), video, p.volume, p.muted))
+        });
+        let mut m = multiview::Multiview::new_for(session, crate::ui::phone_layout());
+        if let Some((item, video, volume, muted)) = existing {
+            let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(video);
+            let state = pane_state(&**shared);
+            let pane = multiview::Pane { id: "p0".into(), item, video: SharedBackend::boxed(&shared), state };
+            self.mv_lanes.insert("p0".into(), Lane { lane: 0, shared: shared.clone() });
+            m.add(pane);
+            let user = if muted { 0.0 } else { volume };
+            self.mv_volume = user;
+            m.set_volume(user);
+            self.mv_seq = 1;
+            self.mv_bound = Some("p0".into());
+            if let Some(p) = self.play.as_mut() {
+                p.video = Some(SharedBackend::boxed(&shared));
+                p.apply_volume();
+            }
+        }
+        self.multiview = Some(m);
+        #[cfg(not(test))]
+        self.fetch_mv_capacity();
+        #[cfg(linked)]
+        devices::presence_changed(self);
+        tx.instant();
+    }
+
+    /// Adds one stream to the open Multiview session after core accepts it; a full device or a duplicate asks
+    /// nothing. The claim reply's note and any holder are put in `Multiview::note` and `State::mv_holder`.
+    pub fn alongside_add(&mut self, item: Playing, tx: &mut Tx) {
+        let Some(m) = &self.multiview else { return };
+        if item.media_key.is_empty() { return; }
+        let max = self.mv_max_panes();
+        let cap = if m.has_room() { max } else { m.panes.len() };
+        if !m.has_room() || m.panes.len() + self.mv_pending.len() >= max {
+            if let Some(m) = &mut self.multiview { m.note = Some(format!("This device can play at most {} streams at once.", cap.max(1))); }
+            tx.instant();
+            return;
+        }
+        if m.panes.iter().any(|p| p.item.media_key == item.media_key)
+            || self.mv_pending.iter().any(|p| p.item.media_key == item.media_key) { return; }
+        let id = self.next_pane_id();
+        self.mv_pending.push(multiview::Proposed::new(id, item));
+        if let Some(m) = &mut self.multiview { m.note = None; }
+        self.mv_holder = None;
+        if let Some(p) = &mut self.play { p.in_use.holder = None; }
+        self.request_claim(false, tx);
+    }
+
+    /// Makes pane `n` the audible one and gives the ordinary player controls its backend and item.
+    pub fn alongside_choose(&mut self, n: usize, tx: &mut Tx) {
+        let Some(m) = &mut self.multiview else { return };
+        if n >= m.panes.len() { return; }
+        m.choose(n);
+        self.bind_chosen();
+        let chosen = self.multiview.as_ref().map_or(0, |m| m.chosen);
+        tx.instant();
+        tx.focus_when_shown(format!("mv-choose-{chosen}"), true);
+    }
+
+    /// Swaps pane `n` with the chosen/big slot; the chosen slot keeps the sound and now holds pane `n`.
+    pub fn alongside_swap(&mut self, n: usize) {
+        let Some(m) = &mut self.multiview else { return };
+        let before = m.panes.get(m.chosen).map(|p| p.id.clone());
+        m.swap(n);
+        if m.panes.get(m.chosen).map(|p| p.id.clone()) != before { self.bind_chosen(); }
+    }
+
+    /// Toggles the arrangement between Focus and Grid; during pane full screen the change waits for Back.
+    pub fn alongside_layout(&mut self) {
+        let Some(m) = &mut self.multiview else { return };
+        let next = match m.layout { multiview::Arrangement::Focus => multiview::Arrangement::Grid, multiview::Arrangement::Grid => multiview::Arrangement::Focus };
+        m.set_layout(next);
+        #[cfg(linked)]
+        devices::presence_changed(self);
+    }
+
+    /// Makes pane `n` fill the player for a moment (the chosen one and the only sound); Back restores the rest.
+    pub fn alongside_full(&mut self, n: usize, tx: &mut Tx) {
+        let Some(m) = &mut self.multiview else { return };
+        if n >= m.panes.len() { return; }
+        m.full(n);
+        self.bind_chosen();
+        tx.instant();
+        tx.focus_when_shown(format!("mv-choose-{n}"), true);
+    }
+
+    /// Back from pane full screen restores the exact previous layout and chosen pane; Back from the grid leaves
+    /// Multiview and the player, saving the chosen position and releasing the core session.
+    pub fn alongside_back(&mut self, tx: &mut Tx) {
+        let Some(m) = &mut self.multiview else { return };
+        if !m.back() {
+            self.stop(tx);
+            return;
+        }
+        self.bind_chosen();
+        let chosen = self.multiview.as_ref().map_or(0, |m| m.chosen);
+        tx.instant();
+        tx.focus_when_shown(format!("mv-choose-{chosen}"), true);
+    }
+
+    /// Closes pane `n`; the last one leaves the player normally. The removed pane's backend is dropped and its lane
+    /// freed, and core is told the smaller set so its slots are released.
+    pub fn alongside_close(&mut self, n: usize, tx: &mut Tx) {
+        let Some(m) = &self.multiview else { return };
+        if n >= m.panes.len() { return; }
+        let id = m.panes[n].id.clone();
+        let item = m.panes[n].item.clone();
+        let (at, dur) = (m.panes[n].video.checkpoint(), m.panes[n].video.duration());
+        if !item.media_key.starts_with("live|") && !item.media_key.starts_with("past|") && at >= 5.0 && dur.is_finite() && dur > 0.0 {
+            let body = serde_json::json!({ "key": item.media_key, "p": (at.min(dur) * 1000.0) as i64, "d": (dur * 1000.0) as i64, "final": true }).to_string();
+            net::post("/api/position", body);
+        }
+        self.mv_lanes.remove(&id);
+        let last = self.multiview.as_mut().map(|m| m.close(n)).unwrap_or(false);
+        if last {
+            self.stop(tx);
+            return;
+        }
+        self.bind_chosen();
+        self.request_claim(false, tx);
+        tx.instant();
+    }
+
+    /// Polls every pane: updates its opening/playing/failed state, and rolls back a pane whose decoder refused
+    /// the stream (keeping the others and saying once how many are playing). Returns whether anything changed.
+    pub(crate) fn poll_multiview(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        let Some(m) = &self.multiview else { return false };
+        if m.panes.get(m.chosen).is_some_and(|p| self.mv_bound.as_deref() != Some(p.id.as_str())) { self.bind_chosen(); }
+        self.sync_mv_volume();
+        let mut changed = false;
+        let mut failed: Vec<String> = Vec::new();
+        if let Some(m) = &mut self.multiview {
+            for p in m.panes.iter_mut() {
+                let next = if p.video.engine_unsupported() {
+                    multiview::PaneState::Unsupported
+                } else if let Some(why) = p.video.failed() {
+                    multiview::PaneState::Failed(why)
+                } else if p.video.playing() || !p.video.loading() {
+                    multiview::PaneState::Playing
+                } else {
+                    multiview::PaneState::Opening
+                };
+                if p.state != next { p.state = next; changed = true; }
+                if p.state == multiview::PaneState::Unsupported { failed.push(p.id.clone()); }
+            }
+        }
+        if !failed.is_empty() {
+            let before = self.multiview.as_ref().map_or(0, |m| m.panes.len());
+            for id in &failed {
+                let at = self.multiview.as_ref().and_then(|m| m.panes.iter().position(|p| &p.id == id));
+                if let Some(i) = at {
+                    self.mv_lanes.remove(id);
+                    let last = self.multiview.as_mut().map(|m| m.close(i)).unwrap_or(false);
+                    if last { self.stop(tx); return true; }
+                }
+            }
+            let after = self.multiview.as_ref().map_or(0, |m| m.panes.len());
+            if let Some(m) = &mut self.multiview {
+                m.note = Some(format!("This device can't decode {before} streams at once; playing {after}"));
+            }
+            self.bind_chosen();
+            self.request_claim(true, tx);
+            changed = true;
+        }
+        let (opening, playing) = self.multiview.as_ref().map_or((false, false), |m| {
+            m.panes.iter().fold((false, false), |(o, p), pane| (o || pane.state == multiview::PaneState::Opening, p || pane.video.playing()))
+        });
+        if opening { tx.wake_after(std::time::Duration::from_millis(16)); }
+        else if playing { tx.wake_after(std::time::Duration::from_millis(250)); }
+        if changed {
+            #[cfg(linked)]
+            devices::presence_changed(self);
+        }
+        changed
+    }
+
+    /// Releases the core Multiview session (from the network side, after any earlier write's answer).
+    fn end_multiview(&mut self, m: &multiview::Multiview) {
+        #[cfg(test)]
+        { TEST_ENDED.with(|v| v.borrow_mut().push(m.session.clone())); }
+        #[cfg(not(test))]
+        multiview::net::end(&m.link, &m.session);
+    }
+
+    /// Ends the session and forgets its panes, lanes and note. The chosen backend stays alive through `play` until
+    /// `stop` has saved its position.
+    fn release_multiview(&mut self) {
+        if let Some(m) = self.multiview.take() {
+            self.end_multiview(&m);
+            self.mv_lanes.clear();
+            self.mv_pending.clear();
+            self.mv_chooser = false;
+            self.mv_capacity = None;
+            self.mv_holder = None;
+            self.mv_bound = None;
+            self.mv_max = 0;
+            self.mv_seq = 0;
+        }
+    }
+}
 
 fn update_checkpoint(p: &mut Play) {
     if p.is_live() || p.error.is_some() { return; }
@@ -9237,12 +9896,22 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let n = s.hero_home(i).map_or(0, |h| h.featured.len());
         if n > 1 { s.hero[i] = (s.hero[i] + 1) % n; changed = true; tx.animated(); }
     }
-    if s.play.as_ref().is_some_and(|p| p.fallback_requested) {
+    #[cfg(engine)]
+    let mv = s.multiview.is_some();
+    #[cfg(not(engine))]
+    let mv = false;
+    #[cfg(not(engine))]
+    let _ = &mv;
+    if !mv && s.play.as_ref().is_some_and(|p| p.fallback_requested) {
         if let Some(p) = &mut s.play { p.fallback_requested = false; }
         s.start_fallback();
     }
-    s.poll_in_use(now);
-    changed |= s.poll_waiting(now);
+    #[cfg(engine)]
+    if mv && s.poll_multiview(now, tx) { changed = true; }
+    if !mv {
+        s.poll_in_use(now);
+        changed |= s.poll_waiting(now);
+    }
     s.keep_awake(now, tx);
     if let Some(t) = &s.taken {
         if s.play.is_some() || (t.mine && now >= t.since + in_use::TAKEN_FOR) { s.taken = None; } else if t.mine { tx.wake_after(std::time::Duration::from_secs(1)); }
@@ -9252,9 +9921,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // A live stream that won't play: the next one there is of it, while there is. One the provider is only too busy for
     // keeps its turn, unless the playlist's stream has been free all the while.
     let given_up = |p: &Play| p.gave_up() || p.waits.as_ref().is_some_and(|w| w.only_this(now));
-    if s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.in_use.holder.is_none() && given_up(p)) && s.next_copy(tx) { return true; }
+    if !mv && s.play.as_ref().is_some_and(|p| p.is_live() && !p.opened && p.in_use.holder.is_none() && given_up(p)) && s.next_copy(tx) { return true; }
     // Play pressed in the error state, or a busy-provider error whose retry time came: reopen at the checkpoint.
-    if s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
+    if !mv && s.play.as_ref().is_some_and(|p| p.retry_requested || (p.retry_at > 0.0 && now >= p.retry_at)) {
         let mut asked = false;
         if let Some(p) = &mut s.play { asked = std::mem::take(&mut p.retry_requested); p.retry_at = 0.0; }
         if asked { s.play_again(); } else { s.retry_playback(); }
@@ -9355,7 +10024,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // The provider's stand-in for a channel with nothing on it: the next copy, as after one that never opened.
             // Or one that is only black, or core's word that there's nothing on it (404), which it gives only when no other
             // device is in the way.
-            let nothing = if !p.is_live() || p.error.is_some() { "" }
+            let nothing = if mv || !p.is_live() || p.error.is_some() { "" }
                 else if let Some(found) = v.failed().filter(|_| !p.opened).and_then(|why| core_found(&why)) { found }
                 else if v.loading() { "" } else if stand_in_clip(v.duration()) { "clip" } else if v.black() { "black" } else { "" };
             if !nothing.is_empty() {
@@ -9374,7 +10043,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // Refused because another device has the stream? The answer to that says so in a moment.
             if !p.opened && p.asking() && v.failed().is_some() { tx.wake_after(std::time::Duration::from_millis(50)); return changed; }
             // An add-on's film has more copies than this one. A drop in the middle of one is a dropped connection first.
-            if p.from_addon() {
+            if !mv && p.from_addon() {
                 let (clip, failed, slow) = (!v.loading() && stand_in_clip(v.duration()), v.failed().is_some(), v.open_timed_out());
                 let done = (!p.opened && p.recovery_tries == 0) || p.recovery_tries >= 2 || v.engine_unsupported();
                 let why = if clip { "clip" } else if !done { "" } else if failed && v.engine_unsupported() { "unsupported" } else if failed { "failed" } else if slow { "slow" } else { "" };
@@ -9407,8 +10076,13 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             let why = why.or_else(|| stuck.then(|| if p.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string()));
             // With seconds of it loaded, waiting for more isn't why.
             if stuck { p.unplayable |= !p.has_played && v.held().is_some_and(|(_, to)| to - v.time() >= 3.0); (p.opened, p.stuck_at) = (p.has_played, None); p.has_played = false; }
-            if why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
+            if !mv && why.as_deref().is_some_and(|why| p.in_use.refused(why)) { p.opened = false; tx.wake_after(std::time::Duration::from_millis(16)); return true; }
             if let Some(why) = why {
+                if mv {
+                    p.error = Some(format!("Couldn't play this ({why})"));
+                    tx.wake_after(std::time::Duration::from_millis(250));
+                    return true;
+                }
                 let at = p.checkpoint;
                 // Standing still isn’t paused: it plays again once it is back.
                 let was_playing = v.playing() || stuck;
@@ -9490,6 +10164,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if p.recovery_tries > 0 && v.playing() && !v.loading() && now - p.recovered_at > 60.0 { p.recovery_tries = 0; }
             // With autoplay off a film stays at its end, once.
             if v.ended() && (p.is_live() || s.prefs.autoplay || v.playing()) {
+                if mv {
+                    p.error = Some("This stream ended.".into());
+                    tx.wake_after(std::time::Duration::from_millis(250));
+                    return true;
+                }
                 // Many providers close a channel's connection now and then. Only one that stays closed has ended.
                 if p.is_live() && p.recovery_tries < 4 {
                     p.recovery_tries += 1;
@@ -9843,6 +10522,11 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if s.account_open && !ui::on_tv() && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
+    #[cfg(engine)]
+    if s.play.is_none() && s.multiview.is_some() && ev.key == Key::Escape && !tx.key_repeat() {
+        if s.mv_chooser { s.mv_chooser = false; tx.instant(); return true; }
+        if s.multiview.as_ref().is_some_and(|m| m.panes.is_empty()) { s.release_multiview(); tx.instant(); return true; }
+    }
     if s.play.is_some() {
         // Player popovers and secondary panels are modal focus traps on every build that can
         // show them: arrows/OK/space belong to the panel, and only transport media keys pass
@@ -9868,6 +10552,16 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if panels {
+            if let Key::Media(m) = &ev.key { return media_key_action(s, m, tx); }
+            return false;
+        }
+        #[cfg(engine)]
+        if s.multiview.is_some() {
+            if ev.key == Key::Escape && !tx.key_repeat() {
+                if s.mv_chooser { s.mv_chooser = false; tx.instant(); return true; }
+                s.alongside_back(tx);
+                return true;
+            }
             if let Key::Media(m) = &ev.key { return media_key_action(s, m, tx); }
             return false;
         }
@@ -10734,6 +11428,26 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         show_season_sources: None, show_season_download_open: false, show_season_source: None, show_season_episodes: Vec::new(), show_season_sizes_loading: false, show_season_note: None, show_quick_note: None, show_season_gen: 0, show_season_target: None, show_season_sizes_gen: 0, show_season_sizes_target: None,
         player_episodes: false, player_title: None, player_episode_season: None,
         play: None,
+        #[cfg(engine)]
+        multiview: None,
+        #[cfg(engine)]
+        mv_chooser: false,
+        #[cfg(engine)]
+        mv_capacity: None,
+        #[cfg(engine)]
+        mv_holder: None,
+        #[cfg(engine)]
+        mv_lanes: HashMap::new(),
+        #[cfg(engine)]
+        mv_pending: Vec::new(),
+        #[cfg(engine)]
+        mv_seq: 0,
+        #[cfg(engine)]
+        mv_max: 0,
+        #[cfg(engine)]
+        mv_volume: 1.0,
+        #[cfg(engine)]
+        mv_bound: None,
         images: Images::blank(),
         clock: 0.0, volume_saved_at: -1.0,
         waker: None,
@@ -13231,5 +13945,283 @@ mod tests {
         assert_eq!(copy_watch::art(), 1, "an artwork change was copied once");
         assert_eq!(copy_watch::focus(), 0, "unchanged focus was not copied with it");
     }
-}
 
+    #[cfg(engine)]
+    mod alongside {
+        use super::*;
+        use crate::backend::{self, Backend};
+        use crate::in_use::Holder;
+        use crate::multiview::{Accepted, Claimed, Multiview, Proposed, Rejected};
+        use rune::{NativeSurface, Tx};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone)]
+        struct Probe {
+            surface: NativeSurface,
+            log: Arc<Mutex<Vec<String>>>,
+            failed: Arc<Mutex<Option<String>>>,
+            unsupported: Arc<AtomicBool>,
+            loading: Arc<AtomicBool>,
+            playing: Arc<AtomicBool>,
+            at: Arc<Mutex<f64>>,
+            dur: Arc<Mutex<f64>>,
+        }
+
+        impl Probe {
+            fn new() -> Self {
+                Self { surface: NativeSurface::new(), log: Arc::new(Mutex::new(Vec::new())), failed: Arc::new(Mutex::new(None)),
+                    unsupported: Arc::new(AtomicBool::new(false)), loading: Arc::new(AtomicBool::new(false)),
+                    playing: Arc::new(AtomicBool::new(false)), at: Arc::new(Mutex::new(0.0)), dur: Arc::new(Mutex::new(0.0)) }
+            }
+            fn events(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
+            fn clear_log(&self) { self.log.lock().unwrap().clear(); }
+            fn set_time(&self, t: f64) { *self.at.lock().unwrap() = t; }
+            fn set_duration(&self, d: f64) { *self.dur.lock().unwrap() = d; }
+            fn set_unsupported(&self) { self.unsupported.store(true, Ordering::Relaxed); }
+        }
+
+        impl Backend for Probe {
+            fn surface(&self) -> &NativeSurface { &self.surface }
+            fn engine_unsupported(&self) -> bool { self.unsupported.load(Ordering::Relaxed) }
+            fn failed(&self) -> Option<String> { self.failed.lock().unwrap().clone() }
+            fn loading(&self) -> bool { self.loading.load(Ordering::Relaxed) }
+            fn ended(&self) -> bool { false }
+            fn playing(&self) -> bool { self.playing.load(Ordering::Relaxed) }
+            fn time(&self) -> f64 { *self.at.lock().unwrap() }
+            fn duration(&self) -> f64 { *self.dur.lock().unwrap() }
+            fn speed(&self) -> f64 { 1.0 }
+            fn set_playing(&self, play: bool) { self.playing.store(play, Ordering::Relaxed); self.log.lock().unwrap().push(format!("playing:{play}")); }
+            fn seek(&self, to: f64) { *self.at.lock().unwrap() = to; self.log.lock().unwrap().push(format!("seek:{to}")); }
+            fn set_speed(&self, _: f64) {}
+            fn set_volume(&self, volume: f32) { self.log.lock().unwrap().push(format!("volume:{volume}")); }
+            fn set_audible(&self, on: bool, volume: f32) { self.log.lock().unwrap().push(format!("audible:{on}:{volume}")); }
+            fn tracks(&self) -> Arc<[backend::Track]> { Arc::from(Vec::<backend::Track>::new()) }
+            fn audio_track(&self) -> i32 { -1 }
+            fn select_audio(&self, _: i32) {}
+            fn subtitle_track(&self) -> i32 { -1 }
+            fn select_subtitle(&self, _: i32) {}
+            fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+            fn set_subtitles(&self, _: crate::subs::How) {}
+            fn badge(&self) -> Option<String> { None }
+            fn reading(&self) -> Option<backend::Reading> { None }
+            fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+        }
+
+        fn new_state() -> State {
+            let handle: rune::AppHandle<State> = rune::AppHandle { shared: Arc::new(Default::default()) };
+            crate::first_state(handle, crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true)
+        }
+
+        fn item(key: &str, title: &str) -> Playing {
+            Playing { title: title.into(), subtitle: Some("Detail".into()), media_key: key.into(), ..Default::default() }
+        }
+
+        fn fresh_mv(phone: bool, keys: &[&str]) -> (State, Vec<Probe>) {
+            let mut s = new_state();
+            s.multiview = Some(Multiview::new_for("s-test".into(), phone));
+            s.mv_max = if phone { 2 } else { 4 };
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_bound = None;
+            s.mv_lanes.clear();
+            s.mv_pending.clear();
+            s.mv_chooser = false;
+            let mut probes = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let probe = Probe::new();
+                crate::test_backend(Box::new(probe.clone()));
+                let id = format!("p{i}");
+                let playing = item(key, &format!("Title {i}"));
+                s.open_claimed_pane(&Proposed::new(id.clone(), playing), &Accepted { id, k: (*key).into(), source: "login".into() });
+                probes.push(probe);
+            }
+            (s, probes)
+        }
+
+        #[test]
+        fn opening_alongside_keeps_the_single_play_as_the_first_pane() {
+            let mut s = new_state();
+            let mut tx = Tx::default();
+            let probe = Probe::new();
+            let p = s.make_play(item("live|u|a", "One"), vec![], Box::new(probe.clone()), 0.0, false);
+            s.play = Some(p);
+            s.open_alongside("player", &mut tx);
+            let m = s.multiview.as_ref().expect("a Multiview session");
+            assert_eq!(m.panes.len(), 1);
+            assert_eq!((m.panes[0].id.as_str(), m.panes[0].item.media_key.as_str()), ("p0", "live|u|a"));
+            assert!(s.mv_chooser, "the chooser opens");
+            assert!(!m.session.is_empty());
+            assert!(s.play.as_ref().and_then(|p| p.video.as_ref()).is_some(), "the play still drives the pane");
+            s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
+            assert!(probe.events().contains(&"playing:true".to_string()), "the proxy reaches the engine");
+        }
+
+        #[test]
+        fn accepted_panes_open_and_limit_or_holder_rejections_are_explained() {
+            let mut s = new_state();
+            let mut tx = Tx::default();
+            s.open_alongside("game", &mut tx);
+            assert!(s.play.is_none(), "opening the chooser starts nothing");
+            let a = Probe::new();
+            crate::test_backend(Box::new(a.clone()));
+            crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p0".into(), k: "live|u|a".into(), source: "login".into() }], ..Default::default() }));
+            s.alongside_add(item("live|u|a", "A"), &mut tx);
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!(m.panes.len(), 1);
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|a");
+            assert!(a.events().iter().any(|e| e.starts_with("audible:true:")), "the first pane hears itself");
+            crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p1".into(), why: "limit".into(), holder: None }], note: Some("One stream at a time".into()), ..Default::default() }));
+            s.alongside_add(item("live|u|b", "B"), &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().panes.len(), 1, "a rejected pane never opens");
+            assert_eq!(s.multiview.as_ref().unwrap().note.as_deref(), Some("One stream at a time"));
+            let holder = Holder { device: "d".into(), name: "Living room TV".into(), title: "Film".into(), ..Default::default() };
+            crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p2".into(), why: "holder".into(), holder: Some(holder.clone()) }], ..Default::default() }));
+            s.alongside_add(item("live|u|b", "B"), &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().panes.len(), 1);
+            let words = holder.words();
+            assert_eq!(s.multiview.as_ref().unwrap().note.as_deref(), Some(words.as_str()));
+            assert_eq!(s.mv_holder, Some(holder.clone()));
+            assert_eq!(s.play.as_ref().unwrap().in_use.holder, Some(holder));
+        }
+
+        #[test]
+        fn choosing_a_pane_moves_the_sound_and_the_players_backend_to_it() {
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            for p in &probes { p.clear_log(); }
+            s.alongside_choose(1, &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().chosen, 1);
+            assert!(probes[0].events().contains(&"audible:false:0".to_string()));
+            assert!(probes[1].events().iter().any(|e| e.starts_with("audible:true:")));
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|b");
+            probes[1].clear_log();
+            s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
+            assert!(probes[1].events().contains(&"playing:true".to_string()));
+            assert!(!probes[0].events().contains(&"playing:true".to_string()));
+            s.alongside_choose(99, &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().chosen, 1, "out of range is ignored");
+        }
+
+        #[test]
+        fn swap_full_and_back_keep_the_chosen_pane_and_restore_the_layout() {
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b", "live|u|c"]);
+            let mut tx = Tx::default();
+            s.alongside_choose(1, &mut tx);
+            s.alongside_layout();
+            assert_eq!(s.multiview.as_ref().unwrap().layout, crate::multiview::Arrangement::Grid);
+            for p in &probes { p.clear_log(); }
+            s.alongside_swap(2);
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!(m.panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p0", "p2", "p1"]);
+            assert_eq!(m.chosen, 1);
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|c");
+            assert!(probes[2].events().iter().any(|e| e.starts_with("audible:true:")));
+            assert!(probes[0].events().contains(&"audible:false:0".to_string()));
+            s.alongside_full(2, &mut tx);
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!((m.full, m.chosen), (Some(2), 2));
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|b");
+            s.alongside_swap(0);
+            assert_eq!(s.multiview.as_ref().unwrap().panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p0", "p2", "p1"], "swap is ignored while full");
+            s.alongside_back(&mut tx);
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!((m.full, m.chosen, m.layout), (None, 1, crate::multiview::Arrangement::Grid));
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|c");
+            s.alongside_back(&mut tx);
+            assert!(s.multiview.is_none() && s.play.is_none(), "Back from the grid leaves Multiview");
+            assert!(crate::test_take_ended().contains(&"s-test".to_string()));
+        }
+
+        #[test]
+        fn a_decoder_failure_drops_only_that_pane_and_keeps_the_others_playing() {
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b", "live|u|c"]);
+            let mut tx = Tx::default();
+            s.alongside_choose(1, &mut tx);
+            probes[1].set_unsupported();
+            crate::test_claim_reply(Ok(Claimed { accepted: vec![
+                Accepted { id: "p0".into(), k: "live|u|a".into(), source: "login".into() },
+                Accepted { id: "p2".into(), k: "live|u|c".into(), source: "login".into() },
+            ], ..Default::default() }));
+            assert!(s.poll_multiview(1.0, &mut tx));
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!(m.panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p0", "p2"]);
+            assert_eq!(m.note.as_deref(), Some("This device can't decode 3 streams at once; playing 2"));
+            assert!(!s.mv_lanes.contains_key("p1"), "the failed pane's lane is freed");
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|c");
+            assert!(probes[2].events().iter().any(|e| e.starts_with("audible:true:")));
+        }
+
+        #[test]
+        fn closing_panes_keeps_the_rest_and_closing_the_last_stops_the_player() {
+            let (mut s, _probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p0".into(), k: "live|u|a".into(), source: "login".into() }], ..Default::default() }));
+            s.alongside_close(1, &mut tx);
+            let m = s.multiview.as_ref().unwrap();
+            assert_eq!(m.panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p0"]);
+            assert_eq!(s.play.as_ref().unwrap().item.media_key, "live|u|a");
+            assert!(!s.mv_lanes.contains_key("p1"));
+            s.alongside_close(99, &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().panes.len(), 1, "out of range does nothing");
+            s.alongside_close(0, &mut tx);
+            assert!(s.multiview.is_none() && s.play.is_none());
+            assert!(crate::test_take_ended().contains(&"s-test".to_string()));
+        }
+
+        #[test]
+        fn a_phone_refuses_a_third_pane_without_asking_anyone() {
+            let (mut s, _probes) = fresh_mv(true, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            crate::test_claim_reply(Err("must not be asked".into()));
+            s.alongside_add(item("live|u|c", "C"), &mut tx);
+            assert_eq!(s.multiview.as_ref().unwrap().panes.len(), 2);
+            assert!(s.mv_pending.is_empty());
+            assert_eq!(s.multiview.as_ref().unwrap().note.as_deref(), Some("This device can play at most 2 streams at once."));
+            assert!(crate::test_claim_pending(), "no claim was sent for the refused third pane");
+            crate::test_clear_claim();
+        }
+
+        #[test]
+        fn stop_releases_the_core_session_and_saves_the_chosen_position() {
+            let (mut s, probes) = fresh_mv(false, &["movie|u|a", "movie|u|b"]);
+            let mut tx = Tx::default();
+            for p in &probes { p.set_time(30.0); p.set_duration(120.0); }
+            s.alongside_choose(1, &mut tx);
+            crate::test_take_positions();
+            s.stop(&mut tx);
+            assert!(crate::test_take_ended().contains(&"s-test".to_string()));
+            let positions = crate::test_take_positions();
+            assert_eq!(positions.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&positions[0]).unwrap();
+            assert_eq!(body["key"], "movie|u|b");
+            assert_eq!(body["p"], 30000);
+            assert_eq!(body["d"], 120000);
+            assert!(s.multiview.is_none() && s.play.is_none());
+        }
+
+        #[cfg(linked)]
+        #[test]
+        fn presence_lists_one_row_per_pane_with_the_chosen_id() {
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            probes[0].playing.store(true, Ordering::Relaxed);
+            probes[1].playing.store(true, Ordering::Relaxed);
+            s.alongside_choose(1, &mut tx);
+            crate::devices::say(&mut s);
+            let p = crate::devices::last_presence().expect("a presence was sent");
+            let panes = p["panes"].as_array().expect("panes array");
+            assert_eq!(panes.len(), 2);
+            assert_eq!(panes[0]["id"], "p0");
+            assert_eq!(panes[1]["id"], "p1");
+            assert_eq!(panes[0]["item"]["playlist"], "u");
+            assert_eq!(panes[0]["item"]["id"], "a");
+            assert_eq!(panes[1]["item"]["kind"], "live");
+            assert_eq!(panes[1]["title"], "Title 1");
+            assert_eq!(panes[1]["detail"], "Detail");
+            assert_eq!(panes[1]["playing"], true);
+            assert_eq!(p["chosen"], "p1");
+            assert_eq!(p["item"]["id"], "b", "the old single item is the chosen pane");
+        }
+    }
+}
