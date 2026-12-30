@@ -309,10 +309,12 @@ fn choices(s: &State) -> Vec<Choice> {
     // Every cached title page offers its copies and own files: `s.open` keeps the pages behind the current one and
     // `s.titles` the recent cache, so a library or watchlist title's own file stays reachable after its page closes.
     let mut pages: Vec<&crate::Open> = s.open.iter().chain(s.titles.iter().map(|(_, o)| o)).collect();
-    if let Some(lib) = &s.library {
-        let (keys, ids) = library_cards(lib);
-        let mine = |o: &crate::Open| keys.contains(o.card.key.as_str()) || o.card.tmdb.is_some_and(|t| ids.contains(&(t, o.card.show)));
-        pages.sort_by_cached_key(|o| !mine(*o));
+    if pages.len() > 1 {
+        if let Some(lib) = &s.library {
+            let (keys, ids) = library_cards(lib);
+            let mine = |o: &crate::Open| keys.contains(o.card.key.as_str()) || o.card.tmdb.is_some_and(|t| ids.contains(&(t, o.card.show)));
+            pages.sort_by_cached_key(|o| !mine(*o));
+        }
     }
     for o in pages {
         let Some(page) = &o.page else { continue };
@@ -1053,6 +1055,45 @@ mod tests {
         assert!(rows.iter().any(|c| c.title == "Own Film · My File" && matches!(&c.pick, Pick::Item(p) if p.media_key == "own:file1")),
             "the remembered own file is still offered after polling");
         assert!(says(&rt, "Own Film · My File"), "the remembered own-file row is drawn in the chooser");
+    }
+
+    #[test]
+    fn the_chooser_skips_the_library_scan_when_at_most_one_title_page_needs_ordering() {
+        let card = |n: usize| ModelCard { key: format!("page-{n}"), title: format!("Title {n}"), ..Default::default() };
+        let page = |n: usize| TitlePage {
+            card: card(n),
+            own: vec![Episode { label: "File".into(), media_key: format!("own:file-{n}"), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut rt = runtime(size(), move |s| {
+            s.library = Some(Library {
+                owned: (0..40).map(|i| ModelCard { key: format!("own-{i}"), title: format!("Own {i}"), owned: true, ..Default::default() }).collect(),
+                watchlist: (0..40).map(|i| ModelCard { key: format!("saved-{i}"), title: format!("Saved {i}"), show: true, tmdb: Some(i), ..Default::default() }).collect(),
+                ..Default::default()
+            });
+            s.multiview = Some(Multiview::new_for("s-page-cost".into(), phone_layout()));
+            s.mv_max = crate::multiview::max_panes(phone_layout());
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+        });
+        let _ = take_library_cards_read();
+        let _ = choices(&rt.state);
+        assert_eq!(take_library_cards_read(), 0, "no cached title pages: nothing to order, so the library is not scanned");
+        rt.update(|s, _| {
+            let c = card(0);
+            s.titles.push_back((0.0, crate::Open { card: c, page: Some(page(0)), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }));
+        });
+        let _ = take_library_cards_read();
+        assert!(choices(&rt.state).iter().any(|c| c.title == "Title 0 · File"), "the one cached page is still offered");
+        assert_eq!(take_library_cards_read(), 0, "one cached title page needs no ordering, so the library is not scanned");
+        rt.update(|s, _| {
+            let c = card(1);
+            s.titles.push_back((0.0, crate::Open { card: c, page: Some(page(1)), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }));
+        });
+        let _ = take_library_cards_read();
+        assert!(choices(&rt.state).iter().any(|c| c.title == "Title 1 · File"), "both cached pages are offered");
+        assert_eq!(take_library_cards_read(), 80, "with pages to order, each library card is read once");
     }
 
     #[test]
