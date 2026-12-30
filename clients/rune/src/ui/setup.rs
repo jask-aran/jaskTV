@@ -59,7 +59,7 @@ fn heading(words: &str, z: &Sizes) -> El { label(words, 24.0 * z.k, 700.0, c(INK
 /// Log in (which signs up too), add one of the sources, or go in to what is free to watch.
 fn choose(s: &State, z: &Sizes) -> Vec<El> {
     let k = z.k;
-    let mark_w = if z.phone { 196.0 } else { 254.0 * k };
+    let mark_w = if z.phone { 216.0 } else { 280.0 * k };
     let mark_h = mark_w * icons::WORDMARK_TALL;
     let mark = el().w(mark_w).h(mark_h).clip_corners([0.0; 4]).child(icon(&icons::WORDMARK, mark_w).color(c(0xF4F4F4)).pin(Some(0.0), Some((mark_h - mark_w) / 2.0), None, None));
     let log_in = wide_button("welcome-signin", "Log in to zedTV", z, |s, tx| { s.open_sign_in(); tx.focus_when_shown(if on_tv() { "signin-back" } else { "sign-in" }, true); });

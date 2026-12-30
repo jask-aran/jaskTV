@@ -2479,7 +2479,7 @@ fn sidebar(s: &State, h: f32) -> El {
     let room = available - fixed - 2.0 * pad;
     let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(gap), Some(edge()), None, Some(gap)).w(page_start() - gap).radius(20.0), 24.0)
         .px(10.0).pb(pad).pt(if mac() { 0.0 } else { pad }).directional_focus();
-    let logo_width = (page_start() - gap - 32.0).clamp(96.0, if mac() { icons::WORDMARK_W[0] } else { 130.0 });
+    let logo_width = (page_start() - gap - 32.0).clamp(96.0, if mac() { icons::WORDMARK_W[0] } else { 140.0 });
     let logo_height = logo_width * icons::WORDMARK_TALL;
     let logo = el().w(logo_width).h(logo_height).clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, logo_width).color(c(0xF4F4F4))
