@@ -2060,7 +2060,7 @@ mod tests {
         let _ = release_tx.send(());
         writer.join().unwrap().unwrap();
         queuer.join().unwrap();
-        assert!(matches!(second, Ok(Ok(()))), "a second profile wrote while the first batch was waiting: {second:?}");
+        assert!(matches!(&second, Ok(Ok(()))), "a second profile wrote while the first batch was waiting: {second:?}");
         let d = memory.0.lock().unwrap();
         assert_eq!(d.change_calls, 2, "one state write plus one queue record path used the batch op");
         assert!(d.change_rows >= 122, "the 120 sent marks and meta went in one batch");
