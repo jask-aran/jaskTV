@@ -1101,4 +1101,119 @@ mod tests {
         assert!((tabs[0] + tabs[2] - (row[0] + row[2])).abs() <= 1.0, "the choice and the rows share a right edge: tabs end {} rows end {}", tabs[0] + tabs[2], row[0] + row[2]);
     }
 
+    /// A rule reply on the real POST callback path redraws its badge and note, and a failed reply redraws its error,
+    /// without `made_up` doing the work synchronously on the press.
+    #[test]
+    fn a_rule_reply_on_the_callback_path_redraws_its_badge_and_note() {
+        let _ = crate::recordings::take_record_posts();
+        let card = crate::Card { key: "show:1".into(), tmdb: Some(1), show: true, title: "Blue Planet II".into(), ..Default::default() };
+        let page = crate::model::TitlePage { own: vec![crate::model::Episode { season: 1, episode: 1, media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
+        let mut rt = headless_runtime(|s| {
+            s.dest = Dest::Library;
+            s.rec.made_up = false;
+            s.open = vec![crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }];
+        });
+        assert!(text(&rt, "Record new episodes"));
+        assert!(!text(&rt, "Recording set") && !text(&rt, "Nothing in the guide matches that yet"));
+        press(&mut rt, "rec-series");
+        frames(&mut rt, 4);
+        let post = crate::recordings::take_record_posts().into_iter().next().expect("the rule POST");
+        assert_eq!(post.path, "/api/recordings/rule");
+        let body: serde_json::Value = serde_json::from_str(&post.body).expect("a JSON rule body");
+        assert_eq!((body["kind"].as_str(), body["key"].as_str()), (Some("series"), Some("Blue Planet II")));
+        crate::net::test_get("/api/recordings", Ok("{}".into()));
+        rt.update(|s, tx| post.answer(s, tx, Ok(serde_json::json!({ "rule": {}, "jobs": [] }))));
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Recording set"), "the rule reply redraws the set badge");
+        assert!(text(&rt, "Nothing in the guide matches that yet"), "the rule reply redraws its note");
+        rt.update(|s, _| { s.rec.rules.remove("series|Blue Planet II"); s.rec.note = None; });
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Record new episodes"));
+        press(&mut rt, "rec-series");
+        frames(&mut rt, 4);
+        let post = crate::recordings::take_record_posts().into_iter().next().expect("the second rule POST");
+        rt.update(|s, tx| post.answer(s, tx, Err("offline".into())));
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Couldn’t set the recording (offline)"), "a failed rule reply redraws its error");
+    }
+
+    /// A stop reply on the real POST callback path redraws the stopped line, and a refusal redraws its error note.
+    #[test]
+    fn a_stop_reply_on_the_callback_path_redraws_its_line_and_error() {
+        let _ = crate::recordings::take_record_posts();
+        let snap = serde_json::json!({
+            "fleet": { "main": "desk", "order": ["desk"], "lowBytes": 0 },
+            "upcoming": [{ "id": "j1", "rule": "r1", "title": "Blue Planet II", "episode": null, "kind": "series", "source": "p1", "channel": "BBC One", "at": 100, "end": 200, "from": 100, "until": 300, "by": { "device": "desk", "name": "Jask’s PC", "profile": "main" }, "state": "planned", "main": true, "to": null, "sport": false, "archive": true }],
+            "now": [], "done": [],
+            "devices": [{ "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 0, "main": true }],
+            "server": false
+        });
+        let mut rt = headless_runtime(|s| {
+            s.dest = Dest::Library;
+            s.rec.made_up = false;
+            let snap: crate::recordings::Snapshot = serde_json::from_value(snap.clone()).unwrap();
+            s.rec.came(snap, 1.0);
+        });
+        press(&mut rt, "rec-upcoming-0");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-stop");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-warn-confirm");
+        frames(&mut rt, 4);
+        let post = crate::recordings::take_record_posts().into_iter().next().expect("the stop POST");
+        assert_eq!(post.path, "/api/recordings/j1/stop");
+        crate::net::test_get("/api/recordings", Ok(snap.to_string()));
+        let answer = serde_json::json!({ "by": { "device": "desk", "name": "Jask’s PC", "profile": "pr:Alice" } });
+        rt.update(|s, tx| post.answer(s, tx, Ok(answer)));
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Stopped by Alice on Jask’s PC"), "the stop reply redraws its line");
+        press(&mut rt, "rec-stop");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-warn-confirm");
+        frames(&mut rt, 4);
+        let post = crate::recordings::take_record_posts().into_iter().next().expect("the refused stop POST");
+        rt.update(|s, tx| post.answer(s, tx, Ok(serde_json::json!({ "error": "the stream is gone" }))));
+        frames(&mut rt, 6);
+        assert!(text(&rt, "the stream is gone"), "a refused action redraws its error note");
+    }
+
+    /// A snapshot reply on the real GET callback path redraws the Library's list.
+    #[test]
+    fn a_snapshot_reply_on_the_callback_path_redraws_the_library_list() {
+        let snap = serde_json::json!({
+            "fleet": { "main": "desk", "order": ["desk"], "lowBytes": 0 },
+            "upcoming": [{ "id": "j1", "rule": "r1", "title": "Blue Planet II", "episode": null, "kind": "series", "source": "p1", "channel": "BBC One", "at": 100, "end": 200, "from": 100, "until": 300, "by": { "device": "desk", "name": "Jask’s PC", "profile": "main" }, "state": "planned", "main": true, "to": null, "sport": false, "archive": true }],
+            "now": [], "done": [],
+            "devices": [{ "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 0, "main": true }],
+            "server": false
+        });
+        crate::net::test_get("/api/recordings", Ok(snap.to_string()));
+        let mut rt = headless_runtime(|s| {
+            s.dest = Dest::Library;
+            s.rec.made_up = false;
+        });
+        assert!(text(&rt, "Nothing scheduled"));
+        rt.update(|s, _| s.load_recordings());
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-upcoming-0").is_some(), "the snapshot reply redraws the Library's list");
+        assert!(text(&rt, "Blue Planet II"));
+    }
+
+    /// A logins reply on the real GET callback path redraws the streams view instead of leaving it loading.
+    #[test]
+    fn a_logins_reply_on_the_callback_path_redraws_the_streams_view() {
+        let logins = serde_json::json!({ "logins": [{ "playlist": "p1", "name": "Home Xtream", "allowed": 1, "counted": 0, "fresh": true, "uses": [], "due": [] }] });
+        crate::net::test_get("/api/recordings/logins", Ok(logins.to_string()));
+        let mut rt = headless_runtime(|s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Recordings);
+            s.rec.streams_open = true;
+        });
+        assert!(text(&rt, "Loading streams and logins…"));
+        rt.update(|s, _| s.load_logins());
+        frames(&mut rt, 6);
+        assert!(text(&rt, "Home Xtream") && text(&rt, "1 allowed"), "the logins reply redraws the streams view");
+        assert!(!text(&rt, "Loading streams and logins…"));
+    }
+
 }

@@ -581,9 +581,7 @@ impl State {
         }
         let body = what.body().to_string();
         let label = what.label();
-        net::post_then(&self.handle, "/api/recordings/rule", body, move |s, r, tx| {
-            if !s.record_rule_came(&mark, label, r) { tx.live_only(); }
-        });
+        post_record(&self.handle, "/api/recordings/rule", body, move |s, r, _tx| { s.record_rule_came(&mark, label, r); });
     }
 
     /// Applies core's answer to a new rule: marks the button, writes its note and fetches the new jobs. True when
@@ -634,13 +632,10 @@ impl State {
         let mut body = json!({});
         if let Some(t) = to { body["to"] = json!(t); }
         let now = crate::net::wall_ms();
-        net::post_then(&self.handle, &path, body.to_string(), move |s, r, tx| {
-            if !s.record_act_came(&id, &act, r, now) { tx.live_only(); }
-        });
+        post_record(&self.handle, &path, body.to_string(), move |s, r, _tx| { s.record_act_came(&id, &act, r, now); });
     }
 
-    /// Applies core's answer to one recording action. True when something drawn changed, so a hidden or unchanged
-    /// answer can use `live_only` instead of rebuilding the view.
+    /// Applies core's answer to one recording action. True when something drawn changed, as the tests check.
     fn record_act_came(&mut self, id: &str, act: &str, r: Result<Value, String>, now: i64) -> bool {
         match r {
             Ok(v) if v.get("error").is_none() => {
@@ -688,6 +683,42 @@ impl State {
         self.play(crate::Playing { media_key: format!("rec|{job}"), title, ..Default::default() }, vec![]);
     }
 }
+
+/// POSTs a recording rule or action. In tests the callback waits in `RECORD_POSTS` for the test to answer on the UI
+/// thread, as `find_subs`'s `ask_post` does.
+fn post_record(handle: &rune::AppHandle<State>, path: &str, body: String,
+    apply: impl FnOnce(&mut State, Result<Value, String>, &mut Tx) + Send + 'static) {
+    #[cfg(not(test))]
+    net::post_then(handle, path, body, apply);
+    #[cfg(test)]
+    {
+        let _ = handle;
+        RECORD_POSTS.with(|q| q.borrow_mut().push(RecordPost { path: path.to_string(), body, apply: Box::new(apply) }));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORD_POSTS: std::cell::RefCell<Vec<RecordPost>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) struct RecordPost {
+    pub(crate) path: String,
+    pub(crate) body: String,
+    apply: Box<dyn FnOnce(&mut State, Result<Value, String>, &mut Tx)>,
+}
+
+#[cfg(test)]
+impl RecordPost {
+    pub(crate) fn answer(self, s: &mut State, tx: &mut Tx, result: Result<Value, String>) {
+        let apply = self.apply;
+        apply(s, result, tx);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn take_record_posts() -> Vec<RecordPost> { RECORD_POSTS.with(|q| std::mem::take(&mut *q.borrow_mut())) }
 
 /// Made-up data for `JASKTV_START=recordings`, `recordings:clash` and `recordings:streams`. Nothing asks core or
 /// opens a stream; every screen's states are drawn, including a stopped line, a partial, a low-disk warning and a clash.
