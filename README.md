@@ -15,7 +15,7 @@ zedTV comes with no movies or channels of its own: you bring yours.
 
 ## Download
 
-**[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Android](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android.apk)** · **[Fire TV and Android TV](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk)** · [All versions](https://github.com/jask-aran/jaskTV/releases)
+**[Windows](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-windows.zip)** · **[Mac](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-mac.zip)** · **[Linux](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-linux.AppImage)** · **[Android](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-android.apk)** · **[Fire TV and Android TV](https://github.com/jask-aran/jaskTV/releases/latest/download/zedTV-firetv.apk)** · [All versions](https://github.com/jask-aran/jaskTV/releases)
 
 On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
 
@@ -50,7 +50,7 @@ On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app need
 | **macOS** | ✅ | ✅ | ✅ | 🟡 Pre-release | ✅ | 🟡 Beta |
 | **iPhone / iPad** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | ✅ | ✅ | 🟡 Sideload |
 | **Apple TV** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | 🟡 Beta | ✅ | ❌ |
-| **Linux** | 🟡 Soon | 🟡 Beta | ✅ | ✅ | ✅ | 🟡 Beta |
+| **Linux** | ✅ | 🟡 Beta | ✅ | ✅ | ✅ | 🟡 Beta |
 | **Samsung / LG TVs** | 🟡 Soon | ❌ | ✅ | ✅ | ✅ | 🟡 Installer |
 | **Roku / consoles** | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
 
@@ -64,6 +64,7 @@ It's written in Rust on [Rune](https://github.com/anomalyco/rune). Every app bui
 tools/rune-android.sh --abi arm64-v8a     # phone; armeabi-v7a for a Fire TV
 tools/rune-win-linux.sh                   # Windows
 tools/rune-mac-linux.sh                   # Mac
+tools/rune-linux.sh                       # Linux
 ```
 
 `clients/rune` is the app, `rust/` what runs inside it, `site/` the website. [AGENTS.md](AGENTS.md) has the rest.

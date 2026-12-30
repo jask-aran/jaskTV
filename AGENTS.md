@@ -16,7 +16,7 @@ Use the real code and design names. When the user describes a component, state i
 
 | Path | What |
 |---|---|
-| `clients/rune/` | **The app** (Rust, on the Rune UI library): Windows, Android phone, Fire TV, browser preview |
+| `clients/rune/` | **The app** (Rust, on the Rune UI library): Windows, Linux, Mac, Android phone, Fire TV, browser preview |
 | `clients/rune/android/` | Its Android side (Kotlin, ExoPlayer/Media3 1.5.0) |
 | `clients/rune/native/` | The Windows player (`jp.c`, on FFmpeg) and our 54 patches to Rune |
 | `rust/core`, `rust/engine`, `rust/torrent` | What every app runs inside: its API, playlists, live TV, sync, home server; shared logic; torrent engine |
@@ -40,7 +40,8 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 | All checks at once, Windows types included | the VPS | `tools/dev/vc.sh` (about 30 s) | `exit 0` three times |
 | Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
 | Windows app, cross-built here | Linux (nix, mingw) | `QUICK=1 tools/rune-win-linux.sh` | `.local/windows/jasktv-rune.exe` + `.dll` |
-| All four apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh 1.1.0-dev.1` (Dev channel) or `1.1.0` (everyone); ask first | a public release, which installed apps offer |
+| All five apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh 1.1.0-dev.1` (Dev channel) or `1.1.0` (everyone); ask first | a public release, which installed apps offer |
+| Linux app | GitHub, on Ubuntu 22.04: built here it only runs here | `tools/rune-linux.sh` | `.local/linux/zedTV-linux.AppImage` |
 | Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh` | `.local/mac-linux/zedTV-mac.zip` |
 | Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
 | Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |
