@@ -635,46 +635,66 @@ fn clip(s: &str, most: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(most).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static ITEM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads a presence row's CastItem once: its media key and its title both come from it.
+fn read_item(v: &Value) -> Option<CastItem> {
+    #[cfg(test)]
+    ITEM_READS.with(|c| c.set(c.get() + 1));
+    serde_json::from_value::<CastItem>(v["item"].clone()).ok()
+}
+
 /// One stream in a presence: `item` as a CastItem, or a plain `mediaKey` for a catch-up key a CastItem can't hold.
-fn present_key(v: &Value) -> Option<(String, String, bool)> {
-    if let Ok(item) = serde_json::from_value::<CastItem>(v["item"].clone()) {
-        if let Some(key) = item.media_key() {
-            return Some((item.playlist, key, item.kind == "live"));
+struct Present {
+    playlist: String,
+    key: String,
+    live: bool,
+    item: Option<CastItem>,
+}
+
+fn present_key(v: &Value) -> Option<Present> {
+    let item = read_item(v);
+    if let Some(i) = &item {
+        if let Some(key) = i.media_key() {
+            let (playlist, live) = (i.playlist.clone(), i.kind == "live");
+            return Some(Present { playlist, key, live, item });
         }
     }
     let key = v["mediaKey"].as_str()?;
     let mut parts = key.splitn(3, '|');
     let (kind, playlist, rest) = (parts.next()?, parts.next()?, parts.next()?);
     (matches!(kind, "movie" | "ep" | "live" | "past") && !playlist.is_empty() && !rest.is_empty())
-        .then(|| (playlist.to_string(), key.to_string(), kind == "live"))
+        .then(|| Present { playlist: playlist.to_string(), key: key.to_string(), live: kind == "live", item })
 }
 
 /// A presence's streams, one per pane, or its old single item when it has no usable panes. The second value is the row id.
-fn pane_views(p: &Value) -> Vec<(&Value, String)> {
+fn pane_views(p: &Value) -> Vec<(&Value, String, Present)> {
     let mut out = Vec::new();
     if let Some(panes) = p["panes"].as_array() {
         let mut ids = HashSet::new();
         for pane in panes.iter().take(MOST_PANES) {
-            if present_key(pane).is_none() {
-                continue;
-            }
+            let Some(read) = present_key(pane) else { continue };
             let Some(id) = pane["id"].as_str().filter(|id| !id.is_empty()) else { continue };
             let id = clip(id, 32);
             if ids.insert(id.clone()) {
-                out.push((pane, format!("{PANE}{id}")));
+                out.push((pane, format!("{PANE}{id}"), read));
             }
         }
     }
-    if out.is_empty() && present_key(p).is_some() {
-        out.push((p, PLAYER.to_string()));
+    if out.is_empty() {
+        if let Some(read) = present_key(p) {
+            out.push((p, PLAYER.to_string(), read));
+        }
     }
     out
 }
 
 /// One presence row as a logins row; each pane inherits the device's who and art from the top-level presence.
-fn open_of(p: &Value, v: &Value, id: String) -> Option<Open> {
-    let (playlist, key, key_live) = present_key(v)?;
-    let item: Option<CastItem> = serde_json::from_value(v["item"].clone()).ok();
+fn open_of(p: &Value, v: &Value, id: String, read: Present) -> Option<Open> {
+    let Present { playlist, key, live: key_live, item } = read;
     let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let title = if text("title").is_empty() { item.map_or_else(String::new, |i| i.title) } else { text("title") };
     let pick = |k: &str| if v.get(k).is_some_and(|x| !x.is_null()) { v[k].clone() } else { p[k].clone() };
@@ -694,15 +714,12 @@ fn open_of(p: &Value, v: &Value, id: String) -> Option<Open> {
 
 /// What a presence says is open: a row per pane (`mv:<id>`), falling back to the old single player.
 fn players(p: &Value) -> Vec<Open> {
-    pane_views(p).into_iter().filter_map(|(v, id)| open_of(p, v, id)).collect()
+    pane_views(p).into_iter().map(|(v, id, read)| open_of(p, v, id, read)).collect()
 }
 
 /// The local presence's rows, one per pane: (row id, playlist, key, live).
 fn present_keys(p: &Value) -> Vec<(String, String, String, bool)> {
-    pane_views(p).into_iter().filter_map(|(v, id)| {
-        let (playlist, key, live) = present_key(v)?;
-        Some((id, playlist, key, live))
-    }).collect()
+    pane_views(p).into_iter().map(|(_, id, read)| (id, read.playlist, read.key, read.live)).collect()
 }
 
 /// One local row: its row id (`player` or `mv:<id>`), its login, its media key, and whether it is live.
@@ -2269,6 +2286,27 @@ mod tests {
         assert!(o.who.is_null() && o.art.is_null(), "it doesn't say who");
         assert!(players(&json!({ "device": "tv", "remote": true })).is_empty(), "nothing playing");
         assert!(players(&json!({ "title": "A recording", "kind": "recording" })).is_empty(), "not from a playlist");
+    }
+
+    /// Each presence row's CastItem is read once, for both its key and its title, not once per asker.
+    #[test]
+    fn a_presence_item_is_read_once_per_row() {
+        let p = json!({ "title": "X", "playing": true,
+            "item": { "kind": "movie", "playlist": "p1", "id": "7", "title": "X", "positionMs": 1, "durationMs": 2 } });
+        let reads = || ITEM_READS.with(|c| { let n = c.get(); c.set(0); n });
+        ITEM_READS.with(|c| c.set(0));
+        assert_eq!(players(&p).len(), 1);
+        assert_eq!(reads(), 1, "players read the same item more than once");
+        assert_eq!(present_keys(&p).len(), 1);
+        assert_eq!(reads(), 1, "present_keys read the item more than once");
+        let two = presence(json!([pane("p0", film("One", "p1", "7"), true), pane("p1", live("Two", "p1", "8"), true)]));
+        assert_eq!(players(&two).len(), 2);
+        assert_eq!(reads(), 2, "two panes are two reads");
+        assert_eq!(present_keys(&two).len(), 2);
+        assert_eq!(reads(), 2, "two panes are two reads for keys too");
+        let past = json!({ "title": "Catch-up", "playing": true, "mediaKey": "past|p1|5|1700000000|60" });
+        assert_eq!(players(&past).len(), 1);
+        assert_eq!(reads(), 1, "a plain mediaKey needs one item read, not three");
     }
 
     fn presence(panes: Value) -> Value {
