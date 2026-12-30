@@ -1393,8 +1393,9 @@ fn watch_alongside_is_offered_only_where_it_can_open() {
     assert_eq!(directly, cfg!(engine) && desktop_layout(), "Watch alongside is on a computer's toolbar only with an engine");
     rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
     frames(&mut rt, 5);
-    let in_sheet = keys(&rt).iter().any(|k| k == "player-alongside" || k == "more-alongside");
-    assert_eq!(in_sheet, cfg!(engine), "the More sheet offers Watch alongside only with an engine");
+    let sheet_key = if desktop_layout() { "more-alongside" } else { "player-alongside" };
+    let in_sheet = keys(&rt).iter().any(|k| k == sheet_key);
+    assert_eq!(in_sheet, cfg!(engine), "the More sheet offers Watch alongside as {sheet_key} only with an engine");
 }
 
 /// Every source origin core can send has its own plain label, and the show source counts read all of them.

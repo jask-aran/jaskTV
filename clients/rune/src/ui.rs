@@ -9382,6 +9382,7 @@ mod desktop_player_tests {
         let exact = desktop_dense_plan_width(&standard, 44.0, 10.0, 110.5, false);
         let tight = desktop_dense_plan(exact, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, true);
         assert!(tight.more, "the row makes room for More: {tight:?}");
+        assert!(!tight.alongside, "the direct button gives way to the More sheet: {tight:?}");
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, false) <= exact);
         // A phone on its side and a TV fit the ordinary row without More, so the More pill must be added for it.
         let phone = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, false, false, false, false, true);
