@@ -1073,7 +1073,7 @@ mod tests {
     #[test]
     fn subtitle_backgrounds_use_mpv_names_and_reset_each_other() {
         let how = How { strength: 1, ..Default::default() };
-        let prop = |p: &[(&str, String)], name: &str| p.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v.as_str());
+        fn prop<'a>(p: &'a [(&str, String)], name: &str) -> Option<&'a str> { p.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v.as_str()) }
         for (back, style) in [(crate::subs::NO_BACK, "outline-and-shadow"), (crate::subs::SHADOW, "outline-and-shadow"),
             (crate::subs::OUTLINE, "outline-and-shadow"), (crate::subs::BOX, "opaque-box")] {
             let p = subtitle_props(&How { back, ..how });

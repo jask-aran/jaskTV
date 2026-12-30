@@ -6,6 +6,7 @@ export CARGO_HOME=$PWD/cargo RUSTUP_HOME=$PWD/rustup PATH=$PWD/cargo/bin:$PATH C
 trap 'kill $guard 2>/dev/null' EXIT
 rsync -a --delete src/clients/rune/ rune/examples/jasktv/ && sed -i "s|path = \"../../rust/core\"|path = \"$PWD/src/rust/core\"|" rune/examples/jasktv/Cargo.toml
 cd rune; mode=$1; shift; t=$SECONDS
-if [ "$mode" = check ]; then cargo check -p jasktv --lib --target wasm32-unknown-unknown --features demo "$@"
+if [ "$mode" = linux ]; then cargo check -p jasktv --lib --features mpv --profile test "$@"
+elif [ "$mode" = check ]; then cargo check -p jasktv --lib --target wasm32-unknown-unknown --features demo "$@"
 else scripts/web-build.sh jasktv --no-html --features demo --out "$PWD/target/jasktv-demo" "$@"; fi
 c=$?; echo "exit $c after $((SECONDS-t))s"; df -h / | tail -1; du -sh target | cut -f1; exit $c

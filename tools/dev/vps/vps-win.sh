@@ -8,4 +8,4 @@ rustup target add x86_64-pc-windows-gnu
 rsync -a --delete src/clients/rune/ rune/examples/jasktv/ && sed -i "s|path = \"../../rust/core\"|path = \"$PWD/src/rust/core\"|" rune/examples/jasktv/Cargo.toml
 # Type checking only: the player's C part and the icon are left out.
 printf 'fn main() { let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()); rune_i18n::codegen::generate_with(std::path::Path::new("i18n"), &out, rune_i18n::codegen::Options::new().with_icu(true).with_later(false)).unwrap(); println!("cargo::rustc-check-cfg=cfg(engine)"); println!("cargo::rustc-check-cfg=cfg(linked)"); println!("cargo:rustc-cfg=engine"); println!("cargo:rustc-cfg=linked"); }\n' > rune/examples/jasktv/build.rs
-cd rune; cargo check -p jasktv --lib --target x86_64-pc-windows-gnu && cargo check -p jasktv --lib --profile test --target x86_64-pc-windows-gnu; echo "exit $? after $((SECONDS-t))s"
+cd rune; cargo check -p jasktv --lib --target x86_64-pc-windows-gnu; echo "exit $? after $((SECONDS-t))s"
