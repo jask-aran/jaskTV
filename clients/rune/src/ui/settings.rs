@@ -485,7 +485,7 @@ fn watch_history(s: &State) -> Vec<El> {
     let services = s.integrations.as_ref().and_then(|v| v["services"].as_array()).cloned().unwrap_or_default();
     let mut rows = Vec::new();
     for name in ["trakt", "simkl"] {
-        let label = crate::service_name(name);
+        let named = crate::service_name(name);
         let svc = services.iter().find(|v| v["name"].as_str() == Some(name));
         let connected = svc.is_some_and(|v| v["connected"] == true);
         let pending = s.integration_pending.as_ref().filter(|p| p["service"].as_str() == Some(name));
@@ -493,7 +493,7 @@ fn watch_history(s: &State) -> Vec<El> {
         let url = pending.and_then(|p| p["url"].as_str()).filter(|u| !u.is_empty());
         if let Some(code) = code {
             let mut words = col().grow(1.0).shrink().min_w(0.0).gap(6.0)
-                .child(label(format!("Connect {label} · {who}"), if on_tv() { 15.0 } else { 14.0 }, 600.0, c(INK)).wrap())
+                .child(label(format!("Connect {named} · {who}"), if on_tv() { 15.0 } else { 14.0 }, 600.0, c(INK)).wrap())
                 .child(label(code.to_string(), if on_tv() { 28.0 } else { 22.0 }, 700.0, c(INK)).key(format!("{name}-code")));
             if let Some(url) = url {
                 words = words.child(small(format!("Go to {url} and enter the code")));

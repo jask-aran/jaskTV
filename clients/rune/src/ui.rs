@@ -5620,7 +5620,7 @@ pub(crate) fn origin_label(origin: &str) -> String {
 
 /// Whether some of a title's files are the library's own, which can be looked after here (Jellyfin's can't).
 fn of_this_library(page: &TitlePage) -> bool {
-    page.own.iter().any(|e| e.media_key.strip_prefix("own:").is_some_and(|r| !model::ServerKind::ALL.iter().any(|k| r.starts_with(k.prefix()))))
+    page.own.iter().any(|e| e.media_key.strip_prefix("own:").is_some_and(|r| !crate::model::ServerKind::ALL.iter().any(|k| r.starts_with(k.prefix()))))
 }
 
 /// Whether a phone's facts, with the genres after them, fit on one line at `width`. Rune measures text as it draws it,
@@ -12049,19 +12049,19 @@ pub(crate) fn qr_rows(text: &str) -> Vec<String> {
         r as u8
     }
     let ecc = |msg: &[u8]| -> Vec<u8> {
-        let mut gen = vec![1u8];
+        let mut generator = vec![1u8];
         let mut pow = 1u8;
         for _ in 0..ec_cw {
-            let mut next = vec![0u8; gen.len() + 1];
-            for (i, &coef) in gen.iter().enumerate() { next[i] ^= coef; next[i + 1] ^= mul(coef, pow); }
-            gen = next;
+            let mut next = vec![0u8; generator.len() + 1];
+            for (i, &coef) in generator.iter().enumerate() { next[i] ^= coef; next[i + 1] ^= mul(coef, pow); }
+            generator = next;
             pow = mul(pow, 2);
         }
         let mut rem = vec![0u8; msg.len() + ec_cw];
         rem[..msg.len()].copy_from_slice(msg);
         for i in 0..msg.len() {
             let coef = rem[i];
-            if coef != 0 { for j in 0..gen.len() { rem[i + j] ^= mul(gen[j], coef); } }
+            if coef != 0 { for j in 0..generator.len() { rem[i + j] ^= mul(generator[j], coef); } }
         }
         rem[msg.len()..].to_vec()
     };
