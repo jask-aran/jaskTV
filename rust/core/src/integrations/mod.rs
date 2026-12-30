@@ -1,0 +1,258 @@
+//! Watch history shared with Trakt and Simkl: per profile, the union of local watched positions and what the service
+//! holds, pushed only after a pull, with removals only when someone confirmed them. The service adapters sit beside
+//! this file; [state] owns persistence, the owner lease and the one-shot worker.
+
+use crate::Core;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+pub(crate) mod state;
+
+/// How a service adapter is opened for one profile's stored connection. J9 registers Trakt and Simkl here once at
+/// startup; with none registered a trigger still returns before spawning anything when nothing is connected.
+pub(crate) type Opener = fn(&Arc<Core>, &str) -> Option<Box<dyn HistoryService>>;
+
+static OPENERS: Mutex<Vec<(Service, Opener)>> = Mutex::new(Vec::new());
+
+pub(crate) fn provide(service: Service, open: Opener) {
+    let mut all = OPENERS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(s, _)| *s != service);
+    all.push((service, open));
+}
+
+/// Start the one-shot history sync worker when at least one service has a connection. No connection means no scan
+/// beyond the settings map and no thread; nothing is pulled, refreshed or pushed without a connected profile.
+pub(crate) fn trigger(core: &Arc<Core>, why: &str) {
+    let store: Arc<dyn state::Store> = Arc::new(state::LinkStore::new(core.clone()));
+    let c = core.clone();
+    let open: Arc<dyn Fn(Service, &str) -> Option<Box<dyn HistoryService>> + Send + Sync> = Arc::new(move |service, profile| {
+        let f = OPENERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == service)
+            .map(|(_, f)| *f);
+        f.and_then(|f| f(&c, profile))
+    });
+    state::trigger_on(store, open, why);
+}
+
+/// The watch-history services we sync with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Service {
+    Trakt,
+    Simkl,
+}
+
+impl Service {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Service::Trakt => "trakt",
+            Service::Simkl => "simkl",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Service> {
+        match name {
+            "trakt" => Some(Service::Trakt),
+            "simkl" => Some(Service::Simkl),
+            _ => None,
+        }
+    }
+
+    /// The account "st" record holding the profile's OAuth tokens.
+    pub(crate) fn connection_key(self, profile: &str) -> String {
+        format!("{}Connection:{profile}", self.name())
+    }
+
+    /// The account "st" record holding the profile's cursor, sent marks and pending events.
+    pub(crate) fn state_key(self, profile: &str) -> String {
+        format!("{}State:{profile}", self.name())
+    }
+
+    /// The account "lease" record saying which device may pull, refresh and push this profile's history.
+    pub(crate) fn lease_key(self, profile: &str) -> String {
+        format!("sync:{profile}:{}", self.name())
+    }
+}
+
+/// One watched film or episode, as both zedTV and the services identify it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Play {
+    pub tmdb: i64,
+    pub show: bool,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub at_ms: i64,
+}
+
+impl Play {
+    /// Stable identity of a title or episode, independent of which copy was watched.
+    pub(crate) fn identity(&self) -> String {
+        if self.show {
+            let season = self.season.map_or_else(|| "-".to_string(), |n| n.to_string());
+            let episode = self.episode.map_or_else(|| "-".to_string(), |n| n.to_string());
+            format!("tv:{}:{season}:{episode}", self.tmdb)
+        } else {
+            format!("movie:{}", self.tmdb)
+        }
+    }
+
+    /// The key recorded in `sent`: identity and when it was watched, in ms.
+    pub(crate) fn key(&self) -> String {
+        format!("{}|{}", self.identity(), self.at_ms)
+    }
+
+    fn valid(&self) -> bool {
+        self.tmdb > 0 && self.at_ms >= 0
+    }
+}
+
+/// What a pull found at the service: the watched plays it returned, and the cursor for the next delta pull.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Pull {
+    pub plays: Vec<Play>,
+    pub cursor: Option<Value>,
+}
+
+/// The service accepted a push (or a removal); its cursor, when the protocol returns one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Ack {
+    pub cursor: Option<Value>,
+}
+
+pub(crate) trait HistoryService: Send + Sync {
+    fn pull(&self, profile: &str, cursor: Option<&Value>) -> Result<Pull, String>;
+    fn push(&self, profile: &str, plays: &[Play]) -> Result<Ack, String>;
+    /// Services override this to delete confirmed removals. Without it a confirmed removal stays pending and says so.
+    fn remove(&self, _profile: &str, _plays: &[Play]) -> Result<Ack, String> {
+        Err("this service cannot remove history".into())
+    }
+}
+
+/// What one reconciliation asks the worker to do: keep this union locally, push these local plays and remove these
+/// confirmed ones. Only confirmed removals ever appear in `remove`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Reconcile {
+    pub union: Vec<Play>,
+    pub push: Vec<Play>,
+    pub remove: Vec<Play>,
+}
+
+fn keep_newest(into: &mut BTreeMap<String, Play>, play: Play) {
+    match into.get(&play.identity()) {
+        Some(old) if old.at_ms >= play.at_ms => {}
+        _ => {
+            into.insert(play.identity(), play);
+        }
+    }
+}
+
+/// Union local and remote watched state, without deleting local watched because a service lacks it. Remote plays are
+/// queued for pushing only when their token is not in `sent` and they are newer than the service's last watch of that
+/// identity. Absence from local is never a removal unless its identity is in `confirmed`.
+pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, confirmed: &BTreeSet<String>) -> Reconcile {
+    let local: Vec<Play> = local.iter().filter(|p| p.valid()).cloned().collect();
+    let remote_plays: Vec<Play> = remote.plays.iter().filter(|p| p.valid()).cloned().collect();
+    let local_ids: BTreeSet<String> = local.iter().map(Play::identity).collect();
+    let mut remote_latest: BTreeMap<String, Play> = BTreeMap::new();
+    for p in &remote_plays {
+        keep_newest(&mut remote_latest, p.clone());
+    }
+    let mut union: BTreeMap<String, Play> = BTreeMap::new();
+    for p in &local {
+        keep_newest(&mut union, p.clone());
+    }
+    let mut remove: BTreeMap<String, Play> = BTreeMap::new();
+    for (id, p) in &remote_latest {
+        if confirmed.contains(id) && !local_ids.contains(id) {
+            // A tombstone already sent is kept as a mark so a stale remote copy doesn't come back or get removed twice.
+            if !sent.contains(&format!("{}|remove", p.key())) && !sent.contains(id) {
+                remove.insert(id.clone(), p.clone());
+            }
+        } else {
+            keep_newest(&mut union, p.clone());
+        }
+    }
+    // Local rewatches may have several timestamps newer than the service's last watch; each is its own event.
+    let mut local_sorted = local.clone();
+    local_sorted.sort_by(|a, b| (a.identity(), a.at_ms).cmp(&(b.identity(), b.at_ms)));
+    let mut seen = BTreeSet::new();
+    let mut push = Vec::new();
+    for p in local_sorted {
+        let token = p.key();
+        if sent.contains(&token) || !seen.insert(token.clone()) {
+            continue;
+        }
+        let last = remote_latest.get(&p.identity()).map_or(-1, |r| r.at_ms);
+        if p.at_ms > last {
+            push.push(p);
+        }
+    }
+    Reconcile {
+        union: union.into_values().collect(),
+        push,
+        remove: remove.into_values().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn film(tmdb: i64, at_ms: i64) -> Play {
+        Play { tmdb, show: false, season: None, episode: None, at_ms }
+    }
+
+    fn episode(tmdb: i64, season: i32, episode: i32, at_ms: i64) -> Play {
+        Play { tmdb, show: true, season: Some(season), episode: Some(episode), at_ms }
+    }
+
+    #[test]
+    fn the_union_keeps_what_either_side_watched_and_pushes_only_newer_local_plays() {
+        let local = [film(1, 100), episode(7, 1, 2, 300)];
+        let remote = Pull {
+            plays: vec![film(1, 50), film(2, 200), episode(7, 1, 2, 300)],
+            cursor: Some(json!("c1")),
+        };
+        let sent = BTreeSet::new();
+        let got = reconcile(&local, &remote, &sent, &BTreeSet::new());
+        assert_eq!(
+            got.union,
+            vec![film(1, 100), film(2, 200), episode(7, 1, 2, 300)]
+        );
+        assert_eq!(got.push, vec![film(1, 100)]);
+        assert!(got.remove.is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_removal_is_never_sent_and_keeps_the_remote_watch() {
+        let remote = Pull { plays: vec![film(1, 200)], cursor: None };
+        let got = reconcile(&[], &remote, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(got.union, vec![film(1, 200)]);
+        assert!(got.push.is_empty() && got.remove.is_empty());
+
+        let confirmed: BTreeSet<String> = [film(1, 200).identity()].into();
+        let got = reconcile(&[], &remote, &BTreeSet::new(), &confirmed);
+        assert!(got.union.is_empty());
+        assert_eq!(got.remove, vec![film(1, 200)]);
+    }
+
+    #[test]
+    fn reconciling_twice_after_an_ack_sends_nothing_the_second_time() {
+        let local = [film(1, 100)];
+        let empty = Pull::default();
+        let first = reconcile(&local, &empty, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(first.push, vec![film(1, 100)]);
+        let sent: BTreeSet<String> = [film(1, 100).key()].into();
+        let second = reconcile(&local, &empty, &sent, &BTreeSet::new());
+        assert!(second.push.is_empty());
+        let caught_up = Pull { plays: vec![film(1, 100)], cursor: None };
+        assert!(reconcile(&local, &caught_up, &BTreeSet::new(), &BTreeSet::new()).push.is_empty());
+    }
+}
