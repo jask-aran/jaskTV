@@ -75,6 +75,7 @@ pub(super) struct Connection {
 thread_local! {
     static CONNECTION_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ADAPTER_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SETTINGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -376,7 +377,11 @@ impl Servers {
         }
     }
 
-    fn adapters(&self) -> Vec<Arc<dyn ServerAdapter>> { self.adapters.read().unwrap().clone() }
+    fn adapters(&self) -> Vec<Arc<dyn ServerAdapter>> {
+        #[cfg(test)]
+        ADAPTER_SNAPSHOTS.with(|c| c.set(c.get() + 1));
+        self.adapters.read().unwrap().clone()
+    }
     fn adapter(&self, kind: Kind) -> Option<Arc<dyn ServerAdapter>> {
         self.adapters().iter().find(|a| a.kind() == kind).cloned()
     }
@@ -387,8 +392,9 @@ impl Servers {
         #[cfg(test)]
         RESOLVES.with(|c| c.set(c.get() + 1));
         link.synced(|s| {
+            let adapters = self.adapters();
             let mut best: Option<(usize, usize, Kind, &str, &str)> = None;
-            for (index, adapter) in self.adapters().iter().enumerate() {
+            for (index, adapter) in adapters.iter().enumerate() {
                 let kind = adapter.kind();
                 let setting = kind.setting();
                 for (key, v) in &s.settings {
@@ -424,7 +430,7 @@ impl Servers {
             }
             let (_, index, kind, key, item) = best?;
             let (key, base, token, user, name) = connection_fields(kind, key, s.settings.get(key)?)?;
-            let adapter = self.adapters()[index].clone();
+            let adapter = adapters[index].clone();
             Some((kind, adapter, Connection {
                 key: key.to_string(),
                 base: base.to_string(),
@@ -676,8 +682,9 @@ impl Servers {
         let hash = link.synced(|s| {
             use std::hash::Hasher;
             let mut h = std::collections::hash_map::DefaultHasher::new();
+            let adapters = self.adapters();
             for (key, v) in &s.settings {
-                let Some(kind) = self.adapters().iter().map(|a| a.kind()).find(|kind| {
+                let Some(kind) = adapters.iter().map(|a| a.kind()).find(|kind| {
                     key == kind.setting() || key.strip_prefix(kind.setting()).is_some_and(|rest| rest.starts_with(':'))
                 }) else {
                     continue;
@@ -1517,6 +1524,24 @@ mod tests {
         assert_eq!(connections(&link, Kind::Plex).len(), 1);
         let scanned = SETTINGS_SCANNED.with(|c| c.get());
         assert!(scanned <= 4, "looking up connections scanned {scanned} of 600 unrelated settings");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_revision_or_resolve_snapshots_the_adapter_list_once() {
+        let (servers, link, dir) = all_servers("adapter-snapshots");
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for i in 0..200u32 {
+            rows.push((format!("a-other-{i:04}"), json!({ "kept": true })));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        ADAPTER_SNAPSHOTS.with(|c| c.set(0));
+        let _ = servers.revision_for(&link);
+        assert_eq!(ADAPTER_SNAPSHOTS.with(|c| c.get()), 1, "revision snapshotted the adapter list once per setting key");
+        ADAPTER_SNAPSHOTS.with(|c| c.set(0));
+        let id = format!("{}item123", Kind::Jellyfin.prefix());
+        assert!(servers.resolve(&link, &id).is_some());
+        assert_eq!(ADAPTER_SNAPSHOTS.with(|c| c.get()), 1, "resolve snapshotted the adapter list twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
