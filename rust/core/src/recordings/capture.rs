@@ -1,18 +1,22 @@
 //! Recording a live channel to the disk: a raw MPEG-TS response, or an HLS playlist of TS or fMP4 parts. One thread
-//! records; a lost connection is tried again with the same file and only whole packets or parts are ever kept. Nothing
-//! here logs an address, a header or a login: messages name only what happened.
+//! records and a small one keeps the disk synced; a lost connection is tried again with the same file and only whole
+//! packets or parts are ever kept. Nothing here logs an address, a header or a login: messages name only what happened.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// How often what was written is flushed to the disk.
+/// How often what was written is flushed to the disk, on a clock of its own.
 const SYNC_EVERY: Duration = Duration::from_secs(5);
 /// Longest playlist taken as a playlist.
 const PLAYLIST_MOST: usize = 4 << 20;
+/// Longest part, and longest init, taken before the answer is called wrong.
+const PART_MOST: u64 = 512 << 20;
+const INIT_MOST: usize = 4 << 20;
 
 /// How a recording ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +25,8 @@ pub enum End {
     Asked,
     /// The playlist ended and every part was written.
     Done,
+    /// The playlist ended but this many parts could not be had (they left the window, or were missed): a gap each.
+    Incomplete(u64),
     /// The source or the disk failed in a way retrying won't mend.
     Lost(String),
     /// The disk filled up; what was written before is kept whole.
@@ -45,83 +51,6 @@ pub struct Progress {
     pub state: State,
 }
 
-struct View {
-    paths: Vec<PathBuf>,
-    bytes: u64,
-}
-
-struct Shared {
-    stop: AtomicBool,
-    wait: Mutex<()>,
-    wake: Condvar,
-    state: Mutex<View>,
-    done: Mutex<Option<(End, Vec<PathBuf>, u64)>>,
-    done_cv: Condvar,
-    detached: AtomicBool,
-}
-
-impl Shared {
-    fn new(path: PathBuf) -> Arc<Self> {
-        Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            wait: Mutex::new(()),
-            wake: Condvar::new(),
-            state: Mutex::new(View { paths: vec![path], bytes: 0 }),
-            done: Mutex::new(None),
-            done_cv: Condvar::new(),
-            detached: AtomicBool::new(false),
-        })
-    }
-}
-
-/// A recording in progress.
-pub struct Capture {
-    shared: Arc<Shared>,
-}
-
-impl Capture {
-    /// Ask the recording to stop, and wake it if it is between tries.
-    pub fn stop(&self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.wake.notify_all();
-        self.shared.done_cv.notify_all();
-    }
-
-    /// Wait for the recording: how it ended, every file it made and how many whole bytes they hold. After stop() it
-    /// gives up waiting on a thread that is only sitting in a read: stopped writing is blocked under the same lock as
-    /// the snapshot, and the detached thread drops anything it reads afterwards.
-    pub fn wait(self) -> (End, Vec<PathBuf>, u64) {
-        let shared = self.shared;
-        let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(result) = done.take() {
-                return result;
-            }
-            if shared.stop.load(Ordering::Acquire) {
-                let deadline = Instant::now() + Duration::from_millis(250);
-                loop {
-                    if let Some(result) = done.take() {
-                        return result;
-                    }
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = shared.done_cv.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner());
-                    done = guard;
-                }
-                let view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                let paths = view.paths.clone();
-                let bytes = view.bytes;
-                shared.detached.store(true, Ordering::SeqCst);
-                return (End::Asked, paths, bytes);
-            }
-            let (guard, _) = shared.done_cv.wait_timeout(done, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
-            done = guard;
-        }
-    }
-}
-
 /// A writer the recorder can put whole chunks into and pull back to a mark. A file on the disk, or a small one
 /// in a test that fills up.
 trait Store: Write + Send {
@@ -139,7 +68,118 @@ impl Store for File {
     }
 }
 
-type Make = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Store>> + Send>;
+/// What the recording thread, the sync thread and wait() share, all under one lock so that a file is never written
+/// after wait() has taken its snapshot.
+struct View {
+    paths: Vec<PathBuf>,
+    bytes: u64,
+    store: Option<Box<dyn Store>>,
+    /// Written since the last sync, and when that was.
+    dirty: bool,
+    synced: Instant,
+    /// Nothing may be written any more.
+    closed: bool,
+    /// While a part is on its way to the disk: the file length and total that are whole without it.
+    safe: Option<(u64, u64)>,
+}
+
+impl View {
+    /// Close the file for writing, with an unfinished part cut off.
+    fn seal(&mut self) {
+        if let Some((len, total)) = self.safe.take() {
+            if let Some(store) = self.store.as_mut() {
+                let _ = store.cut(len);
+            }
+            self.bytes = total;
+        }
+        self.closed = true;
+    }
+}
+
+struct Shared {
+    stop: AtomicBool,
+    wait: Mutex<()>,
+    wake: Condvar,
+    state: Mutex<View>,
+    done: Mutex<Option<(End, Vec<PathBuf>, u64)>>,
+    done_cv: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            wait: Mutex::new(()),
+            wake: Condvar::new(),
+            state: Mutex::new(View { paths: vec![path], bytes: 0, store: None, dirty: false, synced: Instant::now(), closed: false, safe: None }),
+            done: Mutex::new(None),
+            done_cv: Condvar::new(),
+        })
+    }
+
+    /// Say how it ended, once: the first to say it wins.
+    fn publish(&self, end: End) {
+        let (paths, bytes) = {
+            let view = lock(&self.state);
+            (view.paths.clone(), view.bytes)
+        };
+        let mut done = lock(&self.done);
+        if done.is_none() {
+            *done = Some((end, paths, bytes));
+        }
+        drop(done);
+        self.done_cv.notify_all();
+    }
+}
+
+/// A recording in progress.
+pub struct Capture {
+    shared: Arc<Shared>,
+}
+
+impl Capture {
+    /// Ask the recording to stop, and wake it if it is between tries.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.wake.notify_all();
+        self.shared.done_cv.notify_all();
+    }
+
+    /// Wait for the recording: how it ended, every file it made and how many whole bytes they hold. After stop() it
+    /// gives up waiting on a thread that is only sitting in a read: under the same lock the writes use, an unfinished
+    /// part is cut off, the file is synced and closed for writing, so nobody writes to it after this returns.
+    pub fn wait(self) -> (End, Vec<PathBuf>, u64) {
+        let shared = self.shared;
+        let mut stopped: Option<Instant> = None;
+        let mut done = lock(&shared.done);
+        loop {
+            if let Some(result) = done.take() {
+                return result;
+            }
+            if shared.stop.load(Ordering::Acquire) && stopped.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) {
+                break;
+            }
+            done = shared.done_cv.wait_timeout(done, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(done);
+        let mut view = lock(&shared.state);
+        if let Some(result) = lock(&shared.done).take() {
+            return result;
+        }
+        view.seal();
+        let mut end = End::Asked;
+        if let Some(store) = view.store.as_mut() {
+            if let Err(e) = store.sync() {
+                end = end_of(&e);
+            }
+        }
+        (end, view.paths.clone(), view.bytes)
+    }
+}
 
 enum WriteFail {
     Full,
@@ -147,105 +187,166 @@ enum WriteFail {
     Asked,
 }
 
+fn fail_of(e: &io::Error) -> WriteFail {
+    if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost }
+}
+
+fn end_of(e: &io::Error) -> End {
+    if e.kind() == io::ErrorKind::StorageFull { End::Full } else { End::Lost("The recording couldn't be written.".into()) }
+}
+
+/// Syncs what was written every few seconds although nothing arrives, and ends the recording if the disk says no.
+fn keep_synced(shared: Arc<Shared>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        if lock(&shared.done).is_some() {
+            return;
+        }
+        let mut view = lock(&shared.state);
+        if view.closed {
+            return;
+        }
+        if !view.dirty || view.synced.elapsed() < SYNC_EVERY {
+            continue;
+        }
+        let result = match view.store.as_mut() {
+            Some(store) => store.sync(),
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                view.dirty = false;
+                view.synced = Instant::now();
+            }
+            Err(e) => {
+                view.seal();
+                drop(view);
+                shared.publish(end_of(&e));
+                return;
+            }
+        }
+    }
+}
+
+type Make = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Store>> + Send>;
+
+/// The files of one recording: made with a name nobody has, written in whole units, cut back to a mark when a part fails.
 struct Out {
     make: Make,
-    store: Option<Box<dyn Store>>,
     shared: Arc<Shared>,
     dir: PathBuf,
     name: String,
-    path: PathBuf,
-    ext: Option<String>,
+    /// Which " (n)" of the name was free for the first file; later files keep it.
+    k: u32,
     index: u32,
-    paths: Vec<PathBuf>,
     file_bytes: u64,
     bytes: u64,
-    synced: Instant,
+    /// Media written, not counting inits: what "something was recorded" means.
+    media: u64,
+    mark_media: u64,
 }
 
 impl Out {
     fn new(dir: &Path, name: &str, make: Make, shared: Arc<Shared>) -> Out {
-        let path = dir.join(format!("{name}.ts"));
-        Out {
-            make,
-            store: None,
-            shared,
-            dir: dir.to_path_buf(),
-            name: name.to_string(),
-            path: path.clone(),
-            ext: None,
-            index: 0,
-            paths: vec![path],
-            file_bytes: 0,
-            bytes: 0,
-            synced: Instant::now(),
+        Out { make, shared, dir: dir.to_path_buf(), name: name.to_string(), k: 0, index: 0, file_bytes: 0, bytes: 0, media: 0, mark_media: 0 }
+    }
+
+    /// A new file that did not exist: "name.ext", else "name (2).ext" and so on; later files "name.2.ext".
+    fn create(&mut self, index: u32, ext: &str) -> io::Result<(PathBuf, Box<dyn Store>)> {
+        for k in self.k..self.k.saturating_add(1000) {
+            let stem = if k == 0 { self.name.clone() } else { format!("{} ({})", self.name, k + 1) };
+            let file = if index <= 1 { format!("{stem}.{ext}") } else { format!("{stem}.{index}.{ext}") };
+            let path = self.dir.join(file);
+            match (self.make)(&path) {
+                Ok(store) => {
+                    self.k = k;
+                    return Ok((path, store));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "every name is taken"))
     }
 
     fn open(&mut self, ext: &str) -> Result<(), WriteFail> {
-        if self.store.is_some() {
+        let shared = self.shared.clone();
+        let mut view = lock(&shared.state);
+        if view.closed || shared.stop.load(Ordering::Acquire) {
+            return Err(WriteFail::Asked);
+        }
+        if view.store.is_some() {
             return Ok(());
         }
-        let shared = self.shared.clone();
-        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stop.load(Ordering::Acquire) {
-            return Err(WriteFail::Asked);
-        }
-        let path = self.dir.join(format!("{}.{ext}", self.name));
-        self.path = path.clone();
-        self.paths = vec![path.clone()];
+        let (path, store) = self.create(1, ext).map_err(|e| fail_of(&e))?;
         self.index = 1;
-        view.paths = self.paths.clone();
-        match (self.make)(&path) {
-            Ok(store) => {
-                self.store = Some(store);
-                self.ext = Some(ext.to_string());
-                self.file_bytes = 0;
-                self.bytes = 0;
-                view.bytes = 0;
-                self.synced = Instant::now();
-                Ok(())
-            }
-            Err(e) => Err(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost }),
-        }
+        self.file_bytes = 0;
+        view.paths = vec![path];
+        view.store = Some(store);
+        view.dirty = false;
+        view.synced = Instant::now();
+        Ok(())
     }
 
+    /// Finish this file (its sync must work) and begin the next, for a break the player can't cross.
     fn rotate(&mut self, ext: &str) -> Result<(), WriteFail> {
         let shared = self.shared.clone();
-        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stop.load(Ordering::Acquire) {
+        let mut view = lock(&shared.state);
+        if view.closed || shared.stop.load(Ordering::Acquire) {
             return Err(WriteFail::Asked);
         }
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.sync();
+        if let Some(store) = view.store.as_mut() {
+            store.sync().map_err(|e| fail_of(&e))?;
         }
-        self.store = None;
+        view.store = None;
         let index = self.index.max(1) + 1;
-        let path = self.dir.join(format!("{}.{}.{}", self.name, index, ext));
-        match (self.make)(&path) {
-            Ok(store) => {
-                self.index = index;
-                self.path = path.clone();
-                self.paths.push(path);
-                view.paths = self.paths.clone();
-                self.store = Some(store);
-                self.ext = Some(ext.to_string());
-                self.file_bytes = 0;
-                self.synced = Instant::now();
-                Ok(())
-            }
-            Err(e) => Err(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost }),
-        }
+        let (path, store) = self.create(index, ext).map_err(|e| fail_of(&e))?;
+        self.index = index;
+        self.file_bytes = 0;
+        view.paths.push(path);
+        view.store = Some(store);
+        view.dirty = false;
+        view.synced = Instant::now();
+        Ok(())
     }
 
-    fn write_units(&mut self, data: &[u8], unit: usize) -> Result<(), WriteFail> {
+    /// A part starts: what is whole now is where it is cut back to.
+    fn begin(&mut self) {
+        let mut view = lock(&self.shared.state);
+        view.safe = Some((self.file_bytes, self.bytes));
+        self.mark_media = self.media;
+    }
+
+    fn commit(&mut self) {
+        lock(&self.shared.state).safe = None;
+    }
+
+    /// A part failed: cut the file back to where it was whole.
+    fn rollback(&mut self) -> Result<(), WriteFail> {
         let shared = self.shared.clone();
-        let mut view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stop.load(Ordering::Acquire) {
+        let mut view = lock(&shared.state);
+        let Some((len, total)) = view.safe.take() else {
+            return Ok(());
+        };
+        if let Some(store) = view.store.as_mut() {
+            store.cut(len).map_err(|e| fail_of(&e))?;
+        }
+        self.file_bytes = len;
+        self.bytes = total;
+        self.media = self.mark_media;
+        view.bytes = total;
+        Ok(())
+    }
+
+    /// Write `data` whole, or as many whole `unit`s of it as the disk takes, the rest cut off.
+    fn write_units(&mut self, data: &[u8], unit: usize, media: bool) -> Result<(), WriteFail> {
+        let shared = self.shared.clone();
+        let mut view = lock(&shared.state);
+        if view.closed || shared.stop.load(Ordering::Acquire) {
             return Err(WriteFail::Asked);
         }
-        let mark_file = self.file_bytes;
-        let mark_total = self.bytes;
-        let Some(store) = self.store.as_mut() else {
+        let v = &mut *view;
+        let Some(store) = v.store.as_mut() else {
             return Err(WriteFail::Lost);
         };
         let mut done = 0usize;
@@ -259,50 +360,51 @@ impl Out {
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    failed = Some(if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost });
+                    failed = Some(fail_of(&e));
                     break;
                 }
             }
         }
-        if let Some(fail) = failed {
-            let keep = if unit > 0 { (done / unit) * unit } else { 0 };
-            let keep_len = mark_file + keep as u64;
-            let _ = store.cut(keep_len);
-            self.file_bytes = keep_len;
-            self.bytes = mark_total + keep as u64;
-            view.bytes = self.bytes;
-            Err(fail)
-        } else {
-            self.file_bytes = mark_file + data.len() as u64;
-            self.bytes = mark_total + data.len() as u64;
-            view.bytes = self.bytes;
-            Ok(())
+        let kept = if failed.is_none() { data.len() } else if unit > 0 { done / unit * unit } else { 0 };
+        if failed.is_some() {
+            let _ = store.cut(self.file_bytes + kept as u64);
+        }
+        self.file_bytes += kept as u64;
+        self.bytes += kept as u64;
+        if media {
+            self.media += kept as u64;
+        }
+        v.bytes = self.bytes;
+        v.dirty = true;
+        match failed {
+            Some(fail) => Err(fail),
+            None => Ok(()),
         }
     }
 
-    fn sync(&mut self) -> Result<(), WriteFail> {
+    /// The last way out: sync (its failure counts), close, and drop a rotated file that got nothing.
+    fn finish(&mut self, end: End) -> End {
         let shared = self.shared.clone();
-        let _view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stop.load(Ordering::Acquire) {
-            return Err(WriteFail::Asked);
+        let mut view = lock(&shared.state);
+        if view.closed {
+            return end;
         }
-        if let Some(store) = self.store.as_mut() {
-            store.sync().map_err(|e| if e.kind() == io::ErrorKind::StorageFull { WriteFail::Full } else { WriteFail::Lost })?;
+        view.seal();
+        let mut end = end;
+        if let Some(store) = view.store.as_mut() {
+            if let Err(e) = store.sync() {
+                if matches!(end, End::Asked | End::Done | End::Incomplete(_)) {
+                    end = end_of(&e);
+                }
+            }
         }
-        self.synced = Instant::now();
-        Ok(())
-    }
-
-    fn sync_now(&mut self) {
-        let shared = self.shared.clone();
-        let _view = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.detached.load(Ordering::Acquire) {
-            return;
+        view.store = None;
+        if self.index > 1 && self.file_bytes == 0 {
+            if let Some(path) = view.paths.pop() {
+                let _ = std::fs::remove_file(path);
+            }
         }
-        if let Some(store) = self.store.as_mut() {
-            let _ = store.sync();
-        }
-        self.synced = Instant::now();
+        end
     }
 }
 
@@ -340,17 +442,72 @@ enum Kind {
     Hls,
 }
 
+/// What became of a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Written,
+    Skipped,
+}
+
+/// A resource, or a byte range of it: (first byte, length).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ref {
+    uri: String,
+    range: Option<(u64, u64)>,
+}
+
+/// Where the recording is in an HLS playlist: what was done with each part, so that duplicates, restarts, skips and
+/// "finished whole" all come from one place.
 #[derive(Default)]
-struct Hls {
-    /// The playlist URL, after any master list was followed and redirects taken into account.
+struct Playlist {
+    /// The media playlist address now (after any master list and redirects); the first address is the way back.
     url: String,
+    /// The next sequence number to take, for lists that have a media sequence.
     next_seq: Option<u64>,
-    /// Segments already written for a playlist that has no media sequence: the tail of what was done, to find how far
-    /// a sliding window has moved.
-    prev: Vec<String>,
-    /// The last EXT-X-MAP written, and the last one seen, for the segments that follow it.
-    init: Option<String>,
-    map: Option<String>,
+    /// For lists that have none: the parts dealt with, written or skipped, newest last.
+    seen: VecDeque<String>,
+    /// The last EXT-X-MAP seen, and the one the current file begins with.
+    map: Option<Ref>,
+    init: Option<Ref>,
+    init_bytes: Option<(Ref, Vec<u8>)>,
+    written: u64,
+    skipped: u64,
+    /// Parts that left the window before they were seen.
+    missed: u64,
+    /// Failures of the part in hand, and the part that answered "gone" once.
+    fails: u32,
+    pending: Option<String>,
+    /// A skipped part carried a discontinuity: the next one begins a new file.
+    carry_cut: bool,
+}
+
+impl Playlist {
+    fn gaps(&self) -> u64 {
+        self.skipped + self.missed
+    }
+
+    /// The server began its numbers again: take them as new.
+    fn restart(&mut self, ms: u64) {
+        self.next_seq = Some(ms);
+        self.pending = None;
+        self.fails = 0;
+    }
+
+    fn done(&mut self, seq: Option<u64>, key: String, fate: Fate) {
+        match seq {
+            Some(s) => self.next_seq = Some(s + 1),
+            None => {
+                self.seen.push_back(key);
+                if self.seen.len() > 2048 {
+                    self.seen.pop_front();
+                }
+            }
+        }
+        match fate {
+            Fate::Written => self.written += 1,
+            Fate::Skipped => self.skipped += 1,
+        }
+    }
 }
 
 enum Step {
@@ -367,6 +524,8 @@ enum PartErr {
 
 struct Recorder {
     url: String,
+    /// Host and port of the first address: the only one that gets the caller's headers.
+    home: String,
     headers: Vec<(String, String)>,
     agent: ureq::Agent,
     shared: Arc<Shared>,
@@ -374,20 +533,23 @@ struct Recorder {
     on: Box<dyn Fn(Progress) + Send>,
     out: Out,
     kind: Kind,
-    hls: Hls,
+    pl: Playlist,
     shown: Option<State>,
+    /// Tries that failed in a row; back to 0 only after media was written.
+    tries: u32,
+    /// Answers of "gone" before anything was recorded, and playlists that were not playlists.
     missing: u32,
-    part_fails: u32,
-    missing_part: Option<String>,
+    bad: u32,
 }
 
+/// A file that must not exist yet.
 fn open_file(path: &Path) -> io::Result<Box<dyn Store>> {
-    let file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
+    let file = OpenOptions::new().create_new(true).write(true).open(path)?;
     Ok(Box::new(file))
 }
 
-/// Start recording `url` into `to/name.ts` or `to/name.mp4`, depending on what comes. `until` is asked between reads
-/// and tries; true stops it. `on` is called on the recording thread.
+/// Start recording `url` into `to/name.ts` or `to/name.mp4`, depending on what comes (a taken name gets " (2)"). `until`
+/// is asked between reads and tries; true stops it. `on` is called on the recording thread.
 pub fn start(
     url: &str,
     headers: &[(String, String)],
@@ -411,8 +573,7 @@ fn start_with<F>(
 where
     F: FnMut(&Path) -> io::Result<Box<dyn Store>> + Send + 'static,
 {
-    let initial = to.join(format!("{name}.ts"));
-    let shared = Shared::new(initial.clone());
+    let shared = Shared::new(to.join(format!("{name}.ts")));
     let url = url.to_string();
     let headers = headers.to_vec();
     let dir = to.to_path_buf();
@@ -424,9 +585,11 @@ where
         kind = Kind::Hls;
     }
     let spawned = std::thread::Builder::new().name("jasktv-capture".into()).spawn(move || {
-        let agent = ureq::AgentBuilder::new().redirects(5).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
+        // Redirects are followed by hand so that the caller's headers never go to another host.
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
         let make: Make = Box::new(make);
         let mut rec = Recorder {
+            home: host_of(&url),
             url: url.clone(),
             headers,
             agent,
@@ -435,28 +598,30 @@ where
             on: Box::new(on),
             out: Out::new(&dir, &name, make, out_shared),
             kind,
-            hls: Hls { url, ..Default::default() },
+            pl: Playlist { url, ..Default::default() },
             shown: None,
+            tries: 0,
             missing: 0,
-            part_fails: 0,
-            missing_part: None,
+            bad: 0,
         };
         let end = rec.run();
-        if !rec.shared.detached.load(Ordering::Acquire) {
-            rec.out.sync_now();
-        }
-        let result = (end, rec.out.paths.clone(), rec.out.bytes);
-        if let Ok(mut done) = rec.shared.done.lock() {
-            *done = Some(result);
-        }
-        rec.shared.done_cv.notify_all();
+        let end = rec.out.finish(end);
+        rec.shared.publish(end);
     });
     if spawned.is_err() {
-        if let Ok(mut done) = shared.done.lock() {
-            *done = Some((End::Lost("The recorder couldn't start.".into()), vec![initial], 0));
-        }
+        shared.publish(End::Lost("The recorder couldn't start.".into()));
+    } else {
+        let sync_shared = shared.clone();
+        let _ = std::thread::Builder::new().name("jasktv-sync".into()).spawn(move || keep_synced(sync_shared));
     }
     Capture { shared }
+}
+
+/// Host and port of an address, lower case, without any login in front.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    auth.rsplit('@').next().unwrap_or(auth).to_ascii_lowercase()
 }
 
 impl Recorder {
@@ -475,7 +640,7 @@ impl Recorder {
             if left.is_zero() {
                 return false;
             }
-            let guard = self.shared.wait.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock(&self.shared.wait);
             let _ = self.shared.wake.wait_timeout(guard, left.min(Duration::from_millis(50)));
         }
     }
@@ -486,6 +651,13 @@ impl Recorder {
         (self.on)(p);
     }
 
+    /// Media reached the disk: the tries start from the short wait again.
+    fn wrote(&mut self) {
+        self.tries = 0;
+        self.missing = 0;
+        self.tell(State::Going);
+    }
+
     fn write_end(&self, fail: WriteFail) -> End {
         match fail {
             WriteFail::Full => End::Full,
@@ -494,68 +666,86 @@ impl Recorder {
         }
     }
 
+    /// What a bad answer means. Once media is recorded no status ends the recording; before, a busy one refuses it,
+    /// "gone" ends it after three tries, and a server error is tried again.
     fn fail(&mut self, fail: Fail) -> Step {
+        let got = self.out.media > 0;
         match fail {
-            Fail::Status(code) if busy(code) => {
-                if self.out.bytes == 0 {
-                    Step::Stop(End::Refused(code))
-                } else {
-                    Step::Again
-                }
-            }
-            Fail::Status(_) if self.out.bytes > 0 => Step::Again,
-            Fail::Status(code) if (500..=599).contains(&code) => Step::Again,
+            Fail::Transport => Step::Again,
+            Fail::Status(code) if busy(code) => if got { Step::Again } else { Step::Stop(End::Refused(code)) },
+            Fail::Status(_) if got => Step::Again,
+            Fail::Status(500..=599) => Step::Again,
             Fail::Status(code) if code == 404 || code == 410 => {
                 self.missing = self.missing.saturating_add(1);
-                if self.missing >= 3 {
-                    Step::Stop(End::Lost(format!("The source answered with HTTP {code}.")))
-                } else {
-                    Step::Again
-                }
+                if self.missing >= 3 { Step::Stop(End::Lost(format!("The source answered with HTTP {code}."))) } else { Step::Again }
             }
             Fail::Status(code) => Step::Stop(End::Lost(format!("The source answered with HTTP {code}."))),
-            Fail::Transport => Step::Again,
         }
     }
 
-    fn sync_due(&mut self) -> Option<End> {
-        if self.out.synced.elapsed() < SYNC_EVERY {
-            return None;
+    /// One request, redirects followed by hand. The caller's headers go only to the host of the first address; any
+    /// other host gets the User-Agent and Referer if they were given. Returns the answer and where it came from.
+    fn get(&self, url: &str, range: Option<(u64, u64)>) -> Result<(ureq::Response, String), Fail> {
+        let mut at = url.to_string();
+        for _ in 0..6 {
+            let own = host_of(&at) == self.home;
+            let mut req = self.agent.get(&at);
+            if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+                req = req.set("User-Agent", "jasktv");
+            }
+            for (k, v) in &self.headers {
+                if own || k.eq_ignore_ascii_case("user-agent") || k.eq_ignore_ascii_case("referer") {
+                    req = req.set(k.as_str(), v.as_str());
+                }
+            }
+            if let Some((from, len)) = range {
+                req = req.set("Range", &format!("bytes={from}-{}", from + len - 1));
+            }
+            match req.call() {
+                Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) => {
+                    let Some(to) = r.header("location").map(|l| beside(&at, l)) else {
+                        return Err(Fail::Status(r.status()));
+                    };
+                    at = to;
+                }
+                Ok(r) if (200..300).contains(&r.status()) => return Ok((r, at)),
+                Ok(r) => return Err(Fail::Status(r.status())),
+                Err(ureq::Error::Status(code, _)) => return Err(Fail::Status(code)),
+                Err(ureq::Error::Transport(_)) => return Err(Fail::Transport),
+            }
         }
-        match self.out.sync() {
-            Ok(()) => None,
-            Err(fail) => Some(self.write_end(fail)),
-        }
+        Err(Fail::Status(310))
     }
 
-    fn get(&self, url: &str) -> Result<ureq::Response, Fail> {
-        let mut req = self.agent.get(url);
-        if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
-            req = req.set("User-Agent", "jasktv");
-        }
-        for (k, v) in &self.headers {
-            req = req.set(k.as_str(), v.as_str());
-        }
-        match req.call() {
-            Ok(r) if (200..300).contains(&r.status()) => Ok(r),
-            Ok(r) => Err(Fail::Status(r.status())),
-            Err(ureq::Error::Status(code, _)) => Err(Fail::Status(code)),
-            Err(ureq::Error::Transport(_)) => Err(Fail::Transport),
+    /// The body of a part or an init. A byte range is asked for; an answer of 200 (the whole) is cut to the range.
+    /// The second is how many bytes the range promises.
+    fn body(&self, url: &str, range: Option<(u64, u64)>) -> Result<(Box<dyn Read + Send>, Option<u64>), Fail> {
+        let (resp, _) = self.get(url, range)?;
+        let partial = resp.status() == 206;
+        let mut reader = resp.into_reader();
+        match range {
+            Some((from, len)) => {
+                if !partial && io::copy(&mut reader.by_ref().take(from), &mut io::sink()).map_or(true, |n| n < from) {
+                    return Err(Fail::Transport);
+                }
+                let taken: Box<dyn Read + Send> = Box::new(reader.take(len));
+                Ok((taken, Some(len)))
+            }
+            None => {
+                let whole: Box<dyn Read + Send> = reader;
+                Ok((whole, None))
+            }
         }
     }
 
     fn run(&mut self) -> End {
-        let mut tries = 0u32;
         loop {
             if self.asked() {
                 return End::Asked;
             }
-            match self.attempt(&mut tries) {
+            match self.attempt() {
                 Step::Stop(end) => return end,
                 Step::Wait(d) => {
-                    if let Some(end) = self.sync_due() {
-                        return end;
-                    }
                     if self.rest(d) {
                         return End::Asked;
                     }
@@ -564,12 +754,9 @@ impl Recorder {
                     if self.asked() {
                         return End::Asked;
                     }
-                    if let Some(end) = self.sync_due() {
-                        return end;
-                    }
-                    tries = tries.saturating_add(1);
-                    self.tell(State::Again(tries));
-                    if self.rest(Duration::from_secs(retry_secs(tries))) {
+                    self.tries = self.tries.saturating_add(1);
+                    self.tell(State::Again(self.tries));
+                    if self.rest(Duration::from_secs(retry_secs(self.tries))) {
                         return End::Asked;
                     }
                 }
@@ -577,30 +764,29 @@ impl Recorder {
         }
     }
 
-    fn attempt(&mut self, tries: &mut u32) -> Step {
+    fn attempt(&mut self) -> Step {
         match self.kind {
-            Kind::Hls => self.hls_step(tries),
+            Kind::Hls => self.hls_step(),
             Kind::Ts => {
                 let url = self.url.clone();
-                let resp = match self.get(&url) {
-                    Ok(r) => r,
+                let resp = match self.get(&url, None) {
+                    Ok((r, _)) => r,
                     Err(f) => return self.fail(f),
                 };
-                self.raw_stream(resp.into_reader(), Vec::new(), tries)
+                self.raw_stream(resp.into_reader(), Vec::new())
             }
             Kind::Auto => {
                 let url = self.url.clone();
-                let resp = match self.get(&url) {
+                let (resp, at) = match self.get(&url, None) {
                     Ok(r) => r,
                     Err(f) => return self.fail(f),
                 };
-                let at = resp.get_url().to_string();
-                self.sniff(resp.into_reader(), at, tries)
+                self.sniff(resp.into_reader(), at)
             }
         }
     }
 
-    fn sniff<R: Read>(&mut self, mut reader: R, at: String, tries: &mut u32) -> Step {
+    fn sniff<R: Read>(&mut self, mut reader: R, at: String) -> Step {
         let mut head = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -619,15 +805,15 @@ impl Recorder {
                                 Err(Gather::Big) => return Step::Stop(End::Lost("The playlist is too large.".into())),
                             };
                             self.kind = Kind::Hls;
-                            self.hls.url = at.clone();
-                            return self.accept_playlist(text, at, tries);
+                            self.pl.url = at.clone();
+                            return self.accept_playlist(text, at);
                         }
                         3 => {
                             if looks_like_words(&head) {
                                 return Step::Stop(End::Lost("The source didn't send a stream.".into()));
                             }
                             self.kind = Kind::Ts;
-                            return self.raw_stream(reader, head, tries);
+                            return self.raw_stream(reader, head);
                         }
                         _ => {
                             if head.len() > 8192 {
@@ -646,11 +832,10 @@ impl Recorder {
         if self.asked() {
             return Err(Step::Stop(End::Asked));
         }
-        let resp = match self.get(url) {
+        let (resp, at) = match self.get(url, None) {
             Ok(r) => r,
             Err(f) => return Err(self.fail(f)),
         };
-        let at = resp.get_url().to_string();
         match gather(resp.into_reader(), Vec::new()) {
             Ok(text) => Ok((at, text)),
             Err(Gather::Lost) => Err(Step::Again),
@@ -658,21 +843,33 @@ impl Recorder {
         }
     }
 
-    fn hls_step(&mut self, tries: &mut u32) -> Step {
-        let url = self.hls.url.clone();
+    fn hls_step(&mut self) -> Step {
+        let url = self.pl.url.clone();
         match self.fetch_text(&url) {
-            Ok((at, text)) => self.accept_playlist(text, at, tries),
+            Ok((at, text)) => self.accept_playlist(text, at),
             Err(step) => {
-                self.hls.url = self.url.clone();
+                self.pl.url = self.url.clone();
                 step
             }
         }
     }
 
-    fn accept_playlist(&mut self, mut text: String, mut at: String, tries: &mut u32) -> Step {
+    /// An answer that is not a playlist (a login page, an empty body): begin again from the first address, and give up
+    /// only if nothing was ever recorded and it keeps happening.
+    fn bad_list(&mut self) -> Step {
+        self.pl.url = self.url.clone();
+        self.bad += 1;
+        if self.out.media == 0 && self.bad >= 3 {
+            Step::Stop(End::Lost("The source didn't send a playlist.".into()))
+        } else {
+            Step::Again
+        }
+    }
+
+    fn accept_playlist(&mut self, mut text: String, mut at: String) -> Step {
         for _ in 0..4 {
             if !is_playlist(&text) {
-                return Step::Stop(End::Lost("The source didn't send a playlist.".into()));
+                return self.bad_list();
             }
             if let Some(next) = best_variant(&text, &at) {
                 match self.fetch_text(&next) {
@@ -682,18 +879,18 @@ impl Recorder {
                         continue;
                     }
                     Err(step) => {
-                        self.hls.url = self.url.clone();
+                        self.pl.url = self.url.clone();
                         return step;
                     }
                 }
             }
-            self.hls.url = at.clone();
-            return self.media_step(&text, &at, tries);
+            self.pl.url = at.clone();
+            return self.media_step(&text, &at);
         }
         Step::Stop(End::Lost("The playlist has too many levels.".into()))
     }
 
-    fn media_step(&mut self, text: &str, at: &str, tries: &mut u32) -> Step {
+    fn media_step(&mut self, text: &str, at: &str) -> Step {
         if self.asked() {
             return Step::Stop(End::Asked);
         }
@@ -701,169 +898,145 @@ impl Recorder {
         if media.protected {
             return Step::Stop(End::Lost("This channel is protected and can't be recorded.".into()));
         }
-        let fallback_map = self.hls.map.clone();
+        self.bad = 0;
+        let fallback = self.pl.map.clone();
         if let Some(map) = media.last_map.clone() {
-            self.hls.map = Some(map);
+            self.pl.map = Some(map);
         }
-        let mut any = false;
+        let mut first = 0usize;
         if let Some(ms) = media.seq {
-            if let Some(next) = self.hls.next_seq {
-                let last = ms.saturating_add(media.segments.len().saturating_sub(1) as u64);
-                if last.saturating_add(2) < next {
-                    self.hls.next_seq = Some(ms);
-                    self.missing_part = None;
-                    self.part_fails = 0;
+            // A list that ends 1 or 2 numbers behind is only another server's older copy; further back, the server began again.
+            let last = ms.saturating_add(media.segments.len().saturating_sub(1) as u64);
+            let current = self.pl.next_seq;
+            match current {
+                Some(next) if last.saturating_add(3) < next => self.pl.restart(ms),
+                Some(next) if ms > next => {
+                    self.pl.missed += ms - next;
+                    self.pl.next_seq = Some(ms);
                 }
-            }
-            if self.hls.next_seq.is_none_or(|next| ms > next) {
-                self.hls.next_seq = Some(ms);
-            }
-            for (i, seg) in media.segments.iter().enumerate() {
-                let seq = ms.saturating_add(i as u64);
-                let next = self.hls.next_seq.unwrap();
-                if seq < next {
-                    continue;
-                }
-                if seq > next {
-                    self.hls.next_seq = Some(seq);
-                }
-                let map = seg.map.clone().or_else(|| fallback_map.clone());
-                match self.write_one(seg, map.as_deref(), tries) {
-                    Ok(()) => {
-                        self.hls.next_seq = Some(seq + 1);
-                        any = true;
-                    }
-                    Err(step) => return step,
-                }
+                None => self.pl.next_seq = Some(ms),
+                _ => {}
             }
         } else {
-            let uris: Vec<String> = media.segments.iter().map(|p| p.uri.clone()).collect();
-            let k = overlap(&self.hls.prev, &uris);
-            for seg in &media.segments[k..] {
-                let map = seg.map.clone().or_else(|| fallback_map.clone());
-                match self.write_one(seg, map.as_deref(), tries) {
-                    Ok(()) => {
-                        self.hls.prev.push(seg.uri.clone());
-                        if self.hls.prev.len() > 1024 {
-                            self.hls.prev.remove(0);
-                        }
-                        any = true;
-                    }
-                    Err(step) => return step,
+            let keys: Vec<String> = media.segments.iter().map(Part::key).collect();
+            first = overlap(&self.pl.seen, &keys);
+        }
+        let mut any = false;
+        for (i, seg) in media.segments.iter().enumerate().skip(first) {
+            let seq = media.seq.map(|ms| ms.saturating_add(i as u64));
+            if seq.is_some_and(|s| s < self.pl.next_seq.unwrap_or(0)) {
+                continue;
+            }
+            let map = seg.map.clone().or_else(|| fallback.clone());
+            match self.part(seg, map.as_ref()) {
+                Ok(fate) => {
+                    self.pl.done(seq, seg.key(), fate);
+                    any |= fate == Fate::Written;
                 }
+                Err(step) => return step,
             }
         }
         if media.ended {
-            return Step::Stop(End::Done);
+            return Step::Stop(match (self.pl.written, self.pl.gaps()) {
+                (0, 0) => End::Lost("The playlist had no parts.".into()),
+                (_, 0) => End::Done,
+                (_, gaps) => End::Incomplete(gaps),
+            });
         }
-        *tries = 0;
         if !any && self.shown != Some(State::Going) {
             self.tell(State::Going);
         }
         Step::Wait(poll_delay(media.target))
     }
 
-    fn part_failed(&mut self) -> bool {
-        self.part_fails = self.part_fails.saturating_add(1);
-        if self.part_fails >= 3 {
-            self.part_fails = 0;
-            self.hls.url = self.url.clone();
-            self.missing_part = None;
-            true
-        } else {
-            false
+    /// One failure of the part in hand. After three, begin again from the first address (keeping the place), which
+    /// is how a login token that ran out is replaced; the backoff is not touched by that.
+    fn part_failed(&mut self) -> Step {
+        self.pl.fails += 1;
+        if self.pl.fails >= 3 {
+            self.pl.fails = 0;
+            self.pl.url = self.url.clone();
+        }
+        Step::Again
+    }
+
+    fn failed(&mut self, e: PartErr) -> Step {
+        match e {
+            PartErr::Stop(end) => Step::Stop(end),
+            PartErr::Missing(code) => match self.fail(Fail::Status(code)) {
+                Step::Stop(end) => Step::Stop(end),
+                _ => self.part_failed(),
+            },
+            PartErr::Again => self.part_failed(),
         }
     }
 
-    fn part_ok(&mut self) {
-        self.part_fails = 0;
-    }
-
-    fn write_one(&mut self, seg: &Part, map: Option<&str>, tries: &mut u32) -> Result<(), Step> {
-        let ext = if map.is_some() { "mp4" } else { "ts" };
-        if ext == "mp4" {
-            let changed = map != self.hls.init.as_deref();
-            if self.out.file_bytes > 0 && (seg.cut || changed) {
-                if let Err(fail) = self.out.rotate(ext) {
-                    return Err(Step::Stop(self.write_end(fail)));
-                }
-                self.hls.init = None;
-                self.missing_part = None;
-            }
-            if let Some(map) = map {
-                if self.hls.init.as_deref() != Some(map) {
-                    match self.append_url(map, "mp4", tries) {
-                        Ok(()) => {
-                            self.hls.init = Some(map.to_string());
-                            self.missing_part = None;
-                            self.part_ok();
-                        }
-                        Err(PartErr::Missing(code)) => {
-                            if self.out.bytes == 0 {
-                                return Err(match self.fail(Fail::Status(code)) {
-                                    Step::Stop(end) => Step::Stop(end),
-                                    _ => Step::Again,
-                                });
-                            }
-                            if self.part_failed() {
-                                *tries = 0;
-                            }
-                            return Err(Step::Again);
-                        }
-                        Err(PartErr::Again) => {
-                            if self.part_failed() {
-                                *tries = 0;
-                            }
-                            return Err(Step::Again);
-                        }
-                        Err(PartErr::Stop(end)) => return Err(Step::Stop(end)),
-                    }
-                }
+    /// Take one part of a playlist: written, or skipped when it left the window (it is asked for once more first).
+    /// An init is fetched first when the file needs one, and goes to the disk only together with the part.
+    fn part(&mut self, seg: &Part, map: Option<&Ref>) -> Result<Fate, Step> {
+        let key = seg.key();
+        let cut = seg.cut || self.pl.carry_cut;
+        let mut init = None;
+        let mut rotate = false;
+        if let Some(m) = map {
+            rotate = self.out.file_bytes > 0 && (cut || self.pl.init.as_ref() != Some(m));
+            if rotate || self.out.file_bytes == 0 {
+                init = Some(self.init_bytes(m)?);
             }
         }
-        match self.append_url(&seg.uri, ext, tries) {
+        match self.stream_part(&seg.at, map.is_none(), init.as_deref(), rotate) {
             Ok(()) => {
-                self.missing_part = None;
-                self.part_ok();
-                Ok(())
+                if map.is_some() {
+                    self.pl.init = map.cloned();
+                }
+                self.pl.carry_cut = false;
+                self.pl.pending = None;
+                self.pl.fails = 0;
+                Ok(Fate::Written)
             }
             Err(PartErr::Missing(_)) => {
-                if self.missing_part.as_deref() == Some(seg.uri.as_str()) {
-                    self.missing_part = None;
-                    self.part_ok();
-                    Ok(())
+                if self.pl.pending.as_deref() == Some(key.as_str()) {
+                    self.pl.pending = None;
+                    self.pl.fails = 0;
+                    self.pl.carry_cut = cut;
+                    Ok(Fate::Skipped)
                 } else {
-                    self.missing_part = Some(seg.uri.clone());
+                    self.pl.pending = Some(key);
                     Err(Step::Again)
                 }
             }
-            Err(PartErr::Again) => {
-                if self.part_failed() {
-                    *tries = 0;
-                }
-                Err(Step::Again)
-            }
-            Err(PartErr::Stop(end)) => Err(Step::Stop(end)),
+            Err(e) => Err(self.failed(e)),
         }
     }
 
-    fn append_url(&mut self, url: &str, ext: &str, tries: &mut u32) -> Result<(), PartErr> {
+    fn init_bytes(&mut self, map: &Ref) -> Result<Vec<u8>, Step> {
+        if let Some((have, bytes)) = &self.pl.init_bytes {
+            if have == map {
+                return Ok(bytes.clone());
+            }
+        }
+        match self.fetch_init(map) {
+            Ok(bytes) => {
+                self.pl.init_bytes = Some((map.clone(), bytes.clone()));
+                Ok(bytes)
+            }
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// An init is small: held in memory, and checked to be whole boxes before it counts.
+    fn fetch_init(&mut self, map: &Ref) -> Result<Vec<u8>, PartErr> {
         if self.asked() {
             return Err(PartErr::Stop(End::Asked));
         }
-        let resp = match self.get(url) {
-            Ok(r) => r,
+        let (mut reader, expect) = match self.body(&map.uri, map.range) {
+            Ok(x) => x,
             Err(Fail::Status(code)) if code == 404 || code == 410 => return Err(PartErr::Missing(code)),
-            Err(f) => {
-                return Err(match self.fail(f) {
-                    Step::Stop(end) => PartErr::Stop(end),
-                    _ => PartErr::Again,
-                });
-            }
+            Err(f) => return Err(match self.fail(f) { Step::Stop(end) => PartErr::Stop(end), _ => PartErr::Again }),
         };
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 64 * 1024];
-        let mut body = Vec::new();
+        let mut data = Vec::new();
+        let mut boxes = Boxes::default();
+        let mut buf = [0u8; 16 * 1024];
         loop {
             if self.asked() {
                 return Err(PartErr::Stop(End::Asked));
@@ -871,47 +1044,123 @@ impl Recorder {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    body.extend_from_slice(&buf[..n]);
-                    if body.len() > 64 << 20 {
-                        return Err(PartErr::Stop(End::Lost("The part is too large.".into())));
+                    data.extend_from_slice(&buf[..n]);
+                    if data.len() > INIT_MOST || !boxes.feed(&buf[..n]) {
+                        return Err(PartErr::Again);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(PartErr::Again),
             }
         }
-        if self.asked() {
-            return Err(PartErr::Stop(End::Asked));
-        }
-        if body.is_empty() {
+        if data.is_empty() || !boxes.whole() || expect.is_some_and(|l| (data.len() as u64) < l) {
             return Err(PartErr::Again);
         }
-        if let Err(fail) = self.out.open(ext) {
-            return Err(PartErr::Stop(self.write_end(fail)));
+        Ok(data)
+    }
+
+    /// Put a failed part off the disk again; if even that fails, the recording is over.
+    fn undo(&mut self, then: PartErr) -> PartErr {
+        match self.out.rollback() {
+            Ok(()) => then,
+            Err(fail) => PartErr::Stop(self.write_end(fail)),
         }
-        if let Err(fail) = self.out.write_units(&body, body.len()) {
-            return Err(PartErr::Stop(self.write_end(fail)));
+    }
+
+    /// The file is opened, a new one begun for a break, a mark made, and the init written, all only once the part's
+    /// first bytes have shown it to be a part.
+    fn begin_part(&mut self, ext: &str, rotate: bool, init: Option<&[u8]>) -> Result<(), WriteFail> {
+        self.out.open(ext)?;
+        if rotate {
+            self.out.rotate(ext)?;
         }
-        *tries = 0;
-        self.tell(State::Going);
-        if let Some(end) = self.sync_due() {
-            return Err(PartErr::Stop(end));
+        self.out.begin();
+        if let Some(init) = init {
+            if self.out.file_bytes == 0 {
+                self.out.write_units(init, init.len(), false)?;
+            }
         }
         Ok(())
     }
 
-    fn raw_stream<R: Read>(&mut self, mut reader: R, first: Vec<u8>, tries: &mut u32) -> Step {
+    /// Stream one part to the disk, never holding it whole: TS must be whole packets that begin with 0x47 (an odd
+    /// tail is cut off), fMP4 must be whole boxes that begin with a known one. Anything else (a page, a cut body) is
+    /// taken back off the disk and counts as a failure.
+    fn stream_part(&mut self, at: &Ref, ts: bool, init: Option<&[u8]>, rotate: bool) -> Result<(), PartErr> {
+        if self.asked() {
+            return Err(PartErr::Stop(End::Asked));
+        }
+        let (mut reader, expect) = match self.body(&at.uri, at.range) {
+            Ok(x) => x,
+            Err(Fail::Status(code)) if code == 404 || code == 410 => return Err(PartErr::Missing(code)),
+            Err(f) => return Err(match self.fail(f) { Step::Stop(end) => PartErr::Stop(end), _ => PartErr::Again }),
+        };
+        let ext = if ts { "ts" } else { "mp4" };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut carry: Vec<u8> = Vec::new();
+        let mut boxes = Boxes::default();
+        let (mut total, mut wrote, mut started) = (0u64, 0u64, false);
+        loop {
+            if self.asked() {
+                return Err(self.undo(PartErr::Stop(End::Asked)));
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(self.undo(PartErr::Again)),
+            };
+            total += n as u64;
+            if total > PART_MOST {
+                return Err(self.undo(PartErr::Stop(End::Lost("The part is too large.".into()))));
+            }
+            let whole = if ts {
+                carry.extend_from_slice(&buf[..n]);
+                let whole = carry.len() / 188 * 188;
+                if carry[..whole].iter().step_by(188).any(|&b| b != 0x47) {
+                    return Err(self.undo(PartErr::Again));
+                }
+                whole
+            } else {
+                if !boxes.feed(&buf[..n]) {
+                    return Err(self.undo(PartErr::Again));
+                }
+                n
+            };
+            if whole == 0 {
+                continue;
+            }
+            if !started {
+                if let Err(fail) = self.begin_part(ext, rotate, init) {
+                    return Err(PartErr::Stop(self.write_end(fail)));
+                }
+                started = true;
+            }
+            let data: &[u8] = if ts { &carry[..whole] } else { &buf[..n] };
+            if let Err(fail) = self.out.write_units(data, data.len(), true) {
+                return Err(self.undo(PartErr::Stop(self.write_end(fail))));
+            }
+            wrote += whole as u64;
+            if ts {
+                carry.drain(..whole);
+            }
+        }
+        if wrote == 0 || expect.is_some_and(|l| total < l) || (!ts && !boxes.whole()) {
+            return Err(self.undo(PartErr::Again));
+        }
+        self.out.commit();
+        self.wrote();
+        Ok(())
+    }
+
+    fn raw_stream<R: Read>(&mut self, mut reader: R, first: Vec<u8>) -> Step {
         let mut carry = Vec::new();
         let mut aligned = true;
         if !first.is_empty() {
             match self.feed_ts(&mut carry, &first, &mut aligned) {
                 Ok(wrote) => {
                     if wrote > 0 {
-                        *tries = 0;
-                        self.tell(State::Going);
-                        if let Some(end) = self.sync_due() {
-                            return Step::Stop(end);
-                        }
+                        self.wrote();
                     }
                 }
                 Err(end) => return Step::Stop(end),
@@ -931,11 +1180,7 @@ impl Recorder {
                     match self.feed_ts(&mut carry, &buf[..n], &mut aligned) {
                         Ok(wrote) => {
                             if wrote > 0 {
-                                *tries = 0;
-                                self.tell(State::Going);
-                                if let Some(end) = self.sync_due() {
-                                    return Step::Stop(end);
-                                }
+                                self.wrote();
                             }
                         }
                         Err(end) => return Step::Stop(end),
@@ -947,6 +1192,8 @@ impl Recorder {
         }
     }
 
+    /// Whole packets go to the disk in runs; a half packet waits in `carry` for the rest, and is dropped if the
+    /// connection ends first.
     fn feed_ts(&mut self, carry: &mut Vec<u8>, data: &[u8], aligned: &mut bool) -> Result<u64, End> {
         carry.extend_from_slice(data);
         let mut at = 0usize;
@@ -970,7 +1217,7 @@ impl Recorder {
                     if let Err(fail) = self.out.open("ts") {
                         return Err(self.write_end(fail));
                     }
-                    if let Err(fail) = self.out.write_units(&carry[at..end], 188) {
+                    if let Err(fail) = self.out.write_units(&carry[at..end], 188, true) {
                         return Err(self.write_end(fail));
                     }
                     wrote += (end - at) as u64;
@@ -1000,6 +1247,73 @@ impl Recorder {
         }
         carry.drain(..at);
         Ok(wrote)
+    }
+}
+
+/// The top-level boxes of an MP4 as they stream past: the first must be a known one, each size must make sense, and
+/// at the end nothing may be half a box.
+#[derive(Default)]
+struct Boxes {
+    head: Vec<u8>,
+    left: u64,
+    open: bool,
+    count: u32,
+}
+
+const FIRST_BOXES: [&[u8; 4]; 9] = [b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"emsg", b"prft", b"free", b"skip"];
+
+impl Boxes {
+    fn want(head: &[u8]) -> usize {
+        if head.len() >= 8 && head[..4] == [0, 0, 0, 1] { 16 } else { 8 }
+    }
+
+    /// False when these bytes can't be the boxes of an MP4.
+    fn feed(&mut self, mut d: &[u8]) -> bool {
+        while !d.is_empty() {
+            if self.open {
+                return true;
+            }
+            if self.left > 0 {
+                let n = self.left.min(d.len() as u64);
+                self.left -= n;
+                d = &d[n as usize..];
+                continue;
+            }
+            let take = (Self::want(&self.head) - self.head.len()).min(d.len());
+            self.head.extend_from_slice(&d[..take]);
+            d = &d[take..];
+            if self.head.len() >= 8 {
+                let kind = &self.head[4..8];
+                let ok = if self.count == 0 { FIRST_BOXES.iter().any(|k| &k[..] == kind) } else { kind.iter().all(|&b| b >= 0x20 && b != 0x7f) };
+                if !ok {
+                    return false;
+                }
+            }
+            let want = Self::want(&self.head);
+            if self.head.len() < want {
+                continue;
+            }
+            let size = u32::from_be_bytes([self.head[0], self.head[1], self.head[2], self.head[3]]) as u64;
+            let (size, head_len) = match size {
+                0 => (0, 8),
+                1 => (u64::from_be_bytes([self.head[8], self.head[9], self.head[10], self.head[11], self.head[12], self.head[13], self.head[14], self.head[15]]), 16),
+                n => (n, 8),
+            };
+            if size == 0 {
+                self.open = true;
+            } else if size < head_len {
+                return false;
+            } else {
+                self.left = size - head_len;
+            }
+            self.count += 1;
+            self.head.clear();
+        }
+        true
+    }
+
+    fn whole(&self) -> bool {
+        self.count > 0 && (self.open || (self.head.is_empty() && self.left == 0))
     }
 }
 
@@ -1108,24 +1422,43 @@ fn best_variant(text: &str, at: &str) -> Option<String> {
 }
 
 struct Part {
-    uri: String,
-    map: Option<String>,
+    at: Ref,
+    map: Option<Ref>,
     cut: bool,
+}
+
+impl Part {
+    /// What the part is: its address and byte range.
+    fn key(&self) -> String {
+        format!("{}|{:?}", self.at.uri, self.at.range)
+    }
 }
 
 struct Media {
     seq: Option<u64>,
     target: Option<f64>,
     segments: Vec<Part>,
-    last_map: Option<String>,
+    last_map: Option<Ref>,
     ended: bool,
     protected: bool,
 }
 
+/// "length" or "length@offset" of a byte range.
+fn byte_range(s: &str) -> Option<(u64, Option<u64>)> {
+    let (len, off) = match s.trim().split_once('@') {
+        Some((l, o)) => (l, Some(o.trim().parse::<u64>().ok()?)),
+        None => (s.trim(), None),
+    };
+    Some((len.trim().parse::<u64>().ok().filter(|l| *l > 0)?, off))
+}
+
 fn parse_media(text: &str, at: &str) -> Media {
     let mut media = Media { seq: None, target: None, segments: Vec::new(), last_map: None, ended: false, protected: false };
-    let mut map: Option<String> = None;
+    let mut map: Option<Ref> = None;
     let mut cut = false;
+    // A range with no offset goes on where the last one of the same resource ended.
+    let mut range: Option<(u64, Option<u64>)> = None;
+    let mut ended_at: Option<(String, u64)> = None;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.is_empty() {
             continue;
@@ -1142,28 +1475,37 @@ fn parse_media(text: &str, at: &str) -> Media {
             if let Ok(n) = rest.trim().parse::<f64>() {
                 media.target = Some(n);
             }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            range = byte_range(rest);
         } else if line.starts_with("#EXT-X-MAP:") {
             if let Some(uri) = attr(line, "URI") {
-                let abs = beside(at, uri);
-                map = Some(abs.clone());
-                media.last_map = Some(abs);
+                let span = attr(line, "BYTERANGE").and_then(byte_range).map(|(len, off)| (off.unwrap_or(0), len));
+                let one = Ref { uri: beside(at, uri), range: span };
+                map = Some(one.clone());
+                media.last_map = Some(one);
             }
         } else if line == "#EXT-X-ENDLIST" {
             media.ended = true;
         } else if line == "#EXT-X-DISCONTINUITY" {
             cut = true;
         } else if !line.starts_with('#') {
-            media.segments.push(Part { uri: beside(at, line), map: map.clone(), cut });
+            let uri = beside(at, line);
+            let span = range.take().map(|(len, off)| {
+                let from = off.unwrap_or_else(|| ended_at.as_ref().filter(|(u, _)| *u == uri).map_or(0, |(_, e)| *e));
+                ended_at = Some((uri.clone(), from + len));
+                (from, len)
+            });
+            media.segments.push(Part { at: Ref { uri, range: span }, map: map.clone(), cut });
             cut = false;
         }
     }
     media
 }
 
-fn overlap(prev: &[String], now: &[String]) -> usize {
-    let most = prev.len().min(now.len());
-    for k in (1..=most).rev() {
-        if prev[prev.len() - k..] == now[..k] {
+/// How many parts at the start of `now` are the last ones of `seen`: the window slid over what was dealt with.
+fn overlap(seen: &VecDeque<String>, now: &[String]) -> usize {
+    for k in (1..=seen.len().min(now.len())).rev() {
+        if seen.iter().skip(seen.len() - k).zip(now).all(|(a, b)| a == b) {
             return k;
         }
     }
@@ -1177,6 +1519,7 @@ fn poll_delay(target: Option<f64>) -> Duration {
     let secs = target.unwrap_or(2.0).clamp(0.25, 10.0);
     Duration::from_millis(((secs * 500.0) as u64).clamp(250, 5000))
 }
+
 
 /// Cut a file left by a crash back to what is whole: a `.ts` to whole 188-byte packets that begin with 0x47, an `.mp4`
 /// to its last complete top-level moof+mdat pair (keeping the init boxes if there is no pair yet). Returns its length.
@@ -1299,6 +1642,7 @@ pub fn name(title: &str, episode: Option<&str>, channel: &str, at_local: &str) -
             parts.push(clean);
         }
     }
+    fit(&mut parts, 120);
     let joined = if parts.is_empty() { "Recording".to_string() } else { parts.join(" - ") };
     let mut out = String::new();
     if reserved_head(&joined) {
@@ -1314,6 +1658,20 @@ pub fn name(title: &str, episode: Option<&str>, channel: &str, at_local: &str) -
     if out.is_empty() { "Recording".into() } else { out }
 }
 
+/// Shorten the longest part, one character at a time, until all fit: a long title must not push the channel and the time
+/// (what tells two recordings apart) out of the name.
+fn fit(parts: &mut [String], most: usize) {
+    let seps = parts.len().saturating_sub(1) * 3;
+    while parts.iter().map(|p| p.chars().count()).sum::<usize>() + seps > most {
+        let Some(i) = (0..parts.len()).max_by_key(|&i| (parts[i].chars().count(), std::cmp::Reverse(i))) else { return };
+        parts[i].pop();
+    }
+    for p in parts.iter_mut() {
+        let t = p.trim_end_matches(|c: char| c == '.' || c == ' ').len();
+        p.truncate(t);
+    }
+}
+
 fn clean_part(s: &str) -> String {
     let kept: String = s.chars().filter(|c| !"<>:\"/\\|?*".contains(*c) && !c.is_control()).collect();
     let spaced = kept.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1327,12 +1685,13 @@ fn reserved_head(s: &str) -> bool {
     if ["CON", "PRN", "AUX", "NUL"].contains(&up.as_str()) {
         return true;
     }
-    let b = up.as_bytes();
-    (up.starts_with("COM") || up.starts_with("LPT")) && b.len() == 4 && b[3].is_ascii_digit()
+    // COM1 to COM9 and LPT1 to LPT9, and Windows also reserves them with a superscript digit.
+    let c: Vec<char> = up.chars().collect();
+    (up.starts_with("COM") || up.starts_with("LPT")) && c.len() == 4 && (c[3].is_ascii_digit() || matches!(c[3], '\u{b9}' | '\u{b2}' | '\u{b3}'))
 }
 
 /// Reads a recording while it is still growing, waiting for more until `going` is false and everything written has
-/// been read. With `from` None it starts about 4 MB before the end, on a TS packet edge.
+/// been read. With `from` None a TS starts about 4 MB before the end on a packet edge, and an mp4 at its start.
 pub struct Follow {
     file: File,
     going: Arc<AtomicBool>,
@@ -1343,6 +1702,8 @@ pub fn follow(path: &Path, from: Option<u64>, going: Arc<AtomicBool>) -> io::Res
     let len = file.metadata()?.len();
     let start = match from {
         Some(n) => n,
+        // An mp4 is no use without the boxes at its start; only a TS can be joined near its end.
+        None if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) => 0,
         None => ((len.saturating_sub(4 << 20)) / 188) * 188,
     };
     file.seek(SeekFrom::Start(start))?;
@@ -1396,6 +1757,11 @@ mod tests {
     }
 
     fn server(handler: impl Fn(&str, usize, &mut TcpStream) + Send + Sync + 'static) -> String {
+        server_head(move |_, path, n, stream| handler(path, n, stream))
+    }
+
+    /// Like `server`, and the handler also gets the request's head (its header lines).
+    fn server_head(handler: impl Fn(&str, &str, usize, &mut TcpStream) + Send + Sync + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handler = Arc::new(handler);
@@ -1419,9 +1785,9 @@ mod tests {
                             }
                         }
                     }
-                    let text = String::from_utf8_lossy(&head);
+                    let text = String::from_utf8_lossy(&head).into_owned();
                     let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    handler(&path, id, &mut stream);
+                    handler(&text, &path, id, &mut stream);
                 });
             }
         });
@@ -1597,15 +1963,26 @@ mod tests {
     }
 
     #[test]
-    fn fm4p_writes_its_init_once_and_then_each_segment() {
-        let init = b"INIT-BOX-DATA".to_vec();
-        let segs: Vec<Vec<u8>> = (0..3).map(|i| {
-            let mut seg = b"MOOF".to_vec();
-            seg.extend_from_slice(&[i as u8; 6]);
-            seg.extend_from_slice(b"MDAT");
-            seg.extend_from_slice(&[i as u8; 22]);
-            seg
-        }).collect();
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    fn init_box(tag: u8) -> Vec<u8> {
+        [bx(b"ftyp", &[b'i', b's', b'o', b'm', tag]), bx(b"moov", &[tag; 9])].concat()
+    }
+
+    fn frag(id: u8) -> Vec<u8> {
+        [bx(b"moof", &[id; 6]), bx(b"mdat", &[id; 22])].concat()
+    }
+
+    #[test]
+    fn fmp4_writes_its_init_once_and_then_each_segment() {
+        let init = init_box(0);
+        let segs: Vec<Vec<u8>> = (0..3).map(frag).collect();
         let want = [init.clone(), segs.concat()].concat();
         let init = Arc::new(init);
         let segs = Arc::new(segs);
@@ -1952,8 +2329,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_token_playlist_that_expires_after_two_parts_is_replaced_from_the_first_address() {
+    /// The token address answers `expired` once two parts were taken; the first address hands out a new one.
+    fn token_playlist_case(page: bool) {
         let tokens = Arc::new(AtomicUsize::new(0));
         let parts = Arc::new(AtomicUsize::new(0));
         let requested = Arc::new(Mutex::new(Vec::new()));
@@ -1970,7 +2347,11 @@ mod tests {
                 } else if route == "/v.m3u8" {
                     let token: usize = query.strip_prefix("t=").and_then(|s| s.parse().ok()).unwrap_or(0);
                     if token == 1 && parts.load(Ordering::Relaxed) >= 2 {
-                        reply(stream, 403, "text/plain", b"expired");
+                        if page {
+                            reply(stream, 200, "text/html", b"<html>please sign in</html>");
+                        } else {
+                            reply(stream, 403, "text/plain", b"expired");
+                        }
                     } else {
                         let (seq, ids): (u64, &[u8]) = if token == 1 { (10, &[10, 11]) } else { (11, &[11, 12, 13]) };
                         let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
@@ -2002,6 +2383,16 @@ mod tests {
         assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
         assert_eq!(*requested.lock().unwrap(), vec![10, 11, 12, 13]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_playlist_that_expires_after_two_parts_is_replaced_from_the_first_address() {
+        token_playlist_case(false);
+    }
+
+    #[test]
+    fn a_token_playlist_that_turns_into_a_200_page_is_replaced_from_the_first_address_too() {
+        token_playlist_case(true);
     }
 
     #[test]
@@ -2100,7 +2491,7 @@ mod tests {
                     let (seq, ids): (u64, &[u8]) = match n {
                         0 => (10, &[10, 11]),
                         1 => (11, &[11, 12]),
-                        2 => (10, &[10, 11]),
+                        2 => (9, &[9, 10]),
                         3 => (11, &[11, 12]),
                         _ => (0, &[0, 1]),
                     };
@@ -2278,16 +2669,15 @@ mod tests {
                     let text = match n {
                         0 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"initA.mp4\"\n#EXTINF:1.0,\ns0.m4s\n",
                         1 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"initA.mp4\"\n#EXTINF:1.0,\n#EXT-X-DISCONTINUITY\ns1.m4s\n",
-                        2 => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-MAP:URI=\"initB.mp4\"\n#EXTINF:1.0,\ns2.m4s\n",
                         _ => "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:2\n#EXT-X-MAP:URI=\"initB.mp4\"\n#EXTINF:1.0,\ns2.m4s\n",
                     };
                     reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
                 } else if path == "/initA.mp4" {
-                    reply(stream, 200, "video/mp4", b"INIT-A");
+                    reply(stream, 200, "video/mp4", &init_box(b'A'));
                 } else if path == "/initB.mp4" {
-                    reply(stream, 200, "video/mp4", b"INIT-B");
-                } else if let Some(id) = path.strip_prefix("/s").and_then(|p| p.strip_suffix(".m4s")).and_then(|p| p.parse::<usize>().ok()) {
-                    reply(stream, 200, "video/iso.segment", format!("SEG-{id}").as_bytes());
+                    reply(stream, 200, "video/mp4", &init_box(b'B'));
+                } else if let Some(id) = path.strip_prefix("/s").and_then(|p| p.strip_suffix(".m4s")).and_then(|p| p.parse::<u8>().ok()) {
+                    reply(stream, 200, "video/iso.segment", &frag(id));
                 } else {
                     reply(stream, 404, "text/plain", b"");
                 }
@@ -2298,15 +2688,534 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/film.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
         let third = dir.join("film.3.mp4");
-        until("the third file was written", || std::fs::metadata(&third).map(|m| m.len() >= b"INIT-BSEG-2".len() as u64).unwrap_or(false));
+        let want_c = [init_box(b'B'), frag(2)].concat();
+        until("the third file was written", || std::fs::metadata(&third).map(|m| m.len() >= want_c.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (end, paths, bytes) = cap.wait();
+        let (want_a, want_b) = ([init_box(b'A'), frag(0)].concat(), [init_box(b'A'), frag(1)].concat());
+        assert_eq!(end, End::Asked);
+        assert_eq!(paths, vec![dir.join("film.mp4"), dir.join("film.2.mp4"), dir.join("film.3.mp4")]);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want_a);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), want_b);
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), want_c);
+        assert_eq!(bytes, (want_a.len() + want_b.len() + want_c.len()) as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Probe {
+        data: Arc<Mutex<Vec<u8>>>,
+        syncs: Arc<Mutex<Vec<Instant>>>,
+        sync_err: Option<io::ErrorKind>,
+    }
+
+    impl Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl Store for Probe {
+        fn sync(&mut self) -> io::Result<()> {
+            self.syncs.lock().unwrap().push(Instant::now());
+            match self.sync_err {
+                Some(kind) => Err(io::Error::new(kind, "no")),
+                None => Ok(()),
+            }
+        }
+
+        fn cut(&mut self, len: u64) -> io::Result<()> {
+            self.data.lock().unwrap().truncate(len as usize);
+            Ok(())
+        }
+    }
+
+    fn probe_make(data: &Arc<Mutex<Vec<u8>>>, syncs: &Arc<Mutex<Vec<Instant>>>, sync_err: Option<io::ErrorKind>) -> impl FnMut(&Path) -> io::Result<Box<dyn Store>> + Send + 'static {
+        let (data, syncs) = (data.clone(), syncs.clone());
+        move |_: &Path| -> io::Result<Box<dyn Store>> { Ok(Box::new(Probe { data: data.clone(), syncs: syncs.clone(), sync_err })) }
+    }
+
+    fn list_text(seq: Option<u64>, map: Option<&str>, parts: &[&str], ended: bool) -> String {
+        let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+        if let Some(seq) = seq {
+            text.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{seq}\n"));
+        }
+        if let Some(map) = map {
+            text.push_str(&format!("#EXT-X-MAP:URI=\"{map}\"\n"));
+        }
+        for part in parts {
+            text.push_str(&format!("#EXTINF:1.0,\n{part}\n"));
+        }
+        if ended {
+            text.push_str("#EXT-X-ENDLIST\n");
+        }
+        text
+    }
+
+    #[test]
+    fn the_callers_headers_go_only_to_the_first_host_even_through_a_redirect() {
+        let seen_b = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_a = Arc::new(Mutex::new(Vec::<String>::new()));
+        let b = server_head({
+            let seen = seen_b.clone();
+            move |head, path, _, stream| {
+                seen.lock().unwrap().push(head.to_ascii_lowercase());
+                match path {
+                    "/seg0.ts" => reply(stream, 200, "video/mp2t", &packet(20, 0)),
+                    "/seg1.ts" => reply(stream, 200, "video/mp2t", &packet(20, 1)),
+                    _ => reply(stream, 404, "text/plain", b""),
+                }
+            }
+        });
+        let a = server_head({
+            let seen = seen_a.clone();
+            let b = b.clone();
+            move |head, path, _, stream| {
+                seen.lock().unwrap().push(head.to_ascii_lowercase());
+                if path == "/live.m3u8" {
+                    let far = format!("{b}/seg0.ts");
+                    let text = list_text(Some(0), None, &[far.as_str(), "/jump"], true);
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if path == "/jump" {
+                    let _ = stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {b}/seg1.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("hosts");
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer topsecret".to_string()),
+            ("Cookie".to_string(), "sid=1".to_string()),
+            ("Referer".to_string(), "http://ref.example/".to_string()),
+        ];
+        let cap = start(&format!("{a}/live.m3u8"), &headers, &dir, "live", || false, |_| {});
+        let (end, paths, _) = cap.wait();
+        assert_eq!(end, End::Done);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [packet(20, 0), packet(20, 1)].concat());
+        let (a_saw, b_saw) = (seen_a.lock().unwrap().join("\n"), seen_b.lock().unwrap().clone());
+        assert!(a_saw.contains("authorization: bearer topsecret") && a_saw.contains("cookie: sid=1"), "the first host gets the login");
+        assert_eq!(b_saw.len(), 2);
+        for head in &b_saw {
+            assert!(!head.contains("authorization") && !head.contains("cookie") && !head.contains("topsecret"), "another host got the login");
+            assert!(head.contains("referer: http://ref.example/") && head.contains("user-agent: jasktv"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_part_after_a_break_that_never_comes_is_skipped_and_the_new_file_is_begun_once() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let polls = polls.clone();
+            move |path, _, stream| {
+                if path == "/film.m3u8" {
+                    let text = if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        list_text(Some(0), Some("init.mp4"), &["s0.m4s"], false)
+                    } else {
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\n#EXT-X-DISCONTINUITY\ns1.m4s\n#EXTINF:1.0,\ns2.m4s\n".to_string()
+                    };
+                    reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                } else if path == "/init.mp4" {
+                    reply(stream, 200, "video/mp4", &init_box(b'A'));
+                } else if path == "/s0.m4s" {
+                    reply(stream, 200, "video/iso.segment", &frag(0));
+                } else if path == "/s2.m4s" {
+                    reply(stream, 200, "video/iso.segment", &frag(2));
+                } else {
+                    reply(stream, 404, "text/plain", b"");
+                }
+            }
+        });
+        let dir = temp("break-gone");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/film.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
+        let want_b = [init_box(b'A'), frag(2)].concat();
+        let second = dir.join("film.2.mp4");
+        until("the part after the break was recorded", || std::fs::metadata(&second).map(|m| m.len() >= want_b.len() as u64).unwrap_or(false));
+        std::thread::sleep(Duration::from_millis(500));
+        cap.stop();
+        let (end, paths, _) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(paths, vec![dir.join("film.mp4"), second.clone()]);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [init_box(b'A'), frag(0)].concat());
+        assert_eq!(std::fs::read(&second).unwrap(), want_b);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a retry opened another file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refresh_after_three_part_failures_does_not_start_the_backoff_over() {
+        let base = server(|path, _, stream| {
+            if path == "/live.m3u8" {
+                reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), None, &["seg0.ts", "seg1.ts"], false).as_bytes());
+            } else if path == "/seg0.ts" {
+                reply(stream, 200, "video/mp2t", &packet(25, 0));
+            } else {
+                reply(stream, 503, "text/plain", b"later");
+            }
+        });
+        let dir = temp("backoff");
+        let events = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", || false, {
+            let events = events.clone();
+            move |p| {
+                if let State::Again(n) = p.state {
+                    events.lock().unwrap().push(n);
+                }
+            }
+        });
+        until("three retries", || events.lock().unwrap().len() >= 3);
+        cap.stop();
+        let _ = cap.wait();
+        assert_eq!(events.lock().unwrap()[..3], [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skipped_part_in_a_window_with_no_sequence_is_not_recorded_again() {
+        let lists = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let lists = lists.clone();
+            move |path, _, stream| match path {
+                "/live.m3u8" => {
+                    lists.fetch_add(1, Ordering::Relaxed);
+                    reply(stream, 200, "application/vnd.apple.mpegurl", list_text(None, None, &["A.ts", "B.ts", "C.ts"], false).as_bytes());
+                }
+                "/A.ts" => reply(stream, 200, "video/mp2t", &packet(26, 0)),
+                "/C.ts" => reply(stream, 200, "video/mp2t", &packet(26, 2)),
+                _ => reply(stream, 404, "text/plain", b""),
+            }
+        });
+        let dir = temp("no-seq-skip");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
+        until("many polls after the skip", || lists.load(Ordering::Relaxed) >= 7);
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
-        assert_eq!(paths, vec![dir.join("film.mp4"), dir.join("film.2.mp4"), dir.join("film.3.mp4")]);
-        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"INIT-ASEG-0");
-        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"INIT-ASEG-1");
-        assert_eq!(std::fs::read(&paths[2]).unwrap(), b"INIT-BSEG-2");
-        assert_eq!(bytes, (b"INIT-ASEG-0".len() + b"INIT-ASEG-1".len() + b"INIT-BSEG-2".len()) as u64);
+        assert_eq!(bytes, 2 * 188);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [packet(26, 0), packet(26, 2)].concat());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A playlist of `n` parts that ends, with the parts in `gone` answering 410.
+    fn clip_case(n: usize, gone: &'static [usize]) -> (End, u64, Vec<u8>) {
+        let base = server(move |path, _, stream| {
+            if path == "/clip.m3u8" {
+                let names: Vec<String> = (0..n).map(|i| format!("seg{i}.ts")).collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), None, &refs, true).as_bytes());
+            } else if let Some(id) = path.strip_prefix("/seg").and_then(|p| p.strip_suffix(".ts")).and_then(|p| p.parse::<usize>().ok()) {
+                if gone.contains(&id) { reply(stream, 410, "text/plain", b"") } else { reply(stream, 200, "video/mp2t", &packet(27, id)) }
+            } else {
+                reply(stream, 404, "text/plain", b"");
+            }
+        });
+        let dir = temp("clip");
+        let cap = start(&format!("{base}/clip.m3u8"), &[], &dir, "clip", || false, |_| {});
+        let (end, paths, bytes) = cap.wait();
+        let content = std::fs::read(&paths[0]).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (end, bytes, content)
+    }
+
+    #[test]
+    fn a_finished_playlist_with_parts_missing_is_incomplete_and_one_with_nothing_written_is_not_done() {
+        assert_eq!(clip_case(1, &[0]), (End::Incomplete(1), 0, Vec::new()));
+        assert_eq!(clip_case(3, &[1]), (End::Incomplete(1), 2 * 188, [packet(27, 0), packet(27, 2)].concat()));
+        assert_eq!(clip_case(2, &[]), (End::Done, 2 * 188, [packet(27, 0), packet(27, 1)].concat()));
+    }
+
+    /// One TS resource of two packets and one fMP4 resource, each used by two entries that differ only in their byte
+    /// range; the server honours Range with a 206 or ignores it and sends the whole.
+    fn ranged_case(honour: bool) {
+        let res = [packet(28, 0), packet(28, 1)].concat();
+        let init = init_box(b'R');
+        let all = [init.clone(), frag(7)].concat();
+        let (il, fl) = (init.len(), frag(7).len());
+        let base = server_head({
+            let (res, all) = (res.clone(), all.clone());
+            move |head, path, _, stream| {
+                let lower = head.to_ascii_lowercase();
+                let range = lower.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| {
+                    let (a, b) = r.split_once('-')?;
+                    Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))
+                });
+                let body = match path {
+                    "/big.ts" => &res,
+                    "/all.mp4" => &all,
+                    "/ts.m3u8" => {
+                        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:188@0\nbig.ts\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:188\nbig.ts\n#EXT-X-ENDLIST\n";
+                        return reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                    }
+                    "/mp4.m3u8" => {
+                        let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"{il}@0\"\n#EXTINF:1.0,\n#EXT-X-BYTERANGE:{fl}@{il}\nall.mp4\n#EXT-X-ENDLIST\n");
+                        return reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+                    }
+                    _ => return reply(stream, 404, "text/plain", b""),
+                };
+                match range {
+                    Some((a, b)) if honour => reply(stream, 206, "application/octet-stream", &body[a..=b]),
+                    _ => reply(stream, 200, "application/octet-stream", body),
+                }
+            }
+        });
+        for (list, name, want) in [("ts.m3u8", "ranged-ts", res.clone()), ("mp4.m3u8", "ranged-mp4", all.clone())] {
+            let dir = temp(name);
+            let cap = start(&format!("{base}/{list}"), &[], &dir, name, || false, |_| {});
+            let (end, paths, bytes) = cap.wait();
+            assert_eq!(end, End::Done, "{list} honour={honour}");
+            assert_eq!(bytes, want.len() as u64, "{list} honour={honour}");
+            assert_eq!(std::fs::read(&paths[0]).unwrap(), want, "{list} honour={honour}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn byte_ranges_are_asked_for_and_a_whole_answer_is_cut_to_them() {
+        ranged_case(true);
+        ranged_case(false);
+    }
+
+    #[test]
+    fn a_part_that_is_cut_or_a_page_is_never_kept_and_the_packet_grid_holds() {
+        let page_sent = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let page_sent = page_sent.clone();
+            move |path, _, stream| match path {
+                "/c.m3u8" => reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), None, &["s0.ts", "s1.ts", "s2.ts"], true).as_bytes()),
+                "/s0.ts" => {
+                    // No length, closed after a packet and a piece of the next.
+                    stream_head(stream, "video/mp2t");
+                    let _ = stream.write_all(&[packet(29, 0), packet(29, 9)[..50].to_vec()].concat());
+                }
+                "/s1.ts" => {
+                    if page_sent.fetch_add(1, Ordering::Relaxed) == 0 {
+                        reply(stream, 200, "text/html", b"<html>busy</html>");
+                    } else {
+                        reply(stream, 200, "video/mp2t", &packet(29, 1));
+                    }
+                }
+                "/s2.ts" => reply(stream, 200, "video/mp2t", &packet(29, 2)),
+                _ => reply(stream, 404, "text/plain", b""),
+            }
+        });
+        let dir = temp("grid");
+        let cap = start(&format!("{base}/c.m3u8"), &[], &dir, "live", || false, |_| {});
+        let (end, paths, bytes) = cap.wait();
+        let want: Vec<u8> = (0..3).flat_map(|i| packet(29, i)).collect();
+        assert_eq!(end, End::Done);
+        assert_eq!(bytes, want.len() as u64);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), want);
+        assert_eq!(page_sent.load(Ordering::Relaxed), 2);
+        assert_eq!(mend(&paths[0]).unwrap(), want.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_mp4_part_that_is_a_page_is_never_written() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let base = server({
+            let sent = sent.clone();
+            move |path, _, stream| match path {
+                "/m.m3u8" => reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), Some("init.mp4"), &["s0.m4s"], true).as_bytes()),
+                "/init.mp4" => reply(stream, 200, "video/mp4", &init_box(b'P')),
+                "/s0.m4s" => {
+                    if sent.fetch_add(1, Ordering::Relaxed) == 0 {
+                        reply(stream, 200, "text/html", b"<html>sign in again, please</html>");
+                    } else {
+                        reply(stream, 200, "video/iso.segment", &frag(0));
+                    }
+                }
+                _ => reply(stream, 404, "text/plain", b""),
+            }
+        });
+        let dir = temp("mp4-page");
+        let cap = start(&format!("{base}/m.m3u8"), &[], &dir, "film", || false, |_| {});
+        let (end, paths, _) = cap.wait();
+        assert_eq!(end, End::Done);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), [init_box(b'P'), frag(0)].concat());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number_and_the_old_file_is_left_alone() {
+        let body = Arc::new((0..5).flat_map(|i| packet(30, i)).collect::<Vec<u8>>());
+        let want = body.as_ref().clone();
+        let base = server(move |_, n, stream| {
+            if n == 0 {
+                stream_head(stream, "video/mp2t");
+                let _ = stream.write_all(&body);
+            } else {
+                reply(stream, 403, "text/plain", b"");
+            }
+        });
+        let dir = temp("taken");
+        std::fs::write(dir.join("chan.ts"), b"keep").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
+        let file = dir.join("chan (2).ts");
+        until("the new file was written", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        cap.stop();
+        let (_, paths, _) = cap.wait();
+        assert_eq!(paths, vec![file.clone()]);
+        assert_eq!(std::fs::read(&file).unwrap(), want);
+        assert_eq!(std::fs::read(dir.join("chan.ts")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rotated_file_whose_name_is_taken_gets_a_number_too() {
+        let dir = temp("taken-rotate");
+        for f in ["film.mp4", "film (2).2.mp4"] {
+            std::fs::write(dir.join(f), b"keep").unwrap();
+        }
+        let shared = Shared::new(dir.join("film.mp4"));
+        let make: Make = Box::new(|p: &Path| open_file(p));
+        let mut out = Out::new(&dir, "film", make, shared.clone());
+        assert!(out.open("mp4").is_ok());
+        assert!(out.write_units(b"abc", 3, true).is_ok());
+        assert!(out.rotate("mp4").is_ok());
+        assert_eq!(lock(&shared.state).paths, vec![dir.join("film (2).mp4"), dir.join("film (3).2.mp4")]);
+        for f in ["film.mp4", "film (2).2.mp4"] {
+            assert_eq!(std::fs::read(dir.join(f)).unwrap(), b"keep");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_disk_is_synced_every_five_seconds_although_nothing_arrives() {
+        let base = server(|_, _, stream| {
+            stream_head(stream, "video/mp2t");
+            let _ = stream.write_all(&packet(31, 0));
+            std::thread::sleep(Duration::from_secs(9));
+        });
+        let dir = temp("clock");
+        let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let cap = start_with(&format!("{base}/live.ts"), &[], &dir, "quiet", || false, |_| {}, probe_make(&data, &syncs, None));
+        until("the packet", || data.lock().unwrap().len() >= 188);
+        let t0 = Instant::now();
+        until("a sync during the silence", || !syncs.lock().unwrap().is_empty());
+        let first = syncs.lock().unwrap()[0].saturating_duration_since(t0);
+        assert!(first >= Duration::from_secs(4) && first <= Duration::from_secs(7), "first sync after {first:?}");
+        cap.stop();
+        let _ = cap.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_syncs_once_more_even_while_the_line_is_silent() {
+        let base = server(|_, _, stream| {
+            stream_head(stream, "video/mp2t");
+            let _ = stream.write_all(&packet(32, 0));
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let dir = temp("last-sync");
+        let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let cap = start_with(&format!("{base}/live.ts"), &[], &dir, "quiet", || false, |_| {}, probe_make(&data, &syncs, None));
+        until("the packet", || data.lock().unwrap().len() >= 188);
+        cap.stop();
+        let (end, _, bytes) = cap.wait();
+        assert_eq!(end, End::Asked);
+        assert_eq!(bytes, 188);
+        assert!(!syncs.lock().unwrap().is_empty(), "no sync on the way out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_sync_on_the_way_out_or_at_a_rotation_is_a_full_disk_not_a_success() {
+        let base = server(|path, _, stream| {
+            if path == "/clip.m3u8" {
+                reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), None, &["seg0.ts"], true).as_bytes());
+            } else {
+                reply(stream, 200, "video/mp2t", &packet(33, 0));
+            }
+        });
+        let dir = temp("sync-fails");
+        let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let cap = start_with(&format!("{base}/clip.m3u8"), &[], &dir, "clip", || false, |_| {}, probe_make(&data, &syncs, Some(io::ErrorKind::StorageFull)));
+        let (end, _, _) = cap.wait();
+        assert_eq!(end, End::Full);
+        let shared = Shared::new(dir.join("x.mp4"));
+        let make: Make = Box::new(probe_make(&data, &syncs, Some(io::ErrorKind::StorageFull)));
+        let mut out = Out::new(&dir, "x", make, shared);
+        assert!(out.open("mp4").is_ok());
+        assert!(matches!(out.rotate("mp4"), Err(WriteFail::Full)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disk_that_fills_in_the_middle_of_a_packet_keeps_only_the_whole_ones() {
+        let body = Arc::new((0..20).flat_map(|i| packet(34, i)).collect::<Vec<u8>>());
+        let base = server(move |_, _, stream| {
+            stream_head(stream, "video/mp2t");
+            let _ = stream.write_all(&body);
+        });
+        let dir = temp("full-mid");
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let cap = start_with(&format!("{base}/live.ts"), &[], &dir, "small", || false, |_| {}, {
+            let data = data.clone();
+            move |_| -> io::Result<Box<dyn Store>> { Ok(Box::new(Limited { data: data.clone(), cap: 3 * 188 + 50 })) }
+        });
+        let (end, _, bytes) = cap.wait();
+        assert_eq!(end, End::Full);
+        assert_eq!(bytes, 3 * 188);
+        assert_eq!(data.lock().unwrap().len(), 3 * 188);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_first_part_after_an_init_is_refused_and_leaves_no_file() {
+        let base = server(|path, _, stream| match path {
+            "/live.m3u8" => reply(stream, 200, "application/vnd.apple.mpegurl", list_text(Some(0), Some("init.mp4"), &["s0.m4s"], false).as_bytes()),
+            "/init.mp4" => reply(stream, 200, "video/mp4", &init_box(b'A')),
+            _ => reply(stream, 403, "text/plain", b"busy"),
+        });
+        let dir = temp("init-busy");
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            s.store(true, Ordering::Relaxed);
+        });
+        let s = stop.clone();
+        let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
+        let (end, paths, bytes) = cap.wait();
+        assert_eq!(end, End::Refused(403));
+        assert_eq!(bytes, 0);
+        assert!(!paths[0].exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_keep_windows_device_names_out_and_the_end_of_a_long_title_distinct() {
+        for device in ["COM\u{b9}", "LPT\u{b2}", "lpt\u{b3}.x", "com1", "LPT9"] {
+            assert!(name(device, None, "", "").starts_with('_'), "{device}");
+        }
+        let long = "a".repeat(200);
+        let one = name(&long, None, "BBC One", "2026-12-31 20:00");
+        let two = name(&long, None, "BBC One", "2026-12-31 21:00");
+        assert!(one.chars().count() <= 120 && one.ends_with("BBC One - 2026-12-31 2000"), "{one}");
+        assert_ne!(one, two);
+    }
+
+    #[test]
+    fn following_an_mp4_without_a_start_begins_at_its_first_box() {
+        let dir = temp("follow-mp4");
+        let path = dir.join("live.mp4");
+        let mut data = vec![7u8; 5 << 20];
+        data[..8].copy_from_slice(&[0, 0, 0, 20, b'f', b't', b'y', b'p']);
+        std::fs::write(&path, &data).unwrap();
+        let mut f = follow(&path, None, Arc::new(AtomicBool::new(false))).unwrap();
+        let mut head = [0u8; 8];
+        f.read_exact(&mut head).unwrap();
+        assert_eq!(&head[4..], b"ftyp");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
