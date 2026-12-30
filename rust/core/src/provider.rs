@@ -50,15 +50,17 @@ fn all_actions() -> impl Iterator<Item = &'static str> {
 
 /// The lists each playlist kind keeps: Xtream everything; M3U and Stalker live only (as in the app,
 /// whose VOD sync is Xtream-only), M3U with its declared guide if it has one.
-fn actions_for(p: &Playlist) -> Vec<&'static str> {
+fn actions_for_kind(kind: &str, url: &str) -> Vec<&'static str> {
     // Core's own, whose guide it makes itself.
-    if crate::free::ours(&p.url) { return vec![LIVE[0], LIVE[1], GUIDE]; }
-    match p.kind.as_str() {
+    if crate::free::ours(url) { return vec![LIVE[0], LIVE[1], GUIDE]; }
+    match kind {
         "M3U" => vec!["get_live_categories", "get_live_streams", GUIDE],
         "STALKER" => vec!["get_live_categories", "get_live_streams"],
         _ => all_actions().collect(),
     }
 }
+
+fn actions_for(p: &Playlist) -> Vec<&'static str> { actions_for_kind(&p.kind, &p.url) }
 const BUSY_RETRY: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Clone, Default)]
@@ -158,6 +160,8 @@ pub struct Provider {
     status_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stamp_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    playlist_copies: std::sync::atomic::AtomicUsize,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -244,6 +248,8 @@ impl Provider {
             status_calls: Default::default(),
             #[cfg(test)]
             stamp_calls: Default::default(),
+            #[cfg(test)]
+            playlist_copies: Default::default(),
             slots_from: Default::default(),
         })
     }
@@ -267,6 +273,11 @@ impl Provider {
     #[cfg(test)]
     pub(crate) fn stamp_calls(&self) -> usize {
         self.stamp_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn playlist_copies(&self) -> usize {
+        self.playlist_copies.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -402,9 +413,40 @@ impl Provider {
 
     /// Whether a playlist of any kind has a list of channels, films or shows that was never here and wasn't tried for.
     fn awaited(&self) -> bool {
-        let state = self.state.lock().unwrap().clone();
-        let lists = |p: &Playlist| actions_for(p).into_iter().filter(|a| *a != GUIDE && (self.live || !LIVE.contains(a)));
-        self.playlists().iter().any(|p| lists(p).any(|a| self.cached_file(&p.key, a).is_none() && !state.get(&format!("{}/{a}", p.key)).is_some_and(|s| s.last_error.is_some())))
+        let lists: Vec<(String, Vec<&'static str>)> = self.link.synced(|s| {
+            s.every_playlist().values().filter_map(|p| {
+                let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                let (kind, url, username) = (text("kind"), text("url"), text("username"));
+                if !matches!(kind, "XTREAM" | "M3U" | "STALKER") || p.get("enabled").and_then(Value::as_bool) == Some(false) { return None; }
+                let key = source_key(kind, url, username);
+                let actions: Vec<&'static str> = actions_for_kind(kind, url).into_iter().filter(|a| *a != GUIDE && (self.live || !LIVE.contains(a))).collect();
+                (!actions.is_empty()).then_some((key, actions))
+            }).collect()
+        });
+        for (key, actions) in lists {
+            for a in actions {
+                if self.cached_file(&key, a).is_none() {
+                    let state = self.state.lock().unwrap();
+                    if !state.get(&format!("{key}/{a}")).is_some_and(|s| s.last_error.is_some()) { return true; }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the enabled playlists are still the ones `keys` names, read without copying their credentials.
+    fn same_playlists(&self, keys: &[String]) -> bool {
+        self.link.synced(|s| {
+            let mut n = 0;
+            for p in s.every_playlist().values() {
+                let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                let (kind, url, username) = (text("kind"), text("url"), text("username"));
+                if !matches!(kind, "XTREAM" | "M3U" | "STALKER") || p.get("enabled").and_then(Value::as_bool) == Some(false) { continue; }
+                if keys.get(n).is_none_or(|k| !source_key_is(k, kind, url, username)) { return false; }
+                n += 1;
+            }
+            n == keys.len()
+        })
     }
 
     /// Each playlist's key and name, for showing its lists.
@@ -416,6 +458,8 @@ impl Provider {
     }
 
     fn playlists(&self) -> Vec<Playlist> {
+        #[cfg(test)]
+        self.playlist_copies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.link.synced(|s| {
             s.every_playlist()
                 .values()
@@ -468,7 +512,7 @@ impl Provider {
             if self.link.in_app() && self.awaited() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            self.link.wait_sign_in_change(epoch, Duration::from_millis(500));
         }
     }
 
@@ -559,11 +603,7 @@ impl Provider {
             while std::time::Instant::now() < until
                 && self.link.sign_in_epoch() == epoch
                 && !self.force.load(std::sync::atomic::Ordering::SeqCst)
-                && self
-                    .playlists()
-                    .iter()
-                    .map(|p| p.key.as_str())
-                    .eq(keys.iter().map(String::as_str))
+                && self.same_playlists(&keys)
             {
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -1929,9 +1969,31 @@ fn install_tmp(dir: &Path, action: &str, tmp: &Path, len: u64, hex: &str) -> std
 }
 
 /// The app's `LanCatalogue.sourceKey`: SHA-256 of "<kind>|<url without trailing />|<username>", hex.
+fn source_key_bytes(kind: &str, url: &str, username: &str) -> [u8; 64] {
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(b"|");
+    h.update(url.trim_end_matches('/').as_bytes());
+    h.update(b"|");
+    h.update(username.as_bytes());
+    let digest = h.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 15) as usize];
+    }
+    out
+}
+
 pub fn source_key(kind: &str, url: &str, username: &str) -> String {
-    let h = Sha256::digest(format!("{kind}|{}|{username}", url.trim_end_matches('/')).as_bytes());
-    h.iter().map(|b| format!("{b:02x}")).collect()
+    let bytes = source_key_bytes(kind, url, username);
+    std::str::from_utf8(&bytes).expect("hex is ASCII").to_string()
+}
+
+/// Whether `key` is the source key of this playlist, without building the string.
+fn source_key_is(key: &str, kind: &str, url: &str, username: &str) -> bool {
+    key.as_bytes() == source_key_bytes(kind, url, username).as_slice()
 }
 
 /// A portal may write an id as text or as a number.
@@ -2072,6 +2134,30 @@ mod tests {
             for a in actions_for(&p.playlists()[0]).into_iter().filter(|a| *a != GUIDE) { std::fs::write(here.join(file_name(a)), "[]").unwrap(); }
             assert!(!p.awaited(), "{kind}: its lists are here, and a guide that isn't can wait");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiting_checks_the_playlists_without_copying_them_or_the_list_state() {
+        let dir = temp_dir("deferral-wait");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        link.set_in_app("launch".into());
+        link.put_record("pl", "one", serde_json::json!({ "kind": "M3U", "url": "http://made.up", "username": "u" })).unwrap();
+        let p = Provider::new(dir.join("provider"), link.clone(), true);
+        let key = p.playlists()[0].key.clone();
+        for action in ["get_live_categories", "get_live_streams"] {
+            p.state.lock().unwrap().insert(format!("{key}/{action}"), ListState { last_error: Some("busy".into()), ..Default::default() });
+        }
+        assert!(!p.awaited(), "every missing list was already tried");
+        p.playlist_copies.store(0, std::sync::atomic::Ordering::Relaxed);
+        p.wait_out_deferral(link.sign_in_epoch(), Duration::from_millis(200));
+        assert_eq!(p.playlist_copies(), 0, "the wait copied the playlists each half second");
+        let keys: Vec<String> = p.playlists().iter().map(|p| p.key.clone()).collect();
+        p.playlist_copies.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(p.same_playlists(&keys));
+        link.remove_and_share("pl", "one", |_| {}).unwrap();
+        assert!(!p.same_playlists(&keys), "a removed playlist is noticed");
+        assert_eq!(p.playlist_copies(), 0, "the wait copied the playlists each half second");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
