@@ -9403,23 +9403,34 @@ pub(crate) fn watched_picture(s: &State, on: &On, glyph: &'static rune::Icon, w:
     el().size(w, if on.art.is_some() { w * 1.5 } else { w }).child(base).children(face)
 }
 
-/// Another device has the playlist's stream: who watches what there, and having it stopped (in_use.rs).
+/// Another device has the playlist's stream: who watches what there, and having it stopped (in_use.rs). Mounted over
+/// the single picture, or over the panes or inside the chooser while Multiview is open.
 fn in_use_card(s: &State, p: &crate::Play, h: &crate::in_use::Holder, height: f32) -> El {
-    let (u, tv, low) = (&p.in_use, on_tv(), height < 440.0);
+    #[cfg(engine)]
+    let stopping = p.in_use.stopping || (s.multiview.is_some() && s.mv_holder_stopping);
+    #[cfg(not(engine))]
+    let stopping = p.in_use.stopping;
+    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().px(24.0)
+        .child(in_use_panel(s, h, stopping, p.in_use.failed.as_deref(), height))
+}
+
+/// The holder card's picture, words and actions without its placement, shared by the single player and Multiview.
+fn in_use_panel(s: &State, h: &crate::in_use::Holder, stopping: bool, failed: Option<&str>, height: f32) -> El {
+    let (tv, low) = (on_tv(), height < 440.0);
     let on = h.on();
     let who = h.person().unwrap_or("that");
-    let under = if u.stopping { "Stopping it there…".to_string() }
-        else if let Some(why) = &u.failed { why.clone() }
+    let under = if stopping { "Stopping it there…".to_string() }
+        else if let Some(why) = failed { why.to_string() }
         else if h.mine { "Your playlist has no other stream free.".into() }
         else { format!("No other stream is free. Yours starts when {who} stops.") };
     let text = |t: String, size: f32, weight: f32, ink: Color| label(t, size, weight, ink).wrap().align(Align::Center).max_w(520.0);
     let button = |key: &'static str, word: &str, strong: bool| el().key(key).h(if tv { 40.0 } else { 44.0 }).px(22.0).radius(22.0).center().fill(if strong { Color::WHITE } else { white(0.15) }).hover_fill(if strong { white(0.86) } else { white(0.25) })
         .cursor(Cursor::Pointer).tv().child(label(word, 14.5, 600.0, if strong { Color::BLACK } else { Color::WHITE }));
     let leave = button("in-use-leave", &if h.mine { "Back".to_string() } else { h.person().map_or("Leave it playing".into(), |n| format!("Let {n} watch")) }, h.first() == "in-use-leave").on_press(|s: &mut State, tx: &mut Tx| s.stop(tx));
-    let take = h.can_stop.then(|| button("in-use-take", if u.stopping { "Stopping…" } else if h.mine { "Play here instead" } else { "Stop it and play here" }, h.first() == "in-use-take").on_press(|s: &mut State| s.stop_it_there()));
+    let take = h.can_stop.then(|| button("in-use-take", if stopping { "Stopping…" } else if h.mine { "Play here instead" } else { "Stop it and play here" }, h.first() == "in-use-take").on_press(|s: &mut State| s.stop_it_there()));
     let buttons = row().gap(10.0).justify_center().flex_wrap();
     let buttons = if h.mine { buttons.children(take).child(leave) } else { buttons.child(leave).children(take) };
-    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(if low { 8.0 } else { 10.0 }).px(24.0)
+    col().items_center().gap(if low { 8.0 } else { 10.0 })
         .children((!low).then(|| el().pb(12.0).child(watched_picture(s, &on, &icons::TV, if tv { 92.0 } else { 104.0 }))))
         .child(text(h.words(), if low { 18.0 } else { 21.0 }, 600.0, Color::WHITE)).children(Some(h.place()).filter(|t| !t.is_empty()).map(|t| text(t, 14.5, 500.0, white(0.75)))).child(text(under, 13.5, 400.0, white(0.6))).child(el().h(if low { 2.0 } else { 8.0 })).child(buttons)
 }
@@ -9610,6 +9621,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let single_view = s.multiview.is_none();
     #[cfg(not(engine))]
     let single_view = true;
+    // Leaving Multiview hands every Android host its full frame back (the chosen pane may stay open on its lane).
+    #[cfg(engine)]
+    if s.multiview.is_none() { multiview::leave_bounds(); }
     let mut root = el()
         .key("player")
         .w_full()
@@ -10110,7 +10124,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // The simplified tier (phone + TV) uses the centre transport + bottom row, not the old
     // desktop dense row, so every control is one coherent touch/D-pad scope.
     // Where it can't play, why it can't is there instead.
-    if centre && single_view && !panels_any && p.error.is_none() && p.waits.is_none() {
+    // In Multiview the chosen pane is still the one `play` drives, so the phone's transport pauses/resumes it too.
+    if centre && !panels_any && p.error.is_none() && p.waits.is_none() {
         root = root.child(centre_transport(p, playing, phone, span.is_some()));
     }
     let (face, word) = pause_face(p.error.is_some(), playing, p.waits.is_some() || p.loading() || p.stalled() || p.finding);

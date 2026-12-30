@@ -10,6 +10,86 @@ use std::cell::Cell;
 
 thread_local! { static FOCUSED_PANE: Cell<usize> = const { Cell::new(0) }; }
 
+/// The fractional `[x, y, w, h]` bounds last sent to Android for each lane, or None for full frame.
+#[cfg(any(target_os = "android", test))]
+thread_local! { static BOUNDED_LANES: std::cell::RefCell<[Option<[f32; 4]>; crate::backend::LANES as usize]> = const { std::cell::RefCell::new([None; crate::backend::LANES as usize]) }; }
+
+#[cfg(all(test, not(target_os = "android")))]
+thread_local! { static BOUNDS_CALLS: std::cell::RefCell<Vec<(u8, Option<[f32; 4]>)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// Sends one lane's fractional bounds to Android (`None` resets it to fill the frame); tests record the call.
+#[cfg(any(target_os = "android", test))]
+fn send_bounds(lane: u8, bounds: Option<[f32; 4]>) {
+    #[cfg(target_os = "android")]
+    match bounds {
+        Some(b) => crate::android::exo_set_bounds(lane, b[0], b[1], b[2], b[3]),
+        None => crate::android::exo_reset_bounds(lane),
+    }
+    #[cfg(all(test, not(target_os = "android")))]
+    BOUNDS_CALLS.with(|v| v.borrow_mut().push((lane, bounds)));
+}
+
+/// Each pane rectangle as a fraction of the frame; a zero or non-finite frame has no usable bounds yet.
+#[cfg(any(target_os = "android", test))]
+fn fractional_bounds(rects: &[[f32; 4]], w: f32, h: f32) -> Vec<[f32; 4]> {
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 { return Vec::new(); }
+    rects.iter().map(|r| [r[0] / w, r[1] / h, r[2] / w, r[3] / h]).collect()
+}
+
+/// Updates the per-lane cache from `desired` and returns only the calls needed: changed bounds, plus a reset for
+/// every lane that has left the session.
+#[cfg(any(target_os = "android", test))]
+fn reconcile_bounds(desired: &[(u8, [f32; 4])]) -> Vec<(u8, Option<[f32; 4]>)> {
+    let mut calls = Vec::new();
+    BOUNDED_LANES.with(|cell| {
+        let mut held = cell.borrow_mut();
+        for (lane, want) in desired {
+            let i = usize::from(*lane);
+            let Some(slot) = held.get_mut(i) else { continue };
+            if *slot != Some(*want) {
+                *slot = Some(*want);
+                calls.push((*lane, Some(*want)));
+            }
+        }
+        for (i, slot) in held.iter_mut().enumerate() {
+            if slot.is_some() && !desired.iter().any(|(lane, _)| usize::from(*lane) == i) {
+                *slot = None;
+                calls.push((i as u8, None));
+            }
+        }
+    });
+    calls
+}
+
+/// Gives each Android ExoHost the same fractional rectangle as its Rune tile, and resets lanes whose pane closed.
+#[cfg(any(target_os = "android", test))]
+fn sync_android_bounds(s: &State, m: &Multiview, rects: &[[f32; 4]], w: f32, h: f32) {
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 { return; }
+    let frac = fractional_bounds(rects, w, h);
+    if !m.panes.is_empty() && frac.len() != m.panes.len() { return; }
+    let desired: Vec<(u8, [f32; 4])> = m.panes.iter().enumerate().filter_map(|(i, pane)| {
+        let lane = s.mv_lanes.get(&pane.id)?.lane;
+        Some((lane, *frac.get(i)?))
+    }).collect();
+    for (lane, bounds) in reconcile_bounds(&desired) { send_bounds(lane, bounds); }
+}
+
+/// Hands every Android host back its full frame once no Multiview session is on screen: the chosen pane can stay
+/// open on its lane with the grid's bounds otherwise, and a later single open would inherit them.
+pub(crate) fn leave_bounds() {
+    #[cfg(any(target_os = "android", test))]
+    {
+        let lanes: Vec<u8> = BOUNDED_LANES.with(|cell| {
+            let mut held = cell.borrow_mut();
+            held.iter_mut().enumerate().filter_map(|(i, slot)| slot.take().map(|_| i as u8)).collect()
+        });
+        for lane in lanes { send_bounds(lane, None); }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+fn take_bounds_calls() -> Vec<(u8, Option<[f32; 4]>)> { BOUNDS_CALLS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+
 /// The pane the remote or pointer was last over; Swap, Full screen, Close pane and Sound act on it.
 fn focused_pane(s: &State) -> usize {
     let Some(m) = &s.multiview else { return 0 };
@@ -35,12 +115,14 @@ pub(crate) fn view(s: &State, p: &Play, w: f32, h: f32) -> El {
     let Some(m) = &s.multiview else { return root };
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
+    let rects = m.placed(phone, w, h);
+    #[cfg(any(target_os = "android", test))]
+    sync_android_bounds(s, m, &rects, w, h);
     if m.panes.is_empty() {
         let words = if p.video.is_none() { "This stream has no picture." } else { "No streams in this session." };
         return root.child(el().key("mv-missing").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
             .child(label(words, 15.0, 500.0, white(0.88)).wrap().align(Align::Center).max_w(480.0)));
     }
-    let rects = m.placed(phone, w, h);
     let full = m.full.filter(|i| *i < m.panes.len());
     let mut order: Vec<usize> = (0..m.panes.len()).filter(|i| Some(*i) != full).collect();
     order.extend(full);
@@ -140,7 +222,14 @@ pub(crate) fn view(s: &State, p: &Play, w: f32, h: f32) -> El {
             tx.focus_when_shown(format!("mv-choose-{at}"), true);
         }
     }));
-    root.child(bar)
+    root = root.child(bar);
+    // The holder card stays reachable after the chooser closes; inside the chooser it is mounted in the panel.
+    if !s.mv_chooser {
+        if let Some(holder) = s.mv_holder.as_ref().or_else(|| p.in_use.holder.as_ref()) {
+            root = root.child(in_use_card(s, p, holder, h).key("mv-holder"));
+        }
+    }
+    root
 }
 
 #[derive(Clone)]
@@ -157,57 +246,65 @@ struct Choice {
     selected: bool,
 }
 
-/// What the chooser can toggle: this session's panes, then saved titles, free channels and what a title page has.
-/// Nothing starts or asks anyone here; each row only calls the claim that `alongside_add` or `alongside_close` sends.
+/// What the chooser can toggle: this session's panes, then on-now games, cached TV channels, watch history, free
+/// channels and every cached title page's copies and own files. Nothing starts or asks anyone here; each row only
+/// calls the claim that `alongside_add` or `alongside_close` sends.
 fn choices(s: &State) -> Vec<Choice> {
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut push = |key: String, pick: Pick, title: String, detail: String, selected: bool| {
+        if key.is_empty() || seen.contains(&key) { return; }
+        seen.push(key);
+        out.push(Choice { pick, title, detail, selected });
+    };
     if let Some(m) = &s.multiview {
         for pane in &m.panes {
-            seen.push(pane.item.media_key.clone());
-            out.push(Choice {
-                pick: Pick::Pane(pane.id.clone()), title: pane.item.title.clone(),
-                detail: pane.item.subtitle.clone().unwrap_or_else(|| "In this session".into()), selected: true,
-            });
+            push(pane.item.media_key.clone(), Pick::Pane(pane.id.clone()), pane.item.title.clone(),
+                pane.item.subtitle.clone().unwrap_or_else(|| "In this session".into()), true);
         }
     }
     for p in &s.mv_pending {
-        if seen.contains(&p.item.media_key) { continue; }
-        seen.push(p.item.media_key.clone());
-        out.push(Choice { pick: Pick::Pending, title: p.item.title.clone(), detail: "Adding…".into(), selected: true });
+        push(p.item.media_key.clone(), Pick::Pending, p.item.title.clone(), "Adding…".into(), true);
+    }
+    for row in s.live.multiview_games() {
+        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
+    }
+    for row in s.live.multiview_channels() {
+        push(row.item.media_key.clone(), Pick::Item(row.item), row.title, row.detail, false);
     }
     for w in &s.watching {
         let Some(play) = &w.play else { continue };
-        if play.media_key.is_empty() || seen.contains(&play.media_key) { continue; }
-        seen.push(play.media_key.clone());
         let title = if play.title.is_empty() { w.name.clone() } else { play.title.clone() };
         let detail = play.subtitle.clone().or_else(|| w.detail.clone()).unwrap_or_default();
-        out.push(Choice { pick: Pick::Item(play.clone()), title, detail, selected: false });
-        if out.len() >= 24 { break; }
+        push(play.media_key.clone(), Pick::Item(play.clone()), title, detail, false);
     }
     if let Some(f) = &s.free {
         for c in &f.channels {
-            if !c.key.starts_with("live|") || seen.contains(&c.key) { continue; }
-            seen.push(c.key.clone());
+            if !c.key.starts_with("live|") { continue; }
             let detail = s.free_now.now.get(&c.key).cloned().filter(|t| !t.is_empty()).unwrap_or_else(|| c.what.clone());
             let play = Playing { title: c.name.clone(), subtitle: Some(detail.clone()).filter(|t| !t.is_empty()), media_key: c.key.clone(), ..Default::default() };
-            out.push(Choice { pick: Pick::Item(play), title: c.name.clone(), detail, selected: false });
-            if out.len() >= 40 { break; }
+            push(c.key.clone(), Pick::Item(play), c.name.clone(), detail, false);
         }
     }
-    if let Some(page) = s.open.last().and_then(|o| o.page.as_ref()) {
+    // Every cached title page offers its copies and own files: `s.open` keeps the pages behind the current one and
+    // `s.titles` the recent cache, so a library or watchlist title's own file stays reachable after its page closes.
+    let mut pages: Vec<&crate::Open> = s.open.iter().chain(s.titles.iter().map(|(_, o)| o)).collect();
+    if let Some(lib) = &s.library {
+        let mine = |o: &crate::Open| lib.owned.iter().chain(&lib.watchlist).any(|c| c.key == o.card.key || (c.tmdb.is_some() && c.tmdb == o.card.tmdb && c.show == o.card.show));
+        pages.sort_by_key(|o| !mine(*o));
+    }
+    for o in pages {
+        let Some(page) = &o.page else { continue };
         for copy in &page.copies {
-            if copy.media_key.is_empty() || seen.contains(&copy.media_key) { continue; }
-            seen.push(copy.media_key.clone());
+            if copy.media_key.is_empty() { continue; }
             let detail = if copy.version.is_empty() { copy.provider.clone() } else { copy.version.clone() };
             let play = Playing { title: page.card.title.clone(), subtitle: Some(copy.label.clone()).filter(|t| !t.is_empty()), media_key: copy.media_key.clone(), ..Default::default() };
-            out.push(Choice { pick: Pick::Item(play), title: format!("{} · {}", page.card.title, copy.label), detail, selected: false });
+            push(copy.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, copy.label), detail, false);
         }
         for ep in &page.own {
-            if ep.media_key.is_empty() || seen.contains(&ep.media_key) { continue; }
-            seen.push(ep.media_key.clone());
+            if ep.media_key.is_empty() { continue; }
             let play = Playing { title: page.card.title.clone(), subtitle: Some(ep.label.clone()), media_key: ep.media_key.clone(), ..Default::default() };
-            out.push(Choice { pick: Pick::Item(play), title: format!("{} · {}", page.card.title, ep.label), detail: ep.name.clone().unwrap_or_default(), selected: false });
+            push(ep.media_key.clone(), Pick::Item(play), format!("{} · {}", page.card.title, ep.label), ep.name.clone().unwrap_or_default(), false);
         }
     }
     out
@@ -259,9 +356,15 @@ pub(crate) fn chooser(s: &State, w: f32, h: f32) -> Option<El> {
         .child(label(format!("{count} of {max} streams"), if tv { tv_metrics::CONTROL_LABEL_SM } else { 13.0 }, 600.0, white(0.78)).shrink())
         .child(close);
     let mut body = col().key("mv-chooser-rows").w_full().gap(2.0).px(if phone { 8.0 } else { 10.0 }).pb(8.0);
+    let holder = s.mv_holder.as_ref().or_else(|| s.play.as_ref().and_then(|p| p.in_use.holder.as_ref()));
     let note = s.multiview.as_ref().and_then(|m| m.note.clone())
         .or_else(|| s.mv_capacity.as_ref().and_then(|c| c.note.clone()))
-        .or_else(|| s.mv_holder.as_ref().map(|h| h.words()));
+        .filter(|n| holder.is_none_or(|h| n.as_str() != h.words().as_str()));
+    if let Some(holder) = holder {
+        let stopping = s.mv_holder_stopping || s.play.as_ref().is_some_and(|p| p.in_use.stopping);
+        let failed = s.multiview.as_ref().and_then(|m| m.note.as_deref()).filter(|n| *n != holder.words().as_str());
+        body = body.child(col().key("mv-holder").w_full().items_center().py(6.0).child(in_use_panel(s, holder, stopping, failed, h)));
+    }
     if let Some(note) = note {
         body = body.child(el().key("mv-chooser-note").w_full().px(if phone { 8.0 } else { 10.0 }).py(6.0)
             .child(label(note, if tv { tv_metrics::BODY } else { 12.5 }, 500.0, c(0xFFB4A8)).wrap()));
@@ -282,7 +385,7 @@ pub(crate) fn chooser(s: &State, w: f32, h: f32) -> Option<El> {
             .cursor(Cursor::Pointer).hover_fill(white(0.09)).focus_fill(white(0.14))
             .focusable(true).press_on_return().tv_inner_ring()
             .help(format!("{} {title}", if selected { "Remove" } else { "Add" }));
-        if i == 0 { r = r.autofocus(); }
+        if i == 0 && holder.is_none() { r = r.autofocus(); }
         r = r.child(label(if selected { "✓" } else { "+" }, if tv { tv_metrics::PLAYER_TIME } else { 15.0 }, 700.0, if selected { Color::WHITE } else { white(0.65) }).w(18.0).shrink());
         r = r.child(col().grow(1.0).shrink().min_w(0.0).gap(1.0)
             .child(label(title, if tv { tv_metrics::CONTROL_LABEL } else { 14.0 }, 600.0, Color::WHITE).truncate())
@@ -306,7 +409,9 @@ pub(crate) fn chooser(s: &State, w: f32, h: f32) -> Option<El> {
 mod tests {
     use super::*;
     use crate::backend::{self, Backend};
-    use crate::multiview::{Accepted, Capacity, Claimed, Limit, Multiview, Proposed};
+    use crate::in_use::Holder;
+    use crate::model::{Card as ModelCard, Episode, Free, FreeChannel, Library, TitlePage};
+    use crate::multiview::{Accepted, Capacity, Claimed, Limit, Multiview, Proposed, Rejected};
     use rune::{Key, KeyEvent, NativeSurface};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -659,5 +764,197 @@ mod tests {
         assert_eq!(m.full, None, "Back leaves pane full screen");
         assert_eq!(m.chosen, 1);
         assert_eq!(focused(&rt), "mv-choose-1", "Back returns focus to the same pane");
+    }
+
+    #[test]
+    fn fractional_bounds_fill_the_frame_for_one_pane_and_split_it_for_two() {
+        let (w, h) = (1200.0, 800.0);
+        assert_eq!(fractional_bounds(&[[0.0, 0.0, w, h]], w, h), [[0.0, 0.0, 1.0, 1.0]], "a one-pane or full-screen pane fills the frame");
+        assert_eq!(fractional_bounds(&[[0.0, 0.0, 600.0, 800.0], [600.0, 0.0, 600.0, 800.0]], w, h),
+            [[0.0, 0.0, 0.5, 1.0], [0.5, 0.0, 0.5, 1.0]], "two panes split the frame side by side");
+        assert!(fractional_bounds(&[[0.0, 0.0, w, h]], 0.0, h).is_empty(), "no frame yet, no bounds to send");
+    }
+
+    #[test]
+    fn android_hosts_follow_each_pane_rectangle_through_full_screen_and_leaving() {
+        let (mut rt, _probes) = mv_runtime(&["live|u|a", "live|u|b"], true);
+        let lanes: Vec<u8> = ["p0", "p1"].iter().map(|id| rt.state.mv_lanes.get(*id).expect("a lane per pane").lane).collect();
+        let _ = take_bounds_calls();
+        let (w, h) = size();
+        rt.update(|s, tx| s.alongside_full(1, tx));
+        settle(&mut rt);
+        let calls = take_bounds_calls();
+        assert_eq!(calls, vec![(lanes[1], Some([0.0, 0.0, 1.0, 1.0]))], "a full-screen pane has its host fill the frame");
+        rt.update(|s, tx| s.alongside_back(tx));
+        settle(&mut rt);
+        let calls = take_bounds_calls();
+        let m = rt.state.multiview.as_ref().unwrap();
+        let want = fractional_bounds(&m.placed(phone_layout(), w, h), w, h);
+        let restored = calls.iter().rev().find(|(lane, _)| *lane == lanes[1]).expect("the restored pane's bounds are sent");
+        assert_eq!(restored.1, Some(want[1]), "Back gives the pane its grid rectangle back");
+        rt.update(|s, tx| s.alongside_full(1, tx));
+        settle(&mut rt);
+        let _ = take_bounds_calls();
+        rt.update(|s, tx| s.alongside_close(0, tx));
+        settle(&mut rt);
+        assert!(rt.state.multiview.is_none(), "one pane left is the ordinary single player");
+        let calls = take_bounds_calls();
+        for lane in &lanes { assert!(calls.contains(&(*lane, None)), "lane {lane} is reset when Multiview ends: {calls:?}"); }
+    }
+
+    #[test]
+    fn the_chooser_lists_live_games_channels_and_cached_own_files() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let probe = Probe::new(false);
+        let p = probe.clone();
+        let mut rt = runtime(size(), move |s| {
+            s.multiview = Some(Multiview::new_for("s-live-chooser".into(), phone));
+            s.mv_max = max;
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+            s.live.test_multiview_games(&[("Other Game", "u|game")]);
+            s.live.test_multiview_channels(&[("Channel One", "GB:one", "u|chan", "Evening News")]);
+            s.library = Some(Library {
+                owned: vec![ModelCard { key: "own-film".into(), title: "Own Film".into(), owned: true, ..Default::default() }],
+                watchlist: vec![ModelCard { key: "show:9".into(), title: "Saved Show".into(), show: true, tmdb: Some(9), ..Default::default() }],
+                ..Default::default()
+            });
+            let card = ModelCard { key: "own-film".into(), title: "Own Film".into(), owned: true, ..Default::default() };
+            let page = TitlePage { card: card.clone(), own: vec![Episode { label: "My File".into(), media_key: "own:file1".into(), ..Default::default() }], ..Default::default() };
+            s.titles.push_back((0.0, crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }));
+        });
+        let rows = choices(&rt.state);
+        let key_of = |title: &str| rows.iter().find(|c| c.title.as_str() == title).map(|c| match &c.pick { Pick::Item(p) => p.media_key.clone(), _ => panic!("not an item row") });
+        assert_eq!(key_of("Other Game").as_deref(), Some("live|u|game"), "an on-now game comes from the live cache");
+        assert_eq!(key_of("Channel One").as_deref(), Some("live|u|chan"), "a cached TV channel comes from the live cache");
+        assert_eq!(key_of("Own Film · My File").as_deref(), Some("own:file1"), "a library title's own file is offered without its page open");
+        assert!(says(&rt, "Other Game") && says(&rt, "Channel One") && says(&rt, "Own Film · My File"), "the chooser draws all three rows");
+        crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p0".into(), k: "live|u|game".into(), source: "login".into() }], ..Default::default() }));
+        crate::test_backend(Box::new(PaneProbe(p.clone())));
+        focus(&mut rt, "mv-chooser-row-0");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.play.as_ref().unwrap().item.media_key, "live|u|game", "the game row claims its cached stream key");
+    }
+
+    #[test]
+    fn the_chooser_does_not_cap_watching_or_free_channel_rows() {
+        let mut rt = runtime(size(), move |s| {
+            let phone = phone_layout();
+            s.multiview = Some(Multiview::new_for("s-long".into(), phone));
+            s.watching = (0..30).map(|i| Watching { name: format!("W{i}"), play: Some(Playing { title: format!("W{i}"), media_key: format!("movie|u|{i}"), ..Default::default() }), ..Default::default() }).collect();
+            s.free = Some(Free { channels: (0..45).map(|i| FreeChannel { key: format!("live|free|{i}"), name: format!("Free {i}"), what: "Now".into(), ..Default::default() }).collect(), ..Default::default() });
+        });
+        let rows = choices(&rt.state);
+        assert_eq!(rows.len(), 75, "every watching and free entry is listed");
+        assert!(rows.iter().any(|c| matches!(&c.pick, Pick::Item(p) if p.media_key == "movie|u|29")), "the 30th watching row is there");
+        assert!(rows.iter().any(|c| matches!(&c.pick, Pick::Item(p) if p.media_key == "live|free|44")), "the 45th free channel is there");
+    }
+
+    #[test]
+    fn play_pause_stays_available_in_multiview() {
+        let (mut rt, probes) = mv_runtime(&["live|u|a", "live|u|b"], false);
+        settle(&mut rt);
+        assert!(has(&rt, "pause"), "a play/pause control is mounted in Multiview");
+        let before = rt.state.play.as_ref().unwrap().playing();
+        focus(&mut rt, "pause");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(rt.state.play.as_ref().unwrap().playing(), !before, "the chosen pane pauses or resumes");
+        assert_eq!(probes[0].playing.load(Ordering::Relaxed), !before, "the chosen pane's engine got the command");
+    }
+
+    fn holder_chooser_runtime(phone: bool, max: usize) -> Rt {
+        runtime(size(), move |s| {
+            s.multiview = Some(Multiview::new_for("s-holder".into(), phone));
+            s.mv_max = max;
+            s.mv_seq = 0;
+            s.mv_volume = 1.0;
+            s.mv_chooser = true;
+            s.mv_capacity = None;
+            s.mv_holder = None;
+            s.mv_holder_key = None;
+            s.mv_holder_item = None;
+            s.mv_holder_stopping = false;
+            s.mv_pending.clear();
+            s.mv_lanes.clear();
+            s.mv_book.clear();
+            s.mv_bound = None;
+            s.mv_take = None;
+            s.watching = vec![Watching { name: "Held".into(), play: Some(Playing { title: "Held".into(), subtitle: Some("Film".into()), media_key: "movie|u|a".into(), ..Default::default() }), ..Default::default() }];
+        })
+    }
+
+    #[test]
+    fn a_holder_rejection_keeps_the_in_use_card_and_take_action_in_the_chooser() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let mut rt = holder_chooser_runtime(phone, max);
+        let holder = Holder { device: "d".into(), name: "Living room TV".into(), title: "Film".into(), detail: "Bedroom".into(), can_stop: true, ..Default::default() };
+        crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p0".into(), why: "holder".into(), holder: Some(holder.clone()) }], note: Some(holder.words()), ..Default::default() }));
+        focus(&mut rt, "mv-chooser-row-0");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(rt.state.mv_holder, Some(holder.clone()));
+        assert!(has(&rt, "in-use-take") && has(&rt, "in-use-leave"), "the holder card's actions are in the chooser");
+        assert!(says(&rt, "Stop it and play here") && says(&rt, "Bedroom"), "the card shows its place and actions");
+        assert_eq!(rt.state.multiview.as_ref().unwrap().panes.len(), 0, "the rejected pane never opens");
+        let added = Probe::new(false);
+        crate::test_login_stop_reply(Ok(serde_json::json!({ "ok": true })));
+        crate::test_claim_reply(Ok(Claimed { accepted: vec![Accepted { id: "p1".into(), k: "movie|u|a".into(), source: "login".into() }], ..Default::default() }));
+        crate::test_backend(Box::new(PaneProbe(added)));
+        focus(&mut rt, "in-use-take");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        let stopped = crate::test_take_stopped();
+        assert_eq!(stopped.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&stopped[0]).unwrap();
+        assert_eq!(body["k"], "movie|u|a", "take stops the holder of the refused pane's key");
+        assert_eq!(rt.state.mv_holder, None, "taking it clears the holder card");
+        assert_eq!(rt.state.multiview.as_ref().unwrap().panes.len(), 1, "the refused pane is added once stopped");
+    }
+
+    #[test]
+    fn a_holder_rejection_can_be_left_from_the_chooser_card() {
+        let phone = phone_layout();
+        let max = crate::multiview::max_panes(phone);
+        let mut rt = holder_chooser_runtime(phone, max);
+        let holder = Holder { device: "d".into(), name: "Living room TV".into(), title: "Film".into(), detail: "Bedroom".into(), can_stop: true, ..Default::default() };
+        crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p0".into(), why: "holder".into(), holder: Some(holder.clone()) }], note: Some(holder.words()), ..Default::default() }));
+        focus(&mut rt, "mv-chooser-row-0");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(has(&rt, "in-use-leave"));
+        focus(&mut rt, "in-use-leave");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(rt.state.multiview.is_none() && rt.state.play.is_none(), "leaving the card closes this session");
+    }
+
+    #[test]
+    fn the_in_use_card_stays_reachable_over_the_panes_after_the_chooser_closes() {
+        let probes = vec![Probe::new(false)];
+        let inside = probes.clone();
+        let mut rt = runtime(size(), move |s| {
+            panes_into(s, &["live|u|a"], &inside);
+            s.mv_chooser = true;
+            s.watching = vec![Watching { name: "Held".into(), play: Some(Playing { title: "Held".into(), media_key: "movie|u|a".into(), ..Default::default() }), ..Default::default() }];
+        });
+        let holder = Holder { device: "d".into(), name: "Living room TV".into(), title: "Film".into(), detail: "Bedroom".into(), can_stop: true, ..Default::default() };
+        crate::test_claim_reply(Ok(Claimed { rejected: vec![Rejected { id: "p1".into(), why: "holder".into(), holder: Some(holder.clone()) }], note: Some(holder.words()), ..Default::default() }));
+        focus(&mut rt, "mv-chooser-row-1");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(rt.state.mv_holder, Some(holder));
+        assert!(has(&rt, "in-use-take"), "the chooser shows the holder card");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(!rt.state.mv_chooser && rt.state.multiview.is_some(), "the session stays after closing the chooser");
+        assert!(has(&rt, "mv-holder") && has(&rt, "in-use-take") && has(&rt, "in-use-leave"), "the holder card is still over the panes with both actions");
+        focus(&mut rt, "in-use-leave");
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert!(rt.state.multiview.is_none() && rt.state.play.is_none(), "leaving closes the session");
     }
 }

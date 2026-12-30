@@ -1450,8 +1450,81 @@ impl State {
     }
 }
 
+/// One cached stream the Multiview chooser offers: the row's words and the item core will be asked to claim.
+pub(crate) struct CachedRow { pub title: String, pub detail: String, pub item: Playing }
+
 impl Guide {
     fn view_is_sport(&self) -> bool { self.tab() == View::Sport }
+
+    /// On-now games that have a cached stream: the best way's first stream, as a pane item.
+    pub(crate) fn multiview_games(&self) -> Vec<CachedRow> {
+        self.sport.events.iter().filter(|e| e.live && !e.done).filter_map(|e| {
+            let key = e.best()?.keys.first().filter(|k| !k.is_empty())?;
+            let detail = e.detail.clone().or_else(|| e.detail_long.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| e.league.clone());
+            Some(CachedRow { title: e.title.clone(), detail: detail.clone(),
+                item: Playing { title: e.title.clone(), subtitle: Some(detail).filter(|d| !d.is_empty()), media_key: format!("live|{key}"), ..Default::default() } })
+        }).collect()
+    }
+
+    /// Cached TV channels with a stream key: the TV page's cards (My TV and its country's channels), then any channel
+    /// of the all-channels list whose keys are cached there or on the open channel's page. A channel with no cached
+    /// key needs core to list its streams first, so it waits for its page rather than being offered unplayable.
+    pub(crate) fn multiview_channels(&self) -> Vec<CachedRow> {
+        let now = self.now;
+        let mut keys: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for cd in &self.tv.cards { keys.entry(cd.key.clone()).or_insert_with(|| (cd.name.clone(), cd.keys.clone())); }
+        if let Some(d) = &self.detail {
+            let mut cards_keys = d.card.keys.clone();
+            if cards_keys.is_empty() { cards_keys.extend(d.streams.iter().map(|s| s.key.clone())); }
+            keys.entry(d.card.key.clone()).or_insert_with(|| (d.card.name.clone(), cards_keys));
+        }
+        let row = |name: &str, keys: &[String], on: Option<&(i64, i64, String)>| -> Option<CachedRow> {
+            let key = keys.iter().find(|k| !k.is_empty())?;
+            let playing = on.filter(|p| p.0 <= now && p.1 > now).map(|p| p.2.clone());
+            let detail = playing.clone().unwrap_or_else(|| "Channel".into());
+            let title = playing.unwrap_or_else(|| name.to_string());
+            Some(CachedRow { title: name.to_string(), detail,
+                item: Playing { title, subtitle: Some(name.to_string()), media_key: format!("live|{key}"), ..Default::default() } })
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for cd in &self.tv.cards {
+            let on = cd.on.iter().find(|p| p.0 <= now && p.1 > now);
+            if let Some(r) = row(&cd.name, &cd.keys, on) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
+        }
+        for c in &self.browse.cards {
+            if let Some((name, keys)) = keys.get(&c.mark.key) {
+                if let Some(r) = row(name.as_str(), keys.as_slice(), c.now.as_ref()) { if seen.insert(r.item.media_key.clone()) { out.push(r); } }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+impl Guide {
+    /// Test fixture: on-now games each with one stream key `(title, key)`.
+    pub(crate) fn test_multiview_games(&mut self, games: &[(&str, &str)]) {
+        self.sport.events = games.iter().map(|(title, key)| Event {
+            id: (*title).into(), title: (*title).into(), live: true,
+            ways: vec![Way { title: "Event stream".into(), keys: vec![(*key).into()], ..Default::default() }], ..Default::default()
+        }).collect();
+        self.sport.loaded = true;
+        self.sport_pending = false;
+        self.sport_at = f64::MAX;
+    }
+
+    /// Test fixture: TV cards `(channel name, channel key, stream key, now)` cached as the TV page holds them.
+    pub(crate) fn test_multiview_channels(&mut self, cards: &[(&str, &str, &str, &str)]) {
+        self.now = 1_000;
+        self.tv.cards = cards.iter().map(|(name, ch, key, on)| Card {
+            key: (*ch).into(), name: (*name).into(), keys: vec![(*key).into()],
+            on: vec![(0, i64::MAX, (*on).into())], ..Default::default()
+        }).collect();
+        self.tv.loaded = true;
+        self.tv_pending = false;
+        self.tv_at = f64::MAX;
+    }
 }
 
 /// A list has the keys: of days or groups, of streams, or of what's on.
