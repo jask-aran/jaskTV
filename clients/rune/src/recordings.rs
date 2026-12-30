@@ -993,8 +993,23 @@ mod tests {
         }
         let mut rules = std::collections::BTreeSet::new();
         for what in [&series, &programme, &game, &team] { rules.insert(what.mark()); }
+        let series_only: std::collections::BTreeSet<String> = [series.mark()].into_iter().collect();
+        let later = RuleWhat::Programme { title: "News".into(), source: "p".into(), stream: "s".into(), channel: "BBC One".into(), at: 101, end: 201 };
+        let other_source = RuleWhat::Programme { title: "News".into(), source: "p2".into(), stream: "s".into(), channel: "BBC One".into(), at: 100, end: 200 };
+        let other_stream = RuleWhat::Programme { title: "News".into(), source: "p".into(), stream: "s2".into(), channel: "BBC One".into(), at: 100, end: 200 };
+        let later_game = RuleWhat::Game { title: "Arsenal v Chelsea".into(), source: "p".into(), stream: "s".into(), channel: "Sky".into(), at: 101, end: 201 };
+        let other_source_game = RuleWhat::Game { title: "Arsenal v Chelsea".into(), source: "p2".into(), stream: "s".into(), channel: "Sky".into(), at: 100, end: 200 };
+        let other_stream_game = RuleWhat::Game { title: "Arsenal v Chelsea".into(), source: "p".into(), stream: "s2".into(), channel: "Sky".into(), at: 100, end: 200 };
+        let series_as_programme = RuleWhat::Programme { title: "Blue Planet II".into(), source: String::new(), stream: String::new(), channel: String::new(), at: 0, end: 0 };
         clear_mark_calls();
         for what in [&series, &programme, &game, &team] { assert!(what.is_set(&rules)); }
+        assert!(!later.is_set(&rules), "a rule set for another airing matched a programme");
+        assert!(!other_source.is_set(&rules), "a rule on another source matched a programme");
+        assert!(!other_stream.is_set(&rules), "a rule on another stream matched a programme");
+        assert!(!later_game.is_set(&rules), "a rule set for another airing matched a game");
+        assert!(!other_source_game.is_set(&rules), "a rule on another source matched a game");
+        assert!(!other_stream_game.is_set(&rules), "a rule on another stream matched a game");
+        assert!(!series_as_programme.is_set(&series_only), "a series mark satisfied a programme question");
         assert_eq!(mark_calls(), 0, "checking rules formatted marks");
     }
 
