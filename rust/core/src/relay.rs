@@ -5,7 +5,8 @@
 //! Sent when something starts, stops or pauses, and once a minute while it plays; nothing while nothing does. A device
 //! that has just connected asks the others. Only what is watched goes this way, and "stop it there": that names
 //! the play it means, so one that comes late or twice can't end a later play. And a TV's box to type in: that one is
-//! open and what it's for, said when it opens, is typed in or closes, and back to it the text, for that box only.
+//! open and what it's for, said when it opens, is typed in or closes, and back to it the text, for that box only. A device
+//! that hears of one and can be asked to type for it says so, once, and the TV can ask it (typing.rs).
 
 use crate::handoff::CastItem;
 use crate::Core;
@@ -30,6 +31,8 @@ struct Far {
     heard: Instant,
     /// The box it has open to type in, and what the device is called.
     text: Option<Value>,
+    /// It can be asked to type for a box here: {remoteOn}, the device its remote is open on.
+    reach: Option<Value>,
     name: String,
 }
 
@@ -43,6 +46,10 @@ struct State {
     /// The box to type in that was last sent, and when by this device's clock.
     said_text: Option<Value>,
     text_at: i64,
+    /// A box opened on a TV that is away: it is told whether this device can type for it, and again when that changes.
+    reach_due: bool,
+    said_reach: Option<Value>,
+    reach_at: i64,
     /// Another device asked, or this one has just connected: say it (again) now.
     ask: bool,
     /// When to ask a second time: at its start an app doesn't know its account's devices and playlists yet.
@@ -76,7 +83,7 @@ fn playing(presence: &Value) -> Option<(CastItem, String, String, bool)> {
 
 /// Whether the player moved on to something the other networks are told of: it says where it is every second.
 pub fn differs(was: &Value, now: &Value) -> bool {
-    ["item/id", "item/playlist", "item/kind", "title", "playing", "textEntry/field", "textEntry/typed"].iter().any(|k| {
+    ["item/id", "item/playlist", "item/kind", "title", "playing", "textEntry/field", "textEntry/typed", "textEntry/asked", "askable", "remoteOn"].iter().any(|k| {
         let at = |v: &Value| v.pointer(&format!("/{k}")).cloned();
         at(was) != at(now)
     })
@@ -86,10 +93,30 @@ pub fn differs(was: &Value, now: &Value) -> bool {
 fn text_entry(presence: &Value) -> Option<Value> {
     let te = &presence["textEntry"];
     let text = |k: &str| clip(te[k].as_str().unwrap_or(""), 80);
-    te.is_object().then(|| json!({ "title": text("title"), "label": text("label"), "field": text("field"), "secure": te["secure"] == true, "typed": te["typed"] == true }))
+    te.is_object().then(|| json!({ "title": text("title"), "label": text("label"), "field": text("field"), "secure": te["secure"] == true, "typed": te["typed"] == true, "asked": te["asked"].as_str().map(|a| clip(a, 80)) }))
 }
 
+/// Whether this device can be asked to type for another, and which its remote is open on.
+fn reach(presence: &Value) -> Option<Value> {
+    (presence["askable"] == true).then(|| json!({ "remoteOn": presence["remoteOn"].as_str().map(|d| clip(d, 80)) }))
+}
+
+/// What is new in what a device away from here said.
+struct Change { box_opened: bool, can_be_asked: bool }
+
 impl State {
+    fn far_says(&mut self, from: &str, new: Far) -> Option<Change> {
+        let was = self.far.get(from);
+        let field = |f: &Far| f.text.as_ref().map(|t| t["field"].clone());
+        let change = Change {
+            box_opened: new.text.is_some() && was.and_then(field) != field(&new),
+            can_be_asked: was.and_then(|f| f.reach.as_ref()) != new.reach.as_ref(),
+        };
+        self.reach_due |= change.box_opened;
+        self.far.insert(from.to_string(), new);
+        Some(change)
+    }
+
     /// The message to send now, if there is something to say. `me`: this device's id and name.
     fn next(&mut self, presence: &Value, me: (&str, &str), key: &AccountKey, clock: i64) -> Option<String> {
         let now = playing(presence);
@@ -107,6 +134,15 @@ impl State {
         let text = text_entry(presence);
         // Told on asking too: a phone that has just connected hasn't heard of it.
         let answer = answer || (asked_again && text.is_some());
+        // Only while a TV away has a box open: nobody else needs to know.
+        let needed = self.far.values().any(|f| f.text.is_some() && f.heard.elapsed() < crate::typing::LONGEST);
+        let reach = reach(presence).filter(|_| needed);
+        if !needed { self.said_reach = None; }
+        let due_reach = std::mem::take(&mut self.reach_due) && reach.is_some();
+        let answer = answer || due_reach || reach != self.said_reach;
+        // Whoever can type for this box says so when they hear of it. What they said for the last one may no longer be so.
+        let field = |t: &Option<Value>| t.as_ref().map(|t| t["field"].clone());
+        if text.is_some() && field(&text) != field(&self.said_text) { for f in self.far.values_mut() { f.reach = None; } }
         if say == self.said && text == self.said_text && !due && !answer && !self.ask {
             return None;
         }
@@ -123,6 +159,10 @@ impl State {
         if let Some(t) = &text {
             (p["textEntry"], p["deviceKind"], p["who"], self.text_at) = (t.clone(), json!("tv"), presence["who"].clone(), clock);
         }
+        if let Some(r) = &reach {
+            (p["askable"], p["remoteOn"], self.reach_at) = (json!(true), r["remoteOn"].clone(), clock);
+        }
+        self.said_reach = reach;
         self.said_text = text;
         // The shape the older app sends and reads (Announce): it shows these in its device list.
         let sealed = crypto::seal(key, "presence", me.0, &json!({ "now": p, "ask": std::mem::take(&mut self.ask) }).to_string());
@@ -135,6 +175,12 @@ impl State {
         let open = self.said_text.as_ref().is_some_and(|t| t["field"] == text["field"]);
         let heard = text["seen"].as_i64().is_some_and(|t| t <= self.text_at && clock - t < crate::typing::LONGEST.as_millis() as i64);
         open && heard && text["to"] == me && text["from"] == from && text["text"].is_string()
+    }
+
+    /// Whether `ask` is for this device, from one that heard not long ago that it can be asked.
+    fn asked_here(&self, ask: &Value, me: &str, from: &str, clock: i64) -> bool {
+        let heard = ask["seen"].as_i64().is_some_and(|t| t > 0 && t <= self.reach_at && clock - t < crate::typing::LONGEST.as_millis() as i64);
+        heard && ask["to"] == me && ask["from"] == from && ask["askText"].is_object()
     }
 
     /// Whether a stop that names `play`, and when we last said we play it, is meant for what plays here now.
@@ -163,7 +209,10 @@ pub fn outgoing(core: &Core) -> Vec<String> {
 
 /// The live connection is there (again): what plays elsewhere is asked for, and what plays here is said.
 pub fn connected() {
-    with(|s| (s.ask, s.ask_later, s.said, s.said_at, s.said_text) = (true, Some(Instant::now() + SETTLED), None, None, None));
+    with(|s| {
+        (s.ask, s.ask_later, s.said, s.said_at, s.said_text) = (true, Some(Instant::now() + SETTLED), None, None, None);
+        s.said_reach = None;
+    });
 }
 
 /// Asks the other devices now what they play.
@@ -193,7 +242,16 @@ pub fn received(core: &Core, text: &str) {
     if let Some(stop) = open("stop", "stop") {
         // An older app finds no play it names in one of these.
         if core.link.in_app() && with(|s| s.typed_here(&stop, &me, from, crate::link::now_ms())) {
-            crate::lanpeer::receive(json!({ "type": "text", "from": from, "field": stop["field"], "text": stop["text"] }));
+            crate::lanpeer::receive(json!({ "type": "text", "from": from, "field": stop["field"], "text": stop["text"], "submit": stop["submit"] }));
+            return;
+        }
+        if core.link.in_app() && with(|s| s.asked_here(&stop, &me, from, crate::link::now_ms())) {
+            crate::typing::asked(from, &stop["askText"]);
+            return;
+        }
+        // The app knows its own question by the name it gave it.
+        if core.link.in_app() && stop["textAsked"].is_object() && stop["to"] == me && stop["from"] == from {
+            crate::lanpeer::receive(json!({ "type": "textAsked", "from": from, "ask": stop["textAsked"]["ask"], "how": stop["textAsked"]["how"] }));
             return;
         }
         if core.link.in_app() && with(|s| s.means_this(&stop, &me, from, crate::link::now_ms())) {
@@ -223,14 +281,15 @@ pub fn received(core: &Core, text: &str) {
     let at = p["at"].as_i64().unwrap_or(0);
     let news = with(|s| {
         if s.far.get(from).is_some_and(|f| f.at > at && f.heard.elapsed() < Duration::from_secs(300)) {
-            return false;
+            return None;
         }
         let play = p["play"].as_str().unwrap_or("").to_string();
-        s.far.insert(from.to_string(), Far { play, at, heard: Instant::now(), text: text_entry(p), name: clip(p["name"].as_str().unwrap_or(""), 60) });
-        true
+        s.far_says(from, Far { play, at, heard: Instant::now(), text: text_entry(p), reach: reach(p), name: clip(p["name"].as_str().unwrap_or(""), 60) })
     });
-    if news {
-        crate::typing::heard(&core.link.profile(), from, p);
+    if let Some(change) = news {
+        if core.link.in_app() { crate::typing::heard(&me, from, p); }
+        if change.can_be_asked { crate::lanpeer::receive(json!({ "type": "box" })); }
+        if change.box_opened { wake(); }
         crate::logins::heard_far(core, from, p);
     }
 }
@@ -245,16 +304,37 @@ pub fn texts() -> Vec<(String, String, Value)> {
     with(|s| s.far.iter().filter(|(_, f)| f.heard.elapsed() < crate::typing::LONGEST).filter_map(|(id, f)| Some((id.clone(), f.name.clone(), f.text.clone()?))).collect())
 }
 
-/// The longest text a box takes from away.
-const TEXT: usize = 1000;
+/// The devices away from here that can be asked to type for a box open here: the device, its name, and {remoteOn}.
+pub fn reachable() -> Vec<(String, String, Value)> {
+    with(|s| s.far.iter().filter(|(_, f)| f.heard.elapsed() < crate::typing::LONGEST).filter_map(|(id, f)| Some((id.clone(), f.name.clone(), f.reach.clone()?))).collect())
+}
+
+/// Asks `device` to type for the box open here (typing.rs). False: it never said it can be asked.
+pub fn send_ask(core: &Core, device: &str, ask: &Value) -> bool { send_sealed(core, device, "askText", ask, |f| f.reach.is_some()) }
+
+/// Tells `device` whether a person here was asked to type for it.
+pub fn send_answer(core: &Core, device: &str, answer: &Value) -> bool { send_sealed(core, device, "textAsked", answer, |f| f.text.is_some()) }
+
+/// An older app finds neither a play nor text in one of these.
+fn send_sealed(core: &Core, device: &str, what: &str, value: &Value, can: impl FnOnce(&Far) -> bool) -> bool {
+    let Some((me, key)) = core.link.identity() else { return false };
+    let sent = with(|s| {
+        let Some(at) = s.far.get(device).filter(|f| f.heard.elapsed() < crate::typing::LONGEST && can(f)).map(|f| f.at) else { return false };
+        let sealed = json!({ "from": me, "to": device, "seen": at, what: value });
+        s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &sealed.to_string()) }).to_string());
+        true
+    });
+    if sent { wake(); }
+    sent
+}
 
 /// Sends `device` what was typed here for the box it said it has open. False: it has none, or another by now.
 pub fn send_text(core: &Core, device: &str, command: &Value) -> bool {
-    let (Some((me, key)), Some(text)) = (core.link.identity(), command["text"].as_str().filter(|t| t.chars().count() <= TEXT)) else { return false };
+    let (Some((me, key)), Some(text)) = (core.link.identity(), command["text"].as_str().filter(|_| crate::typing::fits(&command["text"]))) else { return false };
     let sent = with(|s| {
         let Some((at, open)) = s.far.get(device).filter(|f| f.heard.elapsed() < crate::typing::LONGEST).and_then(|f| Some((f.at, f.text.as_ref()?))) else { return false };
         if open["field"] != command["field"] { return false; }
-        let typed = json!({ "from": me, "to": device, "seen": at, "field": command["field"], "text": text });
+        let typed = json!({ "from": me, "to": device, "seen": at, "field": command["field"], "text": text, "submit": command["submit"] == true });
         s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &typed.to_string()) }).to_string());
         true
     });
@@ -412,6 +492,36 @@ mod tests {
         assert_eq!(read(&s.next(&tv("pl-pass", true), ("tv", "TV"), &KEY, 2_000).unwrap())["now"]["textEntry"]["typed"], true);
         assert!(read(&s.next(&json!({}), ("tv", "TV"), &KEY, 3_000).unwrap())["now"]["textEntry"].is_null(), "closed");
         assert!(!s.typed_here(&text("pl-pass", "phone", 2_000), "tv", "phone", 4_000));
+    }
+
+    #[test]
+    fn a_device_away_says_it_can_type_only_while_a_tv_needs_it() {
+        let mut s = State::default();
+        let here = |askable: bool, on: Option<&str>| json!({ "askable": askable, "remoteOn": on });
+        let say = |s: &mut State, p: &Value, clock: i64| s.next(p, ("tv", "Phone"), &KEY, clock).map(|m| read(&m)["now"].clone());
+        assert_eq!(say(&mut s, &here(true, None), 1_000), None, "no box is open anywhere");
+        let far = |field: Option<&str>| Far { play: String::new(), at: 5, heard: Instant::now(), text: field.map(|f| json!({ "field": f })), reach: None, name: "TV".into() };
+        assert!(s.far_says("telly", far(Some("search"))).unwrap().box_opened);
+        let said = say(&mut s, &here(true, None), 2_000).unwrap();
+        assert!(said["askable"] == true && said["remoteOn"].is_null() && said["textEntry"].is_null(), "{said}");
+        assert_eq!(say(&mut s, &here(true, None), 2_500), None, "once");
+        assert_eq!(say(&mut s, &here(true, Some("telly")), 3_000).unwrap()["remoteOn"], "telly", "its remote opened");
+        assert!(say(&mut s, &here(false, None), 4_000).unwrap()["askable"].is_null(), "it can't any more");
+        assert_eq!(say(&mut s, &here(false, None), 4_500), None);
+        // A question counts for what it said last, for ten minutes.
+        assert!(say(&mut s, &here(true, None), 5_000).is_some());
+        let ask = |seen: i64, from: &str| json!({ "from": from, "to": "me", "seen": seen, "askText": { "ask": "1", "field": "search" } });
+        assert!(s.asked_here(&ask(5_000, "telly"), "me", "telly", 6_000));
+        assert!(!s.asked_here(&ask(5_000, "other"), "me", "telly", 6_000) && !s.asked_here(&ask(5_000, "telly"), "you", "telly", 6_000));
+        assert!(!s.asked_here(&ask(5_000, "telly"), "me", "telly", 606_000), "kept back");
+        assert!(!s.asked_here(&ask(9_000, "telly"), "me", "telly", 9_500), "of a time that wasn't said");
+        // An older app takes it for neither text nor a stop.
+        assert!(!s.typed_here(&ask(5_000, "telly"), "me", "telly", 6_000) && !s.means_this(&ask(5_000, "telly"), "me", "telly", 6_000));
+        assert!(!s.far_says("telly", far(Some("search"))).unwrap().box_opened && !s.far_says("telly", far(None)).unwrap().box_opened);
+        assert!(s.far_says("telly", far(Some("search"))).unwrap().box_opened, "opened again");
+        let mut can = far(None);
+        can.reach = Some(json!({ "remoteOn": null }));
+        assert!(s.far_says("phone", can).unwrap().can_be_asked);
     }
 
     #[test]

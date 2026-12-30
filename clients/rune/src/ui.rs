@@ -1535,9 +1535,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         }
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w));
         #[cfg(linked)]
-        if s.devices.open {
-            return root.child(crate::devices::sheet(s, h, w));
-        }
+        let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(typing_popup(s, w));
         return root;
     }
     #[cfg(target_os = "android")]
@@ -1618,6 +1616,14 @@ fn drag_strip(left: f32) -> El {
     el().key("drag").pin(Some(left), Some(0.0), Some(140.0), None).h(header()).window_drag()
 }
 
+/// A TV asks for text (devices/view/typing.rs). It goes over every page: while it's up the keys are its own.
+fn typing_popup(s: &State, w: f32) -> Option<El> {
+    #[cfg(linked)]
+    return crate::devices::popup(s, w);
+    #[cfg(not(linked))]
+    { let _ = (s, w); None }
+}
+
 fn browse(s: &State, w: f32, h: f32) -> El {
     // Signing in is optional: the sign-in page only opens on purpose (welcome / Settings), and the
     // welcome only until something is configured (see State::welcome_shown).
@@ -1630,12 +1636,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
                 .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 })
                 .tv()
                 .on_press(|s: &mut State, tx: &mut Tx| s.sign_in_back(tx)),
-        );
+        ).children(typing_popup(s, w));
         // Its fields are typed with the same keyboard as a page's.
         return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     if s.welcome_shown() {
-        let page = setup::page(s, w, h).children(desktop_layout().then(|| drag_strip(0.0))).tv_scope();
+        let page = setup::page(s, w, h).children(desktop_layout().then(|| drag_strip(0.0))).tv_scope().children(typing_popup(s, w));
         return if s.tv_keys && on_tv() { page.child(tv::tv_keyboard(s, w)) } else { page };
     }
     // Desktop pages scroll behind the header, all but the Live guide, whose controls and time ruler stay put below it.
@@ -1885,9 +1891,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     root = root.children(live::banner(s, w));
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
-    if s.devices.open {
-        return root.child(crate::devices::sheet(s, clear_h, w));
-    }
+    let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, clear_h, w))).children(typing_popup(s, w));
     root
 }
 
@@ -2896,7 +2900,7 @@ pub(crate) fn tv_finding(s: &State) -> bool {
 }
 
 /// The first thing found, for a remote to land on: of the kind that is shown first.
-fn first_found(s: &State) -> Option<String> {
+pub(crate) fn first_found(s: &State) -> Option<String> {
     let row = |kind: &str| match kind {
         "games" if !s.found.games.is_empty() => Some("found-game-0".to_string()),
         "channels" if !s.found.channels.is_empty() => Some("found-channel-0".to_string()),

@@ -309,6 +309,7 @@ class JaskActivity : RuneActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         leftPicture = false
         diagLine("onResume inPip=$isInPictureInPictureMode inMultiWindow=$isInMultiWindowMode playing=$playing")
     }
@@ -495,6 +496,7 @@ class JaskActivity : RuneActivity() {
     // says it is out of PiP (some versions the other way round); opening it out never stops it.
     private var started = false
     private var leftPicture = false
+    @Volatile private var resumed = false
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
@@ -506,6 +508,8 @@ class JaskActivity : RuneActivity() {
     }
 
     override fun onPause() {
+        // Before Rune tells the app, which asks.
+        resumed = false
         super.onPause()
         diagLine("onPause")
         if (isInPictureInPictureMode) runeView.onResume()
@@ -625,6 +629,10 @@ class JaskActivity : RuneActivity() {
 
         @JvmStatic
         fun mayNotify(): Boolean = (current.get() ?: app)?.let(Notices::allowed) ?: false
+
+        /** Whether the app is what the person is looking at, and not only a film's little window (android.rs `in_front`); any thread. */
+        @JvmStatic
+        fun inFront(): Boolean = current.get()?.let { it.resumed && !it.isInPictureInPictureMode } ?: false
 
         /** For after the activity is gone: the process, and what it downloads, may outlive it. */
         @Volatile private var app: android.content.Context? = null

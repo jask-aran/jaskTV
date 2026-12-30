@@ -2,11 +2,13 @@
 use crate::icons;
 use crate::ui::{black, c, clock_text, label, tv_metrics, white, Tv};
 mod view;
-pub(crate) use view::{elsewhere, sheet};
+pub(crate) use view::{elsewhere, sheet, typing::{popup, typists_row}};
 use crate::{net, Playing, State};
-#[cfg(engine)]
+mod typing;
+pub(crate) use typing::{answer_from, pick, type_for, typists};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use jasktv_core::CastItem;
-#[cfg(not(engine))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) use crate::demo::CastItem;
 use rune::{col, el, icon, row, text_input, Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, WakeKey};
 use serde_json::{json, Value};
@@ -49,27 +51,16 @@ pub(crate) struct Devices {
     play_attempt: u64,
     presence_at: f64,
     playing: Option<bool>,
-    reported_focus: Option<bool>,
-    /// Text typed in the remote sheet's text-entry box before Send (phone controlling TV).
-    pub(crate) text_draft: rune::TextEdit,
-    /// Last text-entry presence signature sent to LAN peers (so opening/closing the TV keyboard
-    /// updates presence immediately even when nothing is playing).
-    reported_text: Option<String>,
-    /// The field that is open to type in here, what was in it when it opened, and whether it has been changed since: then
-    /// nobody's phone need offer to do it.
-    typing: Option<(&'static str, String, bool)>,
-    /// Next time to scan /api/devices for a nearby remote-capable client while a TV keyboard is open.
+    said: Option<typing::Said>,
+    /// Typing for a TV, on both sides of it.
+    typing: typing::Typing,
+    /// Next time to scan /api/devices for who can type for this TV while its keyboard is open.
     candidates_at: f64,
-    /// (device id, display name) of the nearby client offered as the TV text-entry remote.
-    text_remote: Option<(String, String)>,
     /// Bumped on every keyboard/sheet scanning transition, so a late candidate scan launched
     /// for a prior keyboard session is recognised as stale and ignored.
     candidates_gen: u64,
     /// Whether the previous poll found the keyboard open with the Devices sheet closed.
     scan_active: bool,
-    /// A remote-text Send is in flight; further Send presses are ignored until it answers
-    /// (or the sheet closes, which resets this in `close`).
-    text_sending: bool,
     /// Opened from the player's own button, which it then hangs over.
     pub over_button: bool,
     /// The device whose watcher is about to be cut off: that is asked once more.
@@ -85,26 +76,29 @@ pub(crate) struct Devices {
 }
 
 fn now() -> i64 {
-    #[cfg(engine)]
+    #[cfg(not(target_arch = "wasm32"))]
     { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64 }
-    #[cfg(not(engine))]
+    #[cfg(target_arch = "wasm32")]
     { js_sys::Date::now() as i64 }
 }
 
 /// Whether there are other devices to work with: with a core of its own, or on the website, where its screens have each other.
+/// A computer with Linux has this code for its tests only.
 pub(crate) fn linked() -> bool {
     #[cfg(engine)]
     { net::embedded() }
-    #[cfg(not(engine))]
+    #[cfg(target_arch = "wasm32")]
     { crate::demo::linked() }
+    #[cfg(not(any(engine, target_arch = "wasm32")))]
+    { typing::testing() }
 }
 
 pub fn start(s: &mut State) {
     s.devices.news = true;
     // On the website a command goes straight to the screen it's for (demo.rs).
-    #[cfg(not(engine))]
+    #[cfg(target_arch = "wasm32")]
     let _ = s;
-    #[cfg(engine)]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let handle = s.handle.clone();
         jasktv_core::on_remote_command(move |command| {
@@ -153,13 +147,14 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
         if !d.fetching && (s.clock >= d.refresh || d.news) {
             d.fetching = true;
             d.news = false;
-            net::get(&s.handle, "/api/devices", |s, result: Result<Vec<Value>, String>, _| {
+            net::get(&s.handle, "/api/devices", |s, result: Result<Vec<Value>, String>, tx| {
                 s.devices.fetching = false;
                 s.devices.refresh = s.clock + if s.devices.open { 2.0 } else { 15.0 };
                 if s.devices.open && !s.devices.screens["page"].is_string() { look_for_screens(s); }
                 match result {
                     Ok(rows) => {
                         s.devices.rows = Some(rows);
+                        typing::look_for_box(s, tx);
                         // Clear only the sticky fetch error: other notes (Text sent, Connection
                         // lost) describe the LAN command path, which a successful list poll
                         // says nothing about, and must survive it.
@@ -174,10 +169,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
         }
         if !d.fetching { tx.wake_at_key(WakeKey::new(71), d.refresh); }
     }
-    // While a TV keyboard is open, look for a nearby trusted client that can type for this
-    // device, so the keyboard can offer to open the remote there. Any transition of the
+    if open { typing::look_for_box(s, tx); }
+    // While a TV keyboard is open, look for the devices that can type for this one, so the
+    // keyboard can offer them. Any transition of the
     // scanning condition (keyboard opens/closes, sheet opens/closes) bumps candidates_gen,
-    // drops the offered client and resets the timer, so a reopen never shows a stale offer
+    // drops those offered and resets the timer, so a reopen never shows a stale offer
     // and a late scan result from a prior session is ignored by generation, not just by the
     // still-open check. WakeKey 72 keeps the rescan coming while the keyboard sits idle
     // (key 71 is the sheet refresh).
@@ -185,7 +181,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
     if scanning != s.devices.scan_active {
         s.devices.scan_active = scanning;
         s.devices.candidates_gen += 1;
-        s.devices.text_remote = None;
+        s.devices.typing.typists.clear();
         s.devices.candidates_at = 0.0;
     }
     if scanning {
@@ -193,77 +189,45 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
             s.devices.candidates_at = s.clock + 3.0;
             let generation = s.devices.candidates_gen;
             net::get(&s.handle, "/api/devices", move |s, result: Result<Vec<Value>, String>, _| {
-                let pick = result.ok().and_then(|rows| rows.into_iter().find_map(|d| {
-                    let near = d["near"] == true;
-                    let capable = d["presence"]["textRemote"] == true;
-                    if !near || !capable { return None; }
-                    let id = d["id"].as_str()?.to_string();
-                    let name = d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("device").to_string();
-                    Some((id, name))
-                }));
                 if generation == s.devices.candidates_gen && s.tv_keys && !s.devices.open {
-                    s.devices.text_remote = pick;
+                    s.devices.typing.typists = result.map_or_else(|_| Vec::new(), |rows| typing::who_can(&rows));
                 }
             });
         }
         tx.wake_at_key(WakeKey::new(72), s.devices.candidates_at);
     }
+    typing::poll(s, tx);
+    say(s);
+}
+
+/// Tells the other devices what this one does: when that changed, and every second while something plays.
+fn say(s: &mut State) {
     let playing = s.play.as_ref().map(|p| p.playing());
-    let text_entry = crate::ui::tv_text_entry_presence(s);
-    // The field key rides along so a phone only sends text for the field still open here;
-    // including it in the signature also re-broadcasts promptly on a field switch.
-    let text_field = if text_entry.is_some() { s.tv_field_key } else { "" };
-    let text_sig = text_entry.as_ref().map(|(title, label, secure, text)| format!("{title}\u{1f}{label}\u{1f}{secure}\u{1f}{text_field}\u{1f}{text}"));
-    let text_changed = s.devices.reported_text != text_sig;
-    let typed = text_entry.is_some() && typed_here(s);
-    if text_entry.is_none() { s.devices.typing = None; }
-    if s.devices.reported_focus != Some(s.devices.focused) || s.devices.playing != playing || text_changed || (playing.is_some() && s.clock >= s.devices.presence_at) {
-        s.devices.reported_focus = Some(s.devices.focused);
-        s.devices.playing = playing;
-        s.devices.presence_at = s.clock + 1.0;
-        s.devices.reported_text = text_sig;
-        let art = playing_art(s);
-        let mut presence = s.play.as_ref().map(|p| {
-            let item = current(s).and_then(|c| c.item());
-            json!({"art": art, "title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
-                "item":item, "positionMs":(p.time()*1000.0) as i64, "durationMs":(p.duration*1000.0) as i64,
-                "playing":playing, "at":now()})
-        }).unwrap_or_else(|| json!({}));
-        presence["remote"] = json!(s.devices.focused);
-        // Advertise this client as able to receive typed text from another device's remote.
-        presence["textRemote"] = json!(true);
-        if let Some((title, label, secure, text)) = &text_entry {
-            // "field" is only the field's key name (no content), so it is safe for secure
-            // fields too; the text itself is still never sent for those.
-            presence["textEntry"] = if *secure {
-                json!({"title": title, "label": label, "secure": true, "field": text_field, "typed": typed})
-            } else {
-                json!({"title": title, "label": label, "secure": false, "field": text_field, "typed": typed, "text": text})
-            };
-        }
-        #[cfg(engine)]
-        jasktv_core::set_presence(presence);
-        #[cfg(not(engine))]
-        crate::demo::set_presence(presence);
-    }
+    let said = typing::said(s);
+    if s.devices.said.as_ref() == Some(&said) && s.devices.playing == playing && !(playing.is_some() && s.clock >= s.devices.presence_at) { return; }
+    s.devices.playing = playing;
+    s.devices.presence_at = s.clock + 1.0;
+    let art = playing_art(s);
+    let mut presence = s.play.as_ref().map(|p| {
+        let item = current(s).and_then(|c| c.item());
+        json!({"art": art, "title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
+            "item":item, "positionMs":(p.time()*1000.0) as i64, "durationMs":(p.duration*1000.0) as i64,
+            "playing":playing, "at":now()})
+    }).unwrap_or_else(|| json!({}));
+    said.put_in(&mut presence);
+    s.devices.said = Some(said);
+    #[cfg(not(target_arch = "wasm32"))]
+    jasktv_core::set_presence(presence);
+    #[cfg(target_arch = "wasm32")]
+    crate::demo::set_presence(presence);
 }
 
-/// Whether something has been typed in the field that is open. A search that comes back with its words was typed already.
-fn typed_here(s: &mut State) -> bool {
-    let field = s.tv_field_key;
-    let text = s.tv_field_text(field).to_string();
-    let was = s.devices.typing.take().filter(|t| t.0 == field);
-    let now = was.map_or_else(|| { let full = field == "search" && !text.is_empty(); (field, text.clone(), full) }, |(f, first, typed)| { let typed = typed || first != text; (f, first, typed) });
-    let typed = now.2;
-    s.devices.typing = Some(now);
-    typed
-}
-
-/// From a notification: that TV's remote, with the box to type in it ready.
-pub(crate) fn type_for(s: &mut State, id: &str, tx: &mut Tx) {
-    show(s, None);
-    s.devices.remote = Some(id.to_string());
-    tx.focus_when_shown("remote-text-input", true);
+/// The app came to the front or left it. Android asks nothing more of an app that left (`poll`), so the others hear it now.
+pub(crate) fn focus(s: &mut State, focused: bool) {
+    s.devices.focused = focused;
+    if linked() && s.clock > 0.0 { say(s); }
+    // The popup is there instead.
+    if focused && s.devices.asked_to_type() { crate::notices::typing_seen(); }
 }
 
 /// The poster of what plays here, by its name in the film database: the others show it.
@@ -294,19 +258,9 @@ pub fn close(s: &mut State) {
     (d.sure, d.over_button) = (None, false);
     d.pending = false;
     d.note = None;
-    d.text_draft = rune::TextEdit::new("");
-    d.text_sending = false;
+    d.typing.close_box();
     d.copied = false;
     d.generation += 1;
-}
-
-/// The nearby remote-capable client offered by the TV keyboard, if one is connected.
-pub(crate) fn text_remote_target(s: &State) -> Option<(String, String)> { s.devices.text_remote.clone() }
-
-/// Asks a nearby client to open its remote pointed at this device (best effort; it needs the app open).
-pub(crate) fn open_text_remote(s: &State, id: &str) {
-    let path = format!("/api/devices/{}/command", crate::enc(id));
-    net::post_then(&s.handle, &path, json!({"type":"openRemote"}).to_string(), |_, _, _| {});
 }
 
 /// Made-up devices with something on, to look at the list by: `cast`, with a film to send.
@@ -341,6 +295,8 @@ pub fn show(s: &mut State, choice: Option<Choice>) {
 }
 
 fn send(s: &State, id: &str, command: Value, done: impl FnOnce(&mut State, &mut Tx, bool) + Send + 'static) {
+    #[cfg(test)]
+    typing::note_sent(id, &command);
     let path = format!("/api/devices/{}/command", crate::enc(id));
     net::post_then(&s.handle, &path, command.to_string(), move |s, result, tx| {
         let sent = result.is_ok_and(|v| v["sent"] == true);
@@ -491,13 +447,14 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
             if field_ok {
                 let text = cmd["text"].as_str().unwrap_or("").to_string();
                 s.tv_set_field_text(text);
-                // Force the next poll to re-broadcast presence even when nothing is playing
-                // (presence_at alone only takes effect while playing): peers see the new field
-                // text for a non-secure field, or the unchanged secure metadata, at once.
-                s.devices.reported_text = None;
-                s.devices.presence_at = 0.0;
+                if cmd["submit"] == true { typing::submit(s); }
             }
         }
+        "askText" => typing::asked(s, tx, &cmd),
+        "askOver" => typing::over(s, cmd["from"].as_str()),
+        "textAsked" => typing::answered(s, &cmd),
+        // A box to type in opened or closed on another device, or one can be asked to type here.
+        "box" => { (s.devices.news, s.devices.candidates_at) = (true, 0.0); }
         "openRemote" => {
             // Another device offered its TV text entry here: open our Remote pointed at it.
             // lanpeer injects the sender's device id as "from" on every routed command.

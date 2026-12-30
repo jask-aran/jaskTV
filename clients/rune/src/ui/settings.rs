@@ -493,7 +493,7 @@ fn notifications(s: &State) -> Vec<El> {
         setting("Games", Some("When one you set a reminder for starts, or a team you follow plays"), toggle("notify-games", n.games, |s, tx| s.set_notify(|n| n.games = !n.games, tx))),
         setting("Programmes", Some("When one you set a reminder for starts"), toggle("notify-programmes", n.programmes, |s, tx| s.set_notify(|n| n.programmes = !n.programmes, tx))),
         setting("New episodes", Some("Of shows you’re watching or have on your watchlist. Never at night"), toggle("notify-episodes", n.episodes, |s, tx| s.set_notify(|n| n.episodes = !n.episodes, tx))),
-        setting("Typing for a TV", Some("When a TV you’re using needs text. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))),
+        setting("Typing for a TV", Some("When you’re picked on a TV’s keyboard. No sound"), toggle("notify-typing", n.typing, |s, tx| s.set_notify(|n| n.typing = !n.typing, tx))),
     ]));
     out.push(section("From this phone", vec![
         setting("Downloads", Some(if n.downloads { "While one runs, and when it’s done" } else { "Off, a download only goes on while jaskTV is open" }), toggle("notify-downloads", n.downloads, |s, tx| s.set_notify(|n| n.downloads = !n.downloads, tx))),

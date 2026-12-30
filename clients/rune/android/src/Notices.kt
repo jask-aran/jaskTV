@@ -8,6 +8,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -19,10 +20,12 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.system.Os
 import android.util.Log
@@ -35,6 +38,9 @@ import org.json.JSONObject
 
 /** Reads the sports schedules again and writes the plan anew; whether it changed (android.rs). Core isn't started. */
 private external fun noticesRefresh(dir: String): Boolean
+
+/** Sends a TV what was typed (UTF-8) for its box. 0: sent. 1: the box isn't open any more. 2: the TV can't be reached. It waits. */
+private external fun typingReply(device: String, field: String, text: ByteArray): Int
 
 /**
  * What a phone tells its owner. Core writes what is to come into one file, `core/notices.json` (rust/core/src/notices.rs): only
@@ -55,7 +61,8 @@ object Notices {
         GAME("games", "Games", NotificationManager.IMPORTANCE_HIGH, false),
         PROGRAMME("programmes", "Programmes", NotificationManager.IMPORTANCE_HIGH, false),
         EPISODE("episodes", "New episodes", NotificationManager.IMPORTANCE_LOW, true),
-        TYPING("typing", "Typing for a TV", NotificationManager.IMPORTANCE_DEFAULT, true),
+        // Someone at the TV picked this phone and waits, so it shows over what is on. Without a sound, but it can be felt.
+        TYPING("typing-asked", "Typing for a TV", NotificationManager.IMPORTANCE_HIGH, true),
         DOWNLOAD("downloads", "Downloads", NotificationManager.IMPORTANCE_LOW, true),
     }
 
@@ -165,7 +172,7 @@ object Notices {
 
     /** Everything that was of a profile this phone is no longer on. */
     private fun clear(context: Context) {
-        val mine = setOf(Kind.GAME.channel, Kind.PROGRAMME.channel, Kind.EPISODE.channel, Kind.TYPING.channel)
+        val mine = setOf(Kind.GAME.channel, Kind.PROGRAMME.channel, Kind.EPISODE.channel)
         for (n in manager(context).activeNotifications) if (n.notification.channelId in mine) manager(context).cancel(n.tag, n.id)
     }
 
@@ -195,12 +202,60 @@ object Notices {
         manager(context).notify("episodes", 1, n.build())
     }
 
-    /** A TV waits for text, or (null) no longer does. Silent, and gone by itself after ten minutes. */
+    /** Until then what became of an answer stays up, though the TV no longer waits. By [SystemClock.elapsedRealtime]; main thread. */
+    private var answerUntil = 0L
+
+    /** Someone at a TV picked this phone to type there, or (null) that is over. Gone by itself after ten minutes. */
     private fun typing(context: Context, o: JSONObject?) {
-        if (o == null) return manager(context).cancel("typing", 1)
+        if (o == null) {
+            if (SystemClock.elapsedRealtime() >= answerUntil) manager(context).cancel("typing", 1)
+            return
+        }
+        answerUntil = 0L
         if (!allowed(context)) return
-        val n = builder(context, Kind.TYPING, "Type for ${o.optString("name").ifEmpty { "your TV" }}", o.optString("label"), o.optString("open"))
-        manager(context).notify("typing", 1, n.setOnlyAlertOnce(true).setTimeoutAfter(10 * 60_000).build())
+        // The channel from when every phone was told of every box. How much a channel shows can't be changed, so this is another.
+        manager(context).deleteNotificationChannel("typing")
+        val tv = o.optString("name").ifEmpty { "your TV" }
+        val label = o.optString("label")
+        val n = builder(context, Kind.TYPING, "Type for $tv", label, o.optString("open"))
+        // What is typed in a notification can be read there, and stays in it: a password is typed in the app.
+        if (!o.optBoolean("secure")) n.addAction(typingAction(context, o, label))
+        manager(context).notify("typing", 1, n.setCategory(Notification.CATEGORY_MESSAGE).setOnlyAlertOnce(true).setTimeoutAfter(10 * 60_000).build())
+    }
+
+    private fun typingAction(context: Context, o: JSONObject, label: String): Notification.Action {
+        // It names its receiver, which only this app can call. Android puts the answer into it, so from 31 on it has to be mutable.
+        val to = Intent(context, TypingReceiver::class.java).setAction(TypingReceiver.TYPED)
+            .putExtra("device", o.optString("device")).putExtra("field", o.optString("field"))
+            .putExtra("name", o.optString("name")).putExtra("open", o.optString("open"))
+        val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        val sends = PendingIntent.getBroadcast(context, 0, to, mutable or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Action.Builder(Icon.createWithResource(context, android.R.drawable.ic_menu_edit), "Type", sends)
+            .addRemoteInput(RemoteInput.Builder(TypingReceiver.TEXT).setLabel(label.ifEmpty { "Text" }).build())
+            .setAllowGeneratedReplies(false).build()
+    }
+
+    /** An answer is on its way: what is said of it is the next thing to show. Main thread. */
+    fun typingSends() { answerUntil = SystemClock.elapsedRealtime() + 30_000 }
+
+    /** What became of it, shown for a moment. Any thread. */
+    fun typingSent(context: Context, name: String, open: String, how: Int) {
+        val tv = name.ifEmpty { "the TV" }
+        val words = when (how) {
+            0 -> "Sent to $tv"
+            1 -> "$tv no longer waits for text"
+            2 -> "$tv couldn’t be reached"
+            else -> "jaskTV was closed. Tap to type in the app"
+        }
+        val time = if (how == 0) 3_000L else 10_000L
+        main.post {
+            runCatching {
+                answerUntil = SystemClock.elapsedRealtime() + time
+                // The same notification again: until it is, Android shows the answer as being sent.
+                val n = builder(context, Kind.TYPING, "Type for $tv", words, open).setOnlyAlertOnce(true).setTimeoutAfter(time)
+                manager(context).notify("typing", 1, n.build())
+            }.onFailure { Log.w(TAG, "typing", it) }
+        }
     }
 
     /** A download that ended. The app shows it itself while it's in front. */
@@ -212,7 +267,7 @@ object Notices {
 
     fun builder(context: Context, kind: Kind, title: String, text: String, open: String): Notification.Builder {
         val channel = NotificationChannel(kind.channel, kind.title, kind.importance).apply {
-            if (kind.silent) { setSound(null, null); enableVibration(false); setShowBadge(false) }
+            if (kind.silent) { setSound(null, null); enableVibration(kind == Kind.TYPING); setShowBadge(false) }
         }
         manager(context).createNotificationChannel(channel)
         val small = context.resources.getIdentifier("ic_launcher_monochrome", "drawable", context.packageName)
@@ -273,6 +328,36 @@ class NoticeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (Notices.isTv(context)) return
         runCatching { Notices.look(context.applicationContext) }.onFailure { Log.w(Notices.TAG, "${intent.action}", it) }
+    }
+}
+
+/**
+ * What was typed in a notification for a TV: sent from here, without the app. What was typed is never logged.
+ * The app's process may have ended since the notification came; then there is nothing to send it with, and it says so.
+ */
+class TypingReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != TYPED) return
+        val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(TEXT)?.toString() ?: return
+        val app = context.applicationContext
+        val (name, open) = intent.getStringExtra("name").orEmpty() to intent.getStringExtra("open").orEmpty()
+        val (device, field) = intent.getStringExtra("device").orEmpty() to intent.getStringExtra("field").orEmpty()
+        Notices.typingSends()
+        val pending = goAsync()
+        Thread({
+            try {
+                // With no app there is no library either, which is an error rather than an exception: runCatching takes both.
+                val how = runCatching { typingReply(device, field, text.toByteArray(Charsets.UTF_8)) }.getOrDefault(3)
+                Notices.typingSent(app, name, open, how)
+            } finally {
+                pending.finish()
+            }
+        }, "jasktv-typing").start()
+    }
+
+    companion object {
+        const val TYPED = "app.jasktv.rune.TYPED"
+        const val TEXT = "text"
     }
 }
 

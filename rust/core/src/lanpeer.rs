@@ -451,6 +451,14 @@ impl LanPeer {
             let p = presence.entry(id).or_insert_with(|| json!({ "name": name }));
             (p["textEntry"], p["received"]) = (entry, json!(now()));
         }
+        // Those away that can type for a box open here said so when it opened.
+        for (id, name, reach) in crate::relay::reachable() {
+            if linked.contains(&id) { continue; }
+            let p = presence.entry(id).or_insert_with(|| json!({ "name": name }));
+            (p["askable"], p["remoteOn"], p["received"]) = (json!(true), reach["remoteOn"].clone(), json!(now()));
+        }
+        // Whose remote is open on this device.
+        for p in presence.values_mut().filter(|p| p["remoteOn"].is_string() && p["remoteOn"].as_str() == me.as_deref()) { p["holds"] = json!(true); }
         let who = self.link.profile();
         for p in presence.values_mut().filter(|p| p["who"].is_object()) { p["mine"] = json!(p["who"]["id"] == who.as_str()); }
         let fresh = |p: &Value| now() - p["received"].as_i64().unwrap_or(0) < 3 * 60_000;
@@ -978,15 +986,20 @@ impl LanPeer {
                 if let Some(heard) = self.heard.get() {
                     heard(&device, &p);
                 }
-                crate::typing::heard(&self.link.profile(), &device, &p);
-                self.presence.lock().unwrap().insert(device.clone(), p);
+                self.presence.lock().unwrap().insert(device.clone(), p.clone());
+                // After it is kept: the app is told to look again.
+                if self.link.in_app() { crate::typing::heard(me, &device, &p); }
             }
             if self.link.in_app() && f["to"] == me && f["command"]["type"].is_string() {
                 // Keep the sender device id on the command so a phone receiving an
                 // "openRemote" request knows which device to point its remote at.
                 let mut command = f["command"].clone();
                 command["from"] = f["from"].clone();
-                receive(command);
+                match command["type"].as_str() {
+                    Some("askText") => { crate::typing::asked(&device, &command); }
+                    Some("text") if !crate::typing::fits(&command["text"]) => {}
+                    _ => receive(command),
+                }
             }
         }
         let mut writers = self.writers.lock().unwrap();
@@ -1004,7 +1017,7 @@ impl LanPeer {
         let closed = !writers.contains_key(&device);
         drop(writers);
         if closed {
-            crate::typing::gone(&self.link.profile(), &device);
+            crate::typing::gone(&device);
             crate::logins::link_closed(&device);
         }
         if server {

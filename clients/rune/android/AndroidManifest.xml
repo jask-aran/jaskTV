@@ -118,6 +118,10 @@
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
+        <!-- What is typed in a notification for a TV. Only the notification calls it, by its name. -->
+        <receiver
+            android:name="app.jasktv.rune.TypingReceiver"
+            android:exported="false" />
         <service
             android:name="app.jasktv.rune.NoticeJob"
             android:exported="false"

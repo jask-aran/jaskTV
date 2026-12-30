@@ -380,6 +380,29 @@ pub(crate) fn may_notify() -> bool {
     yes
 }
 
+/// Whether the app is what the person is looking at (JaskActivity `inFront`).
+pub(crate) fn in_front() -> bool {
+    with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = j.static_method(class, c"inFront", c"()Z")?;
+        j.call_static_bool_id(class, id, c"inFront", &[])
+    }).unwrap_or(false)
+}
+
+/// What was typed in a notification for a TV (Notices.kt `TypingReceiver`), on a thread of its own: it waits for the send.
+/// 0: sent. 1: the box isn't open any more. 2: the TV can't be reached. `text` is UTF-8: Java's own way with strings loses emoji.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_jasktv_rune_NoticesKt_typingReply(env: *mut c_void, _class: *mut c_void, device: *mut c_void, field: *mut c_void, text: *mut c_void) -> i32 {
+    // SAFETY: Android calls this with its thread's own environment, two strings and a byte array.
+    let (device, field, text) = unsafe {
+        let j = Jni(env as Env);
+        let (Ok(device), Ok(field)) = (j.string_value(device as Obj), j.string_value(field as Obj)) else { return 2 };
+        (device, field, j.bytes_value(text as Obj))
+    };
+    let Ok(text) = String::from_utf8(text) else { return 2 };
+    std::panic::catch_unwind(|| match jasktv_core::typing::reply(&device, &field, &text) { Some(true) => 0, None => 1, Some(false) => 2 }).unwrap_or(2)
+}
+
 /// Reads the sports schedules again for what is to be told, with the app closed (Notices.kt's job). `dir` is core's folder.
 /// Core isn't started, and nothing but the sports sources is asked.
 #[unsafe(no_mangle)]
@@ -406,7 +429,9 @@ const CALL_STATIC_VOID_METHOD_A: usize = 143;
 const NEW_STRING_UTF: usize = 167;
 const GET_STRING_UTF_CHARS: usize = 169;
 const RELEASE_STRING_UTF_CHARS: usize = 170;
+const GET_ARRAY_LENGTH: usize = 171;
 const NEW_BYTE_ARRAY: usize = 176;
+const GET_BYTE_ARRAY_REGION: usize = 200;
 const SET_BYTE_ARRAY_REGION: usize = 208;
 const EXCEPTION_CHECK: usize = 228;
 const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
@@ -525,6 +550,18 @@ impl Jni {
             self.drop_local(obj);
             checked?;
             Ok(s)
+        }
+    }
+    /// A Java byte array's bytes; none for null.
+    unsafe fn bytes_value(&self, obj: Obj) -> Vec<u8> {
+        unsafe {
+            if obj.is_null() { return Vec::new(); }
+            let length: unsafe extern "C" fn(Env, Obj) -> c_int = self.slot(GET_ARRAY_LENGTH);
+            let get: unsafe extern "C" fn(Env, Obj, c_int, c_int, *mut i8) = self.slot(GET_BYTE_ARRAY_REGION);
+            let mut out = vec![0u8; length(self.0, obj).max(0) as usize];
+            get(self.0, obj, 0, out.len() as c_int, out.as_mut_ptr().cast());
+            if self.check("GetByteArrayRegion").is_err() { out.clear(); }
+            out
         }
     }
     unsafe fn drop_global(&self, obj: Obj) {

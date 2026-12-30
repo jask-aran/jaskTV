@@ -191,7 +191,7 @@ fn types(chord: &Chord) -> bool {
 fn place(s: &State, tx: &Tx) -> Place {
     if s.keys.list { return Place::Panel; }
     #[cfg(linked)]
-    if s.devices.open { return Place::Panel; }
+    if s.devices.covers() { return Place::Panel; }
     if let Some(p) = &s.play {
         return if s.player_sources || s.player_episodes || p.panels_open() { Place::Panel } else if p.is_live() { Place::Live } else { Place::Film };
     }
