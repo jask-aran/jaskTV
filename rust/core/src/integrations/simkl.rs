@@ -1267,7 +1267,7 @@ mod tests {
         let film = Play { tmdb: 238, show: false, season: None, episode: None, at_ms: 946_684_800_000 };
         s.push("main", &[film.clone()]).unwrap();
         s.remove("main", &[film.clone()]).unwrap();
-        flag.store(1, Ordering::SeqCst);
+        missing.store(1, Ordering::SeqCst);
         let err = s.push("main", &[film]).unwrap_err();
         assert!(err.contains("didn't find"));
         let calls = seen.lock().unwrap();
@@ -1321,11 +1321,11 @@ mod tests {
             assert_eq!(calls[0].url, "/oauth2/device");
             assert!(calls[0].body.contains("scope=media%3Aread%20media%3Awrite"));
         }
-        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::Pending);
-        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::SlowDown);
-        assert_eq!(device_poll("client-test", "dev-secret", 1_000_000).unwrap(), DevicePoll::Expired);
+        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::Pending);
+        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::SlowDown);
+        assert!(device_poll("client-test", "dev-secret", 1_000_000).unwrap() == DevicePoll::Expired);
         let ready = device_poll("client-test", "dev-secret", 1_000_000).unwrap();
-        assert_eq!(ready, DevicePoll::Ready(Tokens { token: "at".into(), refresh: "rt".into(), expires_at: 1_000_000 + 604_800_000 }));
+        assert!(ready == DevicePoll::Ready(Tokens { token: "at".into(), refresh: "rt".into(), expires_at: 1_000_000 + 604_800_000 }));
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 5);
         assert!(calls.iter().all(|c| header(c, "user-agent").is_some_and(|u| u.starts_with("jasktv/"))));
