@@ -1267,10 +1267,10 @@ fn with_exo_env<R>(f: impl FnOnce(&Jni, ExoMethods) -> Result<R, String>) -> Res
 /// fill preference (true = crop-to-fill ZOOM, false = FIT letterbox); `audible`/`volume` are the pane's sound state.
 pub(crate) fn exo_open_slot(slot: u8, generation: i32, url: &str, user_agent: &str, start_ms: i64, is_live: bool,
     audio_lang: &str, subs_mode: i32, headers: &str, fill: bool, audible: bool, volume: f32) -> Result<(), String> {
-    if !known_slot(slot) { return Err("bad slot".into()); }
+    if !known_slot(slot) { return Err(crate::t!("bad slot").to_string()); }
     with_exo_env(|j, m| unsafe {
-        let (u, ua, al, hd) = (CString::new(url).map_err(|_| "bad url")?, CString::new(user_agent).map_err(|_| "bad ua")?,
-            CString::new(audio_lang).map_err(|_| "bad lang")?, CString::new(headers).map_err(|_| "bad headers")?);
+        let (u, ua, al, hd) = (CString::new(url).map_err(|_| crate::t!("bad url"))?, CString::new(user_agent).map_err(|_| crate::t!("bad ua"))?,
+            CString::new(audio_lang).map_err(|_| crate::t!("bad lang"))?, CString::new(headers).map_err(|_| crate::t!("bad headers"))?);
         let (su, sua, sal, shd) = (j.string(&u), j.string(&ua), j.string(&al), j.string(&hd));
         let r = j.call_static_void_id(m.class as Obj, m.exo_open as *mut c_void, c"exoOpen", &[
             JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { l: su }, JValue { l: sua }, JValue { j: start_ms },
@@ -1384,11 +1384,15 @@ pub(crate) fn exo_select_track_slot(slot: u8, generation: i32, kind: i32, group:
     if let Err(e) = r { eprintln!("jasktv: exo track select not delivered ({e})"); }
 }
 
+/// The six arguments of `ExoHost.exoSetSubtitles`: slot, generation, how much later in ms, and a picture's scale, lift and clear.
+fn exo_subtitle_args(slot: u8, generation: i32, how: crate::subs::How) -> [JValue; 6] {
+    [JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { i: how.later_ms }, JValue { f: how.scale }, JValue { f: how.lift }, JValue { f: how.clear }]
+}
+
 /// How much later subtitles are, and what becomes of pictures (`subs::How`; `SubtitleSettings` in Subtitles.kt).
 pub(crate) fn exo_set_subtitles_slot(slot: u8, generation: i32, how: crate::subs::How) {
     let r = with_exo_env(|j, m| unsafe {
-        j.call_static_void_id(m.class as Obj, m.exo_set_subtitles as *mut c_void, c"exoSetSubtitles",
-            &[JValue { i: i32::from(slot) }, JValue { i: generation }, JValue { i: how.later_ms }, JValue { f: how.scale }, JValue { f: how.lift }, JValue { f: how.clear }])
+        j.call_static_void_id(m.class as Obj, m.exo_set_subtitles as *mut c_void, c"exoSetSubtitles", &exo_subtitle_args(slot, generation, how))
     });
     if let Err(e) = r { eprintln!("jasktv: exo subtitles not delivered ({e})"); }
 }
@@ -1529,6 +1533,23 @@ mod tests {
         drop(s2);
         drop_films();
         assert!(LIVE.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_exo_subtitle_payload_carries_the_lookup_timing_at_zero_and_minus_500() {
+        let at = 12.345;
+        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
+        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "500 ms earlier moves the lookup half a second later");
+        let how = crate::subs::How { later_ms: -500, scale: 1.55, lift: 0.1, clear: 0.2, ..Default::default() };
+        let args = super::exo_subtitle_args(1, 7, how);
+        // SAFETY: each field is the one exoSetSubtitles takes in that slot; the union bits are read as written.
+        unsafe {
+            assert_eq!((args[0].i, args[1].i, args[2].i), (1, 7, -500), "slot, generation and later_ms");
+            assert_eq!((args[3].f, args[4].f, args[5].f), (1.55, 0.1, 0.2), "picture scale, lift and clear");
+        }
+        let zero = super::exo_subtitle_args(0, 2, crate::subs::How::default());
+        // SAFETY: the fields are the integers and floats written by exo_subtitle_args above.
+        unsafe { assert_eq!((zero[0].i, zero[1].i, zero[2].i), (0, 2, 0), "a fresh How is zero timing"); }
     }
 
     #[test]

@@ -394,7 +394,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
             if key.is_some_and(|k| crate::film::busy(k).is_some()) { begun = Instant::now(); }
             match f.head() {
                 Ok(Got::Bytes(_)) => break,
-                Ok(_) => if begun.elapsed() > Duration::from_secs(90) { return Err(f.said().unwrap_or_else(|| "the provider didn't answer".into())); },
+                Ok(_) => if begun.elapsed() > Duration::from_secs(90) { return Err(f.said().unwrap_or_else(|| crate::t!("the provider didn't answer").into())); },
                 Err(_) => { if let Some(said) = f.said() { return Err(said); } fall_back = true; break; }
             }
         }
@@ -402,7 +402,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     }
 
     let h = H(unsafe { mpv_create() });
-    if h.0.is_null() { return Err("couldn't start the player".into()); }
+    if h.0.is_null() { return Err(crate::t!("couldn't start the player").into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "zedTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
         ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::queues(memory).to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
@@ -411,7 +411,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     if start > 0.5 { h.option("start", &format!("{start:.3}")); }
     h.option("volume", &format!("{:.0}", prefs.volume.clamp(0.0, 2.0) * 100.0));
     let code = unsafe { mpv_initialize(h.0) };
-    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(format!("couldn't start the player: {}", why(code))); }
+    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(crate::tf!("os.couldntStartPlayer", "why" => why(code))); }
 
     // The film's bytes come from film.rs; its Arc<Source> stays leaked until the end of this function.
     let broke = Arc::new(AtomicBool::new(false));
@@ -427,7 +427,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let kind = c"sw";
     let mut params = [RenderParam { kind: RENDER_API_TYPE, data: kind.as_ptr().cast_mut().cast() }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
     let code = unsafe { mpv_render_context_create(&mut render, h.0, params.as_mut_ptr()) };
-    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(format!("couldn't start the picture: {}", why(code))); }
+    if code < 0 { unsafe { mpv_terminate_destroy(h.0); } return Err(crate::tf!("os.couldntStartPicture", "why" => why(code))); }
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     extern "C" fn updated(data: *mut c_void) {
         // SAFETY: the pointer is the Arc's, alive until the render context is freed.
@@ -442,7 +442,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let owned = c(&target);
     let args = [c"loadfile".as_ptr(), owned.as_ptr(), std::ptr::null()];
     let code = unsafe { mpv_command(h.0, args.as_ptr()) };
-    if code < 0 { *s.mpv.lock().unwrap() = None; unsafe { mpv_render_context_free(render); mpv_terminate_destroy(h.0); } return Err(format!("couldn't open it: {}", why(code))); }
+    if code < 0 { *s.mpv.lock().unwrap() = None; unsafe { mpv_render_context_free(render); mpv_terminate_destroy(h.0); } return Err(crate::tf!("os.couldntOpenIt", "why" => why(code))); }
 
     // The picture thread.
     let drawer = {
@@ -483,7 +483,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
                 let mut sn = s.snap.lock().unwrap();
                 if end.reason == END_EOF { sn.ended = true; }
                 else if end.reason == END_ERROR {
-                    sn.error = Some(match film.as_ref().and_then(|f| f.said()).or_else(|| refused.map(refusal)) { Some(said) => said, None => format!("couldn't play it: {}", why(end.error)) });
+                    sn.error = Some(match film.as_ref().and_then(|f| f.said()).or_else(|| refused.map(refusal)) { Some(said) => said, None => crate::tf!("os.couldntPlayIt", "why" => why(end.error)) });
                 }
                 drop(sn);
                 s.wake();
@@ -499,7 +499,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         // Kept open, it stands still at the end, and also where the film stopped coming: that is opened again from there.
         if let Some(v) = h.flag("eof-reached") {
             let cut = broke.load(Ordering::Acquire) && sn.time < sn.duration - 3.0;
-            if v && cut { sn.error = Some(film.as_ref().and_then(|f| f.said()).unwrap_or_else(|| "the connection was lost".into())); }
+            if v && cut { sn.error = Some(film.as_ref().and_then(|f| f.said()).unwrap_or_else(|| crate::t!("the connection was lost").into())); }
             sn.ended = v && !cut && h.flag("seeking") != Some(true);
         }
         if let Some(sp) = h.double("speed") { sn.speed = sp; }
@@ -642,13 +642,13 @@ fn read_tracks(h: H) -> Vec<Track> {
         let english = crate::subs::language_name(&lang) == Some("English");
         let picture = matches!(codec.as_str(), "dvd_subtitle" | "hdmv_pgs_subtitle" | "dvb_subtitle" | "xsub");
         let label = if kind == 2 { crate::subs::track_name(&lang, &title, forced) } else {
-            let mut label = if !title.is_empty() { title } else if !lang.is_empty() { crate::subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { format!("Track {index}") };
+            let mut label = if !title.is_empty() { title } else if !lang.is_empty() { crate::subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => index) };
             if let Some(ch) = h.int(&format!("track-list/{i}/demux-channel-count")) {
-                let ch = match ch { 1 => "Mono".to_string(), 2 => "Stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") };
+                let ch = match ch { 1 => crate::t!("Mono").to_string(), 2 => crate::t!("Stereo").into(), 6 => "5.1".into(), 8 => "7.1".into(), n => crate::tf!("os.channels", "n" => n) };
                 if !label.contains(&ch) { label = format!("{label} · {ch}"); }
             }
             if !codec.is_empty() { label = format!("{label} · {}", codec.to_uppercase()); }
-            if get("default") == "yes" { label.push_str(" · Default"); }
+            if get("default") == "yes" { label.push_str(" · "); label.push_str(crate::t!("Default")); }
             label
         };
         out.push(Track { index: index as i32, kind, label, readable: true, picture, english, original: false, forced });
@@ -740,7 +740,7 @@ fn draw(s: &Shared, signal: &(Mutex<bool>, Condvar), surface: &NativeSurface, re
         let pushed = surface.push_bytes_with_recycler(ByteFrame::new(w, h, Format::Rgbx, color, [buf, Vec::new()]), id, pool.clone());
         match pushed {
             Ok(()) => { s.frames.fetch_add(1, Ordering::Relaxed); s.snap.lock().unwrap().picture = true; }
-            Err(e) => { s.snap.lock().unwrap().error.get_or_insert(format!("picture import failed: {e}")); s.wake(); }
+            Err(e) => { s.snap.lock().unwrap().error.get_or_insert(crate::tf!("os.pictureImportFailed", "error" => e)); s.wake(); }
         }
     }
 }
@@ -816,7 +816,7 @@ impl Backend for Mac {
     }
     fn facts(&self, _fps: f64) -> Vec<(&'static str, String)> {
         let (w, h) = self.shared.snap.lock().unwrap().size;
-        vec![("Engine", "libmpv".to_string()), ("Size", format!("{w}x{h}"))]
+        vec![(crate::t!("Engine"), "libmpv".to_string()), (crate::t!("Size"), format!("{w}x{h}"))]
     }
 }
 
@@ -1217,4 +1217,16 @@ mod tests {
         assert!(out.status.success(), "opening a player changed the numeric locale:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
+
+    #[test]
+    fn mpv_sub_delay_follows_the_timing_math_at_zero_and_minus_500() {
+        let at = 12.345;
+        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
+        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
+        let delay = |later_ms| subtitle_props(&How { later_ms, ..Default::default() }).into_iter().find(|(k, _)| *k == "sub-delay").map(|(_, v)| v);
+        assert_eq!(delay(0).as_deref(), Some("0.000"), "zero ms is mpv's no delay");
+        assert_eq!(delay(-500).as_deref(), Some("-0.500"), "500 ms earlier is mpv's negative half second");
+        assert_eq!(delay(500).as_deref(), Some("0.500"));
+    }
+
 }

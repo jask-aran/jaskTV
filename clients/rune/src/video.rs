@@ -411,7 +411,7 @@ impl Video {
         // push_shared queues a frame. DX12 imports it later, on the renderer thread.
         self.opening_error.lock().unwrap().clone()
             .or_else(|| self.get().and_then(|s| s.error.lock().unwrap().clone()))
-            .or_else(|| self.surface.last_error().map(|e| format!("picture import failed: {e}")))
+            .or_else(|| self.surface.last_error().map(|e| crate::tf!("os.pictureImportFailed", "error" => e)))
     }
 
     pub fn loading(&self) -> bool {
@@ -493,26 +493,26 @@ impl Video {
         let Some(s) = self.get() else { return vec![] };
         let i = &s.info;
         let (hdr, (trc, pri, _mtx, peak), track) = { let c = s.clock.lock().unwrap(); (c.hdr, c.tags, c.audio_track) };
-        let mut out = vec![("Resolution", format!("{}×{}{}", i.width, i.height, if fps > 0.0 { format!(" · {} fps", (fps * 1000.0).round() / 1000.0) } else { String::new() }))];
-        out.push(("Video", text(&i.vcodec).to_uppercase()));
+        let mut out = vec![(crate::t!("Resolution"), format!("{}×{}{}", i.width, i.height, if fps > 0.0 { format!(" · {} fps", (fps * 1000.0).round() / 1000.0) } else { String::new() }))];
+        out.push((crate::t!("Video"), text(&i.vcodec).to_uppercase()));
         let range = match (trc, pri) { (16, _) => "HDR10 (PQ)", (18, _) => "HLG", (_, 9) => "SDR · BT.2020", _ => "SDR" };
-        out.push(("Dynamic range", if hdr && peak > 0.0 { format!("{range} · {peak:.0} nits → SDR") } else { range.to_string() }));
-        if let Some(t) = s.tracks.iter().find(|t| t.kind == 1 && t.index == track) { out.push(("Audio", t.label.clone())); }
-        if i.bit_rate > 0 { out.push(("File bitrate", format!("{:.1} Mb/s", i.bit_rate as f64 / 1e6))); }
+        out.push((crate::t!("Dynamic range"), if hdr && peak > 0.0 { format!("{range} · {peak:.0} nits → SDR") } else { range.to_string() }));
+        if let Some(t) = s.tracks.iter().find(|t| t.kind == 1 && t.index == track) { out.push((crate::t!("Audio"), t.label.clone())); }
+        if i.bit_rate > 0 { out.push((crate::t!("File bitrate"), format!("{:.1} Mb/s", i.bit_rate as f64 / 1e6))); }
         let mut threads = 0;
         let decoder = match unsafe { jp_decoder(s.j, &mut threads) } {
             1 => "FFmpeg · D3D11VA (GPU)".to_string(),
             2 => "FFmpeg · NVDEC (GPU, copied back)".to_string(),
             4 => "FFmpeg · NVDEC (GPU, no copy to memory)".to_string(),
-            3 if threads > 0 => format!("FFmpeg · software, {threads} threads"),
-            3 => "FFmpeg · software".to_string(),
+            3 if threads > 0 => crate::tf!("os.decoderSoftwareThreads", "threads" => threads),
+            3 => crate::t!("os.decoderSoftware").to_string(),
             _ => "FFmpeg".to_string(),
         };
-        out.push(("Decoder", decoder));
+        out.push((crate::t!("Decoder"), decoder));
 
         // SAFETY: av_version_info's string is static.
         let version = unsafe { CStr::from_ptr(jp_ffmpeg_version()) }.to_string_lossy().into_owned();
-        out.push(("FFmpeg", match &engine().note { Some(why) => format!("{version} (asked for Deckard: {why})"), None => version }));
+        out.push(("FFmpeg", match &engine().note { Some(why) => crate::tf!("os.askedDeckard", "version" => version, "why" => why), None => version }));
         out
     }
 
@@ -628,13 +628,13 @@ fn read_tracks(j: *mut c_void) -> Vec<Track> {
             return Track { index: t.index, kind: 2, label: subs::track_name(&lang, &title, t.forced != 0), readable: t.subtitle != 0, picture: t.subtitle == 2,
                 english: english(&lang), original: t.original != 0, forced: t.forced != 0 };
         }
-        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { format!("Track {}", t.index) };
+        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => t.index) };
         if t.kind == 1 {
-            let ch = match t.channels { 1 => "Mono".to_string(), 2 => "Stereo".into(), 6 => "5.1".into(), 8 => "7.1".into(), n => format!("{n} ch") };
+            let ch = match t.channels { 1 => crate::t!("Mono").to_string(), 2 => crate::t!("Stereo").into(), 6 => "5.1".into(), 8 => "7.1".into(), n => crate::tf!("os.channels", "n" => n) };
             if !label.contains(&ch) { label = format!("{label} · {ch}"); }
             label = format!("{label} · {}", codec.to_uppercase());
         }
-        if t.is_default != 0 { label.push_str(" · Default"); }
+        if t.is_default != 0 { label.push_str(" · "); label.push_str(crate::t!("Default")); }
         Track { index: t.index, kind: t.kind, label, readable: true, picture: false, english: english(&lang),
             original: t.original != 0, forced: t.forced != 0 }
     }).collect()
@@ -672,7 +672,7 @@ fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
             .map(|d| (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart));
     }
     for _ in 0..100 { if luid.is_some() { break; } std::thread::sleep(Duration::from_millis(50)); luid = adapter_luid(); }
-    let (high, low) = luid.ok_or("the GPU isn't ready yet")?;
+    let (high, low) = luid.ok_or(crate::t!("the GPU isn't ready yet"))?;
     // SAFETY: plain DXGI/D3D11 creation calls with owned out-parameters.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(|e| e.message())?;
@@ -680,7 +680,7 @@ fn device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).map_err(|e| e.message())?;
-        let (device, context) = (device.ok_or("no device")?, context.ok_or("no context")?);
+        let (device, context) = (device.ok_or(crate::t!("no device"))?, context.ok_or(crate::t!("no context"))?);
         let mt: ID3D11Multithread = context.cast().map_err(|e| e.message())?;
         let _ = mt.SetMultithreadProtected(true);
         Ok((device, context))
@@ -735,8 +735,8 @@ fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker:
     log(t0, "made the D3D11 device");
     let raw_device = device.as_raw();
     // SAFETY: `device` is live for this call; the bridge AddRefs what it keeps.
-    let bridge = D3d11FrameBridge::new(unsafe { RuneDevice::from_raw_borrowed(&raw_device) }.ok_or("no D3D11 device")?)?;
-    let c_url = CString::new(url).map_err(|_| "bad URL")?;
+    let bridge = D3d11FrameBridge::new(unsafe { RuneDevice::from_raw_borrowed(&raw_device) }.ok_or(crate::t!("no D3D11 device"))?)?;
+    let c_url = CString::new(url).map_err(|_| crate::t!("bad URL").to_string())?;
     let mut info = JpInfo::default();
     let mut err = [0 as c_char; 256];
     // SAFETY: valid pointers for the call; FFmpeg takes its own reference to the device.
@@ -790,10 +790,10 @@ fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker:
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, waiting: None, waits: 0, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
     });
     if shared.quit.load(Ordering::Acquire) { return Err("closed".into()); }
-    if shared.info.audio_stream >= 0 && shared.audio.is_none() { return Err("audio output unavailable".into()); }
+    if shared.info.audio_stream >= 0 && shared.audio.is_none() { return Err(crate::t!("audio output unavailable").into()); }
     match unsafe { jp_start(j, shared.info.audio_stream) } {
-        -1 => return Err("couldn't open the audio decoder".into()),
-        0 => return Err("couldn't start demuxer".into()),
+        -1 => return Err(crate::t!("couldn't open the audio decoder").into()),
+        0 => return Err(crate::t!("couldn't start demuxer").into()),
         _ => {}
     }
     let (sv, sa) = (shared.clone(), shared.clone());
@@ -922,7 +922,7 @@ fn video_loop(s: &Shared, bridge: D3d11FrameBridge, context: ID3D11DeviceContext
     std::thread::scope(|scope| {
         let stop = StopOnDrop(&ahead);
         let decoder = std::thread::Builder::new().name("jasktv-decode".into()).spawn_scoped(scope, || decode_loop(s, &ahead, &planes));
-        if decoder.is_err() { s.fail("couldn't start the picture decoder"); return; }
+        if decoder.is_err() { s.fail(crate::t!("couldn't start the picture decoder")); return; }
         present(s, &ahead, &planes, bridge, context);
         drop(stop);
     });
@@ -988,7 +988,7 @@ fn shown_aspect(width: u32, height: u32, pixel_ratio: f32) -> Option<f32> {
 fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11FrameBridge, context: ID3D11DeviceContext) {
     let raw_context = context.as_raw();
     // SAFETY: `context` outlives this loop.
-    let Some(rune_context) = (unsafe { RuneContext::from_raw_borrowed(&raw_context) }) else { s.fail("no D3D11 context"); return };
+    let Some(rune_context) = (unsafe { RuneContext::from_raw_borrowed(&raw_context) }) else { s.fail(crate::t!("no D3D11 context")); return };
     let mut said = None;
     // The picture waiting for its time, with its planes when it is a picture in memory.
     let mut pending: Option<(JpVideo, Option<[Vec<u8>; 2]>)> = None;
@@ -1016,7 +1016,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 Some(Item::End(serial)) => {
                     let mut c = s.clock.lock().unwrap();
                     if c.serial == serial && !c.ended {
-                        if c.shown != Some(c.serial) { drop(c); s.fail("no picture after seeking"); break; }
+                        if c.shown != Some(c.serial) { drop(c); s.fail(crate::t!("no picture after seeking")); break; }
                         c.ended = true;
                         drop(c);
                         s.wake();
@@ -1025,7 +1025,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 }
                 Some(Item::Error(serial)) => {
                     if serial != s.clock.lock().unwrap().serial { continue; }
-                    s.fail("the picture couldn't be decoded");
+                    s.fail(crate::t!("the picture couldn't be decoded"));
                     break;
                 }
             }
@@ -1090,7 +1090,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
             // P010 path shows it exactly.
             let format = match (v.wide != 0, full) { (true, true) => Format::P010Full, (true, false) => Format::P010Video, (false, true) => Format::Nv12Full, (false, false) => Format::Nv12Video };
             let p = prepared.take().or_else(|| planes.fill(&v, width, height, true));
-            Some(p.map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| "couldn't copy the decoded picture".to_string()))
+            Some(p.map(|p| Picture::Bytes(ByteFrame::new(width, height, format, color, p))).ok_or_else(|| crate::t!("couldn't copy the decoded picture").to_string()))
         };
         if said != Some((color, full)) {
             said = Some((color, full));
@@ -1104,8 +1104,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
         if s.clock.lock().unwrap().serial != serial || s.quit.load(Ordering::Acquire) { continue; }
         let frame = match frame {
             Some(Ok(frame)) => frame,
-            Some(Err(e)) => { s.fail(&format!("picture hand-off failed: {e}")); break; }
-            None => { s.fail("missing decoder texture"); break; }
+            Some(Err(e)) => { s.fail(&crate::tf!("os.pictureHandoffFailed", "error" => e)); break; }
+            None => { s.fail(crate::t!("missing decoder texture")); break; }
         };
         id += 1;
         s.shown_frames.fetch_add(1, Ordering::Relaxed);
@@ -1119,7 +1119,7 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
             Picture::Bytes(frame) => s.surface.push_bytes_with_recycler(frame, id, planes.clone()),
         };
         if pushed.is_err() {
-            s.fail("couldn't show the picture");
+            s.fail(crate::t!("couldn't show the picture"));
             break;
         }
         s.last_picture.store(pts.to_bits(), Ordering::Relaxed);
@@ -1153,7 +1153,7 @@ fn audio_loop(s: &Shared) {
         let n = unsafe { jp_next_audio(s.j, &mut data, &mut pts, &mut serial, 20) };
         if n == -2 {
             if serial != s.clock.lock().unwrap().serial { continue; }
-            s.fail("couldn't decode audio");
+            s.fail(crate::t!("couldn't decode audio"));
             return;
         }
         if s.live && n <= 0 {
@@ -1219,7 +1219,7 @@ fn audio_loop(s: &Shared) {
                         continue;
                     }
                     Ok(_) | Err(rune::AudioPushError::Full) => {}
-                    Err(_) => { drop(c); s.fail("audio output failed"); return; }
+                    Err(_) => { drop(c); s.fail(crate::t!("audio output failed")); return; }
                 }
             }
             drop(c);
@@ -1601,6 +1601,16 @@ mod tests {
         assert!(shared.lock().unwrap().is_none(), "a cancelled open published a handle");
         assert!(!lane_held(3));
     }
+
+    #[test]
+    fn subtitle_timing_lookup_is_unchanged_at_zero_and_moves_a_cue_half_a_second_for_minus_500() {
+        let at = 12.345;
+        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
+        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
+        assert_eq!(crate::subs::asked(at, 500), at - 0.5, "a cue 500 ms later is looked up half a second earlier");
+        let how = How { later_ms: -500, ..Default::default() };
+        assert_eq!(crate::subs::asked(at, how.later_ms), at + 0.5);
+    }
 }
 
 pub fn wall_time(seconds: f64) -> String {
@@ -1608,4 +1618,5 @@ pub fn wall_time(seconds: f64) -> String {
     if minutes < 0 { return String::new(); }
     let hour = minutes / 60;
     format!("{}:{:02} {}", (hour + 11) % 12 + 1, minutes % 60, if hour < 12 { "AM" } else { "PM" })
+
 }

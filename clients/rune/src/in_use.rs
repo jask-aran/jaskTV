@@ -40,17 +40,18 @@ impl On {
 
     /// "Sam, on Living room TV".
     pub fn line(&self, device: &str) -> String {
-        let on = if self.paused { "paused on" } else { "on" };
-        match (self.mine, &self.name) {
-            (true, _) => format!("You, {on} {device}"),
-            (_, Some(n)) => format!("{n}, {on} {device}"),
-            _ if self.paused => format!("Paused on {device}"),
-            _ => format!("On {device}"),
+        match (self.mine, &self.name, self.paused) {
+            (true, _, false) => crate::tf!("inuse.lineYouOn", "device" => device),
+            (true, _, true) => crate::tf!("inuse.lineYouPaused", "device" => device),
+            (false, Some(n), false) => crate::tf!("inuse.lineOtherOn", "name" => n, "device" => device),
+            (false, Some(n), true) => crate::tf!("inuse.lineOtherPaused", "name" => n, "device" => device),
+            (false, None, true) => crate::tf!("inuse.linePaused", "device" => device),
+            (false, None, false) => crate::tf!("inuse.lineOn", "device" => device),
         }
     }
 
     /// Whoever it is, where a sentence starts with them.
-    pub fn somebody(&self) -> String { self.name.clone().unwrap_or_else(|| "Someone".into()) }
+    pub fn somebody(&self) -> String { self.name.clone().unwrap_or_else(|| crate::t!("Someone").to_string()) }
 }
 
 /// The device in the way, as core tells it.
@@ -70,8 +71,16 @@ pub struct Holder {
     pub art: Option<String>,
 }
 
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 impl Holder {
-    fn device(&self) -> &str { if self.name.is_empty() { "another device" } else { &self.name } }
+    fn device(&self) -> String { if self.name.is_empty() { crate::t!("another device").to_string() } else { self.name.clone() } }
 
     /// The profile's name, when it has one.
     pub fn person(&self) -> Option<&str> { self.who["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) }
@@ -83,20 +92,26 @@ impl Holder {
 
     /// "Sam is watching Dune".
     pub fn words(&self) -> String {
-        let mut device = self.device().to_string();
-        if let Some(first) = device.get(..1).map(str::to_uppercase) { device.replace_range(..1, &first); }
-        let (who, is) = if self.mine { ("You".to_string(), "’re") } else { (self.person().map_or(device, str::to_string), " is") };
+        if self.mine {
+            return match (self.title.is_empty(), self.paused) {
+                (true, false) => crate::t!("inuse.youUsing").to_string(),
+                (true, true) => crate::t!("inuse.youStreamPaused").to_string(),
+                (false, false) => crate::tf!("inuse.youWatching", "title" => &self.title),
+                (false, true) => crate::tf!("inuse.youTitlePaused", "title" => &self.title),
+            };
+        }
+        let who = self.person().map(str::to_string).unwrap_or_else(|| capitalised(&self.device()));
         match (self.title.is_empty(), self.paused) {
-            (true, false) => format!("{who}{is} using your playlist’s stream"),
-            (true, true) => format!("{who}{} your playlist’s stream, paused", if self.mine { " have" } else { " has" }),
-            (false, false) => format!("{who}{is} watching {}", self.title),
-            (false, true) => format!("{who}{} {} paused", if self.mine { " have" } else { " has" }, self.title),
+            (true, false) => crate::tf!("inuse.whoUsing", "who" => &who),
+            (true, true) => crate::tf!("inuse.whoStreamPaused", "who" => &who),
+            (false, false) => crate::tf!("inuse.whoWatching", "who" => &who, "title" => &self.title),
+            (false, true) => crate::tf!("inuse.whoTitlePaused", "who" => &who, "title" => &self.title),
         }
     }
 
     /// Where, when the words above don't say.
     pub fn place(&self) -> String {
-        let on = (self.mine || self.person().is_some()).then(|| format!("On {}", self.device()));
+        let on = (self.mine || self.person().is_some()).then(|| crate::tf!("inuse.placeOn", "device" => self.device()));
         [on, Some(self.detail.clone()).filter(|d| !d.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(", ")
     }
 
@@ -123,16 +138,16 @@ impl Taken {
     pub fn new(by: &serde_json::Value, me: Option<&str>, since: f64) -> Taken {
         let text = |v: &serde_json::Value| v.as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
         Taken {
-            title: String::new(), device: text(&by["name"]).unwrap_or_else(|| "another device".into()), person: text(&by["who"]["name"]),
+            title: String::new(), device: text(&by["name"]).unwrap_or_else(|| crate::t!("another device").to_string()), person: text(&by["who"]["name"]),
             colour: by["who"]["colour"].as_i64().unwrap_or(0).max(0) as usize, mine: me.is_some() && by["who"]["id"].as_str() == me, since,
         }
     }
 
     pub fn words(&self) -> String {
         match (self.mine, &self.person) {
-            (true, _) => format!("Now playing on {}", self.device),
-            (_, Some(p)) => format!("{p} is watching on {} now", self.device),
-            _ => format!("Your playlist’s stream is on {} now", self.device),
+            (true, _) => crate::tf!("inuse.nowPlayingOn", "device" => &self.device),
+            (_, Some(p)) => crate::tf!("inuse.watchingOnNow", "name" => p, "device" => &self.device),
+            _ => crate::tf!("inuse.streamOnNow", "device" => &self.device),
         }
     }
 }
@@ -201,17 +216,27 @@ const LOOK_SOONER: f64 = 8.0;
 impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
     pub fn words(&self, now: f64) -> (String, String) {
-        if self.verdict == "others" { return ("Something else is using your playlist".into(), "Not one of your zedTV devices. This starts when it stops.".into()); }
-        if self.verdict == "free" { return ("This copy isn’t opening".into(), "Still trying. Another source may work.".into()); }
-        let Some(e) = &self.ended else { return ("Your provider has no free stream yet".into(), "This starts by itself.".into()) };
-        let what = match (e.read, e.live) { (true, _) => "a file zedTV checked", (_, true) => "the channel", _ => "what" };
-        let whose = match (e.read, e.here) {
-            (true, _) => String::new(),
-            (_, true) => " you stopped here".into(),
-            _ => format!("{} stopped on {}", if e.live { "" } else { " was" }, if e.name.is_empty() { "another device" } else { e.name.as_str() }),
+        if self.verdict == "others" { return (crate::t!("inuse.othersTitle").to_string(), crate::t!("inuse.othersBody").to_string()); }
+        if self.verdict == "free" { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
+        let Some(e) = &self.ended else { return (crate::t!("inuse.noStreamTitle").to_string(), crate::t!("inuse.startsByItself").to_string()) };
+        let device = if e.name.is_empty() { crate::t!("another device") } else { e.name.as_str() };
+        let title = if e.read {
+            crate::t!("inuse.countingRead").to_string()
+        } else if e.live && e.here {
+            crate::t!("inuse.countingChannelHere").to_string()
+        } else if e.live {
+            crate::tf!("inuse.countingChannelOn", "device" => device)
+        } else if e.here {
+            crate::t!("inuse.countingWhatHere").to_string()
+        } else {
+            crate::tf!("inuse.countingWhatOn", "device" => device)
         };
-        let when = match self.left(now) { Some(l) if l > 90.0 => format!(", usually within {} minutes", (l / 60.0).ceil()), Some(l) if l > 0.0 => ", usually within a minute or two".into(), _ => String::new() };
-        (format!("Your provider is still counting {what}{whose}"), format!("This starts by itself{when}."))
+        let body = match self.left(now) {
+            Some(l) if l > 90.0 => crate::tp!("inuse.startsWithinMinutes", (l / 60.0).ceil() as u64),
+            Some(l) if l > 0.0 => crate::t!("inuse.startsWithinMinuteOrTwo").to_string(),
+            _ => crate::t!("inuse.startsByItself").to_string(),
+        };
+        (title, body)
     }
 
     /// How many seconds it will usually be yet. None: that isn't known.
@@ -377,7 +402,7 @@ impl State {
             } else {
                 let why = r.ok().and_then(|v| v["error"].as_str().map(str::to_string));
                 p.in_use.stopping = false;
-                p.in_use.failed = Some(why.unwrap_or_else(|| format!("{} couldn’t be stopped from here.", h.name)));
+                p.in_use.failed = Some(why.unwrap_or_else(|| crate::tf!("inuse.couldNotStop", "device" => &h.name)));
                 p.in_use.again_at = now + AGAIN;
             }
             tx.wake_after(std::time::Duration::from_millis(16));
@@ -388,6 +413,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_timing_lookup_is_unchanged_at_zero_and_moves_a_cue_half_a_second_for_minus_500() {
+        let at = 12.345;
+        assert_eq!(crate::subs::asked(at, 0), at, "zero timing leaves the cue unchanged at the boundary");
+        assert_eq!(crate::subs::asked(at, -500), at + 0.5, "a cue 500 ms earlier is looked up half a second later in the file");
+        assert_eq!(crate::subs::asked(at, 500), at - 0.5, "a cue 500 ms later is looked up half a second earlier");
+        let how = crate::subs::How { later_ms: -500, ..Default::default() };
+        assert_eq!((how.later_ms, crate::subs::How::default().later_ms), (-500, 0));
+        assert_eq!(crate::subs::asked(at, how.later_ms), at + 0.5);
+    }
 
     fn asked(who: &str, more: &str) -> Holder {
         serde_json::from_str::<Asked>(&format!(r#"{{"holder":{{"device":"d","name":"Living room TV","title":"Dune","detail":"2021","kind":"play","paused":false,"pausedFor":null,"canStop":true,"seconds":40,"heard":2,"blocks":true,"far":false,"who":{who},"art":null{more}}}}}"#)).unwrap().holder.unwrap()

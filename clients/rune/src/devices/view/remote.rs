@@ -100,32 +100,32 @@ impl Keys<'_> {
         let line = |up: bool| el().size(h * 0.34, h * 0.34).child(el().pin(Some(0.0), Some(h * 0.17 - 1.0), Some(0.0), None).h(2.0).radius(1.0).fill(self.ink()))
             .children(up.then(|| el().pin(Some(h * 0.17 - 1.0), Some(0.0), None, Some(0.0)).w(2.0).radius(1.0).fill(self.ink())));
         row().w(w).h(h).radius(h / 2.0).fill(white(KEY)).border_gradient(1.0, white(0.13), white(0.03))
-            .child(end(line(false), "Volume down", -1, true)).child(end(line(true), "Volume up", 1, false))
+            .child(end(line(false), crate::t!("Volume down"), -1, true)).child(end(line(true), crate::t!("Volume up"), 1, false))
             .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().inert().child(icon(&SPEAKER, h * 0.46).color(white(if self.works { 0.6 } else { 0.3 }))))
     }
 
     /// For another zedTV.
     fn full(&self) -> (El, El) {
-        let ring = self.ring([(&icons::CHEVRON_UP, "Up", press(19)), (&icons::CHEVRON_LEFT, "Left", press(21)), (&icons::CHEVRON_RIGHT, "Right", press(22)), (&icons::CHEVRON_DOWN, "Down", press(20))], (None, "OK", press(23)));
+        let ring = self.ring([(&icons::CHEVRON_UP, crate::t!("Up"), press(19)), (&icons::CHEVRON_LEFT, crate::t!("Left"), press(21)), (&icons::CHEVRON_RIGHT, crate::t!("Right"), press(22)), (&icons::CHEVRON_DOWN, crate::t!("Down"), press(20))], (None, crate::t!("OK"), press(23)));
         let face = |glyph, word, name| Face { glyph: Some(glyph), word, name };
         let keys = col().gap(self.d * GAP).items_center()
-            .child(self.row([self.round(face(&icons::BACK, "", "Back"), press(4)), self.round(face(&icons::MENU, "", "Menu"), press(82)), self.round(face(&icons::INFO, "", "Info"), press(165))]))
-            .child(self.row([self.round(face(&icons::REWIND, "", "Back 10 seconds"), act_on("seek", -10000)), self.play(), self.round(face(&icons::FORWARD, "", "Forward 10 seconds"), act_on("seek", 10000))]))
+            .child(self.row([self.round(face(&icons::BACK, "", crate::t!("Back")), press(4)), self.round(face(&icons::MENU, "", crate::t!("Menu")), press(82)), self.round(face(&icons::INFO, "", crate::t!("Info")), press(165))]))
+            .child(self.row([self.round(face(&icons::REWIND, "", crate::t!("Back 10 seconds")), act_on("seek", -10000)), self.play(), self.round(face(&icons::FORWARD, "", crate::t!("Forward 10 seconds")), act_on("seek", 10000))]))
             // Live TV: its guide, and what else is on, over the picture.
-            .child(self.row([self.round(face(&icons::LIVE, "Guide", "Guide"), press(172)), self.round(face(&icons::LIBRARY, "On now", "What else is on"), press(166)), self.round(face(&icons::STOP, "Stop", "Stop"), act_on("stop", 0))]))
+            .child(self.row([self.round(face(&icons::LIVE, crate::t!("Guide"), crate::t!("Guide")), press(172)), self.round(face(&icons::LIBRARY, crate::t!("On now"), crate::t!("What else is on")), press(166)), self.round(face(&icons::STOP, crate::t!("Stop"), crate::t!("Stop")), act_on("stop", 0))]))
             .child(self.volume());
         (ring, keys)
     }
 
     fn play(&self) -> El {
-        self.round(Face { glyph: Some(if self.playing { &icons::PAUSE } else { &icons::PLAY }), word: "", name: if self.playing { "Pause" } else { "Play" } }, act_on("playPause", 0))
+        self.round(Face { glyph: Some(if self.playing { &icons::PAUSE } else { &icons::PLAY }), word: "", name: if self.playing { crate::t!("Pause") } else { crate::t!("Play") } }, act_on("playPause", 0))
     }
 
     /// For a TV that only plays what was sent to it: there's nothing to move about in, so the ring has the film itself.
     fn film(&self) -> (El, El) {
-        let ring = self.ring([(&icons::VOLUME_UP, "Volume up", act_on("volume", 1)), (&icons::REWIND, "Back 10 seconds", act_on("seek", -10000)), (&icons::FORWARD, "Forward 10 seconds", act_on("seek", 10000)), (&icons::VOLUME_DOWN, "Volume down", act_on("volume", -1))],
-            (Some(if self.playing { &icons::PAUSE } else { &icons::PLAY }), if self.playing { "Pause" } else { "Play" }, act_on("playPause", 0)));
-        (ring, self.round(Face { glyph: Some(&icons::STOP), word: "Stop", name: "Stop" }, act_on("stop", 0)))
+        let ring = self.ring([(&icons::VOLUME_UP, crate::t!("Volume up"), act_on("volume", 1)), (&icons::REWIND, crate::t!("Back 10 seconds"), act_on("seek", -10000)), (&icons::FORWARD, crate::t!("Forward 10 seconds"), act_on("seek", 10000)), (&icons::VOLUME_DOWN, crate::t!("Volume down"), act_on("volume", -1))],
+            (Some(if self.playing { &icons::PAUSE } else { &icons::PLAY }), if self.playing { crate::t!("Pause") } else { crate::t!("Play") }, act_on("playPause", 0)));
+        (ring, self.round(Face { glyph: Some(&icons::STOP), word: crate::t!("Stop"), name: crate::t!("Stop") }, act_on("stop", 0)))
     }
 }
 
@@ -138,12 +138,12 @@ static SPEAKER: Icon = Icon {
 /// What is on it, with a bar to move about in it.
 fn playing_there(s: &State, device: &Value, on: &On, w: f32) -> El {
     let p = &device["presence"];
-    let time = p["durationMs"].as_i64().filter(|d| *d > 0).zip(on.done).map(|(d, done)| format!("{} of {}", clock_text(done as f64 * d as f64 / 1000.0), clock_text(d as f64 / 1000.0)));
-    let detail = [on.paused.then(|| "Paused".to_string()), p["detail"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string), time].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    let time = p["durationMs"].as_i64().filter(|d| *d > 0).zip(on.done).map(|(d, done)| crate::tf!("devices.timeOf", "at" => clock_text(done as f64 * d as f64 / 1000.0), "total" => clock_text(d as f64 / 1000.0)));
+    let detail = [on.paused.then(|| crate::t!("Paused").to_string()), p["detail"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string), time].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let near = device["near"] == true;
     let bar = p["durationMs"].as_i64().filter(|n| *n > 0 && near).map(|dur| {
         let target = device["id"].as_str().unwrap_or("").to_string();
-        el().key("remote-seek-bar").w(w).h(24.0).center().cursor(Cursor::Pointer).label("Seek")
+        el().key("remote-seek-bar").w(w).h(24.0).center().cursor(Cursor::Pointer).label(crate::t!("Seek"))
             .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
                 haptics::sought(drag, 0.0, &[]);
                 if drag.phase != rune::Phase::Up || drag.cancelled || drag.w <= 0.0 { return; }
@@ -174,7 +174,7 @@ pub(super) fn chip(text: &str, press: impl Fn(&mut State, &mut Tx) + 'static) ->
         // chips sit in tight rows on the device cards and pad, where an outside
         // ring would touch the neighbouring controls.
         .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(white(0.24)).tv_inner_ring()
-        .on_act(press)
+        .on_act(press).label(text.to_string())
         .child(label(text, if tv { tv_metrics::CONTROL_LABEL } else if touch { 14.0 } else { 13.0 }, 600.0, Color::WHITE))
 }
 
@@ -185,11 +185,11 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     let (tv, phone) = (on_tv(), phone_layout());
     let id = device["id"].as_str().unwrap_or("");
     let (near, receiver, p) = (device["near"] == true, device["receiver"] == true, &device["presence"]);
-    let name = device["name"].as_str().unwrap_or("Device");
+    let name = device["name"].as_str().unwrap_or(crate::t!("Device"));
     let on = On::of(p);
-    let status = match &on { Some(On { mine: false, name: Some(n), .. }) => format!("{n} is on it"), _ => idle_words(device) };
-    let word = if let Some(why) = device["problem"].as_str() { Some(why.to_string()) } else if !near && !p["textEntry"].is_object() { Some("It’s away. The remote works when both are on the same Wi-Fi.".into()) }
-        else if p["remote"] != true && !receiver { Some(format!("Open zedTV on {name} to use the arrows.")) } else if on.is_none() && receiver { Some("Nothing is playing on it.".into()) } else { None };
+    let status = match &on { Some(On { mine: false, name: Some(n), .. }) => crate::tf!("devices.personOnIt", "name" => n), _ => idle_words(device) };
+    let word = if let Some(why) = device["problem"].as_str() { Some(why.to_string()) } else if !near && !p["textEntry"].is_object() { Some(crate::t!("It’s away. The remote works when both are on the same Wi-Fi.").into()) }
+        else if p["remote"] != true && !receiver { Some(crate::tf!("devices.openOnDevice", "device" => name)) } else if on.is_none() && receiver { Some(crate::t!("Nothing is playing on it.").into()) } else { None };
 
     let (over, under) = if phone { (crate::ui::status_bar(), nav_bar()) } else { (0.0, 0.0) };
     // What stands over the ring, near enough: what is on, a line of words and the box to type in. A TV that is away says of a
@@ -217,9 +217,9 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     // What went wrong stands where the name was: a line of its own would move the keys from under a thumb.
     let title = col().grow(1.0).shrink().min_w(0.0).gap(1.0).items_center();
     let title = if let Some(note) = &s.devices.note { title.child(label(note.clone(), 12.0, 500.0, white(0.9)).wrap().align(rune::Align::Center).max_lines(3)) }
-        else { title.child(label(name, if phone { 17.0 } else { 14.5 }, 600.0, Color::WHITE).truncate()).child(label(status, 12.0, 400.0, white(0.55)).truncate()) };
-    let head = row().w(wide).h(side.max(46.0)).gap(10.0).items_center().child(round("devices-back", &icons::DEVICES, "Devices").on_press(|s: &mut State| s.devices.remote = None))
-        .child(title).child(round("devices-close", &icons::CLOSE, "Close").on_press(|s: &mut State| close(s)));
+        else { title.child(label(name, if phone { 17.0 } else { 14.5 }, 600.0, Color::WHITE).truncate()).child(label(status, 12.0, 400.0, white(0.55)).wrap().align(rune::Align::Center).max_lines(2)) };
+    let head = row().w(wide).min_h(side.max(46.0)).gap(10.0).items_center().child(round("devices-back", &icons::DEVICES, crate::t!("Devices")).on_press(|s: &mut State| s.devices.remote = None))
+        .child(title).child(round("devices-close", &icons::CLOSE, crate::t!("Close")).on_press(|s: &mut State| close(s)));
     // Straight under the name, clear of a phone's keyboard.
     let box_ = super::typing::remote_box(s, p).map(|b| col().w(wide).child(b));
     let about = (on.is_some() || word.is_some()).then(|| col().w(wide).gap(12.0).items_center().children(on.as_ref().map(|on| playing_there(s, device, on, if phone && !beside { wide.min(d.max(300.0)) } else { wide })))
@@ -229,19 +229,19 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
         let (ring, keys) = controls.map_or((None, None), |(a, b)| (Some(a), Some(b)));
         let page = body(s, row().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).px(24.0).gap(24.0).items_center().justify_center()
             .child(col().w(wide).gap(20.0).child(head).children(box_).children(about)).children(ring).children(keys);
-        return dialog(page, "Remote");
+        return dialog(page, crate::t!("Remote"));
     }
     let controls = controls.map(|(ring, keys)| if beside { row().gap(24.0) } else { col().gap(d * UNDER_RING) }.items_center().child(ring).child(keys));
     if phone {
         // The phone is the remote: its keys low, where a thumb is, and what is on over them.
         let page = body(s, col().key("remote").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).border(0.0, white(0.0)).pt(over + 8.0).pb(under + 20.0).items_center()
             .child(head).children(box_.map(|b| b.pt(12.0))).child(el().grow(1.0).min_h(10.0)).children(about).child(el().grow(1.0).min_h(12.0)).children(controls);
-        return dialog(page, "Remote");
+        return dialog(page, crate::t!("Remote"));
     }
     let body = body(s, col().key("remote").padding(18.0).gap(16.0).radius(38.0).min_h(0.0).items_center()).shadow(10.0, 34.0, black(0.6));
     let anchor = button(s);
     let body = if let Some((key, at)) = anchor { body.anchored_fit(key, at, rune::Align::End, if s.play.is_some() { PLAYER_GAP } else { 10.0 }).anchored_margin(12.0) } else { body.max_h(h - 24.0) };
-    let body = dialog(body.scroll(ScrollSpec::default()).child(head).children(box_).children(about).children(controls), "Remote");
+    let body = dialog(body.scroll(ScrollSpec::default()).child(head).children(box_).children(about).children(controls), crate::t!("Remote"));
     if anchor.is_some() { return body; }
     col().key("devices-scrim").instant_entrances().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(black(0.35)).child(body)
 }

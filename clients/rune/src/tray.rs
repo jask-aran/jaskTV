@@ -140,7 +140,7 @@ pub fn wake(s: &mut State) {
 pub fn tell_of_asks(s: &State) {
     if !asleep() { return; }
     let Some(ask) = s.asks.first() else { rune_notify::remove(&["ask"]); return };
-    let note = rune_notify::Notification::new("ask", format!("Is this you signing in on {}?", ask.name)).body("Open zedTV to answer").info("key", s.telling.key());
+    let note = rune_notify::Notification::new("ask", crate::tf!("tray.signInQuestion", "device" => &ask.name)).body(crate::t!("Open zedTV to answer")).info("key", s.telling.key());
     std::thread::spawn(move || rune_notify::post(&note));
 }
 
@@ -265,8 +265,8 @@ pub fn jump_list(titles: Vec<crate::jump::Entry>) {
     use rune::{JumpItem, JumpList};
     if visiting() { return; }
     let titles = titles.into_iter().map(|e| JumpItem::new(e.title, e.link).description(e.detail)).collect();
-    let list = JumpList::new().category("Continue watching", titles);
-    rune::set_jump_list(crate::jump::PAGES.iter().fold(list, |l, (name, link)| l.task(JumpItem::new(*name, *link))));
+    let list = JumpList::new().category(crate::t!("Continue watching"), titles);
+    rune::set_jump_list(crate::jump::pages().into_iter().fold(list, |l, (name, link)| l.task(JumpItem::new(name, link))));
 }
 
 /// The menu: how things stand, then what can be done. The same words come out until something changes.
@@ -279,25 +279,31 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
     if let Some(g) = g {
         let names = |k: &str| g[k].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
         let devices = names("devices");
-        let head = if g["account"] != true { "Not signed in".to_string() } else if g["shared"] != true { "Not shared with your other devices".into() }
-            else if devices.is_empty() { "Ready for your TV and phone".into() } else { format!("Connected: {devices}") };
+        let head = if g["account"] != true { crate::t!("Not signed in").to_string() } else if g["shared"] != true { crate::t!("Not shared with your other devices").to_string() }
+            else if devices.is_empty() { crate::t!("Ready for your TV and phone").to_string() } else { crate::tf!("tray.connected", "devices" => devices) };
         tip = format!("zedTV\n{head}");
         items.push(line(head));
-        for p in g["playing"].as_array().into_iter().flatten() { items.push(line(format!("{} is playing {}", p["on"].as_str().unwrap_or("A device"), p["title"].as_str().unwrap_or("something")))); }
+        for p in g["playing"].as_array().into_iter().flatten() {
+            let on = p["on"].as_str().unwrap_or(crate::t!("A device"));
+            let title = p["title"].as_str().unwrap_or(crate::t!("something"));
+            items.push(line(crate::tf!("tray.playing", "device" => on, "title" => title)));
+        }
         items.push(line(match (g["looking"].as_str(), g["files"].as_i64().unwrap_or(0)) {
             (Some(l), _) if !l.is_empty() => l.to_string(),
-            (_, 0) => "No movies or shows of your own".into(),
-            (_, 1) => "1 file in your library".into(),
-            (_, n) => format!("{n} files in your library"),
+            (_, 0) => crate::t!("No movies or shows of your own").to_string(),
+            (_, n) if n > 0 => crate::tp!("tray.libraryFiles", n as u64),
         }));
-        if let Some(at) = g["fetched"].as_i64() { items.push(line(format!("Playlists updated {}{}", crate::ui::manage::since(at), if g["failed"] == true { ", but not all of them" } else { "" }))); }
+        if let Some(at) = g["fetched"].as_i64() {
+            let when = crate::ui::manage::since(at);
+            items.push(line(if g["failed"] == true { crate::tf!("tray.playlistsUpdatedSome", "when" => when) } else { crate::tf!("tray.playlistsUpdated", "when" => when) }));
+        }
         items.push(TrayItem::Separator);
     }
-    items.extend([TrayItem::action("open", "Open zedTV"), TrayItem::action("library", "Library folders"), TrayItem::action("server", "Server settings"), TrayItem::Separator,
-        TrayItem::action("scan", "Look for new files"), TrayItem::action("refresh-lists", "Update playlists"), TrayItem::Separator,
-        tick("share", "Share with your TV and phone", choices.0), tick("with-windows", "Start with Windows", choices.1),
-        TrayItem::Submenu { label: "Files".into(), enabled: true, items: vec![TrayItem::action("log", "Open the log"), TrayItem::action("folder", "Open zedTV’s folder")] },
-        TrayItem::Separator, TrayItem::action("quit", "Quit")]);
+    items.extend([TrayItem::action("open", crate::t!("Open zedTV")), TrayItem::action("library", crate::t!("Library folders")), TrayItem::action("server", crate::t!("Server settings")), TrayItem::Separator,
+        TrayItem::action("scan", crate::t!("Look for new files")), TrayItem::action("refresh-lists", crate::t!("Update playlists")), TrayItem::Separator,
+        tick("share", crate::t!("Share with your TV and phone"), choices.0), tick("with-windows", crate::t!("Start with Windows"), choices.1),
+        TrayItem::Submenu { label: crate::t!("Files").into(), enabled: true, items: vec![TrayItem::action("log", crate::t!("Open the log")), TrayItem::action("folder", crate::t!("Open zedTV’s folder"))] },
+        TrayItem::Separator, TrayItem::action("quit", crate::t!("Quit"))]);
     (items, tip)
 }
 

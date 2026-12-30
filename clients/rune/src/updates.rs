@@ -96,12 +96,12 @@ mod native {
     /// Fetches it to a file of the app's own, checked against what GitHub says it is.
     pub(super) fn fetch(n: &Newer, mut far: impl FnMut(u8)) -> Result<PathBuf, String> {
         use sha2::Digest;
-        let dir = crate::prefs::Prefs::path().and_then(|p| Some(p.parent()?.join("update"))).ok_or("There’s nowhere to keep it.")?;
+        let dir = crate::prefs::Prefs::path().and_then(|p| Some(p.parent()?.join("update"))).ok_or(crate::t!("There’s nowhere to keep it."))?;
         let _ = std::fs::remove_dir_all(&dir);
-        let bad = |e: std::io::Error| if e.kind() == std::io::ErrorKind::StorageFull { "There isn’t enough room for it.".to_string() } else { format!("It couldn’t be saved: {e}.") };
+        let bad = |e: std::io::Error| if e.kind() == std::io::ErrorKind::StorageFull { crate::t!("There isn’t enough room for it.").to_string() } else { crate::tf!("updates.saveFailed", "error" => e) };
         std::fs::create_dir_all(&dir).map_err(bad)?;
         let path = dir.join(n.url.rsplit('/').next().unwrap_or_default());
-        let lost = "The download stopped. Try again.";
+        let lost = crate::t!("The download stopped. Try again.");
         let mut r = agent(std::time::Duration::from_secs(3600)).get(&n.url).call().map_err(|_| lost)?;
         let (mut from, mut to) = (r.body_mut().as_reader(), std::fs::File::create(&path).map_err(bad)?);
         let (mut sum, mut buf, mut done, mut said) = (sha2::Sha256::new(), vec![0u8; 128 << 10], 0u64, 0u8);
@@ -116,7 +116,7 @@ mod native {
         }
         to.sync_all().map_err(bad)?;
         let sum: String = sum.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if done != n.size || sum != n.sha256 { let _ = std::fs::remove_file(&path); return Err(if done < n.size { lost.into() } else { "It isn’t the file that was released, so it wasn’t used.".into() }); }
+        if done != n.size || sum != n.sha256 { let _ = std::fs::remove_file(&path); return Err(if done < n.size { lost.into() } else { crate::t!("It isn’t the file that was released, so it wasn’t used.").into() }); }
         Ok(path)
     }
 
@@ -128,10 +128,10 @@ mod native {
         let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join(r"System32\tar.exe");
         std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
         let ok = std::process::Command::new(tar).arg("-xf").arg(zip).arg("-C").arg(&out).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success());
-        if !ok { return Err("It couldn’t be unpacked.".into()); }
+        if !ok { return Err(crate::t!("It couldn’t be unpacked.").into()); }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         swap(&out.join("zedTV"), &exe)?;
-        std::process::Command::new(&exe).args(["--after", &std::process::id().to_string()]).spawn().map_err(|e| format!("It’s in place, but zedTV couldn’t start again: {e}."))?;
+        std::process::Command::new(&exe).args(["--after", &std::process::id().to_string()]).spawn().map_err(|e| crate::tf!("updates.startAgainFailed", "error" => e))?;
         Ok(true)
     }
 
@@ -139,15 +139,15 @@ mod native {
     /// so the old ones step aside, and come back if anything fails.
     #[cfg(any(windows, test))]
     pub(super) fn swap(new: &Path, exe: &Path) -> Result<(), String> {
-        let home = exe.parent().ok_or("zedTV’s folder can’t be found.")?;
+        let home = exe.parent().ok_or(crate::t!("zedTV’s folder can’t be found."))?;
         let files: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(new).map_err(|e| e.to_string())?.flatten().map(|f| {
             let name = f.file_name().to_string_lossy().into_owned();
             let to = match name.as_str() { "zedTV.exe" => exe.to_path_buf(), "zedTV.dll" => exe.with_extension("dll"), n => home.join(n) };
             (f.path(), to)
         }).collect();
-        if !["zedTV.exe", "zedTV.dll"].iter().all(|n| new.join(n).is_file()) { return Err("It’s missing a part, so nothing was changed.".into()); }
+        if !["zedTV.exe", "zedTV.dll"].iter().all(|n| new.join(n).is_file()) { return Err(crate::t!("It’s missing a part, so nothing was changed.").into()); }
         let beside = |p: &Path, end: &str| PathBuf::from(format!("{}{end}", p.display()));
-        let cant = |e: std::io::Error| format!("zedTV’s folder can’t be changed: {e}.");
+        let cant = |e: std::io::Error| crate::tf!("updates.folderChangeFailed", "error" => e);
         // All of it is beside the old before anything moves.
         for (from, to) in &files {
             if let Err(e) = std::fs::copy(from, beside(to, ".new")) { for (_, to) in &files { let _ = std::fs::remove_file(beside(to, ".new")); } return Err(cant(e)); }
@@ -171,20 +171,20 @@ mod native {
     #[cfg(target_os = "macos")]
     pub(super) fn place(zip: &Path) -> Result<bool, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let app = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).ok_or("zedTV isn’t running as an app here.")?;
+        let app = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).ok_or(crate::t!("zedTV isn’t running as an app here."))?;
         // macOS runs an app straight from its download in a place of its own, where nothing can be changed.
-        if app.to_string_lossy().contains("/AppTranslocation/") { return Err("Move zedTV to Applications first, and open it from there.".into()); }
-        let home = app.parent().ok_or("zedTV’s folder can’t be found.")?;
+        if app.to_string_lossy().contains("/AppTranslocation/") { return Err(crate::t!("Move zedTV to Applications first, and open it from there.").into()); }
+        let home = app.parent().ok_or(crate::t!("zedTV’s folder can’t be found."))?;
         let (out, old) = (home.join(".zedTV-new"), home.join(".zedTV-old.app"));
         let _ = std::fs::remove_dir_all(&out);
         let ok = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(&out).status().is_ok_and(|s| s.success());
-        if !ok || !out.join("zedTV.app/Contents/MacOS/zedTV").is_file() { let _ = std::fs::remove_dir_all(&out); return Err("zedTV’s folder can’t be changed.".into()); }
+        if !ok || !out.join("zedTV.app/Contents/MacOS/zedTV").is_file() { let _ = std::fs::remove_dir_all(&out); return Err(crate::t!("zedTV’s folder can’t be changed.").into()); }
         let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(app, &old).map_err(|e| format!("zedTV can’t be replaced: {e}."))?;
-        if let Err(e) = std::fs::rename(out.join("zedTV.app"), app) { let _ = std::fs::rename(&old, app); return Err(format!("zedTV can’t be replaced: {e}.")); }
+        std::fs::rename(app, &old).map_err(|e| crate::tf!("updates.replaceFailed", "error" => e))?;
+        if let Err(e) = std::fs::rename(out.join("zedTV.app"), app) { let _ = std::fs::rename(&old, app); return Err(crate::tf!("updates.replaceFailed", "error" => e)); }
         let _ = std::fs::remove_dir_all(&out);
         std::process::Command::new("/bin/sh").args(["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done; exec /usr/bin/open \"$2\"", "sh", &std::process::id().to_string()]).arg(app)
-            .spawn().map_err(|e| format!("It’s in place. Close zedTV and open it again ({e})."))?;
+            .spawn().map_err(|e| crate::tf!("updates.reopenNeeded", "error" => e))?;
         Ok(true)
     }
 
@@ -194,21 +194,21 @@ mod native {
     #[cfg(all(target_os = "linux", feature = "mpv"))]
     pub(super) fn place(new: &Path) -> Result<bool, String> {
         use std::os::unix::fs::PermissionsExt;
-        let app = crate::linux::file().ok_or("zedTV isn’t running from its AppImage here.")?;
-        let home = app.parent().ok_or("zedTV’s folder can’t be found.")?;
-        let cant = |e: std::io::Error| format!("zedTV’s folder can’t be changed: {e}.");
+        let app = crate::linux::file().ok_or(crate::t!("zedTV isn’t running from its AppImage here."))?;
+        let home = app.parent().ok_or(crate::t!("zedTV’s folder can’t be found."))?;
+        let cant = |e: std::io::Error| crate::tf!("updates.folderChangeFailed", "error" => e);
         // Beside it first, as only within one disk does a file take another's place at once. The running one stays open meanwhile.
         let beside = home.join(".zedTV-new.AppImage");
         let r = std::fs::copy(new, &beside).and_then(|_| std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755))).and_then(|_| std::fs::rename(&beside, &app));
         if let Err(e) = r { let _ = std::fs::remove_file(&beside); return Err(cant(e)); }
         std::process::Command::new("/bin/sh").args(["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done; exec \"$2\"", "sh", &std::process::id().to_string()]).arg(&app)
             .env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").current_dir(home)
-            .spawn().map_err(|e| format!("It’s in place. Close zedTV and open it again ({e})."))?;
+            .spawn().map_err(|e| crate::tf!("updates.reopenNeeded", "error" => e))?;
         Ok(true)
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "android", all(target_os = "linux", feature = "mpv"))))]
-    pub(super) fn place(_: &Path) -> Result<bool, String> { Err("There’s none for this system.".into()) }
+    pub(super) fn place(_: &Path) -> Result<bool, String> { Err(crate::t!("There’s none for this system.").into()) }
 
     /// What the last update left: the files that stepped aside.
     pub(super) fn tidy() {

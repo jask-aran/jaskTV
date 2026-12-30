@@ -11,21 +11,22 @@ pub(crate) fn typists_row(s: &State, wide: Option<f32>) -> Option<El> {
     let (tall, size) = if small { (30.0, 11.5) } else { (tv_metrics::KB_TOGGLE_H, tv_metrics::CONTROL_LABEL) };
     // It has the box already: there's nothing to press.
     if let Some(t) = all.iter().find(|t| t.holds) {
-        return Some(row().key("tv-kb-held").h(tall).max_w(wide.unwrap_or(560.0)).gap(9.0).items_center()
+        return Some(row().key("tv-kb-held").min_h(tall).max_w(wide.unwrap_or(560.0)).gap(9.0).items_center()
             .child(el().size(8.0, 8.0).radius(4.0).fill(c(0x7BD88F))).child(icon(t.glyph, size + 3.0).color(Color::WHITE))
-            .child(label(format!("Type on {}", t.name), size, 600.0, Color::WHITE).truncate().shrink()));
+            .child(label(crate::tf!("devices.typeOn", "device" => &t.name), size, 600.0, Color::WHITE).wrap().shrink()));
     }
     if all.is_empty() { return None; }
     let chips = all.iter().take(if small { 3 } else { 4 }).map(|t| {
         let how = pick(s).filter(|p| p.id == t.id).map(|p| p.how);
-        let words = match how { None => t.name.clone(), Some(How::Asked) => format!("Asked {}", t.name), Some(How::NotNow) => format!("{}: not now", t.name), Some(How::Silent) => format!("{} doesn’t answer", t.name) };
+        let words = match how { None => t.name.clone(), Some(How::Asked) => crate::tf!("devices.askedDevice", "name" => &t.name), Some(How::NotNow) => crate::tf!("devices.notNowDevice", "name" => &t.name), Some(How::Silent) => crate::tf!("devices.deviceSilent", "name" => &t.name) };
         let id = t.id.clone();
-        row().key(format!("tv-kb-on-{}", crate::enc(&t.id))).h(tall).max_w(wide.unwrap_or(260.0)).px(if small { 9.0 } else { 14.0 }).gap(if small { 6.0 } else { 9.0 }).radius(if small { 9.0 } else { 12.0 }).items_center()
-            .fill(white(if how == Some(How::Asked) { 0.3 } else { 0.14 })).border(1.0, white(0.18)).hover_fill(white(0.26)).cursor(Cursor::Pointer).label(format!("Type on {}", t.name)).tv()
+        let name = crate::tf!("devices.typeOn", "device" => &t.name);
+        row().key(format!("tv-kb-on-{}", crate::enc(&t.id))).min_h(tall).max_w(wide.unwrap_or(260.0)).px(if small { 9.0 } else { 14.0 }).gap(if small { 6.0 } else { 9.0 }).radius(if small { 9.0 } else { 12.0 }).items_center()
+            .fill(white(if how == Some(How::Asked) { 0.3 } else { 0.14 })).border(1.0, white(0.18)).hover_fill(white(0.26)).cursor(Cursor::Pointer).label(name).tv()
             .on_press(move |s: &mut State| typing::ask(s, &id))
-            .child(icon(t.glyph, size + 3.0).color(Color::WHITE)).child(label(words, size, 600.0, Color::WHITE).truncate().shrink())
+            .child(icon(t.glyph, size + 3.0).color(Color::WHITE)).child(label(words, size, 600.0, Color::WHITE).wrap().shrink())
     });
-    let word = label("Type on", if small { 11.0 } else { tv_metrics::BODY }, 500.0, white(0.6));
+    let word = label(crate::t!("Type on"), if small { 11.0 } else { tv_metrics::BODY }, 500.0, white(0.6));
     Some(match wide {
         Some(w) => col().key("tv-kb-devices").w(w).gap(4.0).child(word).child(row().w_full().gap(5.0).flex_wrap().children(chips)),
         None => row().key("tv-kb-devices").w_full().gap(9.0).items_center().flex_wrap().child(word).children(chips),
@@ -46,36 +47,36 @@ fn input(edit: &rune::TextEdit, key: &'static str, hint: &str, secure: bool, pic
 /// In a remote: the box its device has open. Once it was filled in from here, a key to fill it in again.
 pub(super) fn remote_box(s: &State, p: &Value) -> Option<El> {
     let te = p.get("textEntry").filter(|v| v.is_object())?;
-    let hint = te["label"].as_str().unwrap_or("Text");
+    let hint = te["label"].as_str().unwrap_or(crate::t!("Text"));
     let t = &s.devices.typing;
     if t.filled {
-        return Some(row().key("remote-text-entry").w_full().justify_center().child(remote::chip("Type again", |s, tx| {
+        return Some(row().key("remote-text-entry").w_full().justify_center().child(remote::chip(crate::t!("Type again"), |s, tx| {
             s.devices.typing.filled = false;
             tx.focus_when_shown("remote-text-input", true);
         }).key("remote-text-again")));
     }
     Some(row().key("remote-text-entry").w_full().gap(8.0).items_center()
         .child(field(input(&t.draft, "remote-text-input", hint, te["secure"] == true, |s| &mut s.devices.typing.draft).on_submit(|s: &mut State, _: &mut Tx| typing::send_box(s))))
-        .child(remote::chip("Send", |s, _| typing::send_box(s)).key("remote-text-send")))
+        .child(remote::chip(crate::t!("Send"), |s, _| typing::send_box(s)).key("remote-text-send")))
 }
 
 /// Someone at a TV picked this device. Over whatever is on, which goes on. High up: a phone's keyboard has the lower half.
 pub(crate) fn popup(s: &State, w: f32) -> Option<El> {
     let a = s.devices.typing.asked.as_ref()?;
     let phone = phone_layout();
-    let title = if a.name.is_empty() { "Type for your TV".to_string() } else { format!("Type for {}", a.name) };
+    let title = if a.name.is_empty() { crate::t!("Type for your TV").to_string() } else { crate::tf!("devices.typeFor", "device" => &a.name) };
     let act = |key: &'static str, word: &str, strong: bool, press: fn(&mut State)| {
         el().key(key).h(if phone { crate::ui::TOUCH } else { 38.0 }).grow(1.0).radius(crate::ui::TOUCH / 2.0).center().fill(if strong { Color::WHITE } else { white(0.13) }).hover_fill(if strong { white(0.86) } else { white(0.22) })
-            .cursor(Cursor::Pointer).tv().tv_inner_ring().on_press(move |s: &mut State| press(s)).child(label(word, 14.0, 600.0, if strong { Color::BLACK } else { Color::WHITE }))
+            .cursor(Cursor::Pointer).tv().tv_inner_ring().on_press(move |s: &mut State| press(s)).label(word.to_string()).child(label(word, 14.0, 600.0, if strong { Color::BLACK } else { Color::WHITE }))
     };
     let card = col().key("ask-text").w((w - 32.0).min(400.0)).padding(20.0).gap(14.0).radius(24.0);
     // Over a film glass would blur every frame of it.
     let card = if s.play.is_some() { player_panel(card).fill(c(0x2A2A2C)).instant_entrances() } else { glass_sheet(card, 32.0, 0.6) };
     let card = card
-        .child(col().gap(3.0).child(label(title.clone(), 17.0, 600.0, Color::WHITE).truncate()).child(label(a.label.clone(), 13.0, 400.0, white(0.62)).truncate()))
+        .child(col().gap(3.0).child(label(title.clone(), 17.0, 600.0, Color::WHITE).wrap()).child(label(a.label.clone(), 13.0, 400.0, white(0.62)).wrap()))
         .child(row().w_full().child(field(input(&a.edit, "ask-text-input", &a.label, a.secure, |s| s.devices.asked_edit()).on_submit(|s: &mut State, _: &mut Tx| typing::send_asked(s)))))
         .children(a.note.map(|n| label(n, 13.0, 400.0, white(0.8)).wrap()))
-        .child(row().w_full().gap(10.0).child(act("ask-text-no", "Not now", false, typing::not_now)).child(act("ask-text-send", "Send", true, typing::send_asked)))
+        .child(row().w_full().gap(10.0).child(act("ask-text-no", crate::t!("Not now"), false, typing::not_now)).child(act("ask-text-send", crate::t!("Send"), true, typing::send_asked)))
         .role("dialog").label(title).modal(true, typing::not_now).directional_focus().on_background_press(|_: &mut State| {});
     Some(col().key("ask-text-scrim").instant_entrances().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).items_center().pt(crate::ui::status_bar() + if phone { 24.0 } else { 90.0 }).fill(black(0.35)).child(card))
 }

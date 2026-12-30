@@ -48,6 +48,8 @@ pub(crate) struct Devices {
     // A title-page choice, or None to take the current player's position at send time.
     choice: Option<Choice>,
     note: Option<String>,
+    /// The note is only the list failing to load, so a later answer clears it.
+    read_error: bool,
     pending: bool,
     generation: u64,
     play_attempt: u64,
@@ -175,12 +177,13 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                         // Clear only the sticky fetch error: other notes (Text sent, Connection
                         // lost) describe the LAN command path, which a successful list poll
                         // says nothing about, and must survive it.
-                        if s.devices.note.as_deref() == Some("Couldn’t read devices. Trying again…") {
+                        if s.devices.read_error {
                             s.devices.note = None;
+                            s.devices.read_error = false;
                         }
                     }
                     Err(_) if !s.devices.open => {}
-                    Err(_) => s.devices.note = Some("Couldn’t read devices. Trying again…".into()),
+                    Err(_) => { s.devices.note = Some(crate::t!("Couldn’t read devices. Trying again…").into()); s.devices.read_error = true; }
                 }
             });
         }
@@ -331,6 +334,7 @@ pub fn close(s: &mut State) {
     (d.sure, d.over_button) = (None, false);
     d.pending = false;
     d.note = None;
+    d.read_error = false;
     d.typing.close_box();
     d.copied = false;
     d.generation += 1;
@@ -377,9 +381,14 @@ fn send(s: &State, id: &str, command: Value, done: impl FnOnce(&mut State, &mut 
     });
 }
 
+fn tell(s: &mut State, words: String) {
+    s.devices.read_error = false;
+    s.devices.note = Some(words);
+}
+
 fn lost(s: &mut State) {
     s.devices.pending = false;
-    s.devices.note = Some("Connection lost. Check both devices are on the same Wi-Fi.".into());
+    tell(s, crate::t!("Connection lost. Check both devices are on the same Wi-Fi.").into());
 }
 
 /// Sends the title to a TV receiver, and leaves its controls open: the film is fetched from here for as long as it plays.
@@ -391,6 +400,7 @@ fn cast_to_tv(s: &mut State, id: &str) {
     let generation = s.devices.generation;
     s.devices.pending = true;
     s.devices.note = None;
+    s.devices.read_error = false;
     let item = c.item().map_or_else(|| json!({ "title": c.title, "positionMs": c.at, "durationMs": c.length }), |i| json!(i));
     let command = json!({ "type": "cast", "key": c.key, "cast": item, "sound": c.sound, "words": c.words });
     let (path, id) = (format!("/api/devices/{}/command", crate::enc(id)), id.to_string());
@@ -405,7 +415,7 @@ fn cast_to_tv(s: &mut State, id: &str) {
             s.devices.remote = Some(id);
         } else {
             let why = result.ok().and_then(|v| v["error"].as_str().map(str::to_string));
-            s.devices.note = Some(why.unwrap_or_else(|| "The TV couldn’t be reached. Try again.".into()));
+            tell(s, why.unwrap_or_else(|| crate::t!("The TV couldn’t be reached. Try again.").to_string()));
         }
     });
 }
@@ -458,13 +468,13 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
         if generation != s.devices.generation { return; }
         if !result.as_ref().is_ok_and(|v| v["ready"] == true) {
             show(s, None);
-            s.devices.note = Some("This title isn’t available in your playlists here.".into());
+            tell(s, crate::t!("This title isn’t available in your playlists here.").into());
             return;
         }
         let category = result.ok().and_then(|v| v["category"].as_str().map(str::to_owned));
         if live && !category_allowed(s, category.as_deref()) {
             show(s, None);
-            s.devices.note = Some("This channel is hidden or its category is unavailable.".into());
+            tell(s, crate::t!("This channel is hidden or its category is unavailable.").into());
             return;
         }
         let start = move |s: &mut State, tx: &mut Tx, elapsed: i64| {

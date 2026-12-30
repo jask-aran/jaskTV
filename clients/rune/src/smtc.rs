@@ -61,7 +61,9 @@ static LAST_CREATE: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[cfg(windows)]
 fn span(sec: f64) -> TimeSpan {
-    TimeSpan { Duration: (sec * 10_000_000.0) as i64 }
+    // The OS takes a signed 100 ns count and refuses nonsense: a length from the engine can be infinite or negative.
+    let ticks = if sec.is_finite() { (sec.max(0.0) * 10_000_000.0).min(i64::MAX as f64) as i64 } else { 0 };
+    TimeSpan { Duration: ticks }
 }
 
 /// Diagnostic log (creation failures are otherwise invisible: the app has no console attached).

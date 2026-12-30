@@ -124,7 +124,7 @@ pub(super) fn who_can(rows: &[Value]) -> Vec<Typist> {
         let (p, near) = (&d["presence"], d["near"] == true);
         let asks = p["askable"].is_boolean();
         let can = if asks { p["askable"] == true } else { near && p["textRemote"] == true && p["remote"] == true };
-        let name = d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("Device").to_string();
+        let name = d["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(crate::t!("Device")).to_string();
         can.then(|| Some((near, Typist { id: d["id"].as_str()?.to_string(), name, glyph: view::glyph_of(d), holds: p["holds"] == true, asks })))?
     }).collect();
     all.sort_by_key(|(near, t)| (!t.holds, !near));
@@ -312,7 +312,7 @@ pub(super) fn send_asked(s: &mut State) {
     let (from, ask, command) = (a.from.clone(), a.ask.clone(), text_command(a.edit.text.clone(), Some(&a.field)));
     send(s, &from.clone(), command, move |s, _, sent| {
         let Some(a) = s.devices.typing.asked.as_mut().filter(|a| a.ask == ask) else { return };
-        if !sent { (a.sending, a.note) = (false, Some("The TV couldn’t be reached. Try again.")); return; }
+        if !sent { (a.sending, a.note) = (false, Some(crate::t!("The TV couldn’t be reached. Try again."))); return; }
         s.devices.typing.asked = None;
         done(&from);
     });

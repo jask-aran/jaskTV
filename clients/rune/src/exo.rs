@@ -557,7 +557,7 @@ impl Exo {
                         }
                     }
                 }
-                Err(e) => { matching.store(false, Ordering::Release); *early.lock().unwrap() = Some(format!("ExoPlayer unavailable ({e})")); }
+                Err(e) => { matching.store(false, Ordering::Release); *early.lock().unwrap() = Some(crate::tf!("os.exoUnavailable", "error" => e)); }
             }
             if let Some(w) = waker { w(); }
         }).ok();
@@ -1012,20 +1012,20 @@ impl Backend for Exo {
     fn facts(&self, fps: f64) -> Vec<(&'static str, String)> {
         let s = self.snap();
         if !s.live { return vec![]; }
-        let mut out = vec![("Resolution", format!("{}×{}{}", s.video_w, s.video_h,
+        let mut out = vec![(crate::t!("Resolution"), format!("{}×{}{}", s.video_w, s.video_h,
             if fps > 0.0 { format!(" · {} fps", (fps * 1000.0).round() / 1000.0) } else { String::new() }))];
-        if !s.video_codec.is_empty() { out.push(("Video", pretty_codec(&s.video_codec))); }
-        out.push(("Dynamic range", match s.hdr {
+        if !s.video_codec.is_empty() { out.push((crate::t!("Video"), pretty_codec(&s.video_codec))); }
+        out.push((crate::t!("Dynamic range"), match s.hdr {
             1 => "HDR10 (PQ)".to_string(),
             2 => "HLG".to_string(),
             _ => "SDR".to_string(),
         }));
-        if !s.audio_codec.is_empty() { out.push(("Audio", pretty_codec(&s.audio_codec))); }
+        if !s.audio_codec.is_empty() { out.push((crate::t!("Audio"), pretty_codec(&s.audio_codec))); }
         let bitrate = s.video_bitrate + s.audio_bitrate;
-        if bitrate > 0 { out.push(("Bitrate", format!("{:.1} Mb/s", bitrate as f64 / 1e6))); }
+        if bitrate > 0 { out.push((crate::t!("Bitrate"), format!("{:.1} Mb/s", bitrate as f64 / 1e6))); }
         // Short enough for the phone stats grid's two-line row; no "Drawn at" row (the exo
         // picture is not drawn into Rune at a UI size, unlike mpv's capped AHB buffers).
-        out.push(("Decoder", "ExoPlayer · MediaCodec (zero copy)".to_string()));
+        out.push((crate::t!("Decoder"), "ExoPlayer · MediaCodec (zero copy)".to_string()));
         out
     }
 }

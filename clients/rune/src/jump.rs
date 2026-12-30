@@ -18,6 +18,9 @@ pub(crate) struct Entry {
 
 pub(crate) const PAGES: [(&str, &str); 2] = [("Live TV", "jasktv://open/live"), ("Search", "jasktv://open/search")];
 
+/// The same two pages in the active language, for the taskbar list Windows keeps after the app closes.
+pub(crate) fn pages() -> [(&'static str, &'static str); 2] { [(crate::t!("Live TV"), PAGES[0].1), (crate::t!("Search"), PAGES[1].1)] }
+
 /// The titles watched last. Not those marked NSFW, whoever is at the PC can see this.
 pub(crate) fn titles(watching: &[Watching]) -> Vec<Entry> {
     let mut last: Vec<&Watching> = watching.iter().filter(|w| !w.card.nsfw && !w.card.title.is_empty()).collect();
@@ -81,6 +84,22 @@ mod tests {
         long.card.title = "\"é % \\".repeat(100);
         let e = &titles(&[long])[0];
         assert!(e.link.len() < 1000 && !e.link.contains(['"', ' ', '\\']), "{}", e.link);
+    }
+
+    #[test]
+    fn the_pages_in_the_taskbar_list_follow_the_active_language() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct English;
+        impl Drop for English { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _english = English;
+        crate::i18n::install(crate::i18n::LanguagePref::En);
+        assert_eq!(pages(), [("Live TV", PAGES[0].1), ("Search", PAGES[1].1)]);
+        crate::i18n::install(crate::i18n::LanguagePref::De);
+        let got = pages();
+        assert_eq!(got[0].0, "Live-TV");
+        assert_eq!(got[1].0, "Suche");
+        assert_eq!((got[0].1, got[1].1), (PAGES[0].1, PAGES[1].1), "the links are not translated");
     }
 
     #[test]
