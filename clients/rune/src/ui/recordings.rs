@@ -70,7 +70,7 @@ pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
             .fill(white(0.12)).hover_fill(white(0.22))
             .focusable(true).press_on_return().tv().focus_fill(white(0.18))
             .help(format!("{} · {}", what.label(), pad_text(sport)))
-            .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
+            .on_press({ let what = what.clone(); move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()) })
             .child(icon(&icons::CALENDAR, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE))
             .child(label(what.label(), if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
     };
@@ -154,7 +154,7 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
         let here = s.rec.devices.first().map(|x| x.id.as_str()).unwrap_or("");
         let other = s.rec.devices.iter().find(|x| x.id != here).map(|x| if x.name.is_empty() { x.kind.clone() } else { x.name.clone() }).unwrap_or_else(|| "another device".into());
         let warn = format!("Send {} to {}? It is copied there and stays here too.", d.title, other);
-        acts = acts.child(button("rec-send", "Send to…", move |s, _| s.record_ask(&j, "send", &d.title, warn.clone(), "", None)));
+        acts = acts.child(button("rec-send", "Send to…", { let title = d.title.clone(); move |s, _| s.record_ask(&j, "send", &title, warn.clone(), "", None) }));
         let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
         let warn = format!("Remove {} from {}? The recorded file is deleted and cannot be brought back.", t, s.rec.device_name(&dev));
         acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));

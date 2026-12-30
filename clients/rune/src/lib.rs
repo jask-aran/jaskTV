@@ -8502,9 +8502,10 @@ impl State {
         });
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
         let state = pane_state(&**shared);
+        let playing = state == multiview::PaneState::Playing;
         let pane = multiview::Pane { id: p.id.clone(), item: p.item.clone(), video: SharedBackend::boxed(&shared), state };
         self.mv_lanes.insert(p.id.clone(), Lane { lane, shared });
-        self.mv_book.insert(p.id.clone(), PaneBook { saved_at: self.clock, playing: state == multiview::PaneState::Playing, ..Default::default() });
+        self.mv_book.insert(p.id.clone(), PaneBook { saved_at: self.clock, playing, ..Default::default() });
         if let Some(m) = &mut self.multiview { m.add(pane); }
         if first { self.mv_bound = None; self.sync_mv_volume(); }
         self.bind_chosen();
