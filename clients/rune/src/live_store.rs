@@ -255,7 +255,7 @@ impl Shared {
                     let mut st = lock(&self.state);
                     // The list may go on coming all the while.
                     let since = failing.get_or_insert_with(Instant::now).elapsed();
-                    let refused = matches!(why, Fail::Status(code) if !crate::remote::taken(code));
+                    let refused = matches!(why, Fail::Status(code) if !jasktv_core::codes::taken(code));
                     if let Fail::Status(code) = why { st.refused_with = code; }
                     if since > LOST || !any && refused && since > REFUSED { st.failed = Some(why); }
                     drop(self.wait(st, Duration::from_millis(if cfg!(test) { 70 } else { 700 })));

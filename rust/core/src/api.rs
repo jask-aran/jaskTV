@@ -1541,6 +1541,7 @@ impl Api {
             // The address any other screen here can open, and the screens that did: this computer's, or its home server's.
             ["screens"] => return Some((200, if core.link.in_app() && crate::screen_page().is_none() { crate::tv::of_the_server(core) } else { core.tv.shared() })),
             // Who is using each playlist, over every device of the account (logins.rs).
+            ["faults"] => return Some((200, crate::faults::list(core))),
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
             ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or("")))),

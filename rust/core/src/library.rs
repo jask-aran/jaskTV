@@ -70,7 +70,7 @@ enum End {
 
 /// What a provider answers when its account is in use elsewhere, or it is out of order for a while.
 fn passing(status: u16) -> bool {
-    matches!(status, 401 | 403 | 406 | 408 | 409 | 423 | 429 | 456 | 458 | 500..=599)
+    matches!(status, 401 | 403 | 406 | 408 | 409 | 423 | 500..=599) || jasktv_engine::codes::taken(status)
 }
 
 /// How long `/api/saves` reuses a free-space reading before probing the disk again.

@@ -11,6 +11,7 @@
 //! - [`search`]: what someone types against a name, however it's spelt.
 
 pub mod account;
+pub mod codes;
 pub mod crypto;
 pub mod lan;
 pub mod live;

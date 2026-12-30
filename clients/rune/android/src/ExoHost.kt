@@ -214,6 +214,7 @@ class ExoHost(
                 401, 404, 409, 410 -> C.TIME_UNSET
                 // Its one connection is still taken, often by the one a skip has just closed, which it can take it 20
                 // seconds to notice: ask again soon and often, so the picture is back as soon as it does.
+                // The codes of rust/engine/src/codes.rs (`taken`).
                 429, 456, 458, 460, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
                 403, 405, 500, 502, 504 -> backoffFor(info.errorCount)
                 null -> backoffFor(info.errorCount) // network blips

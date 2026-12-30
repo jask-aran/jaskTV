@@ -92,6 +92,17 @@ pub fn note_device() {
     crate::api::gate::GATE.played();
 }
 
+/// How long after one was in use away from home. The provider refuses another network what it may let this one have while
+/// it still counts a closed read, and whoever is out with the app opens it again.
+const QUIET_AWAY: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+static AWAY_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// [`note_device`] for one on another network, over the account server.
+pub fn note_away() {
+    *AWAY_AT.lock().unwrap() = Some(std::time::Instant::now());
+    note_device();
+}
+
 /// This device's own app came to the front, or left it.
 static IN_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn note_front(front: bool) {
@@ -123,6 +134,7 @@ fn untouched() -> std::time::Duration {
 pub fn idle_rests() -> bool {
     if IN_FRONT.load(std::sync::atomic::Ordering::SeqCst) && untouched() < QUIET { return true; }
     playback_wanted() || DEVICE_AT.lock().unwrap().is_some_and(|at| at.elapsed() < QUIET)
+        || AWAY_AT.lock().unwrap().is_some_and(|at| at.elapsed() < QUIET_AWAY)
 }
 
 /// Bumped when detection improves, so every file is looked at again.

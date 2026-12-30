@@ -475,7 +475,7 @@ pub(crate) fn heard_far(core: &Core, device: &str, p: &Value) {
     let mut state = LOGINS.state.lock().unwrap();
     for r in state.rows.values_mut().flatten().filter(|r| r.device == device && r.open.id == PLAYER) {
         r.far = true;
-        crate::skips::note_device();
+        crate::skips::note_away();
     }
 }
 

@@ -217,6 +217,23 @@ impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, 
 /// The app's settings that need a folder: macOS keeps them in Application Support, where Windows has %APPDATA%. Every
 /// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
 pub fn init() {
+    app_folder();
+    keep_log();
+}
+
+/// An app opened from the Finder has nowhere to write what it says: it goes to jaskTV/jasktv.log beside its settings, that
+/// never gets big, as on Windows (tray.rs). One started in a terminal says it there.
+fn keep_log() {
+    use std::os::fd::IntoRawFd;
+    // SAFETY: a question about a descriptor, and a copy of one just opened over it.
+    if unsafe { libc::isatty(2) } == 1 { return; }
+    let Some(path) = std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("jaskTV").join("jasktv.log")) else { return };
+    let _ = path.parent().map(std::fs::create_dir_all);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 4_000_000) { let _ = std::fs::rename(&path, path.with_extension("old.log")); }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) { unsafe { libc::dup2(f.into_raw_fd(), 2); } }
+}
+
+fn app_folder() {
     if std::env::var_os("APPDATA").is_some() { return; }
     if let Some(home) = std::env::var_os("HOME") {
         let dir = std::path::PathBuf::from(home).join("Library").join("Application Support");

@@ -298,7 +298,7 @@ fn snap_fps(f: f64) -> Option<f32> {
 fn too_slow(live: bool, open: f64, quiet: f64) -> bool { open > 20.0 || live && (open > 15.0 || open > 8.0 && quiet > 4.0) }
 
 /// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
-fn taken(status: i32) -> bool { u16::try_from(status).is_ok_and(crate::remote::taken) }
+fn taken(status: i32) -> bool { u16::try_from(status).is_ok_and(jasktv_core::codes::taken) }
 
 /// The styles of the ASS tracks met lately, by their numbers in Subtitles.kt.
 static SCRIPTS: Mutex<Vec<(i32, Arc<subs::Script>)>> = Mutex::new(Vec::new());

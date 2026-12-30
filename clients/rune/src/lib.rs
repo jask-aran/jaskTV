@@ -9153,7 +9153,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // ExoPlayer cannot play this stream at all (unsupported container/manifest/
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.
                 if v.engine_unsupported() {
-                    eprintln!("jasktv: player cannot play this ({why})");
+                    if !cfg!(test) { jasktv_core::faults::note(&format!("the player can't play this ({why})")); }
                     p.unplayable = true;
                     p.error = Some(format!("Couldn't play this ({why})"));
                     if p.is_live() { p.opened = false; }
@@ -9205,7 +9205,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
-                eprintln!("jasktv: FFmpeg couldn't play this ({why})");
+                if !cfg!(test) { jasktv_core::faults::note(&format!("couldn't play this ({why})")); }
                 p.error = Some(if busy { "The provider is busy: another stream is using your connection. Retrying automatically…".into() }
                     else { format!("Couldn't play this ({why})") });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying

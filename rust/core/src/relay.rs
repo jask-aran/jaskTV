@@ -211,6 +211,9 @@ pub fn outgoing(core: &Core) -> Vec<String> {
             (s.ask, s.ask_later) = (true, None);
         }
         let mut out = std::mem::take(&mut s.stops);
+        for f in crate::faults::outgoing(&name) {
+            out.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &json!({ "from": me, "fault": f }).to_string()) }).to_string());
+        }
         out.extend(s.next(&presence, (&me, &name), &key, crate::link::now_ms()));
         out
     })
@@ -218,6 +221,7 @@ pub fn outgoing(core: &Core) -> Vec<String> {
 
 /// The live connection is there (again): what plays elsewhere is asked for, and what plays here is said.
 pub fn connected() {
+    crate::faults::connected();
     with(|s| {
         (s.ask, s.ask_later, s.said, s.said_at, s.said_text) = (true, Some(Instant::now() + SETTLED), None, None, None);
         (s.said_reach, s.front_at) = (None, None);
@@ -249,6 +253,10 @@ pub fn received(core: &Core, text: &str) {
     // Sealed for its sender's id: one that another device sent doesn't open.
     let open = |k: &str, kind: &str| crypto::open(&key, kind, from, m[k].as_str()?).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(stop) = open("stop", "stop") {
+        if stop["fault"].is_object() {
+            crate::faults::heard(&stop["fault"]);
+            return;
+        }
         // An older app finds no play it names in one of these.
         if core.link.in_app() && with(|s| s.typed_here(&stop, &me, from, crate::link::now_ms())) {
             crate::lanpeer::receive(json!({ "type": "text", "from": from, "field": stop["field"], "text": stop["text"], "submit": stop["submit"] }));
@@ -296,7 +304,7 @@ pub fn received(core: &Core, text: &str) {
         s.far_says(from, Far { play, at, heard: Instant::now(), text: text_entry(p), reach: reach(p), name: clip(p["name"].as_str().unwrap_or(""), 60) })
     });
     if let Some(change) = news {
-        if p["front"] == true { crate::skips::note_device(); }
+        if p["front"] == true { crate::skips::note_away(); }
         if core.link.in_app() { crate::typing::heard(&me, from, p); }
         if change.can_be_asked { crate::lanpeer::receive(json!({ "type": "box" })); }
         if change.box_opened { wake(); }

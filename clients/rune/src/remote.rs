@@ -184,12 +184,8 @@ pub struct Remote {
     asked_to: u64,
 }
 
-/// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
-pub fn taken(status: u16) -> bool { matches!(status, 429 | 503 | 509) || own_code(status) }
-
-/// Codes no standard has, which IPTV providers answer with. What each means is a guess: 460 came once, to a computer away
-/// from home. So they are waited for only as long as a closed stream is usually counted, and then shown.
-fn own_code(status: u16) -> bool { matches!(status, 456 | 458 | 460) }
+use jasktv_core::codes::{own as own_code, taken};
+/// How long a code of a provider's own is waited for.
 const OWN_CODE_FOR: Duration = Duration::from_secs(360);
 
 impl Remote {
@@ -383,6 +379,7 @@ impl Remote {
                 self.note(&format!("busy, {status}"));
                 self.drop_connection();
                 self.waited = true;
+                if self.busy_since.is_none() && !cfg!(test) { jasktv_core::faults::note(&format!("the provider says its stream is in use (HTTP {status}); waiting")); }
                 let since = *self.busy_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > if own_code(status) { self.patience.min(OWN_CODE_FOR) } else { self.patience } { self.busy_since = None; return Err(Fail::Status(status)); }
                 // It lets go within seconds or, of a film, after minutes: no need to ask as often then.
