@@ -380,6 +380,26 @@ struct PaneBook {
     last_saved: Option<(i64, i64)>,
     playing: bool,
 }
+/// What one pane's backend said when a poll began, read once and used for both its state and its recovery.
+#[cfg(engine)]
+struct PaneObs {
+    playing: bool,
+    loading: bool,
+    failed: Option<String>,
+    ended: bool,
+    timed_out: bool,
+    stalled: bool,
+    checkpoint: f64,
+}
+
+#[cfg(engine)]
+fn pane_obs(p: &multiview::Pane) -> PaneObs {
+    let v = &*p.video;
+    PaneObs {
+        playing: v.playing(), loading: v.loading(), failed: v.failed(), ended: v.ended(),
+        timed_out: v.open_timed_out(), stalled: v.stalled(), checkpoint: v.checkpoint(),
+    }
+}
 /// Test hooks: claims answered without the network, mock pane backends, and where sessions ended or positions went.
 #[cfg(all(engine, test))]
 thread_local! {
@@ -8895,19 +8915,26 @@ impl State {
         self.sync_mv_volume();
         let mut changed = false;
         let mut failed: Vec<String> = Vec::new();
+        let mut obs: Vec<Option<PaneObs>> = Vec::new();
         if let Some(m) = &mut self.multiview {
+            obs.reserve(m.panes.len());
             for p in m.panes.iter_mut() {
-                let next = if p.video.engine_unsupported() {
-                    multiview::PaneState::Unsupported
-                } else if let Some(why) = p.video.failed() {
-                    multiview::PaneState::Failed(why)
-                } else if p.video.ended() {
-                    p.state.clone()
-                } else if p.video.playing() || !p.video.loading() {
-                    multiview::PaneState::Playing
-                } else {
-                    multiview::PaneState::Opening
+                let o = if p.video.engine_unsupported() { None } else { Some(pane_obs(&*p)) };
+                let next = match &o {
+                    None => multiview::PaneState::Unsupported,
+                    Some(o) => {
+                        if let Some(why) = &o.failed {
+                            multiview::PaneState::Failed(why.clone())
+                        } else if o.ended {
+                            p.state.clone()
+                        } else if o.playing || !o.loading {
+                            multiview::PaneState::Playing
+                        } else {
+                            multiview::PaneState::Opening
+                        }
+                    }
                 };
+                obs.push(o);
                 if p.state != next { p.state = next; changed = true; }
                 if p.state == multiview::PaneState::Unsupported { failed.push(p.id.clone()); }
             }
@@ -8919,6 +8946,7 @@ impl State {
                 if let Some(i) = at {
                     self.mv_lanes.remove(id);
                     self.mv_book.remove(id);
+                    if i < obs.len() { obs.remove(i); }
                     let last = self.multiview.as_mut().map(|m| m.close(i)).unwrap_or(false);
                     if last { self.stop(tx); return true; }
                 }
@@ -8932,96 +8960,119 @@ impl State {
             changed = true;
         }
         let others = self.live.more_to_try();
-        let ids: Vec<String> = self.multiview.as_ref().map(|m| m.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
-        for id in ids {
-            let Some(p) = self.multiview.as_ref().and_then(|m| m.panes.iter().find(|p| p.id == id)) else { continue };
-            let key = p.item.media_key.clone();
-            let live = key.starts_with("live|");
-            let state = p.state.clone();
-            if state == multiview::PaneState::Unsupported { continue; }
-            let (playing, loading, failed, ended, timed_out, stalled) = {
-                let v = &*p.video;
-                (v.playing(), v.loading(), v.failed(), v.ended(), v.open_timed_out(), v.stalled())
-            };
-            let checkpoint = p.video.checkpoint();
-            let mut book = self.mv_book.remove(&id).unwrap_or_default();
-            if book.recovery_tries > 0 && playing && !loading && now - book.recovered_at > 60.0 { book.recovery_tries = 0; }
-            if book.retry_at > 0.0 {
-                if now >= book.retry_at {
-                    book.retry_at = 0.0;
-                    book.busy_tries = 0;
-                    book.recovery_tries = 0;
-                    book.gave_up = false;
-                    let at = if live { 0.0 } else { checkpoint };
-                    if self.reopen_pane(&id, at, std::time::Duration::ZERO, false) { changed = true; }
+        let panes = self.multiview.as_ref().map_or(0, |m| m.panes.len());
+        if obs.len() < panes {
+            if let Some(m) = &self.multiview {
+                for p in m.panes.iter().skip(obs.len()) {
+                    obs.push(if p.video.engine_unsupported() { None } else { Some(pane_obs(&*p)) });
                 }
-                self.mv_book.insert(id, book);
-                continue;
             }
-            if playing { book.has_played = true; }
-            let stuck = if state == multiview::PaneState::Playing && stalled {
-                let at = *book.stuck_at.get_or_insert(now);
-                let limit = if book.has_played { STUCK } else { NEVER_BEGAN };
-                if now - at > limit {
-                    let why = if book.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string();
-                    book.stuck_at = None;
-                    book.has_played = false;
-                    Some(why)
-                } else { None }
-            } else { book.stuck_at = None; None };
-            let why = failed
-                .or_else(|| (timed_out && now - book.refused_at > 20.0).then(|| "5XX: open timed out".to_string()))
-                .or(stuck);
-            if let Some(why) = why {
-                if book.gave_up {
-                    self.mv_book.insert(id, book);
-                    continue;
+        }
+        enum Step { Done, Retry, Why(String), Ended }
+        for i in 0..panes {
+            let (live, opening_state, playing_state, o) = {
+                let Some(p) = self.multiview.as_ref().and_then(|m| m.panes.get(i)) else { continue };
+                if matches!(&p.state, multiview::PaneState::Unsupported) { continue; }
+                let Some(Some(o)) = obs.get(i) else { continue };
+                (p.item.media_key.starts_with("live|"),
+                    matches!(&p.state, multiview::PaneState::Opening),
+                    matches!(&p.state, multiview::PaneState::Playing), o)
+            };
+            let mut step = Step::Done;
+            {
+                let Some(p) = self.multiview.as_ref().and_then(|m| m.panes.get(i)) else { continue };
+                if !self.mv_book.contains_key(p.id.as_str()) {
+                    let id = p.id.clone();
+                    self.mv_book.insert(id, PaneBook::default());
                 }
-                if too_busy(&why) {
-                    let limit = if why.contains("timed out") { 5 } else { 10 };
-                    if book.busy_tries < limit {
-                        book.busy_tries += 1;
-                        if !live { self.save_pane_position(&id, false, true, now); }
-                        let at = if live { 0.0 } else { checkpoint };
-                        if self.reopen_pane(&id, at, std::time::Duration::from_secs(2), false) { changed = true; }
-                    } else {
+                let book = self.mv_book.get_mut(p.id.as_str()).expect("the pane's book");
+                if book.recovery_tries > 0 && o.playing && !o.loading && now - book.recovered_at > 60.0 { book.recovery_tries = 0; }
+                if book.retry_at > 0.0 {
+                    if now >= book.retry_at {
+                        book.retry_at = 0.0;
                         book.busy_tries = 0;
-                        book.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 };
-                        let msg = "The provider is busy: another stream is using your connection. Retrying automatically…".to_string();
-                        self.mark_pane_failed(&id, &why, msg, &mut changed);
+                        book.recovery_tries = 0;
+                        book.gave_up = false;
+                        step = Step::Retry;
+                    }
+                } else {
+                    if o.playing { book.has_played = true; }
+                    let stuck = if playing_state && o.stalled {
+                        let at = *book.stuck_at.get_or_insert(now);
+                        let limit = if book.has_played { STUCK } else { NEVER_BEGAN };
+                        if now - at > limit {
+                            let why = if book.has_played { "it stopped coming" } else { NEVER_PLAYED }.to_string();
+                            book.stuck_at = None;
+                            book.has_played = false;
+                            Some(why)
+                        } else { None }
+                    } else { book.stuck_at = None; None };
+                    let why = o.failed.clone()
+                        .or_else(|| (o.timed_out && now - book.refused_at > 20.0).then(|| "5XX: open timed out".to_string()))
+                        .or(stuck);
+                    if let Some(why) = why {
+                        if !book.gave_up { step = Step::Why(why); }
+                    } else if o.ended {
+                        step = Step::Ended;
+                    }
+                }
+            }
+            match step {
+                Step::Done => {}
+                Step::Retry => {
+                    let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
+                    let book = self.mv_book.remove(&id).unwrap_or_default();
+                    let at = if live { 0.0 } else { o.checkpoint };
+                    if self.reopen_pane(&id, at, std::time::Duration::ZERO, false) { changed = true; }
+                    self.mv_book.insert(id, book);
+                }
+                Step::Why(why) => {
+                    let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
+                    let mut book = self.mv_book.remove(&id).unwrap_or_default();
+                    if too_busy(&why) {
+                        let limit = if why.contains("timed out") { 5 } else { 10 };
+                        if book.busy_tries < limit {
+                            book.busy_tries += 1;
+                            if !live { self.save_pane_position(&id, false, true, now); }
+                            let at = if live { 0.0 } else { o.checkpoint };
+                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(2), false) { changed = true; }
+                        } else {
+                            book.busy_tries = 0;
+                            book.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 };
+                            let msg = "The provider is busy: another stream is using your connection. Retrying automatically…".to_string();
+                            self.mark_pane_failed(&id, &why, msg, &mut changed);
+                        }
+                    } else {
+                        let most = if live && !others { 4 } else { 2 };
+                        if (!opening_state || book.recovery_tries > 0) && book.recovery_tries < most {
+                            book.recovery_tries += 1;
+                            book.recovered_at = now;
+                            if !live { self.save_pane_position(&id, false, true, now); }
+                            let at = if live { 0.0 } else { o.checkpoint };
+                            if self.reopen_pane(&id, at, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
+                        } else {
+                            book.gave_up = true;
+                            let msg = format!("Couldn't play this ({why})");
+                            self.mark_pane_failed(&id, &why, msg, &mut changed);
+                        }
                     }
                     self.mv_book.insert(id, book);
-                    continue;
                 }
-                let most = if live && !others { 4 } else { 2 };
-                if (state != multiview::PaneState::Opening || book.recovery_tries > 0) && book.recovery_tries < most {
-                    book.recovery_tries += 1;
-                    book.recovered_at = now;
-                    if !live { self.save_pane_position(&id, false, true, now); }
-                    let at = if live { 0.0 } else { checkpoint };
-                    if self.reopen_pane(&id, at, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
-                } else {
-                    book.gave_up = true;
-                    let msg = format!("Couldn't play this ({why})");
-                    self.mark_pane_failed(&id, &why, msg, &mut changed);
+                Step::Ended => {
+                    let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
+                    let mut book = self.mv_book.remove(&id).unwrap_or_default();
+                    if live && book.recovery_tries < 4 && !book.gave_up {
+                        book.recovery_tries += 1;
+                        book.recovered_at = now;
+                        if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
+                    } else {
+                        book.gave_up = true;
+                        let msg = if live { BROADCAST_ENDED } else { "This stream ended." };
+                        self.mark_pane_failed(&id, msg, msg.to_string(), &mut changed);
+                    }
+                    self.mv_book.insert(id, book);
                 }
-                self.mv_book.insert(id, book);
-                continue;
             }
-            if ended {
-                if live && book.recovery_tries < 4 && !book.gave_up {
-                    book.recovery_tries += 1;
-                    book.recovered_at = now;
-                    if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; }
-                } else {
-                    book.gave_up = true;
-                    let msg = if live { BROADCAST_ENDED } else { "This stream ended." };
-                    self.mark_pane_failed(&id, msg, msg.to_string(), &mut changed);
-                }
-                self.mv_book.insert(id, book);
-                continue;
-            }
-            self.mv_book.insert(id, book);
         }
         self.save_polled_panes(now);
         let (opening, playing) = self.multiview.as_ref().map_or((false, false), |m| {
@@ -14779,7 +14830,7 @@ mod tests {
         use crate::multiview::{Accepted, Claimed, Multiview, Proposed, Rejected};
         use rune::{NativeSurface, Tx};
         use std::sync::{Arc, Mutex};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         #[derive(Clone)]
         struct Probe {
@@ -14792,13 +14843,14 @@ mod tests {
             playing: Arc<AtomicBool>,
             at: Arc<Mutex<f64>>,
             dur: Arc<Mutex<f64>>,
+            reads: Arc<AtomicUsize>,
         }
 
         impl Probe {
             fn new() -> Self {
                 Self { surface: NativeSurface::new(), log: Arc::new(Mutex::new(Vec::new())), failed: Arc::new(Mutex::new(None)),
                     unsupported: Arc::new(AtomicBool::new(false)), ended: Arc::new(AtomicBool::new(false)), loading: Arc::new(AtomicBool::new(false)),
-                    playing: Arc::new(AtomicBool::new(false)), at: Arc::new(Mutex::new(0.0)), dur: Arc::new(Mutex::new(0.0)) }
+                    playing: Arc::new(AtomicBool::new(false)), at: Arc::new(Mutex::new(0.0)), dur: Arc::new(Mutex::new(0.0)), reads: Arc::new(AtomicUsize::new(0)) }
             }
             fn events(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
             fn clear_log(&self) { self.log.lock().unwrap().clear(); }
@@ -14807,17 +14859,22 @@ mod tests {
             fn set_unsupported(&self) { self.unsupported.store(true, Ordering::Relaxed); }
             fn set_failed(&self, why: &str) { *self.failed.lock().unwrap() = Some(why.to_string()); }
             fn set_ended(&self) { self.ended.store(true, Ordering::Relaxed); }
+            fn reads(&self) -> usize { self.reads.load(Ordering::Relaxed) }
+            fn reset_reads(&self) { self.reads.store(0, Ordering::Relaxed); }
         }
 
         impl Backend for Probe {
             fn surface(&self) -> &NativeSurface { &self.surface }
-            fn engine_unsupported(&self) -> bool { self.unsupported.load(Ordering::Relaxed) }
-            fn failed(&self) -> Option<String> { self.failed.lock().unwrap().clone() }
-            fn loading(&self) -> bool { self.loading.load(Ordering::Relaxed) }
-            fn ended(&self) -> bool { self.ended.load(Ordering::Relaxed) }
-            fn playing(&self) -> bool { self.playing.load(Ordering::Relaxed) }
-            fn time(&self) -> f64 { *self.at.lock().unwrap() }
-            fn duration(&self) -> f64 { *self.dur.lock().unwrap() }
+            fn engine_unsupported(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); self.unsupported.load(Ordering::Relaxed) }
+            fn failed(&self) -> Option<String> { self.reads.fetch_add(1, Ordering::Relaxed); self.failed.lock().unwrap().clone() }
+            fn loading(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); self.loading.load(Ordering::Relaxed) }
+            fn ended(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); self.ended.load(Ordering::Relaxed) }
+            fn playing(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); self.playing.load(Ordering::Relaxed) }
+            fn open_timed_out(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); false }
+            fn stalled(&self) -> bool { self.reads.fetch_add(1, Ordering::Relaxed); false }
+            fn time(&self) -> f64 { self.reads.fetch_add(1, Ordering::Relaxed); *self.at.lock().unwrap() }
+            fn checkpoint(&self) -> f64 { self.reads.fetch_add(1, Ordering::Relaxed); *self.at.lock().unwrap() }
+            fn duration(&self) -> f64 { self.reads.fetch_add(1, Ordering::Relaxed); *self.dur.lock().unwrap() }
             fn speed(&self) -> f64 { 1.0 }
             fn set_playing(&self, play: bool) { self.playing.store(play, Ordering::Relaxed); self.log.lock().unwrap().push(format!("playing:{play}")); }
             fn seek(&self, to: f64) { *self.at.lock().unwrap() = to; self.log.lock().unwrap().push(format!("seek:{to}")); }
@@ -15231,6 +15288,22 @@ mod tests {
             let bodies: Vec<serde_json::Value> = positions.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
             let body = bodies.iter().find(|b| b["key"] == "movie|u|a").expect("the non-chosen pane saved its place");
             assert_eq!((body["p"].as_i64(), body["d"].as_i64()), (Some(15000), Some(120000)));
+        }
+
+        #[test]
+        fn one_poll_reads_each_panes_backend_once_not_twice() {
+            let (mut s, probes) = fresh_mv(false, &["movie|u|a", "movie|u|b"]);
+            let mut tx = Tx::default();
+            for p in &probes { p.set_time(10.0); p.set_duration(120.0); }
+            s.alongside_choose(1, &mut tx);
+            s.poll_multiview(1.0, &mut tx);
+            crate::test_take_positions();
+            for p in &probes { p.reset_reads(); }
+            let polls = 10;
+            for _ in 0..polls { s.poll_multiview(1.0, &mut tx); }
+            let reads: usize = probes.iter().map(|p| p.reads()).sum();
+            // A quiet poll reads each pane once and checks what plays at the end; reading twice per poll takes about 26.
+            assert!(reads <= polls * 24, "ten quiet polls of two panes read their backends {reads} times");
         }
     }
 }
