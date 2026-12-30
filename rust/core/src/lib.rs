@@ -25,6 +25,7 @@ pub use images::Priority;
 mod jobs;
 mod library;
 mod media;
+mod multiview;
 mod update;
 pub use handoff::CastItem;
 mod lanpeer;
