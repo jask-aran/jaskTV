@@ -2100,6 +2100,7 @@ impl Link {
         synced.playlists.clear();
         synced.settings.clear();
         synced.positions.clear();
+        let had_rec = synced.shared.keys().any(|(c, _)| c == "rec");
         synced.shared.clear();
         synced.stamps.clear();
         synced.seq = 0;
@@ -2126,6 +2127,7 @@ impl Link {
         synced.pending = pending;
         drop(synced);
         self.save_synced();
+        if had_rec { crate::recordings::run::wake(); }
         crate::notices::look();
     }
 
@@ -2211,6 +2213,7 @@ impl Link {
     pub fn keep(self: &Arc<Self>, coll: &str, key: &str, value: Option<serde_json::Value>) {
         self.hold(&mut self.synced.lock().unwrap(), coll, key, value);
         self.save_synced();
+        if coll == "rec" { crate::recordings::run::wake(); }
         crate::notices::look();
         if !self.has_account() { return; }
         let me = self.clone();
@@ -3036,6 +3039,7 @@ impl Link {
                     synced.shared.remove(&at);
                 }
             }
+            crate::recordings::run::wake();
             return;
         }
         if r.coll == "wp" {
@@ -3179,6 +3183,7 @@ impl Link {
     /// Takes in records read from the account (a catch-up, or a push over the live connection).
     fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
         if got.iter().any(|r| matches!(r.coll.as_str(), "rm" | "pr" | "fv" | "cw")) { crate::notices::look(); }
+        let rec = got.iter().any(|r| r.coll == "rec");
         for r in got {
             if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "srcpref" | "sk" | "xp") {
                 Self::apply_client_record(synced, r);
@@ -3220,6 +3225,7 @@ impl Link {
                 continue;
             }
         }
+        if rec { crate::recordings::run::wake(); }
         self.keep_newer(synced);
     }
 }

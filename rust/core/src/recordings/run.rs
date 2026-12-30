@@ -1562,6 +1562,12 @@ fn tidy_parts(parts: &mut Vec<Part>) {
 #[cfg(test)]
 thread_local! { static RECORD_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+#[cfg(test)]
+static ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static EVENT_TEST: Mutex<()> = Mutex::new(());
+
 /// Copies the account's recording records only when they differ from `last`; a wake where they are unchanged copies none.
 fn refresh_records(link: &crate::link::Link, last: &mut Option<Vec<(String, Value)>>) -> bool {
     link.synced(|s| {
@@ -1632,6 +1638,13 @@ pub(crate) fn feed(input: Input) {
     }
     queue.push(input);
     cv.notify_all();
+}
+
+/// Wakes the runner when the recording records changed: a local write, account sync or a sign-out.
+pub(crate) fn wake() {
+    if RUNNING.load(Ordering::SeqCst) {
+        feed(Input::Wake);
+    }
 }
 
 fn drain_events() -> Vec<Input> {
@@ -1847,6 +1860,8 @@ fn run_loop(core: Arc<crate::Core>) {
     let mut last_recs: Option<Vec<(String, Value)>> = None;
     let mut last_use = i64::MIN / 2;
     loop {
+        #[cfg(test)]
+        ROUNDS.fetch_add(1, Ordering::Relaxed);
         let now = crate::link::now_ms();
         let mut inputs = drain_events();
         machine.record_inputs(&mut inputs, &mut last_recs);
@@ -1870,12 +1885,8 @@ fn run_loop(core: Arc<crate::Core>) {
         if machine.captures.is_empty() && !machine.coord.has_work() {
             break;
         }
-        let next = machine.coord.next_wake(now);
-        // Never park forever while work exists: timed work wakes at its point, untimed work rechecks.
-        let wait = Some(match next {
-            Some(t) => Duration::from_millis(t.saturating_sub(now).clamp(1, 60_000) as u64),
-            None => Duration::from_secs(1),
-        });
+        // Timed work wakes at its point; with nothing timed the runner rests until an input or a changed record wakes it.
+        let wait = machine.coord.next_wake(now).map(|t| Duration::from_millis(t.saturating_sub(now).clamp(1, 60_000) as u64));
         wait_events(wait);
     }
 }
@@ -2552,6 +2563,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_progress_reports_leaves_only_the_latest_for_each_job_and_epoch_in_the_queue() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let _ = drain_events();
         feed(Input::Progress { job: "burst-a".into(), epoch: 3, bytes: 1 });
         feed(Input::Wake);
@@ -2806,6 +2818,68 @@ mod tests {
         let mut c2 = ready("main", vec![job("j2", T0, "src", "one")], T0 - HOUR);
         let missed = c2.step(T0 + HOUR + 30 * MIN, &[]);
         assert!(missed.iter().any(|a| matches!(a, Act::Unmark { job } if job == "j2")));
+    }
+
+    #[test]
+    fn a_rule_with_nothing_timed_rests_until_its_records_change() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-rest-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = "https://account.example.invalid";
+        let saved = json!({
+            "access_secret": "test-secret",
+            "server": account,
+            "token": "jt1.test.token",
+            "device_id": "device-1",
+            "email": "tv@example.invalid",
+            "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "record_rev": 0,
+            "tag": "tagtag12"
+        });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let synced = json!({ "profiles": true, "reminders": true, "shared": [["rec", "rule|r1", serde_json::to_value(&r).unwrap()]] });
+        std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), account, 7000, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache/guides"));
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        let core = Arc::new(crate::Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images,
+            meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
+            library: Some(Arc::new(crate::library::Library::new(dir.join("library")))),
+            media: Some(Arc::new(crate::media::Media::new(&dir.join("media")))),
+            api: crate::api::Api::new(dir.join("cache/api")),
+        });
+        ROUNDS.store(0, Ordering::Relaxed);
+        assert!(start(&core), "a rule starts the runner");
+        let at = std::time::Instant::now();
+        while ROUNDS.load(Ordering::Relaxed) == 0 && at.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ROUNDS.load(Ordering::Relaxed), 1, "the runner did not start");
+        std::thread::sleep(Duration::from_millis(2500));
+        let rested = ROUNDS.load(Ordering::Relaxed);
+        assert_eq!(rested, 1, "with a series rule and no airings the runner woke {rested} times in 2.5 s");
+        core.link.keep("rec", "rule|r1", None);
+        let at = std::time::Instant::now();
+        while RUNNING.load(Ordering::SeqCst) && at.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!RUNNING.load(Ordering::SeqCst), "a changed recording record must wake the resting runner so it ends");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
