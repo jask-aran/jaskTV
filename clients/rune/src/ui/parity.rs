@@ -344,6 +344,7 @@ fn every_desktop_can_stop_sharing() {
     assert_eq!(settings::share_state(true, Some(false), computer), (false, "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(), true));
     assert_eq!(settings::share_state(false, Some(true), computer), (true, "On in this launch: JASKTV_SHARE is set".to_string(), false));
     assert_eq!(settings::share_state(true, None, computer), (true, format!("They play {computer}’s movies and shows, and use it as their server"), false));
+    assert_eq!(settings::share_state(false, None, computer), (false, format!("They can’t play {computer}’s movies and shows, or use it as their server"), false));
 }
 
 /// The website's phone and TV settings don't show controls whose Android-only implementations are absent there.

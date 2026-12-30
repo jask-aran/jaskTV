@@ -623,7 +623,8 @@ pub(crate) fn share_state(chosen: bool, forced: Option<bool>, computer: &str) ->
     let sub = match forced {
         Some(true) => "On in this launch: JASKTV_SHARE is set".to_string(),
         Some(false) => "Off in this launch: another JASKTV_ variable starts a scratch copy".to_string(),
-        None => format!("They play {computer}’s movies and shows, and use it as their server"),
+        None if chosen => format!("They play {computer}’s movies and shows, and use it as their server"),
+        None => format!("They can’t play {computer}’s movies and shows, or use it as their server"),
     };
     (on, sub, forced == Some(false))
 }
@@ -804,7 +805,7 @@ mod tests {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     #[test]
     fn the_sharing_row_renders_the_effective_choice_and_forces() {
-        for (chosen, forced) in [(true, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
+        for (chosen, forced) in [(true, None), (false, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
             FORCED_IN_ROW.with(|f| f.set(Some(forced)));
             let app = rune::App::new(rune::AppSpec::without_init("t", (520.0, 420.0), crate::ui::view));
             let prefs = crate::prefs::Prefs { welcomed: true, share: chosen, ..Default::default() };
