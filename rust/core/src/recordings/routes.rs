@@ -748,6 +748,7 @@ fn serve_closed(request: tiny_http::Request, path: &Path) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Growth {
     Whole,
     Bytes { start: u64, count: u64 },
@@ -770,7 +771,7 @@ fn growth(asked: Option<&str>, current: u64) -> Growth {
     };
     let (start, end) = match (first, number(first), last, number(last)) {
         ("", _, _, Some(0)) => return Growth::Outside,
-        ("", _, _, Some(n)) if current == 0 => return Growth::Outside,
+        ("", _, _, Some(_)) if current == 0 => return Growth::Outside,
         ("", _, _, Some(n)) => (current.saturating_sub(n), current - 1),
         (_, Some(a), "", _) => (a, u64::MAX),
         (_, Some(a), _, Some(b)) if b >= a => (a, b),
