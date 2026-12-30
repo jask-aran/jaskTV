@@ -279,6 +279,19 @@ impl State {
         rows
     }
 
+    /// What is kept of `device`'s rows: login, name, live and whether paused, sorted. Unchanged means no logins loop
+    /// needs waking.
+    fn kept_shape(&self, device: &str) -> Vec<(String, String, bool, bool)> {
+        let mut rows: Vec<_> = self
+            .rows
+            .iter()
+            .flat_map(|(login, rows)| rows.iter().filter(move |r| r.device == device)
+                .map(move |r| (login.clone(), r.name.clone(), r.open.live, r.paused.is_some())))
+            .collect();
+        rows.sort();
+        rows
+    }
+
     fn sweep(&mut self, now: Instant) {
         for (login, rows) in self.rows.iter_mut() {
             let mut gone = Vec::new();
@@ -601,8 +614,18 @@ pub struct Logins {
 static STARTED: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 static LOGINS: std::sync::LazyLock<Logins> = std::sync::LazyLock::new(Logins::default);
 
+#[cfg(test)]
+thread_local! {
+    static NEWS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn news_count() -> usize { NEWS_CALLS.with(|c| c.get()) }
+
 /// Something here was opened, closed, or paused: the server is told without waiting for the next turn. Never waits.
 pub(crate) fn news() {
+    #[cfg(test)]
+    NEWS_CALLS.with(|c| c.set(c.get() + 1));
     *LOGINS.news.lock().unwrap() += 1;
     LOGINS.changed.notify_all();
 }
@@ -767,13 +790,14 @@ fn track_keys(playing: &mut HashMap<String, PlayingRow>, now: &[LocalRow], at: I
 fn heard(core: &Core, device: &str, p: &Value) {
     let open: Vec<(String, Open)> = with_login(players(p), |pl| core.api.login_of_playlist(core, pl)).into_iter().map(|(l, o)| (l, tidy(o))).collect();
     let name = clip(p["name"].as_str().unwrap_or("Device"), 60);
-    let changed = {
+    let (changed, kept) = {
         let mut state = LOGINS.state.lock().unwrap();
         let was = state.shown(device);
+        let shape = state.kept_shape(device);
         state.set(device, &name, open, app_row, Instant::now());
-        was != state.shown(device)
+        (was != state.shown(device), shape != state.kept_shape(device))
     };
-    news();
+    if kept { news(); }
     if changed { say_who_watches(); }
     give_way();
 }
@@ -2307,6 +2331,44 @@ mod tests {
         let past = json!({ "title": "Catch-up", "playing": true, "mediaKey": "past|p1|5|1700000000|60" });
         assert_eq!(players(&past).len(), 1);
         assert_eq!(reads(), 1, "a plain mediaKey needs one item read, not three");
+    }
+
+    /// A position tick from another device keeps its rows alive without waking the logins threads every second.
+    #[test]
+    fn a_remote_position_tick_does_not_wake_logins_work() {
+        let _one = PLAYLIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-heard-wake-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = bare_core(&dir);
+        let uid = format!("heard{tag}");
+        core.link.put_record("pl", &uid, json!({ "kind": "M3U", "url": format!("http://p-heard-{tag}.invalid"), "username": "u", "name": "P", "enabled": true })).unwrap();
+        let login = core.api.login_of_playlist(&core, &uid).unwrap();
+        let device = format!("dev-heard-{tag}");
+        let p = json!({ "name": "TV", "title": "Dune", "kind": "movie", "playing": true,
+            "item": { "kind": "movie", "playlist": uid.as_str(), "id": "1", "title": "Dune", "positionMs": 1, "durationMs": 2 },
+            "positionMs": 1, "durationMs": 2, "at": 1 });
+        heard(&core, &device, &p);
+        let base = news_count();
+        let mut tick = p.clone();
+        tick["positionMs"] = json!(5000);
+        tick["item"]["positionMs"] = json!(5000);
+        tick["at"] = json!(5);
+        heard(&core, &device, &tick);
+        assert_eq!(news_count(), base, "a remote position tick woke the logins loops");
+        let mut paused = p.clone();
+        paused["playing"] = json!(false);
+        heard(&core, &device, &paused);
+        assert_eq!(news_count(), base + 1, "a remote pause wakes them");
+        heard(&core, &device, &json!({ "name": "TV" }));
+        assert_eq!(news_count(), base + 2, "closing the remote player wakes them");
+        GATE.took_over(&login, &device, "");
+        let mut state = LOGINS.state.lock().unwrap();
+        state.rows.remove(&login);
+        state.ended.remove(&login);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn presence(panes: Value) -> Value {
