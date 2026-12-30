@@ -410,6 +410,7 @@ thread_local! {
     static TEST_POSITIONS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     static TEST_LOGIN_STOP: std::cell::RefCell<Option<Result<serde_json::Value, String>>> = std::cell::RefCell::new(None);
     static TEST_STOPPED: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    static TEST_FAULTS: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
 }
 
 #[cfg(all(engine, test))]
@@ -428,6 +429,8 @@ fn test_clear_claim() { TEST_CLAIM.with(|c| *c.borrow_mut() = None); }
 fn test_login_stop_reply(reply: Result<serde_json::Value, String>) { TEST_LOGIN_STOP.with(|c| *c.borrow_mut() = Some(reply)); }
 #[cfg(all(engine, test))]
 fn test_take_stopped() -> Vec<String> { TEST_STOPPED.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+#[cfg(all(engine, test))]
+fn test_take_faults() -> Vec<String> { TEST_FAULTS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
 
 /// The state a pane is in from what its engine says now.
 #[cfg(engine)]
@@ -8523,7 +8526,9 @@ const STOPPED_COMING: &str = "it stopped coming";
 /// A failure reason as people read it: our own markers are translated, engine text stays as it came.
 #[cfg(any(engine, test))]
 fn why_words(why: &str) -> String {
-    if why == NEVER_PLAYED {
+    if why == BROADCAST_ENDED {
+        crate::t!("The live broadcast ended.").to_owned()
+    } else if why == NEVER_PLAYED {
         crate::t!("it never began").to_owned()
     } else if why == STOPPED_COMING {
         crate::t!("it stopped coming").to_owned()
@@ -8535,6 +8540,15 @@ fn why_words(why: &str) -> String {
 /// The player's "couldn't play this" line with its reason in the active language.
 #[cfg(any(engine, test))]
 fn cannot_play(why: &str) -> String { crate::tf!("app.couldntPlay", "why" => why_words(why)) }
+
+/// Sends a playback fault to core's shared fault list in fixed English, so every device reads one wording.
+#[cfg(engine)]
+fn report_fault(what: String) {
+    #[cfg(test)]
+    { TEST_FAULTS.with(|f| f.borrow_mut().push(what)); }
+    #[cfg(not(test))]
+    { jasktv_core::faults::note(&what); }
+}
 
 /// Whether a live stream failed by its own doing, to be tried after others next time. Not when the provider was busy, slow
 /// or couldn't be reached: any other stream would have failed the same way.
@@ -9144,7 +9158,7 @@ impl State {
 
     /// Marks a pane failed with its error shown on the chosen player too, when that is this pane.
     fn mark_pane_failed(&mut self, id: &str, why: &str, error: String, changed: &mut bool) {
-        let next = multiview::PaneState::Failed(why.to_string());
+        let next = multiview::PaneState::Failed(why_words(why));
         if let Some(p) = self.multiview.as_mut().and_then(|m| m.panes.iter_mut().find(|p| p.id == id)) {
             if p.state != next { p.state = next; *changed = true; }
         }
@@ -9316,8 +9330,9 @@ impl State {
                         if self.reopen_pane(&id, 0.0, std::time::Duration::from_secs(book.recovery_tries as u64), false) { changed = true; obs[i] = None; }
                     } else {
                         book.gave_up = true;
-                        let msg = if live { BROADCAST_ENDED } else { crate::t!("This stream ended.") };
-                        self.mark_pane_failed(&id, msg, msg.to_string(), &mut changed);
+                        let why = if live { BROADCAST_ENDED } else { crate::t!("This stream ended.") };
+                        let msg = if live { crate::t!("The live broadcast ended.").to_owned() } else { why.to_owned() };
+                        self.mark_pane_failed(&id, why, msg, &mut changed);
                     }
                     self.mv_book.insert(id, book);
                 }
@@ -11133,7 +11148,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // ExoPlayer cannot play this stream at all (unsupported container/manifest/
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.
                 if v.engine_unsupported() {
-                    if !cfg!(test) { jasktv_core::faults::note(&crate::tf!("app.playerCantPlayWhy", "why" => why)); }
+                    report_fault(format!("the player can't play this ({why})"));
                     p.unplayable = true;
                     p.error = Some(cannot_play(&why));
                     if p.is_live() { p.opened = false; }
@@ -11187,7 +11202,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
-                if !cfg!(test) { jasktv_core::faults::note(&crate::tf!("app.couldntPlayWhy", "why" => why)); }
+                report_fault(format!("couldn't play this ({why})"));
                 p.error = Some(if busy { crate::t!("The provider is busy: another stream is using your connection. Retrying automatically…").to_owned() }
                     else { cannot_play(&why) });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
@@ -15961,6 +15976,81 @@ mod tests {
             }
             assert_eq!(reads, polls * 16, "ten quiet polls of two panes read their backends {reads} times");
         }
+
+        /// Stalled panes carry their reason in the chosen language in their state, so the tile and the chosen player agree.
+        #[test]
+        fn a_failed_pane_carries_its_reason_in_the_chosen_language() {
+            let _locale = crate::i18n::lock_locale();
+            let _rune = rune::labels::test_lock();
+            struct RestoreEnglish;
+            impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+            let _restore = RestoreEnglish;
+            crate::i18n::install(crate::i18n::LanguagePref::De);
+            let (mut s, _probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            s.alongside_choose(1, &mut tx);
+            let mut changed = false;
+            s.mark_pane_failed("p0", crate::NEVER_PLAYED, crate::cannot_play(crate::NEVER_PLAYED), &mut changed);
+            assert!(changed);
+            assert_eq!(s.multiview.as_ref().unwrap().panes[0].state,
+                crate::multiview::PaneState::Failed(crate::t!("it never began").to_owned()), "the tile shows German, not the marker");
+            s.alongside_choose(0, &mut tx);
+            assert_eq!(s.play.as_ref().unwrap().error.as_deref(), Some(crate::t!("it never began")), "the chosen player shows German too");
+            s.alongside_choose(1, &mut tx);
+            changed = false;
+            s.mark_pane_failed("p0", crate::STOPPED_COMING, crate::cannot_play(crate::STOPPED_COMING), &mut changed);
+            assert_eq!(s.multiview.as_ref().unwrap().panes[0].state,
+                crate::multiview::PaneState::Failed(crate::t!("it stopped coming").to_owned()));
+        }
+
+        /// A live pane that ends for good names it in German on its tile and when chosen, not the English marker.
+        #[test]
+        fn a_live_pane_that_ends_for_good_reads_in_the_chosen_language() {
+            let _locale = crate::i18n::lock_locale();
+            let _rune = rune::labels::test_lock();
+            struct RestoreEnglish;
+            impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+            let _restore = RestoreEnglish;
+            crate::i18n::install(crate::i18n::LanguagePref::De);
+            let (mut s, probes) = fresh_mv(false, &["live|u|a", "live|u|b"]);
+            let mut tx = Tx::default();
+            s.mv_book.get_mut("p0").unwrap().recovery_tries = 4;
+            probes[0].set_ended();
+            assert!(s.poll_multiview(1.0, &mut tx));
+            assert_eq!(s.multiview.as_ref().unwrap().panes[0].state,
+                crate::multiview::PaneState::Failed(crate::t!("The live broadcast ended.").to_owned()));
+            assert_eq!(s.play.as_ref().unwrap().error.as_deref(), Some(crate::t!("The live broadcast ended.")));
+            s.alongside_choose(1, &mut tx);
+            s.alongside_choose(0, &mut tx);
+            assert_eq!(s.play.as_ref().unwrap().error.as_deref(), Some(crate::t!("The live broadcast ended.")));
+        }
+
+        /// Playback faults leave the device in fixed English, whatever language the app is showing.
+        #[test]
+        fn playback_faults_leave_in_fixed_english_for_other_devices() {
+            let _locale = crate::i18n::lock_locale();
+            let _rune = rune::labels::test_lock();
+            struct RestoreEnglish;
+            impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+            let _restore = RestoreEnglish;
+            crate::i18n::install(crate::i18n::LanguagePref::De);
+            let run = |unsupported: bool, why: &str| -> Vec<String> {
+                crate::test_take_faults();
+                let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), crate::ui::view));
+                let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+                s.asked.at = f64::MAX;
+                s.server_due = f64::MAX;
+                let probe = Probe::new();
+                probe.set_failed(why);
+                if unsupported { probe.set_unsupported(); }
+                s.play = Some(s.make_play(item("movie|u|a", "Film"), vec![], Box::new(probe.clone()), 0.0, false));
+                let mut tx = Tx::default();
+                crate::poll(&mut s, 1.0, &mut tx);
+                crate::test_take_faults()
+            };
+            assert_eq!(run(true, "HTTP 400: codec"), ["the player can't play this (HTTP 400: codec)".to_string()]);
+            assert_eq!(run(false, "HTTP 400: broken"), ["couldn't play this (HTTP 400: broken)".to_string()]);
+        }
     }
 
     struct StartupEnglish;
@@ -16083,5 +16173,16 @@ mod tests {
         let rt = startup_runtime(prefs);
         assert_eq!(crate::i18n::tag(), auto, "a corrupt saved language starts on Auto, following the device");
         let _ = rt;
+    }
+
+    #[test]
+    fn spanish_episode_labels_use_t_for_temporada() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _restore = StartupEnglish::new();
+        crate::i18n::install(i18n::LanguagePref::Es);
+        assert_eq!(crate::tf!("app.episodeNamed", "season" => 2, "episode" => 5, "name" => "Nombre"), "T2 E5 · Nombre");
+        assert_eq!(crate::tf!("app.markEpisodeWatched", "season" => 2, "episode" => 5), "Marcar T2 E5 como visto");
+        assert_eq!(crate::tf!("app.markEpisodeUnwatched", "season" => 2, "episode" => 5), "Marcar T2 E5 como no visto");
     }
 }

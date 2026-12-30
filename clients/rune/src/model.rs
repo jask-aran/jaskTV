@@ -289,9 +289,9 @@ impl PersonPage {
         }).collect();
         credits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let born = match (s(&v["birthday"]), s(&v["place_of_birth"])) {
-            (Some(d), Some(p)) => Some(format!("Born {d} in {p}")),
-            (Some(d), None) => Some(format!("Born {d}")),
-            (None, Some(p)) => Some(format!("Born in {p}")),
+            (Some(d), Some(p)) => Some(crate::tf!("app.bornDatePlace", "date" => &d, "place" => &p)),
+            (Some(d), None) => Some(crate::tf!("app.bornDate", "date" => &d)),
+            (None, Some(p)) => Some(crate::tf!("app.bornPlace", "place" => &p)),
             _ => None,
         };
         PersonPage { name: s(&v["name"]).unwrap_or_default(), photo: img(&v["profile_path"], "w342"), department, born, bio: s(&v["biography"]),
@@ -968,5 +968,36 @@ mod tests {
         let err: ApiError = serde_json::from_str(r#"{"error":"That key didn’t work.","extra":1}"#).unwrap();
         assert_eq!(err.error, "That key didn’t work.");
         assert_eq!(serde_json::from_str::<ApiError>(&serde_json::to_string(&err).unwrap()).unwrap(), err);
+    }
+
+    /// The person page's birth line is translated as one template per form, with the date and place kept verbatim.
+    #[test]
+    fn a_persons_birth_line_uses_the_chosen_language() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _restore = RestoreEnglish;
+        let born = |birthday: Option<&str>, place: Option<&str>| {
+            let mut v = serde_json::json!({ "name": "Ada" });
+            if let Some(d) = birthday { v["birthday"] = serde_json::json!(d); }
+            if let Some(p) = place { v["place_of_birth"] = serde_json::json!(p); }
+            PersonPage::from_tmdb(&v).born
+        };
+        use crate::i18n::{install, LanguagePref};
+        for (pref, both, date, place) in [
+            (LanguagePref::En, "Born 1970-01-01 in London", "Born 1970-01-01", "Born in London"),
+            (LanguagePref::Es, "Nació el 1970-01-01 en London", "Nació el 1970-01-01", "Nació en London"),
+            (LanguagePref::Fr, "Né le 1970-01-01 à London", "Né le 1970-01-01", "Né à London"),
+            (LanguagePref::De, "Geboren am 1970-01-01 in London", "Geboren am 1970-01-01", "Geboren in London"),
+            (LanguagePref::PtBr, "Nasceu em 1970-01-01, em London", "Nasceu em 1970-01-01", "Nasceu em London"),
+        ] {
+            install(pref);
+            assert_eq!(born(Some("1970-01-01"), Some("London")).as_deref(), Some(both), "{pref:?} with date and place");
+            assert_eq!(born(Some("1970-01-01"), None).as_deref(), Some(date), "{pref:?} with date only");
+            assert_eq!(born(None, Some("London")).as_deref(), Some(place), "{pref:?} with place only");
+        }
+        install(LanguagePref::En);
+        assert_eq!(born(None, None), None);
     }
 }

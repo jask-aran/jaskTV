@@ -343,7 +343,7 @@ pub(super) fn last_words(s: &State) -> String {
     let g = &s.live;
     let why = s.play.as_ref().and_then(|p| p.error.as_deref()).unwrap_or("");
     let tried = g.given_up.len();
-    if why == crate::BROADCAST_ENDED { return why.into(); }
+    if why == crate::BROADCAST_ENDED { return crate::t!("The live broadcast ended.").into(); }
     if !g.given_up.iter().all(|x| x.dead) {
         let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
         return if tried > 1 { tf!("live.nonePlay", "tried" => tried) }
@@ -657,6 +657,23 @@ mod tests {
         rt.key_up(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
         for _ in 0..6 { rt.frame(1.0 / 60.0); }
         assert!(rt.state.rec.rules.contains(&format!("programme|p|1|{}", t - 10 * MIN)), "the playing programme was recorded: {:?}", rt.state.rec.rules);
+    }
+
+    /// A finished live broadcast stays a marker in `Play.error` but reads in the chosen language on screen.
+    #[test]
+    fn a_finished_live_broadcast_reads_in_the_chosen_language() {
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _restore = RestoreEnglish;
+        crate::i18n::install(crate::i18n::LanguagePref::De);
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "News".into(), ..Default::default() }, vec![]);
+        s.play.as_mut().unwrap().error = Some(crate::BROADCAST_ENDED.into());
+        assert_eq!(last_words(&s), "Die Live-Übertragung ist zu Ende.");
+        assert_ne!(last_words(&s), crate::BROADCAST_ENDED);
     }
 
 }
