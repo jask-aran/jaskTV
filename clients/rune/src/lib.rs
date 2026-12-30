@@ -12080,7 +12080,7 @@ fn fill(s: &mut State) {
         // recordings opens the Library's list, recordings:clash the clash card over a player, recordings:streams Settings' logins view.
         if start == "recordings" || start.starts_with("recordings:") { recordings::sample(s, start.strip_prefix("recordings:").unwrap_or("")); }
         // room, room:join and room:player draw Watch together with made-up people, asking core nothing.
-        if start == "room" || start.starts_with("room:") { rooms::sample(s, start); }
+        if start == "room" || start.starts_with("room:") { rooms::sample(s, &start); }
         // library, or settings:<page's place in the list>.
         if start == "library" { s.dest = Dest::Library; }
         // search:<words> has them typed.
