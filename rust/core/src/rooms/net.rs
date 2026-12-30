@@ -1,8 +1,8 @@
 //! Watch together between devices: the host's app orders everything and every member is connected to the host only.
 //! The account server hands over a code room's knock and answer (POST /v1/rooms, /v1/rooms/join, /v1/rooms/answer,
 //! DELETE /v1/rooms); the hello and reply carry an iroh address and a one-time secret, and a connection without them
-//! is closed. The iroh endpoint is this process's room endpoint, with its own ALPN; chat and reactions stay in RAM.
-//! Nothing starts until a room opens, and everything stops when it ends or is left.
+//! is closed. Until away.rs carries both ALPNs on its one endpoint, a room uses an endpoint of its own; chat and
+//! reactions stay in RAM. Nothing starts until a room opens, and everything stops when it ends or is left.
 
 use super::state::{Down, Follower, Has, Media, Member, No, Room, To, Up, View};
 use crate::Core;
@@ -10,8 +10,10 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,6 +36,16 @@ const WAIT: Duration = Duration::from_secs(20);
 const KEEP_PENDING: Duration = Duration::from_secs(120);
 /// At most this many knocks or admissions wait at once.
 const MOST_PENDING: usize = 64;
+/// When the host ticks seats after a member went: state keeps a gone member for a minute.
+const AWAY_AFTER: Duration = if cfg!(test) { Duration::from_millis(120) } else { Duration::from_secs(61) };
+/// After the first tick, how often seats are checked again while somebody is still away.
+const RETICK: Duration = if cfg!(test) { Duration::from_millis(120) } else { Duration::from_secs(5) };
+/// How long a dropped guest tries to come back, a little short of the minute its seat is kept.
+const REJOIN_FOR: Duration = if cfg!(test) { Duration::from_millis(700) } else { Duration::from_secs(55) };
+/// How long one rejoin knock waits for the host's answer before knocking again.
+const REJOIN_WAIT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(8) };
+/// How long between join attempts that failed to reach the account server.
+const REJOIN_RETRY: Duration = if cfg!(test) { Duration::from_millis(60) } else { Duration::from_secs(2) };
 
 fn clock() -> i64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -55,6 +67,12 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |r, (x, y)| r | (x ^ y)) == 0
 }
 
+/// A guest's seat in this room, the same every time that account user knocks again, and never the host's id.
+fn assigned_seat(room: &str, code: &str, user: &str) -> String {
+    let d = Sha256::digest(format!("room-seat|{room}|{code}|{user}").as_bytes());
+    format!("g-{}", d[..8].iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
 /// What a guest sends through the account server in `join` (4 KB at most).
 #[derive(Clone, Serialize, Deserialize)]
 struct Hello {
@@ -71,7 +89,7 @@ struct Reply {
     secret: String,
 }
 
-/// The first frame on the iroh stream: both one-time secrets and the guest's chosen seat.
+/// The first frame on the iroh stream: both one-time secrets and the guest's chosen id (checked, never used as a seat).
 #[derive(Serialize, Deserialize)]
 struct Auth {
     guest: String,
@@ -120,15 +138,19 @@ struct Net {
     addr: EndpointAddr,
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Net {
     fn start(relay: RelayMode, online: bool) -> Result<Arc<Net>, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(Endpoint, EndpointAddr, tokio::runtime::Handle), String>>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_thread = stopped.clone();
         let thread = std::thread::Builder::new().name("rooms".into()).spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                 let _ = ready_tx.send(Err("couldn't start the room runtime".into()));
+                stopped_thread.store(true, Ordering::SeqCst);
                 return;
             };
             rt.block_on(async move {
@@ -144,6 +166,7 @@ impl Net {
                 let _ = stop_rx.await;
                 end.close().await;
             });
+            stopped_thread.store(true, Ordering::SeqCst);
         }).map_err(|e| e.to_string())?;
         let got = match ready_rx.recv() {
             Ok(Ok(v)) => v,
@@ -156,6 +179,7 @@ impl Net {
             handle: got.2,
             stop: Mutex::new(Some(stop_tx)),
             thread: Mutex::new(Some(thread)),
+            stopped,
         }))
     }
 
@@ -167,6 +191,9 @@ impl Net {
         self.signal_close();
         if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = t.join(); }
     }
+
+    #[cfg(test)]
+    fn is_stopped(&self) -> bool { self.stopped.load(Ordering::SeqCst) }
 
     fn run<T: Send + 'static>(&self, f: impl std::future::Future<Output = T> + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -209,6 +236,8 @@ struct Knock {
     ask: String,
     user: String,
     name: String,
+    /// The guest's claimed hello id, only to match the Auth frame; the seat id is assigned by the host.
+    hello_id: String,
     id: String,
     device: String,
     secret: String,
@@ -218,6 +247,7 @@ struct Knock {
 #[derive(Clone)]
 struct Admission {
     guest_secret: String,
+    hello_id: String,
     id: String,
     name: String,
     device: String,
@@ -242,6 +272,8 @@ struct HostState {
     chat: Vec<Value>,
     reaction: Option<Value>,
     ended: bool,
+    /// One seat-expiry timer is running for this host.
+    sweep: bool,
 }
 
 struct GuestState {
@@ -262,6 +294,8 @@ struct GuestState {
     conn: Option<Connection>,
     tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     conn_token: u64,
+    /// One rejoin thread is running for this guest.
+    rejoining: bool,
 }
 
 enum Me {
@@ -279,6 +313,10 @@ struct Node {
     net: Arc<Net>,
     shared: Mutex<Shared>,
     cv: Condvar,
+    /// Added to the host's room clock in tests, to reach the minute a gone seat is kept without waiting.
+    offset: AtomicI64,
+    #[cfg(test)]
+    join_hook: Mutex<Option<Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>>>,
 }
 
 struct AnswerPlan {
@@ -306,10 +344,14 @@ impl Node {
                     chat: Vec::new(),
                     reaction: None,
                     ended: false,
+                    sweep: false,
                 }),
                 rev: 1,
             }),
             cv: Condvar::new(),
+            offset: AtomicI64::new(0),
+            #[cfg(test)]
+            join_hook: Mutex::new(None),
         });
         node.start_accept();
         node
@@ -337,10 +379,14 @@ impl Node {
                     conn: None,
                     tx: None,
                     conn_token: 0,
+                    rejoining: false,
                 }),
                 rev: 1,
             }),
             cv: Condvar::new(),
+            offset: AtomicI64::new(0),
+            #[cfg(test)]
+            join_hook: Mutex::new(None),
         })
     }
 
@@ -354,6 +400,41 @@ impl Node {
         s.rev = s.rev.wrapping_add(1);
         drop(s);
         self.cv.notify_all();
+    }
+
+    fn now(&self) -> i64 { clock().saturating_add(self.offset.load(Ordering::Relaxed)) }
+
+    #[cfg(test)]
+    fn set_offset(&self, ms: i64) { self.offset.store(ms, Ordering::SeqCst); }
+
+    #[cfg(test)]
+    fn set_join_hook(&self, hook: Option<Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>>) {
+        *self.join_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Drops a room that was replaced or cleared: a guest stops reconnecting and its endpoint closes.
+    fn abandon(&self) {
+        let guest = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut s.me {
+                Me::Guest(g) => {
+                    g.status = GuestStatus::Ended;
+                    g.view = None;
+                    g.chat.clear();
+                    g.reaction = None;
+                    g.pending_secret = None;
+                    g.pending_ask = None;
+                    g.early = None;
+                    g.conn = None;
+                    g.tx = None;
+                    g.rejoining = false;
+                    true
+                }
+                Me::Host(_) => false,
+            }
+        };
+        self.bump();
+        if guest { self.net.signal_close(); }
     }
 
     fn active(&self) -> bool {
@@ -430,6 +511,7 @@ impl Node {
         if !valid_secret(&hello.secret) || !valid_id(&hello.id) { return; }
         let code = v["code"].as_str().unwrap_or("");
         let user = clean(v["from"]["user"].as_str().unwrap_or(""), 80);
+        if user.is_empty() { return; }
         let name = {
             let n = clean(v["from"]["name"].as_str().unwrap_or(""), 60);
             if n.is_empty() { "Someone".into() } else { n }
@@ -437,10 +519,13 @@ impl Node {
         let device = clean(&hello.device, 40);
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return; };
+        // Its own seat is never given away, and a guest cannot choose one: the account user's hash picks it.
+        let seat = assigned_seat(&h.host_id, code, &user);
+        if hello.id == h.host_id || seat == h.host_id { return; }
         if h.ended || code != h.code.as_str() || h.pending.contains_key(&ask) { return; }
         h.pending.retain(|_, k| k.at.elapsed() < KEEP_PENDING);
         if h.pending.len() >= MOST_PENDING { return; }
-        h.pending.insert(ask.clone(), Knock { ask, user, name, id: hello.id, device, secret: hello.secret, at: Instant::now() });
+        h.pending.insert(ask.clone(), Knock { ask, user, name, hello_id: hello.id, id: seat, device, secret: hello.secret, at: Instant::now() });
         self.bump_locked(&mut s);
     }
 
@@ -518,21 +603,129 @@ impl Node {
         }
     }
 
-    fn make_hello(self: &Arc<Self>) -> Result<String, Fail> {
+    fn make_hello(self: &Arc<Self>) -> Result<String, Fail> { self.make_hello_with(false) }
+
+    fn make_retry_hello(self: &Arc<Self>) -> Result<String, Fail> { self.make_hello_with(true) }
+
+    fn make_hello_with(&self, retry: bool) -> Result<String, Fail> {
         let secret = jasktv_engine::random_hex(24);
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Guest(g) = &mut s.me else { return Err(Fail::forbidden("Only a guest joins a code.")); };
         g.pending_secret = Some(secret.clone());
         g.pending_ask = None;
         g.early = None;
-        g.status = GuestStatus::Waiting;
-        g.error = None;
-        g.refusal = None;
+        if !retry {
+            g.status = GuestStatus::Waiting;
+            g.error = None;
+            g.refusal = None;
+        }
         let hello = Hello { addr: self.net.addr.clone(), secret, id: g.id.clone(), device: g.device.clone() };
         let text = serde_json::to_string(&hello).map_err(|_| Fail::server("Couldn't prepare the join."))?;
         if text.len() > HELLO_MOST { return Err(Fail::bad("This device's room address is too long to pass on.")); }
-        self.bump_locked(&mut s);
+        if !retry { self.bump_locked(&mut s); }
         Ok(text)
+    }
+
+    fn clear_rejoining(self: &Arc<Self>) {
+        let again = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Me::Guest(g) = &mut s.me {
+                g.rejoining = false;
+                g.status == GuestStatus::Reconnecting
+            } else { false }
+        };
+        if again { self.begin_rejoin(); }
+    }
+
+    fn begin_rejoin(self: &Arc<Self>) {
+        let start = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut s.me {
+                Me::Guest(g) if g.status == GuestStatus::Reconnecting && !g.rejoining => { g.rejoining = true; true }
+                _ => false,
+            }
+        };
+        if !start { return; }
+        let n2 = self.clone();
+        if std::thread::Builder::new().name("room-rejoin".into()).spawn(move || rejoin(n2)).is_err() {
+            self.give_up_rejoin("Couldn't get back into the room.");
+        }
+    }
+
+    fn give_up_rejoin(&self, why: &str) {
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Me::Guest(g) = &mut s.me {
+            if g.status == GuestStatus::Reconnecting {
+                g.status = GuestStatus::Failed;
+                g.error = Some(why.into());
+                g.view = None;
+                g.chat.clear();
+                g.reaction = None;
+                g.pending_secret = None;
+                g.pending_ask = None;
+                g.early = None;
+                g.conn = None;
+                g.tx = None;
+                g.rejoining = false;
+                self.bump_locked(&mut s);
+                self.net.signal_close();
+            }
+        }
+    }
+
+    fn rejoin_request(&self, code: &str, hello: &str) -> Result<String, Fail> {
+        #[cfg(test)]
+        {
+            let hook = self.join_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(hook) = hook {
+                let ask = hook(code, hello)?;
+                if ask.is_empty() || ask.len() > 256 { return Err(Fail::server("The join answer had no request.")); }
+                return Ok(ask);
+            }
+        }
+        let core = crate::share::core().ok_or_else(Fail::unauth)?;
+        account_join(&core, code, hello)
+    }
+
+    /// Waits for the answer to a rejoin knock, waking on every change of state. True when it is no longer reconnecting.
+    fn wait_rejoin(&self, ask: &str, until: Instant) -> bool {
+        loop {
+            let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(g) = &s.me else { return true; };
+            if g.status != GuestStatus::Reconnecting { return true; }
+            if g.pending_ask.as_deref() != Some(ask) { return true; }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() { return false; }
+            let _ = self.cv.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn ensure_tick(self: &Arc<Self>) {
+        let start = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(h) = &mut s.me else { return; };
+            if h.ended || h.sweep || !h.room.view().members.iter().any(|m| !m.here) { false } else { h.sweep = true; true }
+        };
+        if !start { return; }
+        let node = self.clone();
+        self.net.handle.spawn(async move {
+            let mut wait = AWAY_AFTER;
+            loop {
+                tokio::time::sleep(wait).await;
+                let (outs, again) = {
+                    let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let Me::Host(h) = &mut s.me else { return; };
+                    if h.ended { h.sweep = false; return; }
+                    let outs = h.room.tick(node.now());
+                    let again = h.room.view().members.iter().any(|m| !m.here);
+                    if !again { h.sweep = false; }
+                    (outs, again)
+                };
+                deliver_host(&node, outs);
+                if !again { break; }
+                wait = RETICK;
+            }
+        });
     }
 
     fn disconnect(&self) {
@@ -546,16 +739,19 @@ impl Node {
         if let Some(c) = conn { c.close(1u8.into(), b"drop"); }
     }
 
-    fn fail_guest(&self, why: &str) {
-        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Me::Guest(g) = &mut s.me {
-            if !matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) {
-                g.status = GuestStatus::Failed;
-                g.error = Some(why.into());
-            }
-            self.bump_locked(&mut s);
-        }
-        self.net.signal_close();
+    fn fail_guest(self: &Arc<Self>, why: &str) {
+        let retry = {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Me::Guest(g) = &mut s.me {
+                if matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) { false } else {
+                    g.status = GuestStatus::Reconnecting;
+                    g.error = Some(why.into());
+                    self.bump_locked(&mut s);
+                    true
+                }
+            } else { false }
+        };
+        if retry { self.begin_rejoin(); }
     }
 
     fn plan_answer(&self, ask: &str, allow: bool) -> Result<AnswerPlan, Fail> {
@@ -568,30 +764,54 @@ impl Node {
         let reply = Reply { addr: self.net.addr.clone(), secret: secret.clone() };
         let text = serde_json::to_string(&reply).map_err(|_| Fail::server("Couldn't prepare the answer."))?;
         if text.len() > HELLO_MOST { return Err(Fail::server("The room's address is too long to pass on.")); }
-        let adm = Admission { guest_secret: k.secret.clone(), id: k.id.clone(), name: k.name.clone(), device: k.device.clone(), at: Instant::now() };
+        let adm = Admission {
+            guest_secret: k.secret.clone(),
+            hello_id: k.hello_id.clone(),
+            id: k.id.clone(),
+            name: k.name.clone(),
+            device: k.device.clone(),
+            at: Instant::now(),
+        };
         Ok(AnswerPlan { ask: ask.into(), reply: Some(text), admission: Some((secret, adm)) })
     }
 
-    fn commit_answer(&self, plan: AnswerPlan) {
+    /// Makes the reply secret valid before the account server passes it to the guest, who may dial at once.
+    fn reserve_answer(&self, plan: &AnswerPlan) -> Result<(), Fail> {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if let Me::Host(h) = &mut s.me {
-            h.pending.remove(&plan.ask);
-            if let Some((secret, adm)) = plan.admission {
-                h.admissions.retain(|_, a| a.at.elapsed() < KEEP_PENDING);
-                if h.admissions.len() >= MOST_PENDING {
-                    if let Some(old) = h.admissions.iter().min_by_key(|(_, a)| a.at).map(|(k, _)| k.clone()) { h.admissions.remove(&old); }
-                }
-                h.admissions.insert(secret, adm);
+        let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host answers a knock.")); };
+        if h.ended { return Err(Fail::conflict("The room has ended.")); }
+        if let Some((secret, adm)) = &plan.admission {
+            h.admissions.retain(|_, a| a.at.elapsed() < KEEP_PENDING);
+            if h.admissions.len() >= MOST_PENDING {
+                if let Some(old) = h.admissions.iter().min_by_key(|(_, a)| a.at).map(|(k, _)| k.clone()) { h.admissions.remove(&old); }
             }
+            h.admissions.insert(secret.clone(), adm.clone());
+        }
+        self.bump_locked(&mut s);
+        Ok(())
+    }
+
+    fn unreserve_answer(&self, plan: &AnswerPlan) {
+        if let Some((secret, _)) = &plan.admission {
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Me::Host(h) = &mut s.me { h.admissions.remove(secret); }
             self.bump_locked(&mut s);
         }
     }
 
-    fn answer_knock(&self, ask: &str, allow: bool) -> Result<Option<String>, Fail> {
-        let plan = self.plan_answer(ask, allow)?;
-        let reply = plan.reply.clone();
-        self.commit_answer(plan);
-        Ok(reply)
+    fn finish_answer(&self, plan: AnswerPlan) {
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Me::Host(h) = &mut s.me {
+            h.pending.remove(&plan.ask);
+            self.bump_locked(&mut s);
+        }
+    }
+
+    #[cfg(test)]
+    fn commit_answer(&self, plan: AnswerPlan) -> Result<(), Fail> {
+        self.reserve_answer(&plan)?;
+        self.finish_answer(plan);
+        Ok(())
     }
 
     fn host_take(&self, up: Up) -> Result<Option<Vec<(To, Down)>>, Fail> {
@@ -599,7 +819,7 @@ impl Node {
         let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("This device is a guest.")); };
         if h.ended { return Err(Fail::conflict("The room has ended.")); }
         let from = h.host_id.clone();
-        let outs = h.room.take(&from, up, clock());
+        let outs = h.room.take(&from, up, self.now());
         Ok(Some(outs))
     }
 
@@ -633,7 +853,7 @@ impl Node {
                 if h.ended { return Err(Fail::conflict("The room has ended.")); }
                 let old = h.room.view().playback;
                 let media = media.or(old.media).ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
-                let now = clock();
+                let now = self.now();
                 let at = v["atMs"].as_i64().or_else(|| v["at_ms"].as_i64()).unwrap_or_else(|| {
                     if old.playing { old.at_ms.saturating_add(now.saturating_sub(old.host_ms)) } else { old.at_ms }
                 });
@@ -669,7 +889,7 @@ impl Node {
                 if h.ended { return Err(Fail::conflict("The room has ended.")); }
                 let old = h.room.view().playback;
                 let media = media.or(old.media).ok_or_else(|| Fail::bad("Nothing is playing yet."))?;
-                let outs = h.room.host_plays(media, old.playing, at, clock());
+                let outs = h.room.host_plays(media, old.playing, at, self.now());
                 self.bump_locked(&mut s);
                 outs
             };
@@ -794,7 +1014,11 @@ impl Node {
         if let Me::Guest(g) = &mut s.me {
             match down {
                 Down::View(v) => {
-                    if !matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) { g.status = GuestStatus::Joined; }
+                    if !matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) {
+                        g.status = GuestStatus::Joined;
+                        g.error = None;
+                        g.refusal = None;
+                    }
                     g.follower.playback(v.playback.clone());
                     g.view = Some(v);
                 }
@@ -818,7 +1042,12 @@ impl Node {
                     g.refusal = Some(match why { No::Full => "full", No::HostOnly => "host_only", No::Ended => "ended", No::Bad => "bad" }.into());
                     if matches!(why, No::Full | No::Ended) {
                         g.status = if matches!(why, No::Full) { GuestStatus::Refused } else { GuestStatus::Ended };
-                        if matches!(why, No::Ended) { g.view = None; }
+                        if matches!(why, No::Ended) {
+                            g.view = None;
+                            g.chat.clear();
+                            g.reaction = None;
+                            g.follower = Follower::new();
+                        }
                     }
                 }
                 Down::End => {
@@ -928,20 +1157,69 @@ async fn guest_dial(node: Arc<Node>, addr: EndpointAddr, guest_secret: String, r
     }
     ping_task.abort();
     let _ = ping_task.await;
-    {
+    let close = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Guest(g) = &mut s.me else { return; };
+        let mut close = false;
         if g.conn_token == token {
             g.conn = None;
             g.tx = None;
-            if !matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) { g.status = GuestStatus::Reconnecting; }
+            if matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) {
+                close = true;
+            } else {
+                g.status = GuestStatus::Reconnecting;
+            }
             node.bump_locked(&mut s);
         }
-    }
+        close
+    };
     drop(tx);
     let _ = writer.await;
     let _ = conn.close(1u8.into(), if ended { b"ended" } else { b"gone" });
-    if ended { node.net.signal_close(); }
+    if close { node.net.signal_close(); } else { node.begin_rejoin(); }
+}
+
+/// Tries to come back into the same room under the same seat for [REJOIN_FOR], knocking again when nobody answers.
+fn rejoin(node: Arc<Node>) {
+    let deadline = Instant::now() + REJOIN_FOR;
+    loop {
+        let (status, code) = {
+            let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Guest(g) = &s.me else { return; };
+            (g.status, g.code.clone())
+        };
+        if status != GuestStatus::Reconnecting { node.clear_rejoining(); return; }
+        if Instant::now() >= deadline { node.give_up_rejoin("Couldn't get back into the room."); return; }
+        let hello = match node.make_retry_hello() {
+            Ok(h) => h,
+            Err(e) => { node.give_up_rejoin(&e.message); return; }
+        };
+        match node.rejoin_request(&code, &hello) {
+            Ok(ask) => {
+                let still = {
+                    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    match &s.me { Me::Guest(g) => g.status == GuestStatus::Reconnecting, _ => false }
+                };
+                if !still { node.clear_rejoining(); return; }
+                node.set_ask(&ask);
+                let until = (Instant::now() + REJOIN_WAIT).min(deadline);
+                if node.wait_rejoin(&ask, until) {
+                    let status = {
+                        let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        match &s.me { Me::Guest(g) => g.status, _ => GuestStatus::Ended }
+                    };
+                    if status != GuestStatus::Reconnecting { node.clear_rejoining(); return; }
+                }
+            }
+            Err(e) => {
+                if matches!(e.status, 400 | 401 | 403 | 404 | 409 | 413 | 429) {
+                    node.give_up_rejoin(&e.message);
+                    return;
+                }
+                std::thread::sleep(REJOIN_RETRY);
+            }
+        }
+    }
 }
 
 async fn host_conn(node: Arc<Node>, conn: Connection) {
@@ -953,7 +1231,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let Me::Host(h) = &mut s.me else { return; };
         if h.ended { return; }
         h.admissions.retain(|_, a| a.at.elapsed() < KEEP_PENDING);
-        let ok = h.admissions.get(&auth.reply).is_some_and(|a| same(&a.guest_secret, &auth.guest) && a.id == auth.id);
+        let ok = h.admissions.get(&auth.reply).is_some_and(|a| same(&a.guest_secret, &auth.guest) && a.hello_id == auth.id);
         if ok { h.admissions.remove(&auth.reply).map(|a| (a.id, a.name, a.device)) } else { None }
     };
     let Some((id, name, device)) = admitted else {
@@ -998,7 +1276,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { break; };
             if h.ended { break; }
-            h.room.take(&id, up, clock())
+            h.room.take(&id, up, node.now())
         };
         let refused = hello && outs.iter().any(|(to, d)| matches!(d, Down::No { .. }) && matches!(to, To::One(who) if who == &id));
         deliver_host(&node, outs);
@@ -1010,15 +1288,16 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let current = h.conns.get(&id).is_some_and(|l| l.token == token);
         if current {
             h.conns.remove(&id);
-            if !h.ended { let outs = h.room.lost(&id, clock()); node.bump_locked(&mut s); outs } else { Vec::new() }
+            if !h.ended { let outs = h.room.lost(&id, node.now()); node.bump_locked(&mut s); outs } else { Vec::new() }
         } else { Vec::new() }
     };
     deliver_host(&node, outs);
+    node.ensure_tick();
     let _ = writer.await;
     let _ = conn.close(1u8.into(), b"gone");
 }
 
-fn deliver_host(node: &Arc<Node>, outs: Vec<(To, Down)>) {
+fn deliver_host(node: &Node, outs: Vec<(To, Down)>) {
     if outs.is_empty() { return; }
     let visible = outs.iter().any(|(_, d)| !matches!(d, Down::Pong { .. }));
     for (to, down) in outs {
@@ -1053,6 +1332,7 @@ fn deliver_host(node: &Arc<Node>, outs: Vec<(To, Down)>) {
 }
 
 /// A failure for the local app: a status and a short plain reason, never an address or secret.
+#[derive(Debug)]
 struct Fail {
     status: u16,
     message: String,
@@ -1125,12 +1405,12 @@ fn clear_session(node: &Arc<Node>) {
         let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|n| Arc::ptr_eq(n, node)) { g.take() } else { None }
     };
-    if let Some(gone) = gone { gone.bump(); }
+    if let Some(gone) = gone { gone.abandon(); }
 }
 
 fn replace_session(node: Arc<Node>) {
     let old = { SESSION.lock().unwrap_or_else(|e| e.into_inner()).replace(node) };
-    if let Some(old) = old { old.bump(); }
+    if let Some(old) = old { old.abandon(); }
 }
 
 fn current_node() -> Option<Arc<Node>> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
@@ -1220,6 +1500,16 @@ fn get_room(query: &HashMap<String, String>) -> Result<Value, Fail> {
     }
 }
 
+fn ask_from(v: &Value) -> Result<String, Fail> {
+    v["ask"].as_str().filter(|a| !a.is_empty() && a.len() <= 256).map(str::to_string)
+        .ok_or_else(|| Fail::server("The account server gave no room request."))
+}
+
+fn account_join(core: &Core, code: &str, hello: &str) -> Result<String, Fail> {
+    let joined = account(core, "POST", "/v1/rooms/join", Some(json!({ "code": code, "hello": hello })))?;
+    ask_from(&joined)
+}
+
 fn open_route(core: &Core, body: Option<&[u8]>) -> Result<Value, Fail> {
     let _guard = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     if current_node().is_some_and(|n| n.active()) { return Err(Fail::conflict("A room is already open.")); }
@@ -1249,7 +1539,8 @@ fn open_route(core: &Core, body: Option<&[u8]>) -> Result<Value, Fail> {
         net.stop_join();
         return Err(Fail::server("The account server gave no room code."));
     };
-    let node = Node::host(net, &jasktv_engine::random_hex(8), &name, &device, &code, expires_at);
+    let host_id = format!("h-{}", jasktv_engine::random_hex(8));
+    let node = Node::host(net, &host_id, &name, &device, &code, expires_at);
     replace_session(node.clone());
     Ok(node.snapshot())
 }
@@ -1267,19 +1558,15 @@ fn join_route(core: &Core, body: Option<&[u8]>) -> Result<Value, Fail> {
     };
     let relay = relay_mode()?;
     let net = Net::start(relay, true).map_err(|_| Fail::server("Couldn't start the room connection."))?;
-    let node = Node::guest(net.clone(), &jasktv_engine::random_hex(8), &name, &device, &code);
+    let local_id = format!("m-{}", jasktv_engine::random_hex(8));
+    let node = Node::guest(net.clone(), &local_id, &name, &device, &code);
     let hello = match node.make_hello() { Ok(h) => h, Err(e) => { net.stop_join(); return Err(e); } };
     replace_session(node.clone());
-    let joined = match account(core, "POST", "/v1/rooms/join", Some(json!({ "code": code, "hello": hello }))) {
-        Ok(v) => v,
+    let ask = match account_join(core, &code, &hello) {
+        Ok(a) => a,
         Err(e) => { clear_session(&node); net.stop_join(); return Err(e); }
     };
-    let Some(ask) = joined["ask"].as_str().filter(|a| !a.is_empty() && a.len() <= 256) else {
-        clear_session(&node);
-        net.stop_join();
-        return Err(Fail::server("The account server gave no room request."));
-    };
-    node.set_ask(ask);
+    node.set_ask(&ask);
     Ok(node.snapshot())
 }
 
@@ -1291,10 +1578,24 @@ fn answer_route(core: &Core, body: Option<&[u8]>) -> Result<Value, Fail> {
     let node = current_node().ok_or_else(|| Fail::not_found("No room is open."))?;
     if !node.is_host() { return Err(Fail::forbidden("Only the host answers a knock.")); }
     core.link.file_access().ok_or_else(Fail::unauth)?;
+    answer_knock_with(&node, ask, allow, |ask, reply| {
+        account(core, "POST", "/v1/rooms/answer", Some(json!({ "ask": ask, "reply": reply }))).map(|_| ())
+    })
+}
+
+/// Answers a knock: the admission is made valid before the reply is passed on, and taken out again if that fails.
+fn answer_knock_with<F>(node: &Arc<Node>, ask: &str, allow: bool, push: F) -> Result<Value, Fail>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<(), Fail>,
+{
     let plan = node.plan_answer(ask, allow)?;
+    node.reserve_answer(&plan)?;
     let reply = plan.reply.clone();
-    account(core, "POST", "/v1/rooms/answer", Some(json!({ "ask": ask, "reply": reply })))?;
-    node.commit_answer(plan);
+    if let Err(e) = push(&plan.ask, reply.as_deref()) {
+        node.unreserve_answer(&plan);
+        return Err(e);
+    }
+    node.finish_answer(plan);
     Ok(node.snapshot())
 }
 
@@ -1357,17 +1658,34 @@ mod tests {
         }
     }
 
-    fn knock(host: &Arc<Node>, guest: &Arc<Node>, ask: &str, name: &str) -> String {
+    fn hook(f: impl Fn(&str, &str) -> Result<String, Fail> + Send + Sync + 'static) -> Option<Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>> {
+        Some(Arc::new(f) as Arc<dyn Fn(&str, &str) -> Result<String, Fail> + Send + Sync>)
+    }
+
+    fn wait_stopped(node: &Arc<Node>) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !node.net.is_stopped() {
+            assert!(Instant::now() < deadline, "the endpoint did not stop; state {}", node.snapshot());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn knock_as(host: &Arc<Node>, guest: &Arc<Node>, ask: &str, name: &str, user: &str) -> String {
         let hello = guest.make_hello().unwrap();
-        let frame = json!({ "t": "room", "what": "knock", "code": CODE, "from": { "user": "u1", "name": name }, "ask": ask, "hello": hello });
+        let frame = json!({ "t": "room", "what": "knock", "code": CODE, "from": { "user": user, "name": name }, "ask": ask, "hello": hello });
         host.heard(&frame.to_string());
         hello
+    }
+
+    fn knock(host: &Arc<Node>, guest: &Arc<Node>, ask: &str, name: &str) -> String {
+        let user = guest.snapshot()["you"].as_str().unwrap().to_string();
+        knock_as(host, guest, ask, name, &user)
     }
 
     fn reply_frame(host: &Arc<Node>, ask: &str) -> String {
         let reply = host.plan_answer(ask, true).unwrap();
         let text = reply.reply.clone().unwrap();
-        host.commit_answer(reply);
+        host.commit_answer(reply).unwrap();
         text
     }
 
@@ -1383,14 +1701,19 @@ mod tests {
     }
 
     fn joined(host: &Arc<Node>, guest: &Arc<Node>, ask: &str, name: &str) {
-        let id = guest.snapshot()["you"].as_str().unwrap().to_string();
         knock(host, guest, ask, name);
         let reply = reply_frame(host, ask);
         answer(guest, ask, &reply, false);
         wait_for(guest, "guest joined", |s| s["state"] == "joined");
         wait_for(host, "host sees the guest", |s| {
-            s["view"]["members"].as_array().is_some_and(|m| m.iter().any(|x| x["id"] == id.as_str() && x["here"] == true))
+            s["view"]["members"].as_array().is_some_and(|m| m.iter().any(|x| x["name"] == name && x["here"] == true))
         });
+    }
+
+    fn seat(host: &Arc<Node>, name: &str) -> Option<Value> {
+        let snap = host.snapshot();
+        let members = snap["view"]["members"].as_array()?;
+        members.iter().find(|m| m["name"] == name).cloned()
     }
 
     fn probe(node: &Arc<Node>, addr: EndpointAddr, auth: Value) -> Option<bool> {
@@ -1444,6 +1767,25 @@ mod tests {
     }
 
     #[test]
+    fn the_host_lets_a_guest_in_before_the_account_server_answers() {
+        let h = host();
+        let g = guest("g0000006", "Ada");
+        knock(&h, &g, "ask-push", "Ada");
+        let result = answer_knock_with(&h, "ask-push", true, |ask, reply| {
+            let frame = json!({ "t": "room", "what": "answer", "ask": ask, "reply": reply }).to_string();
+            g.set_ask(ask);
+            g.heard(&frame);
+            // The guest dials while the push is still in flight: the admission must already be valid.
+            wait_for(&g, "guest joins during the push", |s| s["state"] == "joined");
+            Ok(())
+        });
+        assert!(result.is_ok(), "{result:?}");
+        wait_for(&h, "host sees the guest", |s| s["view"]["members"].as_array().is_some_and(|m| m.len() == 2));
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
     fn a_connection_without_the_right_secret_is_refused_and_changes_nothing() {
         let h = host();
         let g = guest("g0000002", "Bea");
@@ -1466,23 +1808,124 @@ mod tests {
     }
 
     #[test]
-    fn a_member_who_drops_keeps_their_seat_and_comes_back_to_it() {
+    fn a_member_who_drops_comes_back_by_itself_to_the_same_seat() {
         let h = host();
         let g = guest("g0000003", "Cy");
         joined(&h, &g, "ask-3", "Cy");
+        let before = seat(&h, "Cy").unwrap()["id"].as_str().unwrap().to_string();
+        let local = g.snapshot()["you"].as_str().unwrap().to_string();
+        assert_ne!(before, local, "the host assigns the seat, not the guest's hello");
+        let h2 = h.clone();
+        let weak_g = Arc::downgrade(&g);
+        g.set_join_hook(hook(move |code: &str, hello: &str| {
+            let g2 = weak_g.upgrade().ok_or_else(|| Fail::server("gone"))?;
+            let hello_v: Value = serde_json::from_str(hello).map_err(|_| Fail::bad("bad hello"))?;
+            let user = hello_v["id"].as_str().unwrap_or("").to_string();
+            let ask = "resume-1".to_string();
+            let frame = json!({ "t": "room", "what": "knock", "code": code, "from": { "user": user, "name": "Cy" }, "ask": ask, "hello": hello });
+            h2.heard(&frame.to_string());
+            let reply = h2.plan_answer(&ask, true)?;
+            h2.reserve_answer(&reply)?;
+            let text = reply.reply.clone().ok_or_else(|| Fail::server("no reply"))?;
+            h2.finish_answer(reply);
+            let ans = json!({ "t": "room", "what": "answer", "ask": ask, "reply": text }).to_string();
+            g2.heard(&ans);
+            Ok(ask)
+        }));
         g.disconnect();
-        wait_for(&g, "guest notices the drop", |s| s["state"] == "reconnecting");
-        wait_for(&h, "host marks the guest away", |s| {
-            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m[1]["id"] == "g0000003" && m[1]["here"] == false)
-        });
-        knock(&h, &g, "ask-4", "Cy");
-        let reply = reply_frame(&h, "ask-4");
-        answer(&g, "ask-4", &reply, false);
-        wait_for(&g, "guest is back", |s| s["state"] == "joined");
+        wait_for(&g, "the guest comes back by itself", |s| s["state"] == "joined");
         wait_for(&h, "host sees the same seat here again", |s| {
-            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m[1]["id"] == "g0000003" && m[1]["here"] == true)
+            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m.iter().all(|x| x["here"] == true))
         });
+        let after = seat(&h, "Cy").unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(before, after, "the same seat is reclaimed");
         assert_eq!(g.snapshot()["view"]["members"].as_array().unwrap().len(), 2, "no second seat was made");
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_that_cannot_get_back_says_so_and_closes_its_endpoint() {
+        let h = host();
+        let g = guest("g0000007", "Cy");
+        joined(&h, &g, "ask-7", "Cy");
+        g.set_join_hook(hook(|_: &str, _: &str| Err(Fail::not_found("That room has ended."))));
+        g.disconnect();
+        wait_for(&g, "the guest gives up and says why", |s| s["state"] == "failed" && s["open"] == false && s["error"] == "That room has ended.");
+        wait_stopped(&g);
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_told_no_is_refused_and_its_endpoint_closes() {
+        let h = host();
+        let g = guest("g0000008", "Bea");
+        knock(&h, &g, "ask-no", "Bea");
+        let plan = h.plan_answer("ask-no", false).unwrap();
+        h.commit_answer(plan).unwrap();
+        g.set_ask("ask-no");
+        let ans = json!({ "t": "room", "what": "answer", "ask": "ask-no", "reply": Value::Null }).to_string();
+        g.heard(&ans);
+        wait_for(&g, "the guest is refused", |s| s["state"] == "refused" && s["open"] == false);
+        wait_stopped(&g);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_cannot_take_the_hosts_seat_or_another_members() {
+        let h = host();
+        let a = guest("g0000001", "Ana");
+        joined(&h, &a, "ask-8", "Ana");
+        let host_id = h.snapshot()["view"]["members"].as_array().unwrap().iter().find(|m| m["host"] == true).unwrap()["id"].as_str().unwrap().to_string();
+        let a_seat = seat(&h, "Ana").unwrap()["id"].as_str().unwrap().to_string();
+        // Bob's changed client claims Ana's id in its hello, and the host's id in another knock.
+        let b = guest(&a_seat, "Bob");
+        let local = b.snapshot()["you"].as_str().unwrap().to_string();
+        let mut hello: Value = serde_json::from_str(&b.make_hello().unwrap()).unwrap();
+        hello["id"] = json!(host_id);
+        let frame = json!({ "t": "room", "what": "knock", "code": CODE, "from": { "user": local, "name": "Bob" }, "ask": "spoof-host", "hello": hello.to_string() });
+        h.heard(&frame.to_string());
+        assert_eq!(h.snapshot()["knocks"].as_array().unwrap().len(), 0, "the host refuses its own id");
+        knock_as(&h, &b, "spoof-seat", "Bob", &local);
+        let reply = reply_frame(&h, "spoof-seat");
+        answer(&b, "spoof-seat", &reply, false);
+        wait_for(&b, "Bob joins", |s| s["state"] == "joined");
+        wait_for(&h, "host has three members", |s| s["view"]["members"].as_array().is_some_and(|m| m.len() == 3));
+        let hv = h.snapshot();
+        let members = hv["view"]["members"].as_array().unwrap();
+        let host = members.iter().find(|m| m["id"] == host_id.as_str()).unwrap();
+        assert_eq!(host["host"], true);
+        assert_eq!(host["name"], "Host", "the host's seat was not renamed or taken");
+        let ana = members.iter().find(|m| m["name"] == "Ana").unwrap();
+        assert_eq!(ana["id"], a_seat, "Ana's seat was not taken");
+        let bob = members.iter().find(|m| m["name"] == "Bob").unwrap();
+        assert_ne!(bob["id"], host_id);
+        assert_ne!(bob["id"], a_seat);
+        assert_ne!(bob["id"], local, "the host assigns the seat");
+        b.shutdown_for_test();
+        a.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_member_who_stays_away_is_removed_by_the_hosts_tick() {
+        let h = host();
+        let g = guest("g0000010", "Cy");
+        joined(&h, &g, "ask-10", "Cy");
+        let gid = seat(&h, "Cy").unwrap()["id"].as_str().unwrap().to_string();
+        g.disconnect();
+        wait_for(&h, "host marks the guest away", |s| {
+            s["view"]["members"].as_array().is_some_and(|m| m.len() == 2 && m[1]["here"] == false)
+        });
+        // Move the host's room clock past the minute the seat is kept; the scheduled tick must expire it.
+        h.set_offset(60_001);
+        wait_for(&h, "the tick removes the gone seat", |s| {
+            s["view"]["members"].as_array().is_some_and(|m| m.len() == 1 && m.iter().all(|x| x["id"] != gid.as_str()))
+        });
         g.shutdown_for_test();
         h.shutdown_for_test();
     }
@@ -1500,6 +1943,7 @@ mod tests {
         assert_eq!(gs["chat"].as_array().map_or(1, |c| c.len()), 0, "chat is cleared when the room ends");
         assert_eq!(h.snapshot()["ended"], true);
         assert_eq!(h.snapshot()["open"], false);
+        wait_stopped(&g);
         g.shutdown_for_test();
         h.shutdown_for_test();
     }
@@ -1521,11 +1965,12 @@ mod tests {
         knock(&h, &nine, "ask-9", "Guest 9");
         let reply = reply_frame(&h, "ask-9");
         answer(&nine, "ask-9", &reply, false);
-        wait_for(&nine, "the ninth hears full", |s| s["refusal"] == "full");
+        wait_for(&nine, "the ninth hears full", |s| s["refusal"] == "full" && s["open"] == false);
+        wait_stopped(&nine);
         let hv = h.snapshot();
         let members = hv["view"]["members"].as_array().unwrap();
         assert_eq!(members.len(), 8);
-        assert!(members.iter().all(|m| m["id"] != "g0000009"));
+        assert!(members.iter().all(|m| m["name"] != "Guest 9"));
         nine.shutdown_for_test();
         for g in all { g.shutdown_for_test(); }
         h.shutdown_for_test();
