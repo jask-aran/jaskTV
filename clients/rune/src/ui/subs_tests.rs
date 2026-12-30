@@ -116,6 +116,21 @@ fn an_unchanged_cue_is_parsed_once_across_frames() {
     assert!(rect(rt, "Someone else").is_some(), "the new cue is drawn");
 }
 
+/// With the controls hidden, drawing the player does not plan its control row; showing them plans it.
+#[test]
+fn a_hidden_player_does_not_plan_its_control_row() {
+    let _lock = crate::i18n::lock_locale();
+    let mut rt = runtime();
+    film(&mut rt);
+    rt.update(|s, _| { s.play.as_mut().unwrap().tv_controls_hidden = true; });
+    let _ = crate::ui::take_dense_plans();
+    for _ in 0..5 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+    assert_eq!(crate::ui::take_dense_plans(), 0, "the hidden player planned its control row every frame");
+    rt.update(|s, _| { let p = s.play.as_mut().unwrap(); p.tv_controls_hidden = false; p.controls_pinned = true; });
+    for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+    assert!(crate::ui::take_dense_plans() > 0, "a shown player still plans its control row");
+}
+
 /// With subtitles off and none from outside, polling a film reads no subtitle timing; turning one on reads it again.
 #[test]
 fn a_film_with_subtitles_off_reads_no_timing_while_polling() {

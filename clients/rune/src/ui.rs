@@ -9075,6 +9075,13 @@ fn desktop_dense_plan_width(
     width + gap * (children - 1.0).max(0.0)
 }
 
+#[cfg(test)]
+thread_local! { static DENSE_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// How many times the player's control row was planned since the last call.
+#[cfg(test)]
+pub(crate) fn take_dense_plans() -> usize { DENSE_PLANS.with(|c| c.replace(0)) }
+
 /// Fits all applicable desktop dense controls if they fit with room; otherwise keeps the
 /// highest-priority core controls, replaces the rest with a More pill, and guarantees the
 /// modelled row fits `bar_w` (no wrap to a third line). The More sheet behind the pill carries
@@ -9107,6 +9114,8 @@ fn desktop_dense_plan(
     // Watch alongside is offered for this picture.
     alongside: bool,
 ) -> DesktopDensePlan {
+    #[cfg(test)]
+    DENSE_PLANS.with(|c| c.set(c.get() + 1));
     let labels = row_secondary && !compact;
     let skips = (!live || rewinds) && !centre;
     let direct_alongside = alongside && !centre && !tv;
@@ -9557,13 +9566,21 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // width (see player_row_density), so the row never wraps onto a second line at the
     // native TV tokens, shrinks into overlap on a narrow (portrait/multi-window) screen,
     // or clips duration digits when the time text grows past an hour.
+    let live = p.is_live();
+    let playing = p.playing();
+    let shown = p.controls_shown(s.clock, playing);
+    // The list of devices hangs over its button.
+    #[cfg(linked)]
+    let shown = shown || s.devices.over_button;
     let bar_w_early = (w - pad_l - pad_r).max(1.0);
-    let time_w = player_time_width(
-        &player_time_text(p.scrub.unwrap_or(t), dur, p.is_live()),
-        if tv { tv_metrics::PLAYER_TIME } else { 14.0 },
-    );
+    let time_w = if shown {
+        player_time_width(
+            &player_time_text(p.scrub.unwrap_or(t), dur, live),
+            if tv { tv_metrics::PLAYER_TIME } else { 14.0 },
+        )
+    } else { 0.0 };
     let compact = w < 900.0 && !tv;
-    let (dense_btn, bar_gap, row_secondary) = player_row_density(bar_w_early, tv, phone, time_w);
+    let (dense_btn, bar_gap, row_secondary) = if shown { player_row_density(bar_w_early, tv, phone, time_w) } else { (PHONE_BTN, 8.0, false) };
     // Every platform shares one bottom chrome: the seek bar across the full width and the controls under it, with
     // whatever doesn't fit behind a More pill (see desktop_dense_plan). On a phone play/pause and the skips are in the
     // middle of the picture (`centre`). A TV has the desktop's row without the volume slider: the remote has volume keys.
@@ -9572,10 +9589,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let bar_bottom_pad = if phone { PHONE_BOTTOM_PAD } else if tv { tv_metrics::PLAYER_BOTTOM_PAD } else { 22.0 };
     let seek_h = if tv { tv_metrics::PLAYER_SEEK_H } else { 30.0 };
     let row_h = if phone || tv { btn } else { 48.0 };
-    let live = p.is_live();
-    let span = p.live_span(s.clock);
-
-    let playing = p.playing();
+    let span = if shown { p.live_span(s.clock) } else { None };
     // Controls with a button of their own on a phone and a TV. Video-only controls follow
     // the same engine/live guards as the More sheet. PiP is Android phone/tablet only and only
     // while playing; hiding it paused avoids a dead button (the press handler also guards).
@@ -9585,7 +9599,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_video = false;
     // A live stream has no other sound to go to, but it may have subtitles.
     #[cfg(engine)]
-    let live_subtitles = live && p.video.as_ref().is_some_and(|v| v.tracks().iter().any(|t| t.kind == 2 && t.readable));
+    let live_subtitles = live && shown && p.video.as_ref().is_some_and(|v| v.tracks().iter().any(|t| t.kind == 2 && t.readable));
     #[cfg(not(engine))]
     let live_subtitles = false;
     let direct_tracks = direct_video || live_subtitles;
@@ -9597,7 +9611,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let direct_cast = false;
     // Its remote has the volume: a TV has a button only while the app's own sound is down, to put it back.
     let quiet = p.muted || p.volume < 0.99;
-    let mut dense_plan = {
+    let mut dense_plan = if shown {
         let desktop_time_w = player_time_width(&player_time_text(dur, dur, live), 14.0);
         desktop_dense_plan(
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
@@ -9605,15 +9619,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             direct_cast, cfg!(not(target_os = "android")) && safe == [0.0; 4], s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
             alongside_here(s),
         )
-    };
+    } else { DesktopDensePlan::default() };
     if live { dense_plan.speed = false; }
     let seek_w = bar_w_early;
     // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
-    let seek_bottom = pad_b + bar_bottom_pad + row_h + bar_gap + seek_h;
-    let shown = p.controls_shown(s.clock, playing);
-    // The list of devices hangs over its button.
-    #[cfg(linked)]
-    let shown = shown || s.devices.over_button;
+    let seek_bottom = if shown { pad_b + bar_bottom_pad + row_h + bar_gap + seek_h } else { 0.0 };
     let filled = p.filled(w, h);
     p.drawn_filled.set(filled);
     let fit = if filled {
