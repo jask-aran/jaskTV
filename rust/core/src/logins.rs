@@ -1082,12 +1082,29 @@ fn located(core: &Core) -> Option<Value> {
 
 /// What other devices are watching, from the home server if it answers, else this core's cached rows. Asks no provider.
 pub(crate) fn snapshot(core: &Core) -> Value {
-    located(core).unwrap_or_else(|| table_mode(core, false))
+    table_view(core, true, false)
 }
 
 /// This core's cached rows alone, without asking the home server or refreshing any provider's count.
 pub(crate) fn snapshot_local(core: &Core) -> Value {
-    table_mode(core, false)
+    table_view(core, false, false)
+}
+
+/// The one door to the table for multiview: `remote` asks the home server first, `refresh` lets the provider be asked again.
+pub(crate) fn table_view(core: &Core, remote: bool, refresh: bool) -> Value {
+    remote.then(|| located(core)).flatten().unwrap_or_else(|| table_mode(core, refresh))
+}
+
+/// Whether a gate hold still stands for a stream playing here, by the rule `here` shows rows by. `claimed`: the app's
+/// player says it plays this key, so the hold's age doesn't matter (catch-up sends no progress and its hold lapses).
+pub(crate) fn hold_counts(core: &Core, h: &crate::api::gate::Held, claimed: bool) -> bool {
+    if !h.kind.watched() {
+        return false;
+    }
+    if core.link.in_app() {
+        return claimed || h.since.elapsed() <= if h.live { SILENT } else { BEGUN };
+    }
+    h.kind != Use::Play || h.said || h.since.elapsed() <= ASKED
 }
 
 /// How many fresh other-device watchers `playlist` has in `table`, and the first row (the holder card, before its name).

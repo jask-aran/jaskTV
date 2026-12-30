@@ -5,8 +5,10 @@
 //!
 //! A login is `provider::source_key`, as in provider.rs and logins.rs. Free channels and your own files have no login
 //! and take no slot; they fill whatever panes are left under the device's cap (four on a PC or TV, two on a phone).
-//! A stream already playing here is counted once, by matching its key; nothing else is accepted above the login's
-//! allowance. Another device's holder, from the same cached view used to count its streams, refuses only that pane.
+//! What plays here now is one list of (login, key): the gate's rows (catch-up too) joined with the app's player by key,
+//! so nothing is counted twice. A playing key is used up by the first pane that asks for it, in any session; a second
+//! pane with the same key costs a stream like any other. Nothing else is accepted above the login's allowance. Another
+//! device's holder, from the same cached view used to count its streams, refuses only that pane.
 
 use crate::logins::{Open, Use};
 use crate::Core;
@@ -115,7 +117,8 @@ struct Login {
     remote: usize,
     /// The first of those, as the in-use card expects it.
     blocker: Option<Value>,
-    /// Remote watchers plus local playback and gate streams already counted here.
+    /// Streams counted on the login. The world gives the other devices' count; `with_claims` adds what plays here and
+    /// what other sessions claimed.
     used: usize,
 }
 
@@ -151,6 +154,18 @@ trait Lookup {
     fn login(&self, key: &str) -> Option<String>;
 }
 
+/// What claiming reads besides this file's own sessions, in one place, so a test can stand in for it and count what
+/// asks a provider.
+trait World: Lookup {
+    /// What plays here now, as (login, key), once each.
+    fn playing(&self) -> Vec<(String, String)>;
+    /// The table of who watches. `remote`: the home server first. `refresh`: let the provider be asked again; claiming
+    /// and reading capacity never do.
+    fn view(&self, remote: bool, refresh: bool) -> Value;
+    /// The enabled paid logins with their cached allowances; `used` is the other devices' count alone.
+    fn accounts(&self, view: &Value) -> Vec<Login>;
+}
+
 struct CoreLookup<'a>(&'a Core);
 
 impl Lookup for CoreLookup<'_> {
@@ -183,7 +198,7 @@ impl Lookup for CoreLookup<'_> {
 }
 
 /// A media key's source and (for a playlist) its login, or None when playback could not find it.
-fn resolve(key: &str, look: &dyn Lookup) -> Option<(Source, Option<String>)> {
+fn resolve(key: &str, look: &(impl Lookup + ?Sized)) -> Option<(Source, Option<String>)> {
     if let Some(id) = key.strip_prefix("own:") {
         if id.is_empty() || !look.own(key, id) {
             return None;
@@ -250,76 +265,92 @@ fn holder_row(core: &Core, row: Value) -> Value {
     holder
 }
 
-/// Keys playing in this app's player (its single item and any multiview panes announced in presence), with their login.
-fn playing(core: &Core) -> Vec<(String, String)> {
-    let presence = crate::lanpeer::local_presence();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let items = presence["item"]
-        .is_object()
-        .then(|| presence["item"].clone())
-        .into_iter()
-        .chain(presence["panes"].as_array().into_iter().flatten().filter_map(|pane| pane.get("item").filter(|v| v.is_object()).cloned()));
-    for value in items {
-        let Ok(item) = serde_json::from_value::<crate::CastItem>(value) else { continue };
-        let Some(key) = item.media_key() else { continue };
-        let Some(login) = core.api.login_of_key(core, &key) else { continue };
-        if seen.insert(key.clone()) {
-            out.push((login, key));
-        }
+impl World for CoreLookup<'_> {
+    fn playing(&self) -> Vec<(String, String)> {
+        let core = self.0;
+        let player: Vec<(String, String)> = presence_keys(&crate::lanpeer::local_presence()).into_iter().filter_map(|k| Some((core.api.login_of_key(core, &k)?, k))).collect();
+        let gates = crate::api::gate::GATE
+            .held()
+            .into_iter()
+            .filter_map(|h| {
+                let key = h.key.clone()?;
+                let claimed = player.iter().any(|(l, k)| *l == h.login && *k == key);
+                crate::logins::hold_counts(core, &h, claimed).then_some((h.login, key))
+            })
+            .collect();
+        join(gates, player)
     }
-    out
+
+    fn view(&self, remote: bool, refresh: bool) -> Value {
+        crate::logins::table_view(self.0, remote, refresh)
+    }
+
+    fn accounts(&self, view: &Value) -> Vec<Login> {
+        let core = self.0;
+        core.provider
+            .logins()
+            .into_iter()
+            .map(|(key, name, uids)| {
+                let allowed = core.provider.streams_allowed(&key).max(1);
+                let uid = uids.first().map(String::as_str).unwrap_or_default();
+                let (remote, blocker) = crate::logins::watchers(view, core, uid).map(|(n, first)| (n, first.map(|row| holder_row(core, row)))).unwrap_or((0, None));
+                Login { key, name, allowed, remote, blocker, used: remote }
+            })
+            .collect()
+    }
 }
 
-/// A gate stream and the app's player on one login are usually the same stream; count the larger, not the sum.
-fn used_baseline(remote: usize, gates: usize, player: usize) -> usize {
-    remote + gates.max(player)
-}
-
-/// The enabled paid logins with their cached allowances and what was already in use.
-fn accounts(core: &Core, table: &Value, playing: &[(String, String)]) -> Vec<Login> {
-    let gates = crate::api::gate::GATE.held();
-    core.provider
-        .logins()
-        .into_iter()
-        .map(|(key, name, uids)| {
-            let allowed = core.provider.streams_allowed(&key).max(1);
-            let uid = uids.first().map(String::as_str).unwrap_or_default();
-            let (remote, blocker) = crate::logins::watchers(table, core, uid)
-                .map(|(n, first)| (n, first.map(|row| holder_row(core, row))))
-                .unwrap_or((0, None));
-            let gate = gates.iter().filter(|h| h.login == key && matches!(h.kind, Use::Play | Use::Preview)).count();
-            let player = playing.iter().filter(|p| p.0.as_str() == key.as_str()).count();
-            let used = used_baseline(remote, gate, player);
-            Login { key, name, allowed, remote, blocker, used }
-        })
-        .collect()
-}
-
-fn claim_counts(sessions: &BTreeMap<String, Vec<Held>>, except: Option<&str>, playing: &[(String, String)]) -> BTreeMap<String, usize> {
-    let mut out = BTreeMap::new();
-    for (session, held) in sessions {
-        if Some(session.as_str()) == except {
-            continue;
-        }
-        for h in held.iter().filter(|h| h.source == Source::Login) {
-            let Some(login) = &h.login else { continue };
-            if playing.iter().any(|(l, k)| l == login && k == &h.key) {
-                continue;
+/// The media keys the app's player says it plays: its item and its panes' items, and a plain `mediaKey` for what a
+/// cast item can't hold (a catch-up programme, `past|`). The app's player has to send that one.
+fn presence_keys(presence: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in std::iter::once(presence).chain(presence["panes"].as_array().into_iter().flatten()) {
+        let item = v.get("item").filter(|i| i.is_object()).and_then(|i| serde_json::from_value::<crate::CastItem>(i.clone()).ok()).and_then(|i| i.media_key());
+        let plain = v["mediaKey"].as_str().filter(|k| !k.is_empty()).map(str::to_string);
+        for k in item.into_iter().chain(plain) {
+            if !out.contains(&k) {
+                out.push(k);
             }
-            *out.entry(login.clone()).or_default() += 1;
         }
     }
     out
 }
 
-/// Add the claims other sessions hold to each login's used count.
-fn with_claims(logins: &[Login], sessions: &BTreeMap<String, Vec<Held>>, except: Option<&str>, playing: &[(String, String)]) -> Vec<Login> {
-    let extra = claim_counts(sessions, except, playing);
-    logins
+/// The gate's holds and the app's player on one list, a stream that is in both only once (matched by login and key).
+fn join(gates: Vec<(String, String)>, player: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out = gates;
+    for p in player {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Each login's used count: other devices, plus what plays here, plus other sessions' claims. A claim of a playing key
+/// is that stream itself, once; the playing keys no claim covers are returned, for this call's panes to take over.
+fn with_claims(logins: &[Login], sessions: &BTreeMap<String, Vec<Held>>, except: Option<&str>, playing: &[(String, String)]) -> (Vec<Login>, Vec<(String, String)>) {
+    let mut left = playing.to_vec();
+    let mut extra: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, held) in sessions.iter().filter(|(s, _)| Some(s.as_str()) != except) {
+        for h in held.iter().filter(|h| h.source == Source::Login) {
+            let Some(login) = h.login.as_deref() else { continue };
+            match left.iter().position(|(l, k)| l == login && *k == h.key) {
+                Some(at) => {
+                    left.remove(at);
+                }
+                None => *extra.entry(login).or_default() += 1,
+            }
+        }
+    }
+    let out = logins
         .iter()
-        .map(|l| Login { used: l.used.saturating_add(extra.get(&l.key).copied().unwrap_or(0)), ..l.clone() })
-        .collect()
+        .map(|l| {
+            let here = playing.iter().filter(|(login, _)| *login == l.key).count();
+            Login { used: l.remote + here + extra.get(l.key.as_str()).copied().unwrap_or(0), ..l.clone() }
+        })
+        .collect();
+    (out, left)
 }
 
 /// All retained panes (paid, free and own) on this device, less one session when it is being replaced.
@@ -350,6 +381,8 @@ fn room_note(limits: &[Limit]) -> Option<String> {
 
 /// Judge a set of panes against the logins, the device cap and the panes already retained. Pure.
 fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, String)], panes: &[Candidate]) -> Decision {
+    // Playing keys no claim covers yet: the first pane with one takes it over at no cost, a repeat pays.
+    let mut cover = playing.to_vec();
     let device_max = device_max.clamp(1, MAX_PANES);
     let mut used: Vec<usize> = logins.iter().map(|l| l.used).collect();
     let mut took = vec![false; logins.len()];
@@ -375,9 +408,11 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
                 rejected.push((id, Why::Busy));
                 continue;
             };
-            let already = playing.iter().any(|(l, k)| l.as_str() == login && k == &p.asked.key);
+            let covered = cover.iter().position(|(l, k)| l.as_str() == login && k == &p.asked.key);
             let allowed = logins[ix].allowed.max(1);
-            if !already {
+            if let Some(at) = covered {
+                cover.remove(at);
+            } else {
                 if used[ix] >= allowed {
                     if logins[ix].remote > 0 {
                         if let Some(holder) = &logins[ix].blocker {
@@ -433,29 +468,33 @@ fn decide(logins: &[Login], device_max: usize, kept: usize, playing: &[(String, 
 
 /// This core's cached rows alone: no home server, no provider refresh and no decoder.
 pub fn capacity(core: &Core, device_max: usize) -> Capacity {
-    let playing = playing(core);
-    let table = crate::logins::snapshot_local(core);
-    let logins = accounts(core, &table, &playing);
-    let sessions = SESSIONS.lock().unwrap();
-    let kept = retained(&sessions, None);
-    let tally = with_claims(&logins, &sessions, None, &playing);
-    decide(&tally, device_max, kept, &playing, &[]).capacity
+    capacity_in(&CoreLookup(core), &SESSIONS, device_max)
+}
+
+fn capacity_in(world: &dyn World, sessions: &Mutex<BTreeMap<String, Vec<Held>>>, device_max: usize) -> Capacity {
+    let playing = world.playing();
+    let logins = world.accounts(&world.view(false, false));
+    let sessions = sessions.lock().unwrap();
+    let (tally, left) = with_claims(&logins, &sessions, None, &playing);
+    decide(&tally, device_max, retained(&sessions, None), &left, &[]).capacity
 }
 
 /// Replace `session`'s claimed panes with the accepted ones, releasing what is left out. Claiming opens nothing.
 pub fn claim(core: &Core, session: &str, device_max: usize, panes: Vec<Asked>) -> Claimed {
-    let playing = playing(core);
-    let table = crate::logins::snapshot(core);
-    let logins = accounts(core, &table, &playing);
-    let look = CoreLookup(core);
+    claim_in(&CoreLookup(core), &SESSIONS, session, device_max, panes)
+}
+
+fn claim_in(world: &dyn World, sessions: &Mutex<BTreeMap<String, Vec<Held>>>, session: &str, device_max: usize, panes: Vec<Asked>) -> Claimed {
+    let playing = world.playing();
+    let logins = world.accounts(&world.view(true, false));
     let candidates: Vec<Candidate> = panes
         .iter()
-        .map(|asked| match resolve(&asked.key, &look) {
+        .map(|asked| match resolve(&asked.key, world) {
             Some((source, login)) => Candidate { asked: asked.clone(), source, login, valid: true },
             None => Candidate { asked: asked.clone(), source: Source::Own, login: None, valid: false },
         })
         .collect();
-    let mut sessions = SESSIONS.lock().unwrap();
+    let mut sessions = sessions.lock().unwrap();
     claim_into(&mut sessions, &logins, device_max, session, &playing, &candidates)
 }
 
@@ -468,8 +507,8 @@ fn claim_into(
     panes: &[Candidate],
 ) -> Claimed {
     let kept = retained(sessions, Some(session));
-    let tally = with_claims(logins, sessions, Some(session), playing);
-    let Decision { accepted, held, rejected, capacity, note } = decide(&tally, device_max, kept, playing, panes);
+    let (tally, left) = with_claims(logins, sessions, Some(session), playing);
+    let Decision { accepted, held, rejected, capacity, note } = decide(&tally, device_max, kept, &left, panes);
     remember(sessions, session, held);
     Claimed { accepted, rejected, note: note.or_else(|| capacity.note.clone()), capacity }
 }
@@ -515,7 +554,7 @@ mod tests {
     use super::*;
 
     fn login(key: &str, name: &str, allowed: usize, used: usize) -> Login {
-        Login { key: key.into(), name: name.into(), allowed, remote: 0, blocker: None, used }
+        Login { key: key.into(), name: name.into(), allowed, remote: used, blocker: None, used }
     }
 
     fn asked(id: &str, key: &str) -> Asked {
@@ -532,9 +571,8 @@ mod tests {
     }
 
     fn capacity_from(logins: &[Login], sessions: &BTreeMap<String, Vec<Held>>, playing: &[(String, String)], device_max: usize) -> Capacity {
-        let kept = retained(sessions, None);
-        let tally = with_claims(logins, sessions, None, playing);
-        decide(&tally, device_max, kept, playing, &[]).capacity
+        let (tally, left) = with_claims(logins, sessions, None, playing);
+        decide(&tally, device_max, retained(sessions, None), &left, &[]).capacity
     }
 
     #[test]
@@ -580,12 +618,13 @@ mod tests {
         assert_eq!(got.rejected, vec![("p1".to_string(), Why::Limit)]);
         assert_eq!(got.note.as_deref(), Some(ONE_STREAM));
         assert_eq!(got.capacity.panes, 0);
-        let mixed = [paid("p0", "a"), pane("p1", "live|free|nasa", Source::Free, None, true)];
-        let got = decide(&logins, 4, 0, &[], &[paid("p0", "a"), paid("p1", "a"), pane("p2", "live|free|nasa", Source::Free, None, true)]);
-        assert_eq!(got.accepted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["p0"]);
-        assert_eq!(got.rejected.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["p1", "p2"], "device cap stops free panes too");
-        let one = decide(&logins, 4, 0, &[], &mixed);
-        assert_eq!(one.accepted.len(), 2);
+        // A free pane beside the paid one is fine up to the device's own limit; only the second paid pane is refused.
+        let free = pane("p2", "live|free|nasa", Source::Free, None, true);
+        let got = decide(&logins, 4, 0, &[], &[paid("p0", "a"), paid("p1", "a"), free.clone()]);
+        assert_eq!(got.accepted.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["p0", "p2"]);
+        assert_eq!(got.rejected, vec![("p1".to_string(), Why::Limit)]);
+        let got = decide(&logins, 1, 0, &[], &[paid("p0", "a"), free]);
+        assert_eq!(got.rejected, vec![("p2".to_string(), Why::Busy)], "the device's own cap stops the free pane");
     }
 
     #[test]
@@ -617,22 +656,51 @@ mod tests {
     }
 
     #[test]
-    fn an_already_playing_stream_is_kept_once_and_another_cannot_take_its_slot() {
+    fn a_playing_key_is_used_up_by_one_pane_and_a_repeat_pays() {
         let key = "live|a|1".to_string();
-        let logins = vec![login("a", "Playlist A", 1, used_baseline(0, 1, 1))];
+        let logins = vec![login("a", "Playlist A", 1, 0)];
         let playing = vec![("a".to_string(), key.clone())];
-        assert_eq!(logins[0].used, 1, "the gate play and the player are one stream");
         let mut sessions = BTreeMap::new();
         let kept = claim_into(&mut sessions, &logins, 4, "s1", &playing, &[pane("p0", &key, Source::Login, Some("a"), true)]);
         assert_eq!(kept.accepted.len(), 1);
         assert_eq!(kept.capacity.limits[0].used, 1, "the playing stream is counted once");
         assert_eq!(kept.note.as_deref(), Some(ONE_STREAM));
-        let other = claim_into(&mut sessions, &logins, 4, "s1", &playing, &[pane("p0", "live|a|2", Source::Login, Some("a"), true)]);
+        let other = claim_into(&mut BTreeMap::new(), &logins, 4, "s1", &playing, &[pane("p0", "live|a|2", Source::Login, Some("a"), true)]);
         assert!(other.accepted.is_empty(), "a different key may not take the occupied slot");
         assert_eq!(other.rejected, vec![("p0".to_string(), Why::Limit)]);
-        assert_eq!(used_baseline(0, 1, 0), 1, "a core-run ffmpeg stream with no player is still counted");
-        assert_eq!(used_baseline(1, 0, 0), 1, "a remote watcher is counted");
-        assert_eq!(used_baseline(0, 0, 1), 1, "a player with no gate hold is counted");
+        let twice = claim_into(&mut BTreeMap::new(), &logins, 4, "s1", &playing, &[pane("p0", &key, Source::Login, Some("a"), true), pane("p1", &key, Source::Login, Some("a"), true)]);
+        assert_eq!(twice.accepted.len(), 1, "the same channel twice in one call opens a second connection");
+        assert_eq!(twice.rejected, vec![("p1".to_string(), Why::Limit)]);
+        let again = claim_into(&mut sessions, &logins, 4, "s2", &playing, &[pane("p0", &key, Source::Login, Some("a"), true)]);
+        assert_eq!(again.rejected, vec![("p0".to_string(), Why::Limit)], "another session's claim uses the key up too");
+        assert_eq!(again.capacity.limits[0].used, 1);
+        let roomy = vec![login("a", "Playlist A", 2, 0)];
+        let both = claim_into(&mut BTreeMap::new(), &roomy, 4, "s1", &playing, &[pane("p0", &key, Source::Login, Some("a"), true), pane("p1", &key, Source::Login, Some("a"), true)]);
+        assert_eq!((both.accepted.len(), both.capacity.limits[0].used), (2, 2), "the repeat costs one stream of a two-stream login");
+    }
+
+    #[test]
+    fn a_catch_up_stream_is_one_playing_stream_kept_by_its_key() {
+        let past = "past|a|5|1700000000|60".to_string();
+        let logins = vec![login("a", "Playlist A", 1, 0)];
+        let playing = join(vec![], vec![("a".to_string(), past.clone())]);
+        assert_eq!(playing.len(), 1, "the player's key stands once its gate hold has lapsed");
+        let same = claim_into(&mut BTreeMap::new(), &logins, 4, "s1", &playing, &[pane("p0", &past, Source::Login, Some("a"), true)]);
+        assert_eq!((same.accepted.len(), same.capacity.limits[0].used), (1, 1), "the playing programme itself is not refused");
+        let other = claim_into(&mut BTreeMap::new(), &logins, 4, "s1", &playing, &[pane("p0", "live|a|2", Source::Login, Some("a"), true)]);
+        assert_eq!(other.rejected, vec![("p0".to_string(), Why::Limit)], "another channel can't be opened beside it");
+    }
+
+    #[test]
+    fn the_gate_and_the_player_join_by_key_and_the_presence_keys_are_read() {
+        let (a, b) = (("a".to_string(), "live|a|1".to_string()), ("a".to_string(), "live|a|2".to_string()));
+        assert_eq!(join(vec![a.clone()], vec![a.clone()]), vec![a.clone()], "one stream in both is one");
+        assert_eq!(join(vec![a.clone()], vec![b.clone()]), vec![a, b], "two different keys are two streams");
+        let presence = json!({ "item": { "kind": "live", "playlist": "p", "id": "7", "title": "", "position": 0, "duration": 0 }, "panes": [{ "mediaKey": "past|p|5|1700000000|60" }, { "mediaKey": "past|p|5|1700000000|60" }] });
+        assert!(presence_keys(&presence).contains(&"live|p|7".to_string()), "the cast item's key");
+        assert!(presence_keys(&presence).contains(&"past|p|5|1700000000|60".to_string()));
+        assert_eq!(presence_keys(&presence).iter().filter(|k| k.starts_with("past|")).count(), 1);
+        assert!(presence_keys(&json!({})).is_empty());
     }
 
     #[test]
@@ -699,18 +767,70 @@ mod tests {
         assert_eq!(resolve("own:film-1", &fake), Some((Source::Own, None)));
     }
 
+    /// A world with a counting stand-in for whatever asks a provider: only a `view` with `refresh` does.
+    struct Stand {
+        playing: Vec<(String, String)>,
+        logins: Vec<Login>,
+        known: HashSet<String>,
+        asks: std::cell::Cell<usize>,
+        views: std::cell::Cell<usize>,
+    }
+
+    impl Stand {
+        fn new(logins: Vec<Login>, playing: &[&str], known: &[&str]) -> Stand {
+            let playing = playing.iter().map(|k| (k.split('|').nth(1).unwrap().to_string(), k.to_string())).collect();
+            Stand { playing, logins, known: known.iter().map(|k| k.to_string()).collect(), asks: Default::default(), views: Default::default() }
+        }
+    }
+
+    impl Lookup for Stand {
+        fn playlist(&self, _uid: &str) -> Option<String> { Some("XTREAM".into()) }
+        fn known(&self, key: &str) -> bool { self.known.contains(key) }
+        fn free_channel(&self, id: &str) -> bool { id == "nasa" }
+        fn own(&self, _key: &str, id: &str) -> bool { id == "film" }
+        fn login(&self, key: &str) -> Option<String> { key.split('|').nth(1).map(str::to_string) }
+    }
+
+    impl World for Stand {
+        fn playing(&self) -> Vec<(String, String)> { self.playing.clone() }
+        fn view(&self, _remote: bool, refresh: bool) -> Value {
+            self.views.set(self.views.get() + 1);
+            self.asks.set(self.asks.get() + usize::from(refresh));
+            Value::Null
+        }
+        fn accounts(&self, _view: &Value) -> Vec<Login> { self.logins.clone() }
+    }
+
     #[test]
-    fn a_full_login_claim_uses_the_cached_view_and_never_refreshes_the_provider() {
-        let mut requests = 0;
-        crate::logins::refresh_counts(false, || requests += 1);
-        assert_eq!(requests, 0, "a cached holder lookup schedules no provider count");
-        crate::logins::refresh_counts(true, || requests += 1);
-        assert_eq!(requests, 1);
-        let logins = vec![login("a", "Playlist A", 1, 1)];
-        let mut sessions = BTreeMap::new();
-        let got = claim_into(&mut sessions, &logins, 4, "s1", &[], &[paid("p0", "a")]);
-        assert!(got.accepted.is_empty());
-        assert_eq!(got.rejected, vec![("p0".to_string(), Why::Limit)]);
+    fn claim_in_and_capacity_in_ask_no_provider_on_a_full_login_a_refused_claim_or_a_read() {
+        let world = Stand::new(vec![login("a", "Playlist A", 1, 0)], &["live|a|1"], &["live|a|1", "live|a|2"]);
+        let sessions = Mutex::new(BTreeMap::new());
+        let full = claim_in(&world, &sessions, "s1", 4, vec![asked("p0", "live|a|2")]);
+        assert!(full.accepted.is_empty());
+        assert_eq!(full.rejected, vec![("p0".to_string(), Why::Limit)], "the playing channel holds the one stream");
+        let bad = claim_in(&world, &sessions, "s1", 4, vec![asked("p0", "live|a|zzz"), asked("p1", "own:missing")]);
+        assert_eq!(bad.rejected, vec![("p0".to_string(), Why::Busy), ("p1".to_string(), Why::Busy)], "keys that do not resolve are refused");
+        let read = capacity_in(&world, &sessions, 4);
+        assert_eq!((read.panes, read.limits[0].used), (0, 1));
+        assert_eq!(world.views.get(), 3, "each call read the table once");
+        assert_eq!(world.asks.get(), 0, "none of them asked a provider to count");
+    }
+
+    #[test]
+    fn claim_in_counts_what_plays_and_what_other_sessions_hold_through_the_real_path() {
+        let world = Stand::new(vec![login("a", "Playlist A", 2, 0)], &["live|a|1"], &["live|a|1", "live|a|2", "live|a|3"]);
+        let sessions = Mutex::new(BTreeMap::new());
+        let first = claim_in(&world, &sessions, "s1", 4, vec![asked("p0", "live|a|1"), asked("p1", "live|a|1")]);
+        assert_eq!(first.accepted.len(), 2, "the playing key once for nothing, its repeat for the second stream");
+        assert_eq!(first.capacity.limits[0].used, 2);
+        let second = claim_in(&world, &sessions, "s2", 4, vec![asked("q0", "live|a|1"), asked("q1", "live|a|3")]);
+        assert!(second.accepted.is_empty(), "the other session's claims fill both streams");
+        assert_eq!(second.rejected.len(), 2);
+        let freed = claim_in(&world, &sessions, "s1", 4, vec![]);
+        assert!(freed.accepted.is_empty());
+        let third = claim_in(&world, &sessions, "s2", 4, vec![asked("q0", "live|a|1"), asked("q1", "live|a|3")]);
+        assert_eq!(third.accepted.len(), 2, "released slots come back, and the playing key is taken over");
+        assert_eq!(world.asks.get(), 0);
     }
 
     #[test]

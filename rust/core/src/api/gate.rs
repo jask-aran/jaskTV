@@ -189,6 +189,8 @@ pub(crate) struct Held {
     pub id: u64,
     pub login: String,
     pub kind: Use,
+    /// The media key it plays, when known: a player's pane and a core stream have one, background work has none.
+    pub key: Option<String>,
     /// A live channel, as far as is known.
     pub live: bool,
     pub since: Instant,
@@ -220,6 +222,7 @@ struct Login {
 struct Running {
     id: u64,
     login: Option<String>,
+    key: String,
     by: Option<IpAddr>,
     stop: Arc<Stop>,
     since: Instant,
@@ -363,17 +366,17 @@ impl Gate {
                     Kind::Save => Use::Save,
                     Kind::Idle => Use::Idle,
                 };
-                out.push(Held { id: h.id, login: login.clone(), kind, live: false, since: h.since, said: false });
+                out.push(Held { id: h.id, login: login.clone(), kind, key: None, live: false, since: h.since, said: false });
             }
             if wanted {
                 for p in state.at_play(login) {
-                    out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, live: p.key.starts_with("live|"), since: p.at, said: p.heard > p.at });
+                    out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, key: Some(p.key.clone()), live: p.key.starts_with("live|"), since: p.at, said: p.heard > p.at });
                 }
             }
         }
         for s in &state.streams {
             if let Some(login) = &s.login {
-                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, live: false, since: s.since, said: true });
+                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, key: Some(s.key.clone()), live: false, since: s.since, said: true });
             }
         }
         out.sort_by_key(|h| h.id);
@@ -472,7 +475,7 @@ impl Gate {
             return None;
         }
         let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-        state.streams.push(Running { id, login: login.map(str::to_string), by, stop: stop.clone(), since: Instant::now() });
+        state.streams.push(Running { id, login: login.map(str::to_string), key: key.to_string(), by, stop: stop.clone(), since: Instant::now() });
         crate::logins::news();
         Some(Streaming { gate: self, id, stop, look })
     }
