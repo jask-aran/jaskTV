@@ -14,6 +14,7 @@
 //! and notes are fixed sentences, so a key can't be echoed by whatever a service says.
 
 use super::*;
+use jasktv_engine::release;
 use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Mutex;
@@ -194,13 +195,14 @@ impl Debrid {
         let Some(k) = active else { return HashMap::new() };
         // Real-Debrid has no documented instant-availability endpoint; its undocumented one is left alone.
         if k.service == Service::RealDebrid || refs.is_empty() { return HashMap::new(); }
+        let scope = super::addons::short(&k.key);
         let mut pending: Vec<(String, String)> = Vec::new();
         {
             let mut cache = self.checks.lock().unwrap();
             cache.retain(|_, (at, _)| at.elapsed() < CHECKED);
             for r in refs {
                 let norm = r.hash.trim().to_ascii_lowercase();
-                if norm.is_empty() || cache.contains_key(&cache_key(k.service, &norm)) { continue; }
+                if norm.is_empty() || cache.contains_key(&cache_key(k.service, &scope, &norm)) { continue; }
                 if let Some(i) = pending.iter().position(|(h, _)| *h == norm) {
                     if pending[i].1.is_empty() { pending[i].1 = magnet_of(r, &norm); }
                 } else {
@@ -219,7 +221,7 @@ impl Debrid {
             let mut cache = self.checks.lock().unwrap();
             for h in &hashes {
                 let hit = found.as_ref().is_some_and(|set| set.contains(h));
-                cache.insert(cache_key(k.service, h), (now, hit));
+                cache.insert(cache_key(k.service, &scope, h), (now, hit));
             }
         }
         let mut out = HashMap::new();
@@ -227,7 +229,7 @@ impl Debrid {
         for r in refs {
             let norm = r.hash.trim().to_ascii_lowercase();
             if norm.is_empty() { continue; }
-            if cache.get(&cache_key(k.service, &norm)).is_some_and(|(_, hit)| *hit) {
+            if cache.get(&cache_key(k.service, &scope, &norm)).is_some_and(|(_, hit)| *hit) {
                 out.insert(r.hash.to_string(), k.service);
             }
         }
@@ -278,7 +280,10 @@ impl Debrid {
     fn torbox_open(&self, key: &str, r: &TorrentRef, magnet: &str, at: Option<(u32, u32)>) -> Play {
         let name = Service::TorBox.label();
         const BOUNDARY: &str = "----jasktvDebridBoundary9c1f";
-        let body = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\n{magnet}\r\n--{BOUNDARY}--\r\n");
+        // Details are off by default, and then the create response has no file list to choose from.
+        let body = format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\n{magnet}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"details\"\r\n\r\ntrue\r\n--{BOUNDARY}--\r\n"
+        );
         let kind = format!("multipart/form-data; boundary={BOUNDARY}");
         let (status, v) = match self.call("POST", &format!("{}/v1/api/torrents/createtorrent", self.bases.torbox), key, Some((kind.as_str(), body.as_str()))) {
             Ok(x) => x,
@@ -289,13 +294,23 @@ impl Debrid {
         let Some(torrent_id) = v["data"]["torrent_id"].as_i64().filter(|n| *n > 0) else {
             return Play::Fallback(open_failed(name));
         };
-        let entries = entries_of(&v["data"]["details"]["files"], &["name", "short_name"], "size");
-        let file_id = pick(&entries, r, at).unwrap_or(0);
+        let mut files = v["data"]["details"]["files"].clone();
+        if files.as_array().is_none_or(|f| f.is_empty()) {
+            let url = format!("{}/v1/api/torrents/myitem?id={torrent_id}&files=true", self.bases.torbox);
+            match self.call("GET", &url, key, None) {
+                Ok((200, item)) if item["success"] == true => files = item["data"]["files"].clone(),
+                Ok((200, _)) => return Play::Fallback(open_failed(name)),
+                Ok((status, _)) => return Play::Fallback(open_status(name, status)),
+                Err(()) => return Play::Fallback(open_offline(name)),
+            }
+        }
+        let entries = entries_of(&files, &["name", "short_name"], "size");
+        let Some(file_id) = pick(&entries, r, at) else { return Play::Fallback(open_failed(name)) };
         // Their download-link endpoint alone asks for the key as a query parameter; the player only ever gets the CDN
         // link it answers with, never this address.
         let url = format!("{}/v1/api/torrents/requestdl?token={}&torrent_id={torrent_id}&file_id={file_id}", crate::search::enc(key), self.bases.torbox);
         match self.call("GET", &url, key, None) {
-            Ok((200, v)) if v["success"] == true => match v["data"].as_str().filter(|u| usable_link(u)) {
+            Ok((200, v)) if v["success"] == true => match v["data"].as_str().filter(|u| safe_link(u, key)) {
                 Some(link) => Play::Link { url: link.to_string(), headers: Vec::new() },
                 None => Play::Fallback(open_failed(name)),
             },
@@ -319,7 +334,7 @@ impl Debrid {
         };
         let entries: Vec<Entry> = content.iter().enumerate().map(|(i, c)| (i as i64, c["path"].as_str().unwrap_or("").to_string(), c["size"].as_u64())).collect();
         let Some(ix) = pick(&entries, r, at) else { return Play::Fallback(open_failed(name)) };
-        match content.get(ix as usize).and_then(|c| c["link"].as_str()).filter(|u| usable_link(u)) {
+        match content.get(ix as usize).and_then(|c| c["link"].as_str()).filter(|u| safe_link(u, key)) {
             Some(link) => Play::Link { url: link.to_string(), headers: Vec::new() },
             None => Play::Fallback(open_failed(name)),
         }
@@ -346,8 +361,11 @@ impl Debrid {
         };
         if info["status"].as_str() == Some("waiting_files_selection") {
             let entries = entries_of(&info["files"], &["path"], "bytes");
-            let files = pick(&entries, r, at).map_or_else(|| "all".to_string(), |n| n.to_string());
-            let body = format!("files={}", crate::search::enc(&files));
+            let Some(chosen) = pick(&entries, r, at) else {
+                self.real_delete(key, &id);
+                return Play::Fallback(open_failed(name));
+            };
+            let body = format!("files={}", crate::search::enc(&chosen.to_string()));
             match self.call("POST", &format!("{base}/torrents/selectFiles/{id}"), key, Some(("application/x-www-form-urlencoded", body.as_str()))) {
                 Ok((200..=299, _)) => {}
                 Ok((status, _)) => {
@@ -374,7 +392,7 @@ impl Debrid {
         let Some(link) = real_link(&info, r, at) else { return Play::Fallback(open_failed(name)) };
         let body = format!("link={}", crate::search::enc(&link));
         match self.call("POST", &format!("{base}/unrestrict/link"), key, Some(("application/x-www-form-urlencoded", body.as_str()))) {
-            Ok((200, v)) => match v["download"].as_str().filter(|u| usable_link(u)) {
+            Ok((200, v)) => match v["download"].as_str().filter(|u| safe_link(u, key)) {
                 Some(url) => Play::Link { url: url.to_string(), headers: Vec::new() },
                 None => Play::Fallback(open_failed(name)),
             },
@@ -415,7 +433,7 @@ fn status_json(active: Option<&Key>) -> Value {
     })
 }
 
-fn cache_key(service: Service, hash: &str) -> String { format!("{}|{hash}", service.name()) }
+fn cache_key(service: Service, scope: &str, hash: &str) -> String { format!("{}|{scope}|{hash}", service.name()) }
 
 fn magnet_of(r: &TorrentRef, hash: &str) -> String {
     let magnet = r.magnet.trim();
@@ -436,18 +454,23 @@ fn open_status(name: &str, status: u16) -> String {
     }
 }
 
-/// TorBox's cached hashes: an object keyed by hash, or a list of objects with a `hash`.
+/// TorBox's cached hashes: an object keyed by hash, or a list of objects with a `hash`. Each object must carry its own
+/// hash agreeing with its key; any malformed entry makes the whole batch unknown.
 fn torbox_cached(v: &Value) -> Option<HashSet<String>> {
     if v["success"] != true { return None; }
     let data = &v["data"];
     let mut out = HashSet::new();
     if let Some(map) = data.as_object() {
-        for (hash, entry) in map {
-            if entry.is_object() { out.insert(hash.to_ascii_lowercase()); }
+        for (key, entry) in map {
+            if !entry.is_object() { return None; }
+            let hash = entry["hash"].as_str().filter(|h| !h.trim().is_empty())?;
+            if !key.trim().eq_ignore_ascii_case(hash.trim()) { return None; }
+            out.insert(hash.trim().to_ascii_lowercase());
         }
         Some(out)
     } else if let Some(list) = data.as_array() {
         for item in list {
+            if !item.is_object() { return None; }
             let hash = item["hash"].as_str().filter(|h| !h.trim().is_empty())?;
             out.insert(hash.trim().to_ascii_lowercase());
         }
@@ -469,8 +492,14 @@ fn premiumize_cached(v: &Value, n: usize) -> Option<Vec<bool>> {
     answers.iter().map(Value::as_bool).collect()
 }
 
-fn usable_link(url: &str) -> bool {
-    (url.starts_with("http://") || url.starts_with("https://")) && url.len() > "https://".len() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+/// A player-ready link: http(s) only, and not carrying the saved key in plain or percent-encoded form.
+fn safe_link(url: &str, key: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    if rest.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
+    if key.is_empty() { return true; }
+    if url.contains(key) { return false; }
+    let encoded = crate::search::enc(key).to_ascii_lowercase();
+    !url.to_ascii_lowercase().contains(encoded.as_str())
 }
 
 fn safe_id(id: &str) -> bool {
@@ -490,42 +519,41 @@ fn entries_of(files: &Value, names: &[&str], size_key: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// The file a torrent's `file` names, else the episode asked for, else its size, else the only or first video file.
+/// The file a torrent's `file` names, else the episode asked for, else the largest eligible video. An episode that
+/// can't be identified is not guessed at.
 fn pick(entries: &[Entry], r: &TorrentRef, at: Option<(u32, u32)>) -> Option<i64> {
     if entries.is_empty() { return None; }
-    let file = r.file.trim().to_ascii_lowercase();
-    let base = file.rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or("");
-    if !base.is_empty() {
-        let base_of = |p: &str| p.to_ascii_lowercase().rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or("").to_string();
-        let want = base.to_string();
-        if let Some((id, ..)) = entries.iter().find(|(_, p, _)| base_of(p) == want) { return Some(*id); }
-        if let Some((id, ..)) = entries.iter().find(|(_, p, _)| p.to_ascii_lowercase().ends_with(base)) { return Some(*id); }
+    let want = r.file.trim().to_ascii_lowercase();
+    if !want.is_empty() {
+        if let Some((id, ..)) = entries.iter().find(|(_, p, _)| release::is_video(p) && p.trim().to_ascii_lowercase() == want) { return Some(*id); }
+        let base = want.rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or("").to_string();
+        if !base.is_empty() {
+            let base_of = |p: &str| p.to_ascii_lowercase().rsplit(|c: char| c == '/' || c == '\\').next().unwrap_or("").to_string();
+            if let Some((id, ..)) = entries.iter().find(|(_, p, _)| release::is_video(p) && base_of(p) == base) { return Some(*id); }
+        }
     }
-    if let Some((s, e)) = at {
-        let tag = format!("s{s:02}e{e:02}");
-        if let Some((id, ..)) = entries.iter().find(|(_, p, _)| p.to_ascii_lowercase().contains(&tag)) { return Some(*id); }
+    let videos: Vec<&Entry> = entries.iter().filter(|(_, p, _)| release::is_video(p)).collect();
+    if let Some((season, episode)) = at {
+        return videos.iter().filter(|(_, p, _)| release::is_episode_file(p, season, episode)).max_by_key(|(_, _, n)| (*n).unwrap_or(0)).map(|(id, ..)| *id);
     }
-    if let Some(size) = r.size.filter(|n| *n > 0) {
-        if let Some((id, ..)) = entries.iter().find(|(_, _, n)| *n == Some(size)) { return Some(*id); }
-    }
-    if entries.len() == 1 { return Some(entries[0].0); }
-    let video = |p: &str| {
-        let p = p.to_ascii_lowercase();
-        [".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ts"].iter().any(|e| p.ends_with(e))
-    };
-    entries.iter().find(|(_, p, _)| video(p)).map(|(id, ..)| *id)
+    videos.iter().max_by_key(|(_, _, n)| (*n).unwrap_or(0)).map(|(id, ..)| *id)
 }
 
+fn selected(f: &Value) -> bool { f["selected"].as_i64() == Some(1) || f["selected"] == true }
+
+/// The link for the chosen file, only when it is selected and the links line up one-to-one with selected files.
 fn real_link(info: &Value, r: &TorrentRef, at: Option<(u32, u32)>) -> Option<String> {
     let files = info["files"].as_array()?;
     let links = info["links"].as_array()?;
-    if links.is_empty() { return None; }
     let entries = entries_of(&info["files"], &["path"], "bytes");
-    let chosen = pick(&entries, r, at);
-    let selected: Vec<i64> = files.iter().filter(|f| f["selected"].as_i64() == Some(1) || f["selected"] == true).filter_map(|f| f["id"].as_i64()).collect();
-    let order: Vec<i64> = if selected.is_empty() { files.iter().filter_map(|f| f["id"].as_i64()).collect() } else { selected };
-    let ix = chosen.and_then(|id| order.iter().position(|x| *x == id)).unwrap_or(0);
-    links.get(ix).or_else(|| links.first())?.as_str().filter(|l| !l.is_empty()).map(str::to_string)
+    let chosen = pick(&entries, r, at)?;
+    let file = files.iter().find(|f| f["id"].as_i64() == Some(chosen))?;
+    if !selected(file) { return None; }
+    let order: Vec<i64> = files.iter().filter(|f| selected(f)).filter_map(|f| f["id"].as_i64()).collect();
+    if order.len() != links.len() { return None; }
+    let ix = order.iter().position(|id| *id == chosen)?;
+    let link = links.get(ix)?.as_str().filter(|l| !l.is_empty())?;
+    Some(link.to_string())
 }
 
 #[cfg(test)]
@@ -546,17 +574,20 @@ mod tests {
         asked: Vec<Asked>,
         /// Answers every request with this status instead.
         says: Option<u16>,
+        /// Answers requests bearing these keys with these statuses.
+        refuse: HashMap<String, u16>,
+        /// Stalls these keys' answers, for timeout and late-answer tests.
+        delays: HashMap<String, Duration>,
         torbox_cached: Option<Value>,
         premiumize_cached: Option<Value>,
         account_info: Option<Value>,
         torbox_added: Option<Value>,
+        torbox_files: Option<Value>,
         requestdl: Option<Value>,
         directdl: Option<Value>,
         rd_info: Option<Value>,
         rd_info_after: Option<Value>,
         rd_unrestrict: Option<Value>,
-        /// Stalls every answer, for a timeout test.
-        slow: Option<Duration>,
     }
 
     fn pretend(set: impl FnOnce(&mut Pretend)) -> (String, Arc<Mutex<Pretend>>) {
@@ -568,31 +599,37 @@ mod tests {
         let all = state.clone();
         std::thread::spawn(move || {
             for mut r in server.incoming_requests() {
-                let mut body = String::new();
-                let _ = r.as_reader().read_to_string(&mut body);
-                let method = r.method().to_string();
-                let url = r.url().to_string();
-                let auth = r
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"))
-                    .and_then(|h| h.value.as_str().strip_prefix("Bearer ").map(str::to_string));
-                let (code, answer, slow) = {
-                    let mut s = all.lock().unwrap();
-                    s.asked.push(Asked { method: method.clone(), path: url.clone(), auth, body: body.clone() });
-                    let (code, answer) = route(&mut s, &method, &url, &body);
-                    (code, answer, s.slow)
-                };
-                if let Some(d) = slow { std::thread::sleep(d); }
-                let bytes = if code == 204 { Vec::new() } else { answer.to_string().into_bytes() };
-                let _ = r.respond(tiny_http::Response::from_data(bytes).with_status_code(code));
+                let all = all.clone();
+                std::thread::spawn(move || {
+                    let mut r = r;
+                    let mut body = String::new();
+                    let _ = r.as_reader().read_to_string(&mut body);
+                    let method = r.method().to_string();
+                    let url = r.url().to_string();
+                    let auth = r
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"))
+                        .and_then(|h| h.value.as_str().strip_prefix("Bearer ").map(str::to_string));
+                    let (code, answer, delay) = {
+                        let mut s = all.lock().unwrap();
+                        s.asked.push(Asked { method: method.clone(), path: url.clone(), auth: auth.clone(), body: body.clone() });
+                        let (code, answer) = route(&mut s, &method, &url, &body, auth.as_deref());
+                        let delay = auth.as_deref().and_then(|a| s.delays.get(a).copied());
+                        (code, answer, delay)
+                    };
+                    if let Some(d) = delay { std::thread::sleep(d); }
+                    let bytes = if code == 204 { Vec::new() } else { answer.to_string().into_bytes() };
+                    let _ = r.respond(tiny_http::Response::from_data(bytes).with_status_code(code));
+                });
             }
         });
         (base, state)
     }
 
-    fn route(s: &mut Pretend, method: &str, url: &str, _body: &str) -> (u16, Value) {
+    fn route(s: &mut Pretend, method: &str, url: &str, _body: &str, auth: Option<&str>) -> (u16, Value) {
         if let Some(code) = s.says { return (code, json!({ "error": "no" })); }
+        if let Some(code) = auth.and_then(|a| s.refuse.get(a).copied()) { return (code, json!({ "error": "no" })); }
         let path = url.split('?').next().unwrap_or(url);
         match (method, path) {
             ("GET", "/v1/api/user/me") => (200, json!({ "success": true, "data": { "id": 1 } })),
@@ -600,10 +637,18 @@ mod tests {
             ("GET", "/api/account/info") => (200, s.account_info.clone().unwrap_or_else(|| json!({ "status": "success" }))),
             ("POST", "/api/cache/check") => (200, s.premiumize_cached.clone().unwrap_or_else(|| json!({ "status": "success", "response": [] }))),
             ("GET", "/user") => (200, json!({ "id": 42, "username": "test" })),
+            // Documented default: no `details` unless asked, so no file list here.
             ("POST", "/v1/api/torrents/createtorrent") => (200, s.torbox_added.clone().unwrap_or_else(|| {
-                json!({ "success": true, "data": { "torrent_id": 7, "details": { "files": [{ "id": 3, "name": "Film.mkv", "size": 100 }] } } })
+                json!({ "success": true, "data": { "torrent_id": 7, "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "auth_id": "x" } })
             })),
-            ("GET", "/v1/api/torrents/requestdl") => (200, s.requestdl.clone().unwrap_or_else(|| json!({ "success": true, "data": "https://cdn.example/torbox/film" }))),
+            ("GET", "/v1/api/torrents/myitem") => (200, json!({ "success": true, "data": {
+                "id": 7,
+                "files": s.torbox_files.clone().unwrap_or_else(|| json!([{ "id": 3, "name": "Film.mkv", "size": 100 }])),
+            } })),
+            ("GET", "/v1/api/torrents/requestdl") => {
+                let id = url.split("file_id=").nth(1).and_then(|q| q.split('&').next()).unwrap_or("0");
+                (200, s.requestdl.clone().unwrap_or_else(|| json!({ "success": true, "data": format!("https://cdn.example/torbox/file/{id}") })))
+            }
             ("POST", "/api/transfer/directdl") => (200, s.directdl.clone().unwrap_or_else(|| {
                 json!({ "status": "success", "content": [{ "path": "Film.mkv", "size": 100, "link": "https://cdn.example/premiumize/film" }] })
             })),
@@ -636,12 +681,22 @@ mod tests {
         TorrentRef { hash, magnet, file: "Film.mkv", size: Some(100) }
     }
 
+    fn torbox_hit(hash: &str) -> Value {
+        let mut data = serde_json::Map::new();
+        data.insert(hash.to_string(), json!({ "hash": hash }));
+        json!({ "success": true, "data": Value::Object(data) })
+    }
+
+    fn directdl(entries: &[(&str, u64, &str)]) -> Value {
+        json!({ "status": "success", "content": entries.iter().map(|(p, s, l)| json!({ "path": p, "size": s, "link": l })).collect::<Vec<_>>() })
+    }
+
     #[test]
     fn torbox_cached_hashes_are_read_from_an_object_or_a_list_in_batches() {
         let hashes: Vec<String> = (0..150).map(|i| format!("{:040x}", i + 1)).collect();
         let mut data = serde_json::Map::new();
-        data.insert(hashes[0].to_ascii_uppercase(), json!({ "name": "A" }));
-        data.insert(hashes[105].clone(), json!({ "name": "B" }));
+        data.insert(hashes[0].to_ascii_uppercase(), json!({ "name": "A", "hash": hashes[0] }));
+        data.insert(hashes[105].clone(), json!({ "name": "B", "hash": hashes[105].to_ascii_uppercase() }));
         let (base, p) = pretend(|p| p.torbox_cached = Some(json!({ "success": true, "data": Value::Object(data) })));
         let d = on(&base);
         let refs: Vec<TorrentRef<'_>> = hashes.iter().map(|h| TorrentRef { hash: h, magnet: "", file: "", size: None }).collect();
@@ -667,6 +722,34 @@ mod tests {
         let got = on(&base).check_with(Some(&key(Service::TorBox, "tb-secret")), &one);
         assert_eq!(got.get(&hashes[3]), Some(&Service::TorBox));
         assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn torbox_objects_must_carry_their_own_agreeing_hash() {
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let refs = [TorrentRef { hash: A, magnet: "", file: "", size: None }, TorrentRef { hash: B, magnet: "", file: "", size: None }];
+        let object = |pairs: Vec<(&str, Value)>| {
+            json!({ "success": true, "data": Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) })
+        };
+        for bad in [
+            object(vec![(A, json!({ "hash": B })), (B, Value::Null)]),
+            object(vec![(A, json!({ "name": "A" }))]),
+            object(vec![(A, json!({ "hash": B }))]),
+            json!({ "success": true, "data": [{ "name": "A" }] }),
+            json!({ "success": true, "data": [null] }),
+        ] {
+            let (base, _p) = pretend(|p| p.torbox_cached = Some(bad));
+            let got = on(&base).check_with(Some(&key(Service::TorBox, "tb-secret")), &refs);
+            assert!(got.is_empty(), "a malformed or conflicting object makes the whole batch unknown");
+        }
+        // The documented shape: each object names the same hash as its key.
+        let (base, _p) = pretend(|p| {
+            p.torbox_cached = Some(object(vec![(A, json!({ "hash": A, "name": "A", "size": 1 }))]));
+        });
+        let got = on(&base).check_with(Some(&key(Service::TorBox, "tb-secret")), &refs);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got.get(A), Some(&Service::TorBox));
     }
 
     #[test]
@@ -740,7 +823,7 @@ mod tests {
         assert!(!p.lock().unwrap().asked.is_empty());
 
         // A timeout asks nothing more and keeps the setting.
-        let (base, p) = pretend(|p| p.slow = Some(Duration::from_millis(900)));
+        let (base, p) = pretend(|p| { p.delays.insert("tb-secret".into(), Duration::from_millis(900)); });
         let mut d = on(&base);
         d.wait = Duration::from_millis(150);
         let started = Instant::now();
@@ -840,7 +923,7 @@ mod tests {
         let r = film("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "magnet:?xt=urn:btih:aaaa");
         match d.open_with(Some(&key(Service::TorBox, "tb-secret")), &r, None) {
             Play::Link { url, headers } => {
-                assert_eq!(url, "https://cdn.example/torbox/film");
+                assert_eq!(url, "https://cdn.example/torbox/file/3");
                 assert!(headers.is_empty() && !url.contains("tb-secret"));
             }
             other => panic!("{other:?}"),
@@ -851,6 +934,7 @@ mod tests {
             assert_eq!(create.method, "POST");
             assert_eq!(create.auth.as_deref(), Some("tb-secret"));
             assert!(create.body.contains("name=\"magnet\"") && create.body.contains("magnet:?xt=urn:btih:aaaa"));
+            assert!(create.body.contains("name=\"details\"") && create.body.contains("\r\n\r\ntrue\r\n"), "the create asks for the file list");
             let dl = asked.asked.iter().find(|a| a.path.starts_with("/v1/api/torrents/requestdl")).unwrap();
             assert_eq!(dl.auth.as_deref(), Some("tb-secret"));
             assert!(dl.path.contains("torrent_id=7") && dl.path.contains("file_id=3"), "{}", dl.path);
@@ -939,5 +1023,262 @@ mod tests {
         let asked = p.lock().unwrap();
         assert!(!asked.asked.iter().any(|a| a.path.starts_with("/torrents/selectFiles")));
         assert!(!asked.asked.iter().any(|a| a.method == "DELETE"));
+    }
+
+    #[test]
+    fn torbox_playback_resolves_the_episode_file_and_falls_back_when_files_are_missing() {
+        const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let r = TorrentRef { hash: HASH, magnet: "magnet:?xt=urn:btih:aaaa", file: "Show.S01", size: None };
+        let (base, p) = pretend(|p| {
+            p.torbox_files = Some(json!([
+                { "id": 0, "name": "Show.S01E01.mkv", "size": 5000 },
+                { "id": 1, "name": "Show.S01E02.mkv", "size": 4000 },
+            ]));
+        });
+        let d = on(&base);
+        match d.open_with(Some(&key(Service::TorBox, "tb-secret")), &r, Some((1, 2))) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/torbox/file/1"),
+            other => panic!("{other:?}"),
+        }
+        {
+            let asked = p.lock().unwrap();
+            let create = asked.asked.iter().find(|a| a.path == "/v1/api/torrents/createtorrent").unwrap();
+            assert!(create.body.contains("name=\"details\"") && create.body.contains("\r\n\r\ntrue\r\n"), "the create asks for details");
+            let item = asked.asked.iter().find(|a| a.path.starts_with("/v1/api/torrents/myitem")).unwrap();
+            assert_eq!(item.auth.as_deref(), Some("tb-secret"));
+            assert!(item.path.contains("id=7") && item.path.contains("files=true"), "{}", item.path);
+            let dl = asked.asked.iter().find(|a| a.path.starts_with("/v1/api/torrents/requestdl")).unwrap();
+            assert!(dl.path.contains("file_id=1") && !dl.path.contains("file_id=0"), "{}", dl.path);
+        }
+
+        // When details come with the create answer, no second request is made.
+        p.lock().unwrap().torbox_added = Some(json!({ "success": true, "data": { "torrent_id": 7, "details": { "files": [
+            { "id": 0, "name": "Show.S01E01.mkv", "size": 5000 },
+            { "id": 1, "name": "Show.S01E02.mkv", "size": 4000 },
+        ] } } }));
+        let before = p.lock().unwrap().asked.iter().filter(|a| a.path.starts_with("/v1/api/torrents/myitem")).count();
+        match on(&base).open_with(Some(&key(Service::TorBox, "tb-secret")), &r, Some((1, 2))) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/torbox/file/1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(p.lock().unwrap().asked.iter().filter(|a| a.path.starts_with("/v1/api/torrents/myitem")).count(), before);
+
+        // No file list anywhere: fall back rather than pick file 0.
+        let (base, p) = pretend(|p| p.torbox_files = Some(Value::Null));
+        let note = match on(&base).open_with(Some(&key(Service::TorBox, "tb-secret")), &r, Some((1, 2))) {
+            Play::Fallback(n) => n,
+            other => panic!("{other:?}"),
+        };
+        assert!(note.contains("another way"), "{note}");
+        assert!(!p.lock().unwrap().asked.iter().any(|a| a.path.starts_with("/v1/api/torrents/requestdl")), "no file is guessed");
+    }
+
+    #[test]
+    fn episodes_are_matched_by_their_own_mark_not_a_prefix() {
+        let r = TorrentRef { hash: "abc", magnet: "magnet:?xt=urn:btih:abc", file: "Show.S01", size: None };
+        let (base, p) = pretend(|p| {
+            p.directdl = Some(directdl(&[
+                ("Show.S01E20.mkv", 500, "https://cdn.example/e20"),
+                ("Show.S01E02.mkv", 100, "https://cdn.example/e02"),
+            ]));
+        });
+        let d = on(&base);
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, Some((1, 2))) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/e02"),
+            other => panic!("{other:?}"),
+        }
+        p.lock().unwrap().directdl = Some(directdl(&[
+            ("Show.1x01.mkv", 500, "https://cdn.example/e01"),
+            ("Show.1x02.mkv", 100, "https://cdn.example/e02x"),
+        ]));
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, Some((1, 2))) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/e02x"),
+            other => panic!("{other:?}"),
+        }
+        p.lock().unwrap().directdl = Some(directdl(&[
+            ("Show.S01E02.720p.mkv", 100, "https://cdn.example/small"),
+            ("Show.S01E02.1080p.mkv", 900, "https://cdn.example/big"),
+        ]));
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, Some((1, 2))) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/big"),
+            other => panic!("{other:?}"),
+        }
+        p.lock().unwrap().directdl = Some(directdl(&[("Show.S01E20.mkv", 500, "https://cdn.example/e20")]));
+        assert!(matches!(d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, Some((1, 2))), Play::Fallback(_)), "an episode that isn't there isn't guessed at");
+    }
+
+    #[test]
+    fn a_sample_is_skipped_and_the_largest_video_is_chosen() {
+        let (base, p) = pretend(|p| {
+            p.directdl = Some(directdl(&[
+                ("sample.mkv", 900, "https://cdn.example/sample"),
+                ("Film.mkv", 100, "https://cdn.example/film"),
+            ]));
+        });
+        let d = on(&base);
+        let r = TorrentRef { hash: "abc", magnet: "magnet:?xt=urn:btih:abc", file: "Film.2024.1080p", size: Some(1000) };
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, None) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/film"),
+            other => panic!("{other:?}"),
+        }
+        p.lock().unwrap().directdl = Some(directdl(&[
+            ("Film.1080p.mkv", 100, "https://cdn.example/1080"),
+            ("Film.2160p.mkv", 500, "https://cdn.example/2160"),
+        ]));
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, None) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/2160"),
+            other => panic!("{other:?}"),
+        }
+        p.lock().unwrap().directdl = Some(directdl(&[
+            ("Disc1/Film.mkv", 500, "https://cdn.example/d1"),
+            ("Disc2/Film.mkv", 100, "https://cdn.example/d2"),
+        ]));
+        let exact = TorrentRef { hash: "abc", magnet: "magnet:?xt=urn:btih:abc", file: "Disc2/Film.mkv", size: None };
+        match d.open_with(Some(&key(Service::Premiumize, "pm-secret")), &exact, None) {
+            Play::Link { url, .. } => assert_eq!(url, "https://cdn.example/d2", "an exact path is kept before a basename"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn realdebrid_does_not_substitute_another_episode_or_a_missing_link() {
+        let r = TorrentRef { hash: "abc", magnet: "magnet:?xt=urn:btih:abc", file: "Show.S01", size: None };
+        let (base, p) = pretend(|p| {
+            p.rd_info = Some(json!({
+                "status": "downloaded",
+                "files": [
+                    { "id": 10, "path": "Show.S01E01.mkv", "bytes": 500, "selected": 1 },
+                    { "id": 11, "path": "Show.S01E02.mkv", "bytes": 400, "selected": 0 },
+                ],
+                "links": ["https://real.example/e01"],
+            }));
+        });
+        let note = match on(&base).open_with(Some(&key(Service::RealDebrid, "rd-secret")), &r, Some((1, 2))) {
+            Play::Fallback(n) => n,
+            other => panic!("{other:?}"),
+        };
+        assert!(note.contains("another way") && !note.contains("rd-secret"), "{note}");
+        {
+            let asked = p.lock().unwrap();
+            assert!(!asked.asked.iter().any(|a| a.path == "/unrestrict/link"), "episode 1's link is not handed over for episode 2");
+            assert!(!asked.asked.iter().any(|a| a.path.starts_with("/torrents/selectFiles")));
+        }
+        // Selected, but two selected files share one link: the mapping is ambiguous, so fall back.
+        let (base, p) = pretend(|p| {
+            p.rd_info = Some(json!({
+                "status": "downloaded",
+                "files": [
+                    { "id": 10, "path": "Show.S01E01.mkv", "bytes": 500, "selected": 1 },
+                    { "id": 11, "path": "Show.S01E02.mkv", "bytes": 400, "selected": 1 },
+                ],
+                "links": ["https://real.example/e01"],
+            }));
+        });
+        assert!(matches!(on(&base).open_with(Some(&key(Service::RealDebrid, "rd-secret")), &r, Some((1, 2))), Play::Fallback(_)));
+        assert!(!p.lock().unwrap().asked.iter().any(|a| a.path == "/unrestrict/link"));
+        // Waiting for selection but the requested episode isn't in the list: delete and fall back, don't select everything.
+        let (base, p) = pretend(|p| {
+            p.rd_info = Some(json!({ "status": "waiting_files_selection", "files": [
+                { "id": 10, "path": "Show.S01E20.mkv", "bytes": 500, "selected": 0 },
+            ] }));
+        });
+        assert!(matches!(on(&base).open_with(Some(&key(Service::RealDebrid, "rd-secret")), &r, Some((1, 2))), Play::Fallback(_)));
+        {
+            let asked = p.lock().unwrap();
+            assert!(!asked.asked.iter().any(|a| a.path.starts_with("/torrents/selectFiles")));
+            assert!(asked.asked.iter().any(|a| a.method == "DELETE" && a.path == "/torrents/delete/rd1"));
+        }
+    }
+
+    #[test]
+    fn links_that_repeat_the_key_are_refused_for_every_service() {
+        let r = film("abc", "magnet:?xt=urn:btih:abc");
+        // TorBox: raw and percent-encoded.
+        for (secret, link) in [
+            ("tb-secret", "https://cdn.example/torbox/film?token=tb-secret"),
+            ("tb/secret", "https://cdn.example/torbox/film?token=tb%2Fsecret"),
+        ] {
+            let (base, p) = pretend(|p| p.requestdl = Some(json!({ "success": true, "data": link })));
+            let note = match on(&base).open_with(Some(&key(Service::TorBox, secret)), &r, None) {
+                Play::Fallback(n) => n,
+                other => panic!("{other:?}"),
+            };
+            assert!(note.contains("another way") && !note.contains(secret), "{note}");
+            assert!(p.lock().unwrap().asked.iter().any(|a| a.path.starts_with("/v1/api/torrents/requestdl")));
+        }
+        // Premiumize.
+        let (base, _p) = pretend(|p| {
+            p.directdl = Some(directdl(&[("Film.mkv", 100, "https://cdn.example/pm?key=pm-secret")]));
+        });
+        let note = match on(&base).open_with(Some(&key(Service::Premiumize, "pm-secret")), &r, None) {
+            Play::Fallback(n) => n,
+            other => panic!("{other:?}"),
+        };
+        assert!(note.contains("another way") && !note.contains("pm-secret"), "{note}");
+        // Real-Debrid: raw and percent-encoded.
+        for (secret, link) in [
+            ("rd-secret", "https://cdn.example/rd?key=rd-secret"),
+            ("rd/secret", "https://cdn.example/rd?key=rd%2Fsecret"),
+        ] {
+            let (base, p) = pretend(|p| p.rd_unrestrict = Some(json!({ "download": link })));
+            let note = match on(&base).open_with(Some(&key(Service::RealDebrid, secret)), &r, None) {
+                Play::Fallback(n) => n,
+                other => panic!("{other:?}"),
+            };
+            assert!(note.contains("another way") && !note.contains(secret), "{note}");
+            assert!(p.lock().unwrap().asked.iter().any(|a| a.path == "/unrestrict/link"));
+        }
+    }
+
+    #[test]
+    fn cache_results_belong_to_the_key_that_asked() {
+        const HASH: &str = "1111111111111111111111111111111111111111";
+        let refs = [TorrentRef { hash: HASH, magnet: "", file: "", size: None }];
+        // A miss under the old key doesn't hide the new key's answer.
+        let (base, p) = pretend(|p| {
+            p.torbox_cached = Some(torbox_hit(HASH));
+            p.refuse.insert("old-key".into(), 401);
+        });
+        let d = on(&base);
+        assert!(d.check_with(Some(&key(Service::TorBox, "old-key")), &refs).is_empty());
+        assert_eq!(d.check_with(Some(&key(Service::TorBox, "new-key")), &refs).get(HASH), Some(&Service::TorBox));
+        assert_eq!(p.lock().unwrap().asked.len(), 2);
+        // A hit under the old key isn't reused by the replacement key.
+        let (base, p) = pretend(|p| {
+            p.torbox_cached = Some(torbox_hit(HASH));
+            p.refuse.insert("new-key".into(), 401);
+        });
+        let d = on(&base);
+        assert_eq!(d.check_with(Some(&key(Service::TorBox, "old-key")), &refs).get(HASH), Some(&Service::TorBox));
+        assert!(d.check_with(Some(&key(Service::TorBox, "new-key")), &refs).is_empty());
+        assert_eq!(p.lock().unwrap().asked.len(), 2);
+        // A delayed old response doesn't overwrite the new key's result.
+        let (base, p) = pretend(|p| {
+            p.torbox_cached = Some(torbox_hit(HASH));
+            p.refuse.insert("new-key".into(), 401);
+            p.delays.insert("old-key".into(), Duration::from_millis(500));
+        });
+        let d = Arc::new(on(&base));
+        let worker = {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let refs = [TorrentRef { hash: HASH, magnet: "", file: "", size: None }];
+                d.check_with(Some(&key(Service::TorBox, "old-key")), &refs)
+            })
+        };
+        let started = Instant::now();
+        loop {
+            let heard = !p.lock().unwrap().asked.is_empty();
+            if heard || started.elapsed() >= Duration::from_secs(2) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!p.lock().unwrap().asked.is_empty(), "the old-key check reached the server");
+        assert!(d.check_with(Some(&key(Service::TorBox, "new-key")), &refs).is_empty());
+        assert_eq!(worker.join().unwrap().get(HASH), Some(&Service::TorBox));
+        assert_eq!(p.lock().unwrap().asked.len(), 2, "one check per key");
+        assert!(d.check_with(Some(&key(Service::TorBox, "new-key")), &refs).is_empty(), "the late old answer didn't become the new key's answer");
+        assert_eq!(p.lock().unwrap().asked.len(), 2, "the new key's miss is cached under its own scope");
+        assert_eq!(d.check_with(Some(&key(Service::TorBox, "old-key")), &refs).get(HASH), Some(&Service::TorBox));
+        assert_eq!(p.lock().unwrap().asked.len(), 2);
     }
 }
