@@ -763,6 +763,17 @@ pub(crate) fn nav_sound(kind: u8) {
     });
 }
 
+/// What a finger feels (haptics.rs), through JaskActivity, which plays it before this returns.
+pub(crate) fn haptic(word: i32, light: bool) {
+    static ID: OnceLock<usize> = OnceLock::new();
+    let r = with_activity_env(|j, m| unsafe {
+        let class = m.class as Obj;
+        let id = match ID.get() { Some(id) => *id, None => { let id = j.static_method(class, c"haptic", c"(IZ)V")? as usize; *ID.get_or_init(|| id) } };
+        j.call_static_void_id(class, id as *mut c_void, c"haptic", &[JValue { i: word }, JValue { z: light as u8 }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: nothing felt ({e})"); }
+}
+
 /// The lines of the screen's current mode; 0 until JaskActivity says.
 static DISPLAY_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

@@ -657,3 +657,125 @@ fn a_titles_ratings_are_on_their_own_line() {
     assert!(ratings[1] > all[1] + 10.0, "under the facts: {all:?} {ratings:?}");
     assert!(ratings[3] < 30.0 && last[1] >= ratings[1] && last[1] + last[3] <= ratings[1] + ratings[3] + 1.0, "one line: {ratings:?} {last:?}");
 }
+
+fn tap(rt: &mut Runtime<State>, key: &str, time: &mut f64) {
+    let (x, y) = middle(at(rt, key));
+    *time += 1.0;
+    rt.touch(1, rune::TouchPhase::Started, x, y, *time);
+    frames(rt, 2);
+    rt.touch(1, rune::TouchPhase::Ended, x, y, *time + 0.07);
+    frames(rt, 2);
+}
+
+/// A finger from `from` through each of `to`, with time between for each step to be felt.
+fn slide(rt: &mut Runtime<State>, from: (f32, f32), to: impl Iterator<Item = (f32, f32)>, time: &mut f64) {
+    *time += 1.0;
+    let (mut t, mut last) = (*time, from);
+    rt.touch(1, rune::TouchPhase::Started, from.0, from.1, t);
+    for at in to {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        (t, last) = (t + 0.05, at);
+        rt.touch(1, rune::TouchPhase::Moved, at.0, at.1, t);
+        frames(rt, 3);
+    }
+    rt.touch(1, rune::TouchPhase::Ended, last.0, last.1, t + 0.05);
+    frames(rt, 3);
+    *time = t + 1.0;
+}
+
+/// On a phone each act says its one word and scrolling says none. The same done on a TV or a computer says nothing at all.
+#[test]
+fn a_finger_is_told_one_thing() {
+    use crate::haptics::said;
+    let phone = phone_layout();
+    let told = |words: &[Feel]| if phone { words.to_vec() } else { vec![] };
+    let mut time = 0.0;
+    let mut rt = runtime_of((size().0, 1400.0), |s| {
+        s.dest = Dest::Settings;
+        s.settings_page = Some(settings::Page::Look);
+        s.library = Some(Library::default());
+    });
+    said();
+
+    tap(&mut rt, "reduce-motion", &mut time);
+    assert!(rt.state.prefs.reduce_motion);
+    assert_eq!(said(), told(&[Feel::On]));
+    tap(&mut rt, "reduce-motion", &mut time);
+    assert_eq!(said(), told(&[Feel::Off]));
+    let x = size().0 / 2.0;
+    slide(&mut rt, (x, 700.0), (1..12).map(|n| (x, 700.0 - n as f32 * 30.0)), &mut time);
+    assert!(said().is_empty(), "scrolling");
+
+    if phone {
+        // The setting: silent, without the ticks, and all of it.
+        frames(&mut rt, 120);
+        for (n, on, tab) in [(0, vec![], vec![]), (1, vec![Feel::On], vec![]), (2, vec![Feel::On], vec![Feel::Tick])] {
+            rt.update(|s, tx| s.show_settings_page(Some(settings::Page::Look), tx));
+            frames(&mut rt, 60);
+            tap(&mut rt, &format!("seg-haptics-{n}"), &mut time);
+            assert_eq!((rt.state.prefs.haptics, said()), (n, on));
+            tap(&mut rt, "nav-1", &mut time);
+            assert_eq!(said(), tab, "level {n}");
+            rt.update(|s, tx| s.select(Dest::Settings, tx));
+            frames(&mut rt, 60);
+        }
+        rt.update(|s, tx| s.select(Dest::Home, tx));
+        frames(&mut rt, 60);
+        // A key's doing isn't a finger's.
+        crate::haptics::keyed();
+        tap(&mut rt, "nav-1", &mut time);
+        assert!(said().is_empty());
+    }
+
+    rt.update(|s, _| s.pin_entry = Some(PinEntry { digits: String::new(), step: PinStep::Unlock, wrong: false }));
+    frames(&mut rt, 30);
+    for _ in 0..3 { tap(&mut rt, "pin-1", &mut time); assert_eq!(said(), told(&[Feel::Key])); }
+    tap(&mut rt, "pin-1", &mut time);
+    assert!(rt.state.pin_entry.as_ref().unwrap().wrong);
+    assert_eq!(said(), told(&[Feel::Key, Feel::Refused]), "the key as it went down, and the answer");
+}
+
+#[test]
+fn a_held_finger_is_told_its_menu_opened() {
+    let mut rt = runtime(|s| {
+        s.open.push(library_title(true));
+        s.show_sources = Some(serde_json::from_value(serde_json::json!({ "sources": [], "seasons": [{ "season": 1, "episodes": [{ "season": 1, "episode": 2, "name": "Two", "sources": 3 }] }] })).unwrap());
+        (s.show_sources_open, s.show_sources_season) = (true, 1);
+    });
+    crate::haptics::said();
+    open_menu(&mut rt, "show-src-ep-1-2", 1.0);
+    assert!(rt.presented("ctx-0").is_some());
+    assert_eq!(crate::haptics::said(), if phone_layout() { vec![Feel::Hold] } else { vec![] });
+}
+
+#[test]
+fn a_finger_along_the_seek_bar_is_told_its_steps_and_its_end() {
+    let mut rt = film();
+    let [x, y, w, h] = at(&rt, "seek");
+    let y = y + h / 2.0;
+    crate::haptics::said();
+    let mut time = 1.0;
+    slide(&mut rt, (x + w * 0.3, y), (1..=6).map(|n| (x + w * (0.3 + 0.03 * n as f32), y)), &mut time);
+    let steps = crate::haptics::said();
+    assert!(rt.state.play.as_ref().unwrap().time() > 2000.0, "it sought");
+    slide(&mut rt, (x + w * 0.9, y), [(x + w * 0.97, y), (x + w + 6.0, y), (x + w + 12.0, y)].into_iter(), &mut time);
+    let end = crate::haptics::said();
+    if !phone_layout() { assert!(steps.is_empty() && end.is_empty()); return; }
+    assert!((2..=6).contains(&steps.len()) && steps.iter().all(|w| *w == Feel::Tick), "{steps:?}");
+    assert_eq!(end.last(), Some(&Feel::Edge), "{end:?}");
+    assert_eq!(end.iter().filter(|w| **w == Feel::Edge).count(), 1, "said once, however far past it: {end:?}");
+}
+
+#[cfg(linked)]
+#[test]
+fn every_key_of_the_remote_is_told_and_ok_is_firmer() {
+    let mut rt = runtime(|s| crate::devices::sample(s, false, false, Some("tv")));
+    if rt.presented("remote-key-23").is_none() { assert!(!phone_layout()); return; }
+    crate::haptics::said();
+    let mut time = 0.0;
+    for (code, word) in [(19, Feel::Key), (22, Feel::Key), (23, Feel::Press), (4, Feel::Key)] {
+        tap(&mut rt, &format!("remote-key-{code}"), &mut time);
+        // The first word only: there is no device here to answer, and what's lost is told after.
+        assert_eq!(crate::haptics::said().first().copied(), phone_layout().then_some(word), "{code}");
+    }
+}

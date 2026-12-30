@@ -7,6 +7,7 @@ mod icons;
 mod model;
 mod nav_grid;
 mod notices;
+mod haptics;
 mod held;
 mod in_use;
 mod net;
@@ -61,6 +62,7 @@ mod startup {
 #[cfg(linked)]
 mod devices;
 
+use haptics::Feel;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -3728,7 +3730,7 @@ impl State {
                     if action == "add" { s.addon_edit = TextEdit::new(""); s.settings_form = None; s.set_up_added(ui::setup::Added::Addon, tx); }
                     s.load_home(0, tx.clock()); s.load_home(1, tx.clock());
                 }
-                Err(e) => s.addon_note = Some(e),
+                Err(e) => { haptics::say(Feel::Refused); s.addon_note = Some(e); }
             }
         });
     }
@@ -3767,6 +3769,8 @@ impl State {
             else { serde_json::json!({"address":self.jellyfin_address.text.trim(),"key":key}) }.to_string();
         net::post_then(&self.handle, &format!("/api/jellyfin/{action}"), body, move |s: &mut State, r, tx| {
             s.jellyfin_busy = false;
+            // Asking whether the code was approved goes on by itself.
+            if action != "quick-check" && !r.as_ref().is_ok_and(|v| v["error"].is_null()) { haptics::say(Feel::Refused); }
             match r {
                 Ok(v) if v["error"].is_null() => {
                     let connected = v["connected"] == true;
@@ -3933,6 +3937,7 @@ impl State {
         let changed = self.prefs != before;
         if changed {
             ui::set_glass(self.prefs.glass);
+            haptics::set(self.prefs.haptics);
             self.apply_size();
             self.save_prefs_checked();
         }
@@ -3949,6 +3954,7 @@ impl State {
         if self.playlist_busy { return; }
         (self.playlist_busy, self.playlist_note) = (true, None);
         net::post_then(&self.handle, "/api/playlists/add", body.to_string(), |s: &mut State, r, tx| {
+            haptics::answered(&r);
             s.playlist_busy = false;
             match r {
                 Ok(v) if v["ok"] == true => {
@@ -4083,7 +4089,7 @@ impl State {
                     s.approve_pending = Some((code.clone(), name, fingerprint));
                     s.account_note = None;
                 }
-                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()),
+                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()); }
                 Err(e) => s.account_note = Some(format!("Couldn't check that code ({e})")),
             }
         });
@@ -4106,8 +4112,8 @@ impl State {
         let body = serde_json::json!({ "code": ask.code, "number": number.clone().unwrap_or_default() }).to_string();
         net::post_then(&self.handle, "/account/asks", body, move |s: &mut State, r, _| {
             s.ask_note = match r {
-                Ok(v) if v["in"] == true => { s.load_account_devices(); Some(format!("{} is signed in", ask.name)) }
-                Ok(v) if v["in"] == false => number.map(|_| "That wasn’t its number, so it wasn’t let in".to_string()),
+                Ok(v) if v["in"] == true => { haptics::say(Feel::Done); s.load_account_devices(); Some(format!("{} is signed in", ask.name)) }
+                Ok(v) if v["in"] == false => number.map(|_| { haptics::say(Feel::Refused); "That wasn’t its number, so it wasn’t let in".to_string() }),
                 Ok(v) => v["error"].as_str().map(str::to_string),
                 Err(_) => Some("Couldn’t reach your account. Try again on the other device.".into()),
             };
@@ -4139,9 +4145,10 @@ impl State {
                     s.join_showing = None;
                     s.approve_code_edit = TextEdit::new("");
                     s.account_note = Some(format!("{name} is signed in."));
+                    haptics::say(Feel::Done);
                     s.load_account_devices();
                 }
-                Ok(v) => s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()),
+                Ok(v) => { haptics::say(Feel::Refused); s.account_note = Some(v["error"].as_str().unwrap_or("that code has expired or doesn't exist").to_string()); }
                 Err(e) => s.account_note = Some(format!("Couldn't approve it ({e})")),
             }
         });
@@ -4376,6 +4383,8 @@ impl State {
             }
             if transitioned { s.account_sync_until = tx.clock() + ACCOUNT_SYNC_SECS; }
             // Asked at once: whether it has a source decides what shows next.
+            // Someone is on the page waiting for it. Signed in already as the app opens is nobody's doing.
+            if s.show_sign_in && (transitioned || joined && s.in_account()) { haptics::say(Feel::Done); }
             if transitioned || joined && s.in_account() { (s.just_joined, s.syncing.bare, s.syncing_at) = (true, None, -30.0); }
             let replace_homes = homes_to_replace_after_account_change(identity_changed, joined, transitioned);
             if joined {
@@ -5031,6 +5040,7 @@ impl State {
         let Some(id) = card.tmdb else { return };
         let saved = !self.watchlisted(&card);
         self.watchlist_pending = true;
+        haptics::switched(saved);
         self.watchlist_note = None;
         net::post_then(&self.handle, "/api/watchlist", serde_json::json!({"tmdb": id, "show": card.show, "saved": saved}).to_string(),
             |s, result, _| {
@@ -5042,7 +5052,7 @@ impl State {
                         s.refresh_title_lookups();
                         s.bump_listing_rev();
                     }
-                    Err(e) => { eprintln!("watchlist: {e}"); s.watchlist_note = Some("Couldn't update Watchlist. Try again.".into()); }
+                    Err(e) => { eprintln!("watchlist: {e}"); s.watchlist_note = Some("Couldn't update Watchlist. Try again.".into()); haptics::say(Feel::Refused); }
                 }
             });
     }
@@ -5075,6 +5085,7 @@ impl State {
     pub fn mark_watched(&mut self, mark: &Mark) {
         if self.marking { return; }
         self.marking = true;
+        haptics::switched(mark.on);
         self.watchlist_note = None;
         let body = serde_json::json!({ "show": mark.card.show, "tmdb": mark.card.tmdb, "key": mark.card.key,
             "season": mark.season, "episode": mark.episode, "watched": mark.on }).to_string();
@@ -5083,6 +5094,7 @@ impl State {
             if let Err(e) = result {
                 eprintln!("mark watched: {e}");
                 s.watchlist_note = Some("Couldn’t change what’s watched. Try again.".into());
+                haptics::say(Feel::Refused);
                 return;
             }
             s.refresh_continuation();
@@ -5128,6 +5140,7 @@ impl State {
         }
         self.save_prefs_checked();
         ui::set_glass(self.prefs.glass);
+        haptics::set(self.prefs.haptics);
         self.apply_size();
         self.enrol_prefs();
         self.stir(tx);
@@ -5767,6 +5780,7 @@ impl State {
         if !play.show && item.card.show { play.show = true; }
         if play.season.is_none() && play.episode.is_none() { play.season = item.season; play.episode = item.episode; }
         let next = play.next.clone();
+        haptics::say(Feel::Press);
         self.play(play, next);
     }
 
@@ -6013,6 +6027,7 @@ impl State {
             if let Some(title) = def.episode_title.clone() { body["episodeTitle"] = title.into(); }
             let (body, place) = s.save_body(body, &def.key);
             net::post_then(&s.handle, "/api/save", body, move |s: &mut State, r, _| {
+                haptics::answered(&r);
                 s.show_quick_note = Some(s.saved(&r, &place, None));
                 s.load_downloads();
             });
@@ -6662,6 +6677,7 @@ impl State {
         let (body, place) = self.save_body(body, &src.key);
         self.source_note = Some("Starting download…".into());
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
+                haptics::answered(&r);
             s.source_note = Some(s.saved(&r, &place, None));
             s.load_downloads();
             if let Some((path, _)) = s.sources.clone() { s.fetch_sources(&path, false); }
@@ -6760,6 +6776,7 @@ impl State {
         let (body, place) = self.save_body(body, &def.key);
         self.show_quick_note = Some("Starting download…".into());
         net::post_then(&self.handle, "/api/save", body, move |s: &mut State, r, _| {
+                haptics::answered(&r);
             s.show_quick_note = Some(s.saved(&r, &place, None));
             s.load_downloads();
         });
@@ -6914,6 +6931,7 @@ impl State {
         let sent = items.len();
         let (body, place) = self.save_body(serde_json::json!({ "items": items }), "");
         net::post_then(&self.handle, "/api/save-batch", body, move |s: &mut State, r, _| {
+haptics::answered(&r);
             s.show_season_note = Some(s.saved(&r, &place, Some(sent)));
             s.load_downloads();
         });
@@ -7398,6 +7416,7 @@ impl State {
         if p.is_live() && p.live_span(self.clock).is_none() { return; }
         p.tv_controls_hidden = false;
         let to = p.time() + step;
+        haptics::say(Feel::Press);
         self.seek_to(to);
         if let Some(p) = &mut self.play { p.shown_until = self.clock + 1.5; }
     }
@@ -9342,6 +9361,7 @@ fn media_key_action(s: &mut State, m: &rune::MediaKey, tx: &mut Tx) -> bool {
 }
 
 fn on_key_up(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    haptics::keyed();
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), true);
@@ -9401,6 +9421,7 @@ fn on_key_up_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    haptics::keyed();
     // The website's own presses are no one's to Rune, which would show where they lead at once (demo.rs, `scene_do`).
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
     if matches!(ev.key, rune::Key::Up | rune::Key::Down | rune::Key::Left | rune::Key::Right) { tx.animated(); }

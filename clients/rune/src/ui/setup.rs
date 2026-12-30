@@ -46,7 +46,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
 
 fn wide_button(key: &'static str, words: &str, z: &Sizes, press: fn(&mut State, &mut Tx)) -> El {
     row().key(key).w(if z.phone { z.wide } else { 300.0 * z.k }).h(54.0 * z.k).radius(27.0 * z.k).center().cursor(Cursor::Pointer).fill(white(0.96)).hover_fill(Color::WHITE).press_fill(white(0.82)).tv()
-        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)).child(label(words, 16.0 * z.k, 700.0, Color::BLACK))
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)).child(label(words, 16.0 * z.k, 700.0, Color::BLACK)).feels(Feel::Press)
 }
 
 fn quiet_button(key: &'static str, words: &str, z: &Sizes, press: fn(&mut State, &mut Tx)) -> El {
@@ -247,6 +247,7 @@ impl State {
 
     /// Something was added: what came of it, when that was from here and not Settings.
     pub(crate) fn set_up_added(&mut self, what: Added, tx: &mut Tx) {
+        haptics::say(Feel::Done);
         self.mark_welcomed();
         let from = match what { Added::Playlist => Step::Playlist, Added::Addon => Step::Addon, Added::Jellyfin => Step::Jellyfin };
         if self.setup == Some(from) { self.set_up(Step::Added(what), tx); }
@@ -342,6 +343,7 @@ mod tests {
         assert_eq!(rt.state.pl_url.text, "http://a.example");
         let row = |channels, problem: Option<&str>| PlaylistRow { uid: "u".into(), name: "Mine".into(), kind: "M3U".into(), channels, problem: problem.map(Into::into), ..Default::default() };
         rt.update(|s, tx| { s.playlist_added = Some("u".into()); s.playlists = Some(vec![row(None, None)]); s.set_up_added(Added::Playlist, tx); });
+        assert_eq!(haptics::said(), if phone_layout() { vec![Feel::Done] } else { vec![] });
         settle(&mut rt);
         assert_eq!(there(&rt, &["setup-came", "setup-start", "setup-signin", "pl-url"]), [true, true, true, false]);
         assert!(rt.state.prefs.welcomed && rt.state.setup == Some(Step::Added(Added::Playlist)));

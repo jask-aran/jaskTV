@@ -31,6 +31,7 @@ use crate::components::{
     glass_menu, glass_sheet, grid, grid_columns, grid_row, hero_wash_with,
     carousel_round, shelf_goes_round, shelf_virtual_eligible, GLASS, GLASS_REDUCED_TRANSPARENCY,
 };
+use crate::haptics::{self, Feel, Feels};
 use crate::icons;
 use crate::in_use::On;
 use crate::ProfileEdit;
@@ -332,7 +333,10 @@ fn held_menu(e: El, me: &str, offer: impl Fn(&mut State, &str) + 'static) -> El 
     let mouse = open.clone();
     e.long_press_delay(std::time::Duration::from_millis(550))
         .on_pressing_change(move |s: &mut State, pressing: bool, tx: &mut Tx| s.pointer_hold(&me, pressing, tx))
-        .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| open(s, at.window_x, at.window_y, tx))
+        .on_long_press(move |s: &mut State, at: rune::PointerEvent, tx: &mut Tx| {
+            open(s, at.window_x, at.window_y, tx);
+            if at.touch() && s.tv_context.is_some() { haptics::say(Feel::Hold); }
+        })
         .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| mouse(s, at.x, at.y, tx))
 }
 
@@ -1472,6 +1476,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_on_return();
     cx.focus_ring(2.0, 2.0, Color::WHITE);
     set_glass(s.prefs.glass);
+    haptics::set(s.prefs.haptics);
     GLASS_REDUCED_TRANSPARENCY.store(cx.system_reduced_transparency(), std::sync::atomic::Ordering::Relaxed);
     cx.caption_color(Color::WHITE);
     // The desktop sidebar gets narrower as the viewport shrinks; page_start follows its width.
@@ -1917,15 +1922,16 @@ fn pin_key(s: &mut State, digit: Option<char>, tx: &mut Tx) {
     let step = e.step.clone();
     let saved = s.prefs.pin.clone();
     match step {
-        PinStep::Unlock if crate::prefs::pin_hash(&digits) == saved => { s.parental_ok = true; s.pin_entry = None; }
-        PinStep::Unlock => { if let Some(e) = &mut s.pin_entry { e.wrong = true; } }
+        PinStep::Unlock if crate::prefs::pin_hash(&digits) == saved => { s.parental_ok = true; s.pin_entry = None; haptics::say(Feel::Done); }
+        PinStep::Unlock => { haptics::say(Feel::Refused); if let Some(e) = &mut s.pin_entry { e.wrong = true; } }
         PinStep::New => { if let Some(e) = &mut s.pin_entry { e.step = PinStep::Confirm(digits); e.wrong = false; } }
         PinStep::Confirm(first) if first == digits => {
             s.pin_entry = None;
             s.parental_ok = true;
             s.set_prefs(|p| p.pin = crate::prefs::pin_hash(&digits), tx);
+            haptics::say(Feel::Done);
         }
-        PinStep::Confirm(_) => { if let Some(e) = &mut s.pin_entry { e.step = PinStep::New; e.wrong = true; } }
+        PinStep::Confirm(_) => { haptics::say(Feel::Refused); if let Some(e) = &mut s.pin_entry { e.step = PinStep::New; e.wrong = true; } }
     }
 }
 
@@ -1996,7 +2002,7 @@ fn pin_pad(e: &PinEntry, w: f32) -> El {
             .fill(white(0.1))
             .hover_fill(white(0.22))
             .cursor(Cursor::Pointer)
-            .child(label(k, if tv { 19.0 } else { 22.0 }, 600.0, Color::WHITE))
+            .child(label(k, if tv { 19.0 } else { 22.0 }, 600.0, Color::WHITE)).feels_down(Feel::Key)
     };
     let mut grid = col().gap(if tv { 9.0 } else { 10.0 });
     for r in 0..4 {
@@ -2267,7 +2273,7 @@ fn menu(s: &State, m: &'static str) -> El {
                 // Inner ring: the rows are flush-stacked inside the panel, like the
                 // player speed/tracks rows, so an outside ring would spill over
                 // the neighbouring rows and the panel edge.
-                .tv().tv_inner_ring().on_press(move |s: &mut State| {
+                .tv().tv_inner_ring().on_choose(move |s: &mut State| {
                     if m == "sort" { s.sorts[slot] = i as u8; s.menu = None; }
                     else if i == 0 { s.genres[slot].clear(); s.menu = None; }
                     else {
@@ -2609,7 +2615,7 @@ fn profile_form(s: &State, e: &ProfileEdit) -> El {
         .child(row().w_full().justify_between().children((0..PROFILE_COLOURS.len()).map(|n| {
             let on = n == e.colour % PROFILE_COLOURS.len();
             el().key(format!("profile-colour-{n}")).size(28.0, 28.0).radius(14.0).center().cursor(Cursor::Pointer).tv().hover_fill(white(0.14))
-                .on_press(move |s: &mut State| if let Some(e) = &mut s.profile_edit { e.colour = n; })
+                .on_choose(move |s: &mut State| if let Some(e) = &mut s.profile_edit { e.colour = n; })
                 .child(el().size(20.0, 20.0).radius(10.0).fill(c(PROFILE_COLOURS[n]))).border(2.0, if on { Color::WHITE } else { white(0.0) })
         })));
     if let Some(id) = e.id.clone().filter(|_| e.sure) {
@@ -2702,7 +2708,7 @@ fn bars(s: &State, w: f32, root: El) -> El {
         let tab = row().key(format!("nav-{i}")).h(if small { 48.0 } else { 46.0 }).radius(if small { 24.0 } else { 23.0 }).gap(8.0).center()
             .fill(if sel { white(0.19) } else { white(0.0) }).hover_fill(if sel { white(0.19) } else { white(0.1) })
             .cursor(Cursor::Pointer).help(if small { "" } else { d.label() }).label(d.label())
-            .on_press(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
+            .on_choose(move |s: &mut State, tx: &mut Tx| s.select(d, tx))
             .child(icon(ic, 22.0).color(if sel { Color::WHITE } else { c(0xB0B0B0) }));
         // Cold-entry focus is asked for once at startup, not via autofocus on the selected tab.
         let tab = tab.tv();
@@ -2813,7 +2819,7 @@ fn open_watching(s: &mut State, item: &Watching, tx: &mut Tx) {
     if item.card.tmdb.is_none() {
         if let Some(mut play) = item.play.clone() {
             stamp_identity(&mut play, &item.card, item.season.zip(item.episode));
-            s.play(play.clone(), play.next);
+            haptics::say(Feel::Press); s.play(play.clone(), play.next);
             return;
         }
     }
@@ -3025,7 +3031,7 @@ fn keep_watching_picture(s: &State, w: &Watching, i: usize, wide: f32) -> El {
         .children((w.progress > 0.0).then(|| el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(white(0.3)).child(el().h_full().w(wide * (w.progress as f32).clamp(0.0, 1.0)).fill(Color::WHITE))));
     el().w(wide).h(high).child(open).children(play.map(|play| el().key(format!("kw-play-{i}")).pin(None, None, Some(10.0), Some(12.0)).size(30.0, 30.0).radius(15.0).center()
         .fill(Color::WHITE).hover_fill(white(0.85)).cursor(Cursor::Pointer).help(if w.up_next { "Play next episode" } else { "Resume" }).tv()
-        .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone())).child(icon(&icons::PLAY, 15.0).color(Color::BLACK))))
+        .on_act(move |s: &mut State| s.play(play.clone(), play.next.clone())).child(icon(&icons::PLAY, 15.0).color(Color::BLACK))))
 }
 
 /// `room`: how wide it can be.
@@ -3052,7 +3058,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
         .help("Open title")
         .tv().on_press(move |s: &mut State, tx: &mut Tx| {
             if item.card.tmdb.is_none() {
-                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); s.play(play.clone(), play.next); return; }
+                if let Some(mut play) = item.play.clone() { stamp_identity(&mut play, &item.card, item.season.zip(item.episode)); haptics::say(Feel::Press); s.play(play.clone(), play.next); return; }
             }
             s.open_card(item.card.clone(), tx);
         });
@@ -3067,7 +3073,7 @@ fn keep_watching_row(s: &State, w: &Watching, i: usize, room: f32) -> El {
         row = row.child(el().key(format!("kw-play-{i}")).size(30.0, 30.0).radius(15.0).center()
             .fill(white(0.12)).hover_fill(white(0.22)).cursor(Cursor::Pointer)
             .help(if w.up_next { "Play next episode" } else { "Resume" }).tv()
-            .on_press(move |s: &mut State| s.play(play.clone(), play.next.clone()))
+            .on_act(move |s: &mut State| s.play(play.clone(), play.next.clone()))
             .child(icon(&icons::PLAY, 16.0).color(Color::WHITE)));
     }
     row
@@ -3530,7 +3536,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                     if let Some(item) = &playback {
                         if let Some(mut play) = item.play.clone() {
                             stamp_identity(&mut play, &*open, item.season.zip(item.episode));
-                            s.play(play.clone(), play.next);
+                            haptics::say(Feel::Press); s.play(play.clone(), play.next);
                         } else { open_watching(s, &*item, tx); }
                     } else { s.open_card((*open).clone(), tx); }
                 });
@@ -3657,7 +3663,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
             episode_el.on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(mut play) = e1.play.clone() {
                     stamp_identity(&mut play, &*c1, e1.season.zip(e1.episode));
-                    s.play(play.clone(), play.next);
+                    haptics::say(Feel::Press); s.play(play.clone(), play.next);
                 } else { open_watching(s, &*e1, tx); }
             })
         } else {
@@ -3668,7 +3674,7 @@ fn media_card(s: &State, card: &Card, width: f32, key: String, line: Option<&str
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(mut play) = e2.play.clone() {
                         stamp_identity(&mut play, &*c2, e2.season.zip(e2.episode));
-                        s.play(play.clone(), play.next);
+                        haptics::say(Feel::Press); s.play(play.clone(), play.next);
                     } else { open_watching(s, &*e2, tx); }
                 })
         };
@@ -4033,7 +4039,7 @@ fn personal_collection_page(s: &State, collection: PersonalCollection, w: f32) -
         .child(section_title(collection.label()))); }
     if s.dest == Dest::Home {
         page = page.child(row().w_full().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).gap(8.0).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).children(["All", "Movies", "Shows"].iter().enumerate().map(|(i, name)| {
-            chip(format!("personal-kind-{i}"), name, s.personal_kind == i as u8).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            chip(format!("personal-kind-{i}"), name, s.personal_kind == i as u8).tv().on_choose(move |s: &mut State, tx: &mut Tx| {
                 s.personal_kind = i as u8;
                 s.personal_scroll = 0.0;
                 tx.scroll_to_y("page", 0.0);
@@ -4043,7 +4049,7 @@ fn personal_collection_page(s: &State, collection: PersonalCollection, w: f32) -
     let order = if collection == PersonalCollection::Watching { "Recent activity" } else { "Saved order" };
     page = page.child(row().w_full().scroll_x().pl(page_start() + content_inset()).pr(right_pad()).gap(8.0).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
         .children([order, "A–Z", "Newest", "Top rated"].iter().enumerate().map(|(i, name)| {
-            chip(format!("personal-sort-{i}"), name, s.personal_sort == i as u8).tv().on_press(move |s: &mut State, tx: &mut Tx| {
+            chip(format!("personal-sort-{i}"), name, s.personal_sort == i as u8).tv().on_choose(move |s: &mut State, tx: &mut Tx| {
                 s.personal_sort = i as u8;
                 s.personal_scroll = 0.0;
                 tx.scroll_to_y("page", 0.0);
@@ -4825,11 +4831,11 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
         // phone the visible dot sits inside a 36pt touch wrapper (see the pin below).
         if compact() {
             el().key(format!("dot-{d}")).size(36.0, 36.0).center().cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
+                .on_choose(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
                 .child(el().size(sz, sz).radius(sz / 2.0).fill(if d == n { Color::WHITE } else { white(0.4) }))
         } else {
             el().key(format!("dot-{d}")).size(sz, sz).radius(sz / 2.0).fill(if d == n { Color::WHITE } else { white(0.4) })
-                .cursor(Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
+                .cursor(Cursor::Pointer).on_choose(move |s: &mut State, tx: &mut Tx| { s.hero[i] = d; s.hero_at = s.clock; tx.animated(); })
         }
     }));
     // Full-bleed on every form factor, as on desktop: the art runs edge to edge and its lower
@@ -4911,6 +4917,7 @@ fn hero(s: &State, home: &Home, i: usize, w: f32, h: f32) -> El {
             if d.dx < -60.0 { s.hero[i] = (cur + 1) % count; }
             else if d.dx > 60.0 { s.hero[i] = (cur + count - 1) % count; }
             else { return; }
+            haptics::say(Feel::Tick);
             s.hero_at = s.clock;
             tx.animated();
         })
@@ -5023,10 +5030,10 @@ fn search_page(s: &State, w: f32) -> El {
     // Always all of them: they say what is looked through.
     let kinds = [(FIND_ALL, "All"), (FIND_FILMS, "Movies"), (FIND_SHOWS, "Shows"), (FIND_CHANNELS, "Channels"), (FIND_GAMES, "Games"), (FIND_PEOPLE, "People")];
     let mut chips = row().key("search-filters").gap(8.0).items_center().scroll_x().pl(inset).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
-        .children(kinds.map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_press(move |s: &mut State| { s.search_type = k; if k > FIND_SHOWS { s.search_scope = 0; } })));
+        .children(kinds.map(|(k, name)| chip(format!("search-type-{k}"), name, s.search_type == k).tv().on_choose(move |s: &mut State| { s.search_type = k; if k > FIND_SHOWS { s.search_scope = 0; } })));
     let owned = if s.keeps_library() { "On this PC" } else { "On your server" };
     if s.search_type <= FIND_SHOWS && (s.search_scope == 1 || s.library.as_ref().is_some_and(|l| !l.owned.is_empty())) {
-        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), owned, s.search_scope == 1).tv().on_press(|s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
+        chips = chips.child(el().w(8.0)).child(chip("search-scope-server".into(), owned, s.search_scope == 1).tv().on_switch(s.search_scope == 1, |s: &mut State| s.search_scope = 1 - s.search_scope.min(1)));
     }
     let words = |t: String| el().pl(inset).pr(right_pad()).child(label(t, 14.0, 400.0, c(DIM)).wrap());
     // It opens before there is anything to look for.
@@ -5277,13 +5284,13 @@ fn library_page(s: &State, w: f32) -> El {
             .children(s.keeps_library().then(|| button("library-folders", "Folders", |s, tx| s.open_settings(settings::Page::Library, tx)))))
         .children(manage::nameless(s).or_else(|| manage::looking(s)).filter(|_| s.keeps_library()).map(|e| el().w_full().pl(page_start() + content_inset()).pr(right_pad()).child(e)))
         .child(row().w_full().scroll_x().gap(8.0).items_center().pl(page_start() + content_inset()).pr(right_pad()).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 })
-            .child(chip_count("type-0".into(), "All", all_visible, s.lib_type == 0).tv().on_press(|s: &mut State| { s.lib_type = 0; s.genres[6].clear(); }))
-            .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_press(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))
-            .child(chip_count("type-2".into(), "TV shows", shows_visible, s.lib_type == 2).tv().on_press(|s: &mut State| { s.lib_type = 2; s.genres[6].clear(); }))
+            .child(chip_count("type-0".into(), "All", all_visible, s.lib_type == 0).tv().on_choose(|s: &mut State| { s.lib_type = 0; s.genres[6].clear(); }))
+            .child(chip_count("type-1".into(), "Movies", movies_visible, s.lib_type == 1).tv().on_choose(|s: &mut State| { s.lib_type = 1; s.genres[6].clear(); }))
+            .child(chip_count("type-2".into(), "TV shows", shows_visible, s.lib_type == 2).tv().on_choose(|s: &mut State| { s.lib_type = 2; s.genres[6].clear(); }))
             .children(apart(s))
-            .child(filter_toggle("lib-unwatched".into(), "Unwatched", unwatched_count, s.unwatched, "Leave out what you’ve finished").tv().on_press(|s: &mut State| s.unwatched = !s.unwatched))
-            .child(filter_toggle("lib-anime".into(), "Anime", anime_count, show_anime, "Include anime in the library").tv().on_press(|s: &mut State| s.anime[6] = !s.anime[6]))
-            .child(filter_toggle("lib-nsfw".into(), "NSFW", nsfw_count, show_nsfw, "Show NSFW titles").tv().on_press(|s: &mut State| s.nsfw[6] = !s.nsfw[6]))
+            .child(filter_toggle("lib-unwatched".into(), "Unwatched", unwatched_count, s.unwatched, "Leave out what you’ve finished").tv().on_switch(s.unwatched, |s: &mut State| s.unwatched = !s.unwatched))
+            .child(filter_toggle("lib-anime".into(), "Anime", anime_count, show_anime, "Include anime in the library").tv().on_switch(show_anime, |s: &mut State| s.anime[6] = !s.anime[6]))
+            .child(filter_toggle("lib-nsfw".into(), "NSFW", nsfw_count, show_nsfw, "Show NSFW titles").tv().on_switch(show_nsfw, |s: &mut State| s.nsfw[6] = !s.nsfw[6]))
             .child(dropdown(s, "genre", genre_button_label(s)))
             .child(dropdown(s, "sort", SORTS[s.cur_sort() as usize % 4].to_string())));
     if mine.is_empty() {
@@ -5297,7 +5304,7 @@ fn apart(s: &State) -> Vec<El> {
     let owned = s.library.as_ref().map_or(&[][..], |l| l.owned.as_slice());
     [(3u8, "Not identified", owned.iter().filter(|c| c.tmdb.is_none()).count()), (4, "More than one copy", owned.iter().filter(|c| c.spare > 0).count())].into_iter()
         .filter(|(t, _, n)| *n > 0 || s.lib_type == *t)
-        .map(|(t, name, n)| chip_count(format!("type-{t}"), name, n, s.lib_type == t).tv().on_press(move |s: &mut State| { s.lib_type = if s.lib_type == t { 0 } else { t }; s.genres[6].clear(); })).collect()
+        .map(|(t, name, n)| chip_count(format!("type-{t}"), name, n, s.lib_type == t).tv().on_choose(move |s: &mut State| { s.lib_type = if s.lib_type == t { 0 } else { t }; s.genres[6].clear(); })).collect()
 }
 
 fn chip(key: String, t: &str, on: bool) -> El {
@@ -5621,6 +5628,7 @@ fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
             }).collect(),
         _ => vec![],
     }};
+    haptics::say(Feel::Press);
     s.play(item.clone(), next);
 }
 
@@ -6123,7 +6131,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
     let side = if phone { 0.0 } else if on_tv() { (room - 306.0).clamp(133.0, 221.0) } else { (room - 360.0).clamp(156.0, 260.0) };
     let toggle = if downloaded_count > 0 {
         Some(filter_toggle("ep-downloaded-only".into(), "Downloaded only", downloaded_count, only_dl, "Show only episodes downloaded on this device")
-            .tv().on_press(|s: &mut State| { if let Some(o) = s.open.last_mut() { o.downloaded_only = !o.downloaded_only; } }))
+            .tv().on_switch(only_dl, |s: &mut State| { if let Some(o) = s.open.last_mut() { o.downloaded_only = !o.downloaded_only; } }))
     } else { None };
     // A hold, a right-click, or Menu on a remote marks the whole season.
     let menu_card = std::rc::Rc::new(card.clone());
@@ -6155,7 +6163,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
             .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return()
             // Inner ring: rail rows pack at a 4pt gap, barely the outside ring's
             // 3.5pt extent, so the ring would paint over its neighbours.
-            .tv().tv_inner_ring().on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
+            .tv().tv_inner_ring().on_choose(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
             .child(art(s, card.poster.as_deref(), "w185", el().w(if on_tv() { 34.0 } else { 40.0 }).h(if on_tv() { 51.0 } else { 60.0 }).radius(if on_tv() { 4.5 } else { 5.0 }).clip_rounded(if on_tv() { 4.5 } else { 5.0 }).fill(c(0x1F2A3A))).opacity(if on { 1.0 } else { 0.6 }))
             .child(text);
         season_menu(line, format!("season-{n}"), n, all_seen(n))
@@ -6208,7 +6216,7 @@ fn episodes(s: &State, eps: &[(Episode, usize)], season: i64, downloaded_only: b
                     .child(el().w(80.0 * seen as f32 / total.max(1) as f32).h_full().fill(Color::WHITE)));
             }
             let tile = col().key(format!("phone-season-{n}")).w(80.0).gap(4.0).cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
+                .on_choose(move |s: &mut State| { if let Some(o) = s.open.last_mut() { o.season = n; } })
                 .child(image.border(if selected { 2.0 } else { 0.0 }, Color::WHITE).opacity(if selected { 1.0 } else { 0.7 }))
                 .child(label(season_name(n), 13.0, if selected { 600.0 } else { 400.0 }, c(INK)).truncate())
                 .child(label(note, 11.0, 400.0, c(DIM)).truncate());
@@ -6672,7 +6680,7 @@ fn episode_sheet(s: &State, p: &Play, w: f32, h: f32) -> El {
                         selected == Some(season),
                     )
                     .tv()
-                    .on_press(move |s: &mut State| s.player_episode_season = Some(season)),
+                    .on_choose(move |s: &mut State| s.player_episode_season = Some(season)),
                 );
             }
             let now = p.item.season.zip(p.item.episode);
@@ -6860,7 +6868,7 @@ fn sources_sheet(
         let mut chip = el().key(format!("src-filter-{i}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
             .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
             .tv().focus_fill(if on { black(0.10) } else { white(0.16) })
-            .on_press(move |s: &mut State| s.source_filter = i as u8);
+            .on_choose(move |s: &mut State| s.source_filter = i as u8);
         if show_counts {
             chip = chip.child(row().gap(5.0).items_center()
                 .child(label(name, if on_tv() { tv_metrics::CAPTION } else { 12.0 }, 600.0, if on { Color::BLACK } else { Color::WHITE }))
@@ -7282,7 +7290,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                     let mut chip_el = el().key(format!("show-src-season-{n}")).h(if on_tv() { tv_metrics::SHEET_CHIP_H } else if compact() { TOUCH } else { 28.0 }).px(if on_tv() { 14.0 } else { 12.0 }).radius(if on_tv() { 19.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
                         .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
                         .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
-                        .on_press(move |s: &mut State| s.show_sources_season = n)
+                        .on_choose(move |s: &mut State| s.show_sources_season = n)
                         .child(row().gap(5.0).items_center()
                             .child(label(season_name(n), 12.0, 600.0, if on { Color::BLACK } else { Color::WHITE }))
                             .child(label(count.to_string(), 10.5, 600.0, if on { black(0.55) } else { white(0.55) })));
@@ -7400,7 +7408,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                                                 .fill(white(0.08)).hover_fill(white(0.16)).border(1.0, c(0xFF9A8A).alpha(0.6))
                                                 .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                                                 .help(format!("{quick_help} · {full}"))
-                                                .on_press(move |s: &mut State| s.quick_download_episode(se, number))
+                                                .on_act(move |s: &mut State| s.quick_download_episode(se, number))
                                                 .child(icon(&icons::RETRY, 15.0).color(c(0xFF9A8A)))
                                                 .child(label("Retry", 12.5, 600.0, c(0xFF9A8A))),
                                         );
@@ -7430,7 +7438,7 @@ fn show_sources_dialog(s: &State, open: &crate::Open, w: f32, h: f32, left: f32)
                                                 .fill(white(0.10)).hover_fill(white(0.18)).border(1.0, white(0.18))
                                                 .no_focus_ring().focus_fill(white(0.16)).focusable(true).press_on_return().tv()
                                                 .help(quick_help)
-                                                .on_press(move |s: &mut State| s.quick_download_episode(se, number))
+                                                .on_act(move |s: &mut State| s.quick_download_episode(se, number))
                                                 .child(icon(&icons::DOWNLOAD, 16.0).color(Color::WHITE)),
                                         );
                                     }
@@ -7857,7 +7865,7 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
                                 // Inner ring: rows pack at a 2pt gap in a px(2) list,
                                 // narrower than the outside ring's extent on both axes.
                                 ep_row = ep_row.focusable(true).press_on_return().tv().tv_inner_ring()
-                                    .on_press(move |s: &mut State| s.toggle_show_season_episode(number));
+                                    .on_press(move |s: &mut State| { s.toggle_show_season_episode(number); haptics::switched(s.show_season_episodes.contains(&number)); });
                             }
                             ep_row = ep_row.child(checkbox).child(text).child(side);
                             list = list.child(ep_row);
@@ -7923,7 +7931,7 @@ fn season_download_parts(s: &State, open: &crate::Open, h: f32) -> (El, El, Opti
         .no_focus_ring().focus_fill(white(0.16));
     if can_download {
         download_btn = download_btn.focusable(true).press_on_return().tv().focus_fill(black(0.12))
-            .on_press(|s: &mut State| s.download_show_season());
+            .on_act(|s: &mut State| s.download_show_season());
     }
     download_btn = download_btn
         .child(icon(&icons::DOWNLOAD, 16.0).color(if can_download { Color::BLACK } else { white(0.45) }))
@@ -8108,7 +8116,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
             let info = download_status_text(d);
             Some(row().key(format!("dl-retry-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.18)).help(info)
-                .focusable(true).press_on_return().tv().on_press(move |s: &mut State| s.save_source(&save, episode))
+                .focusable(true).press_on_return().tv().on_act(move |s: &mut State| s.save_source(&save, episode))
                 .child(icon(&icons::RETRY, 16.0).color(Color::WHITE)).child(label("Retry", 12.0, 600.0, Color::WHITE)))
         }
         Some(_) => None,
@@ -8118,7 +8126,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
             let save = src.clone();
             Some(row().key(format!("dl-new-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else { 12.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.18)).help(format!("Download to {}", s.save_body(serde_json::json!({}), &src.key).1))
-                .focusable(true).press_on_return().tv().on_press(move |s: &mut State| s.save_source(&save, episode))
+                .focusable(true).press_on_return().tv().on_act(move |s: &mut State| s.save_source(&save, episode))
                 .child(icon(&icons::DOWNLOAD, 16.0).color(Color::WHITE)).child(label("Download", 12.0, 600.0, Color::WHITE)))
         }
         None => None,
@@ -8134,7 +8142,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
             .fill(white(if preferred_now { 0.92 } else { 0.08 })).hover_fill(white(if preferred_now { 1.0 } else { 0.18 }))
             .help(if preferred_now { "This is the set source: press again to clear it" } else { "Set this as the source for this episode: Play uses it by default" })
             .focusable(true).press_on_return().tv().focus_fill(if preferred_now { black(0.10) } else { white(0.16) })
-            .on_press(move |s: &mut State| {
+            .on_switch(preferred_now, move |s: &mut State| {
                 let body = serde_json::json!({ "key": set_key, "tmdb": set_tmdb, "show": set_show,
                     "season": episode.map(|e| e.0), "episode": episode.map(|e| e.1), "saved": !preferred_now }).to_string();
                 net::post_then(&s.handle, "/api/sourcepref", body, |s, _, _| {
@@ -8146,7 +8154,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
     let switch_item = item.clone();
     let play = row().key(format!("play-{}", src.key)).h(btn_h).px(if on_tv() { 10.0 } else if narrow { 12.0 } else { 16.0 }).gap(if on_tv() { 5.0 } else { 6.0 }).radius(if on_tv() { 15.0 } else { 18.0 }).items_center().cursor(Cursor::Pointer)
         .fill(white(if emph { 0.92 } else { 0.16 })).hover_fill(white(if emph { 1.0 } else { 0.26 }))
-        .focusable(true).press_on_return().tv().focus_fill(if emph { black(0.12) } else { white(0.16) }).on_press(move |s: &mut State| if s.player_sources { s.switch_source(switch_item.clone()); } else { play_title(s, &item, episode); })
+        .focusable(true).press_on_return().tv().focus_fill(if emph { black(0.12) } else { white(0.16) }).on_act(move |s: &mut State| if s.player_sources { s.switch_source(switch_item.clone()); } else { play_title(s, &item, episode); })
         .child(icon(&icons::PLAY, 15.0).color(if emph { Color::BLACK } else { Color::WHITE }))
         .child(label(if playing_now { "Playing" } else { "Play" }, if narrow { 12.0 } else { 13.0 }, 700.0, if emph { Color::BLACK } else { Color::WHITE }));
     let play = if emph { play.autofocus() } else { play };
@@ -8194,7 +8202,7 @@ fn guide(s: &State, open: &crate::Open, d: Option<&Details>, w: f32) -> El {
     let chips = row().w_full().scroll_x().gap(8.0).pl(page_start() + inset).pr(page_right(inset)).py(if on_tv() { TV_RING_ROW_PY } else { 0.0 }).children((1..=seasons).map(|n| {
         let on = n == open.season;
         el().key(format!("gs-{n}")).h(if on_tv() { tv_metrics::EP_SOURCE_H } else { 34.0 }).px(if on_tv() { 15.0 } else { 14.0 }).radius(if on_tv() { 19.0 } else { 17.0 }).center().fill(if on { Color::WHITE } else { white(0.1) }).cursor(Cursor::Pointer)
-            .tv().focus_fill(if on { black(0.10) } else { white(0.16) }).on_press(move |s: &mut State| { let at = s.open.len() - 1; s.load_guide(at, n); })
+            .tv().focus_fill(if on { black(0.10) } else { white(0.16) }).on_choose(move |s: &mut State| { let at = s.open.len() - 1; s.load_guide(at, n); })
             .child(label(format!("Season {n}"), if on_tv() { tv_metrics::CONTROL_LABEL_SM } else { 13.0 }, 600.0, if on { Color::BLACK } else { Color::WHITE }))
     }));
     let list = row().w_full().flex_wrap().gap(if on_tv() { 14.0 } else { 16.0 }).pl(page_start() + inset).pr(page_right(inset)).children(open.guide.iter().map(|e| {
@@ -9115,7 +9123,7 @@ fn live_mark(s: &State, p: &crate::Play, rewinds: bool, playing: bool, size: f32
         .child(label("Live", size, 700.0, white(if now { 0.95 } else { 0.7 })))
         .children(behind.map(|b| label(format!("−{}", clock_text(b)), size, 500.0, white(0.9))));
     if rewinds {
-        e = e.px(8.0).radius(h / 2.0).cursor(Cursor::Pointer).help(if behind.is_some() { "Back to live" } else { "Live" }).tv().on_press(|s: &mut State| s.go_live());
+        e = e.px(8.0).radius(h / 2.0).cursor(Cursor::Pointer).help(if behind.is_some() { "Back to live" } else { "Live" }).tv().on_act(|s: &mut State| s.go_live());
     }
     e
 }
@@ -9147,6 +9155,7 @@ fn live_bar(p: &crate::Play, (from, edge): (f64, f64), changes: &[f64], w: f32, 
             if d.w <= 0.0 { return; }
             let to = (left + wide * f64::from((d.x / d.w).clamp(0.0, 1.0))).max(from);
             let up = d.phase == Phase::Up;
+            haptics::sought(d, start, &[]);
             if let Some(p) = &mut s.play {
                 p.shown_until = s.clock + 3.0;
                 p.scrub = (!up).then_some(to);
@@ -9175,7 +9184,9 @@ fn volume_menu(p: &crate::Play, h: f32) -> El {
     let track = |y: f32, h: f32, ink: Color| el().pin(Some(20.0), Some(y), None, None).size(4.0, h).radius(2.0).fill(ink);
     let slider = el().key("volume-menu-slider").size(44.0, long).cursor(Cursor::Pointer).label("Volume")
         .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
-            let target = volume_from_fraction(1.0 - (d.y - INSET) / travel, max);
+            let at = 1.0 - (d.y - INSET) / travel;
+            haptics::slid(d, at, 1.0, if max > 1.5 { &[0.5] } else { &[] });
+            let target = volume_from_fraction(at, max);
             if let Some(p) = &mut s.play {
                 p.shown_until = s.clock + 3.0;
                 p.adjust_volume(Some(target - p.volume));
@@ -9497,7 +9508,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .hover_fill(white(0.25))
                         .cursor(Cursor::Pointer)
                         .tv()
-                        .on_press(|s: &mut State| s.play_again())
+                        .on_act(|s: &mut State| s.play_again())
                         .child(label("Retry playback", 14.0, 600.0, Color::WHITE)),
                 ).children(p.from_addon().then(|| el().key("error-sources").h(40.0).px(20.0).radius(20.0).center().fill(white(0.15)).hover_fill(white(0.25)).cursor(Cursor::Pointer).tv()
                     .on_press(|s: &mut State| s.open_player_sources()).child(label("Sources", 14.0, 600.0, Color::WHITE)))).children(live::ways_out(s))),
@@ -9596,7 +9607,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .cursor(Cursor::Pointer)
                 .hover_fill(Color::WHITE)
                 .tv().focus_fill(black(0.12))
-                .on_press(move |s: &mut State, tx: &mut Tx| match to {
+                .on_act(move |s: &mut State, tx: &mut Tx| match to {
                     Some(at) => s.seek_to(at),
                     None => s.finish_credits(tx),
                 })
@@ -9772,6 +9783,9 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             let shown_t = p.time();
             let at = (d.x / d.w).clamp(0.0, 1.0) as f64 * dur;
             let up = d.phase == Phase::Up;
+            // Where the intro ends and the credits begin are felt as well as the steady ones.
+            let marks: Vec<f32> = p.item.intro.into_iter().flatten().chain(p.item.credits.map(|c| c[0])).map(|t| (t / dur) as f32).collect();
+            haptics::sought(d, 0.0, &marks);
             if let Some(p) = &mut s.play {
                 p.shown_until = s.clock + 3.0;
                 p.scrub = if up { None } else { Some(at) };
@@ -9867,7 +9881,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .cursor(Cursor::Pointer)
             .help("Play or pause (Space)")
             .tv()
-            .on_press(|s: &mut State| {
+            .on_act(|s: &mut State| {
                 if let Some(p) = &mut s.play {
                     p.toggle();
                     // Unpin: resuming from pinned (hidden-pause) controls must auto-hide again
@@ -9888,7 +9902,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             (&icons::REWIND, "Back 10 s (←)", "rewind", -10.0),
             (&icons::FORWARD, "Forward 10 s (→)", "forward", 10.0),
         ] {
-            buttons = buttons.child(player_circle(image, help, btn).key(key).tv().on_press(
+            buttons = buttons.child(player_circle(image, help, btn).key(key).tv().on_act(
                 move |s: &mut State| {
                     if let Some(p) = &s.play {
                         s.seek_to(p.time() + delta);
@@ -9901,7 +9915,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         buttons = buttons.child(
             player_circle(&icons::NEXT, &shortcuts::hint("Next episode", shortcuts::Do::Next), btn).label("Next episode")
                 .key("player-next").tv()
-                .on_press(|s: &mut State, tx: &mut Tx| s.next(tx)),
+                .on_act(|s: &mut State, tx: &mut Tx| s.next(tx)),
         );
     }
     let volume_max = p.volume_max();
@@ -10003,7 +10017,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     // A recording gone to from its channel.
     if p.is_past() && s.live.return_to.is_some() {
         buttons = buttons.child(row().key("player-live").h(btn).px(14.0).gap(6.0).radius(btn / 2.0).items_center().fill(white(0.2)).hover_fill(white(0.32)).cursor(Cursor::Pointer).help("Back to live").tv()
-            .on_press(|s: &mut State| s.go_live()).child(el().size(8.0, 8.0).radius(4.0).fill(c(0xFF5A62))).child(label("Live", 14.0, 700.0, Color::WHITE)));
+            .on_act(|s: &mut State| s.go_live()).child(el().size(8.0, 8.0).radius(4.0).fill(c(0xFF5A62))).child(label("Live", 14.0, 700.0, Color::WHITE)));
     }
     buttons = buttons.child(el().grow(1.0).min_w(0.0));
     // First of the right-hand group: it is only there while playing, so pausing moves none of the others.
@@ -10143,7 +10157,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         None => player_circle(&icons::MOON, "Sleep timer", btn),
     };
     if row_secondary && dense_plan.sleep {
-        buttons = buttons.child(sleep.key("sleep").tv().on_press(|s: &mut State| {
+        buttons = buttons.child(sleep.key("sleep").tv().on_choose(|s: &mut State| {
             let next = match s.sleep.map(|(_, m)| m) {
                 None => Some(15),
                 Some(15) => Some(30),
@@ -10170,7 +10184,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         aspect
             .key("player-aspect")
             .tv()
-            .on_press(move |s: &mut State| if let Some(p) = &mut s.play { p.set_filled(!filled, &mut s.prefs); }),
+            .on_switch(filled, move |s: &mut State| if let Some(p) = &mut s.play { p.set_filled(!filled, &mut s.prefs); }),
     );
     }
     #[cfg(not(target_os = "android"))]
@@ -10341,7 +10355,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         .hover_fill(white(0.1))
                         // Inner ring: the row is flush with the menu panel's side edges.
                         .tv().tv_inner_ring()
-                        .on_press(move |s: &mut State| {
+                        .on_choose(move |s: &mut State| {
                             if let Some(p) = &mut s.play {
                                 if let Some(v) = &p.video {
                                     v.set_speed(rate);
@@ -10518,7 +10532,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     if !p.queue.is_empty() {
         body = body.child(
             row_btn("more-next", &icons::NEXT, "Next episode", None, "Next episode")
-                .on_press(|s: &mut State, tx: &mut Tx| {
+                .on_act(|s: &mut State, tx: &mut Tx| {
                     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                     s.next(tx);
                     if let Some(p) = &mut s.play { p.shown_until = s.clock + 3.0; }
@@ -10634,7 +10648,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
             Some((if filled { "Fill" } else { "Fit" }).to_string()),
             if filled { "Fit" } else { "Fill" },
         )
-        .on_press(move |s: &mut State| {
+        .on_switch(filled, move |s: &mut State| {
             if let Some(p) = &mut s.play {
                 p.set_filled(!filled, &mut s.prefs);
                 p.player_more = false;
@@ -10673,7 +10687,7 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
     if !tv && p.playing() && crate::outside::picture_allowed() {
         body = body.child(
             row_btn("more-pip", &icons::PIP, "Picture in picture", None, "Picture in picture")
-                .on_press(|s: &mut State| {
+                .on_act(|s: &mut State| {
                     let playing = s.play.as_ref().is_some_and(|p| p.playing());
                     if !playing { return; }
                     if let Some(p) = &mut s.play {
@@ -10758,7 +10772,7 @@ fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
     // Transparent white player material, shared with the rest of the player chrome (player_circle,
     // the More/Pause pills): plain light fill + border, no dark solid glass tint.
     let skip = |image: &'static rune::Icon, help: &str, key: &str, delta: f64| player_circle(image, help, skip_d).key(key.to_string())
-        .on_press(move |s: &mut State| {
+        .on_act(move |s: &mut State| {
             let to = s.play.as_ref().map(|p| p.time() + delta);
             if let Some(to) = to {
                 s.seek_to(to);
@@ -10771,7 +10785,7 @@ fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
     let play = el().key("pause").size(play_d, play_d).radius(play_d / 2.0).center()
         .fill(white(0.20)).hover_fill(white(0.32)).border(1.0, white(0.18))
         .cursor(Cursor::Pointer).help(if playing { "Pause" } else { "Play" })
-        .tv().on_press(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; })
+        .tv().on_act(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; })
         .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, icon_d).color(Color::WHITE));
     let mut r = row().gap(gap).items_center();
     if p.is_live() && !rewinds { r = r.child(play); } else {
@@ -11370,7 +11384,7 @@ fn tracks_panel(
             .scroll(ScrollSpec { stick_bottom: false });
         if kind == 2 {
             let mut off = row().key("subtitle-off").w_full().items_center().px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 })
-                .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(choose(-1))
+                .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_choose(choose(-1))
                 .child(label(if selected < 0 { "✓" } else { "" }, if on_tv() { 14.0 } else { 16.0 }, 600.0, Color::WHITE).w(if on_tv() { 22.0 } else { 26.0 }))
                 .child(label("Off", if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 500.0, Color::WHITE));
             if audio_target.is_none() && selected < 0 { off = off.autofocus(); }
@@ -11390,7 +11404,7 @@ fn tracks_panel(
                 .child(label(if index == selected { "✓" } else { "" }, if on_tv() { 14.0 } else { 16.0 }, 600.0, Color::WHITE).w(if on_tv() { 22.0 } else { 26.0 }))
                 .child(words);
             if enabled {
-                option = option.cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(choose(index));
+                option = option.cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_choose(choose(index));
                 if kind == 1 && Some(index) == audio_target || live && index == selected { option = option.autofocus(); }
             }
             list = list.child(option);
@@ -11480,7 +11494,7 @@ fn segmented(
                 .hover_fill(if sel { if tv { c(0xEDEDED) } else { white(0.92) } } else if tv { white(0.12) } else { white(0.1) })
                 .tv()
                 .focus_fill(if sel { black(0.10) } else { white(0.16) })
-                .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
+                .on_choose(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
                 .child(label(
                     *o,
                     if tv { tv_metrics::SEG_LABEL } else { 12.5 },
@@ -11504,7 +11518,7 @@ fn toggle(key: &'static str, on: bool, flip: fn(&mut State, &mut Tx)) -> El {
     }
     el().key(format!("toggle-{key}")).w(44.0).h(26.0).radius(13.0).cursor(Cursor::Pointer)
         .fill(if on { white(0.9) } else { white(0.14) }).border(1.0, white(0.12))
-        .tv().focus_fill(if on { black(0.18) } else { white(0.16) }).on_press(move |s: &mut State, tx: &mut Tx| flip(s, tx))
+        .tv().focus_fill(if on { black(0.18) } else { white(0.16) }).on_switch(on, move |s: &mut State, tx: &mut Tx| flip(s, tx))
         .child(el().size(20.0, 20.0).radius(10.0).absolute(if on { 21.0 } else { 3.0 }, 3.0).fill(if on { c(0x111111) } else { white(0.85) }))
 }
 fn button(key: impl Into<String>, text_: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El { button_of(key.into(), text_, false, press) }
@@ -11513,10 +11527,11 @@ fn button(key: impl Into<String>, text_: &str, press: impl Fn(&mut State, &mut T
 fn main_button(key: impl Into<String>, text_: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El { button_of(key.into(), text_, true, press) }
 
 fn button_of(key: String, text_: &str, main: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    el().key(key).h(if on_tv() { tv_metrics::SETTINGS_BUTTON_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { 15.0 } else { 14.0 }).radius(if on_tv() { 20.0 } else if compact() { TOUCH / 2.0 } else { 19.0 }).center().cursor(Cursor::Pointer)
+    let b = el().key(key).h(if on_tv() { tv_metrics::SETTINGS_BUTTON_H } else if compact() { TOUCH } else { 32.0 }).px(if on_tv() { 15.0 } else { 14.0 }).radius(if on_tv() { 20.0 } else if compact() { TOUCH / 2.0 } else { 19.0 }).center().cursor(Cursor::Pointer)
         .fill(if main { white(0.92) } else { white(0.12) }).hover_fill(if main { Color::WHITE } else { white(0.2) })
         .tv().on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-        .child(label(text_, if on_tv() { tv_metrics::SETTINGS_BUTTON_LABEL } else { 13.0 }, 600.0, if main { c(0x111111) } else { Color::WHITE }))
+        .child(label(text_, if on_tv() { tv_metrics::SETTINGS_BUTTON_LABEL } else { 13.0 }, 600.0, if main { c(0x111111) } else { Color::WHITE }));
+    if main { b.feels(Feel::Press) } else { b }
 }
 
 /// One text field, as the sign-in page's fields are drawn: a fixed-height centred row carrying the

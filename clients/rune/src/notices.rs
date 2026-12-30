@@ -120,6 +120,7 @@ impl State {
     pub(crate) fn reminded(&self, id: &str) -> bool { self.asked.reminders.iter().any(|r| r.id == id) }
 
     pub(crate) fn toggle_reminder(&mut self, r: Reminder) {
+        crate::haptics::switched(!self.reminded(&r.id));
         if self.reminded(&r.id) {
             self.asked.reminders.retain(|x| x.id != r.id);
             self.send_reminder(json!({ "unset": r.id }), false);
@@ -131,6 +132,7 @@ impl State {
 
     pub(crate) fn toggle_team_reminder(&mut self, team: String) {
         let on = !self.asked.teams.contains(&team);
+        crate::haptics::switched(on);
         if on { self.asked.teams.push(team.clone()); self.live.reread_sport(); } else { self.asked.teams.retain(|t| *t != team); }
         self.send_reminder(json!({ "team": team, "on": on }), on);
     }

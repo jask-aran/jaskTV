@@ -302,6 +302,8 @@ class JaskActivity : RuneActivity() {
             // RuneView is translucent at the app level (App::transparent on Android); keep it
             // above the lazily added Exo SurfaceView so controls remain visible and focused.
             runeView.setZOrderOnTop(true)
+            // Rune's own, as something is picked up, would come beside the app's and not know its setting.
+            runeView.isHapticFeedbackEnabled = false
             setContentView(frame)
             runeView.requestFocus()
         }
@@ -602,6 +604,20 @@ class JaskActivity : RuneActivity() {
         @Volatile private var playing = false
         @Volatile private var awake = false
         private val main = Handler(Looper.getMainLooper())
+
+        /**
+         * What a finger is told (src/haptics.rs, android.rs `haptic`). It comes from inside a touch, on the main thread, so it's
+         * felt at once and waits for no frame.
+         */
+        @JvmStatic
+        fun haptic(word: Int, light: Boolean) {
+            if (Looper.myLooper() == Looper.getMainLooper()) feel(word, light) else main.post { feel(word, light) }
+        }
+
+        private fun feel(word: Int, light: Boolean) {
+            val a = current.get() ?: return
+            if (!a.isTv()) runCatching { Haptics.say(a.window.decorView, word, light) }
+        }
 
         /**
          * Called from the Rune UI thread when TV navigation moves focus or selects a control. Posted to

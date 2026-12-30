@@ -64,5 +64,5 @@ fn channel(s: &State, x: &crate::model::FreeChannel, key: String) -> El {
             None => label(x.about.clone(), 13.0, 400.0, c(DIM)).truncate(),
         });
     let e = if on_tv() { e.tv() } else { e.focusable(true).press_on_return().hover_fill(c(0x262626)) };
-    e.on_press(move |s: &mut State| s.watch_key(&name, &at))
+    e.on_act(move |s: &mut State| s.watch_key(&name, &at))
 }

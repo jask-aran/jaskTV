@@ -2,6 +2,7 @@
 //! wide as the ring. The same on every device; a phone becomes one, over its whole screen. Where there's
 //! little height (a phone on its side, a low window, a TV) the keys are beside the ring.
 use super::*;
+use crate::haptics::{self, Feel, Feels};
 
 /// The body over a film, where glass would have to blur every frame of it.
 const BODY: u32 = 0x161618;
@@ -46,11 +47,12 @@ impl Keys<'_> {
         // A pointer rests on them; a thumb doesn't, and would leave the word behind.
         let e = if phone_layout() || on_tv() { e } else { e.help(name.to_string()) };
         e.key(key).label(name.to_string()).cursor(Cursor::Pointer).focusable(true).press_on_return().tv_inner_ring().focus_fill(white(OVER)).hover_fill(white(OVER)).press_fill(white(DOWN))
+            .feels_down(if command["key"] == 23 || command["type"] == "playPause" { Feel::Press } else { Feel::Key })
             .on_press(move |s: &mut State| {
                 let generation = s.devices.generation;
                 send(s, &id, command.clone(), move |s, _, sent| {
                     if generation == s.devices.generation {
-                        if sent { s.devices.note = None; } else { lost(s); }
+                        if sent { s.devices.note = None; } else { lost(s); haptics::say(Feel::Refused); }
                     }
                 });
             })
@@ -142,9 +144,11 @@ fn playing_there(s: &State, device: &Value, on: &On, w: f32) -> El {
     let bar = p["durationMs"].as_i64().filter(|n| *n > 0 && near).map(|dur| {
         let target = device["id"].as_str().unwrap_or("").to_string();
         el().key("remote-seek-bar").w(w).h(24.0).center().cursor(Cursor::Pointer).label("Seek")
-            .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| if drag.phase == rune::Phase::Up && !drag.cancelled && drag.w > 0.0 {
+            .on_drag(move |s: &mut State, drag: &mut rune::Drag, _: &mut Tx| {
+                haptics::sought(drag, 0.0, &[]);
+                if drag.phase != rune::Phase::Up || drag.cancelled || drag.w <= 0.0 { return; }
                 let ms = ((drag.x / drag.w).clamp(0.0, 1.0) as f64 * dur as f64) as i64;
-                send(s, &target, json!({ "type": "seekTo", "ms": ms }), |s, _, sent| if !sent { lost(s); });
+                send(s, &target, json!({ "type": "seekTo", "ms": ms }), |s, _, sent| if !sent { lost(s); haptics::say(Feel::Refused); });
             })
             .child(el().w_full().h(4.0).radius(2.0).fill(white(0.18)).child(el().h_full().w_frac(on.done.unwrap_or(0.0)).radius(2.0).fill(white(0.92))))
     });
@@ -170,7 +174,7 @@ pub(super) fn chip(text: &str, press: impl Fn(&mut State, &mut Tx) + 'static) ->
         // chips sit in tight rows on the device cards and pad, where an outside
         // ring would touch the neighbouring controls.
         .cursor(Cursor::Pointer).focusable(true).press_on_return().focus_fill(white(0.24)).tv_inner_ring()
-        .on_press(press)
+        .on_act(move |s: &mut State| press(s))
         .child(label(text, if tv { tv_metrics::CONTROL_LABEL } else if touch { 14.0 } else { 13.0 }, 600.0, Color::WHITE))
 }
 

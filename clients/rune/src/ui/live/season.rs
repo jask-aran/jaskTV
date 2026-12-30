@@ -183,7 +183,7 @@ fn head(s: &State, p: Page, title: &str, sub: Option<String>) -> El {
     let turn = |key: &'static str, by: i64, face: &'static rune::Icon, name: &'static str| {
         let can = BACK.contains(&(s.live.season_back + by));
         el().key(key).size(size, size).radius(size / 2.0).center().fill(white(0.1)).hover_fill(white(0.18)).press_fill(white(0.26)).opacity(if can { 1.0 } else { 0.35 }).cursor(Cursor::Pointer).label(name).child(icon(face, 17.0).color(Color::WHITE))
-            .stop().on_press(move |s: &mut State, tx: &mut Tx| if can { s.live.season_back += by; tx.instant(); })
+            .stop().on_choose(move |s: &mut State, tx: &mut Tx| if can { s.live.season_back += by; tx.instant(); })
     };
     remote_row(s, "season-turn".into(), (s.live.season_back != 0).then(|| "to-today".into()).into_iter().chain(["season-back".into(), "season-on".into()]).collect(), Some("season-back".into()), None);
     let words = label(title, if p.phone() { 20.0 } else { 24.0 }, 700.0, c(INK)).truncate();
@@ -524,7 +524,7 @@ fn points(s: &State, x: &Season, on: usize, w: f32, top: usize) -> El {
     let t = &x.tables[on];
     let names = x.tables.iter().enumerate().map(|(n, t)| {
         lit(el().key(format!("season-table-{n}")).h(tall(30.0)).px(12.0).radius(15.0).center().cursor(Cursor::Pointer).fill(white(if n == on { 0.18 } else { 0.0 })).hover_fill(white(0.22)).press_fill(white(0.3)).child(lit_ink(label(t.name.clone(), 13.5, 600.0, c(if n == on { INK } else { DIM })))), n == on)
-            .stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.season_table = n; s.live.run_at = None; tx.instant(); })
+            .stop().on_choose(move |s: &mut State, tx: &mut Tx| { s.live.season_table = n; s.live.run_at = None; tx.instant(); })
     });
     remote_row(s, "season-tables".into(), (0..x.tables.len()).map(|n| format!("season-table-{n}")).collect(), None, None);
     let whole = s.live.more.contains(WHOLE);
