@@ -1834,7 +1834,7 @@ impl Core {
                 // Embedded device controls are for the native client only. A website must not
                 // be able to read presence or send commands through the loopback API.
                 if in_app
-                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"multiview" | &"faults" | &"manage" | &"downloads" | &"subtitles" | &"recordings"))
+                    && matches!(rest.first(), Some(&"devices" | &"logins" | &"multiview" | &"faults" | &"manage" | &"downloads" | &"subtitles" | &"recordings" | &"room"))
                     && (!request.remote_addr().is_some_and(|a| a.ip().is_loopback())
                         || !host.starts_with("127.0.0.1:")
                         || request
@@ -1877,6 +1877,12 @@ impl Core {
                 };
                 if let Some(what) = subtitles {
                     self.api.subtitles_reply(request, what, query, body);
+                    return;
+                }
+                // Watch together belongs to the native app alone; a read answers off without starting anything.
+                if in_app && rest.first() == Some(&"room") {
+                    let (code, v) = crate::rooms::net::handle(self, &rest[1..], &query, (!body.is_empty()).then_some(&body[..]));
+                    let _ = request.respond(cors(json_response(v).with_status_code(code)));
                     return;
                 }
                 if body.is_empty() && matches!(rest[..], ["live"]) {
@@ -3853,6 +3859,8 @@ fn live(core: Arc<Core>) {
                             core.link.refresh_asks();
                         } else if text.contains("\"t\":\"presence\"") {
                             relay::received(&core, &text);
+                        } else if text.contains("\"t\":\"room\"") {
+                            crate::rooms::net::heard(&core, &text);
                         }
                     }
                     // Quiet: keep the connection alive (the server answers "ping" with "pong"); give up after a minute
@@ -3974,5 +3982,73 @@ mod list_tests {
         assert_eq!((same.0, same.2.len()), (304, 0));
         assert_eq!(other.0, 200);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod room_route_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A core over `dir` with nothing in it: no playlists, no library, no account.
+    fn test_core(dir: &Path) -> Arc<Core> {
+        let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), "", 7000, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("cache/guides"));
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
+        let search = crate::search::Search::new(crate::Config::default(), services.clone());
+        Arc::new(crate::Core {
+            account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
+            shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
+            services, lan, tv: Default::default(), images,
+            meta: Arc::new(crate::meta::Meta::new(dir.join("cache/meta"))),
+            anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
+            library: None, media: None, api: crate::api::Api::new(dir.join("cache/api")),
+        })
+    }
+
+    /// One GET from a second device, answered by this core as an embedded core would answer its app.
+    fn ask(core: Arc<Core>, path: &str, origin: Option<&str>) -> (u16, Value) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let served = std::thread::spawn(move || {
+            let request = server.recv().unwrap();
+            core.handle(request, false);
+        });
+        let url = format!("http://{addr}{path}");
+        let mut request = ureq::get(&url);
+        if let Some(origin) = origin { request = request.set("Origin", origin); }
+        let answer = match request.call() {
+            Ok(r) => (r.status(), r.into_json::<Value>().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json::<Value>().unwrap_or(Value::Null)),
+            Err(_) => (0, Value::Null),
+        };
+        served.join().unwrap();
+        answer
+    }
+
+    /// `/api/room` is the native app's alone: another client gets nothing, a web page is refused, and a read
+    /// answers the off snapshot without making a room or starting an endpoint.
+    #[test]
+    fn the_room_api_answers_only_the_native_app_and_a_read_starts_no_room() {
+        let dir = std::env::temp_dir().join(format!("jasktv-room-route-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = test_core(&dir);
+        let secret = core.link.access_secret();
+        let room = format!("/s/{secret}/api/room");
+        assert_eq!(ask(core.clone(), &room, None).0, 404, "a standalone server has no room API");
+        core.link.set_in_app("launch".into());
+        assert_eq!(ask(core.clone(), &room, Some("https://example.test")).0, 403, "a web page is refused");
+        let (code, v) = ask(core.clone(), &room, None);
+        assert_eq!((code, v["open"].as_bool(), v["state"].as_str()), (200, Some(false), Some("off")));
+        assert_eq!(ask(core.clone(), &format!("{room}/leave"), None).0, 404, "reading never made a room to leave");
+        let (code, long) = ask(core.clone(), &format!("{room}?since=0"), None);
+        assert_eq!((code, long["open"].as_bool(), long["state"].as_str()), (200, Some(false), Some("off")), "the long poll answers at once when no room exists");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

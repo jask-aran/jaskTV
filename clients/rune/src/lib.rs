@@ -3799,6 +3799,12 @@ impl State {
         if crate::tray::notice_clicked(self, trimmed, tx) { return; }
         if self.open_notice(trimmed, tx) { return; }
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) { return; }
+        // A room link opens Watch together's join form, with the code from the link already in it.
+        if let Some(code) = rooms::link_code(trimmed) {
+            rooms::accept_link(self, &code, tx);
+            self.handle.wake();
+            return;
+        }
         // A code to approve, or one a signed-in device is showing for this one to use.
         let pairs = trimmed.contains("/pair") && (trimmed.contains("c=") || trimmed.contains("#invite="));
         if !pairs && !just_opens(trimmed) { return; }
@@ -7955,45 +7961,65 @@ haptics::answered(&r);
 
     pub fn seek_to(&mut self, at: f64) {
         let waker = self.waker.clone();
-        let Some(p) = &mut self.play else { return };
-        if p.is_live() {
-            let Some((from, edge)) = p.live_span(self.clock) else { return };
-            #[cfg(engine)]
-            if let Some(v) = &p.video { v.seek(if at > edge - 3.0 { edge } else { at.max(from) }); }
-            #[cfg(all(test, not(engine)))]
-            { p.offset = if at > edge - 3.0 { edge } else { at.max(from) }; }
-            let _ = (from, edge);
-            p.shown_until = self.clock + 3.0;
-            return;
-        }
-        let at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
-        // Flush the segment being left now, not only when poll notices the new tap generation:
-        // a stop/switch before that poll must not lose (or mix) the pre-seek audio. Enqueue
-        // only — the generation branch decides the next segment's capture from here.
-        #[cfg(engine)]
-        enqueue_tap_segments(p, true);
-        #[cfg(engine)]
-        if let Some(v) = &p.video { v.seek(at); return; }
-        if let Some(old) = p.player.take() {
-            old.pause();
-            if matches!(old.state(), rune::PlayerState::Playing | rune::PlayerState::Ready) {
-                p.previous = Some(old);
-                p.opened = true;
+        // The position this seek lands on, told to an open room once the player's borrow is done.
+        let told = {
+            let Some(p) = &mut self.play else { return };
+            if p.is_live() {
+                let Some((from, edge)) = p.live_span(self.clock) else { return };
+                let target = if at > edge - 3.0 { edge } else { at.max(from) };
+                #[cfg(engine)]
+                if let Some(v) = &p.video { v.seek(target); }
+                #[cfg(all(test, not(engine)))]
+                { p.offset = target; }
+                let _ = (from, edge);
+                p.shown_until = self.clock + 3.0;
+                target
+            } else {
+                let mut at = if p.duration > 0.0 { at.clamp(0.0, (p.duration - 2.0).max(0.0)) } else { at.max(0.0) };
+                // Flush the segment being left now, not only when poll notices the new tap generation:
+                // a stop/switch before that poll must not lose (or mix) the pre-seek audio. Enqueue
+                // only — the generation branch decides the next segment's capture from here.
+                #[cfg(engine)]
+                enqueue_tap_segments(p, true);
+                #[cfg(engine)]
+                let done_video = if let Some(v) = &p.video { v.seek(at); true } else { false };
+                #[cfg(not(engine))]
+                let done_video = false;
+                if !done_video {
+                    if let Some(old) = p.player.take() {
+                        old.pause();
+                        if matches!(old.state(), rune::PlayerState::Playing | rune::PlayerState::Ready) {
+                            p.previous = Some(old);
+                            p.opened = true;
+                        }
+                    }
+                    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+                    let (player, shifted) = { let player = Player::url(demo::clip()); let into = demo::into_clip(at); player.seek(into); (player, at - into) };
+                    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+                    { at = shifted; }
+                    #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
+                    let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
+                    if let Some(w) = waker { player.set_waker(w); }
+                    player.set_volume(p.volume);
+                    #[cfg(all(target_arch = "wasm32", feature = "demo"))]
+                    { p.muted |= demo::quiet(); }
+                    player.set_muted(p.muted);
+                    player.play();
+                    p.player = Some(player);
+                    p.offset = at;
+                    p.error = None;
+                }
+                at
             }
-        }
-        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        let (player, at) = { let player = Player::url(demo::clip()); let into = demo::into_clip(at); player.seek(into); (player, at - into) };
-        #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
-        let player = Player::url(net::url(&format!("/api/stream?k={}&t={at:.1}", enc(&p.item.media_key))));
-        if let Some(w) = waker { player.set_waker(w); }
-        player.set_volume(p.volume);
-        #[cfg(all(target_arch = "wasm32", feature = "demo"))]
-        { p.muted |= demo::quiet(); }
-        player.set_muted(p.muted);
-        player.play();
-        p.player = Some(player);
-        p.offset = at;
-        p.error = None;
+        };
+        rooms::player_seek(self, told);
+    }
+
+    /// Plays or pauses the player the person asked for, then tells an open room what the player now does.
+    pub(crate) fn toggle_player(&mut self) {
+        let Some(p) = &mut self.play else { return; };
+        p.toggle();
+        rooms::player_moved(self);
     }
 
     /// Two quick taps on a phone's picture, `across` of the way over it: ten seconds back at the left, on at the right, and
@@ -8013,7 +8039,7 @@ haptics::answered(&r);
     pub fn go_live(&mut self) {
         if self.play.as_ref().is_some_and(Play::is_past) { return self.back_to_live(); }
         self.seek_to(f64::MAX);
-        if let Some(p) = self.play.as_mut().filter(|p| !p.playing()) { p.toggle(); }
+        if self.play.as_ref().is_some_and(|p| !p.playing()) { self.toggle_player(); }
     }
 
     /// Writes a volume change poll has not persisted yet (the coalescing window), if any.
@@ -8078,6 +8104,8 @@ haptics::answered(&r);
     /// Leaves the player, and full screen with it: the window's frame (caption buttons, resize edges, snap) only
     /// comes back when Rune leaves full screen.
     pub fn stop(&mut self, tx: &mut Tx) {
+        // Leaving the player leaves the room too, so its connection and seat end with the screen.
+        rooms::close_for_exit(self, tx);
         // The sleep timer is for the evening, not the episode: the next one starting keeps it, leaving the player ends it.
         self.sleep = None;
         self.flush_volume();
@@ -10065,7 +10093,8 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some((at, _)) = s.sleep {
         if now >= at {
             s.sleep = None;
-            if let Some(p) = &mut s.play { if p.playing() { p.toggle(); } p.shown_until = now + 3.0; }
+            if s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
+            if let Some(p) = &mut s.play { p.shown_until = now + 3.0; }
         } else if s.play.is_some() { tx.wake_after(std::time::Duration::from_secs(30)); }
     }
     let mut controls_changed = false;
@@ -10550,6 +10579,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_search(s, now, tx);
     changed |= ui::shortcuts::poll(s, now, tx);
+    changed |= rooms::poll(s, now, tx);
     // A page whose request failed (core still reading the playlists, say) said "Loading…" for good.
     if let Some(at) = s.page_retry {
         if now >= at {
@@ -11023,15 +11053,11 @@ const REMOTE_GUIDE_FUNCTION: u8 = 9;
 
 fn media_key_action(s: &mut State, m: &rune::MediaKey, tx: &mut Tx) -> bool {
     use rune::MediaKey;
-    let Some(p) = &mut s.play else { return false; };
-    let playing = p.playing();
-    let live = p.is_live();
-    let queued = !p.queue.is_empty();
-    let t = p.time();
+    let Some((playing, live, queued, t)) = s.play.as_ref().map(|p| (p.playing(), p.is_live(), !p.queue.is_empty(), p.time())) else { return false };
     match m {
-        MediaKey::PlayPause => { if let Some(p) = &mut s.play { p.toggle(); } }
-        MediaKey::Play => { if !playing { if let Some(p) = &mut s.play { p.toggle(); } } }
-        MediaKey::Pause => { if playing { if let Some(p) = &mut s.play { p.toggle(); } } }
+        MediaKey::PlayPause => s.toggle_player(),
+        MediaKey::Play => if !playing { s.toggle_player(); },
+        MediaKey::Pause => if playing { s.toggle_player(); },
         MediaKey::FastForward => s.seek_to(t + 10.0),
         MediaKey::Rewind => s.seek_to(t - 10.0),
         MediaKey::Next => { if live { s.open_on_now("pause", tx); } else if queued { s.next(tx); } else { return false; } }
@@ -11110,6 +11136,19 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.enter();
     // Astra P0 trace wrap (inert unless enabled): handler duration + input stamp on guard drop.
     let _trace_guard = crate::trace::Guard::key(tx.input_time(), false);
+    // Watch together's panel is modal on every layout: Back closes it first, and the keys go to its controls,
+    // never to a shortcut or the player underneath it.
+    if rooms::is_open(s) && !s.tv_typing() {
+        if ev.key == rune::Key::Escape {
+            if !tx.key_repeat() {
+                let was_tv = ui::tv_layout();
+                rooms::back(s, tx);
+                if was_tv { play_tv_sound(s, sound::NAV); }
+            }
+            return true;
+        }
+        return false;
+    }
     if ui::desktop_layout() { if let Some(done) = ui::shortcuts::press(s, ev, tx) { return done; } }
     on_key_inner(s, ev, tx)
 }
@@ -11278,7 +11317,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     Key::Enter => {
                         if !tx.key_repeat() {
                             let was_playing = playing;
-                            if let Some(p) = &mut s.play { p.toggle(); }
+                            s.toggle_player();
                             if was_playing {
                                 // Pausing from hidden controls raises the control grid on Pause.
                                 if let Some(p) = &mut s.play {
@@ -11347,7 +11386,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => {
-                        if let Some(p) = &mut s.play { p.toggle(); }
+                        s.toggle_player();
                         return true;
                     }
                     Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => {
@@ -11423,9 +11462,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         return true;
                     }
                     Key::Enter if tx.focused().is_none() => {
-                        if !tx.key_repeat() {
-                            if let Some(p) = &mut s.play { p.toggle(); }
-                        }
+                        if !tx.key_repeat() { s.toggle_player(); }
                         return true;
                     }
                     Key::PageUp | Key::PageDown if live => { s.open_on_now("pause", tx); return true; }
@@ -11439,7 +11476,7 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     }
                     Key::Media(m) => return media_key_action(s, m, tx),
                     Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => {
-                        if let Some(p) = &mut s.play { p.toggle(); }
+                        s.toggle_player();
                         return true;
                     }
                     Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => {
@@ -11463,51 +11500,60 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
             }
         }
-        let p = s.play.as_mut().unwrap();
-        // On a phone, arrows and OK seek and pause while the controls are hidden, then move
-        // between and press them (the TV path above handles TV layout both natively and in
-        // the JASKTV_TV desktop override).
-        #[cfg(target_os = "android")]
-        let hidden = !p.controls_shown(s.clock, p.playing());
-        // A phone tap-hide sets `tv_controls_hidden`; any hardware key that wakes the
-        // controls must clear it or the focused pause/seek controls can never remount.
-        // Escape is excluded: it still leaves/stops playback rather than waking chrome.
-        #[cfg(target_os = "android")]
-        if hidden && !matches!(ev.key, Key::Escape) {
-            p.tv_controls_hidden = false;
-            p.controls_pinned = false;
+        let mut toggle = false;
+        {
+            let p = s.play.as_mut().unwrap();
+            // On a phone, arrows and OK seek and pause while the controls are hidden, then move
+            // between and press them (the TV path above handles TV layout both natively and in
+            // the JASKTV_TV desktop override).
+            #[cfg(target_os = "android")]
+            let hidden = !p.controls_shown(s.clock, p.playing());
+            // A phone tap-hide sets `tv_controls_hidden`; any hardware key that wakes the
+            // controls must clear it or the focused pause/seek controls can never remount.
+            // Escape is excluded: it still leaves/stops playback rather than waking chrome.
+            #[cfg(target_os = "android")]
+            if hidden && !matches!(ev.key, Key::Escape) {
+                p.tv_controls_hidden = false;
+                p.controls_pinned = false;
+            }
+            p.shown_until = s.clock + 3.0;
+            let t = p.time();
+            #[cfg(target_os = "android")]
+            if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
+            // The Tracks/Speed menu rows take arrow focus; don't let arrows seek/volume over it.
+            if p.player_menu.is_some_and(|m| m != PlayerMenu::Volume) && matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down) { return false; }
+            let ctrl = ev.mods.ctrl || ev.mods.cmd;
+            match &ev.key {
+                #[cfg(target_os = "android")]
+                Key::Enter if !tx.key_repeat() => { toggle = true; }
+                // A TV remote has its own volume keys: there Up and Down move between the player's buttons.
+                #[cfg(not(target_os = "android"))]
+                Key::Up => { p.adjust_volume(Some(0.05)); return true; }
+                #[cfg(not(target_os = "android"))]
+                Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
+                Key::Media(m) => return media_key_action(s, m, tx),
+                Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
+                Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
+                Key::Escape if p.panels_open() => { p.close_panels(); return true; }
+                Key::Escape => { if s.small { s.set_small(false, tx); } else if s.fullscreen { tx.instant(); s.set_full_screen(false, tx); } else { s.stop(tx); } return true; }
+                Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { toggle = true; }
+                Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); return true; }
+                Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
+                Key::End if p.is_live() => { s.go_live(); return true; }
+                Key::PageUp | Key::PageDown if p.is_live() => { s.open_on_now("pause", tx); return true; }
+                // Channel keys off live fall through (no seek/scroll claim here, as before).
+                #[cfg(target_os = "android")]
+                Key::ContextMenu if !tx.key_repeat() => { tx.focus("pause", true); return true; }
+                Key::Left => { s.seek_to(t - 10.0); return true; }
+                Key::Right => { s.seek_to(t + 10.0); return true; }
+                _ => return false,
+            }
         }
-        p.shown_until = s.clock + 3.0;
-        let t = p.time();
-        #[cfg(target_os = "android")]
-        if !hidden && matches!(&ev.key, Key::Left | Key::Right | Key::Enter) { return false; }
-        // The Tracks/Speed menu rows take arrow focus; don't let arrows seek/volume over it.
-        if p.player_menu.is_some_and(|m| m != PlayerMenu::Volume) && matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down) { return false; }
-        let ctrl = ev.mods.ctrl || ev.mods.cmd;
-        match &ev.key {
+        if toggle {
+            s.toggle_player();
             #[cfg(target_os = "android")]
-            Key::Enter if !tx.key_repeat() => { p.toggle(); tx.focus("pause", true); return true; }
-            // A TV remote has its own volume keys: there Up and Down move between the player's buttons.
-            #[cfg(not(target_os = "android"))]
-            Key::Up => { p.adjust_volume(Some(0.05)); return true; }
-            #[cfg(not(target_os = "android"))]
-            Key::Down => { p.adjust_volume(Some(-0.05)); return true; }
-            Key::Media(m) => return media_key_action(s, m, tx),
-            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("m") => { p.adjust_volume(None); return true; }
-            Key::Escape if s.player_sources || s.player_episodes => { s.dismiss_sources(); return true; }
-            Key::Escape if p.panels_open() => { p.close_panels(); return true; }
-            Key::Escape => { if s.small { s.set_small(false, tx); } else if s.fullscreen { tx.instant(); s.set_full_screen(false, tx); } else { s.stop(tx); } return true; }
-            Key::Text(k) if !ctrl && !tx.key_repeat() && (k == " " || k.eq_ignore_ascii_case("k")) => { p.toggle(); return true; }
-            Key::Text(k) if !ctrl && k.eq_ignore_ascii_case("f") => { tx.instant(); s.set_full_screen(!s.fullscreen, tx); return true; }
-            Key::Text(k) if !ctrl && !tx.key_repeat() && k.eq_ignore_ascii_case("c") && p.is_live() => { s.open_on_now("player-on-now", tx); return true; }
-            Key::End if p.is_live() => { s.go_live(); return true; }
-            Key::PageUp | Key::PageDown if p.is_live() => { s.open_on_now("pause", tx); return true; }
-            // Channel keys off live fall through (no seek/scroll claim here, as before).
-            #[cfg(target_os = "android")]
-            Key::ContextMenu if !tx.key_repeat() => { tx.focus("pause", true); return true; }
-            Key::Left => { s.seek_to(t - 10.0); return true; }
-            Key::Right => { s.seek_to(t + 10.0); return true; }
-            _ => return false,
+            tx.focus("pause", true);
+            return true;
         }
     }
     // TV long-press (hold OK ~550 ms) and the remote Menu/Context key. Only starts on a control
@@ -11845,7 +11891,8 @@ pub(crate) fn launch() {
             if focused && s.play.is_none() { s.stir(tx); }
         })
         // A volume change still inside poll's coalescing window must not die with the process.
-        .on_quit(|s: &mut State, _tx: &mut Tx| {
+        .on_quit(|s: &mut State, tx: &mut Tx| {
+            rooms::close_for_exit(s, tx);
             s.flush_volume();
             // The film being played too, or it couldn't start again at once.
             #[cfg(engine)]
@@ -12019,6 +12066,8 @@ fn fill(s: &mut State) {
         if start == "downloads" { ui::downloads::sample(s); s.dl.made_up = true; }
         // recordings opens the Library's list, recordings:clash the clash card over a player, recordings:streams Settings' logins view.
         if start == "recordings" || start.starts_with("recordings:") { recordings::sample(s, start.strip_prefix("recordings:").unwrap_or("")); }
+        // room, room:join and room:player draw Watch together with made-up people, asking core nothing.
+        if start == "room" || start.starts_with("room:") { rooms::sample(s, start); }
         // library, or settings:<page's place in the list>.
         if start == "library" { s.dest = Dest::Library; }
         // search:<words> has them typed.

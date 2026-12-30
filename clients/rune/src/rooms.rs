@@ -187,6 +187,11 @@ pub(crate) struct Ui {
     pub host_seen: u64,
     /// One host report is out; no second one until its answer lands.
     pub report_in_flight: bool,
+    /// The room's follow is moving our player: its own seek is not a person's to report.
+    pub following: bool,
+    /// A guest's own play/pause or seek is with the host: the playback sequence and refusal then, so an old
+    /// timeline does not undo it before the host answers.
+    pub guest_hold: Option<(u64, Option<String>)>,
     pub toast: Option<(String, f64)>,
     pub reaction_at: Option<f64>,
     pub reaction: Option<Reaction>,
@@ -429,6 +434,8 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
                     u.anchor = None;
                     u.host_seen = 0;
                     u.report_in_flight = false;
+                    u.following = false;
+                    u.guest_hold = None;
                 });
                 close_panel(s);
             }
@@ -446,7 +453,7 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
         u.polling = false;
         u.snap_at = now;
         let same_room = old.open && old.code == snap.code && old.state == snap.state;
-        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; }
+        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; }
         match snap.view.as_ref().map(|v| &v.playback) {
             Some(p) if p.media.is_some() => {
                 if u.anchor.is_none_or(|a| a.seq != p.seq) {
@@ -819,10 +826,20 @@ pub(crate) fn share_live(s: &mut State, tx: &mut Tx) {
     let _ = tx;
 }
 
+/// While a room's own follow moves the player, a seek is the room's and not something to tell the room again.
+struct Following;
+impl Following {
+    fn new() -> Self { ui(|u| u.following = true); Following }
+}
+impl Drop for Following {
+    fn drop(&mut self) { ui(|u| u.following = false); }
+}
+
 /// The host's own player follows a command someone else made, so the host's player never looks out of step and
 /// reports the guest's pause or seek back over it. Only a newer sequence made by another member is applied.
 pub(crate) fn follow_host(s: &mut State, snap: &Snapshot, now: f64) -> bool {
     if snap.role != "host" || snap.state != "joined" { return false; }
+    let _following = Following::new();
     let Some(v) = &snap.view else { return false; };
     let p = &v.playback;
     let Some(room) = p.media.as_ref() else { return false; };
@@ -860,6 +877,16 @@ pub(crate) fn follow_guest(s: &mut State, snap: &Snapshot) -> bool {
     if snap.role != "guest" { return false; }
     let Some(sync) = &snap.sync else { return false; };
     let Some(room) = snap.view.as_ref().and_then(|v| v.playback.media.as_ref()) else { return false; };
+    // A guest's own action stays put until the host's answer moves the playback sequence or refuses it.
+    let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
+    let held = ui(|u| {
+        let keep = u.guest_hold.as_ref().is_some_and(|(held_seq, refusal)| *held_seq == seq && *refusal == snap.refusal);
+        if keep { return true; }
+        if u.guest_hold.is_some() { u.guest_hold = None; }
+        false
+    });
+    if held { return false; }
+    let _following = Following::new();
     let (changed, seek) = {
         let Some(p) = s.play.as_mut() else { return false; };
         if p.error.is_some() { return false; }
@@ -997,22 +1024,15 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Sends what this device's player is doing after a person pressed play, pause or seek in the player itself, so
-/// the host's timeline hears it at once instead of on the next poll.
+/// the host's timeline hears it at once instead of on the next poll. The host's own player is reported by poll's
+/// report_host, one at a time; a guest's stays where they put it until the host answers.
 pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut Tx) {
     let snap = snapshot(s);
-    if snap.open && snap.state == "joined" {
-        if snap.role == "host" {
-            if let Some(v) = &snap.view {
-                if let Some(media) = &v.playback.media {
-                    let at = at_ms.max(0);
-                    if v.playback.playing != playing {
-                        post(s, "/api/room/play", json!({ "media": media, "playing": playing, "atMs": at }), apply_reply);
-                    } else {
-                        post(s, "/api/room/jump", json!({ "atMs": at }), apply_reply);
-                    }
-                }
-            }
-        } else if may_control(&snap) {
+    if ui(|u| u.made_up || u.following) { return; }
+    if snap.open && snap.state == "joined" && snap.role == "guest" {
+        if may_control(&snap) {
+            let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
+            ui(|u| u.guest_hold = Some((seq, snap.refusal.clone())));
             if snap.view.as_ref().is_some_and(|v| v.playback.playing != playing) {
                 post(s, "/api/room/play", json!({ "playing": playing }), apply_reply);
             } else {
@@ -1024,6 +1044,53 @@ pub(crate) fn player_action(s: &mut State, playing: bool, at_ms: i64, tx: &mut T
         }
     }
     let _ = tx;
+}
+
+/// The person moved this device's player to `at` seconds: tell an open room at once. A host's own move is told
+/// by poll's report_host; a seek the room itself asked for is not echoed back.
+pub(crate) fn player_seek(s: &mut State, at: f64) {
+    if ui(|u| u.following || u.made_up) { return; }
+    let Some(playing) = s.play.as_ref().filter(|p| !p.is_live()).map(|p| p.playing()) else { return; };
+    let mut tx = Tx::default();
+    player_action(s, playing, (at.max(0.0) * 1000.0) as i64, &mut tx);
+}
+
+/// The person pressed play or pause in this device's player: tell an open room at once.
+pub(crate) fn player_moved(s: &mut State) {
+    if ui(|u| u.following || u.made_up) { return; }
+    let (playing, at_ms) = {
+        let Some(p) = s.play.as_ref() else { return; };
+        (p.playing(), (p.time().max(0.0) * 1000.0) as i64)
+    };
+    let mut tx = Tx::default();
+    player_action(s, playing, at_ms, &mut tx);
+}
+
+/// The player or the app is closing: end or leave any open room so no connection, seat or panel outlives it.
+pub(crate) fn close_for_exit(s: &mut State, tx: &mut Tx) {
+    if snapshot(s).open || ui(|u| u.made_up && u.open) { leave_room(s, tx); }
+}
+
+/// The code in a room link (`https://zedtv.jask-aran.com/r/CODE`), or None for any other address.
+pub(crate) fn link_code(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case("zedtv.jask-aran.com") { return None; }
+    let tail = path.split(['?', '#']).next().unwrap_or("");
+    let code = join_code_clean(tail.strip_prefix("r/")?);
+    (code.len() >= 6).then_some(code)
+}
+
+/// Opens the join form with the code from a room link filled in. The room, if one is open, is left alone.
+pub(crate) fn accept_link(s: &mut State, code: &str, tx: &mut Tx) {
+    let clean = join_code_clean(code);
+    if clean.len() < 6 { return; }
+    let in_room = snapshot(s).open && !made_up(s);
+    if made_up(s) { reset(); }
+    open(s);
+    show_join(s, tx);
+    s.pair_code_edit = TextEdit::new(&clean);
+    if in_room { fault(s, "Leave the room before joining another."); }
 }
 
 /// Made-up data for JASKTV_START=room, room:join and room:player. Nothing here asks core or opens a stream.
@@ -1465,6 +1532,59 @@ mod tests {
         assert_eq!(notice(&s).as_deref(), Some("Can't reach the room service."));
         apply_reply(&mut s, Ok(json!({ "error": "The room has ended." })));
         assert_eq!(notice(&s).as_deref(), Some("The room has ended."));
+    }
+
+    /// A pause by another member reaches this guest's own player through the app's poll, not just the helper.
+    #[test]
+    fn a_pause_by_another_moves_our_guest_player() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        #[cfg(engine)]
+        { s.play.as_mut().unwrap().video = Some(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true) })); }
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let snap = Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+            view: Some(View { playback: Playback { media: Some(media), playing: true, at_ms: 0, host_ms: 0, seq: 1, by: "h".into(), what: "played".into() }, ..view_of(Media::default()) }),
+            sync: Some(Sync { playing: false, at_ms: 0 }), ..Default::default()
+        };
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        let before = s.play.as_ref().unwrap().playing();
+        let mut tx = Tx::default();
+        crate::poll(&mut s, 1.0, &mut tx);
+        assert_ne!(s.play.as_ref().unwrap().playing(), before, "a pause from the room pauses our own player");
+    }
+
+    /// A room link from the site opens the join form with its code already filled; other links do nothing.
+    #[test]
+    fn a_room_link_opens_join_with_its_code() {
+        assert_eq!(link_code("https://zedtv.jask-aran.com/r/ab-cd2345?x=1").as_deref(), Some("ABCD2345"));
+        assert_eq!(link_code("https://zedtv.jask-aran.com/r/ABCD23"), Some("ABCD23".into()));
+        assert_eq!(link_code("https://zedtv.jask-aran.com/pair"), None);
+        assert_eq!(link_code("https://elsewhere.test/r/ABCD2345"), None);
+        assert_eq!(link_code("https://zedtv.jask-aran.com/r/AB"), None);
+        let mut s = state();
+        let mut tx = Tx::default();
+        clear_sent();
+        accept_link(&mut s, "ab-cd2345", &mut tx);
+        assert!(is_open(&s) && join_form(&s), "the join form is shown");
+        assert_eq!(s.pair_code_edit.text, "ABCD2345");
+        assert!(sent_log().is_empty(), "opening the form asks core nothing");
+    }
+
+    /// Leaving the player leaves an open room instead of keeping its seat or connection.
+    #[test]
+    fn closing_the_player_leaves_an_open_room() {
+        clear_sent();
+        let mut s = state();
+        let mut tx = Tx::default();
+        let snap = Snapshot { open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1, ..Default::default() };
+        adopt(&mut s, snap);
+        s.stop(&mut tx);
+        assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room/leave"));
     }
 
 }

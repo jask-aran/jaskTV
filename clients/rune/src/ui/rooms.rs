@@ -846,6 +846,106 @@ mod tests {
         settle(&mut rt);
         assert!(has(&rt, "room-toast") && says(&rt, "Sam paused"));
     }
+    fn full_runtime(fill: impl FnOnce(&mut State), poll: bool) -> Rt {
+        rooms::reset();
+        let sz = size();
+        let app = App::new(AppSpec::without_init("t", sz, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        s.library = Some(Default::default());
+        fill(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, sz, rune::Env::new(true, 1.0));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        if poll { rt.poll = Some(crate::poll); }
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn title_with_copy(title: &str, tmdb: i64) -> crate::Open {
+        let card = crate::Card { key: format!("movie:{tmdb}"), title: title.into(), tmdb: Some(tmdb), ..Default::default() };
+        let copy = crate::model::Copy { label: "1080p".into(), url: "http://p.example/film.mkv".into(), media_key: format!("movie|p|{tmdb}"), quality: 1080, ..Default::default() };
+        crate::Open {
+            card: card.clone(),
+            page: Some(crate::TitlePage { card, copies: vec![copy], ..Default::default() }),
+            season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None,
+        }
+    }
+
+    /// The title page's Watch together pill opens the sheet, without asking core anything until a button is pressed.
+    #[test]
+    fn the_title_pills_watch_together_opens_the_sheet_on_every_layout() {
+        rooms::clear_sent();
+        let mut rt = full_runtime(|s| { s.open.push(title_with_copy("Dune", 1)); }, false);
+        assert!(has(&rt, "watch-together"), "the title page carries the Watch together pill");
+        press_key(&mut rt, "watch-together");
+        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the pill opened the room sheet");
+        assert!(says(&rt, "Start a room") && says(&rt, "Join with a code"));
+        assert!(rooms::sent_log().is_empty(), "opening the sheet asks core nothing");
+    }
+
+    /// A room link the app is handed opens the join form with its code already in it, asking core nothing yet.
+    #[test]
+    fn a_room_link_opens_the_join_form_from_the_app() {
+        rooms::clear_sent();
+        let mut rt = full_runtime(|_| {}, false);
+        rt.update(|s, tx| s.accept_open_url("https://zedtv.jask-aran.com/r/AB-CD23?from=share", tx));
+        settle(&mut rt);
+        assert!(rooms::is_open(&rt.state) && rooms::join_form(&rt.state), "the link opened the join form");
+        assert_eq!(rt.state.pair_code_edit.text, "ABCD23");
+        assert!(has(&rt, "room-panel") && has(&rt, "room-code-input"));
+        assert!(rooms::sent_log().is_empty(), "the link alone asks core nothing");
+    }
+
+    /// The room's own button in the player opens its panel, which draws over the picture on every layout.
+    #[test]
+    fn the_room_panel_draws_over_the_player_on_every_layout() {
+        rooms::clear_sent();
+        let mut rt = full_runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            rooms::open(s);
+            let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+        }, false);
+        assert!(has(&rt, "player"), "the player is drawn");
+        assert!(has(&rt, "player-room-layer") && has(&rt, "player-room"), "the room button is in the player");
+        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the open panel is drawn over the player");
+        assert!(has(&rt, "player"), "the picture stays under the panel");
+        // Closed, the player's room button opens the sheet too.
+        rt.update(|s, _| rooms::close(s));
+        settle(&mut rt);
+        assert!(!has(&rt, "room-panel"));
+        press_key(&mut rt, "player-room");
+        assert!(has(&rt, "room-panel") && has(&rt, "player"), "the button opens the panel over the picture");
+    }
+
+    /// Back through the app's key path closes the room sheet first, not the page or the player underneath it.
+    #[test]
+    fn back_closes_the_room_panel_first_through_the_app_key_path() {
+        rooms::clear_sent();
+        let mut rt = full_runtime(|s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            rooms::open(s);
+            let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+        }, false);
+        assert!(has(&rt, "room-panel") && has(&rt, "player"));
+        press_back(&mut rt);
+        assert!(!has(&rt, "room-panel") && !rooms::is_open(&rt.state), "the first Back closes the panel");
+        assert!(has(&rt, "player"), "the player stays up");
+        assert!(rooms::sent_log().is_empty(), "closing the panel leaves the room alone");
+    }
+
+    /// With the app's real poll running and no room open, no room request is made; opening the sheet still asks nothing.
+    #[test]
+    fn nothing_is_asked_of_core_while_no_room_is_open_in_the_app_poll() {
+        rooms::clear_sent();
+        let mut rt = full_runtime(|s| { s.open.push(title_with_copy("Dune", 1)); }, true);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rooms::sent_log().is_empty(), "no room means no room request: {:?}", rooms::sent_log());
+        press_key(&mut rt, "watch-together");
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(has(&rt, "room-panel"));
+        assert!(rooms::sent_log().is_empty(), "an open sheet without start or join asks nothing: {:?}", rooms::sent_log());
+    }
+
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
     /// while the player's controls are shown, so a hidden or absent player layer stays clear.
     #[test]

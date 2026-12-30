@@ -1589,13 +1589,16 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         if s.small {
             // Nothing of Windows' over so small a picture: it has its own way back and out.
             cx.set_titlebar(rune::Titlebar::new(0.0).controls(false));
-            return small::player(s, p, w, h);
+            return small::player(s, p, w, h).children(rooms::room_layer(s, w, h));
         }
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w))
-            .children(recordings::clash_card(s, w, h));
+            .children(recordings::clash_card(s, w, h))
+            .children(rooms::player_chrome(s, w, h, safe, p.playing(), p.is_live()));
         #[cfg(linked)]
         let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(typing_popup(s, w));
-        return root;
+        // The TV keyboard sits over the room's panel, as it does over any sheet.
+        let root = root.children(rooms::room_layer(s, w, h));
+        return if s.tv_typing() && on_tv() { root.child(tv::tv_keyboard(s, w)) } else { root };
     }
     #[cfg(target_os = "android")]
     if s.scanning_qr {
@@ -1929,9 +1932,6 @@ fn browse(s: &State, w: f32, h: f32) -> El {
             root = root.child(sources_sheet(s, &o.card, page, sheet, w, clear_h, page_start(), 0.0));
         }
     }
-    if s.tv_typing() && on_tv() {
-        root = root.child(tv::tv_keyboard(s, w));
-    }
     if let Some(e) = &s.pin_entry {
         root = root.child(pin_pad(e, w));
     }
@@ -1949,7 +1949,12 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     root = root.children(taken_card(s, w));
     #[cfg(linked)]
     let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, clear_h, w))).children(typing_popup(s, w));
-    root
+    // The room's layer sits over the page and its panels; the TV keyboard stays above the room.
+    if s.tv_typing() && on_tv() {
+        root.children(rooms::room_layer(s, w, h)).child(tv::tv_keyboard(s, w))
+    } else {
+        root.children(rooms::room_layer(s, w, h))
+    }
 }
 
 // ---- family PIN --------------------------------------------------------------------------------------------------
@@ -5969,6 +5974,7 @@ fn play_buttons(
         if card.tmdb.is_some() {
             actions = actions.child(watchlist_action(s, card));
         }
+        actions = actions.child(rooms::title_button(s));
         return actions;
     };
     let resume = pos
@@ -6085,6 +6091,7 @@ fn play_buttons(
         let card = card.clone();
         actions = actions.child(round_action(s, "title-files", MANAGE_FILES, &icons::FOLDER, false, move |s| s.open_files(&card)));
     }
+    actions = actions.child(rooms::title_button(s));
     actions
 }
 
@@ -9618,6 +9625,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 Cursor::Hidden
             })
             .on_press(move |s: &mut State| {
+                let mut toggle = false;
                 if let Some(p) = &mut s.play {
                     // A tap on a phone (including the desktop JASKTV_PHONE mobile layout)
                     // toggles the chrome; play/pause is the big centre button there. Desktop
@@ -9645,10 +9653,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                         p.shown_until = if on { s.clock } else { s.clock + 3.0 };
                         return;
                     } else {
-                        p.toggle();
+                        toggle = true;
                     }
                     p.shown_until = s.clock + 3.0;
                 }
+                if toggle { s.toggle_player(); }
             })
     };
     #[cfg(engine)]
@@ -10111,10 +10120,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             .help(shortcuts::hint("Play or pause", shortcuts::Do::Pause))
             .tv()
             .on_act(|s: &mut State| {
+                s.toggle_player();
+                // Unpin: resuming from pinned (hidden-pause) controls must auto-hide again
+                // in 3s instead of sticking; while paused the controls show regardless.
                 if let Some(p) = &mut s.play {
-                    p.toggle();
-                    // Unpin: resuming from pinned (hidden-pause) controls must auto-hide again
-                    // in 3s instead of sticking; while paused the controls show regardless.
                     p.controls_pinned = false;
                     p.shown_until = s.clock + 3.0;
                 }
@@ -11017,7 +11026,10 @@ fn centre_transport(p: &Play, playing: bool, phone: bool, rewinds: bool) -> El {
     let play = el().key("pause").size(play_d, play_d).radius(play_d / 2.0).center()
         .fill(white(0.20)).hover_fill(white(0.32)).border(1.0, white(0.18))
         .cursor(Cursor::Pointer).help(if playing { "Pause" } else { "Play" })
-        .tv().on_act(|s: &mut State| if let Some(p) = &mut s.play { p.toggle(); p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; })
+        .tv().on_act(|s: &mut State| {
+            s.toggle_player();
+            if let Some(p) = &mut s.play { p.controls_pinned = false; p.tv_controls_hidden = false; p.shown_until = s.clock + 3.0; }
+        })
         .child(icon(if playing { &icons::PAUSE } else { &icons::PLAY }, icon_d).color(Color::WHITE));
     let mut r = row().gap(gap).items_center();
     if p.is_live() && !rewinds { r = r.child(play); } else {
