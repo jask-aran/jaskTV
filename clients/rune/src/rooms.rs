@@ -904,29 +904,33 @@ impl Drop for Following {
 
 /// The host's own player follows a command someone else made, so the host's player never looks out of step and
 /// reports the guest's pause or seek back over it. Only a newer sequence made by another member is applied.
-pub(crate) fn follow_host(s: &mut State, snap: &Snapshot, now: f64) -> bool {
-    if snap.role != "host" || snap.state != "joined" { return false; }
+pub(crate) fn follow_host(s: &mut State, now: f64) -> bool {
+    let plan = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "host" || snap.state != "joined" { return None; }
+        let v = snap.view.as_ref()?;
+        let p = &v.playback;
+        let room = p.media.as_ref()?;
+        if p.by.is_empty() || p.by == snap.you { return None; }
+        if u.host_seen >= p.seq { return None; }
+        u.host_seen = p.seq;
+        let play = s.play.as_ref()?;
+        if play.error.is_some() { return None; }
+        let own = media_of(&play.item, play.duration);
+        if !same_media(&own, room) { return None; }
+        let room_ms = match u.anchor {
+            Some(a) if a.seq == p.seq => a.expected(now),
+            _ => p.at_ms,
+        };
+        let own_dur = if play.duration > 0.0 { (play.duration * 1000.0) as i64 } else { 0 };
+        let target = sync_target_ms(room_ms.max(0), room.runtime_ms, own_dur);
+        let live = room.kind == "live";
+        let now_ms = (play.time() * 1000.0) as i64;
+        let seek = (!live && (now_ms - target).abs() > JUMP_MS).then_some(target);
+        Some((seek, p.playing, p.seq, target))
+    });
+    let Some((seek, want_playing, seq, target)) = plan else { return false; };
     let _following = Following::new();
-    let Some(v) = &snap.view else { return false; };
-    let p = &v.playback;
-    let Some(room) = p.media.as_ref() else { return false; };
-    if p.by.is_empty() || p.by == snap.you { return false; }
-    if ui(|u| u.host_seen >= p.seq) { return false; }
-    ui(|u| u.host_seen = p.seq);
-    let Some(play) = s.play.as_ref() else { return false; };
-    if play.error.is_some() { return false; }
-    let own = media_of(&play.item, play.duration);
-    if !same_media(&own, room) { return false; }
-    let room_ms = match ui(|u| u.anchor) {
-        Some(a) if a.seq == p.seq => a.expected(now),
-        _ => p.at_ms,
-    };
-    let own_dur = if play.duration > 0.0 { (play.duration * 1000.0) as i64 } else { 0 };
-    let target = sync_target_ms(room_ms.max(0), room.runtime_ms, own_dur);
-    let want_playing = p.playing;
-    let live = room.kind == "live";
-    let now_ms = (play.time() * 1000.0) as i64;
-    let seek = (!live && (now_ms - target).abs() > JUMP_MS).then_some(target);
     let mut changed = seek.is_some();
     if let Some(target) = seek { s.seek_to(target as f64 / 1000.0); }
     if let Some(play) = s.play.as_mut() {
@@ -937,95 +941,99 @@ pub(crate) fn follow_host(s: &mut State, snap: &Snapshot, now: f64) -> bool {
     }
     if changed {
         // Anchor at the state just applied so this guest command isn't echoed back; a later host change still reports.
-        ui(|u| u.anchor = Some(Anchor { seq: p.seq, at_ms: target, playing: want_playing, at: now }));
+        ui(|u| u.anchor = Some(Anchor { seq, at_ms: target, playing: want_playing, at: now }));
     }
     changed
 }
 
 /// Follows core's Follower through the snapshot: `sync` is where the room wants this player, already measured
 /// against this device's clock by core. The player is only asked to play, pause or seek; small drift is left alone.
-pub(crate) fn follow_guest(s: &mut State, snap: &Snapshot) -> bool {
-    if snap.role != "guest" { return false; }
-    let Some(sync) = &snap.sync else { return false; };
-    let Some(room) = snap.view.as_ref().and_then(|v| v.playback.media.as_ref()) else { return false; };
-    // A guest's own action stays put until the host's answer moves the playback sequence or refuses it.
-    let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
-    let held = ui(|u| {
+pub(crate) fn follow_guest(s: &mut State) -> bool {
+    let plan = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "guest" { return None; }
+        let sync = snap.sync.as_ref()?;
+        let room = snap.view.as_ref().and_then(|v| v.playback.media.as_ref())?;
+        // A guest's own action stays put until the host's answer moves the playback sequence or refuses it.
+        let seq = snap.view.as_ref().map_or(0, |v| v.playback.seq);
         let keep = u.guest_hold.as_ref().is_some_and(|(held_seq, refusal)| *held_seq == seq && *refusal == snap.refusal);
-        if keep { return true; }
+        if keep { return None; }
         if u.guest_hold.is_some() { u.guest_hold = None; }
-        false
-    });
-    if held { return false; }
-    let _following = Following::new();
-    let (changed, seek) = {
-        let Some(p) = s.play.as_mut() else { return false; };
-        if p.error.is_some() { return false; }
+        let p = s.play.as_ref()?;
+        if p.error.is_some() { return None; }
         let own = media_of(&p.item, p.duration);
-        if !same_media(&own, room) { return false; }
-        let mut changed = false;
-        if p.playing() != sync.playing {
-            p.toggle();
-            changed = true;
-        }
+        if !same_media(&own, room) { return None; }
         let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
         let target = sync_target_ms(sync.at_ms, room.runtime_ms, own_dur);
         let now_ms = (p.time() * 1000.0) as i64;
-        let seek = room.kind != "live" && p.opened && (now_ms - target).abs() > JUMP_MS;
-        (changed, (seek, target))
-    };
-    if seek.0 {
-        // Drop the player borrow before asking the app to move this player.
-        s.seek_to(seek.1 as f64 / 1000.0);
+        let seek = (room.kind != "live" && p.opened && (now_ms - target).abs() > JUMP_MS).then_some(target);
+        Some((sync.playing, seek))
+    });
+    let Some((want_playing, seek)) = plan else { return false; };
+    let _following = Following::new();
+    let mut changed = false;
+    if s.play.as_ref().is_some_and(|p| p.playing() != want_playing) {
+        if let Some(p) = s.play.as_mut() { p.toggle(); }
+        changed = true;
+    }
+    if let Some(target) = seek {
+        s.seek_to(target as f64 / 1000.0);
         return true;
     }
     changed
 }
 
 /// Tells the host what this device has of the room's title, once per title. A guest without it is reported as none.
-fn tell_has(s: &mut State, snap: &Snapshot) {
-    if snap.role != "guest" || snap.state != "joined" || snap.view.as_ref().is_none_or(|v| v.playback.media.is_none()) { return; }
-    let has = match situation(s) {
-        Own::Own => "own",
-        Own::OtherVersion(_) => "other_version",
-        Own::Missing => "none",
-        Own::HostStream => "host_stream",
-        Own::Looking => "looking",
-    };
-    let key = snap.view.as_ref().and_then(|v| v.playback.media.as_ref()).map(|m| format!("{has}|{:?}", m.ids));
-    if ui(|u| u.told_has.as_deref() == key.as_deref()) { return; }
-    ui(|u| u.told_has = key);
-    if made_up(s) { return; }
-    post(s, "/api/room/play", json!({ "has": has }), apply_reply);
+fn tell_has(s: &mut State) {
+    let send = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "guest" || snap.state != "joined" || snap.view.as_ref().is_none_or(|v| v.playback.media.is_none()) { return None; }
+        let has = match situation_in(&*u, &*s) {
+            Own::Own => "own",
+            Own::OtherVersion(_) => "other_version",
+            Own::Missing => "none",
+            Own::HostStream => "host_stream",
+            Own::Looking => "looking",
+        };
+        let key = snap.view.as_ref().and_then(|v| v.playback.media.as_ref()).map(|m| format!("{has}|{:?}", m.ids));
+        if u.told_has.as_deref() == key.as_deref() { return None; }
+        u.told_has = key;
+        if u.made_up { return None; }
+        Some(has)
+    });
+    if let Some(has) = send { post(s, "/api/room/play", json!({ "has": has }), apply_reply); }
 }
 
 /// Tells the host what this player is doing when it changes: a new title, play/pause, or a seek the host's
 /// timeline doesn't know about. The expectation is anchored where this sequence was first seen or last reported,
 /// not on the last poll; one report is out at a time, and a guest's change is followed rather than echoed back.
-fn report_host(s: &mut State, now: f64, snap: &Snapshot) {
-    if snap.role != "host" || snap.state != "joined" { return; }
-    let Some(v) = &snap.view else { return; };
-    let Some(p) = &s.play else { return; };
-    if ui(|u| u.report_in_flight) { return; }
-    let media = media_of(&p.item, p.duration);
-    let playing = p.playing();
-    let at = (p.time() * 1000.0).max(0.0) as i64;
-    let old = &v.playback;
-    let new_title = old.media.as_ref() != Some(&media);
-    let toggled = old.media.is_some() && old.playing != playing;
-    let anchor = ui(|u| u.anchor);
-    let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
-    let jumped = old.media.is_some() && media.kind != "live" && (at - expected).abs() > JUMP_MS;
-    if !(new_title || toggled || jumped) { return; }
-    ui(|u| {
+fn report_host(s: &mut State, now: f64) {
+    let send = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "host" || snap.state != "joined" { return None; }
+        let v = snap.view.as_ref()?;
+        let p = s.play.as_ref()?;
+        if u.report_in_flight { return None; }
+        let media = media_of(&p.item, p.duration);
+        let playing = p.playing();
+        let at = (p.time() * 1000.0).max(0.0) as i64;
+        let old = &v.playback;
+        let new_title = old.media.as_ref() != Some(&media);
+        let toggled = old.media.is_some() && old.playing != playing;
+        let anchor = u.anchor;
+        let expected = anchor.filter(|a| a.seq == old.seq).map_or(old.at_ms, |a| a.expected(now));
+        let jumped = old.media.is_some() && media.kind != "live" && (at - expected).abs() > JUMP_MS;
+        if !(new_title || toggled || jumped) { return None; }
+        let seq = old.seq;
         u.report_in_flight = true;
-        u.anchor = Some(Anchor { seq: old.seq, at_ms: at, playing, at: now });
+        u.anchor = Some(Anchor { seq, at_ms: at, playing, at: now });
+        if new_title || toggled {
+            Some(("/api/room/play", json!({ "media": media, "playing": playing, "atMs": at })))
+        } else {
+            Some(("/api/room/jump", json!({ "atMs": at, "media": media })))
+        }
     });
-    if new_title || toggled {
-        post(s, "/api/room/play", json!({ "media": media, "playing": playing, "atMs": at }), report_reply);
-    } else {
-        post(s, "/api/room/jump", json!({ "atMs": at, "media": media }), report_reply);
-    }
+    if let Some((path, body)) = send { post(s, path, body, report_reply); }
 }
 
 /// Clears the in-flight mark before taking the host report's answer.
@@ -1063,11 +1071,10 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     });
     if made_up_now { return changed; }
     if open {
-        let snap = snapshot(s);
-        changed |= follow_host(s, &snap, now);
-        changed |= follow_guest(s, &snap);
-        tell_has(s, &snap);
-        report_host(s, now, &snap);
+        changed |= follow_host(s, now);
+        changed |= follow_guest(s);
+        tell_has(s);
+        report_host(s, now);
         if due {
             get(s, "/api/room".into(), move |s, r| {
                 let current = ui(|u| u.poll_gen == turn);
@@ -1526,13 +1533,13 @@ mod tests {
         s.clock = 1.0;
         adopt(&mut s, snap.clone());
         clear_sent();
-        report_host(&mut s, 1.0, &snap);
+        report_host(&mut s, 1.0);
         assert_eq!(sent_log().first().map(|x| x.0.as_str()), Some("/api/room/play"), "a player on another title is sent once");
         assert_eq!(sent_log().len(), 1);
-        report_host(&mut s, 1.1, &snap);
+        report_host(&mut s, 1.1);
         assert_eq!(sent_log().len(), 1, "no second report while the first is in flight");
         report_reply(&mut s, Ok(Value::Null));
-        report_host(&mut s, 1.2, &snap);
+        report_host(&mut s, 1.2);
         assert_eq!(sent_log().len(), 2, "after the answer lands a still-different player may report again");
     }
 
@@ -1573,7 +1580,7 @@ mod tests {
         adopt(&mut s, snap.clone());
         assert_eq!(situation(&s), Own::Looking, "no player open is not the same as checked and missing");
         clear_sent();
-        tell_has(&mut s, &snap);
+        tell_has(&mut s);
         let log = sent_log();
         assert!(log.iter().any(|(p, b)| p == "/api/room/play" && b.contains("\"looking\"")), "the host hears looking, not none");
         assert!(!log.iter().any(|(_, b)| b.contains("\"none\"")));
@@ -1586,7 +1593,8 @@ mod tests {
         let mut s = state();
         s.play(crate::Playing { media_key: "movie|none|2".into(), title: "Other Film".into(), ..Default::default() }, vec![]);
         let film = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 100_000, ..Default::default() };
-        assert!(!follow_guest(&mut s, &guest_snap(view_of(film), true, 0)), "a guest playing another film is left alone");
+        adopt(&mut s, guest_snap(view_of(film), true, 0));
+        assert!(!follow_guest(&mut s), "a guest playing another film is left alone");
         s.play(crate::Playing { media_key: "ep|p|9/1-1".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(1), ..Default::default() }, vec![]);
         let episode = Media {
             kind: "episode".into(), ids: vec![("tmdb".into(), "9".into())], title: "Show".into(),
@@ -1594,14 +1602,15 @@ mod tests {
         };
         let ep_snap = guest_snap(view_of(episode), true, 0);
         adopt(&mut s, ep_snap.clone());
-        assert!(!follow_guest(&mut s, &ep_snap), "S1E1 is not S1E5");
+        assert!(!follow_guest(&mut s), "S1E1 is not S1E5");
         assert_eq!(situation(&s), Own::Missing, "another episode is not has this copy");
         s.play(crate::Playing { media_key: "ep|p|9/1-5".into(), title: "Show".into(), show: true, tmdb: Some(9), season: Some(1), episode: Some(5), ..Default::default() }, vec![]);
         assert_eq!(situation(&s), Own::Own);
-        assert!(follow_guest(&mut s, &ep_snap), "the same episode follows the room");
+        assert!(follow_guest(&mut s), "the same episode follows the room");
         s.play(crate::Playing { media_key: "live|game|2".into(), title: "Other Game".into(), ..Default::default() }, vec![]);
         let game = Media { kind: "live".into(), title: "Final".into(), channel: Some("live|game|1".into()), ..Default::default() };
-        assert!(!follow_guest(&mut s, &guest_snap(view_of(game), true, 0)), "another channel is not the room's game");
+        adopt(&mut s, guest_snap(view_of(game), true, 0));
+        assert!(!follow_guest(&mut s), "another channel is not the room's game");
     }
 
     #[test]
@@ -1680,6 +1689,29 @@ mod tests {
         assert!(is_open(&s) && join_form(&s), "the join form is shown");
         assert_eq!(s.pair_code_edit.text, "ABCD2345");
         assert!(sent_log().is_empty(), "opening the form asks core nothing");
+    }
+
+    /// A quiet poll with a room open copies no room snapshot: follow, has and report read it in place.
+    #[test]
+    fn a_quiet_poll_copies_no_room_snapshot() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        let media = media_of(&s.play.as_ref().unwrap().item, 0.0);
+        let mut snap = Snapshot {
+            open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 2,
+            view: Some(View { playback: Playback { media: Some(media), playing: true, at_ms: 0, host_ms: 0, seq: 1, by: "h".into(), what: "played".into() }, ..view_of(Media::default()) }),
+            sync: Some(Sync { playing: true, at_ms: 0 }), ..Default::default()
+        };
+        snap.chat = (0..100).map(|i| Line { from: "h".into(), name: "Sam".into(), text: format!("line {i}"), at: i }).collect();
+        s.clock = 1.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        clear_snapshot_clones();
+        let mut tx = Tx::default();
+        for i in 0..20 { crate::poll(&mut s, 1.0 + i as f64 * 0.01, &mut tx); }
+        assert_eq!(snapshot_clones(), 0, "each poll copied the room snapshot");
     }
 
     /// Leaving the player leaves an open room instead of keeping its seat or connection.
