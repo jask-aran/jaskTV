@@ -243,6 +243,29 @@ fn imported_rows_copy_only_the_active_profiles_imported_rows() {
 
 
 #[test]
+fn saving_previews_copies_no_stored_preview_title() {
+    let d = dir("preview-clones");
+    let titles = ExtTitles::at(&d);
+    let first: Vec<(bool, String, Value)> = (0..40).map(|i| {
+        let item = format!("tt-prev-{i}");
+        (false, item.clone(), json!({ "id": item, "type": "movie", "name": format!("Film {i}") }))
+    }).collect();
+    assert!(titles.put_previews(first).iter().all(|r| r.is_ok()));
+    let _ = count_title_clones(true);
+    let added = titles.put_previews(vec![(false, "tt-prev-new".into(), json!({ "id": "tt-prev-new", "type": "movie", "name": "New Film" }))]);
+    assert_eq!(added, vec![Ok(local_id(false, "tt-prev-new"))]);
+    assert_eq!(count_title_clones(false), 0, "saving a page's previews copied the stored preview titles");
+    assert_eq!(titles.get(false, local_id(false, "tt-prev-0")).map(|t| t.meta["name"].clone()), Some(json!("Film 0")));
+    assert_eq!(titles.get(false, local_id(false, "tt-prev-new")).map(|t| t.meta["name"].clone()), Some(json!("New Film")));
+    let saved: Value = serde_json::from_slice(&std::fs::read(d.join("ext-previews.json")).unwrap()).unwrap();
+    assert_eq!(saved["rows"].as_array().unwrap().len(), 41, "all previews are written in the batch file");
+    assert_eq!(saved["rows"][0][1]["meta"]["name"], json!("Film 0"), "the file keeps the same shape");
+    let reloaded = ExtTitles::at(&d);
+    assert_eq!(reloaded.get(false, local_id(false, "tt-prev-new")).map(|t| t.meta["name"].clone()), Some(json!("New Film")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_card_is_made_from_stored_metadata_without_copying_it() {
     let d = dir("card");
     let titles = ExtTitles::at(&d);

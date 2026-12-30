@@ -108,10 +108,24 @@ struct StoredTitle {
     meta: Value,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Deserialize, Default)]
 struct StoredPreviews {
     #[serde(default)]
     rows: Vec<(String, StoredTitle)>,
+}
+
+/// The same file shape written from stored titles without copying their metadata.
+#[derive(Serialize)]
+struct StoredTitleRef<'a> {
+    show: bool,
+    item: &'a str,
+    imdb: Option<&'a str>,
+    meta: &'a Value,
+}
+
+#[derive(Serialize)]
+struct StoredPreviewsRef<'a> {
+    rows: Vec<(String, StoredTitleRef<'a>)>,
 }
 
 struct Store {
@@ -137,18 +151,18 @@ fn stored_title(local: i64, s: StoredTitle) -> Option<(i64, ExtTitle)> {
 fn xp_locals() -> HashSet<i64> {
     let mut out = HashSet::new();
     for link in crate::link::alive_links() {
-        let keys: Vec<String> = link.synced(|s| {
-            s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), _)| k.clone()).collect()
-        });
-        for key in keys {
-            let Some((_, rest)) = key.split_once("|ext|") else { continue };
-            let mut parts = rest.splitn(3, '|');
-            let (Some(kind), Some(item)) = (parts.next(), parts.next()) else { continue };
-            let show = match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None };
-            if let Some(show) = show {
-                if check_item(item).is_ok() { out.insert(local_id(show, item)); }
+        link.synced(|s| {
+            for ((c, key), _) in &s.shared {
+                if c != "xp" { continue; }
+                let Some((_, rest)) = key.split_once("|ext|") else { continue };
+                let mut parts = rest.splitn(3, '|');
+                let (Some(kind), Some(item)) = (parts.next(), parts.next()) else { continue };
+                let show = match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None };
+                if let Some(show) = show {
+                    if check_item(item).is_ok() { out.insert(local_id(show, item)); }
+                }
             }
-        }
+        });
     }
     out
 }
@@ -223,6 +237,7 @@ impl ExtTitles {
         let mut changed: Vec<bool> = Vec::with_capacity(rows.len());
         let mut staged: HashMap<i64, ExtTitle> = HashMap::new();
         let mut touched: Vec<i64> = Vec::new();
+        let mut touched_set: HashSet<i64> = HashSet::new();
         for (show, item, meta) in rows {
             let one = (|| -> Result<(i64, bool), String> {
                 check_item(&item)?;
@@ -238,7 +253,7 @@ impl ExtTitles {
                     if old.meta == meta && old.imdb == imdb { return Ok((local, false)); }
                 }
                 staged.insert(local, ExtTitle { local, show, item: item.clone(), imdb, meta });
-                if !touched.contains(&local) { touched.push(local); }
+                if touched_set.insert(local) { touched.push(local); }
                 Ok((local, true))
             })();
             match one {
@@ -247,17 +262,17 @@ impl ExtTitles {
             }
         }
         if staged.is_empty() { return results; }
-        let mut previews = store.previews.clone();
-        for (local, t) in &staged { previews.insert(*local, t.clone()); }
-        let mut order: Vec<i64> = store.order.iter().copied().filter(|l| !touched.contains(l)).collect();
+        let added = staged.keys().copied().filter(|local| !store.previews.contains_key(local)).count();
+        let mut order: Vec<i64> = store.order.iter().copied().filter(|local| !touched_set.contains(local)).collect();
         order.extend(touched.iter().copied());
-        if previews.len() > MOST_PREVIEWS {
+        let mut dropped: Vec<i64> = Vec::new();
+        if store.previews.len() + added > MOST_PREVIEWS {
             let keep = xp_locals();
-            let mut excess = previews.len() - MOST_PREVIEWS;
+            let mut excess = store.previews.len() + added - MOST_PREVIEWS;
             let mut kept = Vec::with_capacity(order.len());
             for local in order {
                 if excess > 0 && !keep.contains(&local) {
-                    previews.remove(&local);
+                    dropped.push(local);
                     excess -= 1;
                 } else {
                     kept.push(local);
@@ -265,12 +280,16 @@ impl ExtTitles {
             }
             order = kept;
         }
-        let saved = StoredPreviews {
-            rows: order.iter().filter_map(|local| previews.get(local).map(|t| {
-                (local.to_string(), StoredTitle { show: t.show, item: t.item.clone(), imdb: t.imdb.clone(), meta: t.meta.clone() })
-            })).collect(),
+        let text = {
+            let saved = StoredPreviewsRef {
+                rows: order.iter().filter_map(|local| {
+                    let t = staged.get(local).or_else(|| store.previews.get(local))?;
+                    Some((local.to_string(), StoredTitleRef { show: t.show, item: &t.item, imdb: t.imdb.as_deref(), meta: &t.meta }))
+                }).collect(),
+            };
+            serde_json::to_string(&saved)
         };
-        let text = match serde_json::to_string(&saved) {
+        let text = match text {
             Ok(text) => text,
             Err(e) => {
                 let why = format!("The title's details can't be saved: {e}");
@@ -283,7 +302,14 @@ impl ExtTitles {
             let why = format!("The title's details can't be saved: {e}");
             return results.into_iter().zip(changed).map(|(r, ch)| if ch { Err(why.clone()) } else { r }).collect();
         }
-        store.previews = previews;
+        if !dropped.is_empty() {
+            let gone: HashSet<i64> = dropped.into_iter().collect();
+            store.previews.retain(|local, _| !gone.contains(local));
+        }
+        let kept: HashSet<i64> = order.iter().copied().collect();
+        for (local, t) in staged {
+            if kept.contains(&local) { store.previews.insert(local, t); }
+        }
         store.order = order;
         results
     }
