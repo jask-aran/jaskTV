@@ -6,7 +6,7 @@ use crate::media::MediaFile;
 use crate::Core;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -467,27 +467,36 @@ impl Servers {
         .ok()
     }
     fn restore(&self, kind: Kind, c: &Connection) {
+        self.restore_with(kind, c, |path| {
+            std::fs::File::open(path)
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, CachedCatalog>(file).ok())
+        });
+    }
+    /// Disk I/O and parsing happen without the catalogue lock; only installing the parsed cache takes it.
+    fn restore_with(&self, kind: Kind, c: &Connection, read: impl FnOnce(&Path) -> Option<CachedCatalog>) {
+        if self.catalog.read().unwrap().get(&c.key).is_some_and(|d| d.connection.as_ref() == Some(c)) {
+            return;
+        }
+        let Some(saved) = read(&self.cache_path(kind, c)) else { return };
+        if !saved.files.iter().all(|f| f.id.starts_with(&prefix(kind, c))) {
+            return;
+        }
         let mut catalog = self.catalog.write().unwrap();
         if catalog.get(&c.key).is_some_and(|d| d.connection.as_ref() == Some(c)) {
             return;
         }
-        if let Ok(file) = std::fs::File::open(self.cache_path(kind, c)) {
-            if let Ok(saved) = serde_json::from_reader::<_, CachedCatalog>(file) {
-                if saved.files.iter().all(|f| f.id.starts_with(&prefix(kind, c))) {
-                    self.install_catalog_locked(
-                        &mut catalog,
-                        c,
-                        Catalog {
-                            connection: Some(c.clone()),
-                            files: saved.files,
-                            positions: saved.positions,
-                            refreshed: saved.refreshed,
-                            error: None,
-                        },
-                    );
-                }
-            }
-        }
+        self.install_catalog_locked(
+            &mut catalog,
+            c,
+            Catalog {
+                connection: Some(c.clone()),
+                files: saved.files,
+                positions: saved.positions,
+                refreshed: saved.refreshed,
+                error: None,
+            },
+        );
     }
     /// Disk I/O happens after the catalogue lock is released.
     fn write_cache(&self, kind: Kind, c: &Connection, bytes: &[u8]) {
@@ -1393,6 +1402,40 @@ mod tests {
             let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
             assert_eq!((kind, got.key.as_str(), item.as_str()), (*a, c.key.as_str(), "same123"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restoring_a_cache_reads_without_the_catalogue_lock_and_only_once() {
+        let (link, dir) = empty_link("restore-lock");
+        add_connection(&link, Kind::Jellyfin.setting(), "http://jellyfin.test", "Jellyfin");
+        let servers = Servers::new(dir.join("cache"));
+        let c = connections(&link, Kind::Jellyfin).into_iter().next().unwrap();
+        let cat = Catalog {
+            connection: Some(c.clone()),
+            files: vec![MediaFile { id: format!("{}cached", prefix(Kind::Jellyfin, &c)), ..Default::default() }],
+            ..Default::default()
+        };
+        let path = servers.cache_path(Kind::Jellyfin, &c);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, Servers::encode_cache(&cat).unwrap()).unwrap();
+        let mut blocked = 0;
+        servers.restore_with(Kind::Jellyfin, &c, |path| {
+            if servers.catalog.try_write().is_err() {
+                blocked += 1;
+            }
+            std::fs::File::open(path)
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, CachedCatalog>(file).ok())
+        });
+        assert_eq!(blocked, 0, "restore held the catalogue lock while reading its cache file");
+        assert!(servers.catalog.read().unwrap().get(&c.key).is_some_and(|d| d.files.len() == 1));
+        let mut reads = 0;
+        servers.restore_with(Kind::Jellyfin, &c, |_| {
+            reads += 1;
+            None
+        });
+        assert_eq!(reads, 0, "an already-loaded catalogue was read from disk again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
