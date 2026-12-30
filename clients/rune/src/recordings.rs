@@ -370,17 +370,17 @@ impl Recordings {
     /// Takes core's snapshot, keeping the tab, the open row and local notes. An unchanged answer still counts as a
     /// fresh ask, so the poll's pace follows what core last said rather than asking in a loop. True when something the
     /// screens draw changed, so a reply with nothing new can use `live_only` instead of rebuilding the view.
-    pub(crate) fn came(&mut self, snap: Snapshot, now: f64) -> bool {
+    pub(crate) fn came(&mut self, mut snap: Snapshot, now: f64) -> bool {
         self.asked_at = Some(now);
         let mut changed = std::mem::replace(&mut self.failed, false);
         if self.note.as_deref().is_some_and(|n| n.starts_with(LOAD_FAILED)) { self.note = None; changed = true; }
         if self.fleet == snap.fleet && self.upcoming == snap.upcoming && self.now == snap.now
-            && self.done == snap.done && self.devices == snap.devices && self.server == snap.server { return changed; }
+            && same_done(&self.done, &snap.done) && self.devices == snap.devices && self.server == snap.server { return changed; }
+        snap.done.sort_by(newest_first);
         self.fleet = snap.fleet;
         self.upcoming = snap.upcoming;
         self.now = snap.now;
         self.done = snap.done;
-        self.done.sort_by(newest_first);
         self.devices = snap.devices;
         self.server = snap.server;
         // A series rule already on the account marks its show as recorded after a restart too.
@@ -464,11 +464,24 @@ impl Recordings {
     pub(crate) fn clear_note(&mut self) { self.note = None; }
 }
 
-/// Newest finished recording first, with ties in id order, so the Done tab need not sort on every frame.
+/// Newest finished recording first, with ties in id order.
+fn done_order(a: &DoneRow, b: &DoneRow) -> std::cmp::Ordering {
+    b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id))
+}
+
+/// Newest first for the Done tab, which sorts only when a snapshot arrives.
 fn newest_first(a: &DoneRow, b: &DoneRow) -> std::cmp::Ordering {
     #[cfg(test)]
     DONE_SORTS.with(|c| c.set(c.get() + 1));
-    b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id))
+    done_order(a, b)
+}
+
+/// Whether `other` holds the rows of `sorted` (newest first, unique done ids) in any order, without sorting.
+fn same_done(sorted: &[DoneRow], other: &[DoneRow]) -> bool {
+    if sorted == other { return true; }
+    sorted.len() == other.len() && other.iter().all(|row| {
+        sorted.binary_search_by(|s| done_order(s, row)).ok().is_some_and(|i| &sorted[i] == row)
+    })
 }
 
 /// The countdown to `at` from `now`, in ms, never negative; and its short words ("4:59", "45 s", "Now").
@@ -1099,6 +1112,25 @@ mod tests {
         clear_done_sorts();
         let _: Vec<&str> = rec.done.iter().take(60).map(|d| d.id.as_str()).collect();
         assert_eq!(done_sorts(), 0, "reading the done rows does not sort them again");
+    }
+
+    #[test]
+    fn an_unsorted_done_snapshot_counts_as_unchanged_after_its_first_sort() {
+        let mut rec = Recordings::default();
+        let mut v = snap_json();
+        v["done"] = json!([
+            { "id": "d00", "job": "d00", "title": "Older", "at": 1000, "state": "whole" },
+            { "id": "d01", "job": "d01", "title": "Newer", "at": 2000, "state": "whole" },
+        ]);
+        let parse = |v: &Value| -> Snapshot { serde_json::from_value(v.clone()).unwrap() };
+        clear_done_sorts();
+        assert!(rec.came(parse(&v), 1.0));
+        assert!(done_sorts() > 0, "the first snapshot sorts its done rows");
+        assert_eq!(rec.done.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["d01", "d00"], "newest first");
+        clear_done_sorts();
+        assert!(!rec.came(parse(&v), 2.0), "core's id order is not a change");
+        assert_eq!(done_sorts(), 0, "an unchanged snapshot is not sorted again");
+        assert_eq!(rec.done.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["d01", "d00"], "done stays newest first");
     }
 
     #[test]
