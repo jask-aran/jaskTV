@@ -993,6 +993,46 @@ fn a_tv_types_a_folder_path_into_the_folder_field() {
     assert_eq!(rt.state.query.text, "", "search is left alone");
 }
 
+/// The TV keyboard's field hints name the server fields as their open form does.
+#[test]
+fn the_tv_keyboard_names_server_fields_as_their_form_does() {
+    if !on_tv() { return; }
+    let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<String>>();
+    let mut rt = runtime(|s| {
+        s.dest = Dest::Settings;
+        s.settings_page = Some(settings::Page::Sources);
+        s.settings_form = Some("silo");
+        s.server_kind = crate::model::ServerKind::Jellyfin;
+    });
+    frames(&mut rt, 10);
+    rt.update(|s, _| s.open_tv_keyboard("server-user"));
+    frames(&mut rt, 10);
+    let shown = texts(&rt);
+    assert!(shown.iter().filter(|t| *t == "Username # profile").count() >= 2, "{shown:?}");
+    assert!(!shown.iter().any(|t| t == "Username"), "the keyboard follows the open Silo form, not a stale kind: {shown:?}");
+    rt.update(|s, _| s.open_tv_keyboard("server-address"));
+    frames(&mut rt, 10);
+    let shown = texts(&rt);
+    assert!(shown.iter().filter(|t| *t == "https://silo.example").count() >= 2, "{shown:?}");
+    assert!(!shown.iter().any(|t| t == "http://server:8096"), "{shown:?}");
+
+    let mut rt = runtime(|s| {
+        s.dest = Dest::Settings;
+        s.settings_page = Some(settings::Page::Sources);
+        s.settings_form = Some("jellyfin");
+        s.server_kind = crate::model::ServerKind::Jellyfin;
+    });
+    frames(&mut rt, 10);
+    for (field, want, old) in [("jellyfin-user", "Username", "Jellyfin username"), ("jellyfin-password", "Password", "Jellyfin password")] {
+        let name = field;
+        rt.update(move |s, _| s.open_tv_keyboard(name));
+        frames(&mut rt, 10);
+        let shown = texts(&rt);
+        assert!(shown.iter().filter(|t| *t == want).count() >= 2, "{field}: {shown:?}");
+        assert!(!shown.iter().any(|t| t == old), "{field}: {shown:?}");
+    }
+}
+
 /// A page field has the same name for a screen reader on every layout, not what was typed or the keyboard's hint.
 #[test]
 fn a_pages_fields_are_named_for_a_screen_reader() {

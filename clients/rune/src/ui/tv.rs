@@ -216,20 +216,25 @@ pub(super) fn tv_bars(s: &State, _w: f32, root: El) -> El {
 
 // ---- on-screen keyboard --------------------------------------------------------------------------------------------
 
+/// The kind whose form is on screen: a Settings form knows its own, setup keeps it in `server_kind`.
+fn server_kind_shown(s: &State) -> crate::model::ServerKind {
+    s.settings_form.and_then(crate::model::ServerKind::parse).unwrap_or(s.server_kind)
+}
+
 /// The hint shown for a field the TV keyboard edits (the same hints the page fields carry).
 pub(super) fn field_hint(s: &State, key: &str) -> &'static str {
     match key {
         "search" => SEARCH_WORDS,
         "jellyfin-address" => "http://server:8096",
-        "jellyfin-user" => "Jellyfin username",
-        "jellyfin-password" => "Jellyfin password",
-        "server-address" => match s.server_kind {
+        "jellyfin-user" => "Username",
+        "jellyfin-password" => "Password",
+        "server-address" => match server_kind_shown(s) {
             crate::model::ServerKind::Silo => "https://silo.example",
             crate::model::ServerKind::Plex => "http://server:32400",
             _ => "http://server:8096",
         },
-        "server-user" => if s.server_kind == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" },
-        "server-password" => if s.server_kind == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" },
+        "server-user" => if server_kind_shown(s) == crate::model::ServerKind::Silo { "Username # profile" } else { "Username" },
+        "server-password" => if server_kind_shown(s) == crate::model::ServerKind::Silo { "Password # PIN" } else { "Password" },
         "plex-token" => "Plex token",
         "mdblist-key" => "Paste your MDBList key",
         "opensubtitles-user" => "OpenSubtitles username",
