@@ -322,11 +322,11 @@ fn local(t: i64) -> i64 {
         let d = js_sys::Date::new(&(t as f64).into());
         d.get_hours() as i64 * 60 + d.get_minutes() as i64
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "mpv"))]
     {
         crate::mac::local_minutes(t.div_euclid(1000) - now() / 1000)
     }
-    #[cfg(not(any(windows, target_os = "android", target_os = "macos", target_arch = "wasm32")))]
+    #[cfg(not(any(windows, target_os = "android", target_os = "macos", target_arch = "wasm32", feature = "mpv")))]
     {
         (t / MIN).rem_euclid(1440)
     }

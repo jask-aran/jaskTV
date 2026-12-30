@@ -1,6 +1,6 @@
-//! The player engine on macOS: libmpv (its C API, declared by hand below; no crate) decoding with `hwdec=auto-copy` and
+//! The player engine on macOS and Linux: libmpv (its C API, declared by hand below; no crate) decoding with `hwdec=auto-copy` and
 //! drawing through its software render API into CPU pictures that Rune shows as a `NativeSurface`. mpv plays the sound
-//! itself (CoreAudio) and burns the subtitles into the picture. The first Mac build: working matters more than speed.
+//! itself and burns the subtitles into the picture. The first Mac build: working matters more than speed.
 //!
 //! The provider allows one connection at a time and counts a closed one for minutes, so a film that `backend::film`
 //! gives is read through film.rs (as video.rs does with its hooks): mpv is handed the made-up address `jtv://film`
@@ -218,7 +218,7 @@ pub struct Mac { surface: NativeSurface, shared: Arc<Shared>, volume: Mutex<f32>
 struct Pool(Mutex<Vec<Vec<u8>>>);
 impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, _] = planes; let mut p = self.0.lock().unwrap(); if p.len() < 6 { p.push(a); } } }
 
-/// The app's settings that need a folder: macOS keeps them in Application Support, where Windows has %APPDATA%. Every
+/// The app's settings that need a folder: macOS keeps them in Application Support and Linux in ~/.local/share, where Windows has %APPDATA%. Every
 /// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
 pub fn init() {
     app_folder();
@@ -240,7 +240,11 @@ fn keep_log() {
 fn app_folder() {
     if std::env::var_os("APPDATA").is_some() { return; }
     if let Some(home) = std::env::var_os("HOME") {
-        let dir = std::path::PathBuf::from(home).join("Library").join("Application Support");
+        let home = std::path::PathBuf::from(home);
+        #[cfg(target_os = "macos")]
+        let dir = home.join("Library").join("Application Support");
+        #[cfg(not(target_os = "macos"))]
+        let dir = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).filter(|d| d.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
         // SAFETY: before the app starts any thread of its own.
         unsafe { std::env::set_var("APPDATA", dir); }
     }
@@ -527,7 +531,7 @@ pub fn fade_buttons(shown: bool) {
 }
 
 /// Minutes since midnight here, `seconds` from now.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "mpv"))]
 pub fn local_minutes(seconds: i64) -> i64 {
     // SAFETY: plain C time calls on values of ours.
     unsafe {

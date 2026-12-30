@@ -34,6 +34,8 @@ mod backend;
 mod exo;
 #[cfg(any(target_os = "macos", feature = "mpv"))]
 mod mac;
+#[cfg(all(target_os = "linux", feature = "mpv"))]
+mod linux;
 #[cfg(target_os = "android")]
 pub mod android;
 mod ui;
@@ -10143,8 +10145,10 @@ pub fn start() {
 }
 
 pub(crate) fn launch() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "mpv"))]
     mac::init();
+    #[cfg(all(target_os = "linux", feature = "mpv"))]
+    if !linux::first() { return; }
     startup::begin();
     #[cfg(windows)]
     if !tray::first() { return; }

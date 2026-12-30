@@ -116,7 +116,7 @@ impl State {
 
     /// Films or shows from a folder: on this PC it's chosen in Windows' own window, on a server by looking through it.
     fn choose_folder(&mut self, kind: &'static str, _tx: &mut Tx) {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
         if !self.manage.server {
             let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Use this folder");
             o.title = if kind == "shows" { "Which folder are your TV shows in?" } else { "Which folder are your movies in?" }.into();
@@ -236,6 +236,13 @@ impl State {
             let mut c = std::process::Command::new("/usr/bin/open");
             if !open { c.arg("-R"); }
             if let Err(e) = c.arg(path).spawn() { self.manage.note = Some(format!("The Finder didn’t open it: {e}")); }
+        }
+        // There's no asking every file manager for one file, so it's the folder it is in.
+        #[cfg(all(target_os = "linux", feature = "mpv"))]
+        {
+            let p = std::path::Path::new(path);
+            let at = if open { p } else { p.parent().unwrap_or(p) };
+            if let Err(e) = std::process::Command::new("xdg-open").arg(at).spawn() { self.manage.note = Some(format!("The folder didn’t open: {e}")); }
         }
         let _ = (path, open);
     }
@@ -433,12 +440,12 @@ fn folders(s: &State, v: &Value) -> El {
         let sub = if f["away"] == true { format!("{kind}. This folder can’t be reached right now, so what was in it is kept as it was.") }
             else if n == 0 { kind.to_string() } else { format!("{kind}, {} {}, {}", n, if n == 1 { "file" } else { "files" }, bytes_text(f["size"].as_f64().unwrap_or(0.0))) };
         let mut end = row().gap(8.0);
-        if cfg!(any(windows, target_os = "macos")) && !m.server { let path = path.clone(); end = end.child(button(format!("folder-open-{path}"), "Open", move |s, _| s.show_in_folder(&path, true))); }
+        if cfg!(any(windows, target_os = "macos", feature = "mpv")) && !m.server { let path = path.clone(); end = end.child(button(format!("folder-open-{path}"), "Open", move |s, _| s.show_in_folder(&path, true))); }
         setting(&path, Some(&sub), end.child(button(format!("folder-keep-{path}"), "Remove", move |s, _| s.settings_remove = Some(id.clone()))))
     }).collect();
     match &m.folder {
         Some(at) => rows.push(choosing(s, at)),
-        None if cfg!(any(windows, target_os = "macos")) && !m.server => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Movies and shows in it join the rest of zedTV"), row().gap(8.0)
+        None if cfg!(any(windows, target_os = "macos", feature = "mpv")) && !m.server => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Movies and shows in it join the rest of zedTV"), row().gap(8.0)
             .child(main_or_plain(list.is_empty(), "folder-add-films", "Add movies", |s, tx| s.choose_folder("movies", tx)))
             .child(main_or_plain(list.is_empty(), "folder-add-shows", "Add TV shows", |s, tx| s.choose_folder("shows", tx))))),
         None => rows.push(setting(if list.is_empty() { "No folders yet" } else { "Another folder" }, list.is_empty().then_some("Movies and shows in it join the rest of zedTV"),
@@ -520,7 +527,7 @@ fn opened(s: &State, show: bool, known: bool, w: f32) -> El {
     if let Some(f) = &m.fix { return out.child(fixing(s, f, w)); }
     let Some(parts) = m.files.as_ref().and_then(|f| f["parts"].as_array()) else { return out.child(small("Loading…")) };
     if parts.is_empty() { return out.child(small("None of its files are in zedTV’s own folders.")); }
-    let here = cfg!(any(windows, target_os = "macos")) && !m.server;
+    let here = cfg!(any(windows, target_os = "macos", feature = "mpv")) && !m.server;
     let first = parts.first().and_then(|p| p["files"][0]["path"].as_str()).unwrap_or("").to_string();
     let mut acts = row().w_full().flex_wrap().gap(8.0).child(button("title-fix", if !known { "Choose what it is" } else if show { "Not this show?" } else { "Not this movie?" }, |s, _| s.fix_all()));
     if here { acts = acts.child(button("title-folder", "Show in folder", move |s, _| s.show_in_folder(&first, false))); }

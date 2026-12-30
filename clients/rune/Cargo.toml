@@ -25,7 +25,7 @@ heapprof = []
 # The website's preview (site/, `tools/rune.sh demo`): the browser build takes its layout and first page from its address,
 # and the page around it can send it to another page. What it shows comes from that page, not from a server.
 demo = []
-# The Mac's player (mac.rs) on Linux, to test it there: tools/dev/macplayer.sh.
+# The app for Linux, with the Mac's player (mac.rs): tools/rune-linux.sh. Without it Linux only compiles the app for its tests.
 mpv = []
 
 [dependencies]
@@ -50,11 +50,15 @@ jasktv-core = { path = "../../rust/core" }
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
-# The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
+[target.'cfg(target_os = "linux")'.dependencies]
+# The desktop's own window for choosing a folder, asked for over D-Bus.
+rune = { workspace = true, features = ["native-file-dialog"] }
+
 # QR decoding in Rust for the native (NDK) camera scanner (src/platform qrscan in the Rune patch).
 [target.'cfg(target_os = "android")'.dependencies]
 rqrr = "0.7"
 
+# The player's engine on Windows: FFmpeg (native/jp.c, built by build.rs) decoding into a D3D11 device of our own.
 [target.'cfg(windows)'.dependencies]
 # Windows' own window for choosing a folder.
 rune = { workspace = true, features = ["native-file-dialog"] }

@@ -378,9 +378,9 @@ fn dir() -> Option<PathBuf> {
     if cfg!(test) { return std::env::var_os("JASKTV_RESUME_DIR").map(PathBuf::from); }
     #[cfg(target_os = "android")]
     let root = rune::android::cache_dir().or_else(rune::android::files_dir);
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
     let root = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("jaskTV"));
-    #[cfg(not(any(windows, target_os = "android", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "android", target_os = "macos", feature = "mpv")))]
     let root: Option<PathBuf> = None;
     let dir = root?.join("resume");
     std::fs::create_dir_all(&dir).ok()?;

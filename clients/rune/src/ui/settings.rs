@@ -670,7 +670,7 @@ fn about(s: &State) -> Vec<El> {
     #[cfg(target_os = "android")]
     let player = if crate::android::player_engine_exo() { "ExoPlayer, with MediaCodec" } else { "mpv, with MediaCodec" };
     #[cfg(not(target_os = "android"))]
-    let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else { "The browser’s" };
+    let player = if cfg!(windows) { "FFmpeg 8.1, on the graphics card" } else if cfg!(target_os = "macos") { "mpv, with VideoToolbox" } else if cfg!(feature = "mpv") { "mpv" } else { "The browser’s" };
     let mut rows = vec![if crate::updates::Updates::offered() { version(s) } else { setting("zedTV", Some(concat!("Version ", env!("CARGO_PKG_VERSION"))), el()) }];
     if crate::updates::Updates::offered() {
         rows.push(setting_choice("Updates", Some(if s.dev_channel() { "Dev has what’s new first, and more goes wrong in it" } else { "Release has the versions that are ready" }),

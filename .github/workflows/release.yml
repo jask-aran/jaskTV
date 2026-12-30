@@ -1,4 +1,4 @@
-# Builds every app on Linux and, once all four are there, gives them out as one release, which the installed apps find
+# Builds every app on Linux and, once all five are there, gives them out as one release, which the installed apps find
 # (clients/rune/src/updates.rs). `tools/release.sh` starts it with a tag; a "-dev." one is for the Dev channel only. Started by hand
 # it only builds, and keeps the files with the run.
 name: Apps
@@ -23,8 +23,10 @@ jobs:
           - { app: android, target: aarch64-linux-android, run: tools/rune-android.sh --abi arm64-v8a, made: .local/android/jasktv-rune-arm64-v8a.apk, as: zedTV-android.apk, rune: rune-android-6e57ad7 }
           - { app: windows, target: x86_64-pc-windows-gnu, run: tools/rune-win-linux.sh, made: .local/windows/zedTV-windows.zip, as: zedTV-windows.zip, rune: rune-win-6e57ad7 }
           - { app: mac, target: aarch64-apple-darwin, run: tools/rune-mac-linux.sh, made: .local/mac-linux/zedTV-mac.zip, as: zedTV-mac.zip, rune: rune-mac-linux }
+          # On an older system than the others: it runs on ones as new as this, or newer.
+          - { app: linux, target: x86_64-unknown-linux-gnu, run: tools/rune-linux.sh, made: .local/linux/zedTV-linux.AppImage, as: zedTV-linux.AppImage, os: ubuntu-22.04 }
     name: ${{ matrix.app }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +62,9 @@ jobs:
           [ -n "$KEY" ] || { echo "no signing key among the repository's secrets" >&2; exit 1; }
           printf %s "$KEY" | base64 -d > .local/rune-android-debug.keystore
           keytool -list -keystore .local/rune-android-debug.keystore -storepass android | grep 'CD:92:4D:EF' >/dev/null
+      - if: matrix.app == 'linux'
+        name: The player's library
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends libmpv-dev
       - name: Build
         run: ${{ matrix.run }}
       - if: matrix.app == 'windows'

@@ -3,7 +3,7 @@
 //! meant for everybody, Dev those and the ones before them ("1.1.0-dev.2"). All are signed with one key, so either replaces
 //! the other. GitHub is told nothing but the name of the app.
 //!
-//! Windows: the files change places under the running app, which starts again. A Mac: the same with the whole app. Android:
+//! Windows: the files change places under the running app, which starts again. A Mac and Linux: the same with the whole app. Android:
 //! its own installer asks, and takes nothing signed with another key (Updates.kt).
 
 use crate::State;
@@ -12,7 +12,8 @@ const FROM: &str = "https://api.github.com/repos/jask-aran/jaskTV/releases?per_p
 /// The file for this device in a release. Releases of the app before this one have none of these.
 const FILE: Option<&str> = if cfg!(all(target_os = "android", target_arch = "aarch64")) { Some("zedTV-android.apk") }
     else if cfg!(all(target_os = "android", target_arch = "arm")) { Some("zedTV-firetv.apk") }
-    else if cfg!(windows) { Some("zedTV-windows.zip") } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Some("zedTV-mac.zip") } else { None };
+    else if cfg!(windows) { Some("zedTV-windows.zip") } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Some("zedTV-mac.zip") }
+    else if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "mpv")) { Some("zedTV-linux.AppImage") } else { None };
 pub const HERE: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -190,7 +191,23 @@ mod native {
     #[cfg(target_os = "android")]
     pub(super) fn place(apk: &Path) -> Result<bool, String> { crate::android::notice("update", apk.to_string_lossy().into_owned()); Ok(false) }
 
-    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+    #[cfg(all(target_os = "linux", feature = "mpv"))]
+    pub(super) fn place(new: &Path) -> Result<bool, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let app = crate::linux::file().ok_or("zedTV isn’t running from its AppImage here.")?;
+        let home = app.parent().ok_or("zedTV’s folder can’t be found.")?;
+        let cant = |e: std::io::Error| format!("zedTV’s folder can’t be changed: {e}.");
+        // Beside it first, as only within one disk does a file take another's place at once. The running one stays open meanwhile.
+        let beside = home.join(".zedTV-new.AppImage");
+        let r = std::fs::copy(new, &beside).and_then(|_| std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755))).and_then(|_| std::fs::rename(&beside, &app));
+        if let Err(e) = r { let _ = std::fs::remove_file(&beside); return Err(cant(e)); }
+        std::process::Command::new("/bin/sh").args(["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done; exec \"$2\"", "sh", &std::process::id().to_string()]).arg(&app)
+            .env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").current_dir(home)
+            .spawn().map_err(|e| format!("It’s in place. Close zedTV and open it again ({e})."))?;
+        Ok(true)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "android", all(target_os = "linux", feature = "mpv"))))]
     pub(super) fn place(_: &Path) -> Result<bool, String> { Err("There’s none for this system.".into()) }
 
     /// What the last update left: the files that stepped aside.

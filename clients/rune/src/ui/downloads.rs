@@ -169,7 +169,7 @@ impl State {
     }
 
     fn change_folder(&mut self, place: String, _tx: &mut Tx) {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", feature = "mpv"))]
         if place == "here" {
             let mut o = rune::FileDialogOptions::new().add_to_recent(false).confirm_label("Use this folder");
             o.title = "Where should downloads go?".into();
@@ -407,7 +407,7 @@ pub(super) fn line(s: &State, place: &DownloadPlace, d: &DownloadItem, next: boo
         .children((!words.is_empty()).then(|| label(words, z.text, 400.0, c(DIM)).truncate()))
         .child(label(download_status_text(d), z.text, 500.0, if failed { c(0xFF9A8A) } else { c(0xDADADA) }).wrap().max_lines(3))
         .children(bar.map(|f| download_bar(f, (width - pw - z.act - 50.0).max(80.0), if failed { c(0xFF9A8A) } else { Color::WHITE })));
-    let doable = can(place, d, next, s.dl.all.server.is_some() && place.id == "here", cfg!(any(windows, target_os = "macos")));
+    let doable = can(place, d, next, s.dl.all.server.is_some() && place.id == "here", cfg!(any(windows, target_os = "macos", feature = "mpv")));
     let server = s.dl.all.server.clone().unwrap_or_default();
     // The button wanted most is there without opening the row.
     let quick = doable.first().copied().filter(|w| !matches!(w, Do::Title | Do::Remove | Do::First)).or_else(|| doable.contains(&Do::Pause).then_some(Do::Pause)).map(|w| {
@@ -486,7 +486,7 @@ fn folder(s: &State, p: &DownloadPlace, z: &Sizes) -> El {
         let path = st.path.clone();
         acts = acts.child(act(format!("dl-storage-{n}"), on.then_some(&icons::CHECK), st.name.clone(), z, move |s, _| s.set_downloads("here", json!({ "dir": path }))));
     }
-    if here && cfg!(any(windows, target_os = "macos")) {
+    if here && cfg!(any(windows, target_os = "macos", feature = "mpv")) {
         let path = p.folder.clone();
         acts = acts.child(act("dl-folder-open".into(), Some(&icons::FOLDER), "Open", z, move |s, _| s.show_in_folder(&path, true)));
     }
