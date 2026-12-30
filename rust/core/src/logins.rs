@@ -1382,8 +1382,13 @@ pub(crate) fn read_closed(core: &Core, login: &str, held: Duration) {
     ended(&mut LOGINS.state.lock().unwrap().ended, login, e);
 }
 
-/// Every pane the player still reports keeps the gate's direct row alive; catch-up sends no progress, only presence.
+/// Every pane the player still reports keeps the gate's direct row alive and playback current; catch-up sends no
+/// progress, only presence. A player that stopped reporting is no longer kept current and ages out as before.
 fn keep_playing(now: &[LocalRow]) {
+    if now.is_empty() {
+        return;
+    }
+    crate::skips::note_playback();
     for (_, login, key, _) in now {
         GATE.heard(login, key, false);
     }
@@ -2513,9 +2518,10 @@ mod tests {
         let login = format!("keep-alive-{}", std::process::id());
         assert!(GATE.play(&login, "movie|p|1", Player::Near(None), 1, false));
         GATE.age_play(&login, "movie|p|1", Duration::from_secs(121));
+        assert!(GATE.play_age(&login, "movie|p|1").is_some_and(|age| age >= Duration::from_secs(120)));
         keep_playing(&[("p0".to_string(), login.clone(), "movie|p|1".to_string(), false)]);
-        let other = Player::Near(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 9))));
-        assert!(GATE.stream(Some(&login), "movie|p|2", other, 1, false).is_none(), "the report refreshed the direct row");
+        assert!(GATE.play_age(&login, "movie|p|1").is_some_and(|age| age < Duration::from_secs(5)), "the report refreshed the direct row");
+        assert!(crate::skips::playback_wanted(), "the reported player keeps playback current");
         GATE.took_over(&login);
     }
 }

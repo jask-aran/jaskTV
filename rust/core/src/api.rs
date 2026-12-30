@@ -3746,9 +3746,12 @@ impl Api {
                 let ix = core.api.index()?;
                 core.api.probe(core, &ix, &key, ask, by.clone())
             });
-            let blocked = found.is_none() && matches!(ask, Ask::Play)
-                && core.as_ref().and_then(|core| crate::logins::holder_for(core, &key, Some(&by)));
-            let (code, body) = probe_answered(found, blocked);
+            let blocked = if found.is_none() && matches!(ask, Ask::Play) {
+                core.as_ref().and_then(|core| crate::logins::holder_for(core, &key, Some(&by)))
+            } else {
+                None
+            };
+            let (code, body) = Self::probe_answered(found, blocked);
             let mut reply = tiny_http::Response::from_string(body.to_string()).with_status_code(code);
             for (name, value) in [("Content-Type", "application/json; charset=utf-8"), ("Access-Control-Allow-Origin", "*")] {
                 reply = reply.with_header(tiny_http::Header::from_bytes(name, value).unwrap());
