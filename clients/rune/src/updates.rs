@@ -9,9 +9,9 @@
 use crate::State;
 
 const FROM: &str = "https://api.github.com/repos/jask-aran/jaskTV/releases?per_page=30";
-/// The file for this device in a release. Releases of the app before this one have none of these.
-const FILE: Option<&str> = if cfg!(all(target_os = "android", target_arch = "aarch64")) { Some("zedTV-android.apk") }
-    else if cfg!(all(target_os = "android", target_arch = "arm")) { Some("zedTV-firetv.apk") }
+/// The file for this device in a release. Android's two are one app, for a phone and a TV alike, and differ in the processor. Releases of the app before this one have none of these.
+const FILE: Option<&str> = if cfg!(all(target_os = "android", target_arch = "aarch64")) { Some("zedTV-android-64bit.apk") }
+    else if cfg!(all(target_os = "android", target_arch = "arm")) { Some("zedTV-android-32bit.apk") }
     else if cfg!(windows) { Some("zedTV-windows.zip") } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Some("zedTV-mac.zip") }
     else if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "mpv")) { Some("zedTV-linux.AppImage") } else { None };
 pub const HERE: &str = env!("CARGO_PKG_VERSION");
@@ -358,7 +358,7 @@ mod tests {
     #[ignore]
     fn from_github() {
         let all: serde_json::Value = native::releases().unwrap();
-        for f in ["zedTV-android.apk", "zedTV-firetv.apk", "zedTV-mac.zip", "zedTV-windows.zip"] {
+        for f in ["zedTV-android-64bit.apk", "zedTV-android-32bit.apk", "zedTV-linux.AppImage", "zedTV-mac.zip", "zedTV-windows.zip"] {
             println!("{f}: release {:?}, dev {:?}", pick(&all, f, "0.0.1", false).map(|n| n.version), pick(&all, f, "0.0.1", true).map(|n| n.version));
         }
         let n = pick(&all, "zedTV-windows.zip", "0.0.1", true).unwrap();

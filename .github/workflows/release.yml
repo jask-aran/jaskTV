@@ -19,8 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { app: firetv, target: armv7-linux-androideabi, run: tools/rune-android.sh --abi armeabi-v7a, made: .local/android/jasktv-rune-armeabi-v7a.apk, as: zedTV-firetv.apk, rune: rune-android-6e57ad7 }
-          - { app: android, target: aarch64-linux-android, run: tools/rune-android.sh --abi arm64-v8a, made: .local/android/jasktv-rune-arm64-v8a.apk, as: zedTV-android.apk, rune: rune-android-6e57ad7 }
+          - { app: android32, target: armv7-linux-androideabi, run: tools/rune-android.sh --abi armeabi-v7a, made: .local/android/jasktv-rune-armeabi-v7a.apk, as: zedTV-android-32bit.apk, rune: rune-android-6e57ad7 }
+          - { app: android64, target: aarch64-linux-android, run: tools/rune-android.sh --abi arm64-v8a, made: .local/android/jasktv-rune-arm64-v8a.apk, as: zedTV-android-64bit.apk, rune: rune-android-6e57ad7 }
           - { app: windows, target: x86_64-pc-windows-gnu, run: tools/rune-win-linux.sh, made: .local/windows/zedTV-windows.zip, as: zedTV-windows.zip, rune: rune-win-6e57ad7 }
           - { app: mac, target: aarch64-apple-darwin, run: tools/rune-mac-linux.sh, made: .local/mac-linux/zedTV-mac.zip, as: zedTV-mac.zip, rune: rune-mac-linux }
           # On an older system than the others: it runs on ones as new as this, or newer.
@@ -87,7 +87,10 @@ jobs:
         with: { path: give, merge-multiple: true }
       - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
         run: |
-          cd give; sha256sum zedTV-* | tee SHA256SUMS
+          cd give
+          # What the apps up to 0.1.0-dev.2 look for as their update. These can go once nobody has those.
+          cp zedTV-android-32bit.apk zedTV-firetv.apk; cp zedTV-android-64bit.apk zedTV-android.apk
+          sha256sum zedTV-* | tee SHA256SUMS
           # The website's downloads are the newest full release. While there's none, that's the newest dev one, which GitHub only
           # takes for the newest where it isn't marked as before a release; the apps go by the name (updates.rs).
           full=$(gh release list --limit 100 --json tagName -q '[.[].tagName | select(test("-dev") | not)] | length')
