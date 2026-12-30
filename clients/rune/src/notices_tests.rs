@@ -119,6 +119,26 @@ fn a_recording_runs_each_job_on_its_own_thread_and_never_twice() {
 }
 
 #[test]
+fn a_restarted_recording_service_picks_up_every_job_it_had_running() {
+    assert!(RECORD_SERVICE.contains("private const val ACTIVE"));
+    let mark = between(RECORD_SERVICE, "private fun mark(task: Task)", "private fun show");
+    assert!(mark.contains("putString(activeKey(task.id, task.at, task.end), task.title)"), "an accepted job is marked active with the foreground mark");
+    let start = between(RECORD_SERVICE, "override fun onStartCommand", "// specialUse");
+    let marked = start.find("mark(task)").expect("the redelivered job is marked");
+    let restored = start.find("restore()").expect("the other active jobs are restored");
+    assert!(marked < restored, "restore runs once the service is in the foreground");
+    let restore = between(RECORD_SERVICE, "private fun restore()", "companion object");
+    assert!(restore.contains("key.startsWith(ACTIVE)") && restore.contains("activeTask(key,"), "it reads every active job");
+    assert!(restore.contains("task.end <= now"), "a finished job is not started again");
+    assert!(restore.contains("!going.containsKey(task.id)") && restore.contains("begin(task)"), "a live job without its thread is started");
+    assert!(restore.contains("edit.remove(key)"), "stale active marks are cleared");
+    let begin = between(RECORD_SERVICE, "private fun begin(task: Task)", "private fun later");
+    assert!(begin.contains("kept(app).edit().remove(activeKey(task.id, task.at, task.end))"), "an active mark is cleared when its thread returns");
+    let forget = between(RECORD_SERVICE, "fun forget(context: Context)", "class RecordReceiver");
+    assert!(forget.contains("key.startsWith(ACTIVE)"), "a restart or update forgets stale active marks");
+}
+
+#[test]
 fn a_job_is_marked_only_in_the_foreground_and_its_failure_retries() {
     let wake = between(RECORD_SERVICE, "fun wake(context: Context)", "/** A restart");
     assert!(!wake.contains("putLong(firedKey"), "wake() must not mark a job before the service is up");

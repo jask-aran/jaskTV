@@ -41,15 +41,15 @@ private data class Task(val id: String, val title: String, val at: Long, val end
  * When the alarm rings [RecordService] puts a continuing notification up first, keeps the CPU and Wi-Fi on with a partial wake lock
  * (never turning the screen on) and a high-performance Wi-Fi lock, and lets core run each job in this process on a thread of its own,
  * keyed by job id: core decides how many streams may run at once. It stops and lets both locks go when the last job returns, on disk
- * full or success, and has a deadline past the last job's end in case it doesn't. Android redelivers the last intent if the process
- * dies while it runs. `specialUse` is the foreground type: Android 15 caps `dataSync` and `mediaProcessing` at six hours in
+ * full or success, and has a deadline past the last job's end in case it doesn't. Each live job is kept active so a process death
+ * restores every one, though Android redelivers only the last intent. `specialUse` is the foreground type: Android 15 caps
+ * `dataSync` and `mediaProcessing` at six hours in
  * twenty-four, while `specialUse` covers this valid long-running use and has no such limit. Main thread only, but for the recording
  * threads' return.
  */
 class RecordService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
-    private val going = HashMap<String, Thread>()
     private var dueEnd = 0L
     private val deadline = Runnable { stop(this) }
 
@@ -72,19 +72,27 @@ class RecordService : Service() {
         val task = taskOf(intent)
         // Android ends an app whose service was started and doesn't show itself, so that comes first in any case.
         val shows = show(task?.title.orEmpty())
-        if (!shows || task == null) {
+        if (!shows) {
             if (task != null) retryLater(applicationContext, task)
             arm(applicationContext)
             if (going.isEmpty()) stop(this)
             return START_NOT_STICKY
         }
         running = this
-        // In the foreground now: from here arm() may skip it, and a retry is no longer needed.
-        mark(task)
+        if (task != null) {
+            // In the foreground now: from here arm() may skip it, and a retry is no longer needed.
+            mark(task)
+            later(task.end)
+            // One thread per job, keyed by its id; the same job never runs twice, and core arbitrates the streams.
+            if (!going.containsKey(task.id)) begin(task)
+        }
+        // Android redelivers only the last start intent after a process death: bring back the other jobs still marked active.
+        restore()
         arm(applicationContext)
-        later(task.end)
-        // One thread per job, keyed by its id; the same job never runs twice, and core arbitrates the streams.
-        if (!going.containsKey(task.id)) begin(task)
+        if (going.isEmpty()) {
+            stop(this)
+            return START_NOT_STICKY
+        }
         return START_REDELIVER_INTENT
     }
 
@@ -94,7 +102,6 @@ class RecordService : Service() {
     override fun onDestroy() {
         if (running === this) running = null
         main.removeCallbacks(deadline)
-        going.clear()
         runCatching { wake?.release() }
         runCatching { wifi?.release() }
         wake = null
@@ -112,6 +119,7 @@ class RecordService : Service() {
     private fun mark(task: Task) {
         kept(applicationContext).edit()
             .putLong(firedKey(task.id, task.at, task.end), System.currentTimeMillis())
+            .putString(activeKey(task.id, task.at, task.end), task.title)
             .remove(retryKey(task.id, task.at, task.end))
             .apply()
     }
@@ -135,6 +143,7 @@ class RecordService : Service() {
             }.onFailure { Log.w(TAG, "a recording wasn't handed to core", it) }.getOrDefault(false)
             if (!ok) Log.w(TAG, "a recording ended without a whole file")
             main.post {
+                kept(app).edit().remove(activeKey(task.id, task.at, task.end)).apply()
                 if (!ok) retryLater(app, task)
                 if (running === s) {
                     going.remove(task.id)
@@ -156,6 +165,30 @@ class RecordService : Service() {
         if (wait > 0L) main.postDelayed(deadline, wait)
     }
 
+    /** Android redelivers only the last intent after a process death: begin every still-live active job that has no thread. */
+    private fun restore() {
+        val app = applicationContext
+        val now = System.currentTimeMillis()
+        val prefs = kept(app)
+        val stale = ArrayList<String>()
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith(ACTIVE)) continue
+            val task = activeTask(key, (value as? String).orEmpty())
+            if (task == null || task.end <= now) {
+                stale.add(key)
+            } else if (!going.containsKey(task.id)) {
+                mark(task)
+                later(task.end)
+                begin(task)
+            }
+        }
+        if (stale.isNotEmpty()) {
+            val edit = prefs.edit()
+            for (key in stale) edit.remove(key)
+            edit.apply()
+        }
+    }
+
     companion object {
         const val TAG = "jasktv-record"
         private const val JOB = "job"
@@ -172,8 +205,11 @@ class RecordService : Service() {
         private const val PLAN = "core/recordings/plan.json"
         private const val FIRED = "fired|"
         private const val RETRY = "retry|"
+        private const val ACTIVE = "active|"
         private val main = Handler(Looper.getMainLooper())
         private var running: RecordService? = null
+        /// Every job with a thread still running in this process, kept across service instances so one job never runs twice.
+        private val going = HashMap<String, Thread>()
 
         /** The service's own end: it lets go of the phone at once. */
         private fun stop(s: RecordService) {
@@ -194,11 +230,23 @@ class RecordService : Service() {
         private fun firedKey(id: String, at: Long, end: Long): String = "$FIRED$id|$at|$end"
         private fun firedKey(j: PlanJob): String = firedKey(j.id, j.at, j.end)
         private fun retryKey(id: String, at: Long, end: Long): String = "$RETRY$id|$at|$end"
+        private fun activeKey(id: String, at: Long, end: Long): String = "$ACTIVE$id|$at|$end"
+
+        /** The task an active key names; null if the key is malformed. */
+        private fun activeTask(key: String, title: String): Task? {
+            val parts = key.removePrefix(ACTIVE).split('|')
+            if (parts.size < 3) return null
+            val end = parts.last().toLongOrNull() ?: return null
+            val at = parts[parts.size - 2].toLongOrNull() ?: return null
+            val id = parts.dropLast(2).joinToString("|")
+            if (id.isEmpty() || at <= 0L || end <= at) return null
+            return Task(id, title, at, end)
+        }
         private fun retryKey(j: PlanJob): String = retryKey(j.id, j.at, j.end)
 
         /** A start that didn't happen isn't fired: clear the mark and try again a minute later while the job is live. */
         private fun retryLater(context: Context, id: String, at: Long, end: Long) {
-            kept(context).edit().remove(firedKey(id, at, end))
+            kept(context).edit().remove(firedKey(id, at, end)).remove(activeKey(id, at, end))
                 .putLong(retryKey(id, at, end), System.currentTimeMillis() + RETRY_AFTER).apply()
         }
         private fun retryLater(context: Context, j: PlanJob) = retryLater(context, j.id, j.at, j.end)
@@ -300,7 +348,7 @@ class RecordService : Service() {
         fun forget(context: Context) {
             val prefs = kept(context)
             val edit = prefs.edit()
-            for (key in prefs.all.keys) if (key.startsWith(FIRED) || key.startsWith(RETRY)) edit.remove(key)
+            for (key in prefs.all.keys) if (key.startsWith(FIRED) || key.startsWith(RETRY) || key.startsWith(ACTIVE)) edit.remove(key)
             edit.apply()
         }
     }
