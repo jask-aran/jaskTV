@@ -30,7 +30,10 @@ try {
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
   for (let i = 0; i < 100 && !(await ev(`document.querySelectorAll(".hero .screen.open").length === 3`)); i++) await sleep(150);
-  await sleep(6000);
+  // By the app itself, and not the last pictures it stands behind.
+  for (let i = 0; i < 100 && !(await ev(`document.querySelectorAll(".hero .screen.drawn.settled").length === 3`)); i++) await sleep(150);
+  if (!(await ev(`document.querySelectorAll(".hero .screen.drawn.settled").length === 3`))) throw new Error("the app drew no first page");
+  await sleep(3000);
   for (const device of ["desktop", "tv", "phone"]) {
     // The whole screen by itself, with nothing of the page over it.
     const box = JSON.parse(await ev(`(() => { const c = document.querySelector("#hero-${device}"), s = c.parentElement; document.querySelector("#only")?.remove(); document.head.insertAdjacentHTML("beforeend", '<style id="only">.lights, .cursor, .finger, .phone .bar, .phone::before, .phone::after, .say, .pad { display: none !important; } #' + c.closest("section, .hero").id + ' .tile { overflow: visible !important; } .screen:has(#hero-${device}) { position: fixed !important; inset: 20px auto auto 20px !important; z-index: 99; border-radius: 0 !important; }</style>'); for (let e = s.parentElement; e; e = e.parentElement) { e.style.overflow = "visible"; e.style.zIndex = e === s.closest(".tile") ? 9 : ""; } const r = c.getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, width: r.width, height: r.height }); })()`));

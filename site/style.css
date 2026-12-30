@@ -113,8 +113,8 @@ h1 { margin-top: 38px; font-size: clamp(34px, 13.6cqw, 48px); line-height: 1.06;
 #pause::before { content: ""; width: 14px; height: 14px; background: #fff; mask: var(--sign); -webkit-mask: var(--sign); --sign: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M4 2h1a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM9 2h1a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z'/%3E%3C/svg%3E"); }
 #pause.paused::before { --sign: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M4 2.6c0-.8.9-1.300 1.600-.9l6.400 4.200c.8.500.8 1.700 0 2.200l-6.400 4.200c-.7.400-1.600-.1-1.600-.9z'/%3E%3C/svg%3E"); }
 /* While it's about another, a screen waits in half light. */
-/* Each one's first page, as a picture, until the app has drawn it (tools/site-stills.mjs). */
-.hero .screen:not(.drawn) { background: #000 0 0 / 100% 100% no-repeat; } .hero .window:not(.drawn) { background-image: url(devices/first-desktop.webp); } .hero .tv:not(.drawn) { background-image: url(devices/first-tv.webp); } .hero .phone:not(.drawn) { background-image: url(devices/first-phone.webp); }
+/* Each one's first page, as a picture, until the app has drawn it with all its own (tools/site-stills.mjs), and behind that as it fades in. */
+.hero .screen:not(.drawn) canvas { opacity: 0; } .hero .screen:not(.settled) { background: #000 0 0 / 100% 100% no-repeat; } .hero .window:not(.settled) { background-image: url(devices/first-desktop.webp); } .hero .tv:not(.settled) { background-image: url(devices/first-tv.webp); } .hero .phone:not(.settled) { background-image: url(devices/first-phone.webp); }
 .hero .screen canvas { transition: opacity .7s .15s; } .hero .aside canvas { opacity: .34; transition: opacity .6s; }
 /* Dark while they are put on another page (script.js, `curtain`). */
 .hero .screen.dark canvas { opacity: 0; transition: opacity .32s; }

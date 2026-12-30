@@ -378,11 +378,11 @@ const STORIES = {
       async search() {
         await h.press("search"); await h.rest(250); await h.type("violet"); await h.over(await first1(h, ["search-0-show:75214", "search-1-show:75214"])); await h.rest(1100);
         if (!sought) return;
-        say("tv", "Or type on your phone,\nand find it on your TV"); lead("tv", ["tv", "phone"]); await tv.rest(500); await goes("nav-search"); await tv.rest(300);
-        await phone.press("nav-devices"); await phone.rest(300); await phone.press(`device-${tv.id}`); await phone.rest(350);
-        await phone.press("remote-text-input"); phone.board(true); phone.into = "say"; await phone.rest(200);
+        say("tv", "Or type on your phone,\nand find it on your TV"); lead("tv", ["tv", "phone"]); await tv.rest(500); await goes("nav-search"); await tv.rest(500);
+        // The TV asks the phone, which has a box to type in at once.
+        await tv.aim(`tv-kb-on-${phone.id}`); await tv.rest(250); await tv.key("OK"); await phone.find("ask-text-input"); phone.board(true); phone.into = "say"; await phone.rest(700);
         try { await phone.type(sought.word); } finally { phone.into = null; }
-        await phone.press("remote-text-send"); phone.board(false); await tv.find(`found-game-${sought.at}`); await tv.rest(900);
+        await phone.press("ask-text-send"); phone.board(false); await tv.find(`found-game-${sought.at}`); await tv.rest(900);
       },
       // The TV by itself: what it found, for its numbers.
       async game() {
@@ -565,7 +565,7 @@ async function play(section) {
       const go = () => { for (const c of screens) scene_do(c.id, from); };
       if (section === hero && screens.every((c) => c.parentElement.classList.contains("drawn"))) await curtain(Object.values(who), go, who[first], ready);
       // Once each has drawn its page, and a moment after.
-      else { go(); if (ready) { for (const h of Object.values(who)) { for (let i = 0; i < 60 && !(await h.where(ready)); i++) await wait(50); } await pictures(); await wait(500); for (const c of screens) c.parentElement.classList.add("drawn"); await wait(900); } else await wait(2600); }
+      else { go(); if (ready) { for (const h of Object.values(who)) { for (let i = 0; i < 60 && !(await h.where(ready)); i++) await wait(50); } await pictures(); await wait(500); for (const c of screens) { const s = c.parentElement; s.classList.add("drawn"); setTimeout(() => s.classList.add("settled"), 1100); } await wait(900); } else await wait(2600); }
       try { for (;;) await tell(who); }
       // Something it was to press isn't there: from the start.
       catch (e) { if (!(e instanceof Lost)) throw e; console.debug(e.message); }

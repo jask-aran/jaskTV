@@ -9,6 +9,9 @@
 <link rel="icon" href="/site/icon.png">
 <link rel="preload" href="/site/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site/style.css">
+<link rel="preload" href="/site/devices/first-desktop.webp" as="image" fetchpriority="high" media="(min-width: 801px)">
+<link rel="preload" href="/site/devices/first-tv.webp" as="image" fetchpriority="high">
+<link rel="preload" href="/site/devices/first-phone.webp" as="image" fetchpriority="high">
 <link rel="modulepreload" href="/site/app/app.js">
 <script>/* The app is a big download: at once, but not for someone saving data. */ if (!navigator.connection?.saveData) document.head.append(Object.assign(document.createElement("link"), { rel: "preload", as: "fetch", crossOrigin: "", href: "/site/app/app_bg.wasm" }));</script>
 </head>
