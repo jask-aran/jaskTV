@@ -174,6 +174,25 @@ pub fn cached_view(key: &str) -> Option<String> {
     { let _ = key; None }
 }
 
+/// The bytes of a cached `/img/...` picture in the embedded core's data folder, or None when
+/// the URL is not one, the file is not there, or a manual server answers. Same path rules as
+/// core's `images::load`; a missing file falls through to the HTTP request.
+#[cfg(all(not(target_arch = "wasm32"), any(engine, test)))]
+fn embedded_image_in(root: &std::path::Path, target: &str) -> Option<Vec<u8>> {
+    let path = target.split('#').next()?.split("/img/").nth(1)?;
+    if path.is_empty() || path.len() >= 200 || path.contains("..") { return None; }
+    if !path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')) { return None; }
+    std::fs::read(root.join("cache").join("images").join(path.replace('/', "_"))).ok()
+}
+
+/// Reads a cached image straight from the embedded core's folder so artwork needs no loopback
+/// request; core's access record and fetch-on-miss are bypassed, and a hit is only faster.
+#[cfg(all(engine, not(target_arch = "wasm32")))]
+fn embedded_image(target: &str) -> Option<Vec<u8>> {
+    if !embedded() || MANUAL.lock().unwrap().is_some() { return None; }
+    embedded_image_in(EMBEDDED_DIR.get()?, target)
+}
+
 /// The account server's page by its short name, for typing: where a TV's code goes, and where an account is made.
 /// The app's own address. The account server says the name it was asked by, which can be an older one.
 pub const SITE: &str = "zedtv.jask-aran.com";
@@ -1222,6 +1241,8 @@ fn fetch_image_bytes(state: &RequestState, target: &str, priority: ImagePriority
     let attempts = if priority.foreground() { 2 } else { 1 };
     for attempt in 0..attempts {
         if state.generation() != pool::generation() { return None; }
+        #[cfg(engine)]
+        if let Some(bytes) = embedded_image(target).filter(|b| plausible_image(b)) { return Some(bytes); }
         match pool::agent().get(target.split('#').next().unwrap_or(target)).call().map_err(|e| e.to_string())
             .and_then(|mut r| r.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| e.to_string())) {
             Ok(bytes) if plausible_image(&bytes) => return Some(bytes),
@@ -2009,6 +2030,27 @@ mod tests {
         assert!(plausible_image(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A])); // PNG magic
         assert!(plausible_image(b"RIFF....WEBPVP8 "));
         assert!(plausible_image(b"GIF89a...."));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn embedded_image_reads_the_cached_file_and_rejects_odd_paths() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("jasktv-net-img-{}-{nanos}", std::process::id()));
+        let dir = root.join("cache").join("images");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        std::fs::write(dir.join("t_p_w500_poster.jpg"), bytes).unwrap();
+        // The core returns "/s/token/img/t/p/w500/poster.jpg" under its base; the cache file is
+        // read directly, with no HTTP request (zero requests: this function has no network path).
+        let target = "http://127.0.0.1:7000/s/token/img/t/p/w500/poster.jpg#frag";
+        assert_eq!(embedded_image_in(&root, target).unwrap(), bytes);
+        assert!(embedded_image_in(&root, "http://127.0.0.1:7000/s/token/img/../secret").is_none());
+        assert!(embedded_image_in(&root, "http://127.0.0.1:7000/s/token/img/t/p/a b.jpg").is_none());
+        assert!(embedded_image_in(&root, "http://127.0.0.1:7000/s/token/img/").is_none());
+        assert!(embedded_image_in(&root, "http://127.0.0.1:7000/s/token/api/library").is_none());
+        assert!(embedded_image_in(&root, "http://127.0.0.1:7000/s/token/img/t/p/w500/missing.jpg").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
