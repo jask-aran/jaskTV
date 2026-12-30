@@ -1,20 +1,29 @@
 //! IntroDB's intro times, as a fallback only where this device has no intro marker of its own: probe chapters, a
-//! fingerprint ("fp") or a classifier ("model"). A lookup never writes into "sk", never asks for your own files, and
-//! returns None on any doubt, failure or slow service so playback carries on as it did. Answers are kept for a week.
+//! fingerprint ("fp") or a classifier ("model", complete or provisional). A lookup never writes into "sk", never asks
+//! for your own files, and returns None on any doubt, failure or slow service so playback carries on as it did.
+//! Answers are kept for a week; failures are held in memory only, so a restart or a later play tries again.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.introdb.app";
 /// How long a cached answer is trusted.
 const KEEP: i64 = 7 * 86_400_000;
 /// A segments answer is a few hundred bytes; nothing larger is read into memory.
 const MOST: usize = 64 * 1024;
-/// The whole call, DNS included, so a slow service can't stall the player's skip poll.
-const WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 1500 });
+/// The whole lookup's deadline: the caller waits at most this for the worker (DNS included).
+const WAIT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 1500 });
 const CONNECT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 500 });
+/// How long a failed lookup is remembered in memory, so a playing title isn't asked again on every poll.
+const HOLD: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(180) };
+/// 404 means IntroDB has nothing for this title; held longer than a passing failure, still only in memory.
+const MISSING: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(6 * 3600) };
+/// The longest Retry-After we'll honour, in seconds (a day).
+const RETRY_MOST: u64 = 86_400;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -22,15 +31,64 @@ struct Cached {
     intro: Option<[f64; 2]>,
 }
 
+/// One request at a time per answer: two first looks and a later poll share whatever the thread finds.
+struct Running {
+    started: Instant,
+    done: Mutex<Option<Option<[f64; 2]>>>,
+    ready: Condvar,
+}
+
+struct Finish {
+    path: PathBuf,
+    flight: Arc<Running>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        {
+            let mut done = self.flight.done.lock().unwrap_or_else(|e| e.into_inner());
+            if done.is_none() { *done = Some(None); }
+        }
+        self.flight.ready.notify_all();
+        let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.path).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
+            map.remove(&self.path);
+        }
+    }
+}
+
 fn agent() -> &'static ureq::Agent {
     static HTTP: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     HTTP.get_or_init(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(CONNECT).timeout(WAIT).user_agent("jaskTV").build())
 }
 
-/// One request at a time per answer: two first looks at the same episode share it.
-fn flights() -> &'static crate::flight::Flights<Option<[f64; 2]>> {
-    static FLIGHTS: std::sync::OnceLock<crate::flight::Flights<Option<[f64; 2]>>> = std::sync::OnceLock::new();
-    FLIGHTS.get_or_init(|| crate::flight::Flights::new())
+fn running() -> &'static Mutex<HashMap<PathBuf, Arc<Running>>> {
+    static RUNNING: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Running>>>> = std::sync::OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// When a failed lookup for a cache path may be tried again. In memory only; a restart asks again.
+fn holds() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static HOLDS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Instant>>> = std::sync::OnceLock::new();
+    HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn held(path: &Path) -> bool {
+    let now = Instant::now();
+    let mut map = holds().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(path) {
+        Some(until) if now < *until => true,
+        Some(_) => { map.remove(path); false }
+        None => false,
+    }
+}
+
+fn hold(path: &Path, wait: Duration) {
+    let now = Instant::now();
+    let until = now.checked_add(wait).unwrap_or(now);
+    let mut map = holds().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 { map.retain(|_, until| *until > now); }
+    map.insert(path.to_path_buf(), until);
 }
 
 /// IntroDB's `/segments` `intro` in milliseconds, returned as seconds for players. None for a missing, backwards or
@@ -70,25 +128,66 @@ fn read_cache(path: &Path, now: i64) -> Option<Option<[f64; 2]>> {
     }
 }
 
-/// GET `/segments`, anonymous. `Some(None)` is the documented "no intro"; `None` is a failure or a nonsense answer,
-/// neither of which is kept.
-fn fetch(base: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>) -> Option<Option<[f64; 2]>> {
+enum Fetched {
+    /// A valid documented answer: a range, or None for a documented "no intro".
+    Answer(Option<[f64; 2]>),
+    /// 404: nothing for this title.
+    Missing,
+    /// 429: Retry-After, or our short hold when it gave none.
+    Later(Duration),
+    /// Any other failure or nonsense answer.
+    Failed,
+}
+
+fn retry_after(header: Option<&str>) -> Duration {
+    header
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(HOLD, |secs| Duration::from_secs(secs.clamp(1, RETRY_MOST)))
+}
+
+/// GET `/segments`, anonymous. Failures come back as `Fetched` so the caller can hold them in memory only.
+fn fetch(http: &ureq::Agent, base: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>) -> Fetched {
     let base = base.trim_end_matches('/');
     let id = crate::search::enc(imdb);
     let url = if show {
-        let (s, e) = (season?, episode?);
+        let (Some(s), Some(e)) = (season, episode) else { return Fetched::Failed };
         format!("{base}/segments?imdb_id={id}&season={s}&episode={e}")
     } else {
         format!("{base}/segments?imdb_id={id}&is_movie=true")
     };
-    let reply = agent().get(&url).call().ok()?;
-    if reply.status() != 200 { return None; }
+    let reply = match http.get(&url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Fetched::Missing,
+        Err(ureq::Error::Status(429, r)) => return Fetched::Later(retry_after(r.header("Retry-After"))),
+        Err(_) => return Fetched::Failed,
+    };
+    if reply.status() != 200 { return Fetched::Failed; }
     let mut body = Vec::new();
-    reply.into_reader().take(MOST as u64 + 1).read_to_end(&mut body).ok()?;
-    if body.len() > MOST { return None; }
-    let v: Value = serde_json::from_slice(&body).ok()?;
-    if v.get("intro")?.is_null() { return Some(None); }
-    parse_segments(&v).map(Some)
+    if reply.into_reader().take(MOST as u64 + 1).read_to_end(&mut body).is_err() || body.len() > MOST { return Fetched::Failed; }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else { return Fetched::Failed };
+    let Some(intro) = v.get("intro") else { return Fetched::Failed };
+    if intro.is_null() { return Fetched::Answer(None); }
+    match parse_segments(&v) {
+        Some(range) => Fetched::Answer(Some(range)),
+        None => Fetched::Failed,
+    }
+}
+
+fn run_lookup(http: ureq::Agent, path: PathBuf, imdb: String, base: String, show: bool, season: Option<i64>, episode: Option<i64>) -> Option<[f64; 2]> {
+    if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
+    match fetch(&http, &base, &imdb, show, season, episode) {
+        Fetched::Answer(answer) => {
+            if let Ok(text) = serde_json::to_string(&Cached { at: now_ms(), intro: answer }) {
+                if let Err(e) = crate::link::write_kept(&path, &text) {
+                    eprintln!("introdb: can't keep an answer in {}: {e}", path.display());
+                }
+            }
+            answer
+        }
+        Fetched::Missing => { hold(&path, MISSING); None }
+        Fetched::Later(wait) => { hold(&path, wait); None }
+        Fetched::Failed => { hold(&path, HOLD); None }
+    }
 }
 
 impl Api {
@@ -99,6 +198,10 @@ impl Api {
     }
 
     fn lookup_with(&self, key: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>, shared: Option<&Value>, base: &str) -> Option<[f64; 2]> {
+        self.lookup_using(key, imdb, show, season, episode, shared, base, ureq::Agent::clone(agent()))
+    }
+
+    fn lookup_using(&self, key: &str, imdb: &str, show: bool, season: Option<i64>, episode: Option<i64>, shared: Option<&Value>, base: &str, http: ureq::Agent) -> Option<[f64; 2]> {
         if key.starts_with("own:") || !valid_imdb(imdb) { return None; }
         let (season, episode) = if show {
             match (season, episode) {
@@ -111,16 +214,53 @@ impl Api {
         if self.has_intro_marker(key, shared) { return None; }
         let path = self.cache_path(imdb, season, episode);
         if let Some(intro) = read_cache(&path, now_ms()) { return intro; }
-        let (imdb, base) = (imdb.to_string(), base.to_string());
-        flights().get(path.clone(), || {
-            if let Some(intro) = read_cache(&path, now_ms()) { return Some(intro); }
-            let answer = fetch(&base, &imdb, show, show.then_some(season), show.then_some(episode))?;
-            let text = serde_json::to_string(&Cached { at: now_ms(), intro: answer }).ok()?;
-            if let Err(e) = crate::link::write_kept(&path, &text) {
-                eprintln!("introdb: can't keep an answer in {}: {e}", path.display());
+        if held(&path) { return None; }
+        let (flight, leader) = {
+            let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = map.get(&path) {
+                (f.clone(), false)
+            } else {
+                let f = Arc::new(Running { started: Instant::now(), done: Mutex::new(None), ready: Condvar::new() });
+                map.insert(path.clone(), f.clone());
+                (f, true)
             }
-            Some(answer)
-        }).flatten()
+        };
+        if leader {
+            let (worker_path, worker_flight, worker_imdb, worker_base) = (path.clone(), flight.clone(), imdb.to_string(), base.to_string());
+            let spawned = std::thread::Builder::new().name("jasktv-introdb".into()).spawn(move || {
+                let finish = Finish { path: worker_path, flight: worker_flight };
+                let result = run_lookup(http, finish.path.clone(), worker_imdb, worker_base, show, show.then_some(season), show.then_some(episode));
+                *finish.flight.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                drop(finish);
+            });
+            if spawned.is_err() {
+                hold(&path, HOLD);
+                *flight.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                flight.ready.notify_all();
+                let mut map = running().lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&path).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+                    map.remove(&path);
+                }
+                return None;
+            }
+        }
+        let left = WAIT.checked_sub(flight.started.elapsed()).unwrap_or_default();
+        if left.is_zero() {
+            let done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+            return done.as_ref().and_then(|r| *r);
+        }
+        let deadline = Instant::now().checked_add(left).unwrap_or_else(Instant::now);
+        let mut done = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = *done { return result; }
+            let Some(remain) = deadline.checked_duration_since(Instant::now()) else { return None };
+            if remain.is_zero() { return None; }
+            let (guard, timeout) = flight.ready.wait_timeout(done, remain).unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timeout.timed_out() {
+                return done.as_ref().and_then(|r| *r);
+            }
+        }
     }
 
     fn cache_path(&self, imdb: &str, season: i64, episode: i64) -> PathBuf {
@@ -132,6 +272,7 @@ impl Api {
         let local = self.skips.lock().unwrap().get(key).and_then(|v| serde_json::from_str::<Value>(v.get()).ok());
         if local.as_ref().is_some_and(marked) { return true; }
         if self.probes.lock().unwrap().get(key).is_some_and(marked) { return true; }
+        if self.model_partial.lock().unwrap().contains_key(&(key.to_string(), true)) { return true; }
         self.files.of(key).is_some_and(|v| marked(&v))
     }
 }
@@ -140,40 +281,45 @@ impl Api {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct Asked {
-        answers: VecDeque<(u16, String)>,
+        answers: VecDeque<(u16, String, Vec<(String, String)>)>,
         urls: Vec<String>,
         methods: Vec<String>,
         headers: Vec<Vec<(String, String)>>,
     }
 
-    fn pretend_owned(answers: Vec<(u16, String)>, delay: Duration) -> (String, Arc<Mutex<Asked>>) {
+    fn pretend_owned(answers: Vec<(u16, String, Vec<(String, String)>)>, delay: Duration) -> (String, Arc<Mutex<Asked>>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
         let state = Arc::new(Mutex::new(Asked { answers: answers.into(), ..Default::default() }));
         let at = state.clone();
         std::thread::spawn(move || {
             for r in server.incoming_requests() {
-                let (code, body) = {
+                let (code, body, headers) = {
                     let mut s = at.lock().unwrap();
                     s.methods.push(r.method().as_str().to_string());
                     s.urls.push(r.url().to_string());
                     s.headers.push(r.headers().iter().map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string())).collect());
-                    s.answers.pop_front().unwrap_or_else(|| (500, "{}".into()))
+                    s.answers.pop_front().unwrap_or_else(|| (500, "{}".to_string(), Vec::new()))
                 };
                 if !delay.is_zero() { std::thread::sleep(delay); }
-                let _ = r.respond(tiny_http::Response::from_string(body).with_status_code(code));
+                let mut reply = tiny_http::Response::from_string(body).with_status_code(code);
+                for (name, value) in headers {
+                    reply = reply.with_header(tiny_http::Header::from_bytes(name.into_bytes(), value.into_bytes()).unwrap());
+                }
+                let _ = r.respond(reply);
             }
         });
         (base, state)
     }
 
     fn pretend(answers: &[(u16, &'static str)], delay: Duration) -> (String, Arc<Mutex<Asked>>) {
-        pretend_owned(answers.iter().map(|&(code, body)| (code, body.to_string())).collect(), delay)
+        pretend_owned(answers.iter().map(|&(code, body)| (code, body.to_string(), Vec::new())).collect(), delay)
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -269,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn not_found_null_and_server_errors_are_read_and_failures_are_not_kept() {
+    fn not_found_null_and_server_errors_are_read_and_failures_are_held_in_memory_only() {
         let (api, dir) = looker("answers");
         let (base, asked) = pretend(&[
             (404, r#"{"error":"Intro not found"}"#),
@@ -278,15 +424,52 @@ mod tests {
             (500, r#"{"error":"boom"}"#),
             (200, r#"{"intro":null,"recap":null,"outro":null,"post_credits":null}"#),
         ], Duration::ZERO);
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
-        assert_eq!(count(&asked), 2, "a 404 is not kept");
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
-        assert_eq!(count(&asked), 4, "a 500 is tried again");
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
-        assert_eq!(api.lookup_with("movie|p|1", "tt1234567", false, None, None, None, &base), None);
+        // 404: held in memory, then tried again after the longer missing hold; never on disk.
+        assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
+        assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 1, "a 404 is held, not asked again at once");
+        assert!(!api.cache_path("tt1111111", 0, 0).exists(), "a failure is not kept on disk");
+        std::thread::sleep(MISSING + Duration::from_millis(80));
+        assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 2, "after the 404 hold it is tried again");
+        assert_eq!(api.lookup_with("movie|p|1", "tt1111111", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 2, "and held again after the second 404");
+        // 500: held for the shorter failure time, then tried again; never on disk.
+        assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
+        assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 3, "a 500 is held, not asked again at once");
+        assert!(!api.cache_path("tt2222222", 0, 0).exists(), "a failure is not kept on disk");
+        std::thread::sleep(HOLD + Duration::from_millis(80));
+        assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 4, "after the failure hold it is tried again");
+        assert_eq!(api.lookup_with("movie|p|2", "tt2222222", false, None, None, None, &base), None);
+        assert_eq!(count(&asked), 4, "and held again after the second 500");
+        // A documented null intro is a real answer and is kept on disk.
+        assert_eq!(api.lookup_with("movie|p|3", "tt3333333", false, None, None, None, &base), None);
+        assert_eq!(api.lookup_with("movie|p|3", "tt3333333", false, None, None, None, &base), None);
         assert_eq!(count(&asked), 5, "a documented null intro is a real answer and is kept");
+        drop(api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rate_limit_waits_as_long_as_it_was_told_and_does_not_write_a_cache_file() {
+        let (api, dir) = looker("rate");
+        let (base, asked) = pretend_owned(
+            vec![
+                (429, r#"{"error":"slow down"}"#.to_string(), vec![("Retry-After".to_string(), "1".to_string())]),
+                (200, payload().to_string(), Vec::new()),
+            ],
+            Duration::ZERO,
+        );
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
+        assert_eq!(count(&asked), 1);
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
+        assert_eq!(count(&asked), 1, "Retry-After is honoured");
+        assert!(!api.cache_path("tt1234567", 1, 2).exists(), "a rate limit is not kept on disk");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
+        assert_eq!(count(&asked), 2, "after Retry-After it asks again");
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -297,16 +480,21 @@ mod tests {
         let huge = format!("{{\"intro\":{{\"start_ms\":1000,\"end_ms\":2000}},\"pad\":\"{}\"}}", "x".repeat(MOST));
         let (base, asked) = pretend_owned(
             vec![
-                (200, r#"{"intro":{"start_ms":"soon","end_ms":3000}}"#.to_string()),
-                (200, huge),
-                (200, payload().to_string()),
+                (200, r#"{"intro":{"start_ms":"soon","end_ms":3000}}"#.to_string(), Vec::new()),
+                (200, huge, Vec::new()),
+                (200, payload().to_string(), Vec::new()),
             ],
             Duration::ZERO,
         );
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
-        assert_eq!(count(&asked), 1, "a nonsense answer is not kept");
+        assert_eq!(count(&asked), 1, "a nonsense answer is not kept as good");
+        assert!(!api.cache_path("tt1234567", 1, 2).exists());
+        // The failure hold is only for a short time; after it, the next answer is read.
+        std::thread::sleep(HOLD + Duration::from_millis(80));
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), None);
-        assert_eq!(count(&asked), 2, "an oversized answer is not kept");
+        assert_eq!(count(&asked), 2, "an oversized answer is not kept as good");
+        assert!(!api.cache_path("tt1234567", 1, 2).exists());
+        std::thread::sleep(HOLD + Duration::from_millis(80));
         assert_eq!(api.lookup_with("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
         assert_eq!(count(&asked), 3);
         drop(api);
@@ -357,12 +545,16 @@ mod tests {
         assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), None, &base), None, "a probe chapter wins");
         assert_eq!(api.probes.lock().unwrap().get(key).unwrap()["intro"], json!([12.0, 22.0]));
         api.probes.lock().unwrap().remove(key);
+        api.model_partial.lock().unwrap().insert((key.to_string(), true), [10.0, 40.0]);
+        assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), None, &base), None, "a provisional model intro wins");
+        assert_eq!(api.model_partial.lock().unwrap().get(&(key.to_string(), true)).copied(), Some([10.0, 40.0]));
+        api.model_partial.lock().unwrap().remove(&(key.to_string(), true));
         let shared = json!({"intro": [13.0, 23.0], "introSrc": "fp"});
         assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), Some(&shared), &base), None, "a shared marker wins");
         assert_eq!(count(&asked), 0);
         assert_eq!(api.lookup_with(key, "tt1234567", true, Some(1), Some(2), None, &base), Some([1.5, 3.0]));
         assert_eq!(count(&asked), 1);
-        assert!(api.skips.lock().unwrap().is_empty() && api.probes.lock().unwrap().is_empty(), "IntroDB is not written back as our marker");
+        assert!(api.skips.lock().unwrap().is_empty() && api.probes.lock().unwrap().is_empty() && api.model_partial.lock().unwrap().is_empty(), "IntroDB is not written back as our marker");
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -385,6 +577,37 @@ mod tests {
         assert_eq!(api.probes.lock().unwrap().get("ep|p|7/1").unwrap()["intro"], Value::Null, "the probe is as it was");
         assert!(api.skips.lock().unwrap().is_empty());
         assert!(!api.cache_path("tt1234567", 1, 2).exists(), "a failure is not kept");
+        drop(api);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hanging_resolver_is_bounded_by_the_lookup_not_the_agent() {
+        let (api, dir) = looker("resolver");
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let counting = resolved.clone();
+        let http = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(CONNECT)
+            .timeout(WAIT)
+            .resolver(move |_: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+                counting.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(vec![])
+            })
+            .build();
+        let began = Instant::now();
+        assert_eq!(api.lookup_using("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, "http://introdb.invalid", http.clone()), None);
+        assert!(began.elapsed() < Duration::from_secs(1), "the outer limit held: waited {}", began.elapsed().as_secs_f64());
+        for _ in 0..100 {
+            if resolved.load(Ordering::SeqCst) > 0 { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let again = Instant::now();
+        assert_eq!(api.lookup_using("ep|p|7/1", "tt1234567", true, Some(1), Some(2), None, "http://introdb.invalid", http), None);
+        assert!(again.elapsed() < Duration::from_millis(100), "a running lookup isn't started twice");
+        assert_eq!(resolved.load(Ordering::SeqCst), 1, "one request per answer while it runs");
+        assert!(!api.cache_path("tt1234567", 1, 2).exists());
         drop(api);
         let _ = std::fs::remove_dir_all(dir);
     }
