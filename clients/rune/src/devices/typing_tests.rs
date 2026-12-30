@@ -229,3 +229,24 @@ fn a_notification_opens_the_remote_and_a_phone_at_the_back_says_if_it_can_be_ask
     rt.update(|s, _| s.prefs.notify.typing = true);
     assert!(said(&mut rt.state).askable);
 }
+
+#[test]
+fn the_first_screen_has_the_popup_and_a_tvs_form_both_ways_to_type() {
+    let mut rt = runtime();
+    rt.update(|s, tx| { s.phone_form_at = 1e9; s.set_up(crate::ui::setup::Step::Playlist, tx); });
+    frames(&mut rt, 30);
+    if !on_tv() {
+        get(&mut rt, question("1", false));
+        assert_eq!(focused(&rt), "ask-text-input");
+        return;
+    }
+    // The code to scan stands beside the form, and the devices over the keys that a field opens.
+    rt.update(|s, _| s.phone_form = Some(json!({ "open": true, "qr": vec!["10".repeat(17); 33] })));
+    frames(&mut rt, 30);
+    assert!(rt.presented("setup-phone").is_some() && rt.presented("tv-kb-devices").is_none());
+    rt.update(|s, _| { s.open_tv_keyboard("pl-url"); s.devices.typing.typists = who_can(&phone_and_tablet()); });
+    frames(&mut rt, 30);
+    assert!(rt.presented("tv-kb-on-p1").is_some() && focused(&rt) == "kb-a");
+    get(&mut rt, json!({ "type": "text", "from": "p1", "field": "pl-url", "text": "http://a.example", "submit": true }));
+    assert!(!rt.state.tv_keys && rt.state.pl_url.text == "http://a.example" && rt.presented("setup-phone").is_some(), "back on the form");
+}
