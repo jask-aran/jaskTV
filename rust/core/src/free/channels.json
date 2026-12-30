@@ -82,5 +82,47 @@
     "words": "Si desea retrasmitir nuestra señal con la mejor calidad de audio y video puede copiar el siguiente Protocolo de Transmisión (HLS) https://5ca9af4645e15.streamlock.net:443/mayas/videomayas/playlist.m3u8",
     "evidence": "https://almg.org.gt/",
     "checked": "2026-12-30"
+  },
+  {
+    "id": "tv-camara-br",
+    "name": "TV Câmara",
+    "url": "https://stream3.camara.gov.br/tv1/manifest.m3u8",
+    "country": "BR",
+    "language": "pt",
+    "logo": "",
+    "group": "Parliaments and governments",
+    "about": "Brazil's Chamber of Deputies: sittings, committees, news and documentaries. © TV Câmara, Câmara dos Deputados, CC BY for sittings, CC BY-NC-ND for other programmes.",
+    "owner": "TV Câmara, Câmara dos Deputados",
+    "words": "Você pode reproduzir gratuitamente nosso vídeos, sem necessidade de autorização prévia, com as seguintes condições: Vídeos das transmissões das atividades legislativas seguem a licença Creative Commons BY 4.0. [...] Outros conteúdos da TV Câmara estão sujeitos à licença Creative Commons CC BY-NC-ND",
+    "evidence": "https://www2.camara.leg.br/a-camara/documentos-e-pesquisa/arquivo/acervo-por-tipo/videos",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "biobio-tv",
+    "name": "BioBioTV",
+    "url": "https://redirector.rudo.video/hls-video/339f69c6122f6d8f4574732c235f09b7683e31a5/bbtv/bbtv.smil/playlist.m3u8",
+    "country": "CL",
+    "language": "es",
+    "logo": "https://www.biobiochile.cl/biobiotv/assets/img/logo-bbtv.png",
+    "group": "News",
+    "about": "Chilean news and interviews, around the clock. © BioBioChile, CC BY-NC.",
+    "owner": "BioBioChile",
+    "words": "Contenidos bajo licencia Creative Commons (CC-BY-NC) salvo donde indique lo contrario.",
+    "evidence": "https://www.biobiochile.cl/biobiotv/",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "canal9-biobio",
+    "name": "Canal 9 Bío Bío Televisión",
+    "url": "https://unlimited6-cl.dps.live/c9/c9.smil/playlist.m3u8",
+    "country": "CL",
+    "language": "es",
+    "logo": "",
+    "group": "News",
+    "about": "Regional television from Concepción, Chile. © Canal 9 Bío Bío, CC BY-NC.",
+    "owner": "Canal 9 Bío Bío",
+    "words": "Contenidos bajo Creative Commons (CC-BY-NC) salvo donde indique lo contrario",
+    "evidence": "https://www.canal9.cl/",
+    "checked": "2026-12-30"
   }
 ]
