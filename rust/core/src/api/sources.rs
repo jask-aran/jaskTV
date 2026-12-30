@@ -35,6 +35,42 @@ use crate::search::Named;
 use jasktv_engine::release::Release;
 use std::collections::BTreeMap;
 
+/// A cached per-key fact (`probes`, `sizes`) a Sources page reads under one lock. `Clone` is counted in tests: copying
+/// the whole map would touch every file ever probed or measured for a page about one title.
+pub(super) struct KeptMap<T>(HashMap<String, T>);
+
+impl<T> Default for KeptMap<T> {
+    fn default() -> Self { Self(HashMap::new()) }
+}
+
+impl<T> std::ops::Deref for KeptMap<T> {
+    type Target = HashMap<String, T>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl<T> std::ops::DerefMut for KeptMap<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
+impl<T> KeptMap<T> {
+    pub(super) fn map(&self) -> &HashMap<String, T> { &self.0 }
+}
+
+impl<T: Clone> Clone for KeptMap<T> {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        KEPT_CLONES.with(|c| c.set(c.get() + self.0.len()));
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+thread_local! { static KEPT_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn count_kept_clones(reset: bool) -> usize {
+    KEPT_CLONES.with(|c| if reset { c.replace(0) } else { c.get() })
+}
+
 /// A title's details without asking TMDB when it came from an add-on or an import: its stored metadata first.
 fn about_title(core: &Core, titles: &ExtTitles, show: bool, tmdb: i64) -> Option<Value> {
     titles.details(show, tmdb).or_else(|| details(core, show, tmdb))
@@ -231,7 +267,6 @@ impl Api {
         let positions = self.positions(core);
         self.recall(ix, show, tmdb);
         let policy = policy.of(ix, show, tmdb);
-        let probes = self.probes.lock().unwrap().clone();
         let mut out: Vec<Value> = Vec::new();
         let row = |key: &str,
                    origin: &str,
@@ -239,8 +274,9 @@ impl Api {
                    version: String,
                    res: u8,
                    size: Option<u64>| {
+            let probe = self.probes.lock().unwrap().get(key).cloned();
             json!({ "key": key, "origin": origin, "from": from, "version": version, "res": res, "size": size,
-                "position": positions.get(key), "probe": probes.get(key), "instant": null,
+                "position": positions.get(key), "probe": probe, "instant": null,
                 "stream": true, "device": true, "server": origin != "server", "home": origin != "playlist" })
         };
         let matches = |s: Option<i64>, e: Option<i64>| {
@@ -291,13 +327,16 @@ impl Api {
         if !show {
             {
                 let mut cs = ix.films(tmdb);
-                cs.sort_by_key(|c| {
-                    let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
-                    (
-                        policy.rank(&c.name, c.quality as i64, probes.get(&key)),
-                        -c.added,
-                    )
-                });
+                {
+                    let probes = self.probes.lock().unwrap();
+                    cs.sort_by_key(|c| {
+                        let key = format!("movie|{}|{}", ix.logins[c.login].uid, c.stream);
+                        (
+                            policy.rank(&c.name, c.quality as i64, probes.get(&key)),
+                            -c.added,
+                        )
+                    });
+                }
                 for c in cs {
                     let l = &ix.logins[c.login];
                     let key = format!("movie|{}|{}", l.uid, c.stream);
@@ -375,19 +414,23 @@ impl Api {
 
         // The playlists' file sizes, with the torrents (a request to the provider each, together, kept).
         if torrents {
-            let missing: Vec<String> = out
-                .iter()
-                .filter(|r| r["origin"] == "playlist" && r["size"].is_null())
-                .filter_map(|r| r["key"].as_str().map(String::from))
-                .filter(|k| !self.sizes.lock().unwrap().contains_key(k))
-                .take(32)
-                .collect();
+            let missing: Vec<String> = {
+                let sizes = self.sizes.lock().unwrap();
+                out.iter()
+                    .filter(|r| r["origin"] == "playlist" && r["size"].is_null())
+                    .filter_map(|r| r["key"].as_str().map(String::from))
+                    .filter(|k| !sizes.contains_key(k))
+                    .take(32)
+                    .collect()
+            };
             self.measure(core, ix, missing);
         }
-        let sizes = self.sizes.lock().unwrap().clone();
-        for r in out.iter_mut().filter(|r| r["size"].is_null()) {
-            if let Some(n) = r["key"].as_str().and_then(|k| sizes.get(k)) {
-                r["size"] = json!(n);
+        {
+            let sizes = self.sizes.lock().unwrap();
+            for r in out.iter_mut().filter(|r| r["size"].is_null()) {
+                if let Some(n) = r["key"].as_str().and_then(|k| sizes.get(k)) {
+                    r["size"] = json!(n);
+                }
             }
         }
 
@@ -674,8 +717,6 @@ impl Api {
         let positions = self.positions(core);
         self.recall(ix, true, tmdb);
         let policy = SourcePolicy::default().of(ix, true, tmdb);
-        let probes = self.probes.lock().unwrap().clone();
-        let sizes = self.sizes.lock().unwrap().clone();
         // Specials (season 0) last, then season, then episode: BTreeMap key order is the output order.
         let mut eps: BTreeMap<(bool, i64, i64), Ep> = BTreeMap::new();
         let take = |slot: &mut Option<String>, v: Option<String>| {
@@ -748,10 +789,11 @@ impl Api {
                     let key = format!("own:{}", f.id);
                     prefer_position(&mut ep.position, positions.get(&key));
                     let origin = if jellyfin { "jellyfin" } else { "server" };
+                    let probe = self.probes.lock().unwrap().get(&key).cloned();
                     ep.cands.push(Cand { key: key.clone(), origin, from: if jellyfin { "Jellyfin".into() } else { "Your server".into() },
                         version, resolution: res, size: f.size, estimated: false,
                         episode_title: f.ep_title.clone().filter(|t| !t.is_empty()),
-                        row: json!({ "key": key, "origin": origin, "quality": 0, "probe": probes.get(&key), "file": name, "added": f.added, "position": positions.get(&key) }),
+                        row: json!({ "key": key, "origin": origin, "quality": 0, "probe": probe, "file": name, "added": f.added, "position": positions.get(&key) }),
                         position: positions.get(&key).cloned() });
                 }
             }
@@ -781,43 +823,47 @@ impl Api {
                 -c.added,
             )
         });
-        for (c, name, episodes) in &copies {
-            let mut seen: BTreeSet<(i64, i64)> = BTreeSet::new();
-            let mut resolution = source_policy::resolution(name, c.quality as i64, None);
-            for e in episodes {
-                let res = source_policy::resolution(name, c.quality as i64, e.get("probe"));
-                resolution = resolution.max(res);
-                let (Some(s), Some(n)) = (e["season"].as_i64(), e["episode"].as_i64()) else {
-                    continue;
-                };
-                seen.insert((s, n));
-                let ep = eps.entry((s == 0, s, n)).or_default();
-                ep.playlist += 1;
-                ep.best = ep.best.max(res);
-                take(&mut ep.name, e["name"].as_str().map(str::to_string));
-                take(&mut ep.still, e["still"].as_str().map(str::to_string));
-                take(&mut ep.overview, e["overview"].as_str().map(str::to_string));
-                if let Some(key) = e["mediaKey"].as_str().filter(|k| !k.is_empty()) {
-                    prefer_position(&mut ep.position, positions.get(key));
-                    let probe = probes
-                        .get(key)
-                        .cloned()
-                        .filter(|p| !p.is_null())
-                        .or_else(|| e["probe"].is_object().then(|| e["probe"].clone()));
-                    let (size, estimated) = playlist_file_size(&sizes, key, e.get("probe"));
-                    let version = version_label(name, quality_label(c.quality)).0;
-                    ep.cands.push(Cand { key: key.to_string(), origin: "playlist", from: ix.logins[c.login].name.clone(),
-                        version: version.clone(), resolution: res, size, estimated,
-                        episode_title: e["name"].as_str().filter(|t| !t.is_empty()).map(str::to_string),
-                        row: json!({ "key": key, "origin": "playlist", "from": ix.logins[c.login].name, "version": version,
-                            "quality": c.quality, "probe": probe, "file": name, "added": e["added"].as_i64().unwrap_or(0), "position": positions.get(key) }),
-                        position: positions.get(key).cloned() });
+        {
+            let probes = self.probes.lock().unwrap();
+            let sizes = self.sizes.lock().unwrap();
+            for (c, name, episodes) in &copies {
+                let mut seen: BTreeSet<(i64, i64)> = BTreeSet::new();
+                let mut resolution = source_policy::resolution(name, c.quality as i64, None);
+                for e in episodes {
+                    let res = source_policy::resolution(name, c.quality as i64, e.get("probe"));
+                    resolution = resolution.max(res);
+                    let (Some(s), Some(n)) = (e["season"].as_i64(), e["episode"].as_i64()) else {
+                        continue;
+                    };
+                    seen.insert((s, n));
+                    let ep = eps.entry((s == 0, s, n)).or_default();
+                    ep.playlist += 1;
+                    ep.best = ep.best.max(res);
+                    take(&mut ep.name, e["name"].as_str().map(str::to_string));
+                    take(&mut ep.still, e["still"].as_str().map(str::to_string));
+                    take(&mut ep.overview, e["overview"].as_str().map(str::to_string));
+                    if let Some(key) = e["mediaKey"].as_str().filter(|k| !k.is_empty()) {
+                        prefer_position(&mut ep.position, positions.get(key));
+                        let probe = probes
+                            .get(key)
+                            .cloned()
+                            .filter(|p| !p.is_null())
+                            .or_else(|| e["probe"].is_object().then(|| e["probe"].clone()));
+                        let (size, estimated) = playlist_file_size(sizes.map(), key, e.get("probe"));
+                        let version = version_label(name, quality_label(c.quality)).0;
+                        ep.cands.push(Cand { key: key.to_string(), origin: "playlist", from: ix.logins[c.login].name.clone(),
+                            version: version.clone(), resolution: res, size, estimated,
+                            episode_title: e["name"].as_str().filter(|t| !t.is_empty()).map(str::to_string),
+                            row: json!({ "key": key, "origin": "playlist", "from": ix.logins[c.login].name, "version": version,
+                                "quality": c.quality, "probe": probe, "file": name, "added": e["added"].as_i64().unwrap_or(0), "position": positions.get(key) }),
+                            position: positions.get(key).cloned() });
+                    }
                 }
+                let mut seasons: Vec<i64> = seen.iter().map(|(s, _)| *s).collect();
+                seasons.dedup();
+                summaries.push(json!({ "id": format!("pl:{}:{}", ix.logins[c.login].uid, c.series), "origin": "playlist", "from": ix.logins[c.login].name, "version": version_label(name, quality_label(c.quality)).0,
+                    "quality": rank_quality(c.quality) as i32, "resolution": resolution, "episodes": seen.len(), "seasons": seasons }));
             }
-            let mut seasons: Vec<i64> = seen.iter().map(|(s, _)| *s).collect();
-            seasons.dedup();
-            summaries.push(json!({ "id": format!("pl:{}:{}", ix.logins[c.login].uid, c.series), "origin": "playlist", "from": ix.logins[c.login].name, "version": version_label(name, quality_label(c.quality)).0,
-                "quality": rank_quality(c.quality) as i32, "resolution": resolution, "episodes": seen.len(), "seasons": seasons }));
         }
 
         let mut seasons: Vec<Value> = Vec::new();
@@ -1001,40 +1047,41 @@ impl Api {
                 self.measure(core, ix, missing);
             }
         }
-        let cached = self.sizes.lock().unwrap().clone();
-
-        for (c, name, episodes) in &copies {
-            if episodes.is_empty() {
-                continue;
-            }
-            let mut seen: BTreeSet<i64> = BTreeSet::new();
-            let mut resolution = source_policy::resolution(name, c.quality as i64, None);
-            let mut rows: Vec<Value> = Vec::new();
-            for e in episodes {
-                let Some(n) = e["episode"].as_i64() else {
+        {
+            let cached = self.sizes.lock().unwrap();
+            for (c, name, episodes) in &copies {
+                if episodes.is_empty() {
                     continue;
-                };
-                let res = source_policy::resolution(name, c.quality as i64, e.get("probe"));
-                resolution = resolution.max(res);
-                seen.insert(n);
-                let ep = eps.entry(n).or_default();
-                take(&mut ep.name, e["name"].as_str().map(str::to_string));
-                take(&mut ep.still, e["still"].as_str().map(str::to_string));
-                take(&mut ep.overview, e["overview"].as_str().map(str::to_string));
-                let key = e["mediaKey"].as_str().unwrap_or("").to_string();
-                prefer_position(&mut ep.position, positions.get(&key));
-                let (size, estimated) = playlist_file_size(&cached, &key, e.get("probe"));
-                rows.push(json!({ "key": key, "episode": n, "name": e["name"].as_str().filter(|t| !t.is_empty()),
-                    "file": name, "resolution": res, "size": size, "estimated": estimated, "downloadable": true,
-                    "added": e["added"].as_i64().unwrap_or(0) }));
+                }
+                let mut seen: BTreeSet<i64> = BTreeSet::new();
+                let mut resolution = source_policy::resolution(name, c.quality as i64, None);
+                let mut rows: Vec<Value> = Vec::new();
+                for e in episodes {
+                    let Some(n) = e["episode"].as_i64() else {
+                        continue;
+                    };
+                    let res = source_policy::resolution(name, c.quality as i64, e.get("probe"));
+                    resolution = resolution.max(res);
+                    seen.insert(n);
+                    let ep = eps.entry(n).or_default();
+                    take(&mut ep.name, e["name"].as_str().map(str::to_string));
+                    take(&mut ep.still, e["still"].as_str().map(str::to_string));
+                    take(&mut ep.overview, e["overview"].as_str().map(str::to_string));
+                    let key = e["mediaKey"].as_str().unwrap_or("").to_string();
+                    prefer_position(&mut ep.position, positions.get(&key));
+                    let (size, estimated) = playlist_file_size(cached.map(), &key, e.get("probe"));
+                    rows.push(json!({ "key": key, "episode": n, "name": e["name"].as_str().filter(|t| !t.is_empty()),
+                        "file": name, "resolution": res, "size": size, "estimated": estimated, "downloadable": true,
+                        "added": e["added"].as_i64().unwrap_or(0) }));
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_by_key(|r| r["episode"].as_i64().unwrap_or(0));
+                summaries.push(json!({ "id": format!("pl:{}:{}", ix.logins[c.login].uid, c.series), "origin": "playlist",
+                    "from": ix.logins[c.login].name, "version": version_label(name, quality_label(c.quality)).0,
+                    "quality": rank_quality(c.quality) as i32, "resolution": resolution, "episodes": seen.len(), "files": rows }));
             }
-            if rows.is_empty() {
-                continue;
-            }
-            rows.sort_by_key(|r| r["episode"].as_i64().unwrap_or(0));
-            summaries.push(json!({ "id": format!("pl:{}:{}", ix.logins[c.login].uid, c.series), "origin": "playlist",
-                "from": ix.logins[c.login].name, "version": version_label(name, quality_label(c.quality)).0,
-                "quality": rank_quality(c.quality) as i32, "resolution": resolution, "episodes": seen.len(), "files": rows }));
         }
 
         let episodes: Vec<Value> = eps.into_iter()
@@ -1638,6 +1685,32 @@ mod tests {
             })
             .expect("the service plays it");
         assert_eq!(kept.lock().unwrap().as_str(), "Film.2020.mkv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sources_pages_read_their_cached_probes_and_sizes_without_copying_every_entry() {
+        let (core, dir) = core_at("kept-maps", config("", ""));
+        for i in 0..64u64 {
+            core.api.probes.lock().unwrap().insert(format!("other|{i}"), json!({ "width": 1920, "height": 1080 }));
+            core.api.sizes.lock().unwrap().insert(format!("other|{i}"), i);
+        }
+        let titles = ExtTitles::at(&dir);
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        let _ = count_kept_clones(true);
+        let out = core.api.sources_run(&core, &ix, false, 77, None, false, false, SourcePolicy::default(), &titles, |_, _| HashMap::new());
+        assert_eq!(out["sources"].as_array().map(Vec::len), Some(0), "{out}");
+        assert_eq!(count_kept_clones(false), 0, "sources copied every cached probe or size");
+
+        let _ = count_kept_clones(true);
+        let show = core.api.show_sources(&core, &ix, 77);
+        assert_eq!(show["seasons"].as_array().map(Vec::len), Some(0), "{show}");
+        assert_eq!(count_kept_clones(false), 0, "show sources copied every cached probe or size");
+
+        let _ = count_kept_clones(true);
+        let season = core.api.show_season_sources(&core, &ix, 77, 1, None, false);
+        assert_eq!(season["episodes"].as_array().map(Vec::len), Some(0), "{season}");
+        assert_eq!(count_kept_clones(false), 0, "season sources copied every cached size");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

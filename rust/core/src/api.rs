@@ -137,7 +137,7 @@ pub struct Api {
     series: Mutex<HashMap<String, (Instant, Arc<Vec<series::Episode>>)>>,
     series_refreshes: Arc<Mutex<HashMap<String, Instant>>>,
     /// What ffprobe said about a media key's file: {duration, video, audio, width, height}.
-    probes: Mutex<HashMap<String, Value>>,
+    probes: Mutex<sources::KeptMap<Value>>,
     /// The same for the playlists' files, on disk.
     files: files::Files,
     /// Where a provider URL redirects to, for a few minutes: each request ffmpeg makes to the provider's own URL is
@@ -153,7 +153,7 @@ pub struct Api {
     /// Torrents that didn't open lately, by hash.
     failed_torrents: Mutex<HashMap<String, Instant>>,
     /// Provider files' sizes in bytes, by media key (asked once: a one-byte range request).
-    sizes: Mutex<HashMap<String, u64>>,
+    sizes: Mutex<sources::KeptMap<u64>>,
     /// The derived owned catalogue (see owned_snapshot), keyed by the source revisions it was built
     /// from: rebuilt only when local media, Jellyfin, remote media or probe dimensions change.
     owned_cache: Mutex<Option<(OwnedRevs, Arc<Vec<Owned>>)>>,
@@ -946,13 +946,13 @@ impl Api {
             idle_dead: Mutex::new(HashMap::new()),
             series: Mutex::new(HashMap::new()),
             series_refreshes: Arc::new(Mutex::new(HashMap::new())),
-            probes: Mutex::new(HashMap::new()),
+            probes: Mutex::new(sources::KeptMap::default()),
             files: files_kept,
             redirects: Mutex::new(HashMap::new()),
             straight: Mutex::new(HashSet::new()),
             torrents: Mutex::new(HashMap::new()),
             failed_torrents: Mutex::new(HashMap::new()),
-            sizes: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(sources::KeptMap::default()),
             owned_cache: Mutex::new(None),
             owned_build: Mutex::new(()),
             probes_rev: AtomicU64::new(0),
@@ -5705,13 +5705,14 @@ fn owned_snapshot(core: &Core) -> Arc<Vec<Owned>> {
         return snapshot;
     }
     let files = media_files(core);
-    let probes = core.api.probes.lock().unwrap().clone();
-    let snapshot = Arc::new(build_owned(&files, &probes));
+    let probes = core.api.probes.lock().unwrap();
+    let snapshot = Arc::new(build_owned(&files, probes.map()));
     if core.api.owned_debug {
         eprintln!("owned: rebuilt {} files into {} titles in {:.1}ms (fingerprint {:#x}, calls {}, hits {})", files.len(), snapshot.len(),
-            started.elapsed().as_secs_f32() * 1000.0, owned_fingerprint(&files, &probes),
+            started.elapsed().as_secs_f32() * 1000.0, owned_fingerprint(&files, probes.map()),
             core.api.owned_calls.load(Ordering::Relaxed), core.api.owned_hits.load(Ordering::Relaxed));
     }
+    drop(probes);
     *core.api.owned_cache.lock().unwrap() = Some((revs, snapshot.clone()));
     snapshot
 }
