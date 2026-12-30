@@ -440,24 +440,24 @@ fn pass(core: &Core, ix: &Index, gen: u64) -> bool {
         }
     }
     plan.watching(&watching);
-    for i in 0..homes
-        .iter()
-        .map(|h| rows(&h["shelves"]).len())
-        .max()
-        .unwrap_or(0)
-    {
+    // The profile's own rows come last here, wherever the page has them, and their pages aren't fetched ahead: for a show
+    // that asks its playlist's provider.
+    let shelves: Vec<Vec<&Value>> = homes.iter().map(|h| {
+        let (own, others): (Vec<&Value>, Vec<&Value>) = rows(&h["shelves"]).iter().partition(|s| personal::is(s));
+        others.into_iter().chain(own).collect()
+    }).collect();
+    for i in 0..shelves.iter().map(Vec::len).max().unwrap_or(0) {
         // Deep shelves are not warmed on embedded Android (module doc): the client
         // requests them foreground/ahead as they scroll into view.
         if embedded_android && i >= 2 {
             continue;
         }
-        for home in &homes {
-            let shelf = &home["shelves"][i];
+        for shelf in shelves.iter().filter_map(|s| s.get(i)) {
             for card in rows(&shelf["items"]) {
                 if shelf["style"] == "wide" {
                     plan.art(&card["backdrop"], "w780");
                 }
-                plan.card(card, i < 2);
+                plan.card(card, i < 2 && !personal::is(shelf));
             }
         }
     }

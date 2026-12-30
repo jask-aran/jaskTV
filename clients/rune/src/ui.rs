@@ -4238,7 +4238,7 @@ fn discovery_shelf_height(s: &State, d: &DiscoveryShelf) -> f32 {
 /// (this path only runs with rotation off, so its cards are non-rotating).
 fn discovery_shelf_view(s: &State, page_i: usize, d: &DiscoveryShelf) -> El {
     let mut heading = row().w_full().items_center().pl(page_start() + content_inset()).pr(right_pad()).pt(10.0).gap(8.0)
-        .child(section_title(&d.title).shrink());
+        .child(section_title(&d.title).truncate().shrink());
     if d.count > 0 { heading = heading.row_entry(discovery_shelf_keys(d), Some(d.carousel_key.clone()), Some(d.line.clone())); }
     let items = d.items.clone();
     let ahead = lookahead(&items, d.wide, d.ahead_n);
@@ -4604,7 +4604,7 @@ fn home_page(s: &State, i: usize, w: f32, h: f32) -> El {
         // See all only where it routes somewhere meaningful: the server-recent shelf -> Library
         // filtered to this home's type (the same owned catalogue, with Library's own filters).
         let mut shelf_head = row().w_full().items_center().pl(page_start() + content_inset()).pr(right_pad()).pt(10.0).gap(8.0)
-            .child(section_title(&shelf.title).shrink());
+            .child(section_title(&shelf.title).truncate().shrink());
         if shelf.id == "server-recent" {
             shelf_head = shelf_head.child(el().key(format!("seeall-{i}-{}", shelf.id)).h(if on_tv() { tv_metrics::VIEW_ALL_H } else if compact() { TOUCH } else { 28.0 }).px(10.0).radius(if on_tv() { 15.0 } else if compact() { TOUCH / 2.0 } else { 14.0 }).center().cursor(Cursor::Pointer)
                 .fill(white(0.08)).hover_fill(white(0.16)).tv()

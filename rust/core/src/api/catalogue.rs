@@ -113,6 +113,10 @@ fn write_names(db: &Connection, all: bool) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A title as the personal rows weigh it: small, for there is one for each.
+#[derive(Clone, Copy)]
+pub(super) struct Weighed { pub id: i64, pub year: i16, pub rating: f32, pub many: u8 }
+
 /// What a page of the catalogue is to have. Nothing set: all of it.
 #[derive(Default)]
 pub(super) struct Wanted<'a> {
@@ -518,7 +522,8 @@ impl Index {
 
     fn copies<T>(&self, show: bool, id: i64, row: impl Fn(usize, &rusqlite::Row) -> rusqlite::Result<T>) -> Vec<T> {
         let all = self.ask(|db| {
-            let mut st = db.prepare_cached("SELECT src, item, quality, added, COALESCE(ext, ''), name FROM copies WHERE show = ? AND id = ?")?;
+            // Said by name: SQLite's own guess is to read through every copy of every film, half a second and more.
+            let mut st = db.prepare_cached("SELECT src, item, quality, added, COALESCE(ext, ''), name FROM copies INDEXED BY copies_of WHERE show = ? AND id = ?")?;
             let mut rows = st.query(params![show, id])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -556,6 +561,43 @@ impl Index {
     pub fn leading(&self, shows: bool, only: &str, by: &str, n: usize) -> Vec<i64> {
         self.ask(|db| db.prepare_cached(&format!("SELECT id FROM titles WHERE show = ? AND has = 1 AND seen = 1 AND ({only}) ORDER BY {by} DESC, lower, id LIMIT ?"))?
             .query_map(params![shows, n as i64], |r| r.get(0))?.collect()).unwrap_or_default()
+    }
+
+    /// Hands over every title with a picture that is rated at least so well, with how many copies there are of it: read off
+    /// an index and `names`, so no title's own row is touched. It takes a moment and holds this connection meanwhile: for one
+    /// opened for it (personal.rs).
+    pub fn weighed(&self, shows: bool, least: f64, mut f: impl FnMut(Weighed, Option<&str>)) {
+        self.ask(|db| {
+            let mut many: Vec<(i64, u8)> = Vec::new();
+            let mut st = db.prepare_cached("SELECT names FROM names")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                Known::each(r.get_ref(0)?.as_blob().unwrap_or_default(), |k, _| if k.show == shows && k.many > 1 && k.rating.is_some_and(|r| r >= least) { many.push((k.id, k.many as u8)) });
+            }
+            many.sort_unstable();
+            let mut st = db.prepare_cached("SELECT id, year, rating, tags FROM titles WHERE show = ? AND has = 1 AND seen = 1 AND rating >= ?")?;
+            let mut rows = st.query(params![shows, least])?;
+            while let Some(r) = rows.next()? {
+                let id = r.get(0)?;
+                let copies = many.binary_search_by_key(&id, |m| m.0).map_or(1, |n| many[n].1);
+                f(Weighed { id, year: r.get::<_, Option<i16>>(1)?.unwrap_or(0), rating: r.get(2)?, many: copies }, r.get_ref(3)?.as_str().ok());
+            }
+            Ok(())
+        });
+    }
+
+    /// The films or shows whose name is this, or begins with it and goes on as a series does: "heat", "heat 2", "heat: part 3".
+    /// With its year, and whether that is all its name is.
+    pub fn series_named(&self, shows: bool, base: &str) -> Vec<(i64, Option<i64>, bool)> {
+        self.ask(|db| db.prepare_cached("SELECT id, year, lower FROM titles WHERE show = ?1 AND has = 1 AND lower >= ?2 AND lower < ?2 || char(1114111) AND seen = 1 LIMIT 200")?
+            .query_map(params![shows, base], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>())
+            .unwrap_or_default().into_iter().filter(|(_, _, name)| super::personal::series_of(name) == base).map(|(id, year, name)| (id, year, name == base)).collect()
+    }
+
+    /// Whether a playlist's own name for a copy says it's for adults only: TMDB doesn't always.
+    pub fn for_adults(&self, show: bool, id: i64) -> bool {
+        self.ask(|db| Ok(db.prepare_cached("SELECT name FROM copies INDEXED BY copies_of WHERE show = ? AND id = ?")?.query_map(params![show, id], |r| r.get::<_, String>(0))?
+            .flatten().any(|n| super::tag(&n).is_some_and(|(t, _)| t.contains("XXX"))))).unwrap_or(false)
     }
 
     /// Pairs your own files with the playlists' titles, once for each change of either: by TMDB id, else by title and year.
@@ -714,9 +756,11 @@ impl Made {
         Made { dir, logins, db: k.db }
     }
     pub fn title(&self, show: bool, i: &Info) {
-        self.db.execute("INSERT INTO titles (show, id, title, lower, key, said, year, poster, backdrop, overview, genres, tags, rating, network, network_logo, status) VALUES (?1, ?2, ?3, small(?3), own_key(?3, ?4), said(?3), ?4, ?5, ?6, ?7, ?8, tags(?8), ?9, ?10, ?11, ?12)",
-            params![show, i.tmdb, i.title, i.year, i.poster, i.backdrop, i.overview, i.genres.join(","), i.rating, i.network, i.network_logo, i.status]).unwrap();
+        self.db.execute("INSERT INTO titles (show, id, title, lower, key, said, year, poster, backdrop, overview, genres, tags, rating, network, network_logo, status, language, nsfw) VALUES (?1, ?2, ?3, small(?3), own_key(?3, ?4), said(?3), ?4, ?5, ?6, ?7, ?8, tags(?8), ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![show, i.tmdb, i.title, i.year, i.poster, i.backdrop, i.overview, i.genres.join(","), i.rating, i.network, i.network_logo, i.status, i.original_language, i.nsfw]).unwrap();
     }
+    /// Many titles in one go.
+    pub fn at_once(&self, f: impl FnOnce(&Made)) { self.db.execute_batch("BEGIN").unwrap(); f(self); self.db.execute_batch("COMMIT").unwrap(); }
     pub fn copy(&self, show: bool, login: usize, item: &str, id: i64, quality: i32, added: i64, name: &str) {
         self.db.execute("INSERT INTO copies (show, src, item, id, hint, ext, quality, added, name) VALUES (?1, ?2, ?3, ?4, ?4, 'mkv', ?5, ?6, ?7)", params![show, self.logins[login].uid, item, id, quality, added, name]).unwrap();
         self.db.execute("UPDATE titles SET has = 1, quality = max(quality, ?3), added = max(added, ?4) WHERE show = ?1 AND id = ?2", params![show, id, quality, added]).unwrap();
