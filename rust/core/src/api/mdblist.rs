@@ -24,6 +24,8 @@ const BODY_MOST: usize = 4 << 20;
 const PAGE: usize = 100;
 const PAGES_MOST: usize = 100;
 const LIST_DEADLINE: Duration = Duration::from_secs(20);
+/// A list MDBList says is gone is not asked for again for a while; other lists keep working.
+const LIST_GONE_MS: i64 = 10 * 60 * 1000;
 const BUSY: &str = "MDBList is busy; try later";
 const BAD_KEY: &str = "MDBList didn't accept the key.";
 const NO_ANSWER: &str = "MDBList didn't answer. Try again later.";
@@ -31,7 +33,10 @@ const BAD_ANSWER: &str = "MDBList didn't answer properly.";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Rating {
+    #[serde(default)]
     at: i64,
+    /// `null` remembers that MDBList had no rating for the id, so it isn't asked for again.
+    #[serde(default)]
     value: Value,
 }
 
@@ -65,6 +70,9 @@ struct Cached {
     lists: Vec<ListMeta>,
     #[serde(default)]
     items: HashMap<i64, Vec<ShelfItem>>,
+    /// Per list id: until when a 404 keeps that list from being asked for again, in local ms.
+    #[serde(default)]
+    list_until: HashMap<i64, i64>,
     /// Until when a 429's `Retry-After` (or a refused key) quietens requests, in local ms.
     #[serde(default)]
     until: i64,
@@ -89,11 +97,17 @@ struct Prep {
 struct Fail {
     message: String,
     until: i64,
+    /// This failure belongs to one list (a 404), not to the whole key.
+    list: bool,
 }
 
 impl Fail {
     fn new(message: &str, until: i64) -> Self {
-        Fail { message: message.to_string(), until }
+        Fail { message: message.to_string(), until, list: false }
+    }
+
+    fn list(message: &str, until: i64) -> Self {
+        Fail { message: message.to_string(), until, list: true }
     }
 }
 
@@ -102,6 +116,8 @@ fn fail(message: &str) -> Fail {
 }
 
 static CACHES: Mutex<Option<HashMap<PathBuf, Arc<Mutex<Cached>>>>> = Mutex::new(None);
+/// Serialises reading and writing `mdblistRows` across the network write of its account record.
+static ROWS_WRITE: Mutex<()> = Mutex::new(());
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -202,13 +218,14 @@ fn blocked(cached: &Cached) -> Option<Fail> {
     (cached.until > now_ms()).then(|| Fail {
         message: cached.error.clone().unwrap_or_else(|| BUSY.to_string()),
         until: cached.until,
+        list: false,
     })
 }
 
 fn last_fail(p: &Prep) -> Fail {
     let cached = p.state.lock().unwrap();
     match &cached.error {
-        Some(message) => Fail { message: message.clone(), until: cached.until },
+        Some(message) => Fail { message: message.clone(), until: cached.until, list: false },
         None => Fail::new(NO_ANSWER, cached.until),
     }
 }
@@ -219,17 +236,31 @@ fn note_fail(p: &Prep, f: &Fail) {
         return;
     }
     cached.error = Some(f.message.clone());
-    if f.until > cached.until {
+    if !f.list && f.until > cached.until {
         cached.until = f.until;
+    }
+    save(&p.path, &cached);
+}
+
+fn note_list_fail(p: &Prep, f: &Fail, id: i64) {
+    let mut cached = p.state.lock().unwrap();
+    if cached.key != p.hash {
+        return;
+    }
+    cached.error = Some(f.message.clone());
+    if f.until > 0 {
+        cached.list_until.insert(id, f.until);
     }
     save(&p.path, &cached);
 }
 
 fn note_ok(cached: &mut Cached) {
     cached.error = None;
-    if cached.until <= now_ms() {
+    let now = now_ms();
+    if cached.until <= now {
         cached.until = 0;
     }
+    cached.list_until.retain(|_, until| *until > now);
 }
 
 fn fresh(at: i64, ttl: i64) -> bool {
@@ -279,9 +310,9 @@ fn retry_ms(header: Option<&str>) -> i64 {
 fn status_fail(code: u16, retry: Option<&str>) -> Fail {
     let now = now_ms();
     match code {
-        429 => Fail { message: BUSY.to_string(), until: now.saturating_add(retry_ms(retry)) },
-        401 | 403 => Fail { message: BAD_KEY.to_string(), until: now.saturating_add(5 * 60 * 1000) },
-        404 => Fail::new("MDBList didn't find that list.", 0),
+        429 => Fail::new(BUSY, now.saturating_add(retry_ms(retry))),
+        401 | 403 => Fail::new(BAD_KEY, now.saturating_add(5 * 60 * 1000)),
+        404 => Fail::list("MDBList didn't find that list.", now.saturating_add(LIST_GONE_MS)),
         _ => Fail::new(NO_ANSWER, 0),
     }
 }
@@ -334,7 +365,7 @@ fn number(v: &Value) -> Option<f64> {
     let n = match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
-        Value::Object(o) => ["value", "rating", "score", "provider_rating", "average"].iter().find_map(|k| number(&o[*k])),
+        Value::Object(o) => ["value", "rating", "score", "provider_rating", "average"].iter().find_map(|k| o.get(*k).and_then(number)),
         _ => None,
     }?;
     (n.is_finite() && n >= 0.0).then_some(n)
@@ -620,7 +651,9 @@ pub(super) fn ratings_many(core: &Core, show: bool, ids: &[i64]) -> HashMap<i64,
         for &id in &wanted {
             let name = format!("{kind}:{id}");
             if let Some(r) = cached.ratings.get(&name).filter(|r| fresh(r.at, RATING_TTL_MS)) {
-                out.insert(id, r.value.clone());
+                if !r.value.is_null() {
+                    out.insert(id, r.value.clone());
+                }
             } else {
                 missing.push(id);
             }
@@ -656,7 +689,9 @@ pub(super) fn ratings_many(core: &Core, show: bool, ids: &[i64]) -> HashMap<i64,
                 for &id in &ids {
                     let name = format!("{kind}:{id}");
                     if let Some(r) = cached.ratings.get(&name).filter(|r| fresh(r.at, RATING_TTL_MS)) {
-                        got.insert(id, r.value.clone());
+                        if !r.value.is_null() {
+                            got.insert(id, r.value.clone());
+                        }
                     } else {
                         need.push(id);
                     }
@@ -683,12 +718,16 @@ pub(super) fn ratings_many(core: &Core, show: bool, ids: &[i64]) -> HashMap<i64,
                     return None;
                 }
                 let at = now_ms();
-                for (id, value) in &found {
-                    cached.ratings.insert(format!("{kind}:{id}"), Rating { at, value: value.clone() });
+                cached.ratings.retain(|_, r| fresh(r.at, RATING_TTL_MS));
+                for &id in &need {
+                    let value = found.get(&id).cloned().unwrap_or(Value::Null);
+                    cached.ratings.insert(format!("{kind}:{id}"), Rating { at, value });
+                    if let Some(value) = found.get(&id) {
+                        got.insert(id, value.clone());
+                    }
                 }
                 note_ok(&mut cached);
                 save(&p.path, &cached);
-                got.extend(found);
             }
             Some(got)
         });
@@ -830,6 +869,9 @@ fn items_for(p: &Prep, key: &str, id: i64) -> Result<Vec<ShelfItem>, Fail> {
         if let Some(f) = blocked(&cached) {
             return Err(f);
         }
+        if let Some(until) = cached.list_until.get(&id).copied().filter(|until| *until > now_ms()) {
+            return Err(Fail::list(cached.error.as_deref().unwrap_or("MDBList didn't find that list."), until));
+        }
     }
     let flight = PathBuf::from(format!("{}|items|{}|{}", p.path.display(), p.hash, id));
     let key = key.to_string();
@@ -845,6 +887,9 @@ fn items_for(p: &Prep, key: &str, id: i64) -> Result<Vec<ShelfItem>, Fail> {
             if blocked(&cached).is_some() {
                 return None;
             }
+            if cached.list_until.get(&id).is_some_and(|until| *until > now_ms()) {
+                return None;
+            }
         }
         match fetch_items(&key, id) {
             Ok(items) => {
@@ -853,12 +898,17 @@ fn items_for(p: &Prep, key: &str, id: i64) -> Result<Vec<ShelfItem>, Fail> {
                     return None;
                 }
                 cached.items.insert(id, items.clone());
+                cached.list_until.remove(&id);
                 note_ok(&mut cached);
                 save(&p.path, &cached);
                 Some(items)
             }
             Err(f) => {
-                note_fail(p, &f);
+                if f.list {
+                    note_list_fail(p, &f, id);
+                } else {
+                    note_fail(p, &f);
+                }
                 None
             }
         }
@@ -885,7 +935,7 @@ pub(super) fn shelves(core: &Core, shows: bool) -> Vec<Value> {
     for row in rows {
         let items = match items_for(&p, &key, row.id) {
             Ok(items) => items,
-            Err(_) => break,
+            Err(_) => continue,
         };
         let mut cards = Vec::new();
         for item in items.into_iter().filter(|item| item.show == shows) {
@@ -949,6 +999,9 @@ pub(super) fn set_row(core: &Core, v: &Value) -> Result<(), String> {
         }
     };
     // Read the rows again after any wait so a change another device made meanwhile is kept.
+    // The lock stays through put_record, which only applies the new rows after the account answers:
+    // two switches at once must not each read the old rows and write one of them away.
+    let _writing = ROWS_WRITE.lock().unwrap();
     let mut rows = rows_now(core);
     if let Some(row) = rows.iter_mut().find(|r| r.id == id) {
         row.name = name;
@@ -1074,6 +1127,27 @@ mod tests {
     fn core_named(name: &str) -> (Arc<Core>, PathBuf) {
         let dir = temp_dir(name);
         let link = crate::link::Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        core_at(dir, link)
+    }
+
+    fn core_signed(name: &str, account: &str) -> (Arc<Core>, PathBuf) {
+        let dir = temp_dir(name);
+        let saved = json!({
+            "access_secret": "access-secret-for-tests",
+            "server": account,
+            "token": "jt1.test.token",
+            "device_id": "device-1",
+            "email": "tv@example.invalid",
+            "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "record_rev": 0,
+            "tag": "tagtag12"
+        });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), account, 7000, "full", vec![]);
+        core_at(dir, link)
+    }
+
+    fn core_at(dir: PathBuf, link: Arc<crate::link::Link>) -> (Arc<Core>, PathBuf) {
         let media_dir = dir.join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
         std::fs::write(
@@ -1127,6 +1201,48 @@ mod tests {
 
     fn clear_key(core: &Core) {
         core.link.remove_and_share("st", KEY, |_| {}).unwrap();
+    }
+
+    /// An account server for three writes (the key and two list switches); the second write is held
+    /// for `delay` after telling the test it arrived, so a second switch overlaps the first.
+    fn account_server(delay: Duration) -> (String, std::sync::mpsc::Receiver<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, arrived) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for seq in 1..=3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let sent: Value = serde_json::from_slice(&body).unwrap();
+                if seq == 2 {
+                    let _ = tell.send(());
+                    std::thread::sleep(delay);
+                }
+                let accepted: Vec<Value> = sent["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| json!({ "id": r["id"], "seq": seq }))
+                    .collect();
+                let reply = json!({ "seq": seq, "accepted": accepted, "stale": [], "now": now_ms() }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        (url, arrived)
     }
 
     #[test]
@@ -1267,7 +1383,7 @@ mod tests {
         assert_eq!(st["key"]["last4"], "2468");
         set_row(&core, &json!({ "id": 7, "on": true })).unwrap();
         assert_eq!(
-            core.link.synced(|s| s.settings.get(ROWS).cloned()).unwrap(),
+            core.link.synced(|s| s.settings.get(ROWS).cloned()),
             Some(json!([{ "id": 7, "name": "My Picks", "on": true }]))
         );
         let before = seen.lock().unwrap().len();
@@ -1339,6 +1455,154 @@ mod tests {
         set_key(&core, "remove-key-1357");
         assert_eq!(ratings(&core, false, 42), Some(json!({ "score": 6.5 })));
         assert_eq!(seen.lock().unwrap().len(), before + 1, "a re-added key asks afresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn null_and_nested_ratings_do_not_panic() {
+        let (base, seen) = fake(|method, url, _| {
+            if method == "POST" && url.starts_with("/rating/movie/score_average") {
+                return (
+                    200,
+                    json!([{
+                        "provider_id": "42",
+                        "provider_rating": 7.5,
+                        "ratings": [
+                            { "source": "metacritic", "value": null, "score": null },
+                            { "source": "imdb", "value": { "score": 80.5 } }
+                        ]
+                    }]),
+                    vec![],
+                );
+            }
+            (404, json!({ "error": "unexpected" }), vec![])
+        });
+        let _base = Base::set(&base);
+        let (core, dir) = core_named("null-ratings");
+        set_key(&core, "null-key-2222");
+        assert_eq!(ratings(&core, false, 42), Some(json!({ "score": 7.5, "imdb": 80.5 })));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unrated_titles_are_remembered_and_expired_ones_dropped() {
+        let (base, seen) = fake(|method, url, body| {
+            if method == "POST" && url.starts_with("/rating/movie/score_average") {
+                let v: Value = serde_json::from_str(body).unwrap();
+                let answer: Vec<Value> = v["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_i64)
+                    .filter(|id| *id == 42 || *id == 44)
+                    .map(|id| json!({ "provider_id": id.to_string(), "provider_rating": 7.0 }))
+                    .collect();
+                return (200, Value::Array(answer), vec![]);
+            }
+            (404, json!({ "error": "unexpected" }), vec![])
+        });
+        let _base = Base::set(&base);
+        let (core, dir) = core_named("unrated");
+        set_key(&core, "unrated-key-3333");
+        let got = ratings_many(&core, false, &[42, 43]);
+        assert_eq!(got.get(&42), Some(&json!({ "score": 7.0 })));
+        assert!(!got.contains_key(&43));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let got = ratings_many(&core, false, &[42, 43]);
+        assert_eq!(got.get(&42), Some(&json!({ "score": 7.0 })));
+        assert!(!got.contains_key(&43));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the unrated title is cached too");
+        assert!(ratings(&core, false, 43).is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let state = state_at(&cache_path(&core));
+        {
+            let mut cached = state.lock().unwrap();
+            cached.ratings.insert("movie:99".into(), Rating { at: 0, value: json!({ "score": 1.0 }) });
+        }
+        assert_eq!(ratings(&core, false, 44), Some(json!({ "score": 7.0 })));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!state.lock().unwrap().ratings.contains_key("movie:99"), "expired ratings are dropped before saving");
+        assert!(!std::fs::read_to_string(cache_path(&core)).unwrap().contains("movie:99"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deleted_list_is_skipped_and_remembered() {
+        let (base, seen) = fake(|method, url, _| {
+            if method == "GET" && url.contains("/lists/7/items") {
+                return (404, json!({ "error": "Not found" }), vec![]);
+            }
+            if method == "GET" && url.contains("/lists/8/items") {
+                return (
+                    200,
+                    json!({ "movies": [{ "id": 81, "title": "Eight", "release_year": 2020, "ids": { "tmdb": 81 } }], "shows": [], "pagination": {} }),
+                    vec![],
+                );
+            }
+            if method == "GET" && url.contains("/lists/9/items") {
+                return (
+                    200,
+                    json!({ "movies": [{ "id": 91, "title": "Nine", "release_year": 2021, "ids": { "tmdb": 91 } }], "shows": [], "pagination": {} }),
+                    vec![],
+                );
+            }
+            (404, json!({ "error": "unexpected" }), vec![])
+        });
+        let _base = Base::set(&base);
+        let (core, dir) = core_named("deleted-list");
+        set_key(&core, "deleted-key-4444");
+        core.link
+            .put_record(
+                "st",
+                ROWS,
+                json!([
+                    { "id": 7, "name": "Gone", "on": true },
+                    { "id": 8, "name": "Eight", "on": true },
+                    { "id": 9, "name": "Nine", "on": true }
+                ]),
+            )
+            .unwrap();
+        let first = shelves(&core, false);
+        assert_eq!(first.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["mdblist-8", "mdblist-9"]);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        let second = shelves(&core, false);
+        assert_eq!(second, first);
+        assert_eq!(seen.lock().unwrap().len(), 3, "the deleted list is not asked for again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switching_two_lists_at_once_keeps_both() {
+        let (account, arrived) = account_server(Duration::from_millis(500));
+        let (base, _seen) = fake(|method, url, _| {
+            if method == "GET" && url.starts_with("/lists/user?") {
+                return (
+                    200,
+                    json!([
+                        { "id": 7, "name": "Seven", "items": 0 },
+                        { "id": 8, "name": "Eight", "items": 0 }
+                    ]),
+                    vec![],
+                );
+            }
+            (404, json!({ "error": "unexpected" }), vec![])
+        });
+        let _base = Base::set(&base);
+        let (core, dir) = core_signed("two-rows", &account);
+        set_key(&core, "two-rows-key-5555");
+        status(&core);
+        let (c1, c2) = (core.clone(), core.clone());
+        let first = std::thread::spawn(move || set_row(&c1, &json!({ "id": 7, "on": true })));
+        arrived.recv_timeout(Duration::from_secs(5)).expect("the first row write reached the account");
+        let second = std::thread::spawn(move || set_row(&c2, &json!({ "id": 8, "on": true })));
+        std::thread::sleep(Duration::from_millis(100));
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        let rows = rows_now(&core);
+        assert_eq!(rows.len(), 2, "neither switch is lost");
+        assert!(rows.iter().any(|r| r.id == 7 && r.on));
+        assert!(rows.iter().any(|r| r.id == 8 && r.on));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
