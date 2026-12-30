@@ -182,7 +182,8 @@ impl Multiview {
     /// Sets the user's volume on the chosen pane (and zero on the rest).
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = if volume.is_finite() { volume.max(0.0) } else { 1.0 };
-        self.apply_sound();
+        // The rest were muted when the chosen pane changed; a dragging slider need only tell it.
+        if let Some(p) = self.panes.get(self.chosen) { p.video.set_audible(true, self.volume); } else { self.apply_sound(); }
     }
 
     /// Swaps the focused pane `n` with the chosen/big slot. The chosen slot keeps the sound and now holds pane `n`.
@@ -674,6 +675,17 @@ mod tests {
         assert_eq!(last(&log, "c"), Some((false, 0.0)));
         m.choose(99);
         assert_eq!(m.chosen, 1, "out of range is ignored");
+    }
+
+    #[test]
+    fn turning_the_volume_only_tells_the_chosen_pane() {
+        let (mut m, log) = session(&["a", "b", "c"]);
+        m.choose(1);
+        clear(&log);
+        for _ in 0..60 { m.set_volume(0.5); }
+        let events = log.lock().unwrap();
+        assert_eq!(events.len(), 60, "a volume change re-muted every other pane");
+        assert!(events.iter().all(|e| e.0 == "b" && e.1 && e.2 == 0.5), "{events:?}");
     }
 
     #[test]
