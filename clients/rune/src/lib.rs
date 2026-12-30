@@ -2056,8 +2056,8 @@ impl Images {
         // Last-good fallbacks follow their owners: drop entries whose owner base no
         // longer has a live visible owner (released above or unregistered since).
         // Borrow the base strings straight from the visible owners instead of cloning
-        // one String per owner on every poll (this runs each UI poll, including 30 Hz
-        // waves ticks), and skip the set entirely when neither follower map has entries.
+        // one String per owner on every build, and skip the set entirely when neither
+        // follower map has entries.
         let visible_owners = self.visible.borrow();
         let fallback_empty = self.fallback.borrow().is_empty();
         let watches_empty = self.pending_candidates.borrow().is_empty();
@@ -2351,7 +2351,6 @@ impl Images {
     /// in-flight or waiting to retry — are left to their existing paths (`loaded`,
     /// the completion callback, `retry_due`). Called from poll beside `prune`.
     fn reconcile_visible(&self, handle: &AppHandle<State>) {
-        self.release_stale_owners(self.generation.get());
         // Only clone URLs that actually lost their slot (normally none): this runs on
         // every poll, so cloning every visible URL at 30 Hz was pure UI-thread churn.
         let missing: Vec<String> = {
@@ -11987,6 +11986,26 @@ mod tests {
         images.on_route_change();
         assert!(!images.is_visible_url("u4"));
         assert_eq!(images.route_epoch.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reconcile_visible_leaves_stale_owner_sweeping_to_view_builds() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut images = Images::blank();
+        images.begin_view(); // generation 1
+        images.register_visible("card|u1", "u1");
+        images.slots.borrow_mut().insert("u1".into(), ImageSlot {
+            image: None, prev: None, used: 0, generation: 1, epoch: 0,
+            retry_at: Some(rune::time::Instant::now()), retries: 0, priority: net::ImagePriority::Visible, token: 1,
+        });
+        // A poll after the view generation moved on no longer sweeps owners itself.
+        images.generation.set(5);
+        images.reconcile_visible(&app.handle());
+        assert!(images.is_visible_url("u1"), "reconcile_visible must not release owners");
+        // The next view build releases the stale owner as before.
+        images.begin_view(); // generation 6: owner from generation 1 is stale
+        assert!(!images.is_visible_url("u1"));
     }
 
     #[test]
