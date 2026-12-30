@@ -217,12 +217,6 @@ pub(super) fn prefix(kind: Kind, c: &Connection) -> String {
         format!("{}{}-", kind.prefix(), trimmed)
     }
 }
-fn item_in(kind: Kind, c: &Connection, id: &str) -> Option<String> {
-    let p = prefix(kind, c);
-    let item = id.strip_prefix(p.as_str())?;
-    valid_item(item).then(|| item.to_string())
-}
-
 fn get_json(dialect: &Dialect, auth: &str, base: &str, path: &str, token: Option<&str>) -> Result<Value, String> {
     let url = format!("{}{}{}", base, dialect.api_base, path);
     let mut req = agent().get(&url);
@@ -645,20 +639,27 @@ impl Servers {
             self.refresh_connection(core, kind, adapter.clone(), c);
         }
     }
-    pub(super) fn refresh(&self, core: &Core) {
+    fn refresh_with(&self, link: &Link, mut refresh_one: impl FnMut(Kind, Arc<dyn ServerAdapter>, Connection)) {
         let _refresh = self.refresh_lock.lock().unwrap();
-        let keep: Vec<Connection> = self.all_connections(&core.link);
+        let keep: Vec<Connection> = self.all_connections(link);
         self.catalog.write().unwrap().retain(|key, _| keep.iter().any(|c| &c.key == key));
-        for adapter in &self.adapters {
-            let kind = adapter.kind();
-            let conns = connections(&core.link, kind);
-            for c in &conns {
-                self.restore(kind, c);
-            }
-            for c in conns {
-                self.refresh_connection(core, kind, adapter.clone(), c);
-            }
+        let jobs: Vec<(Kind, Arc<dyn ServerAdapter>, Connection)> = self
+            .adapters
+            .iter()
+            .flat_map(|adapter| {
+                let kind = adapter.kind();
+                connections(link, kind).into_iter().map(move |c| (kind, adapter.clone(), c))
+            })
+            .collect();
+        for (kind, _, c) in &jobs {
+            self.restore(*kind, c);
         }
+        for (kind, adapter, c) in jobs {
+            refresh_one(kind, adapter, c);
+        }
+    }
+    pub(super) fn refresh(&self, core: &Core) {
+        self.refresh_with(&core.link, |kind, adapter, c| self.refresh_connection(core, kind, adapter, c));
     }
     /// The background round, every 30 seconds. Reading a library is the whole of it, 200 titles at a time, so that's done
     /// when a server was added or changed or didn't answer, else every five minutes, and never while something plays.
@@ -1219,59 +1220,173 @@ mod tests {
         let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
         (link, dir)
     }
+    fn add_connection(link: &Link, key: &str, base: &str, name: &str) {
+        link.put_record("st", key, json!({"base": base, "token": "t", "user": "u", "name": name}))
+            .unwrap();
+    }
+    struct Named(Kind);
+    impl ServerAdapter for Named {
+        fn kind(&self) -> Kind {
+            self.0
+        }
+        fn refresh(&self, _core: &Core, _conn: &Connection) -> Result<Catalog, String> {
+            unreachable!()
+        }
+        fn headers(&self, _core: &Core, _conn: &Connection) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn stream_url(&self, _core: &Core, _conn: &Connection, _item: &str) -> (String, bool) {
+            unreachable!()
+        }
+        fn image_url(&self, _conn: &Connection, _id: &str) -> String {
+            unreachable!()
+        }
+        fn report(&self, _core: &Core, _conn: &Connection, _id: &str, _ms: i64, _final_: bool) {
+            unreachable!()
+        }
+        fn action(&self, _core: &Core, _action: &str, _body: Option<&[u8]>) -> (u16, Value) {
+            unreachable!()
+        }
+    }
+    fn all_servers(name: &str) -> (Servers, Arc<Link>, std::path::PathBuf) {
+        let (link, dir) = empty_link(name);
+        for kind in Kind::ALL {
+            add_connection(&link, kind.setting(), &format!("http://{}-default.test", kind.origin()), kind.label());
+            add_connection(&link, &format!("{}:key7", kind.setting()), &format!("http://{}-key.test", kind.origin()), kind.label());
+        }
+        let mut servers = Servers::new(dir.join("cache"));
+        for kind in [Kind::Emby, Kind::Silo, Kind::Plex] {
+            servers.register(Arc::new(Named(kind)));
+        }
+        (servers, link, dir)
+    }
 
     #[test]
-    fn prefix_and_id_roundtrip_for_every_kind() {
+    fn prefix_and_resolve_return_exact_connection_for_every_kind() {
+        let (servers, link, dir) = all_servers("resolve");
         for kind in Kind::ALL {
-            let default = Connection {
-                key: kind.setting().into(),
-                base: "http://server".into(),
-                token: "t".into(),
-                user: "u".into(),
-                name: kind.label().into(),
-            };
-            assert_eq!(prefix(kind, &default), kind.prefix());
-            assert_eq!(item_in(kind, &default, &format!("{}abc123", kind.prefix())).as_deref(), Some("abc123"));
-            let keyed = Connection { key: format!("{}:key7", kind.setting()), ..default.clone() };
-            assert_eq!(prefix(kind, &keyed), format!("{}key7-", kind.prefix()));
-            assert_eq!(item_in(kind, &keyed, &format!("{}key7-abc123", kind.prefix())).as_deref(), Some("abc123"));
-            assert_eq!(item_in(kind, &keyed, &format!("{}abc123", kind.prefix())), None, "keyed prefix needs its key");
+            let conns = connections(&link, kind);
+            assert_eq!(conns.len(), 2);
+            for c in &conns {
+                let id = format!("{}{}", prefix(kind, c), "item123");
+                let (got_kind, adapter, got, item) = servers.resolve(&link, &id).expect("resolves");
+                assert_eq!(got_kind, kind);
+                assert_eq!(adapter.kind(), kind);
+                assert_eq!(got.key, c.key);
+                assert_eq!(prefix(kind, &got), prefix(kind, c));
+                assert_eq!(item, "item123");
+            }
         }
+        let keyed = connections(&link, Kind::Jellyfin).into_iter().find(|c| c.key.ends_with(":key7")).unwrap();
+        assert_eq!(prefix(Kind::Jellyfin, &keyed), "jf-key7-");
+        let id = format!("{}item123", prefix(Kind::Jellyfin, &keyed));
+        let (kind, _, got, item) = servers.resolve(&link, &id).unwrap();
+        assert_eq!((kind, got.key.as_str(), item.as_str()), (Kind::Jellyfin, keyed.key.as_str(), "item123"), "keyed connection beats legacy jf-");
+        let legacy = connections(&link, Kind::Jellyfin).into_iter().find(|c| c.key == Kind::Jellyfin.setting()).unwrap();
+        assert_eq!(prefix(Kind::Jellyfin, &legacy), "jf-");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn kinds_never_collide_in_prefix_setting_or_origin() {
+        let (servers, link, dir) = all_servers("collide");
         for (i, a) in Kind::ALL.iter().enumerate() {
             for b in &Kind::ALL[i + 1..] {
                 assert_ne!(a.prefix(), b.prefix());
                 assert_ne!(a.setting(), b.setting());
                 assert_ne!(a.origin(), b.origin());
-                assert_eq!(Kind::parse(a.origin()), Some(*a));
-                let ca = Connection { key: a.setting().into(), base: "http://a".into(), token: "t".into(), user: "u".into(), name: a.label().into() };
-                let id = format!("{}shared1", a.prefix());
-                assert_eq!(item_in(*a, &ca, &id).as_deref(), Some("shared1"));
-                assert_eq!(item_in(*b, &ca, &id), None, "another kind's prefix never names this item");
             }
+            assert_eq!(Kind::parse(a.origin()), Some(*a));
+            let c = connections(&link, *a).into_iter().find(|c| c.key == a.setting()).unwrap();
+            let id = format!("{}same123", prefix(*a, &c));
+            let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
+            assert_eq!((kind, got.key.as_str(), item.as_str()), (*a, c.key.as_str(), "same123"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_restores_every_cache_before_reading_any_server() {
+        let (link, dir) = empty_link("restore-order");
+        add_connection(&link, Kind::Jellyfin.setting(), "http://jellyfin.test", "Jellyfin");
+        add_connection(&link, Kind::Emby.setting(), "http://emby.test", "Emby");
+        let mut servers = Servers::new(dir.join("cache"));
+        servers.register(Arc::new(Named(Kind::Emby)));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let mut keys = Vec::new();
+        for kind in [Kind::Jellyfin, Kind::Emby] {
+            let c = connections(&link, kind).into_iter().next().unwrap();
+            let cat = Catalog {
+                connection: Some(c.clone()),
+                files: vec![MediaFile { id: format!("{}cached", prefix(kind, &c)), ..Default::default() }],
+                positions: Default::default(),
+                error: None,
+                refreshed: Some(1),
+            };
+            std::fs::write(servers.cache_path(kind, &c), Servers::encode_cache(&cat).unwrap()).unwrap();
+            keys.push(c.key);
+        }
+        let mut refreshed = 0;
+        servers.refresh_with(&link, |_kind, _adapter, _c| {
+            refreshed += 1;
+            let catalog = servers.catalog.read().unwrap();
+            for key in &keys {
+                assert!(catalog.get(key).is_some_and(|d| d.files.len() == 1), "cache for {key} must be restored before any server is read");
+            }
+        });
+        assert_eq!(refreshed, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unknown_id_answers_404() {
         let (link, dir) = empty_link("unknown");
+        add_connection(&link, Kind::Jellyfin.setting(), "http://jellyfin.test", "Jellyfin");
         let servers = Servers::new(dir.join("cache"));
+        let c = connections(&link, Kind::Jellyfin).into_iter().next().unwrap();
+        let listed = format!("{}listed", prefix(Kind::Jellyfin, &c));
+        {
+            let mut catalog = servers.catalog.write().unwrap();
+            servers.install_catalog_locked(
+                &mut catalog,
+                &c,
+                Catalog {
+                    connection: Some(c.clone()),
+                    files: vec![MediaFile { id: listed.clone(), ..Default::default() }],
+                    positions: Default::default(),
+                    error: None,
+                    refreshed: Some(1),
+                },
+            );
+        }
+        let missing = format!("{}missing", prefix(Kind::Jellyfin, &c));
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let link2 = link.clone();
+        let missing2 = missing.clone();
+        let listed2 = listed.clone();
+        let expected_key = c.key.clone();
         let worker = std::thread::spawn(move || {
             let request = server.recv().unwrap();
-            assert!(servers.resolve_or_404(&link2, request, "jf-0123456789abcdef0123456789abcdef").is_none());
+            assert!(servers.resolve_or_404(&link2, request, &missing2).is_none(), "unlisted id with right prefix must 404");
+            let request = server.recv().unwrap();
+            let (request, _adapter, got, item) = servers.resolve_or_404(&link2, request, &listed2).expect("listed id resolves");
+            assert_eq!(got.key, expected_key);
+            assert_eq!(item, "listed");
+            let _ = request.respond(tiny_http::Response::empty(200));
         });
         use std::io::{BufRead, BufReader, Write};
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        stream.write_all(b"GET /api/direct?k=own:jf-x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
-        assert!(line.starts_with("HTTP/1.1 404"), "{line}");
+        let ask = |id: &str| {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(format!("GET /api/direct?k=own:{id} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            line
+        };
+        assert!(ask(&missing).starts_with("HTTP/1.1 404"));
+        assert!(ask(&listed).starts_with("HTTP/1.1 200"), "listed id should reach streaming");
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
