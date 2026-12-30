@@ -723,7 +723,7 @@ for (const section of $$("[data-play]")) {
 for (const type of ["keydown", "keyup"]) addEventListener(type, (e) => {
   const name = taken && pads.has(taken) && Object.keys(KEYS).find((k) => KEYS[k] === e.key);
   if (name) pads.get(taken).light(name, type === "keydown");
-  if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || (e.target.closest?.(".who") && (e.key === "Enter" || e.key === " "))) return;
+  if (!taken || !e.isTrusted || e.target === taken || e.key === "Tab" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea") || (e.target.closest?.(".who, .yours") && (e.key === "Enter" || e.key === " "))) return;
   e.preventDefault(); e.stopImmediatePropagation();
   taken.dispatchEvent(new KeyboardEvent(type, { key: e.key, code: e.code, shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
 }, true);
