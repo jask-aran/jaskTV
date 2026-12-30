@@ -4,9 +4,15 @@
 //! The channels are a playlist of core's own ([`UID`]) and the films an add-on of core's own ([`ADDON`]), so everything
 //! that is done with a playlist's channels and an add-on's films is done with these. Neither is ever written to an account.
 //!
-//!  - GET  /api/free: `{on, chosen, films: [card], channels: [{key, name, about, logo, country, language}]}`.
-//!  - POST /api/free {"on"}: with other playlists too, or not at all. Until someone says, they are there while there's no
-//!    other playlist.
+//! When they are shown: always, until someone turns them off ([`SETTING`]). With nothing else to watch from they are all of
+//! Discovery (discovery.rs) and the only channels; beside a source of one's own they are one row of films on Home, and the
+//! channels are in Live TV only if they were asked for ([`CHANNELS`]).
+//!
+//!  - GET  /api/free: `{on, chosen, channelsOn, full, films: [card], channels: [{key, name, about, logo, country, language}],
+//!    discovery: {featured, shelves}}`. `full`: nothing else is here, and `discovery` is there only then. Asks nobody.
+//!  - GET  /api/free/now: `{now: {channel's key: what is on}, event: card or null}`, for the channels with a guide. May wait
+//!    for the channel's owner.
+//!  - POST /api/free {"on", "channels"}: either or both.
 use crate::link::Synced;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +25,8 @@ const ADDRESS: &str = "free:channels";
 /// The add-on's id. A real one's is ten hexadecimal digits.
 pub const ADDON: &str = "free";
 pub const SETTING: &str = "freeToWatch";
+/// Whether the channels are in Live TV beside other playlists. Before there was this, [`SETTING`] turned on said so too.
+pub const CHANNELS: &str = "freeChannels";
 const NAME: &str = "Free channels";
 
 #[derive(Deserialize, Debug)]
@@ -87,24 +95,47 @@ fn made_up(id: &str) -> i64 {
 
 pub fn film(tmdb: i64) -> Option<&'static Film> { films().iter().find(|f| f.tmdb == tmdb) }
 
-/// Whether they are shown: as chosen, else while no other playlist is on.
-pub fn on(s: &Synced) -> bool {
-    s.settings.get(SETTING).and_then(Value::as_bool).unwrap_or_else(|| s.playlists.values().all(|p| p["enabled"] == false))
+fn chosen(s: &Synced, setting: &str) -> Option<bool> { s.settings.get(setting).and_then(Value::as_bool) }
+
+/// Whether no playlist of the person's own is on.
+fn alone(s: &Synced) -> bool { s.playlists.values().all(|p| p["enabled"] == false) }
+
+/// Whether the films are shown: until they're turned off.
+pub fn on(s: &Synced) -> bool { chosen(s, SETTING) != Some(false) }
+
+/// Whether the channels were asked for beside other playlists.
+fn channels_asked(s: &Synced) -> bool { chosen(s, CHANNELS).or(chosen(s, SETTING)) == Some(true) }
+
+/// Whether the channels are in Live TV.
+fn channels_on(s: &Synced) -> bool { on(s) && (alone(s) || channels_asked(s)) }
+
+/// The settings to write for what was asked of POST /api/free.
+pub fn changes(s: &Synced, asked: &Value) -> Vec<(&'static str, bool)> {
+    let mut out = Vec::new();
+    let channels = asked["channels"].as_bool();
+    if let Some(on) = asked["on"].as_bool() {
+        // Turned off and on again, the films mustn't bring channels that weren't there: what the one switch said of them
+        // is written down before it is turned.
+        if channels.is_none() && chosen(s, CHANNELS).is_none() { out.push((CHANNELS, channels_asked(s))); }
+        out.push((SETTING, on));
+    }
+    out.extend(channels.map(|on| (CHANNELS, on)));
+    out
 }
 
 fn playlist() -> Value { json!({ "uid": UID, "name": NAME, "kind": "M3U", "url": ADDRESS, "enabled": true }) }
 
 impl Synced {
-    /// The playlists there is something to watch from: the person's own, and the free channels while they're shown.
+    /// The playlists there is something to watch from: the person's own, and the free channels while they're in Live TV.
     pub fn every_playlist(&self) -> BTreeMap<String, Value> {
         let mut all = self.playlists.clone();
-        if !channels().is_empty() && on(self) { all.insert(UID.into(), playlist()); }
+        if !channels().is_empty() && channels_on(self) { all.insert(UID.into(), playlist()); }
         all
     }
 
     /// One of those.
     pub fn a_playlist(&self, uid: &str) -> Option<Value> {
-        if uid == UID { return (!channels().is_empty() && on(self)).then(playlist); }
+        if uid == UID { return (!channels().is_empty() && channels_on(self)).then(playlist); }
         self.playlists.get(uid).cloned()
     }
 }
@@ -125,7 +156,7 @@ const NASA: &str = "https://plus.nasa.gov/wp-json/wp/v2/scheduled_video?per_page
 
 /// One of NASA's events, in seconds since 1970.
 #[derive(Clone, Debug, PartialEq)]
-struct Event { title: String, about: String, url: String, start: i64, end: i64 }
+struct Event { title: String, about: String, art: String, url: String, start: i64, end: i64 }
 
 /// The events in NASA's answer, the first to start first. One without a time or an address isn't on yet.
 fn events(answer: &Value) -> Vec<Event> {
@@ -143,7 +174,9 @@ fn events(answer: &Value) -> Vec<Event> {
         let (m, title) = (&e["meta"], plain(&e["title"]["rendered"]));
         let (start, end) = (time(&m["first_aired_date"])?, time(&m["end_aired_date"])?);
         let url = m["video-url"].as_str().filter(|u| u.starts_with("https://"))?.to_string();
-        (end > start && !title.is_empty()).then(|| Event { title, about: plain(&e["content"]["rendered"]), url, start, end })
+        // As it is, the picture is 5 MB.
+        let art = e["parsely"]["meta"]["image"]["url"].as_str().filter(|u| u.starts_with("https://") && !u.contains('?')).map(|u| format!("{u}?w=1280"));
+        (end > start && !title.is_empty()).then(|| Event { title, about: plain(&e["content"]["rendered"]), art: art.unwrap_or_default(), url, start, end })
     }).collect();
     all.sort_by_key(|e| e.start);
     all
@@ -182,6 +215,22 @@ pub fn guide() -> Result<String, String> {
     Ok(guide_of(id, &nasa()?, crate::link::now_ms() / 1000))
 }
 
+/// What is on now, for the channels that say so, from the few events and not from a guide. Another channel that comes to
+/// have a guide adds its line here.
+pub fn now() -> Value {
+    let id = channels().iter().find(|c| c.url == NASA).map(|c| c.id.as_str()).unwrap_or_default();
+    now_of(&format!("live|{UID}|{id}"), &nasa().unwrap_or_default(), crate::link::now_ms() / 1000)
+}
+
+fn now_of(key: &str, all: &[Event], at: i64) -> Value {
+    let Some(e) = showing(all, at) else { return json!({ "now": {}, "event": null }) };
+    let live = at < e.end;
+    let title = if live { e.title.clone() } else { format!("Replay: {}", e.title) };
+    // As a title's card, for the featured banner: its key says that it's a channel's.
+    let event = live.then(|| json!({ "key": key, "title": e.title, "overview": e.about, "backdrop": picture(&e.art, "w1280"), "status": "Live now" }));
+    json!({ "now": { key: title }, "event": event })
+}
+
 fn guide_of(id: &str, all: &[Event], now: i64) -> String {
     use quick_xml::escape::escape;
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv>\n");
@@ -218,7 +267,7 @@ fn picture(path: &str, size: &str) -> Value {
     if path.starts_with('/') { json!(format!("https://image.tmdb.org/t/p/{size}{path}")) } else if path.is_empty() { Value::Null } else { json!(path) }
 }
 
-fn card(f: &Film) -> Value {
+pub fn card(f: &Film) -> Value {
     json!({ "key": format!("movie:{}", f.tmdb), "title": f.title, "year": f.year, "tmdb": f.tmdb, "show": false, "overview": f.about,
         "poster": picture(&f.poster, "w342"), "backdrop": picture(&f.backdrop, "w1280"), "quality": f.height, "genres": [], "originalLanguage": null, "nsfw": false, "owned": false })
 }
@@ -237,12 +286,15 @@ pub fn found(s: &Synced, q: &str) -> Vec<Value> {
     films().iter().filter(|f| { let t = f.title.to_lowercase(); words.iter().all(|w| t.contains(w)) }).map(card).collect()
 }
 
-pub fn answer(s: &Synced) -> Value {
-    let shown = on(s);
-    let channels: Vec<Value> = channels().iter().filter(|_| shown).map(|c| json!({ "key": format!("live|{UID}|{}", c.id), "name": c.name, "about": c.about,
+/// `others`: there is something to watch from that isn't a playlist, or it isn't known yet whether there is.
+pub fn answer(s: &Synced, others: bool) -> Value {
+    let (shown, live) = (on(s), channels_on(s));
+    let full = shown && alone(s) && !others;
+    let channels: Vec<Value> = channels().iter().filter(|_| live).map(|c| json!({ "key": format!("live|{UID}|{}", c.id), "name": c.name, "about": c.about,
         "logo": c.logo, "country": c.country, "language": c.language, "owner": c.owner })).collect();
     let films: Vec<Value> = films().iter().filter(|_| shown).map(card).collect();
-    json!({ "on": shown, "chosen": s.settings.get(SETTING).is_some_and(Value::is_boolean), "channels": channels, "films": films })
+    let discovery = if full { crate::discovery::free() } else { json!({}) };
+    json!({ "on": shown, "chosen": chosen(s, SETTING).is_some(), "channelsOn": live, "full": full, "channels": channels, "films": films, "discovery": discovery })
 }
 
 #[cfg(test)]
@@ -275,7 +327,7 @@ mod tests {
     #[test]
     fn nasas_events_are_on_when_they_are_on_and_shown_again_after() {
         let one = |title: &str, start: Value, end: Value, url: &str| json!({ "title": { "rendered": title }, "content": { "rendered": "<p>Two walk &amp; work.</p>\n" },
-            "meta": { "first_aired_date": start, "end_aired_date": end, "video-url": url } });
+            "meta": { "first_aired_date": start, "end_aired_date": end, "video-url": url }, "parsely": { "meta": { "image": { "url": "https://a/art.jpg" } } } });
         let all = events(&json!([
             one("Launch &#8217;27", json!("1798700000"), json!("1798703600"), "https://a/launch.m3u8"),
             one("Spacewalk", json!(1798542000), json!(1798570920), "https://a/walk.m3u8"),
@@ -292,20 +344,59 @@ mod tests {
         assert!(guide.contains("start=\"20261229190200 +0000\" stop=\"20261231065320 +0000\" channel=\"nasa\"><title>Replay: Spacewalk</title>"), "{guide}");
         assert!(!guide.contains("Replay: Launch") && guide.contains("walk &amp; work"), "{guide}");
         assert_eq!(playing("https://a/other.m3u8".into()), "https://a/other.m3u8");
+
+        // What is on now is the same event, a card for the banner only while it is live.
+        let on = now_of("live|free|nasa", &all, 1798542000);
+        assert_eq!((&on["now"]["live|free|nasa"], &on["event"]["title"], &on["event"]["key"]), (&json!("Spacewalk"), &json!("Spacewalk"), &json!("live|free|nasa")));
+        assert_eq!((&on["event"]["backdrop"], &on["event"]["overview"]), (&json!("https://a/art.jpg?w=1280"), &json!("Two walk & work.")));
+        let after = now_of("live|free|nasa", &all, 1798570920);
+        assert_eq!((&after["now"]["live|free|nasa"], &after["event"]), (&json!("Replay: Spacewalk"), &Value::Null));
+        assert_eq!(now_of("live|free|nasa", &[], 1798570920), json!({ "now": {}, "event": null }));
     }
 
+    /// Nothing added: everything. A playlist: the films stay, the channels only if asked for. Turned off: nothing.
     #[test]
-    fn they_give_way_to_a_playlist_unless_asked_to_stay() {
+    fn beside_a_playlist_the_films_stay_and_the_channels_go() {
+        let says = |s: &Synced| (on(s), channels_on(s), s.every_playlist().contains_key(UID), answer(s, false)["full"] == true);
         let mut s = Synced::default();
-        assert!(on(&s));
+        assert_eq!(says(&s), (true, true, true, true));
+        assert!(answer(&s, false)["discovery"]["featured"].as_array().is_some_and(|f| !f.is_empty()));
+        assert_eq!((&answer(&s, true)["full"], &answer(&s, true)["discovery"]), (&json!(false), &json!({})), "an add-on is a source too");
         s.playlists.insert("p".into(), json!({ "enabled": false }));
-        assert!(on(&s), "one that is off is none");
+        assert_eq!(says(&s), (true, true, true, true), "one that is off is none");
         s.playlists.insert("q".into(), json!({ "enabled": true }));
-        assert!(!on(&s) && !s.every_playlist().contains_key(UID) && s.a_playlist("q").is_some());
-        s.settings.insert(SETTING.into(), json!(true));
-        assert!(on(&s));
-        s.playlists.clear();
+        assert_eq!(says(&s), (true, false, false, false));
+        assert!(s.a_playlist("q").is_some() && s.a_playlist(UID).is_none() && !found(&s, "sintel").is_empty());
         s.settings.insert(SETTING.into(), json!(false));
-        assert!(!on(&s));
+        assert_eq!(says(&s), (false, false, false, false));
+        assert!(answer(&s, false)["films"].as_array().unwrap().is_empty() && found(&s, "sintel").is_empty());
+        s.playlists.clear();
+        assert_eq!(says(&s), (false, false, false, false), "off is off with nothing added too");
+    }
+
+    /// Turned on before the channels had a switch of their own, it meant them as well, and still does.
+    #[test]
+    fn an_earlier_choice_keeps_its_meaning() {
+        fn turn(s: &mut Synced, asked: Value) {
+            for (k, on) in changes(s, &asked) { s.settings.insert(k.into(), json!(on)); }
+        }
+        let mut s = Synced::default();
+        s.playlists.insert("q".into(), json!({ "enabled": true }));
+        s.settings.insert(SETTING.into(), json!(true));
+        assert!(on(&s) && channels_on(&s));
+        turn(&mut s, json!({ "on": false }));
+        assert!(!on(&s) && !channels_on(&s));
+        turn(&mut s, json!({ "on": true }));
+        assert!(on(&s) && channels_on(&s), "they were there before");
+
+        s.settings.clear();
+        turn(&mut s, json!({ "on": false }));
+        turn(&mut s, json!({ "on": true }));
+        assert!(on(&s) && !channels_on(&s), "off and on again brings no channels");
+        turn(&mut s, json!({ "channels": true }));
+        assert!(on(&s) && channels_on(&s));
+        turn(&mut s, json!({ "channels": false }));
+        assert!(on(&s) && !channels_on(&s));
+        assert!(changes(&s, &json!({})).is_empty());
     }
 }

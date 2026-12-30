@@ -1,0 +1,15 @@
+{
+  "featured": ["spring-2019", "nasa-the-flight-of-apollo-11-eagle-has-landed", "sintel-2010", "sprite-fright-2021", "nasa-earth-in-4k", "cosmos-laundromat-2015"],
+  "collections": [
+    {
+      "id": "short-animated",
+      "title": "Short animated films",
+      "films": ["spring-2019", "sintel-2010", "wing-it-2023", "sprite-fright-2021", "big-buck-bunny-2008", "cosmos-laundromat-2015", "glass-half-2015", "elephants-dream-2006"]
+    },
+    {
+      "id": "to-the-moon",
+      "title": "To the Moon and back",
+      "films": ["nasa-the-big-challenge", "nasa-apollo-10-mission-report", "nasa-the-flight-of-apollo-11-eagle-has-landed", "nasa-apollo-12-pinpoint-for-science", "nasa-the-time-of-apollo"]
+    }
+  ]
+}

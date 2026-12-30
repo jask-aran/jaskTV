@@ -14,6 +14,7 @@ mod anime;
 mod api;
 mod cache;
 mod deltas;
+mod discovery;
 mod flight;
 mod free;
 mod handoff;
