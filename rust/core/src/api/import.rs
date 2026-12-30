@@ -127,7 +127,7 @@ struct Origin {
     account: [u8; 8],
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Pending {
     plan: Plan,
     preview: Preview,
@@ -144,22 +144,34 @@ thread_local! {
     static BINDING: RefCell<Option<Origin>> = const { RefCell::new(None) };
 }
 
-fn oracle(core: &Core) -> Origin {
-    let mut h = Sha256::new();
-    match core.link.status() {
-        crate::link::Status::SignedIn { email } => { h.update(b"account"); h.update(email.as_bytes()); }
-        crate::link::Status::Pairing { .. } => h.update(b"pairing"),
-        crate::link::Status::Waiting(_) => h.update(b"waiting"),
-        crate::link::Status::Standalone => h.update(b"standalone"),
+fn signed_in_email(status: &crate::link::Status) -> Option<&str> {
+    match status {
+        crate::link::Status::SignedIn { email } => Some(email),
+        _ => None,
     }
-    if let Some((device, key)) = core.link.identity() {
+}
+
+fn oracle_parts(core: usize, epoch: u64, email: Option<&str>, identity: Option<(&str, &str)>) -> Origin {
+    let mut h = Sha256::new();
+    match email {
+        Some(email) => { h.update(b"account"); h.update(email.as_bytes()); }
+        None => h.update(b"signed-out"),
+    }
+    if let Some((device, key)) = identity {
         h.update(device.as_bytes());
-        h.update(jasktv_engine::crypto::key_to_text(&key).as_bytes());
+        h.update(key.as_bytes());
     }
     let out = h.finalize();
     let mut account = [0u8; 8];
     account.copy_from_slice(&out[..8]);
-    Origin { core: core as *const Core as usize, epoch: core.link.sign_in_epoch(), account }
+    Origin { core, epoch, account }
+}
+
+fn oracle(core: &Core) -> Origin {
+    let status = core.link.status();
+    let email = signed_in_email(&status).map(str::to_string);
+    let identity = core.link.identity().map(|(d, k)| (d, jasktv_engine::crypto::key_to_text(&k)));
+    oracle_parts(core as *const Core as usize, core.link.sign_in_epoch(), email.as_deref(), identity.as_ref().map(|(d, k)| (d.as_str(), k.as_str())))
 }
 
 fn current_origin() -> Option<Origin> {
@@ -167,12 +179,12 @@ fn current_origin() -> Option<Origin> {
 }
 
 fn with_origin<R>(origin: Option<Origin>, f: impl FnOnce() -> R) -> R {
-    struct Put(Option<Option<Origin>>);
+    struct Put(Option<Origin>);
     impl Drop for Put {
         fn drop(&mut self) { BINDING.with(|b| *b.borrow_mut() = self.0.take()); }
     }
     let old = BINDING.with(|b| b.replace(origin));
-    let _put = Put(Some(old));
+    let _put = Put(old);
     f()
 }
 
@@ -321,7 +333,8 @@ fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>,
         ),
         Ok(raw) => {
             let (plan_addons, valid_addons, mut skipped) = split_addons(&raw.addons);
-            let (rows, mut warnings, item_skips) = map_items(&raw.items);
+            let items = enrich_items(&raw.items, series_videos);
+            let (rows, mut warnings, item_skips) = map_items(&items);
             skipped += item_skips;
             if skipped > 0 && warnings.len() < MOST_WARNINGS {
                 warnings.push(format!("Skipped {skipped} item(s) that can’t be imported."));
@@ -339,10 +352,10 @@ fn stremio_preview(target: String, fetched: Result<stremio::RawStremio, String>,
             for row in &rows {
                 if samples.len() >= MOST_SAMPLES { break; }
                 let what = if row.p > 0 { "progress" } else if row.watched { "watched" } else { "saved" };
-                push_sample(&mut samples, what, &row.label);
+                push_sample(&mut samples, what, &safe_label(&row.label, "Item", &[]));
             }
             (
-                Plan { source: Source::Stremio { addons: plan_addons, items: raw.items }, include_secrets, target },
+                Plan { source: Source::Stremio { addons: plan_addons, items }, include_secrets, target },
                 Preview {
                     plan: PlanId(String::new()),
                     source: "stremio",
@@ -414,9 +427,10 @@ fn safe_label(text: &str, fallback: &str, secrets: &[&str]) -> String {
         return fallback.into();
     }
     let lower = clean.to_ascii_lowercase();
-    if clean.contains("://") || clean.contains('@') || clean.contains('?') || lower.contains("token=")
-        || lower.contains("password=") || lower.contains("passwd=") || opaque_id(clean)
-    {
+    let address = clean.contains("://") || lower.starts_with("www.") || lower.contains("token=")
+        || lower.contains("password=") || lower.contains("passwd=") || (clean.contains('@') && !clean.contains(char::is_whitespace));
+    let query = clean.contains('?') && (clean.contains('=') || clean.contains('&'));
+    if address || query || opaque_id(clean) {
         return fallback.into();
     }
     clean.to_string()
@@ -477,7 +491,7 @@ fn parse_at(item: &str, video: &str) -> Option<(i64, i64)> {
     (parts.next().is_none() && season >= 0 && episode >= 0).then_some((season, episode))
 }
 
-/// Decode Stremio's `{videoId}:{length}:{base64(zlib(bits))}` watched bitfield, bounded in both bits and bytes.
+/// Decode Stremio's `{videoId}:{anchorLength}:{base64(zlib(bits))}` watched bitfield, bounded in both bits and bytes.
 fn decode_watched(bitfield: &str) -> Result<Option<(String, usize, Vec<bool>)>, String> {
     let bitfield = bitfield.trim();
     if bitfield.is_empty() {
@@ -485,62 +499,137 @@ fn decode_watched(bitfield: &str) -> Result<Option<(String, usize, Vec<bool>)>, 
     }
     let bad = || "watched history isn’t in a form this import can read".to_string();
     let (head, packed) = bitfield.rsplit_once(':').ok_or_else(bad)?;
-    let (anchor, len) = head.rsplit_once(':').ok_or_else(bad)?;
-    if anchor.is_empty() || packed.len() > 200_000 {
+    let (anchor, anchor_len) = head.rsplit_once(':').ok_or_else(bad)?;
+    if anchor.is_empty() || packed.len() > 400_000 {
         return Err(bad());
     }
-    let len: usize = len.parse().map_err(|_| bad())?;
-    if len == 0 || len > MOST_WATCHED {
+    let anchor_len: usize = anchor_len.parse().map_err(|_| bad())?;
+    if anchor_len == 0 || anchor_len > MOST_WATCHED {
         return Err(bad());
     }
     let packed = base64::engine::general_purpose::STANDARD.decode(packed.trim()).map_err(|_| bad())?;
-    let want = (len + 7) / 8;
+    // The compressed bytes cover the whole show, not just the anchor episode.
+    let most_bytes = MOST_WATCHED / 8 + 1;
     let mut raw = Vec::new();
-    flate2::read::ZlibDecoder::new(&packed[..]).take(want as u64 + 1).read_to_end(&mut raw).map_err(|_| bad())?;
-    if raw.len() > want {
+    flate2::read::ZlibDecoder::new(&packed[..]).take(most_bytes as u64 + 1).read_to_end(&mut raw).map_err(|_| bad())?;
+    if raw.len() > most_bytes {
         return Err(bad());
     }
-    let mut bits = Vec::with_capacity(len);
-    for i in 0..len {
-        let byte = raw.get(i / 8).copied().unwrap_or(0);
-        bits.push(byte & (1u8 << (i % 8)) != 0);
+    let mut bits = Vec::with_capacity(raw.len() * 8);
+    for i in 0..raw.len() * 8 {
+        bits.push(raw[i / 8] & (1u8 << (i % 8)) != 0);
     }
-    Ok(Some((anchor.to_string(), len, bits)))
+    Ok(Some((anchor.to_string(), anchor_len, bits)))
 }
 
-fn ordered_episodes(item: &Value, item_id: &str, anchor: &str, len: usize) -> Option<Vec<Option<(i64, i64)>>> {
-    let videos = item["videos"].as_array().or_else(|| item["meta"]["videos"].as_array());
-    if let Some(videos) = videos.filter(|v| v.len() >= len) {
-        let id_ok = videos[len - 1]["id"].as_str().is_none_or(|id| id == anchor);
-        if id_ok {
-            return Some(videos[..len].iter().map(|v| {
-                match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64())) {
-                    (Some(s), Some(e)) => Some((s, e)),
-                    _ => v["id"].as_str().and_then(|id| parse_at(item_id, id)),
-                }
-            }).collect());
-        }
-    }
-    // Without Stremio's meta list, Stremio's video IDs count a season's episodes from one in order.
-    let (season, episode) = parse_at(item_id, anchor)?;
-    Some((0..len).map(|i| {
-        let back = (len - 1 - i) as i64;
-        let ep = episode - back;
-        (ep >= 1).then_some((season, ep))
-    }).collect())
+fn video_entries(item: &Value, item_id: &str) -> Option<Vec<(Option<String>, (i64, i64))>> {
+    let list = item["videos"].as_array().or_else(|| item["meta"]["videos"].as_array())?;
+    let out: Vec<_> = list.iter().take(4000).filter_map(|v| {
+        let id = v["id"].as_str().map(str::to_string);
+        let at = match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64()).or_else(|| v["number"].as_i64())) {
+            (Some(s), Some(e)) => (s, e),
+            _ => parse_at(item_id, id.as_deref()?)?,
+        };
+        Some((id, at))
+    }).collect();
+    (!out.is_empty()).then_some(out)
 }
 
-fn watched_episodes(item: &Value, item_id: &str, anchor: &str, len: usize, bits: &[bool]) -> (BTreeSet<(i64, i64)>, usize) {
-    let slots = ordered_episodes(item, item_id, anchor, len);
+fn watched_episodes(item: &Value, item_id: &str, anchor: &str, anchor_len: usize, bits: &[bool]) -> (BTreeSet<(i64, i64)>, usize) {
+    let entries = video_entries(item, item_id);
+    let anchor_at = parse_at(item_id, anchor);
+    let found = entries.as_ref().and_then(|all| {
+        let by_id = all.iter().position(|(id, _)| id.as_deref() == Some(anchor));
+        let by_at = || anchor_at.and_then(|at| all.iter().position(|(_, a)| *a == at));
+        by_id.or_else(by_at)
+    });
     let mut watched = BTreeSet::new();
     let mut unresolved = 0;
-    for i in (0..len).filter(|i| bits[*i]) {
-        match slots.as_ref().and_then(|s| s.get(i).copied().flatten()) {
+    for i in (0..bits.len()).filter(|i| bits[*i]) {
+        let mapped = match (entries.as_ref(), found) {
+            (Some(all), Some(anchor_index)) => {
+                let offset = anchor_len as i64 - anchor_index as i64 - 1;
+                let j = i as i64 - offset;
+                (j >= 0).then(|| all.get(j as usize).map(|(_, at)| *at)).flatten()
+            }
+            (None, _) => parse_at(item_id, anchor).and_then(|(season, episode)| {
+                let ep = episode - anchor_len as i64 + 1 + i as i64;
+                (ep >= 1).then_some((season, ep))
+            }),
+            _ => None,
+        };
+        match mapped {
             Some(at) => { watched.insert(at); }
             None => unresolved += 1,
         }
     }
     (watched, unresolved)
+}
+
+fn enrich_items(items: &[Value], fetch: impl Fn(&str) -> Option<Vec<Value>>) -> Vec<Value> {
+    items.iter().map(|item| {
+        let mut out = item.clone();
+        let watched = item["state"]["watched"].as_str().unwrap_or("").trim();
+        let has_videos = item["videos"].is_array() || item["meta"]["videos"].is_array();
+        if item["type"].as_str() == Some("series") && !watched.is_empty() && !has_videos {
+            if let Some(id) = item["_id"].as_str().or_else(|| item["id"].as_str()).map(str::trim).filter(|id| !id.is_empty()) {
+                if let Some(videos) = fetch(id).filter(|v| !v.is_empty()) {
+                    out["videos"] = Value::Array(videos);
+                }
+            }
+        }
+        out
+    }).collect()
+}
+
+fn series_videos(id: &str) -> Option<Vec<Value>> {
+    #[cfg(test)]
+    {
+        let _ = id;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        type Cached = HashMap<String, (Instant, Option<Vec<Value>>)>;
+        static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut held = cache.lock().unwrap();
+        held.retain(|_, (at, videos)| at.elapsed() < if videos.is_some() { Duration::from_secs(600) } else { Duration::from_secs(20) });
+        if let Some((_, videos)) = held.get(id) {
+            return videos.clone();
+        }
+        let fetched = fetch_series_videos(id);
+        if held.len() >= 256 {
+            if let Some(oldest) = held.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                held.remove(&oldest);
+            }
+        }
+        held.insert(id.to_string(), (Instant::now(), fetched.clone()));
+        fetched
+    }
+}
+
+#[cfg(not(test))]
+fn fetch_series_videos(id: &str) -> Option<Vec<Value>> {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(4)).user_agent("jaskTV").build()
+    });
+    let url = format!("https://v3-cinemeta.strem.io/meta/series/{}.json", crate::search::enc(id));
+    let reply = agent.get(&url).call().ok()?;
+    let mut body = Vec::new();
+    reply.into_reader().take(2 << 20).read_to_end(&mut body).ok()?;
+    let answer: Value = serde_json::from_slice(&body).ok()?;
+    let list = answer["meta"]["videos"].as_array()?;
+    let out: Vec<Value> = list.iter().take(4000).filter_map(|v| {
+        let vid = v["id"].as_str()?;
+        let at = match (v["season"].as_i64().or_else(|| v["season_number"].as_i64()), v["episode"].as_i64().or_else(|| v["episode_number"].as_i64()).or_else(|| v["number"].as_i64())) {
+            (Some(s), Some(e)) => (s, e),
+            _ => return None,
+        };
+        Some(json!({ "id": vid, "season": at.0, "episode": at.1 }))
+    }).collect();
+    Some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -581,9 +670,9 @@ fn map_items(items: &[Value]) -> (Vec<PlannedRow>, Vec<String>, u32) {
         }
         let show = kind == "series";
         let raw_name = item["name"].as_str().unwrap_or("").trim();
-        let label = safe_label(raw_name, if show { "Show" } else { "Film" }, &[id]);
-        let meta_name = label.clone();
-        let mut meta = json!({ "id": id, "type": kind, "name": meta_name.clone() });
+        let label = safe_label(raw_name, if show { "Show" } else { "Film" }, &[]);
+        let meta_name = if raw_name.is_empty() { id } else { raw_name };
+        let mut meta = json!({ "id": id, "type": kind, "name": meta_name });
         for key in ["poster", "background", "logo"] {
             if let Some(url) = item[key].as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
                 meta[key] = json!(url);
@@ -706,7 +795,9 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     let old_watched = old.is_some_and(|v| v["watched"].as_bool().unwrap_or(false));
     let old_meta = old.map(|v| v["meta"].clone()).unwrap_or(Value::Null);
     let newer = old.is_none() || row.t > old_t;
-    let (p, d, t) = if newer { (row.p, row.d, row.t) } else { (old_p, old_d, old_t) };
+    // A newer saved/watched flag alone is not a newer position: never erase an existing place with p=0.
+    let take_position = newer && (old.is_none() || row.p > 0);
+    let (p, d, t) = if take_position { (row.p, row.d, row.t) } else { (old_p, old_d, old_t) };
     let saved = old_saved || row.saved;
     let watched = old_watched || row.watched;
     let meta = if old.is_none() || old_meta.is_null() || newer { row.meta.clone() } else { old_meta };
@@ -751,13 +842,57 @@ fn stored_playlist_identity(v: &Value) -> String {
     playlist_identity(t("kind"), t("url"), t("username"), mac)
 }
 
-/// The name a profile is stored under: trimmed and cut to 24 characters, as profiles.rs does.
+/// The name a profile is stored under: cut to 24 characters, then trimmed, as profiles.rs does.
 pub(super) fn profile_name(raw: &str) -> String {
-    raw.trim().chars().take(24).collect()
+    raw.trim().chars().take(24).collect::<String>().trim().to_string()
 }
 
-fn profile_exists(core: &Core, id: &str) -> bool {
-    id == "main" || core.link.shared("pr", id).is_some()
+fn link_profile_exists(link: &crate::link::Link, id: &str) -> bool {
+    id == "main" || link.shared("pr", id).is_some()
+}
+
+fn link_profile_for(link: &crate::link::Link, name: &str, share: impl Fn(&jasktv_engine::records::WireRecord)) -> Result<String, String> {
+    let name = profile_name(name);
+    if name.is_empty() {
+        return Err("Give it a name.".into());
+    }
+    let records: Vec<(String, Value)> = link.synced(|s| {
+        s.shared.iter().filter(|((c, _), _)| c == "pr").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+    });
+    let wanted = name.to_lowercase();
+    if let Some((id, _)) = records.iter().find(|(_, v)| v["name"].as_str().unwrap_or("").trim().to_lowercase() == wanted) {
+        return Ok(id.clone());
+    }
+    if records.len() >= MOST_PROFILES {
+        return Err(format!("There can be {MOST_PROFILES} profiles."));
+    }
+    let id: String = loop {
+        let id: String = jasktv_engine::crypto::random_secret(9).chars().filter(char::is_ascii_alphanumeric).collect();
+        if id != "main" && !records.iter().any(|(k, _)| *k == id) { break id; }
+    };
+    let record = json!({ "at": crate::link::now_ms(), "name": name, "c": 0 });
+    link.put_and_share("pr", &id, record, share)?;
+    Ok(id)
+}
+
+fn link_remember(
+    link: &crate::link::Link,
+    profile: &str,
+    row: &PlannedRow,
+    register: impl FnOnce() -> Result<(), String>,
+    share: impl FnOnce(&jasktv_engine::records::WireRecord),
+) -> Result<XpChange, String> {
+    if !link_profile_exists(link, profile) {
+        return Err("That profile isn’t here any more.".into());
+    }
+    let key = xp_key(profile, row);
+    let (value, change) = merge_xp(link.shared("xp", &key).as_ref(), row);
+    if !change.changed {
+        return Ok(change);
+    }
+    register()?;
+    link.put_and_share("xp", &key, value, share)?;
+    Ok(change)
 }
 
 struct CoreTarget<'a> {
@@ -774,23 +909,18 @@ impl Target for CoreTarget<'_> {
     }
 
     fn profile_exists(&self, profile: &str) -> bool {
-        profile_exists(self.core, profile)
+        link_profile_exists(self.core.link.as_ref(), profile)
     }
 
     fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String> {
-        if !profile_exists(self.core, profile) {
-            return Err("That profile isn’t here any more.".into());
-        }
         // The key names the destination profile explicitly: importing never switches the active one.
-        let key = xp_key(profile, row);
-        let existing = self.core.link.shared("xp", &key);
-        let (value, change) = merge_xp(existing.as_ref(), row);
-        if !change.changed {
-            return Ok(change);
-        }
-        self.core.api.titles.put(row.show, &row.item, row.meta.clone())?;
-        self.core.link.put_and_share("xp", &key, value, |r| self.core.lan.share(r))?;
-        Ok(change)
+        link_remember(
+            self.core.link.as_ref(),
+            profile,
+            row,
+            || self.core.api.titles.put(row.show, &row.item, row.meta.clone()).map(|_| ()),
+            |r| self.core.lan.share(r),
+        )
     }
 
     fn draft_exists(&self, draft: &PlaylistDraft) -> bool {
@@ -799,26 +929,7 @@ impl Target for CoreTarget<'_> {
     }
 
     fn profile_for(&self, name: &str) -> Result<String, String> {
-        let name = profile_name(name);
-        if name.is_empty() {
-            return Err("Give it a name.".into());
-        }
-        let records: Vec<(String, Value)> = self.core.link.synced(|s| {
-            s.shared.iter().filter(|((c, _), _)| c == "pr").map(|((_, k), v)| (k.clone(), v.clone())).collect()
-        });
-        if let Some((id, _)) = records.iter().find(|(_, v)| v["name"].as_str().unwrap_or("").trim().eq_ignore_ascii_case(&name)) {
-            return Ok(id.clone());
-        }
-        if records.len() >= MOST_PROFILES {
-            return Err(format!("There can be {MOST_PROFILES} profiles."));
-        }
-        let id: String = loop {
-            let id: String = jasktv_engine::crypto::random_secret(9).chars().filter(char::is_ascii_alphanumeric).collect();
-            if id != "main" && !records.iter().any(|(k, _)| *k == id) { break id; }
-        };
-        let record = json!({ "at": crate::link::now_ms(), "name": name, "c": 0 });
-        self.core.link.put_and_share("pr", &id, record, |r| self.core.lan.share(r))?;
-        Ok(id)
+        link_profile_for(self.core.link.as_ref(), name, |r| self.core.lan.share(r))
     }
 }
 
@@ -924,7 +1035,7 @@ fn planned_of(v: &Value) -> Option<PlannedRow> {
     };
     let raw_name = v["name"].as_str().or_else(|| v["meta"]["name"].as_str()).unwrap_or("").trim();
     let meta_name = if raw_name.is_empty() { item } else { raw_name };
-    let label = safe_label(raw_name, "Item", &[item]);
+    let label = safe_label(raw_name, "Item", &[]);
     let mut meta = v["meta"].clone();
     if !meta.is_object() {
         meta = json!({ "id": item, "type": if show { "series" } else { "movie" }, "name": meta_name });
@@ -1049,7 +1160,15 @@ fn preview_expired_for_test_after(id: &str, ms: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::{Arc, Barrier, Mutex};
+
+    fn fresh_link(tag: &str) -> (Arc<crate::link::Link>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jasktv-import-{tag}-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        (link, dir)
+    }
 
     struct FakeSink {
         own: Mutex<Vec<PlaylistDraft>>,
@@ -1148,7 +1267,8 @@ mod tests {
             let name = profile_name(name);
             if name.is_empty() { return Err("Give it a name.".into()); }
             let mut s = self.state.lock().unwrap();
-            if let Some((id, _)) = s.profiles.iter().find(|(_, n)| n.eq_ignore_ascii_case(&name)) {
+            let wanted = name.to_lowercase();
+            if let Some((id, _)) = s.profiles.iter().find(|(_, n)| n.trim().to_lowercase() == wanted) {
                 return Ok(id.clone());
             }
             if s.profiles.len() >= MOST_PROFILES { return Err(format!("There can be {MOST_PROFILES} profiles.")); }
@@ -1633,6 +1753,139 @@ mod tests {
         cancel(p2.plan.as_str());
         let p3 = make(&b);
         cancel(p3.plan.as_str());
+    }
+
+    #[test]
+    fn a_watched_bitmap_spanning_two_seasons_uses_ordered_video_ids() {
+        let episodes = |extra: bool| {
+            let mut list: Vec<Value> = Vec::new();
+            if extra {
+                list.push(json!({ "id": "tt10:0:1", "season": 0, "episode": 1 }));
+                list.push(json!({ "id": "tt10:0:2", "season": 0, "episode": 2 }));
+            }
+            for e in 1..=6 {
+                list.push(json!({ "id": format!("tt10:1:{e}"), "season": 1, "episode": e }));
+            }
+            for e in 1..=3 {
+                list.push(json!({ "id": format!("tt10:2:{e}"), "season": 2, "episode": e }));
+            }
+            list
+        };
+        let mut item = show_bitmap("tt10:2:3:9:eJz7zwgAAgEBAQ==", "tt10:2:4");
+        item["_id"] = json!("tt10");
+        for shifted in [false, true] {
+            let videos = episodes(shifted);
+            let enriched = enrich_items(&[item.clone()], |id| (id == "tt10").then(|| videos.clone()));
+            let (rows, warnings, skipped) = map_items(&enriched);
+            assert_eq!((skipped, warnings.len()), (0, 0), "{warnings:?}");
+            let watched: Vec<Option<(i64, i64)>> = rows.iter().filter(|r| r.watched).map(|r| r.at).collect();
+            let wanted: Vec<Option<(i64, i64)>> = (1..=6).map(|e| Some((1, e))).chain((1..=3).map(|e| Some((2, e)))).collect();
+            assert_eq!(watched, wanted, "shifted={shifted}");
+            let partial = rows.iter().find(|r| r.at == Some((2, 4))).unwrap();
+            assert!(!partial.watched);
+        }
+    }
+
+    #[test]
+    fn a_title_with_a_question_mark_keeps_its_real_name() {
+        let mut item = movie_item();
+        item["name"] = json!("Who Framed Roger Rabbit?");
+        let (rows, _, _) = map_items(&[item]);
+        let row = &rows[0];
+        assert_eq!(row.meta["name"].as_str(), Some("Who Framed Roger Rabbit?"));
+        assert_eq!(row.label.as_str(), "Who Framed Roger Rabbit?");
+        let mut item = movie_item();
+        item["_id"] = json!("Doc");
+        item["name"] = json!("What's Up, Doc?");
+        let p = stremio_preview("main".into(), Ok(stremio::RawStremio { addons: vec![], items: vec![item] }), false).unwrap();
+        assert!(p.samples.iter().any(|s| s["name"] == "What's Up, Doc?"), "{:?}", p.samples);
+        let stored = pending(p.plan.as_str()).unwrap();
+        let Source::Stremio { items, .. } = &stored.plan.source else { panic!() };
+        let (rows, _, _) = map_items(items);
+        assert_eq!(rows[0].meta["name"].as_str(), Some("What's Up, Doc?"));
+        assert_eq!(rows[0].label.as_str(), "What's Up, Doc?");
+        cancel(p.plan.as_str());
+    }
+
+    #[test]
+    fn a_newer_saved_row_without_a_position_keeps_existing_progress() {
+        let target = FakeTarget::new();
+        let key = "p:main|ext|movie|tt777|0:0";
+        target.state.lock().unwrap().xp.insert(key.into(), json!({
+            "p": 1_200_000, "d": 7_200_000, "t": 100, "saved": false, "watched": false,
+            "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
+        }));
+        let plan = Plan {
+            source: Source::Nuvio(json!({ "profiles": [{ "target": "main", "name": "Main", "addons": [], "rows": [{
+                "show": false, "item": "tt777", "at": null, "p": 0, "d": 0, "t": 200, "saved": true, "watched": false,
+                "meta": { "id": "tt777", "type": "movie", "name": "A Film" }
+            }] }] })),
+            include_secrets: false, target: "main".into(),
+        };
+        let report = run_apply(&plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!((report.added["saved"].as_u64(), report.added["progress"].as_u64()), (Some(1), Some(0)));
+        let s = target.state.lock().unwrap();
+        let v = s.xp.get(key).unwrap();
+        assert_eq!((v["p"].as_i64(), v["d"].as_i64(), v["t"].as_i64(), v["saved"].as_bool()), (Some(1_200_000), Some(7_200_000), Some(100), Some(true)));
+    }
+
+    #[test]
+    fn signed_out_status_marks_are_the_same_origin() {
+        let pairing = crate::link::Status::Pairing { code: "c".into(), link: "l".into(), fingerprint: "f".into() };
+        let waiting = crate::link::Status::Waiting("waiting".into());
+        let standalone = crate::link::Status::Standalone;
+        let signed = crate::link::Status::SignedIn { email: "sam@example.test".into() };
+        assert_eq!((signed_in_email(&pairing), signed_in_email(&waiting), signed_in_email(&standalone)), (None, None, None));
+        let a = oracle_parts(1, 3, signed_in_email(&pairing), None);
+        let b = oracle_parts(1, 3, signed_in_email(&waiting), None);
+        let c = oracle_parts(1, 3, signed_in_email(&standalone), None);
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_ne!(a.account, oracle_parts(1, 3, signed_in_email(&signed), None).account);
+    }
+
+    #[test]
+    fn link_xp_writes_use_the_named_profile_without_switching() {
+        let (link, dir) = fresh_link("xp");
+        link.put_record("pr", "sam", json!({ "at": 1, "name": "Sam", "c": 1 })).unwrap();
+        link.put_record("pr", "third", json!({ "at": 2, "name": "Third", "c": 2 })).unwrap();
+        let (rows, _, _) = map_items(&[movie_item()]);
+        let row = rows[0].clone();
+        let shared = Cell::new(0u32);
+        let change = link_remember(&link, "sam", &row, || {
+            link.remember_position("main|movie|playing", json!({ "p": 1000, "d": 2000, "t": 50 }));
+            link.set_profile("third");
+            Ok(())
+        }, |_| shared.set(shared.get() + 1)).unwrap();
+        assert!(change.changed && change.saved);
+        assert_eq!(link.profile().as_str(), "third", "a profile switch made during the write stays");
+        assert_eq!(link.synced(|s| s.positions.get("main|movie|playing").cloned()).unwrap()["p"].as_i64(), Some(1000));
+        assert!(link.shared("xp", "p:sam|ext|movie|tt0133093|0:0").is_some());
+        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
+        assert_eq!(shared.get(), 1);
+        let err = link_remember(&link, "deleted", &row, || Ok(()), |_| {}).unwrap_err();
+        assert_eq!(err, "That profile isn’t here any more.");
+        assert!(link.shared("xp", "p:main|ext|movie|tt0133093|0:0").is_none());
+        drop(link);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn link_profile_creation_does_not_switch_active_and_respects_names() {
+        let (link, dir) = fresh_link("profiles");
+        let shared = Cell::new(0u32);
+        let cut = "12345678901234567890123 x";
+        assert_eq!(profile_name(cut).as_str(), "12345678901234567890123");
+        let id1 = link_profile_for(&link, cut, |_| shared.set(shared.get() + 1)).unwrap();
+        assert_eq!(link.profile().as_str(), "main", "making a profile leaves the active one alone");
+        assert_eq!(link.shared("pr", &id1).unwrap()["name"].as_str(), Some("12345678901234567890123"));
+        assert_eq!(link_profile_for(&link, cut, |_| shared.set(shared.get() + 1)).unwrap().as_str(), id1.as_str(), "the cut name is found on retry");
+        let emile = link_profile_for(&link, "Émile", |_| shared.set(shared.get() + 1)).unwrap();
+        assert_eq!(link_profile_for(&link, "émile", |_| shared.set(shared.get() + 1)).unwrap().as_str(), emile.as_str(), "case-insensitive Unicode name matching");
+        assert_eq!(shared.get(), 2, "two profiles are created and each record is shared once");
+        assert_eq!(link.profile().as_str(), "main");
+        drop(link);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
