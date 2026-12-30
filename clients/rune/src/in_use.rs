@@ -357,6 +357,11 @@ impl State {
 
     /// Has the other device let go of the stream, then plays here.
     pub fn stop_it_there(&mut self) {
+        #[cfg(engine)]
+        if self.multiview.is_some() && self.mv_holder.is_some() && self.mv_holder_key.is_some() {
+            self.stop_mv_holder();
+            return;
+        }
         let Some(p) = &mut self.play else { return };
         let Some(h) = p.in_use.holder.clone().filter(|_| !p.in_use.stopping) else { return };
         (p.in_use.stopping, p.in_use.failed) = (true, None);

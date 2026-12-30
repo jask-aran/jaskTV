@@ -128,6 +128,26 @@ impl Guide {
         p.video.filter(|v| p.media_key == media_key && v.failed().is_none())
     }
 
+    /// Takes a preview off the page with its key and player, so a chooser can reuse it or drop it; none when there
+    /// was no preview or it had not opened yet.
+    #[cfg(engine)]
+    pub(crate) fn lift_preview(&mut self) -> Option<(String, Box<dyn crate::backend::Backend>)> {
+        let p = self.preview.take()?;
+        Some((p.media_key, p.video?))
+    }
+
+    /// Test stand-in for a preview already showing `media_key` with `video`; true while it still has a player.
+    #[cfg(all(test, engine))]
+    pub(crate) fn test_preview(&mut self, media_key: &str, video: Box<dyn crate::backend::Backend>) {
+        let mut p = Preview::new("test", Vec::new());
+        p.media_key = media_key.to_string();
+        p.video = Some(video);
+        p.until = f64::MAX;
+        self.preview = Some(p);
+    }
+    #[cfg(all(test, engine))]
+    pub(crate) fn test_preview_live(&self) -> bool { self.preview.as_ref().is_some_and(|p| p.video.is_some()) }
+
     fn previews(&self, e: &Event) -> Option<&Preview> { self.preview.as_ref().filter(|p| p.event == e.id) }
 }
 
