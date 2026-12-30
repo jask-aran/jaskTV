@@ -243,7 +243,7 @@ pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
 
 /// The phone page's QR while `form` is the open Settings form on a TV.
 fn phone_qr(s: &State, form: &str) -> Option<El> {
-    if !on_tv() || s.dest != Dest::Settings || s.settings_form != Some(form) { return None; }
+    if !on_tv() || s.dest != Dest::Settings { return None; }
     let qr: Vec<String> = s.phone_form_now(form)?.get("qr")?.as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect();
     (!qr.is_empty()).then(|| inset(row().w_full().justify_center().child(qr_block_sized(&qr, 140.0))))
 }
@@ -407,11 +407,13 @@ fn add_playlist(s: &State) -> Vec<El> {
         _ => fields.child(line(text_field(&s.pl_user, "pl-user", crate::t!("Xtream username"), |s| &mut s.pl_user)))
             .child(line(text_field(&s.pl_pass, "pl-pass", crate::t!("Xtream password"), |s| &mut s.pl_pass))),
     };
-    vec![
+    let mut out = vec![
         setting_choice(crate::t!("Kind"), None, segmented("pl-kind", &["Xtream", "M3U", "Stalker"], s.pl_kind as usize, |s, i, tx| { s.pl_kind = i as u8; s.stir(tx); })),
         inset(fields),
         inset(row().gap(10.0).child(main_button("add-playlist", crate::t!("Add playlist"), |s, _| s.add_playlist())).child(button("cancel-playlist", crate::t!("Cancel"), |s, _| s.adding_playlist = false))),
-    ]
+    ];
+    if let Some(qr) = phone_qr(s, "xtream") { out.push(qr.key("playlist-qr")); }
+    out
 }
 
 fn addons(s: &State) -> Vec<El> {
@@ -1202,6 +1204,22 @@ mod tests {
         let all = keys(&rt);
         assert!(all.iter().any(|k| k == "addon-address") && all.iter().any(|k| k == "addon-add"), "the add-on form is drawn");
         assert!(all.iter().any(|k| k.starts_with("qr-")), "the phone page's code is drawn beside the add-on form");
+    }
+
+    /// On a TV the Settings add-playlist form shows the phone page's code too, as setup's playlist form does.
+    #[test]
+    fn a_tv_settings_add_playlist_form_shows_the_phone_code() {
+        if !crate::ui::on_tv() { return; }
+        let rt = settings_rt(Page::Sources, |s| {
+            s.adding_playlist = true;
+            s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+            s.phone_form_tag = Some(("xtream", s.phone_form_gen));
+            s.phone_form_asked = Some("xtream");
+            s.phone_form_at = 1e9;
+        });
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "pl-url") && all.iter().any(|k| k == "add-playlist"), "the playlist form is drawn");
+        assert!(all.iter().any(|k| k.starts_with("qr-")), "the phone page's code is drawn beside the playlist form");
     }
 
     /// The IntroDB switch is saved for this device.

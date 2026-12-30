@@ -245,6 +245,7 @@ impl State {
             Some(Step::Playlist) => "xtream",
             Some(Step::Addon) => "addon",
             Some(Step::Server(kind)) => kind.origin(),
+            None if self.dest == Dest::Settings && self.adding_playlist => "xtream",
             None if self.dest == Dest::Settings => match self.settings_form {
                 Some("mdblist") => "mdblist",
                 Some("addon") => "addon",
@@ -315,7 +316,7 @@ impl State {
         let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
         let from_settings = self.dest == Dest::Settings
-            && self.settings_form.as_deref().is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some());
+            && (self.adding_playlist || self.settings_form.as_deref().is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()));
         if !in_setup && !from_settings && added != Some("mdblist") { return; }
         let what = match added {
             Some("playlist") => Added::Playlist,
@@ -333,6 +334,16 @@ impl State {
         // The page may have switched tabs, so a form it was opened for is done whichever kind came back.
         if self.settings_form.is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
         match what {
+            Added::Playlist => {
+                self.adding_playlist = false;
+                self.pl_name = rune::TextEdit::new("");
+                self.pl_url = rune::TextEdit::new("");
+                self.pl_user = rune::TextEdit::new("");
+                self.pl_pass = rune::TextEdit::new("").secure();
+                self.pl_mac = rune::TextEdit::new("");
+                self.playlist_note = Some(crate::t!("Playlist added. Its lists are loading.").into());
+                self.server_note = None;
+            }
             Added::Addon => {
                 self.addon_edit = rune::TextEdit::new("");
                 self.addon_note = None;
@@ -747,6 +758,30 @@ mod tests {
             "open": true, "qr": [], "added": { "what": "addon", "form": "addon" } }), tx));
         assert_eq!(rt.state.settings_form, None, "the add-on form closes when the phone filled it in");
         assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none(), "what was typed and its stale note are gone");
+    }
+
+    /// A phone adding a playlist from Settings closes the TV's form and clears what was typed there, as adding it there does.
+    #[test]
+    fn a_phone_adds_a_playlist_from_settings() {
+        let mut rt = runtime(false, |s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Sources);
+            s.adding_playlist = true;
+            s.pl_name = rune::TextEdit::new("Home");
+            s.pl_url = rune::TextEdit::new("http://iptv.test");
+            s.pl_user = rune::TextEdit::new("u");
+            s.pl_pass = rune::TextEdit::new("secret").secure();
+            s.pl_mac = rune::TextEdit::new("AA:BB:CC:DD:EE:FF");
+            s.playlist_note = Some("stale".into());
+        });
+        assert_eq!(rt.state.phone_form_name(), "xtream");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({
+            "open": true, "qr": [], "added": { "what": "playlist", "uid": "u-1", "form": "xtream" } }), tx));
+        assert!(!rt.state.adding_playlist, "the playlist form closes when the phone filled it in");
+        assert!(rt.state.pl_name.text.is_empty() && rt.state.pl_url.text.is_empty() && rt.state.pl_user.text.is_empty()
+            && rt.state.pl_pass.text.is_empty() && rt.state.pl_mac.text.is_empty(), "what was typed is gone");
+        assert_eq!(rt.state.playlist_added.as_deref(), Some("u-1"));
+        assert_eq!(rt.state.playlist_note.as_deref(), Some(crate::t!("Playlist added. Its lists are loading.")), "the same note as adding it here");
     }
 
     /// A TV's phone page is only shown for the form it was asked for, and a late reply for an old form is dropped.
