@@ -78,6 +78,24 @@ pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
     col().gap(3.0).items_center().child(pill).child(label(pad_text(sport), if on_tv() { 10.5 } else { 11.5 }, 400.0, white(0.55)).truncate())
 }
 
+/// A guide cell's compact Record icon: the same gate, mark and set badge as `record_pill`, with no pad label
+/// beside it, so its width cannot squeeze the programme's title out of a narrow cell. The pad stays in its help.
+pub(super) fn record_icon(s: &State, key: &str, what: RuleWhat) -> El {
+    if !rec::enabled() { return el(); }
+    let set = s.rec.rules.contains(&what.mark());
+    let sport = matches!(what, RuleWhat::Team { .. } | RuleWhat::Game { .. });
+    if set {
+        el().key(key.to_string()).role("button").label("Recording set").help("Recording set").size(24.0, 24.0).radius(12.0).center()
+            .child(icon(&icons::CHECK, 13.0).color(c(0x7BD88F)))
+    } else {
+        let help = format!("{} · {}", what.label(), pad_text(sport));
+        el().key(key.to_string()).role("button").label(what.label()).help(help).size(24.0, 24.0).radius(12.0).center().cursor(Cursor::Pointer)
+            .hover_fill(white(0.12)).press_fill(white(0.24)).focusable(true).press_on_return().tv().focus_fill(white(0.18))
+            .on_press({ let what = what.clone(); move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()) })
+            .child(icon(&icons::CALENDAR, 13.0).color(Color::WHITE))
+    }
+}
+
 /// Record a show's new episodes, from its title page.
 pub(super) fn series_button(s: &State, title: &str) -> El {
     record_pill(s, "rec-series", RuleWhat::Series { title: title.to_string(), source: String::new(), stream: String::new() })
@@ -126,9 +144,15 @@ fn others_warning(s: &State, verb: &str, job: &str, device: &str) -> String {
 
 fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done: Option<&DoneRow>) -> El {
     let mut acts = row().w_full().flex_wrap().gap(8.0).items_center().pt(4.0);
+    let local = s.rec.here().map(|d| d.id.as_str());
     let playable = match kind {
-        Tab::Now => s.rec.now.iter().find(|r| r.job == job).is_some_and(|r| r.state == "recording" || r.bytes > 0 || !r.parts.is_empty()),
-        Tab::Done => done.is_some_and(|d| d.bytes > 0 && d.state != "missed"),
+        Tab::Now => s.rec.now.iter().find(|r| r.job == job).is_some_and(|r| {
+            local == Some(r.device.as_str()) && (r.state == "recording" || r.bytes > 0 || !r.parts.is_empty())
+        }),
+        Tab::Done => done.is_some_and(|d| {
+            d.state != "missed" && d.bytes > 0 && (d.parts.iter().any(|p| local == Some(p.device.as_str()) && p.bytes > 0)
+                || (d.parts.is_empty() && local == Some(d.device.as_str())))
+        }),
         Tab::Upcoming => false,
     };
     if playable {
@@ -827,16 +851,25 @@ mod tests {
         frames(&mut rt, 6);
         press(&mut rt, "rec-done-0");
         frames(&mut rt, 6);
-        assert!(rt.presented("rec-play").is_some(), "a finished recording has Play");
+        assert!(rt.presented("rec-play").is_some(), "a finished recording on this device has Play");
         press(&mut rt, "rec-play");
         frames(&mut rt, 6);
         let play = rt.state.play.as_ref().expect("the finished recording plays");
         assert_eq!(play.item.media_key, "rec|done-1");
 
+        // A finished recording held only by another device has no Play: core's file route serves only this device's files.
+        let mut rt = runtime("", |s| rec::sample(s, ""));
+        press(&mut rt, "rec-tab-done");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-done-1");
+        frames(&mut rt, 6);
+        assert!(rt.presented("rec-remove").is_some(), "the remote recording still opens its other actions");
+        assert!(rt.presented("rec-play").is_none(), "no Play for a recording held by another device");
+
         let mut rt = runtime("", |s| { rec::sample(s, ""); s.rec.tab = Tab::Now; });
         press(&mut rt, "rec-now-0");
         frames(&mut rt, 6);
-        assert!(rt.presented("rec-play").is_some(), "a recording being written has Play");
+        assert!(rt.presented("rec-play").is_some(), "a recording being written here has Play");
         press(&mut rt, "rec-play");
         frames(&mut rt, 6);
         let play = rt.state.play.as_ref().expect("the growing recording plays");
@@ -883,6 +916,41 @@ mod tests {
         rt.update(|s, tx| s.select(Dest::Live, tx));
         frames(&mut rt, 6);
         assert!(!rt.state.rec.streams_open, "leaving Settings closes its streams view");
+    }
+
+    /// Play closes the open row, and Back takes a player or a title page over the Library before an open row.
+    #[test]
+    fn back_leaves_the_player_and_a_title_page_before_an_open_recordings_row() {
+        let mut rt = runtime("", |s| { rec::sample(s, ""); s.rec.tab = Tab::Now; });
+        press(&mut rt, "rec-now-0");
+        frames(&mut rt, 6);
+        assert_eq!(rt.state.rec.open.as_deref(), Some("job-now"));
+        press(&mut rt, "rec-play");
+        frames(&mut rt, 6);
+        assert!(rt.state.play.is_some());
+        assert!(rt.state.rec.open.is_none(), "Play closes the row under the player");
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };
+        rt.key(esc.clone());
+        rt.key_up(esc.clone());
+        frames(&mut rt, 6);
+        assert!(rt.state.play.is_none(), "the first Back leaves the player");
+
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            s.rec.open = Some("job-2".into());
+            let card = crate::Card { key: "show:1".into(), tmdb: Some(1), show: true, title: "Blue Planet II".into(), ..Default::default() };
+            let page = crate::model::TitlePage { own: vec![crate::model::Episode { season: 1, episode: 1, media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
+            s.open = vec![crate::Open { card, page: Some(page), season: 1, downloaded_only: false, guide: vec![], late: false, sources: None, person: None }];
+        });
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        rt.key(esc.clone());
+        rt.key_up(esc);
+        frames(&mut rt, 6);
+        assert!(rt.state.open.is_empty(), "Back closes the title page over the Library before the row");
+        assert_eq!(rt.state.rec.open.as_deref(), Some("job-2"), "the open row underneath keeps its place");
     }
 
     /// The clash card sits whole under the player's title bar and clear of the back button, title, clock, seek bar

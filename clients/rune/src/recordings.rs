@@ -340,6 +340,10 @@ impl Recordings {
         self.devices.iter().find(|d| d.id == id).map_or_else(|| if id.is_empty() { "a device".into() } else { id.to_string() }, |d| if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() })
     }
 
+    /// Core's snapshot lists the device it runs on first (routes.rs:435), so this is the one whose files
+    /// `/api/recordings/file` serves; files held only by other devices are not playable from here.
+    pub(crate) fn here(&self) -> Option<&DeviceRow> { self.devices.first().filter(|d| !d.id.is_empty()) }
+
     /// Jobs listed under Upcoming: one running now belongs in Now alone.
     pub(crate) fn scheduled(&self) -> impl Iterator<Item = &JobRow> + '_ {
         self.upcoming.iter().filter(|j| !self.now.iter().any(|r| r.job == j.id))
@@ -529,6 +533,7 @@ impl State {
     /// Plays a recording through core's file route: finished, or still growing while the job records.
     pub(crate) fn play_recording(&mut self, job: &str, title: &str, episode: Option<&str>) {
         let title = match episode.filter(|e| !e.is_empty()) { Some(e) => format!("{title} · {e}"), None => title.to_string() };
+        self.rec.open = None;
         self.play(crate::Playing { media_key: format!("rec|{job}"), title, ..Default::default() }, vec![]);
     }
 }

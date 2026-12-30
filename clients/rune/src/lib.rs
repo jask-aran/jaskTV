@@ -11603,7 +11603,6 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if ev.key == Key::Escape && !tx.key_repeat() && s.rec.ask.take().is_some() { return true; }
-    if ev.key == Key::Escape && !tx.key_repeat() && s.dest == Dest::Library && s.rec.open.take().is_some() { return true; }
     if s.account_open && !ui::on_tv() && ev.key == Key::Enter && !tx.key_repeat() && tx.focused() == Some("profile-name") { s.save_profile(); return true; }
     #[cfg(engine)]
     if s.play.is_none() && s.multiview.is_some() && ev.key == Key::Escape && !tx.key_repeat() {
@@ -12006,6 +12005,8 @@ fn on_key_inner(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if !s.open.is_empty() => { s.back(tx); true }
         Key::Escape if !s.query.text.is_empty() => { s.query = TextEdit::new(""); true }
         Key::Escape if s.personal_collection.is_some() => { s.back(tx); true }
+        // Only with nothing else over the Library: a player or title page takes Back first.
+        Key::Escape if s.dest == Dest::Library && !tx.key_repeat() && s.rec.open.take().is_some() => true,
         Key::Escape if s.dest == Dest::Settings && !tx.key_repeat() && s.settings_back(tx) => true,
         _ => { tx.wake_after(std::time::Duration::from_millis(150)); false }
     }

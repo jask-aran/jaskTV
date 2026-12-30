@@ -829,28 +829,25 @@ fn station_row(s: &State, i: usize, width: f32, side: f32) -> El {
                 .help(tf!("live.programmeInfo", "title" => title, "info" => info));
             let ahead = *start > g.now;
             let set = ahead && !s.asked.reminders.is_empty() && s.reminded(&reminder_id(&ch.key, *start));
-            if w > 170.0 {
+            // A recording is only for airings still ahead or on now; the compact icon leaves the title its room.
+            let record = (*stop > g.now && crate::recordings::enabled()).then(|| {
                 let (source, stream) = crate::recordings::stream_parts(&ch.key);
-                let record = crate::ui::recordings::programme_button(s, &format!("rec-guide-{}-{start}", ch.key), title, source, stream, &ch.name, *start, *stop);
+                let what = crate::recordings::RuleWhat::Programme { title: title.to_string(), source: source.to_string(), stream: stream.to_string(), channel: ch.name.clone(), at: *start, end: *stop };
+                crate::ui::recordings::record_icon(s, &format!("rec-guide-{}-{start}", ch.key), what)
+            });
+            if w > 170.0 {
                 block = block.px(10.0).justify_center().child(row().w_full().gap(8.0).items_center()
                     .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
                         .child(label(title, 14.0, 600.0, c(INK)).truncate())
                         .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink())))
-                    .child(record));
+                    .children(record));
             } else if w > 60.0 {
-                let (source, stream) = crate::recordings::stream_parts(&ch.key);
-                let what = crate::recordings::RuleWhat::Programme { title: title.clone(), source: source.to_string(), stream: stream.to_string(), channel: ch.name.clone(), at: *start, end: *stop };
-                let help = format!("{} · {}", what.label(), crate::recordings::pad_text(false));
-                let rec = el().key(format!("rec-guide-{}-{start}", ch.key)).size(24.0, 24.0).radius(12.0).center()
-                    .focusable(true).press_on_return().tv().focus_fill(white(0.18)).help(help)
-                    .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
-                    .child(icon(&icons::CALENDAR, 13.0).color(Color::WHITE));
                 block = block
                     .px(10.0)
                     .justify_center()
                     .gap(4.0)
                     .child(label(title, 14.0, 600.0, c(INK)).truncate())
-                    .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink()).child(rec));
+                    .child(row().gap(6.0).items_center().children(set.then(|| icon(&icons::BELL, 12.0).color(c(INK)))).child(label(info, 12.0, 400.0, c(DIM)).truncate().shrink()).children(record));
             }
             if ahead {
                 let start = *start;
@@ -3124,6 +3121,91 @@ mod tests {
         assert!(rt.state.rec.rules.contains(&format!("programme|p|1|{start}")), "the guide rule was recorded: {:?}", rt.state.rec.rules);
     }
 
+    /// Guide cells use a compact Record icon with no pad label, so a title keeps its room; the icon follows the
+    /// preview gate, the set badge and shows no recording for a past programme.
+    #[test]
+    fn guide_record_icons_keep_titles_and_follow_the_gate_set_state_and_past() {
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let mut rt = runtime(View::Guide, size, |g| {
+            g.refresh = f64::MAX; g.sport_at = f64::MAX; g.tv_at = f64::MAX; g.browse_at = f64::MAX; g.now_at = f64::MAX;
+        });
+        let (mut long, mut short) = (0i64, 0i64);
+        rt.update(|s, _| {
+            s.rec.made_up = true;
+            long = s.live.now + MIN;
+            short = long;
+            s.rec.rules.insert(format!("programme|p|3|{short}"));
+            let ch = |key: &str, name: &str, schedule: usize| Channel { key: key.into(), name: name.into(), category: "News".into(), logo: None, favourite: false, schedule: Some(schedule), saved_order: None, group: None, header: false };
+            s.live.data = Window {
+                channels: vec![ch("p|2", "Two", 0), ch("p|3", "Three", 1)],
+                groups: vec![],
+                schedules: vec![vec![(long, long + 35 * MIN, "Long Show".into())], vec![(short, short + 25 * MIN, "Short Show".into())]],
+                from: long - DAY, until: long + DAY,
+                stale: false, preferred_regions: vec![], guide_loading: false, sorting: false, cached: false, categories: Default::default(),
+            };
+            s.live.origin = long;
+            s.live.x = 0.0;
+            s.live.group = Group::All;
+            s.live.filter();
+        });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        let (long_key, short_key) = (format!("rec-guide-p|2-{long}"), format!("rec-guide-p|3-{short}"));
+        // The long show's title is not squeezed to nothing by a pad label, and no pad label is drawn in the cell.
+        let title = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Long Show")).expect("the long programme's title");
+        assert!(title.rect[2] > 80.0, "the guide cell gives its title room: {:?}", title.rect);
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Starts 2 min early"))), "the pad is help, not cell text");
+        let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(long_key.as_str())).and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("Record · Starts 2 min early · Ends 5 min late"), "the icon keeps the pad in its help");
+        let short_help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(short_key.as_str())).and_then(|e| e.help);
+        assert_eq!(short_help.as_deref(), Some("Recording set"), "a set narrow cell reads as recording set");
+        crate::ui::settings::as_website(|| {
+            let mut rt = runtime(View::Guide, size, |g| {
+                g.refresh = f64::MAX; g.sport_at = f64::MAX; g.tv_at = f64::MAX; g.browse_at = f64::MAX; g.now_at = f64::MAX;
+            });
+            rt.update(|s, _| {
+                s.rec.made_up = true;
+                s.rec.rules.insert(format!("programme|p|3|{short}"));
+                let ch = |key: &str, name: &str, schedule: usize| Channel { key: key.into(), name: name.into(), category: "News".into(), logo: None, favourite: false, schedule: Some(schedule), saved_order: None, group: None, header: false };
+                s.live.data = Window {
+                    channels: vec![ch("p|2", "Two", 0), ch("p|3", "Three", 1)], groups: vec![],
+                    schedules: vec![vec![(long, long + 35 * MIN, "Long Show".into())], vec![(short, short + 25 * MIN, "Short Show".into())]],
+                    from: long - DAY, until: long + DAY, stale: false, preferred_regions: vec![], guide_loading: false, sorting: false, cached: false, categories: Default::default(),
+                };
+                s.live.origin = long;
+                s.live.x = 0.0;
+                s.live.group = Group::All;
+                s.live.filter();
+            });
+            for _ in 0..20 { rt.frame(1.0 / 60.0); }
+            assert!(rt.presented(&long_key).is_none(), "the website preview shows no wide Record control");
+            assert!(rt.presented(&short_key).is_none(), "nor a narrow one");
+        });
+
+        // Past and current programmes, and nothing for the past.
+        let mut rt = runtime(View::Guide, size, |g| {
+            g.refresh = f64::MAX; g.sport_at = f64::MAX; g.tv_at = f64::MAX; g.browse_at = f64::MAX; g.now_at = f64::MAX;
+        });
+        let mut past = 0i64;
+        rt.update(|s, _| {
+            s.rec.made_up = true;
+            let t = s.live.now;
+            let origin = t - 30 * MIN;
+            past = origin;
+            s.live.data = Window {
+                channels: vec![Channel { key: "p|1".into(), name: "One".into(), category: "News".into(), logo: None, favourite: false, schedule: Some(0), saved_order: None, group: None, header: false }],
+                groups: vec![],
+                schedules: vec![vec![(origin, origin + 25 * MIN, "Past Show".into()), (origin + 25 * MIN, origin + 50 * MIN, "Current Show".into())]],
+                from: origin - DAY, until: origin + DAY, stale: false, preferred_regions: vec![], guide_loading: false, sorting: false, cached: false, categories: Default::default(),
+            };
+            s.live.origin = origin;
+            s.live.x = 0.0;
+            s.live.group = Group::All;
+            s.live.filter();
+        });
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented(&format!("rec-guide-p|1-{past}")).is_none(), "a past programme offers no recording");
+        assert!(rt.presented(&format!("rec-guide-p|1-{}", rt.state.live.now - 5 * MIN)).is_some(), "a programme on now offers recording");
+    }
 }
 
 #[cfg(test)]
