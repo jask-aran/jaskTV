@@ -88,7 +88,10 @@ pub(crate) fn media_button(s: &mut State, tx: &mut Tx, button: i32, at: i64) {
             // One that waits for more of the film is paused by it too.
             let on = match button { 0 => true, 1 => false, _ => s.play.as_ref().is_some_and(|p| !p.going()) };
             if !on {
+                #[cfg(engine)]
                 if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { v.set_playing(false); }
+                #[cfg(not(engine))]
+                if s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
                 crate::rooms::player_moved(s);
             } else if !s.play.as_ref().is_some_and(|p| p.playing()) { s.toggle_player(); }
         },
