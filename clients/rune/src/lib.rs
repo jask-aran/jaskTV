@@ -4843,6 +4843,11 @@ impl State {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     fn follow_pc(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EVERY: f64 = 5.0;
+        // Core's glance parses the media library under its lock; a first picture must not wait for that.
+        if !crate::startup::ready() {
+            tx.wake_after(std::time::Duration::from_millis(100));
+            return false;
+        }
         if now < self.pc_at + EVERY {
             tx.wake_after(std::time::Duration::from_secs_f64((self.pc_at + EVERY - now).max(0.05)));
             return false;

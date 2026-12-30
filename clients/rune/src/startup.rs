@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 static BEGAN: OnceLock<Instant> = OnceLock::new();
 static DONE: AtomicBool = AtomicBool::new(false);
+/// Set when the first artwork has arrived; `DONE` also ends the wait when the launch times out.
+static PICTURED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! { static TEST_READY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
 /// The app's steps, in the order they are printed.
 const STEPS: [(&str, &str); 13] = [
@@ -30,8 +35,24 @@ pub fn begin() {
 }
 
 pub fn mark(step: &'static str) {
-    if !DONE.load(Ordering::Relaxed) { rune::marks::mark(step); }
+    if !DONE.load(Ordering::Relaxed) {
+        if step == "app.art.first" { PICTURED.store(true, Ordering::Relaxed); }
+        rune::marks::mark(step);
+    }
 }
+
+/// Whether the first picture has arrived, or the launch is no longer being timed: work that can wait for it starts after.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+pub fn ready() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(on) = TEST_READY.with(|c| c.get()) { return on; }
+    }
+    PICTURED.load(Ordering::Relaxed) || DONE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_ready_for_test(on: Option<bool>) { TEST_READY.with(|c| c.set(on)); }
 
 /// Whether the launch is still being timed: what poll and the view ask before looking at pictures.
 pub fn open() -> bool { !DONE.load(Ordering::Relaxed) }

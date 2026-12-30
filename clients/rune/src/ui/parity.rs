@@ -845,10 +845,17 @@ fn torrent_only_addons_say_computer_not_pc() {
     assert_eq!(said.as_deref(), Some("An add-on only has torrents for this. They play on your computer, or through a home server."));
 }
 
+struct ReadyForTest;
+impl ReadyForTest {
+    fn new(on: bool) -> Self { crate::startup::set_ready_for_test(Some(on)); ReadyForTest }
+}
+impl Drop for ReadyForTest { fn drop(&mut self) { crate::startup::set_ready_for_test(None); } }
+
 /// A computer asks core how its server stands each few seconds, as Windows' tray does, and drops a stale answer.
 #[test]
 fn a_computer_hears_its_glance() {
     if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
+    let _ready = ReadyForTest::new(true);
     let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
     rt.update(|s, tx| { assert!(s.follow_pc(100.0, tx), "the first look is due"); });
     assert!(rt.state.pc.is_none(), "no core in a test: the stale story is dropped");
@@ -856,6 +863,22 @@ fn a_computer_hears_its_glance() {
     assert!(rt.state.pc.is_some(), "not asked again within the interval");
     rt.update(|s, tx| { assert!(s.follow_pc(106.0, tx)); });
     assert!(rt.state.pc.is_none(), "asked again after it, and core is still not here");
+}
+
+/// Before the first picture the glance is not asked: it reads core's media library, and the first picture must not wait for it.
+#[test]
+fn a_computer_waits_for_the_first_picture_before_its_glance() {
+    if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
+    {
+        let _ready = ReadyForTest::new(false);
+        let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
+        rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "nothing is asked before the first picture"));
+        assert!(rt.state.pc.is_some(), "the old glance stays when no new one is asked");
+    }
+    let _ready = ReadyForTest::new(true);
+    let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
+    rt.update(|s, tx| assert!(s.follow_pc(100.0, tx), "the first look after the picture is due"));
+    assert!(rt.state.pc.is_none(), "core is asked once the picture is there");
 }
 
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old

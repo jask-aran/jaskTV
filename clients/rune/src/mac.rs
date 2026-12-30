@@ -226,8 +226,6 @@ impl PlaneRecycler for Pool { fn recycle(&self, planes: [Vec<u8>; 2]) { let [a, 
 /// The app's settings that need a folder: macOS keeps them in Application Support and Linux in ~/.local/share, where Windows has %APPDATA%. Every
 /// path in the app that asks for `APPDATA` then finds it. Called first, before any other thread runs.
 pub fn init() {
-    // mpv formats numbers by the locale: "1.5" must not become "1,5". Once, before any player thread runs.
-    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     app_folder();
     keep_log();
 }
@@ -340,6 +338,8 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         if fall_back { film = None; }
     }
 
+    // mpv formats numbers by the locale: "1.5" must not become "1,5".
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()); }
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err("couldn't start the player".into()); }
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
