@@ -108,6 +108,7 @@ thread_local! {
     static ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DONE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -115,6 +116,12 @@ pub(crate) fn clear_clash_calls() { CLASH_CALLS.with(|c| c.set(0)); }
 
 #[cfg(test)]
 pub(crate) fn clash_calls() -> usize { CLASH_CALLS.with(|c| c.get()) }
+
+#[cfg(test)]
+pub(crate) fn clear_mark_calls() { MARK_CALLS.with(|c| c.set(0)); }
+
+#[cfg(test)]
+pub(crate) fn mark_calls() -> usize { MARK_CALLS.with(|c| c.get()) }
 
 #[cfg(test)]
 pub(crate) fn clear_done_sorts() { DONE_SORTS.with(|c| c.set(0)); }
@@ -241,11 +248,28 @@ impl RuleWhat {
 
     /// What it is marked as once set, so the button becomes a badge.
     pub(crate) fn mark(&self) -> String {
+        #[cfg(test)]
+        MARK_CALLS.with(|c| c.set(c.get() + 1));
         match self {
             RuleWhat::Programme { source, stream, at, .. } => format!("programme|{source}|{stream}|{at}"),
             RuleWhat::Series { title, .. } => format!("series|{title}"),
             RuleWhat::Team { key, .. } => format!("team|{key}"),
             RuleWhat::Game { source, stream, at, .. } => format!("game|{source}|{stream}|{at}"),
+        }
+    }
+
+    /// Whether `rules` holds this rule's mark, without formatting it on every draw.
+    pub(crate) fn is_set(&self, rules: &std::collections::BTreeSet<String>) -> bool {
+        if rules.is_empty() { return false; }
+        match self {
+            RuleWhat::Series { title, .. } => rules.iter().any(|r| r.strip_prefix("series|") == Some(title.as_str())),
+            RuleWhat::Team { key, .. } => rules.iter().any(|r| r.strip_prefix("team|") == Some(key.as_str())),
+            RuleWhat::Programme { source, stream, at, .. } | RuleWhat::Game { source, stream, at, .. } => {
+                let prefix = if matches!(self, RuleWhat::Programme { .. }) { "programme|" } else { "game|" };
+                rules.iter().any(|r| r.strip_prefix(prefix)
+                    .and_then(|rest| rest.rsplit_once('|'))
+                    .is_some_and(|(head, when)| when.parse::<i64>().ok() == Some(*at) && head.split_once('|') == Some((source.as_str(), stream.as_str()))))
+            }
         }
     }
 
@@ -919,6 +943,26 @@ mod tests {
         assert_eq!(series.mark(), "series|Blue Planet II");
         assert_eq!(pad_text(false), "Starts 2 min early · Ends 5 min late");
         assert_eq!(pad_text(true), "Starts 2 min early · Ends 30 min late");
+    }
+
+    #[test]
+    fn checking_a_rule_is_set_matches_its_mark_without_formatting_it() {
+        let series = RuleWhat::Series { title: "Blue Planet II".into(), source: String::new(), stream: String::new() };
+        let programme = RuleWhat::Programme { title: "News".into(), source: "p".into(), stream: "s".into(), channel: "BBC One".into(), at: 100, end: 200 };
+        let game = RuleWhat::Game { title: "Arsenal v Chelsea".into(), source: "p".into(), stream: "s".into(), channel: "Sky".into(), at: 100, end: 200 };
+        let team = RuleWhat::Team { key: "arsenal".into(), title: "Arsenal".into(), source: String::new(), stream: String::new() };
+        for what in [&series, &programme, &game, &team] {
+            let mut rules = std::collections::BTreeSet::new();
+            assert!(!what.is_set(&rules));
+            let mark = what.mark();
+            rules.insert(mark.clone());
+            assert!(what.is_set(&rules), "is_set missed {mark}");
+        }
+        let mut rules = std::collections::BTreeSet::new();
+        for what in [&series, &programme, &game, &team] { rules.insert(what.mark()); }
+        clear_mark_calls();
+        for what in [&series, &programme, &game, &team] { assert!(what.is_set(&rules)); }
+        assert_eq!(mark_calls(), 0, "checking rules formatted marks");
     }
 
     #[test]

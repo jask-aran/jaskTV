@@ -58,7 +58,7 @@ fn tab_chip(tab: Tab, count: usize, on: bool) -> El {
 /// badge rather than a second rule. `key` is the remote's name for it.
 pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
     if !rec::enabled() { return el(); }
-    let set = s.rec.rules.contains(&what.mark());
+    let set = what.is_set(&s.rec.rules);
     let sport = matches!(what, RuleWhat::Team { .. } | RuleWhat::Game { .. });
     let pill = if set {
         row().key(key.to_string()).h(if on_tv() { tv_metrics::TITLE_PILL_H } else { 40.0 }).px(if on_tv() { 12.0 } else { 14.0 }).gap(6.0)
@@ -82,7 +82,7 @@ pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
 /// beside it, so its width cannot squeeze the programme's title out of a narrow cell. The pad stays in its help.
 pub(super) fn record_icon(s: &State, key: &str, what: RuleWhat) -> El {
     if !rec::enabled() { return el(); }
-    let set = s.rec.rules.contains(&what.mark());
+    let set = what.is_set(&s.rec.rules);
     let sport = matches!(what, RuleWhat::Team { .. } | RuleWhat::Game { .. });
     if set {
         el().key(key.to_string()).role("button").label("Recording set").help("Recording set").size(24.0, 24.0).radius(12.0).center()
@@ -729,6 +729,25 @@ mod tests {
             .child(programme_button(s, "rec-prog", "News", "p", "s", "BBC One", 100, 200))
             .child(team_button(s, "rec-team", "arsenal", "Arsenal", "", ""))
             .child(game_button(s, "rec-game", "Arsenal v Chelsea", "p", "s", "Sky", 100, 200))
+    }
+
+    /// Drawing a record button checks its rule against the rules set without formatting a mark on every frame.
+    #[test]
+    fn record_buttons_check_their_rule_without_formatting_a_mark_per_frame() {
+        let app = App::new(AppSpec::without_init("t", (600.0, 400.0), record_buttons_view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        crate::recordings::clear_mark_calls();
+        let mut rt = rune::Runtime::new(s, record_buttons_view, (600.0, 400.0), rune::Env::new(true, 1.0));
+        frames(&mut rt, 10);
+        assert_eq!(crate::recordings::mark_calls(), 0, "drawing unset record buttons formatted their marks");
+        press(&mut rt, "rec-game");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains("game|p|s|100"));
+        assert!(text(&rt, "Recording set"), "the pressed button becomes its set badge");
+        crate::recordings::clear_mark_calls();
+        frames(&mut rt, 6);
+        assert_eq!(crate::recordings::mark_calls(), 0, "drawing a set record button formatted its mark");
     }
 
     #[test]
