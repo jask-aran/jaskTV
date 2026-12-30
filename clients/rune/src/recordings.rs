@@ -358,9 +358,9 @@ pub(crate) fn warning(verb: &str, watchers: &[Who], devices: &[String]) -> Strin
 
 // ---- State: loading and sending -----------------------------------------------------------------------------------
 
-/// On this screen only, so nothing is asked for while nobody opens Recordings.
+/// On this screen, or while a stream is playing so a clash over any page can be shown.
 fn recordings_wanted(s: &State) -> bool {
-    s.dest == Dest::Library || s.dest == Dest::Settings && s.settings_page == Some(crate::ui::settings::Page::Recordings)
+    s.dest == Dest::Library || s.dest == Dest::Settings && s.settings_page == Some(crate::ui::settings::Page::Recordings) || s.play.is_some()
 }
 
 impl State {
@@ -417,7 +417,8 @@ impl State {
         if self.rec.made_up { return redraw; }
         let wanted = recordings_wanted(self);
         if wanted {
-            let every = if self.rec.failed || self.rec.asked_at.is_none() { 2.0 } else if !self.rec.now.is_empty() || self.rec.clash().is_some() { 2.0 } else { 20.0 };
+            let every = if self.rec.failed || self.rec.asked_at.is_none() || !self.rec.now.is_empty() || self.rec.clash().is_some() { 2.0 }
+                else if self.play.is_some() { 5.0 } else { 20.0 };
             if self.rec.asked_at.is_none_or(|at| now - at >= every) { self.load_recordings(); }
         }
         if wanted && self.dest == Dest::Settings && self.settings_page == Some(crate::ui::settings::Page::Recordings) {

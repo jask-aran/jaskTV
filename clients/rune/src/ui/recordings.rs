@@ -774,4 +774,43 @@ mod tests {
             rt.update(|s, tx| assert!(!s.settings_back(tx), "Back from the list leaves Settings"));
         }
     }
+
+    /// An app runtime whose AppHandle updates land in the same state, as the real window's do.
+    fn headless_runtime(fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        let size = size();
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.prefs.size = 100;
+        s.library = Some(crate::Library::default());
+        fill(&mut s);
+        let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
+        frames(&mut rt, 4);
+        rt
+    }
+
+    /// A clash is polled and drawn over a player opened from any page, not only the Library.
+    #[test]
+    fn a_clash_over_another_page_is_polled_and_drawn_while_playing() {
+        let now = crate::net::wall_ms();
+        let snap = serde_json::json!({
+            "fleet": { "main": "desk", "order": ["desk"], "lowBytes": 0 },
+            "upcoming": [{ "id": "job-clash", "title": "Blue Planet II", "channel": "BBC One", "at": now + 6 * 60_000, "from": now + 4 * 60_000, "until": now + 60 * 60_000 }],
+            "now": [{ "job": "job-clash", "state": "recording", "device": "desk", "clash": { "at": now + 4 * 60_000, "watchers": [{ "device": "tv", "name": "Living room TV", "profile": "main" }] } }],
+            "done": [],
+            "devices": [{ "id": "desk", "name": "Jask’s PC", "kind": "desktop", "canRecord": true, "place": "Library folder", "free": 0, "main": true }],
+            "server": false
+        });
+        crate::net::test_get("/api/recordings", Ok(snap.to_string()));
+        let mut rt = headless_runtime(|s| {
+            s.dest = Dest::Home;
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
+        });
+        rt.update(|s, tx| { let _ = s.poll_recordings(0.0, tx); });
+        frames(&mut rt, 4);
+        assert!(rt.state.rec.clash().is_some(), "poll_recordings asked core while playing on Home");
+        assert!(rt.presented("rec-clash").is_some(), "the clash card is drawn over the player");
+        assert!(text(&rt, "Blue Planet II"));
+        assert!(rt.presented("clash-keep").is_some() && rt.presented("clash-record").is_some());
+    }
+
 }

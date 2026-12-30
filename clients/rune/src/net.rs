@@ -1140,12 +1140,34 @@ fn answer<T>(target: &str, r: Result<T, ureq::Error>) -> Result<T, String> {
 /// Ends the address of a title's page asked for as core knows it, without waiting for anyone.
 pub const AT_HAND: &str = "&now=1";
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GET: std::cell::RefCell<Option<(String, Result<String, String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Stands in for one GET /api answer on this test thread; `body` is parsed as the route's own type.
+#[cfg(test)]
+pub(crate) fn test_get(path: &str, body: Result<String, String>) {
+    TEST_GET.with(|g| *g.borrow_mut() = Some((path.to_string(), body)));
+}
+
 /// GETs `path` from the server and hands the parsed answer to `apply` on the UI thread.
 pub fn get<T: DeserializeOwned + Send + 'static>(handle: &AppHandle<State>, path: &str,
     apply: impl FnOnce(&mut State, Result<T, String>, &mut Tx) + Send + 'static) {
     let target = url(path);
     let handle = handle.clone();
     note_api_request();
+    #[cfg(test)]
+    let fake = TEST_GET.with(|g| {
+        let mut g = g.borrow_mut();
+        if g.as_ref().is_some_and(|(p, _)| p == path) { g.take().map(|(_, r)| r) } else { None }
+    });
+    #[cfg(test)]
+    if let Some(reply) = fake {
+        let result = reply.and_then(|s| serde_json::from_str::<T>(&s).map_err(|e| e.to_string()));
+        handle.update(move |s, tx| { s.enter(); apply(s, result, tx); });
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pool::get(path, Box::new(move || {
         let body = answer(&target, pool::agent().get(&target).call())
