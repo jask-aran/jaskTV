@@ -4,6 +4,7 @@
 //! and a computer keeps it beside the content. Core's room is in rooms.rs; this file only draws and presses.
 
 use super::*;
+use crate::rooms::{Snapshot, View};
 use crate::rooms::{self, Own, Stage};
 use rune::{Cx, ScrollSpec};
 

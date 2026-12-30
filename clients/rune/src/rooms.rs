@@ -832,7 +832,7 @@ fn expire(s: &mut State, now: f64) -> bool {
 /// it does nothing at all, and the join/start sheet itself asks nothing until a button is pressed.
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = expire(s, now);
-    let (made_up_now, open, polling, due, gen) = ui(|u| {
+    let (made_up_now, open, polling, due, turn) = ui(|u| {
         let active = u.snapshot.open || (u.made_up && u.snapshot.view.is_some());
         if u.made_up || !active {
             return (u.made_up, false, false, false, 0);
@@ -853,7 +853,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         report_host(s, now, &snap);
         if due {
             get(s, "/api/room".into(), move |s, r| {
-                let current = ui(|u| u.poll_gen == gen);
+                let current = ui(|u| u.poll_gen == turn);
                 if current {
                     ui(|u| u.polling = false);
                     match r {
