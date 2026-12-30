@@ -1379,8 +1379,9 @@ pub struct State {
     pub server: ServerState,
     server_due: f64,
     server_request: u64,
-    /// How this PC stands (core's `glance`), as tray.rs last heard it, and its panel.
+    /// How this PC stands (core's `glance`), as tray.rs or poll heard it, and its panel.
     pub pc: Option<serde_json::Value>,
+    pc_at: f64,
     /// Another device took the stream this one played.
     pub taken: Option<in_use::Taken>,
     /// The screen has been asked to stay on.
@@ -4808,6 +4809,29 @@ impl State {
             if spawn_failed { eprintln!("jasktv: preload thread spawn failed; cached views skipped"); }
         }
     }
+
+    /// Takes what core's `glance` says when it changed.
+    pub(crate) fn pc_came(&mut self, g: Option<serde_json::Value>) -> bool {
+        if self.pc == g { return false; }
+        self.pc = g;
+        true
+    }
+
+    /// Core's `glance` each few seconds on a computer, as Windows' tray hears it: streaming, sharing and the server line.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    fn follow_pc(&mut self, now: f64, tx: &mut Tx) -> bool {
+        const EVERY: f64 = 5.0;
+        if now < self.pc_at + EVERY {
+            tx.wake_after(std::time::Duration::from_secs_f64((self.pc_at + EVERY - now).max(0.05)));
+            return false;
+        }
+        self.pc_at = now;
+        let g = jasktv_core::glance();
+        tx.wake_after(std::time::Duration::from_secs_f64(EVERY));
+        self.pc_came(g)
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    fn follow_pc(&mut self, _now: f64, _tx: &mut Tx) -> bool { false }
 
     /// What's going on in the background. Asked often only while something is.
     fn load_syncing(&mut self, now: f64) {
@@ -8881,6 +8905,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if soon { tx.wake_after(std::time::Duration::from_secs_f64(every)); }
     }
     s.follow_phone_form(now, tx);
+    changed |= s.follow_pc(now, tx);
     // How much of a playlist just added is here.
     if s.setup == Some(ui::setup::Step::Added(ui::setup::Added::Playlist)) {
         if now - s.playlists_at >= 1.0 { s.playlists_at = now; s.load_playlists(); }
@@ -10623,7 +10648,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         card_artwork: HashMap::new(),
         removing_watching: false,
         watching: vec![],
-        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None, account_open: false, profiles: vec![], profile_edit: None,
+        server: ServerState::Checking, server_due: 0.0, server_request: 0, pc: None, pc_at: -10.0, account_open: false, profiles: vec![], profile_edit: None,
         matching: None,
         open: vec![],
         hover: None,

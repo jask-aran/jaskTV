@@ -333,7 +333,7 @@ fn follow(handle: AppHandle<State>) {
                 if long >= 30 && !trimmed { trimmed = true; unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); } }
             } else {
                 (alone, trimmed) = (None, false);
-                if g.is_some() && seen != g { seen = g.clone(); let g = g.clone(); handle.update(move |s: &mut State, _| s.pc = g); }
+                if g.is_some() && seen != g { seen = g.clone(); let g = g.clone(); handle.update(move |s: &mut State, _| { s.pc_came(g); }); }
             }
             let (items, tip) = menu(g.as_ref());
             let now = format!("{items:?}");

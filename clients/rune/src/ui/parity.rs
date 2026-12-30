@@ -836,6 +836,19 @@ fn torrent_only_addons_say_computer_not_pc() {
     assert_eq!(said.as_deref(), Some("An add-on only has torrents for this. They play on your computer, or through a home server."));
 }
 
+/// A computer asks core how its server stands each few seconds, as Windows' tray does, and drops a stale answer.
+#[test]
+fn a_computer_hears_its_glance() {
+    if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
+    let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
+    rt.update(|s, tx| { assert!(s.follow_pc(100.0, tx), "the first look is due"); });
+    assert!(rt.state.pc.is_none(), "no core in a test: the stale story is dropped");
+    rt.update(|s, tx| { s.pc = Some(serde_json::json!({ "shared": true })); s.follow_pc(101.0, tx); });
+    assert!(rt.state.pc.is_some(), "not asked again within the interval");
+    rt.update(|s, tx| { assert!(s.follow_pc(106.0, tx)); });
+    assert!(rt.state.pc.is_none(), "asked again after it, and core is still not here");
+}
+
 /// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old
 /// settings card there was from before the TV bar had one.
 #[cfg(linked)]
