@@ -145,14 +145,9 @@ impl SubtitleAddons {
         }
         let asking: Vec<(String, String, &T)> = all.iter().filter(|(_, _, _, m)| declares(m, "subtitles", kind, video))
             .map(|(id, name, item, _)| (id.clone(), name.clone(), item)).collect();
-        // One slow add-on shouldn't hold up the others.
-        let ask = &ask;
-        let answers: Vec<Result<Value, String>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = asking.iter().map(|(_, _, item)| {
-                let (kind, video, extra) = (kind, video, &extra);
-                scope.spawn(move || ask(*item, "subtitles", kind, video, extra))
-            }).collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("it couldn’t be read".into()))).collect()
+        // One slow add-on shouldn't hold up the others, and a page of them shouldn't take a thread each.
+        let answers: Vec<Result<Value, String>> = super::addons::each_in_parallel(&asking, |entry: &(String, String, &T)| {
+            ask(entry.2, "subtitles", kind, video, &extra)
         });
         let mut offers: Vec<Offer> = Vec::new();
         let mut silent: Vec<String> = Vec::new();
@@ -762,5 +757,36 @@ mod tests {
         assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["Sub"])).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
         // 1.5 s for the first hop leaves 0.5 s; a fresh 2 s connect wait would end near 3.5 s.
         assert!(started.elapsed() < Duration::from_millis(3000), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn one_subtitle_addon_is_asked_inline_and_many_share_the_bounded_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let s = SubtitleAddons::default();
+        let caller = std::thread::current().id();
+        let asked_on = Mutex::new(None);
+        let only = sub_addon();
+        let (offers, _) = s.offer_list(only, |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| {
+            *asked_on.lock().unwrap() = Some(std::thread::current().id());
+            Ok(answer(json!([one("https://a.example/a.srt", "en", "A")])))
+        }, false, "tt0", None, None);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(*asked_on.lock().unwrap(), Some(caller), "a single add-on needs no thread of its own");
+
+        let many: Vec<_> = (0..12).map(|i| {
+            candidate(&format!("Sub{i}"), vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])
+        }).collect();
+        let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (offers, _) = s.offer_list(many, |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            for _ in 0..10_000 {
+                std::thread::yield_now();
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(answer(json!([one("https://a.example/b.srt", "en", "B")])))
+        }, false, "tt1", None, None);
+        assert_eq!(offers.len(), 1, "the same link from many add-ons is one offer");
+        assert!(most.load(Ordering::SeqCst) <= 4, "no more asks at once than the quick-lookup workers: {}", most.load(Ordering::SeqCst));
     }
 }

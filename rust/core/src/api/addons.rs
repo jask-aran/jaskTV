@@ -757,9 +757,12 @@ fn cached(cache: &Mutex<HashMap<String, (Instant, Result<Value, String>)>>, flig
 }
 
 /// Runs `n` jobs over `items` with at most `WORKERS` threads, keeping the order of `items`.
-fn each_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(super) fn each_in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
+    }
+    if let [item] = items {
+        return vec![job(item)];
     }
     let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
