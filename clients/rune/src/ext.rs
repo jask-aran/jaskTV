@@ -97,6 +97,7 @@ pub struct Ext {
     addons_seq: u64,
     addons_pending: u64,
     addons_burst: bool,
+    addons_epoch: u64,
     debrid_seq: u64,
     import_seq: u64,
 }
@@ -106,8 +107,24 @@ impl Default for Ext {
         Ext {
             debrid: None, debrid_note: None, debrid_busy: false, debrid_service: None,
             debrid_key: TextEdit::new("").secure(), import: ImportUi::default(),
-            addons_seq: 0, addons_pending: 0, addons_burst: false, debrid_seq: 0, import_seq: 0,
+            addons_seq: 0, addons_pending: 0, addons_burst: false, addons_epoch: 0, debrid_seq: 0, import_seq: 0,
         }
+    }
+}
+
+impl Ext {
+    /// Back to no status and an empty form, keeping every counter and moving each on so an answer asked for
+    /// before an account or server changed cannot land on what was asked for after.
+    pub(crate) fn reset(&mut self) {
+        let (addons_seq, debrid_seq, import_seq) = (self.addons_seq.wrapping_add(1), self.debrid_seq.wrapping_add(1), self.import_seq.wrapping_add(1));
+        let addons_epoch = self.addons_epoch.wrapping_add(1);
+        *self = Ext { addons_seq, addons_epoch, debrid_seq, import_seq, ..Default::default() };
+    }
+
+    /// A profile switch empties the import form and retires any preview or apply still on its way for the old profile.
+    pub(crate) fn reset_import(&mut self) {
+        self.import = ImportUi::default();
+        self.import_seq = self.import_seq.wrapping_add(1);
     }
 }
 
@@ -198,39 +215,49 @@ fn get_json(handle: &AppHandle<State>, path: &str, apply: impl FnOnce(&mut State
 fn post_json(handle: &AppHandle<State>, path: &str, body: String, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
     #[cfg(test)]
     { let _ = handle; test::push("POST", path.to_string(), body.into_bytes(), Box::new(apply)); }
-    #[cfg(not(test))]
-    net::post_then(handle, path, body, move |s, r, _| apply(s, r));
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    post_native(handle, path.to_string(), "text/plain", body.into_bytes(), 30, apply);
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    post_web(handle, path.to_string(), body.into_bytes(), apply);
 }
 
 /// POST raw bytes (the import file route) and hand the JSON answer to `apply`.
 fn post_upload(handle: &AppHandle<State>, path: &str, bytes: Vec<u8>, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
     #[cfg(test)]
     { let _ = handle; test::push("POST", path.to_string(), bytes, Box::new(apply)); }
-    #[cfg(not(test))]
-    upload_net(handle.clone(), path.to_string(), bytes, apply);
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    post_native(handle, path.to_string(), "application/octet-stream", bytes, 120, apply);
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    post_web(handle, path.to_string(), bytes, apply);
 }
 
-/// The raw upload on native: one request with a whole-request timeout and bounded answer.
+/// One request to core whatever its HTTP status: a refusal carries its reason in a JSON body even on a 400,
+/// which ureq's default status-as-error would throw away. Network failures and unreadable bodies are fixed.
+#[cfg(not(target_arch = "wasm32"))]
+fn send_native(target: &str, content_type: &str, body: &[u8], timeout: std::time::Duration) -> Result<Value, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout)).http_status_as_error(false).build().into();
+    let mut response = agent.post(target).header("Content-Type", content_type).send(body).map_err(|_| UNREACHABLE.to_string())?;
+    let bytes = response.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|_| UNREACHABLE.to_string())?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| UNREACHABLE.to_string())
+}
+
+/// One request on a worker thread, with the whole-request timeout and the answer read whatever the status.
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
-fn upload_net(handle: AppHandle<State>, path: String, bytes: Vec<u8>, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
+fn post_native(handle: AppHandle<State>, path: String, content_type: &'static str, bytes: Vec<u8>, timeout: u64,
+    apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
     let target = net::url(&path);
-    let spawned = std::thread::Builder::new().name("jasktv-import".into()).spawn(move || {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(120))).build().into();
-        let body = match agent.post(&target).header("Content-Type", "application/octet-stream").send(bytes.as_slice()) {
-            Ok(mut r) => r.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        let result = body.and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+    let spawned = std::thread::Builder::new().name("jasktv-settings".into()).spawn(move || {
+        let result = send_native(&target, content_type, &bytes, std::time::Duration::from_secs(timeout));
         handle.update(move |s, _| { s.enter(); apply(s, result); });
     });
     if spawned.is_err() { /* the worker could not start; nothing to answer */ }
 }
 
-/// The same in the browser, with `fetch`.
+/// The same in the browser, with `fetch`: read the body before judging the status so a 400's `{"error":…}` arrives.
 #[cfg(all(not(test), target_arch = "wasm32"))]
-fn upload_net(handle: AppHandle<State>, path: String, bytes: Vec<u8>, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
+fn post_web(handle: AppHandle<State>, path: String, bytes: Vec<u8>, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
     let target = net::url(&path);
@@ -244,7 +271,6 @@ fn upload_net(handle: AppHandle<State>, path: String, bytes: Vec<u8>, apply: imp
             init.set_body(&wasm_bindgen::JsValue::from(arr));
             let resp: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(&target, &init)).await
                 .map_err(|_| UNREACHABLE.to_string())?.dyn_into().map_err(|_| UNREACHABLE.to_string())?;
-            if !resp.ok() { return Err(format!("HTTP {}", resp.status())); }
             let buf = JsFuture::from(resp.array_buffer().map_err(|_| UNREACHABLE.to_string())?).await
                 .map_err(|_| UNREACHABLE.to_string())?;
             serde_json::from_slice::<Value>(&js_sys::Uint8Array::new(&buf).to_vec()).map_err(|_| UNREACHABLE.to_string())
@@ -295,15 +321,18 @@ impl State {
         });
     }
 
-    /// POST /api/addons/rows {"addon","catalog","on"}; the same status comes back and replaces the list.
-    pub fn set_addon_row(&mut self, addon: &str, catalog: &str, on: bool) {
+    /// POST /api/addons/rows {"addon","catalog","kind","on"}; the same status comes back and replaces the list.
+    pub fn set_addon_row(&mut self, addon: &str, catalog: &str, kind: &str, on: bool) {
         self.addon_note = None;
         self.ext.addons_seq = self.ext.addons_seq.wrapping_add(1);
         let seq = self.ext.addons_seq;
+        let epoch = self.ext.addons_epoch;
         if self.ext.addons_pending > 0 { self.ext.addons_burst = true; }
         self.ext.addons_pending += 1;
-        let body = json!({ "addon": addon, "catalog": catalog, "on": on }).to_string();
+        let body = json!({ "addon": addon, "catalog": catalog, "kind": kind, "on": on }).to_string();
         post_json(&self.handle, "/api/addons/rows", body, move |s, r| {
+            // A reset moved the epoch on: this answer's pending count belongs to a list that is gone.
+            if s.ext.addons_epoch != epoch { return; }
             s.ext.addons_pending = s.ext.addons_pending.saturating_sub(1);
             let done = refusal(r);
             match done {
@@ -585,16 +614,25 @@ mod tests {
     fn actions_post_the_documented_json_and_keep_the_answers() {
         crate::ext::test::clear();
         let mut s = state();
-        // Add-on rows: POST {"addon","catalog","on"}, answer is the whole status.
-        s.set_addon_row("a", "top", false);
+        // Add-on rows: POST {"addon","catalog","kind","on"}, answer is the whole status.
+        s.set_addon_row("a", "top", "movie", false);
         let reqs = crate::ext::test::take();
         let req = reqs.into_iter().next().expect("a request");
         assert_eq!((req.method, req.path.as_str()), ("POST", "/api/addons/rows"));
-        assert_eq!(req.json(), json!({ "addon": "a", "catalog": "top", "on": false }));
+        assert_eq!(req.json(), json!({ "addon": "a", "catalog": "top", "kind": "movie", "on": false }));
         let catalog = json!([{ "addon": "a", "id": "top", "name": "Top", "kind": "movie", "on": false }]);
         req.answer(&mut s, Ok(addons_json(catalog.clone())));
         assert_eq!(s.addons.as_ref().unwrap().catalogs[0].on, false);
         assert_eq!(s.addons.as_ref().unwrap().catalogs[0].id, "top");
+        // Two rows can share a catalog id and differ only in kind; each toggle sends its own kind.
+        s.set_addon_row("a", "top", "series", true);
+        let req = crate::ext::test::take().into_iter().next().expect("series row request");
+        assert_eq!(req.json(), json!({ "addon": "a", "catalog": "top", "kind": "series", "on": true }));
+        req.answer(&mut s, Ok(addons_json(json!([
+            { "addon": "a", "id": "top", "name": "Top", "kind": "movie", "on": false },
+            { "addon": "a", "id": "top", "name": "Top shows", "kind": "series", "on": true }]))));
+        assert_eq!(s.addons.as_ref().unwrap().catalogs.len(), 2);
+        assert!(s.addons.as_ref().unwrap().catalogs[1].on);
 
         // Debrid set and remove.
         s.set_debrid("torbox", "tb-key-1");
@@ -704,8 +742,8 @@ mod tests {
         crate::ext::test::clear();
         let mut s = state();
         // Two row toggles in flight: the older failure arriving last must not put its error back.
-        s.set_addon_row("a", "top", true);
-        s.set_addon_row("a", "new", false);
+        s.set_addon_row("a", "top", "movie", true);
+        s.set_addon_row("a", "new", "series", false);
         let reqs = crate::ext::test::take();
         assert_eq!(reqs.len(), 2);
         let mut it = reqs.into_iter();
@@ -722,11 +760,11 @@ mod tests {
         rest.into_iter().next().unwrap().answer(&mut s, Ok(addons_json(json!([{ "addon": "a", "id": "new", "name": "New", "kind": "series", "on": false }]))));
 
         // An ordinary failure is shown, then gone as soon as the next action starts.
-        s.set_addon_row("a", "new", true);
+        s.set_addon_row("a", "new", "series", true);
         let req = crate::ext::test::take().into_iter().next().expect("row request");
         req.answer(&mut s, Ok(json!({ "error": "This add-on is gone." })));
         assert_eq!(s.addon_note.as_deref(), Some("This add-on is gone."));
-        s.set_addon_row("a", "new", false);
+        s.set_addon_row("a", "new", "series", false);
         assert_eq!(s.addon_note, None, "the next action starts with a clean note");
         let req = crate::ext::test::take().into_iter().next().expect("next row request");
         req.answer(&mut s, Ok(addons_json(json!([]))));
@@ -815,6 +853,86 @@ mod tests {
         let s = state();
         assert!(crate::ext::test::take().is_empty(), "no add-on, debrid or import request at startup");
         assert!(s.ext.debrid.is_none() && s.ext.import.preview.is_none() && !s.ext.import.busy);
+    }
+
+    #[test]
+    fn a_profile_switch_discards_a_preview_still_on_its_way() {
+        crate::ext::test::clear();
+        let app = App::new(AppSpec::without_init("t", (900.0, 700.0), crate::ui::view));
+        let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (900.0, 700.0), rune::Env::new(true, 1.0));
+        fn profiles(on: &str) -> Value {
+            json!({ "profiles": [
+                { "id": "main", "name": "Jask", "colour": 0, "active": on == "main", "subtitles": null },
+                { "id": "sam", "name": "Sam", "colour": 1, "active": on == "sam", "subtitles": null }] })
+        }
+        rt.update(|s, tx| {
+            s.take_profiles(profiles("main"), tx);
+            s.import_preview(json!({ "source": "stremio", "email": "sam@example.invalid", "password": "pw", "includeSecrets": false }));
+        });
+        let old = crate::ext::test::take().into_iter().next().expect("preview request");
+        assert_eq!(old.path, "/api/import/preview");
+        rt.update(|s, tx| {
+            s.take_profiles(profiles("sam"), tx);
+            assert!(s.ext.import.preview.is_none() && !s.ext.import.busy, "the new profile's form is empty and idle");
+        });
+        old.answer(&mut rt.state, Ok(preview_json("main-plan")));
+        assert!(rt.state.ext.import.preview.is_none(), "Main's preview must not appear in Sam's form");
+        assert!(rt.state.ext.import.note.is_none());
+        assert!(!rt.state.ext.import.busy);
+    }
+
+    #[test]
+    fn an_account_reset_advances_every_counter_and_ignores_old_answers() {
+        crate::ext::test::clear();
+        let mut s = state();
+        s.load_debrid();
+        let old_load = crate::ext::test::take().into_iter().next().expect("old load");
+        s.set_addon_row("a", "top", "movie", true);
+        let old_toggle = crate::ext::test::take().into_iter().next().expect("old toggle");
+        s.forget_account();
+        s.load_debrid();
+        let new_load = crate::ext::test::take().into_iter().next().expect("new load");
+        s.set_addon_row("a", "new", "series", false);
+        let new_toggle = crate::ext::test::take().into_iter().next().expect("new toggle");
+        assert_eq!(s.ext.addons_pending, 1);
+        old_load.answer(&mut s, Ok(debrid_json(Some("torbox"))));
+        assert!(s.ext.debrid.is_none(), "the old account's debrid status must not land after a reset");
+        old_toggle.answer(&mut s, Ok(addons_json(json!([{ "addon": "a", "id": "old", "name": "Old", "kind": "movie", "on": true }]))));
+        assert_eq!(s.ext.addons_pending, 1, "a stale toggle must leave the new account's pending count alone");
+        assert!(s.addons.is_none() && s.addon_note.is_none());
+        new_load.answer(&mut s, Ok(debrid_json(Some("premiumize"))));
+        assert_eq!(s.ext.debrid.as_ref().unwrap().active.as_deref(), Some("premiumize"));
+        new_toggle.answer(&mut s, Ok(addons_json(json!([{ "addon": "a", "id": "new", "name": "New", "kind": "series", "on": false }]))));
+        assert_eq!(s.ext.addons_pending, 0);
+        assert_eq!(s.addons.as_ref().unwrap().catalogs[0].id, "new");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_four_hundred_refusal_keeps_its_sentence_and_an_unreadable_body_does_not() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses: [(&str, &[u8]); 2] = [
+            ("400 Bad Request", b"{\"error\":\"That key was refused.\"}"),
+            ("400 Bad Request", b"<html>bad gateway</html>"),
+        ];
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            }
+        });
+        let target = format!("http://{addr}/api/import/preview");
+        let refused = send_native(&target, "text/plain", b"{}", std::time::Duration::from_secs(5));
+        assert_eq!(refusal(refused), Err("That key was refused.".to_string()));
+        let unreadable = send_native(&target, "text/plain", b"{}", std::time::Duration::from_secs(5));
+        assert_eq!(refusal(unreadable), Err(UNREACHABLE.to_string()));
+        server.join().unwrap();
     }
 
     #[cfg(linked)]

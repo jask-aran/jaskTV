@@ -4033,7 +4033,7 @@ impl State {
     pub(crate) fn forget_account(&mut self) {
         self.someone_left();
         self.live = Default::default();
-        self.ext = Default::default();
+        self.ext.reset();
         (self.library, self.playlists, self.addons, self.servers, self.integrations, self.mdblist) = (None, None, None, None, None, None);
         self.server_pending = None;
         self.integration_pending = None;
@@ -4109,7 +4109,7 @@ impl State {
         self.profiles = new;
         self.take_subtitle_style(moved);
         if !moved { return; }
-        self.ext.import = Default::default();
+        self.ext.reset_import();
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         invalidate_home_scope(&mut self.home_in_flight, &mut self.homes, &mut self.stale_homes);
         self.library = None;
@@ -4859,7 +4859,7 @@ impl State {
     }
 
     fn reload_all(&mut self, clock: f64) {
-        self.ext = Default::default();
+        self.ext.reset();
         self.cached_preload_gen = self.cached_preload_gen.wrapping_add(1);
         self.account_epoch = self.account_epoch.wrapping_add(1);
         self.account = None;

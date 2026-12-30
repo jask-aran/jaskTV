@@ -18,17 +18,17 @@ pub(super) fn catalog_rows(s: &State) -> Vec<El> {
             rows.push(inset(small("No catalog rows yet. Add an add-on with catalogs.")));
         } else {
             for (i, cat) in a.catalogs.iter().enumerate() {
-                let (addon, id, on) = (cat.addon.clone(), cat.id.clone(), cat.on);
+                let (addon, id, kind, on) = (cat.addon.clone(), cat.id.clone(), cat.kind.clone(), cat.on);
                 let name = a.addons.iter().find(|x| x.id == cat.addon).map_or(cat.addon.as_str(), |x| x.name.as_str());
-                let kind = if cat.kind == "series" { "Shows" } else { "Movies" };
+                let label_kind = if cat.kind == "series" { "Shows" } else { "Movies" };
                 rows.push(row().key(format!("addon-row-{i}")).w_full().min_h(44.0).px(16.0).py(6.0).gap(12.0).items_center().cursor(Cursor::Pointer)
-                    .hover_fill(white(0.06)).tv().on_press(move |s: &mut State, _: &mut Tx| set_row(s, &addon, &id, !on))
+                    .hover_fill(white(0.06)).tv().on_press(move |s: &mut State, _: &mut Tx| set_row(s, &addon, &id, &kind, !on))
                     .child(el().size(20.0, 20.0).radius(6.0).center().shrink()
                         .fill(if on { Color::WHITE } else { white(0.0) }).border(1.5, if on { white(0.9) } else { white(0.35) })
                         .children(on.then(|| icon(&icons::CHECK, 12.0).color(Color::BLACK))))
                     .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0)
                         .child(label(format!("{name} · {}", cat.name), if on_tv() { tv_metrics::SETTINGS_TITLE } else { 14.0 }, 600.0, c(INK)).truncate())
-                        .child(label(kind, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).truncate())));
+                        .child(label(label_kind, if on_tv() { tv_metrics::SETTINGS_SUB } else { 12.0 }, 400.0, white(0.55)).truncate())));
             }
         }
     }
@@ -36,16 +36,16 @@ pub(super) fn catalog_rows(s: &State) -> Vec<El> {
 }
 
 /// The click goes through here so tests can see which row was asked for; the request itself is ext.rs's.
-fn set_row(s: &mut State, addon: &str, catalog: &str, on: bool) {
+fn set_row(s: &mut State, addon: &str, catalog: &str, kind: &str, on: bool) {
     #[cfg(test)]
-    LAST_ROW.with(|l| *l.borrow_mut() = Some((addon.to_string(), catalog.to_string(), on)));
-    s.set_addon_row(addon, catalog, on);
+    LAST_ROW.with(|l| *l.borrow_mut() = Some((addon.to_string(), catalog.to_string(), kind.to_string(), on)));
+    s.set_addon_row(addon, catalog, kind, on);
 }
 
 #[cfg(test)]
-thread_local! { static LAST_ROW: std::cell::RefCell<Option<(String, String, bool)>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { static LAST_ROW: std::cell::RefCell<Option<(String, String, String, bool)>> = const { std::cell::RefCell::new(None) }; }
 #[cfg(test)]
-pub(super) fn last_row() -> Option<(String, String, bool)> { LAST_ROW.with(|l| l.borrow().clone()) }
+pub(super) fn last_row() -> Option<(String, String, String, bool)> { LAST_ROW.with(|l| l.borrow().clone()) }
 
 /// Debrid keys: one active service, each set or removed on its own row. The key field starts empty and is
 /// never filled from a status (statuses have no key in them).
@@ -263,7 +263,7 @@ mod tests {
         rt.update(|s, _| s.addon_note = Some("stale".into()));
         LAST_ROW.with(|l| *l.borrow_mut() = None);
         click(&mut rt, "addon-row-0");
-        assert_eq!(last_row(), Some(("a".to_string(), "top".to_string(), false)));
+        assert_eq!(last_row(), Some(("a".to_string(), "top".to_string(), "movie".to_string(), false)));
         assert_eq!(rt.state.addon_note, None, "the row press went through State::set_addon_row");
     }
 
