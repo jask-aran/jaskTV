@@ -41,18 +41,18 @@ On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app need
 
 ## Where it runs
 
-| | zedTV | Tuvora | Nuvio | Stremio | Jellyfin | Plex |
+| | zedTV | Tuvora | Stremio | Jellyfin | Plex | Nuvio |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
 | **Android phone** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Android / Google TV** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Fire TV (Fire OS)** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Windows** | ✅ | ✅ | 🟡 Beta | ✅ | 🟡 Pre-release | ✅ |
-| **macOS** | ✅ | ✅ | 🟡 Beta | ✅ | 🟡 Pre-release | ✅ |
-| **iPhone / iPad** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | 🟡 Sideload | ✅ | ✅ |
-| **Apple TV** | 🟡 Soon | 🟡 TestFlight | ❌ | 🟡 Sideload | 🟡 Beta | ✅ |
-| **Linux** | 🟡 Soon | 🟡 Beta | 🟡 Beta | ✅ | ✅ | ✅ |
-| **Samsung / LG TVs** | 🟡 Soon | ❌ | 🟡 Installer | ✅ | ✅ | ✅ |
-| **Roku / consoles** | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+| **Windows** | ✅ | ✅ | ✅ | 🟡 Pre-release | ✅ | 🟡 Beta |
+| **macOS** | ✅ | ✅ | ✅ | 🟡 Pre-release | ✅ | 🟡 Beta |
+| **iPhone / iPad** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | ✅ | ✅ | 🟡 Sideload |
+| **Apple TV** | 🟡 Soon | 🟡 TestFlight | 🟡 Sideload | 🟡 Beta | ✅ | ❌ |
+| **Linux** | 🟡 Soon | 🟡 Beta | ✅ | ✅ | ✅ | 🟡 Beta |
+| **Samsung / LG TVs** | 🟡 Soon | ❌ | ✅ | ✅ | ✅ | 🟡 Installer |
+| **Roku / consoles** | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
 
 As of December 2026.
 
