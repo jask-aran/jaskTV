@@ -337,16 +337,16 @@ fn subtitle_props(how: &How) -> Vec<(&'static str, String)> {
     ];
     match how.back.min(3) {
         crate::subs::NO_BACK => {
-            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", "0".to_string())]);
+            p.extend([("sub-border-style", "outline-and-shadow".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", "0".to_string())]);
         }
         crate::subs::SHADOW => {
-            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", ["1", "2", "3"][strength].to_string()), ("sub-shadow-color", "#000000".to_string())]);
+            p.extend([("sub-border-style", "outline-and-shadow".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", ["1", "2", "3"][strength].to_string()), ("sub-shadow-color", "#000000".to_string())]);
         }
         crate::subs::OUTLINE => {
-            p.extend([("sub-border-style", "outline".to_string()), ("sub-border-size", ["1.5", "2.5", "3.5"][strength].to_string()), ("sub-shadow-offset", "0".to_string()), ("sub-border-color", "#000000".to_string())]);
+            p.extend([("sub-border-style", "outline-and-shadow".to_string()), ("sub-border-size", ["1.5", "2.5", "3.5"][strength].to_string()), ("sub-shadow-offset", "0".to_string()), ("sub-border-color", "#000000".to_string())]);
         }
         _ => {
-            p.extend([("sub-border-style", "opaque-box".to_string()), ("sub-back-color", "#000000".to_string()), ("sub-border-size", "0".to_string())]);
+            p.extend([("sub-border-style", "opaque-box".to_string()), ("sub-back-color", "#000000".to_string()), ("sub-border-color", "#000000".to_string()), ("sub-border-size", "0".to_string()), ("sub-shadow-offset", "0".to_string())]);
         }
     }
     p
@@ -1020,6 +1020,30 @@ mod tests {
         let outlined = How { own: true, ink: 0, back: crate::subs::OUTLINE, strength: 1, weight: 0, height: 0, ..how };
         let p = subtitle_props(&outlined);
         assert!(p.contains(&("sub-ass-override", "no".to_string())) && p.contains(&("sub-border-size", "2.5".to_string())) && p.contains(&("sub-pos", "100".to_string())));
+    }
+
+    #[test]
+    fn subtitle_backgrounds_use_mpv_names_and_reset_each_other() {
+        let how = How { strength: 1, ..Default::default() };
+        let prop = |p: &[(&str, String)], name: &str| p.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v.as_str());
+        for (back, style) in [(crate::subs::NO_BACK, "outline-and-shadow"), (crate::subs::SHADOW, "outline-and-shadow"),
+            (crate::subs::OUTLINE, "outline-and-shadow"), (crate::subs::BOX, "opaque-box")] {
+            let p = subtitle_props(&How { back, ..how });
+            assert_eq!(prop(&p, "sub-border-style"), Some(style), "background {back}");
+        }
+        let boxed = subtitle_props(&How { back: crate::subs::BOX, ..how });
+        assert_eq!(prop(&boxed, "sub-shadow-offset"), Some("0"), "a box has no shadow offset");
+        assert_eq!(prop(&boxed, "sub-back-color"), Some("#000000"));
+        assert_eq!(prop(&boxed, "sub-border-color"), Some("#000000"));
+        // Choosing an outline after a box puts mpv's style back and clears the box's offset.
+        let mut applied: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        for (k, v) in subtitle_props(&How { back: crate::subs::BOX, ..how }) { applied.insert(k, v); }
+        for (k, v) in subtitle_props(&How { back: crate::subs::OUTLINE, ..how }) { applied.insert(k, v); }
+        assert_eq!(applied.get("sub-border-style").map(String::as_str), Some("outline-and-shadow"));
+        assert_eq!(applied.get("sub-shadow-offset").map(String::as_str), Some("0"));
+        assert_eq!(applied.get("sub-border-size").map(String::as_str), Some("2.5"));
+        let after_shadow = subtitle_props(&How { back: crate::subs::BOX, strength: 2, ..how });
+        assert_eq!(prop(&after_shadow, "sub-shadow-offset"), Some("0"), "a box after a shadow has no offset");
     }
 
     // One at a time on one lane, as in the app: the players share that lane's stream (`Lease`).
