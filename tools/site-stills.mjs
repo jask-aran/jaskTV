@@ -1,8 +1,9 @@
 // The first page of the three devices at the top of the website, as pictures (site/devices/first-*.webp), which stand in their
 // screens while the app downloads. The app itself draws them: run it after each build of the app for the site (tools/site.sh
-// does before a deploy, where they're older). It uses this PC's Chrome, hidden, and closes only that.
+// does before a deploy, where they're older). It uses this computer's Chrome or Chromium, hidden, and closes only that.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +16,8 @@ const server = createServer(async (q, r) => {
 await new Promise((r) => server.once("listening", r));
 
 const port = 9500 + Math.floor(Math.random() * 90);
-const chrome = spawn("/mnt/c/Program Files/Google/Chrome/Application/chrome.exe", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=C:\\Users\\jaska\\AppData\\Local\\Temp\\jasktv-check-${port}`, "--mute-audio", "--no-first-run", "about:blank"], { stdio: "ignore", cwd: "/mnt/c" });
+const windows = "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe", there = existsSync(windows);
+const chrome = spawn(there ? windows : "chromium", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${there ? "C:\\Users\\jaska\\AppData\\Local\\Temp\\" : "/tmp/"}jasktv-check-${port}`, "--mute-audio", "--no-first-run", "about:blank"], { stdio: "ignore", ...(there && { cwd: "/mnt/c" }) });
 let send;
 try {
   let page; for (let i = 0; i < 60 && !page; i++) { await sleep(150); page = (await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json()).catch(() => [])).find((x) => x.type === "page"); }

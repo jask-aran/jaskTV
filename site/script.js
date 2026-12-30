@@ -1,6 +1,7 @@
 // Opens the page's screens and plays them. Each is a canvas drawn by the app itself (clients/rune/src/demo.rs), all by one
 // program; site/demo/data.js answers what it asks for.
-import init, { scene_do, scene_find, scene_hits, scene_open, scene_take, scene_zoom } from "/site/app/app.js";
+import init, * as scenes from "/site/app/app.js";
+const { scene_do: ask, scene_find, scene_hits, scene_open, scene_take, scene_zoom } = scenes;
 
 const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,7 +41,12 @@ function open(canvas) {
 class Left extends Error {}
 /** Someone chose another part of the story (`PARTS`): what's being done is dropped where it is. */
 class Skip extends Error {}
+/** What was to be pressed isn't there. Nobody goes on as if it had been: the part ends, and the story goes to the next. */
+class Lost extends Error {}
 let chosen = null;
+/** The checking mode's (check.js), which the page has only with ?check. */
+let check;
+const scene_do = (id, what) => { check?.did(id, what); ask(id, what); };
 
 const KEYS = { Up: "ArrowUp", Down: "ArrowDown", Left: "ArrowLeft", Right: "ArrowRight", OK: "Enter", Back: "Escape", Menu: "ContextMenu" };
 const sendKey = (canvas, type, name, repeat = false) => canvas.dispatchEvent(new KeyboardEvent(type, { key: KEYS[name], code: KEYS[name], repeat, bubbles: true, cancelable: true }));
@@ -82,6 +88,16 @@ for (const c of $$('canvas[data-layout="desktop"]:not([data-part])')) {
 const focus = HTMLElement.prototype.focus, fields = "canvas, textarea, input, [data-rune-a11y] *";
 let watched = null, taken = null;
 HTMLElement.prototype.focus = function (...how) { if (taken || !this.matches(fields) || (watched && !watched.has(this))) focus.apply(this, how); };
+/** A phone's keyboard, as the phone draws it. How high it is, in the app's points. */
+const KEYBOARD = 272;
+function keyboard(canvas) {
+  const e = document.createElement("div"); e.className = "keys"; e.ariaHidden = "true";
+  e.innerHTML = [..."qwertyuiop", "\n", ..."asdfghjkl", "\n", "⇧", ..."zxcvbnm", "⌫", "\n", "?123", ",", " ", ".", "⏎"].join("\0").split("\0\n\0").map((line) => `<p>${line.split("\0").map((k) => `<i data-key="${k}"${/^([a-z,.])$/.test(k) ? "" : ` class="${k === " " ? "space" : "wide"}"`}>${k}</i>`).join("")}</p>`).join("");
+  // It comes up from under the glass, not from under the phone.
+  const glass = document.createElement("div"); glass.className = "glass"; glass.append(e); canvas.after(glass); e.offsetWidth; return e;
+}
+/** Whether the screen it's about is out of the window (`look`, below). */
+let offstage = false;
 /** Someone at one screen. They do what a person can: point, press, scroll, swipe and use a remote, and the app answers as it
     always does. What they aim at is named by its key in the app (`El::key`, clients/rune/src/ui), never by where it is or what it
     says, so it's found in any layout, at any size, and after the app has changed. */
@@ -92,11 +108,17 @@ class Hand {
     if (canvas.dataset.layout !== "tv") { this.mark = document.createElement("i"); this.mark.className = this.touch ? "finger" : "cursor"; canvas.parentElement.append(this.mark); this.place(); }
   }
   place() { if (this.mark) this.mark.style.transform = `translate(${this.x}px, ${this.y}px)`; }
+  /** A finger is only there around what it does: it comes, is seen, presses, and goes. */
+  leave(ms = 650) { if (this.touch) { clearTimeout(this.leaving); this.leaving = setTimeout(() => this.mark.classList.remove("near"), ms); } }
+  /** Whether the story stands still: it's paused, or it's about a screen that isn't in the window. */
+  get held_up() { return paused || (offstage && !!hero?.contains(this.canvas)); }
   /** Waits, for as long as it's paused too. */
-  async rest(ms) { for (let t = performance.now(), left = ms; left > 0 || paused; ) { if (paused) this.lift(); if (!this.there()) throw new Left(); if (chosen && hero?.contains(this.canvas)) throw new Skip(); await new Promise(requestAnimationFrame); const n = performance.now(); if (!paused) left -= Math.min(100, n - t); t = n; } }
+  async rest(ms) { for (let t = performance.now(), left = ms; left > 0 || this.held_up; ) { if (this.held_up) this.lift(); if (!this.there()) throw new Left(); if (chosen && hero?.contains(this.canvas)) throw new Skip(); await new Promise(requestAnimationFrame); const n = performance.now(); if (!this.held_up) left -= Math.min(100, n - t); t = n; } }
+  /** Drops what it was doing, where it is. */
+  stop() { this.lift(); this.apart = false; this.board(false); this.leave(0); }
   /** Down, and up again, once each: held down while the story is paused, a finger would open what holding does. */
-  put() { this.held = true; this.mark?.classList.add("down"); this.send("pointerdown", { button: 0, buttons: 1, pressure: 0.5 }); }
-  lift() { if (!this.held) return; this.held = false; this.send("pointerup", { button: 0 }); this.mark?.classList.remove("down"); }
+  put() { this.held = true; this.mark?.classList.add("down"); if (!this.apart) this.send("pointerdown", { button: 0, buttons: 1, pressure: 0.5 }); }
+  lift() { if (!this.held) return; this.held = false; if (!this.apart) this.send("pointerup", { button: 0 }); this.mark?.classList.remove("down"); }
   /** Calls `f` each frame with how far along it is, starting and ending gently. */
   async glide(ms, f) { let last = 0; for (let at = 0, t = performance.now(); last < 1; ) { await this.rest(1); const n = performance.now(); at += Math.min(50, n - t); t = n; const p = Math.min(1, at / ms), e = p * p * (3 - 2 * p); f(e, e - last); last = p < 1 ? e : 1; } }
   send(type, more = {}) {
@@ -107,8 +129,6 @@ class Hand {
     Object.defineProperties(event, { offsetX: { value: this.x }, offsetY: { value: this.y } });
     this.canvas.dispatchEvent(event);
   }
-  /** Whether it's out of sight: a phone has room for one of the three, whose turn it is. It's sent to a page, and nobody presses anything. */
-  get away() { return small && !!hero?.contains(this.canvas) && (hero.dataset.turn ?? this.layout) !== this.layout; }
   /** Where a component is on the canvas, by its key, or the first there is of several. */
   async where(key) {
     for (const k of [key].flat()) { const r = await Promise.race([scene_find(this.id, k), wait(500)]); if (r) { const z = zoomOf(this.canvas), [x, y, w, h] = r.map((n) => n * z); return { key: k, x: x + w / 2, y: y + h / 2, top: y, z }; } }
@@ -118,58 +138,83 @@ class Hand {
     const { clientWidth: w, clientHeight: h } = this.canvas;
     return at.x > 0 && at.x < w && at.y > 0 && at.y < h && !!(await Promise.race([scene_hits(this.id, at.key, at.x / at.z, at.y / at.z), wait(500)]));
   }
-  /** The same as `where`, waiting for it to come, and scrolling to it where it's further on or under something. */
+  /** The same as `where`, waiting for it to come, for as long as a slow device takes, and scrolling to it where it's further on. */
   async find(key) {
-    for (let i = 0, end = performance.now() + 4000; i < 40 && performance.now() < end; i++) {
+    for (let end = performance.now() + 6000, moved = 0; performance.now() < end; ) {
       const at = await this.where(key);
       if (at && (await this.hits(at))) return at;
-      // It has had a moment to come by itself.
-      if (at && i % 10 === 4) await this.bring(key, 0.35, 900);
-      await this.rest(50);
+      // Under a bar or a sheet it has a moment to come out by itself.
+      if (at && moved < 2 && (at.y < this.canvas.clientHeight * 0.12 || at.y > this.canvas.clientHeight * 0.86)) { moved++; await this.bring(key, 0.4, 900); }
+      await this.rest(60);
     }
     console.debug(`${this.id}: nothing to press has the key ${key}`);
   }
-  /** Whether the tile has room for that much of the screen. */
-  shows(at) { return this.canvas.getBoundingClientRect().x + at.x < this.canvas.closest(".tile").getBoundingClientRect().right - 12; }
-  /** Scrolls until a component is so far down the screen, by as much as that takes here. */
+  /** Scrolls until a component is so far down the screen: in one go, and not at all where it's near enough. */
   async bring(key, to = 0.3, ms = 1500) {
-    for (let i = 0; i < 2; i++) {
-      const at = await this.where(key), h = this.canvas.clientHeight;
-      if (!at) return console.debug(`${this.id}: nothing to scroll to has the key ${key}`);
-      const by = at.top - h * to;
-      if (Math.abs(by) < h * (i ? 0.2 : 0.03)) return;
-      // A wheel turns what it's over, which mustn't be the menu.
-      if (!this.touch && !i) await middle(this);
-      await this.scroll(by, ms);
-    }
+    const at = await this.where(key), h = this.canvas.clientHeight;
+    if (!at) return console.debug(`${this.id}: nothing to scroll to has the key ${key}`);
+    const by = at.top - h * to;
+    if (Math.abs(by) < h * 0.05) return;
+    // A wheel turns what it's over, which mustn't be the menu.
+    if (!this.touch) await middle(this);
+    await this.scroll(by, ms);
   }
   async to(x, y, ms) {
+    if (this.touch) {
+      clearTimeout(this.leaving);
+      // From a little below, as a thumb comes, or from where it is still to be seen.
+      if (!this.mark.classList.contains("near")) { this.x = Math.min(this.canvas.clientWidth - 8, x + 24); this.y = Math.min(this.canvas.clientHeight - 8, y + 56); this.place(); this.mark.classList.add("near"); ms ??= 320; }
+    }
     const { x: a, y: b } = this, far = Math.hypot(x - a, y - b);
-    if (this.touch) { this.x = x; this.y = y; return this.place(); }
     // A wrist turns a little as it goes.
-    const bow = Math.min(40, far * 0.08);
-    await this.glide(ms ?? 260 + far * 0.75, (e) => { this.x = a + (x - a) * e; this.y = b + (y - b) * e - Math.sin(e * Math.PI) * bow; this.place(); this.send("pointermove"); });
+    const bow = this.touch ? 0 : Math.min(40, far * 0.08);
+    await this.glide(ms ?? (this.touch ? 160 + far * 0.6 : 260 + far * 0.75), (e) => { this.x = a + (x - a) * e; this.y = b + (y - b) * e - Math.sin(e * Math.PI) * bow; this.place(); if (!this.touch) this.send("pointermove"); });
   }
-  async over(key) { const at = await this.find(key); this.on = at && key; if (at) await this.to(at.x, at.y); }
-  async press(key) { await this.over(key); await this.rest(180); await this.tap(); }
+  async over(key) { const at = await this.find(key); if (!at) { this.on = null; throw new Lost(`${this.id}: ${key}`); } this.on = key; await this.to(at.x, at.y); }
+  async press(key) { await this.over(key); await this.rest(this.touch ? 240 : 200); await this.tap(); }
   /** Presses what it's over, where that is now: pages and sheets move while someone waits. */
   async tap() {
     if (!this.on) return;
-    let at;
-    for (let i = 0; i < 4; i++) { at = await this.find(this.on); if (!at) return; if (Math.hypot(at.x - this.x, at.y - this.y) < 3) break; await this.to(at.x, at.y, 160); }
+    for (let i = 0; i < 4; i++) { const at = await this.find(this.on); if (!at) throw new Lost(`${this.id}: ${this.on}`); if (Math.hypot(at.x - this.x, at.y - this.y) < 3) break; await this.to(at.x, at.y, 160); }
     this.put();
     // Whoever takes over meanwhile doesn't find it held down.
-    try { await this.rest(90); } finally { this.lift(); }
+    try { await this.rest(110); } finally { this.lift(); this.leave(); }
   }
-  /** Scrolls the page by so many points: a wheel under the pointer, or a finger. */
+  /** Scrolls the page by so many points: a wheel under the pointer, or a finger that takes the page along with it, and lets go
+      while it still moves, so that the app carries on a little by itself. */
   async scroll(by, ms = 1100) {
     if (!this.touch) { this.send("pointermove"); return this.glide(ms, (_, step) => this.send("wheel", { deltaY: by * step, deltaMode: 0 })); }
-    const { clientWidth: w, clientHeight: h } = this.canvas, from = by > 0 ? h * 0.74 : h * 0.36, far = Math.min(Math.abs(by), h * 0.42) * Math.sign(by);
-    this.x = w * 0.62; this.y = from; this.place(); this.put();
-    try { await this.glide(460, (e) => { this.y = from - far * e; this.place(); if (this.held) this.send("pointermove", { buttons: 1, pressure: 0.5 }); }); }
-    finally { this.lift(); }
-    await this.rest(ms - 460);
+    const { clientWidth: w, clientHeight: h } = this.canvas, from = by > 0 ? h * 0.72 : h * 0.34, far = Math.min(Math.abs(by), h * 0.45) * Math.sign(by);
+    await this.to(w * 0.6, from); await this.rest(160); this.put();
+    try { for (let p = 0, t = performance.now(), long = 380 + Math.abs(far) * 0.9; p < 1 && this.held; ) { await this.rest(1); const n = performance.now(); p = Math.min(1, p + Math.min(50, n - t) / long); t = n; this.y = from - far * Math.sin(p * 1.32) / Math.sin(1.32); this.place(); if (this.held) this.send("pointermove", { buttons: 1, pressure: 0.5 }); } }
+    finally { this.lift(); this.leave(300); }
+    await this.rest(500);
   }
+  /** A phone's way back: a finger in from the edge, which the phone answers with an arrow, and not the app. */
+  async back() {
+    const { clientHeight: h } = this.canvas, arrow = this.arrow ??= this.canvas.parentElement.appendChild(Object.assign(document.createElement("b"), { className: "backward" }));
+    await this.to(5, h * 0.56); await this.rest(200);
+    this.apart = true; this.on = "back, from the edge"; arrow.style.top = `${h * 0.56}px`; this.put();
+    try { await this.glide(260, (e) => { this.x = 5 + 62 * e; this.place(); arrow.style.setProperty("--in", e); }); await this.rest(90); sendKey(this.canvas, "keydown", "Back"); sendKey(this.canvas, "keyup", "Back"); }
+    finally { this.lift(); this.apart = false; arrow.style.setProperty("--in", 0); this.leave(250); }
+  }
+  /** A phone's own keyboard, over the foot of its screen: there while its search field is typed in. */
+  board(on) {
+    if (!this.touch || !!this.letters?.classList.contains("up") === on) return;
+    this.letters ??= keyboard(this.canvas); this.letters.classList.toggle("up", on); scenes.scene_keys?.(this.id, on ? KEYBOARD : 0);
+  }
+  /** Types a word, letter by letter: on a phone each key is pressed. */
+  async type(word) {
+    for (let i = 1; i <= word.length; i++) {
+      if (!this.touch) { await this.rest(170); this.letter(word.slice(0, i)); await this.rest(150); continue; }
+      const key = this.letters.querySelector(`[data-key="${word[i - 1]}"]`), k = key.getBoundingClientRect(), c = this.canvas.getBoundingClientRect();
+      await this.to(k.x - c.x + k.width / 2, k.y - c.y + k.height / 2); await this.rest(90);
+      this.apart = true; this.on = `the key ${word[i - 1]}`; this.put(); key.classList.add("on"); this.letter(word.slice(0, i));
+      try { await this.rest(110); } finally { this.lift(); this.apart = false; key.classList.remove("on"); this.leave(); }
+      await this.rest(70);
+    }
+  }
+  letter(so) { scene_do(this.id, `type:${so}`); }
   /** Puts a TV's highlight on a component, by its key, as if that button had got it there. */
   async aim(keys, button = "Down") {
     let key = [keys].flat()[0]; for (const k of [keys].flat()) if (await this.where(k)) { key = k; break; }
@@ -189,188 +234,125 @@ class Hand {
   }
 }
 
-/** Three people doing the same thing. Nobody starts the next before all have done this, and a moment has passed. */
-const together = ({ desktop, tv, phone }) => {
-  // Over once all three are, also where one of them is told to stop: it would carry on over whatever comes next.
-  const each = async (...does) => { for (const r of await Promise.allSettled([desktop, tv, phone].map((h, i) => h && !h.away && does[i]?.(h)))) if (r.status === "rejected") throw r.reason; };
-  const rest = (ms) => (desktop ?? tv ?? phone).rest(ms);
-  const step = async (pc, remote, finger, after = 750) => { await each(pc, remote, finger); await rest(after); };
-  /** Each finds the component and presses it, in their own time. `key`: its key, or one for each layout that has
-      another. `go`: the page it opens (demo.rs, `go`), for whichever is out of sight or has no such thing to press there. */
-  const press = async (key, { go, button = "Up", after = 1500 } = {}) => {
-    const of = (h) => key[h.layout] ?? key, goes = (h) => { if (h.went !== go) scene_do(h.id, go); h.went = go; };
-    const hand = async (h) => {
-      if (go && h.went === go) return;
-      const at = go && (await h.where(of(h)));
-      if (!at || h.shows(at)) { await h.over(of(h)); if (h.on) { h.went = null; await h.rest(350); return h.tap(); } }
-      if (go) goes(h);
-    };
-    if (go) for (const h of [desktop, tv, phone]) if (h?.away) goes(h);
-    await step(hand, async (h) => { h.went = null; await h.aim(of(h), button); await h.key("OK"); }, hand, after);
-  };
-  return { step, press };
-};
+if (hero && new URLSearchParams(location.search).has("check")) check = (await import("/site/check.js").catch(() => null))?.watch({ Hand, hero, inView: (c) => c.parentElement.classList.contains("drawn") && !c.parentElement.classList.contains("dark") && !taken && (!small || hero.dataset.turn === c.dataset.layout) });
 /** The pages' keys, in the order of the app's `Dest::ALL`. */
 const PAGE = { home: "nav-0", movies: "nav-1", shows: "nav-2", live: "nav-3", library: "nav-4" };
 /** The first thing to carry on with (demo.rs, `scene_find`). */
 const RESUME = "watching:0";
 const middle = (h) => h.to(h.canvas.clientWidth * 0.5, h.canvas.clientHeight * 0.55);
 
-/** The story at the top, part by part, as its bar has it. `by`: who says what it's about, and who does on a phone's page, where a
-    computer's is too small to read. `at`: the page to come in on, where someone chooses it; or `after`, the part it can't do without.
-    `s`: about how long it takes. `room`, `lit`: as `lead` has them. `game`: only where there's a game to open. */
+/** The story at the top, part by part, as its bar has it: someone's evening with one movie, and a game after it. Where the three
+    stand side by side it begins at the computer. A narrow window has room for one of them, so there it's told with the phone, and
+    goes to the TV where the movie does. `by`: who does it, or where it happens, and says what it's about. `at`: the page that one has to be on, where someone
+    chooses the part; or `after`, the part it can't do without. `s`: about how long it takes. `room`, `lit`: as `lead` has them. */
+const alone = small || !hero, first = alone ? "phone" : "desktop";
 const PARTS = [
-  { id: "home", at: "home", s: 5.5, by: ["desktop", "desktop"], says: "Everything you have,\nwhere you left off" },
-  { id: "films", at: "home", s: 6, by: ["tv", "tv"], says: "Your films, wherever\nthey come from" },
-  { id: "discover", at: "movies", s: 11, by: ["tv", "phone"], says: "Discover new\nfilms and shows" },
-  { id: "week", at: "movies", s: 3.5, by: ["tv", "tv"], says: "This week’s games,\nwith live scores", game: true },
-  { id: "game", at: "live", s: 8.5, by: ["desktop", "phone"], says: "Open any game for player\nstats and the standings", room: "desktop", game: true },
-  { id: "stream", at: "live", s: 7.5, by: ["desktop", "phone"], says: "Go straight from\na game to its stream", room: "desktop", next: true },
-  { id: "season", at: "live", s: 10, by: ["tv", "tv"], says: "Every league’s season,\nside by side", room: "tv", game: true },
-  { id: "races", at: "live:season", s: 9, by: ["tv", "tv"], says: "Open one to see\nevery race", room: "tv", game: true },
-  { id: "now", at: "live", s: 9.5, by: ["desktop", "phone"], says: "What’s on now,\non all your channels", room: "desktop" },
-  { id: "search", at: "live:tv", s: 11, by: ["phone", "phone"], says: "One search\nfinds it all" },
-  { id: "library", at: "live:tv", s: 4, by: ["desktop", "desktop"], says: "The films and shows on\nyour own media server", room: "desktop" },
-  { id: "sources", at: "library", s: 14, by: ["desktop", "phone"], says: "Every copy you have: your server,\nJellyfin, playlists and add-ons", room: "desktop" },
-  // Then apart: one film, started on the computer, moved to the TV, run from the phone, and taken along.
-  { id: "computer", at: `title:${FILM}`, s: 9.5, by: ["desktop", "desktop"], says: "Start watching\non your computer…", room: "desktop", lit: ["desktop"] },
-  { id: "tv", after: "computer", s: 3, by: ["tv", "tv"], says: "…keep going\non your TV…", room: "tv", lit: ["tv"] },
-  { id: "phone", after: "computer", s: 9.5, by: ["phone", "phone"], says: "…controlled from\nyour phone…", room: "tv", lit: ["tv", "phone"] },
-  { id: "along", after: "computer", s: 8.5, by: ["phone", "phone"], says: "…and take it\nwith you", room: "phone", lit: ["phone"] },
+  { id: "home", by: first, at: "home", s: alone ? 4 : 6, says: "Everything you have,\nwhere you left off" },
+  { id: "search", by: first, at: "home", s: 7, says: "One search for movies,\nshows, channels and games", room: first, lit: [first] },
+  { id: "copies", by: first, at: `title:${FILM}`, s: 5.2, says: "Every copy you have,\nthe best one first", room: first, lit: [first] },
+  alone ? { id: "send", by: "phone", at: `title:${FILM}`, s: 4, says: "Send it\nto your TV…", linked: true }
+    : { id: "play", by: "desktop", at: `sources:${FILM}`, s: 7, says: "Press play\non your computer…", room: "desktop", lit: ["desktop"] },
+  { id: "tv", by: "tv", after: alone ? "send" : "play", s: 4, says: alone ? "…watch it there…" : "…keep going\non your TV…", room: "tv", lit: ["tv"], linked: true },
+  { id: "remote", by: alone ? "phone" : "tv", after: alone ? "send" : "play", s: 8.5, says: "…control it from\nyour phone…", room: "tv", lit: ["tv", "phone"], linked: true },
+  { id: "along", by: "phone", after: alone ? "send" : "play", s: 9, says: "…and take it\nwith you", room: "phone", lit: ["phone"], linked: true },
+  { id: "game", by: first, at: "home", s: 9, says: "Later, a game, and your\nchannels that show it", room: first, lit: [first] },
 ];
+/** What plays the best copy of the movie, and another (data.js, `sources`). */
+const BEST = "play-jellyfin|0|charge", OTHER = "play-playlist|2|charge";
+const fetchClip = () => { if (hero && !navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {}); };
+/** Waits until a movie is on there. */
+const playsOn = async (h) => { for (let i = 0; i < 160 && !("playing" in h.canvas.dataset); i++) await h.rest(50); if (!("playing" in h.canvas.dataset)) throw new Lost(`${h.id}: nothing plays`); };
+/** Waits for the pictures that are on their way (data.js), but not for long: they'd come up by themselves otherwise. */
+const pictures = async () => { for (let still = 0, i = 0; still < 5 && i < 70; i++) { await wait(60); still = window.jaskComing?.() ? 0 : still + 1; } };
+/** Puts screens on other pages while they're dark: none is seen going there by itself. `until`: what the one to watch has when it's there. */
+async function curtain(all, change, h, until) {
+  const screens = all.map((x) => x.canvas.parentElement); for (const s of screens) s.classList.add("dark");
+  await wait(380); for (const x of all) x.board(false); change();
+  for (let i = 0; i < 100 && !(await h.where(until)); i++) await wait(50);
+  await pictures(); await wait(400); for (const s of screens) s.classList.remove("dark"); await wait(350);
+}
 /** Each section's screens, over and over. */
 const STORIES = {
-  // A look round the whole app, a page at a time, and home again to carry on with a film.
   hero: { from: "home", ready: RESUME, async tell(who) {
-    const { step, press } = together(who), { desktop, tv, phone } = who, all = [desktop, tv, phone].filter(Boolean), { over: game, next } = await window.jaskWeek();
-    /** Down the page to a component, each their own way; a remote goes a row at a time. */
-    const down = (key, to) => step((h) => h.bring(key, to), (h) => h.keys("Down Down Down", 560), (h) => h.bring(key, to), 1100);
-    /** Opens a game as soon as it's found: they're in different places on each, and nobody waits for the others. */
-    const opens = async (h, key, g) => { await h.press(key); if (!h.on) scene_do(h.id, `live:game:${g.id}`); };
-    let began;
+    const { tv, phone } = who, h = who[first], all = Object.values(who), { next } = await window.jaskWeek();
     const does = {
-      // First together: the whole app, a page at a time, the same on all three, which take turns to say what it is.
       async home() {
-        // Wherever the last time round left them.
-        const there = await Promise.all(all.map((h) => h.where("home-recent")));
-        if (!there.every(Boolean)) await press(PAGE.home, { go: "home", after: 900 });
-        await down("home-recent");
-      },
-      async films() { await press(PAGE.movies, { go: "movies" }); await down("seeall-0-server-recent"); },
-      // Each on its own: a computer down the films, a TV down the shows, and a phone into the one at the front.
-      async discover() {
-        await step(async (h) => { await h.bring("hero-0", 0.12, 2200); await h.rest(1500); await h.scroll(320, 2200); await h.rest(1000); await h.scroll(320, 2200); },
-          async (h) => { await h.aim(PAGE.shows, "Up"); await h.key("OK"); await h.rest(1100); await h.keys("Down Down Down Down Down Right Right Right", 900); },
-          async (h) => {
-            // A finger gets less far at a time, and what's far down isn't there yet.
-            for (let i = 0; i < 5; i++) { if (await h.where("hero-0")) await h.bring("hero-0", 0.2, 1000); else await h.scroll(360, 900); }
-            await h.rest(900); await h.press("hero-0"); await h.rest(1900); await h.scroll(260, 1500); await h.rest(700); await h.key("Back");
-          }, 900);
-      },
-      week: () => press(PAGE.live, { go: "live", after: 2600 }),
-      async game() {
-        if (hero && !navigator.connection?.saveData) fetch(CLIP).then((r) => r.blob()).catch(() => {});
-        // A phone keeps the finished ones folded away.
-        const listed = [`now-${game.id}`, `game-${game.id}`];
-        await step((h) => opens(h, `cell-${game.id}`, game), async (h) => { await h.aim(`cell-${game.id}`); await h.key("OK"); }, async (h) => { if (!(await h.where(listed))) await h.press("results"); await opens(h, listed, game); }, 1300);
-        // Everything about it, where it opened in the week: a computer goes down over the scores, folds it to its card, and is
-        // back at the week, to see what's next. A phone has a page of it, and a TV's is a card that fits; both leave it.
-        await step(async (h) => {
-          // It was folded the last time round.
-          if (await h.where("week-panel-score")) await h.press("week-panel-more");
-          await h.rest(500); await h.scroll(380, 1500); await h.rest(700); await h.press("week-panel-more"); await h.rest(300); await h.scroll(-700, 900);
-        },
-          async (h) => { await h.rest(1200); await h.keys("Right", 2600); await h.key("Back"); },
-          async (h) => { await h.rest(900); await h.scroll(240, 1400); await h.rest(1200); await h.scroll(-320, 800); await h.press("live-back"); }, 300);
-      },
-      // One being played, or the next that will be, and where it can be watched. Nothing is pressed there: there's no game to
-      // show here.
-      async stream() {
-        const listed = [`now-${next.id}`, `game-${next.id}`];
-        // The first of its channels, and the next. Where none stands above the rest, they count from one.
-        const points = async (h) => { await h.rest(900); const n = (await h.where("way-0")) ? 0 : 1, a = `way-${n}`, b = `way-${n + 1}`; await h.over(a); await h.rest(1100); if (await h.where(b)) { await h.over(b); await h.rest(900); await h.over(a); } };
-        await step(async (h) => { await opens(h, `cell-${next.id}`, next); await points(h); }, async (h) => { await h.aim(`cell-${next.id}`); await h.key("OK"); await h.rest(1200); await h.aim("way-0"); }, async (h) => {
-          // The results it opened before are over the days to come.
-          if (await h.where(`game-${game.id}`)) { await h.press("results"); await h.rest(300); }
-          await opens(h, listed, next); await points(h);
-        }, 1500);
-        await step(null, (h) => h.key("Back"), (h) => h.press("live-back"), 500);
-      },
-      async season() {
-        await press("sport-span-Season", { go: "live:season", after: 2200 });
-        await step((h) => h.scroll(160, 1400), (h) => h.keys("Down Down", 700), (h) => h.scroll(260, 1600), 1300);
-      },
-      // One of them, from its line among the others; a phone has no lines, and picks it at the top.
-      async races() {
-        await press({ desktop: "lane-f1", tv: "lane-f1", phone: "sport-f1" }, { go: "live:season:f1", button: "Down", after: 1900 });
-        await step((h) => h.scroll(360, 2400), (h) => h.keys("Down Down Right Right Down", 620), (h) => h.scroll(300, 1800), 1500);
-      },
-      async now() {
-        // Without games, as where ESPN can't be reached, nobody has been to Live TV yet.
-        if (!game) await press(PAGE.live, { go: "live", after: 300 });
-        await press("live-tab-1", { go: "live:tv", after: 1200 });
-        // Down through what's on, a screen at a time.
-        const twice = async (h) => { await h.scroll(320, 2400); await h.rest(900); await h.scroll(260, 2200); };
-        await step(async (h) => { await middle(h); await twice(h); }, (h) => h.keys("Down Down Down Down Down", 900), twice, 1000);
+        await h.rest(900);
+        if (!h.touch) { await h.over(RESUME); await h.rest(1100); }
+        await h.bring("home-recent", 0.42, 1600); await h.rest(1300);
       },
       async search() {
-        // Everyone looks for the same; only a phone is seen typing it.
-        const type = (what) => { for (const h of all) scene_do(h.id, `type:${what}`); };
-        // On Live TV it looks for channels.
-        await press(PAGE.home, { go: "home", after: 500 });
-        if (!phone.away) await phone.press("nav-search");
-        await phone.rest(500); for (const what of ["i", "in"]) { type(what); await phone.rest(420); }
-        await phone.rest(1900);
-        if (!phone.away) { await phone.press("search-scope-server"); await phone.rest(1700); await phone.press("search-scope-all"); await phone.rest(900); await phone.press("nav-search-close"); }
-        type(""); await phone.rest(500);
+        // The tile takes its room first, so the field is in view.
+        await h.rest(hero ? 900 : 300);
+        await h.press(h.touch ? "nav-search" : "search"); h.board(true); await h.rest(700);
+        await h.type("cha"); await h.find(`search-0-${FILM}`); await h.rest(1900);
+        await h.over(`search-0-${FILM}`); await h.rest(250); h.board(false); await h.tap(); await h.find("play");
       },
-      // Then where it all comes from: the server at home, and every other place that has one of its films.
-      library: () => press(PAGE.library, { go: "library", after: 3000 }),
-      async sources() {
-        await press(Array.from({ length: 12 }, (_, n) => `mine-${n}-${FILM}`), { go: `title:${FILM}`, button: "Right", after: 1100 });
-        await press("sources", { go: `sources:${FILM}`, button: "Right", after: 1900 });
-        // A computer goes through them one kind at a time; a phone down the list, where each has a heading.
-        const list = async (h) => { await h.rest(900); await h.scroll(300, 2200); await h.rest(1500); };
-        await step(async (h) => { for (const n of [1, 2, 3, 4, 0]) { await h.press(`src-filter-${n}`); await h.rest(750); } }, null, list, 700);
-        await step((h) => h.press("close-sources"), (h) => h.key("Back"), (h) => h.key("Back"), 300);
-        // By itself, a phone goes on from here to the start, from a page with the menu.
-        if (!hero) { await phone.rest(700); await phone.key("Back"); await phone.rest(700); }
+      async copies() {
+        await h.rest(700); await h.press("sources"); if (!(await h.find(BEST))) throw new Lost(`${h.id}: no copies`); await h.rest(2300);
+        // Down the list, as it's read, and back to the best.
+        if (!h.touch) { await h.over(OTHER); await h.rest(700); } else await h.rest(1100);
+        // By itself, a phone goes back from here the way it came, to a page with the menu.
+        if (!hero) for (let i = 0; i < 4 && !(await h.where(PAGE.live)); i++) { if (await h.where("nav-search-close")) await h.press("nav-search-close"); else await h.back(); await h.rest(700); }
       },
       // The screens are each other's devices (demo.rs), so this is what the app does between any two.
-      async computer() {
-        // It's the film whose copies they've just looked at. The others are at home by the time they're wanted.
-        for (const h of [tv, phone]) scene_do(h.id, "home");
-        // On a phone it was out of sight, and has them open still.
-        if (small) scene_do(desktop.id, `title:${FILM}`);
-        await desktop.press("play"); began = performance.now(); await desktop.rest(700); await middle(desktop); await desktop.rest(2600);
+      async play() {
+        fetchClip();
+        await h.press(BEST); await h.rest(700); await middle(h); await h.rest(2600);
         // The player's buttons go while nobody moves, and come back for whoever does.
-        await desktop.to(desktop.x - 60, desktop.y + 50); await desktop.press("player-devices"); await desktop.rest(1100); await desktop.over(`play-on-${tv.id}`); await desktop.rest(500); await desktop.tap();
-        await tv.rest(700);
+        await h.press("player-devices"); await h.rest(900); await h.press(`play-on-${tv.id}`);
       },
-      tv: () => tv.rest(3000),
-      async phone() {
-        await phone.rest(500); await phone.press("nav-devices"); await phone.rest(1000); await phone.press(`remote-${tv.id}`); await phone.over("remote-playPause-0");
-        // Stopped and gone on with, where the film has something to see.
-        await phone.rest(Math.max(600, 15_500 - (performance.now() - began))); await phone.tap(); await phone.rest(1900); await phone.tap(); await phone.rest(2000);
-        await phone.press("devices-back"); await phone.rest(700);
+      async send() {
+        fetchClip();
+        if (await h.where("close-sources")) { await h.press("close-sources"); await h.rest(400); }
+        await h.press("play-on"); await h.rest(800); await h.press(`play-on-${tv.id}`); await h.rest(500);
+      },
+      async tv() {
+        await playsOn(tv); await tv.rest(3300);
+        // A phone that sent it is out of sight now, and is home by the time it's back.
+        if (small) scene_do(phone.id, "home");
+      },
+      async remote() {
+        await phone.rest(700); await phone.press("nav-devices"); await phone.rest(700); await phone.press(`remote-${tv.id}`); await phone.rest(900);
+        await phone.press("remote-playPause-0"); await phone.rest(1500); await phone.press("remote-playPause-0"); await phone.rest(1200);
       },
       async along() {
-        await phone.press(`watch-here-${tv.id}`); await phone.rest(5500);
-        await phone.key("Back"); await phone.rest(900);
+        await phone.press("devices-back"); await phone.rest(600); await phone.press(`watch-here-${tv.id}`); phone.leave(60); await playsOn(phone); await phone.rest(3800);
+        // A press on the picture brings its buttons.
+        await phone.to(phone.canvas.clientWidth * 0.5, phone.canvas.clientHeight * 0.6); phone.on = "the picture"; await phone.rest(200); phone.put(); try { await phone.rest(90); } finally { phone.lift(); }
+        await phone.rest(450); await phone.press("player-back"); await phone.rest(600);
+      },
+      async game() {
+        await h.rest(hero ? 600 : 200); await h.press(PAGE.live); await h.rest(1200);
+        if (next) {
+          // Where it can be watched. Nothing is pressed there: there's no game to show here.
+          await h.press(h.touch ? [`now-${next.id}`, `game-${next.id}`] : `cell-${next.id}`); await h.rest(700);
+          if (!h.touch) await h.over((await h.where("way-0")) ? "way-0" : "way-1");
+          await h.rest(h.touch ? 3000 : 2200);
+        } else { await h.press("live-tab-1"); await h.rest(2600); }
+        // And home, where it begins again.
+        await h.press(PAGE.home); await h.find(RESUME); await h.rest(700);
       },
     };
-    // A phone by itself has no other to send a film to.
-    const parts = PARTS.filter((p) => (game || !p.game) && (next || !p.next) && (hero || !p.lit)); bar.has(parts);
+    // A phone by itself has no other to send a movie to, and without the internet there are channels, but no games.
+    const parts = PARTS.filter((p) => hero || !p.linked).map((p) => (p.id === "game" && !next ? { ...p, says: "Later, what’s on now\non your channels" } : p)), from = (id) => Math.max(0, parts.findIndex((p) => p.id === id));
+    bar.has(parts.map((p) => p.id));
     for (let i = 0; i < parts.length; ) {
       if (chosen) {
-        // Everyone has stopped by now, wherever they were.
-        i = Math.max(0, parts.indexOf(chosen)); chosen = null;
-        for (const h of all) { h.went = null; scene_do(h.id, parts[i].at); }
-        await wait(700);
+        i = from(chosen); chosen = null; const { at } = parts[i];
+        // Everyone has stopped by now, wherever they were. Their screens go dark for a moment, and come back on the right page.
+        await curtain(all, () => { for (const x of all) scene_do(x.id, x === h ? at : "home"); }, h, { home: RESUME }[at] ?? (at.startsWith("sources") ? BEST : "play"));
       }
-      const p = parts[i];
-      bar.at(p); if (hero) { lead(p.room, p.lit); say(p.by[small ? 1 : 0], p.says); }
-      try { await does[p.id](); i++; } catch (e) { if (!(e instanceof Skip)) throw e; await wait(550); }
+      const p = parts[i]; check?.part(p.id);
+      bar.at(p.id); if (hero) { lead(p.room, p.lit); say(p.by, p.says); }
+      try { await does[p.id](); i++; }
+      catch (e) {
+        if (!(e instanceof Skip || e instanceof Lost)) throw e;
+        for (const x of all) x.stop();
+        // Without what it was to press, on to the next that needs nothing from this one.
+        if (e instanceof Lost) { console.debug(e.message); chosen ??= (parts.slice(i + 1).find((x) => x.at && !x.at.startsWith("sources")) ?? parts[0]).id; }
+        await wait(300);
+      }
     }
   } },
   /** The same, by a phone alone. */
@@ -435,17 +417,22 @@ async function play(section) {
   const { from, ready, tell } = STORIES[section.dataset.play], there = () => section.dataset.seen === "yes" && !document.hidden && !taken?.closest(`#${section.id}`);
   try {
     await app();
-    const screens = $$(`#${section.id} canvas`).filter(shown), who = {};
-    if (section === hero) { lead(); say("desktop", PARTS[0].says); }
+    // Where there's room for one of the three, the computer has no part in it.
+    const screens = $$(`#${section.id} canvas`).filter((c) => shown(c) && !(section === hero && alone && c.dataset.layout === "desktop")), who = {};
+    if (section === hero) { lead(); say(first, PARTS[0].says); }
     for (const c of screens) { open(c); if (!hands.has(c)) hands.set(c, new Hand(c, there)); who[c.dataset.layout] = hands.get(c); }
     while (there()) {
       // Only where someone comes in: from then on they find their own way back to the start.
-      for (const c of screens) scene_do(c.id, from);
+      const go = () => { for (const c of screens) scene_do(c.id, from); };
+      if (section === hero && screens.every((c) => c.parentElement.classList.contains("drawn"))) await curtain(Object.values(who), go, who[first], ready);
       // Once each has drawn its page, and a moment after.
-      if (ready) { for (const h of hands.values()) if (screens.includes(h.canvas)) { for (let i = 0; i < 60 && !(await h.where(ready)); i++) await wait(50); wait(900).then(() => h.canvas.parentElement.classList.add("drawn")); } await wait(500); } else await wait(2600);
-      for (;;) await tell(who);
+      else { go(); if (ready) { for (const h of Object.values(who)) { for (let i = 0; i < 60 && !(await h.where(ready)); i++) await wait(50); } await pictures(); await wait(500); for (const c of screens) c.parentElement.classList.add("drawn"); await wait(900); } else await wait(2600); }
+      try { for (;;) await tell(who); }
+      // Something it was to press isn't there: from the start.
+      catch (e) { if (!(e instanceof Lost)) throw e; console.debug(e.message); }
     }
   } catch (e) {
+    for (const c of section.querySelectorAll("canvas")) hands.get(c)?.stop();
     if (e instanceof Left) return;
     console.error(e);
     for (const s of $$(".screen")) s.classList.add("failed");
@@ -463,22 +450,31 @@ const seen = new IntersectionObserver((all) => {
 const begin = (section) => { if (!(paused && navigator.connection?.saveData)) play(section); };
 document.addEventListener("visibilitychange", () => { if (!document.hidden) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); });
 
-const button = $("#pause") ?? document.createElement("button"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); bar.element.classList.toggle("paused", paused); };
+const button = $("#pause") ?? document.createElement("button"), told = () => { button.ariaLabel = paused ? "Play" : "Pause"; button.classList.toggle("paused", paused); bar.element.classList.toggle("paused", paused || offstage); };
 /** How far along the story is: a piece for each part, as wide as it's long, which goes there when it's pressed. */
 const bar = (() => {
   const element = $("#along") ?? document.createElement("span"), of = new Map(PARTS.map((p) => {
     const b = document.createElement("button"); b.type = "button"; b.ariaLabel = b.title = p.says.replace("\n", " "); b.style.setProperty("--s", p.s); b.append(document.createElement("i")); element.append(b);
-    b.onclick = () => { chosen = PARTS.find((x) => x.id === (p.after ?? p.id)); paused = false; told(); bar.at(chosen); begin(hero); };
-    return [p, b];
+    b.onclick = () => { chosen = p.after ?? p.id; paused = false; told(); bar.at(chosen); begin(hero); };
+    return [p.id, b];
   }));
   return {
     element,
-    has(parts) { for (const [p, b] of of) b.hidden = !parts.includes(p); },
-    at(part) { const n = PARTS.indexOf(part); PARTS.forEach((p, i) => { const b = of.get(p); b.className = i < n ? "done" : ""; if (i === n) { b.offsetWidth; b.className = "now"; } b.ariaCurrent = i === n ? "step" : null; }); },
+    has(ids) { for (const [id, b] of of) b.hidden = !ids.includes(id); },
+    at(id) { const n = PARTS.findIndex((p) => p.id === id); PARTS.forEach((p, i) => { const b = of.get(p.id); b.className = i < n ? "done" : ""; if (i === n) { b.offsetWidth; b.className = "now"; } b.ariaCurrent = i === n ? "step" : null; }); },
   };
 })();
 button.onclick = () => { paused = !paused; told(); if (!paused) for (const s of $$("[data-play]")) if (s.dataset.seen === "yes") begin(s); };
 told();
+
+/** A narrow window can end above the foot of the phone, where its menu and its search are. Nothing is done there that can't be
+    seen: the story waits until the screen it's about is in the window. */
+if (small && hero) {
+  const much = new Map(), look = () => { const c = $(`.hero canvas[data-layout="${hero.dataset.turn ?? "phone"}"]`).parentElement, now = (much.get(c) ?? 0) < Math.min(0.9, (0.85 * innerHeight) / c.clientHeight) && !taken; if (now !== offstage) { offstage = now; told(); } };
+  const sees = new IntersectionObserver((all) => { for (const e of all) much.set(e.target, e.intersectionRatio); look(); }, { threshold: Array.from({ length: 21 }, (_, i) => i / 20) });
+  for (const c of $$(".hero .screen")) sees.observe(c);
+  new MutationObserver(look).observe(hero, { attributeFilter: ["data-turn"] });
+}
 
 /** Lets a device go from how it stood to how it stands. The app measures its canvas as it appears on the page, turned and
     half grown, so until it's there the canvas gives the size it will have. */
@@ -558,4 +554,4 @@ if (hero) $("#open").onclick = async ({ target }) => {
 for (const s of $$("[data-play]")) s.id ||= s.dataset.play === "hero" ? "hero" : `play-${s.dataset.play}`;
 for (const s of $$("[data-play]")) seen.observe(s);
 // What it's about can be read while the app comes.
-if (hero) say("desktop", PARTS[0].says);
+if (hero) say(first, PARTS[0].says);

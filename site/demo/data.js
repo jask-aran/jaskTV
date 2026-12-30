@@ -59,7 +59,8 @@ const watching = (t, progress, left, e) => ({
 });
 const stillOf = (t, e) => (t.slug === "caminandes" ? [art("cam1", "b"), art("caminandes", "b"), art("cam3", "b")][e - 1] : backdropOf(t));
 const LIBRARY = {
-  watching: [watching(by.Charge, CHARGE_AT / CHARGE, "3 min left"), watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Sintel, 0.4, "9 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
+  // Not Charge: the story at the top (script.js) looks for it, and it plays from its start.
+  watching: [watching(by["Sprite Fright"], 0.3, "7 min left"), watching(by.Sintel, 0.4, "9 min left"), watching(by.Caminandes, 0, null, 2), watching(by["Cosmos Laundromat"], 0.2, "10 min left")],
   watchlist: cards(["Interstellar", "Violet Evergarden", "Spring", "The Godfather", "Agent 327: Operation Barbershop", "SPY x FAMILY", "Wing It!", "Oppenheimer", "Mob Psycho 100", "Big Buck Bunny", "Vinland Saga"]),
   owned: cards(["Vinland Saga", "Charge", "Coffee Run", "Tears of Steel", "Pulp Fiction", "Elephants Dream", "Attack on Titan", "The Dark Knight", "Cosmos Laundromat", "House", "The Daily Dweebs", "Glass Half"]),
 };
@@ -117,17 +118,33 @@ let seasons, races;
 window.jaskGames = () => GAMES().then((g) => g.open); window.jaskWeek = () => GAMES();
 const PROGRAMMES = {
   sport: [["Live football", 130], ["Full Time", 45], ["The evening game", 120]], sport2: [["Live football", 120], ["The Touchline", 60], ["Classic matches", 90]], one: [["The Long Weekend", 60], ["Meridian at Ten", 30], ["Quayside", 60], ["Late Ferry", 90]],
-  film: [["Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],
+  film: [["Charge, then Tears of Steel", 100], ["Sintel", 95], ["Cosmos Laundromat", 110]], news: [["Meridian Now", 60], ["World Report", 30], ["Business Hour", 60], ["Meridian Now", 60]], nature: [["Spring", 30], ["Tide Tables", 45], ["Big Buck Bunny", 30], ["Tide Tables", 60]],
   arena: [["Live basketball", 150], ["Courtside", 45], ["Live basketball", 150]], kids: [["Caminandes", 25], ["The Daily Dweebs", 20], ["Big Buck Bunny", 40], ["Pip and the Moon", 45], ["Caminandes", 30]], music: [["Night Bus Sessions", 90], ["B-Sides", 60], ["Slow Hour", 90]], food: [["One Pot", 30], ["The Fish Man", 45], ["Market Day", 60], ["One Pot", 45]],
 };
 const schedule = (k) => { let t = Math.floor(now / (30 * MIN)) * 30 * MIN - HOUR; const out = []; for (let i = 0; i < 9; i++) { const [name, mins] = PROGRAMMES[k][i % PROGRAMMES[k].length]; out.push([t, t + mins * MIN, name]); t += mins * MIN; } return out; };
 const CARDS = CHANNELS.map(([k, name]) => ({ key: `GB:${k}`, name, logo: logoOf(k), archive: null, keys: [`home|${k}`], on: schedule(k) }));
 const places = (...ks) => ks.map((k) => CHANNELS.findIndex((c) => c[0] === k));
 const programmeArt = Object.fromEntries(ALL.map((t) => { const a = { id: t.tmdb, title: t.title, year: t.year, poster: posterOf(t), backdrop: backdropOf(t), rating: t.rating, have: true }; return [t.title, t.show ? [null, a] : [a, null]]; }));
+programmeArt["Charge, then Tears of Steel"] = programmeArt.Charge;
 const TV = { loading: false, guide_loading: false, regions: ["GB"], mine: true, cards: CARDS, lead: places("one", "film", "nature", "news", "kids"), main: places("one", "film", "nature", "news", "kids", "music", "food"), films: places("film"), news: places("news"), documentary: places("nature"), kids: places("kids"), art: programmeArt, past: null, loops: [] };
 const GUIDE = () => ({ channels: CHANNELS.map(([k, name], i) => ({ key: `home|${k}`, name, category: "Living room", logo: logoOf(k), favourite: i < 4, schedule: i, group: i })), groups: CHANNELS.map((c) => ["GB", c[2]]), schedules: CHANNELS.map((c) => schedule(c[0])), from: now - 2 * HOUR, until: now + 10 * HOUR, preferred_regions: ["GB"] });
 const channel = (k) => { const c = CARDS.find((x) => x.key === k || x.keys.includes(k)) ?? CARDS[0]; return { ...c, streams: c.keys.map((key) => ({ key, quality: 400, region: "GB" })), countries: 1, sisters: [] }; };
 const LISTED = { loading: false, region: "GB", cards: CHANNELS.map(([k, name, genre], i) => ({ key: `GB:${k}`, name, logo: logoOf(k), genre, main: true, streams: 2, now: CARDS[i].on[2] })), mine: [], countries: [{ code: "GB", name: "United Kingdom" }], homes: 1 };
+
+/** What a search finds: whatever has a word that begins as it's typed, as core's does (rust/core/src/api/find.rs). */
+async function search(what, typed) {
+  const words = (s) => String(s ?? "").toLowerCase().split(/[^\p{L}\p{N}]+/u), asked = words(typed).filter(Boolean), fits = (...names) => asked.length > 0 && names.some((n) => { const all = words(n); return asked.every((a) => all.some((w) => w.startsWith(a))); });
+  const titles = ALL.filter((t) => fits(t.title)).map(card), order = ["titles", "games", "channels"];
+  // The app before 30 December asks for titles alone.
+  if (!what) return titles;
+  if (what === "titles") return { titles, weights: titles.map(() => 0), order, guessed: !titles.length };
+  if (what !== "all") return [];
+  const { on } = await GAMES(), league = (g) => on.sports.find((s) => s.key === g.sport)?.label ?? g.event.league;
+  const games = on.listings.filter((g) => fits(...g.event.sides.flatMap((s) => s.names), league(g))).sort((a, b) => a.finished - b.finished || a.start - b.start).slice(0, 12)
+    .map((g) => ({ id: g.id, title: g.title, league: league(g), live: g.on, over: g.finished, start: g.start, allDay: false, sides: g.event.sides.map((s) => ({ name: s.names[0] ?? "", logo: s.logo })), ways: g.ways.length }));
+  const channels = CARDS.flatMap((c) => { const at = c.on.find((x) => x[0] <= Date.now() && x[1] > Date.now()); return fits(c.name, at?.[2]) ? [{ key: c.key, name: c.name, country: "United Kingdom", logo: c.logo, keys: c.keys, on: at }] : []; });
+  return { titles, games, channels, order, sorting: false, guessed: !titles.length };
+}
 
 const SERVER = { core: true, name: "Living room PC", account: "signed_in", version: "1.3" };
 const find = (kind, id) => ALL.find((t) => kindOf(t) === kind && t.tmdb === Number(id));
@@ -147,7 +164,7 @@ async function answer(path, q) {
     case "sources": { const t = find(p[2], p[3]); return t && sources(t); }
     case "scores": return {};
     case "probe": return { duration: CHARGE / 1000 };
-    case "search": { const text = (q.get("q") ?? "").toLowerCase(); const titles = ALL.filter((t) => t.title.toLowerCase().includes(text)).map(card); if (p[2] === "people" || p[2] === "named") return []; if (p[2] === "titles") return { titles, order: ["titles", "games", "channels"], weights: [], guessed: !titles.length }; if (p[2] !== "all") return titles; const channels = CARDS.filter((c) => text && c.name.toLowerCase().includes(text)).map((c) => ({ ...c, country: "United Kingdom", on: c.on[2] })); return { titles, games: [], channels, order: ["titles", "channels"], sorting: false }; }
+    case "search": return search(p[2], q.get("q") ?? "");
     case "playlists": return [{ uid: "home", name: "Living room", kind: "xtream", url: "http://example.com", username: "you", macAddress: "", enabled: true }];
     case "settings": return { tmdbKey: { set: true, last4: "demo" }, omdbKey: { set: false }, values: {} };
     case "servers": return [{ name: "Living room PC", reachable: true, public: false, library: [214, 38], lists: 1, failed: 0, matching: {} }];
@@ -185,7 +202,10 @@ async function answer(path, q) {
 }
 
 // The app has no server here: its requests end in this file. Pictures come from TMDB and the art folder (demo.rs).
-const real = window.fetch.bind(window);
+const plain = window.fetch.bind(window);
+// How many pictures are on their way, for the story at the top: it shows a screen when they are there (script.js).
+let coming = 0; window.jaskComing = () => coming;
+const real = (...what) => { if (!/\.(webp|jpg|png)$/.test(String(what[0]?.url ?? what[0]))) return plain(...what); coming++; const done = () => { coming--; }, asked = plain(...what); asked.then((r) => r.clone().arrayBuffer()).then(done, done); return asked; };
 window.fetch = (input, init) => {
   const url = new URL(typeof input === "string" ? input : input.url, location.href);
   if (url.origin !== location.origin) return real(input, init);

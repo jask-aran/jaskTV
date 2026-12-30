@@ -2,6 +2,7 @@
 # The website (site/). `tools/site.sh` shows it at http://localhost:8791, without clubs' badges; `tools/site.sh deploy` puts it on
 # jasktv.jask-aran.com, as the Worker jasktv-site: files, which Cloudflare serves free however many visit, and a little code
 # (site/server/index.js). Build the app that draws its screens first, with `tools/rune.sh demo`.
+# At http://localhost:8791/?check the story at the top counts its ghosts: gestures that do nothing, changes nobody made (site/check.js).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f site/app/app.js ] || { echo "no preview built yet: tools/rune.sh demo" >&2; exit 1; }
@@ -16,7 +17,7 @@ fi
 [ site/app/app_bg.wasm.br -nt site/app/app_bg.wasm ] || brotli -f -q 11 -w 24 -o site/app/app_bg.wasm.br site/app/app_bg.wasm && touch site/app/app_bg.wasm.br
 [ site/devices/first-desktop.webp -nt site/app/app_bg.wasm ] || node tools/site-stills.mjs
 node tools/site-seasons.mjs || echo "the seasons are as they were: this PC's server didn't answer" >&2
-rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --exclude server site/ "$out/site/"
+rsync -a --exclude index.html --exclude _headers --exclude wrangler.jsonc --exclude server --exclude check.js site/ "$out/site/"
 cp site/_headers "$out/"
 big=$(find "$out" -size +25M); [ -z "$big" ] || { echo "over Cloudflare's 25 MiB a file: $big" >&2; exit 1; }
 cd site && exec npx --yes wrangler@4 deploy --config wrangler.jsonc
