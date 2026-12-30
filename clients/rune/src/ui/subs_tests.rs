@@ -1,0 +1,158 @@
+//! Subtitles over a film, and the panel and the settings for them, on whatever screen the run is for (apptests.sh runs all
+//! three). They play on the stand-in engine of the shortcuts' tests.
+use super::*;
+use super::super::shortcuts::tests::{Rt, engine, film, focused, frames, live, press, runtime};
+use crate::subs::{Cue, Subtitles};
+
+fn said(words: &str) -> Subtitles { Subtitles { cues: vec![Cue { from: 0.0, to: 9.0, event: format!("0,0,Default,,0,0,0,,{words}") }], ..Default::default() } }
+
+/// The box of the text that says `words`: x, y, w, h.
+fn rect(rt: &Rt, words: &str) -> Option<[f32; 4]> { rt.elements().iter().find(|e| e.text.as_deref() == Some(words)).map(|e| e.rect) }
+fn has(rt: &Rt, key: &str) -> bool { rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key)) }
+fn open(rt: &mut Rt) { rt.update(|s, tx| open_panel(s, tx)); frames(rt, 12); rt.update(|_, tx| tx.focus("subtitles-later", true)); frames(rt, 5); }
+
+#[test]
+fn a_line_stands_on_the_picture_and_clear_of_the_controls() {
+    let engine = engine();
+    engine.subtitle.set(4);
+    *engine.up.borrow_mut() = said("Who is there?");
+    let mut rt = runtime();
+    let rt = &mut rt;
+    film(rt);
+    let show = |rt: &mut Rt, on: bool| { rt.update(move |s, _| { let clock = s.clock; let p = s.play.as_mut().unwrap(); (p.shown_until, p.controls_pinned, p.tv_controls_hidden, p.was_shown) = (if on { clock + 60.0 } else { clock - 1.0 }, on, !on, on); }); frames(rt, 15); };
+    show(rt, true);
+    let over = rect(rt, "Who is there?").expect("the line, with the controls up");
+    let seek = rt.presented("seek").expect("the seek bar").0;
+    assert!(over[1] + over[3] <= seek[1], "{over:?} is on the seek bar, {seek:?}");
+    // A wide film: on its picture, not in the bar under it, unless that's what was asked for.
+    engine.aspect.set(Some(2.4));
+    let f = |height: u8| Frame::of(1440.0, 900.0, Some(2.4), 0.0, 0.0).bottom(height, 0.05);
+    let bar = (900.0 - 1440.0 / 2.4) / 2.0;
+    assert!(f(0) < bar && f(1) > bar && f(2) > f(1), "{} {} {}", f(0), f(1), f(2));
+    // None of them can be put under the controls.
+    assert!((0..3).all(|h| Frame::of(1440.0, 900.0, None, 0.0, 200.0).bottom(h, 0.05) >= 200.0));
+    // Off is off.
+    engine.subtitle.set(-1);
+    rt.update(|_, tx| tx.instant());
+    frames(rt, 5);
+    assert_eq!(rect(rt, "Who is there?"), None);
+}
+
+#[test]
+fn a_second_language_goes_under_the_first() {
+    let size = (900.0, 500.0);
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| {
+        let line = Line { second: Some("Wer ist da?".into()), ..plain("Who is there?") };
+        el().w_full().h_full().child(draw(&[line], &Style::default(), 24.0, 1, &Frame::of(900.0, 500.0, None, 0.0, 0.0)))
+    }, size, rune::Env::new(true, 1.0));
+    for _ in 0..3 { rt.frame(1.0 / 60.0); }
+    let at = |words: &str| rt.elements().iter().find(|e| e.text.as_deref() == Some(words)).map(|e| e.rect).unwrap_or_else(|| panic!("no {words}"));
+    let (first, second) = (at("Who is there?"), at("Wer ist da?"));
+    assert!(first[1] + first[3] <= second[1] + 1.0 && second[1] + second[3] <= 500.0, "{first:?} {second:?}");
+}
+
+#[test]
+fn the_panel_sets_the_time_and_the_size() {
+    let engine = engine();
+    engine.subtitle.set(4);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    film(rt);
+    open(rt);
+    assert_eq!(focused(rt), "subtitles-later");
+    assert!(rect(rt, "Subtitles look like this").is_some(), "with nobody speaking there's still something to look at");
+    press(rt, "enter");
+    press(rt, "enter");
+    assert_eq!(engine.how.get().later_ms, 200);
+    let timed = rt.state.prefs.subtitle_timing.clone();
+    assert_eq!((timed.len(), timed[0].key.as_str(), timed[0].ms), (1, "movie|x|1", 200));
+    // The next film has its own.
+    rt.update(|s, tx| s.next(tx));
+    frames(rt, 40);
+    engine.subtitle.set(4);
+    rt.update(|s, _| s.tell_subtitles());
+    assert_eq!((rt.state.play.as_ref().unwrap().item.media_key.as_str(), engine.how.get().later_ms), ("movie|x|2", 0));
+    film(rt);
+    rt.update(|s, _| s.tell_subtitles());
+    assert_eq!(engine.how.get().later_ms, 200, "and the first still has it");
+    rt.update(|s, tx| { s.time_subtitles(None, tx); s.size_subtitles(1, tx); });
+    assert_eq!((engine.how.get().later_ms, engine.how.get().scale, rt.state.prefs.subtitle_size), (0, 1.25, 2));
+}
+
+/// Every control of it, with the arrows alone.
+#[test]
+fn a_remote_reaches_all_of_the_panel() {
+    for picture in [false, true] {
+        let engine = engine();
+        engine.subtitle.set(if picture { 5 } else { 4 });
+        let mut rt = runtime();
+        let rt = &mut rt;
+        film(rt);
+        open(rt);
+        let mut met = std::collections::BTreeSet::new();
+        // Down it, and along each row both ways.
+        for _ in 0..12 {
+            for key in ["left", "left", "left", "left", "left", "right", "right", "right", "right", "right"] { met.insert(focused(rt)); press(rt, key); }
+            met.insert(focused(rt));
+            press(rt, "down");
+        }
+        let mut wanted = vec!["subtitles-earlier-more", "subtitles-earlier", "subtitles-later", "subtitles-later-more", "subtitles-in-time", "subtitles-smaller", "subtitles-larger", "seg-subtitle-height-0", "seg-subtitle-height-1"];
+        let words = ["seg-subtitle-height-2", "seg-subtitle-preset-0", "seg-subtitle-preset-1", "seg-subtitle-preset-2", "toggle-subtitle-own"];
+        if !picture { wanted.extend(words); }
+        for key in wanted { assert!(met.contains(key), "{key} can't be reached: {met:?}"); }
+        if picture { for key in words { assert!(!has(rt, key), "{key} does nothing to a picture"); } }
+        press(rt, "escape");
+        assert!(rt.state.play.as_ref().is_some_and(|p| p.player_menu.is_none()), "Back closes the panel and not the film");
+    }
+}
+
+#[test]
+fn a_look_is_the_profiles_and_a_size_the_devices() {
+    let mut rt = runtime();
+    let of = |on: &str, sam: serde_json::Value| serde_json::json!({ "profiles": [
+        { "id": "main", "name": "", "colour": 0, "active": on == "main", "subtitles": null }, { "id": "sam", "name": "Sam", "colour": 1, "active": on == "sam", "subtitles": sam }] });
+    let boxed = subs::PRESETS[2];
+    let (main, sam, late) = (of("main", serde_json::json!(boxed)), of("sam", serde_json::json!(boxed)), of("sam", serde_json::json!(boxed)));
+    rt.update(move |s, tx| {
+        s.prefs.subtitle_size = 3;
+        s.take_profiles(main.clone(), tx);
+        assert_eq!(s.subtitle_style(), Style::default());
+        s.take_profiles(sam, tx);
+        assert_eq!((s.subtitle_style(), s.prefs.subtitle_size), (boxed, 3), "Sam's look, at this screen's size");
+        // Chosen here and still on its way: an answer from before doesn't undo it.
+        s.style_subtitles(|st| st.ink = 1, tx);
+        assert!(s.subtitle_style_sent.is_some());
+        s.take_profiles(late, tx);
+        assert_eq!(s.subtitle_style().ink, 1);
+        s.take_profiles(main, tx);
+        assert_eq!(s.subtitle_style(), Style::default(), "and back, without Sam's");
+    });
+    assert!(!crate::prefs::ENROLLED_KEYS.iter().any(|k| k.contains("ubtitleS")), "neither is the whole account's");
+}
+
+#[test]
+fn a_live_stream_can_have_them_set_too() {
+    let engine = engine();
+    engine.subtitle.set(4);
+    *engine.up.borrow_mut() = said("And it’s a goal");
+    let mut rt = runtime();
+    let rt = &mut rt;
+    live(rt);
+    frames(rt, 10);
+    assert!(rect(rt, "And it’s a goal").is_some());
+    open(rt);
+    assert!(has(rt, "subtitles-later"));
+    crate::HELD.set(None);
+}
+
+#[test]
+fn settings_show_a_line_as_it_will_be() {
+    let mut rt = runtime();
+    let rt = &mut rt;
+    rt.update(|s, tx| { s.select(Dest::Settings, tx); s.settings_page = Some(super::super::settings::Page::Playback); });
+    frames(rt, 20);
+    assert!(has(rt, "subtitle-sample") && has(rt, "seg-subtitle-back-3") && has(rt, "seg-subtitle-strength-0"));
+    rt.update(|s, tx| s.style_subtitles(|st| st.back = subs::NO_BACK, tx));
+    frames(rt, 10);
+    assert!(!has(rt, "seg-subtitle-strength-0"), "there's nothing for it to be the strength of");
+}
