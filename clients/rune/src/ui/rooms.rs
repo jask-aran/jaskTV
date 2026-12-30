@@ -58,7 +58,7 @@ pub(crate) fn room_layer(s: &State, w: f32, h: f32) -> Option<El> {
     } else {
         root = root.child(el().key("room-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.36)).on_press(|s: &mut State| rooms::close(s)));
     }
-    root.child(panel)
+    Some(root.child(panel))
 }
 
 fn room_body(s: &State, tv: bool) -> Vec<El> {
@@ -476,7 +476,7 @@ fn side_chat(s: &State, snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
             .child(label(words, if tv { 12.0 } else { 11.5 }, 600.0, Color::WHITE)));
     }
     c0 = c0.child(reactions);
-    let recent: Vec<&Line> = snap.chat.iter().rev().take(6).collect();
+    let recent: Vec<_> = snap.chat.iter().rev().take(6).collect();
     if !recent.is_empty() {
         let mut bubbles = col().w_full().gap(4.0).key("room-side-chat");
         for (i, l) in recent.into_iter().rev().enumerate() {
