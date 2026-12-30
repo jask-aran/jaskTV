@@ -61,7 +61,7 @@ struct Left {
 }
 
 /// What a device has of its own without an account, and what goes to the account later when it can't be reached.
-const KEPT: [&str; 10] = ["pl", "st", "wp", "fv", "cw", "cm", "tv", "pr", "rm", "srcpref"];
+const KEPT: [&str; 11] = ["pl", "st", "wp", "fv", "cw", "cm", "tv", "pr", "rm", "srcpref", "xp"];
 
 /// Settings that hold a whole list: what was put in one here joins what the account has in it.
 const LISTS: [&str; 5] = ["stremioAddons", "followedSports", "followedTeams", "liveRegions", "hiddenCategories"];
@@ -2037,7 +2037,7 @@ impl Link {
                     synced.pending_positions.remove(key);
                 }
             },
-            "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref" => match value {
+            "fv" | "cw" | "cm" | "tv" | "pr" | "rm" | "srcpref" | "xp" => match value {
                 Some(v) => {
                     synced.shared.insert((coll.into(), key.into()), v.clone());
                 }
@@ -2287,7 +2287,7 @@ impl Link {
     /// Drops everything a deleted profile had, here at once and then in the account.
     pub fn forget_profile(self: &Arc<Self>, id: &str) {
         let of = |coll: &str, key: &str| match coll {
-            "fv" => key.strip_prefix("p:").and_then(|k| k.strip_prefix(id)),
+            "fv" | "xp" => key.strip_prefix("p:").and_then(|k| k.strip_prefix(id)),
             "wp" | "cw" | "tv" | "rm" => key.strip_prefix(id),
             _ => None,
         }.is_some_and(|rest| rest.starts_with('|'));
@@ -2297,10 +2297,14 @@ impl Link {
             gone.extend(s.shared.keys().filter(|(c, k)| c != "wp" && of(c, k)).cloned());
             s.positions.retain(|k, _| !of("wp", k));
             s.pending_positions.retain(|k, _| !of("wp", k));
-            s.pending.retain(|(c, k), _| !(c == "rm" && of(c, k)));
+            s.pending.retain(|(c, k), _| !of(c, k));
+            s.shared.retain(|(c, k), _| !(c != "wp" && of(c, k)));
             gone
         };
         self.save_synced();
+        if !self.has_account() {
+            return;
+        }
         let me = self.clone();
         std::thread::spawn(move || for (coll, key) in gone {
             if let Err(e) = me.remove_and_share(&coll, &key, |_| {}) { eprintln!("profiles: a record of the deleted one stays in the account: {e}"); }
@@ -2412,6 +2416,129 @@ impl Link {
         Ok(self.write_and_share(coll, key, None, share)?)
     }
 
+    /// Writes many records of one collection: locally when signed out, or sealed in batches of 50 to the account.
+    /// Accepted records are applied and shared; a refused record is reported while the rest stay. If the account can't
+    /// be reached, a kept collection keeps its rows here and they can be sent again later.
+    pub fn put_many(
+        &self,
+        coll: &str,
+        rows: Vec<(String, Value)>,
+        share: impl Fn(&records::WireRecord),
+    ) -> Result<(), String> {
+        if rows.is_empty() { return Ok(()); }
+        let rows: Vec<(String, Value)> = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
+        if !self.has_account() {
+            if KEPT.contains(&coll) {
+                {
+                    let mut synced = self.synced.lock().unwrap();
+                    for (key, value) in rows { self.hold(&mut synced, coll, &key, Some(value)); }
+                }
+                self.save_synced();
+                crate::notices::look();
+            }
+            return Ok(());
+        }
+        let client = self.client.as_ref().ok_or("no account server")?;
+        let (token, account_key) = {
+            let s = self.saved.lock().unwrap();
+            let account_key: AccountKey = s.account_key.as_deref().and_then(crypto::key_from_text).ok_or("not signed in")?;
+            (s.token.clone().ok_or("not signed in")?, account_key)
+        };
+        let clock_guard = self.clock.lock().unwrap();
+        let clock = clock_guard.as_ref().ok_or("not signed in")?;
+        let mut sending: Vec<(String, Value, String, records::WireRecord)> = Vec::with_capacity(rows.len());
+        {
+            let synced = self.synced.lock().unwrap();
+            for (row_key, value) in rows {
+                let held = synced.stamps.get(&(coll.to_string(), row_key.clone())).cloned();
+                let mut stamp = clock.next();
+                if held.as_deref().is_some_and(|h| h >= stamp.as_str()) {
+                    stamp = clock.next_after(held.as_deref().unwrap_or(""));
+                }
+                let sealed = records::seal(&account_key, coll, &row_key, &stamp, Some(value.clone()));
+                sending.push((row_key, value, stamp, sealed));
+            }
+        }
+        let mut refused: Option<String> = None;
+        let mut at = 0;
+        while at < sending.len() {
+            let end = (at + 50).min(sending.len());
+            let chunk = &sending[at..end];
+            let list: Vec<_> = chunk.iter().map(|(.., sealed)| sealed.clone()).collect();
+            match client.records_put(&token, &list) {
+                Ok(result) => {
+                    clock.observe_server(result.now);
+                    {
+                        let mut synced = self.synced.lock().unwrap();
+                        if !self.still(&token) { return Ok(()); }
+                        Self::advance_own(&mut synced, &result);
+                        for (row_key, value, stamp, sealed) in chunk {
+                            let at = (coll.to_string(), row_key.clone());
+                            if let Some(r) = result.rejected.iter().find(|r| r.id == sealed.id) {
+                                if let Some(w) = synced.pending.get_mut(&at) {
+                                    if w.value.as_ref() == Some(value) { w.refused = true; }
+                                }
+                                if refused.is_none() { refused = Some(r.reason.clone()); }
+                                continue;
+                            }
+                            let accepted = result.accepted.iter().any(|a| a.id == sealed.id);
+                            let stale = result.stale.iter().any(|s| s.id == sealed.id);
+                            if !accepted && !stale { continue; }
+                            let pending_other = synced.pending.get(&at).is_some_and(|w| w.value.as_ref() != Some(value));
+                            if accepted && !pending_other {
+                                if synced.pending.get(&at).is_some_and(|w| w.value.as_ref() == Some(value)) { synced.pending.remove(&at); }
+                                if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st" | "xp") {
+                                    if let Some(r) = records::open(&account_key, sealed) { Self::apply_client_record(&mut synced, r); }
+                                } else {
+                                    if synced.stamps.get(&at).is_none_or(|h| h < stamp) { synced.stamps.insert(at.clone(), stamp.clone()); }
+                                    if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
+                                        synced.shared.insert(at.clone(), value.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for w in &result.stale {
+                            if let Some(r) = records::open(&account_key, w) {
+                                let at = (r.coll.clone(), r.key.clone());
+                                if synced.pending.get(&at).is_some_and(|p| p.value.as_ref() != r.value.as_ref()) { continue; }
+                                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "xp") {
+                                    Self::apply_client_record(&mut synced, r);
+                                } else {
+                                    synced.stamps.insert(at.clone(), r.stamp.clone());
+                                    if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
+                                        match r.value { Some(v) => { synced.shared.insert(at, v); }, None => { synced.shared.remove(&at); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (_, _, _, sealed) in chunk {
+                        if KEPT.contains(&coll) && result.accepted.iter().any(|a| a.id == sealed.id) { share(sealed); }
+                    }
+                    self.save_synced();
+                }
+                Err(e) => {
+                    let fail = Fail::from(e);
+                    if KEPT.contains(&coll) && matches!(&fail, Fail::Later(_)) {
+                        {
+                            let mut synced = self.synced.lock().unwrap();
+                            for (row_key, value, ..) in &sending[at..] {
+                                self.hold(&mut synced, coll, row_key, Some(value.clone()));
+                            }
+                        }
+                        self.save_synced();
+                        crate::notices::look();
+                        return Ok(());
+                    }
+                    self.save_synced();
+                    return Err(fail.into());
+                }
+            }
+            at = end;
+        }
+        match refused { Some(why) => Err(why), None => Ok(()) }
+    }
+
     /// Without an account it is this device's own, for one it signs in to later. When the account can't be reached it counts
     /// here at once and is sent later; an error is one that trying again won't mend. (A position waits in
     /// [Synced::pending_positions] whatever this says.)
@@ -2516,7 +2643,7 @@ impl Link {
             // Nearby updates may already have advanced a position while the request was in flight.
             // Playlists and settings must take their value here too: their stamp alone would make every later
             // catch-up skip the record, and this device would go on serving the value it held before.
-            if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st") {
+            if matches!(coll, "fv" | "cw" | "srcpref" | "sk" | "pl" | "st" | "xp") {
                 if let Some(r) = records::open(&k, &sealed) {
                     Self::apply_client_record(&mut synced, r);
                 }
@@ -2526,7 +2653,7 @@ impl Link {
                         .stamps
                         .insert((coll.to_string(), key.to_string()), stamp);
                 }
-                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
+                if matches!(coll, "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
                     match value {
                         Some(value) => synced.shared.insert((coll.to_string(), key.to_string()), value),
                         None => synced.shared.remove(&(coll.to_string(), key.to_string())),
@@ -2536,7 +2663,7 @@ impl Link {
         }
         // A newer copy at the server (another core wrote it at the same moment): that one is the account's.
         drop(synced);
-        if matches!(coll, "fv" | "cw" | "srcpref") && result.accepted.iter().any(|a| a.id == sealed.id) {
+        if KEPT.contains(&coll) && result.accepted.iter().any(|a| a.id == sealed.id) {
             if let Some(share) = share.take() {
                 share(&sealed);
             }
@@ -2546,14 +2673,14 @@ impl Link {
                 let mut synced = self.synced.lock().unwrap();
                 // Playlists and settings take the winning copy too: only inserting its stamp would make
                 // every later catch-up skip it (held == incoming) and strand the loser's value locally.
-                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk") {
+                if matches!(r.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "xp") {
                     Self::apply_client_record(&mut synced, r);
                     continue;
                 }
                 synced
                     .stamps
                     .insert((r.coll.clone(), r.key.clone()), r.stamp.clone());
-                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm") {
+                if matches!(r.coll.as_str(), "lease" | "snap" | "core" | "cm" | "tv" | "pr" | "rm" | "xp") {
                     match r.value {
                         Some(v) => {
                             synced.shared.insert((r.coll, r.key), v);
@@ -2565,7 +2692,7 @@ impl Link {
                 }
             }
         }
-        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr" | "rm") {
+        if matches!(coll, "wp" | "fv" | "cw" | "srcpref" | "pl" | "st" | "sk" | "cm" | "tv" | "pr" | "rm" | "xp") {
             self.save_synced();
         }
         Ok(())
@@ -2772,7 +2899,7 @@ impl Link {
             };
             // Only what devices tell each other. The rest comes from the account, which knows who was taken off it: a
             // device that was still has the key.
-            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref") {
+            if !matches!(record.coll.as_str(), "wp" | "fv" | "cw" | "srcpref" | "xp" | "st" | "pl") {
                 continue;
             }
             let mut synced = self.synced.lock().unwrap();
@@ -2811,7 +2938,7 @@ impl Link {
             }
             return;
         }
-        if matches!(r.coll.as_str(), "fv" | "cw" | "srcpref") {
+        if matches!(r.coll.as_str(), "fv" | "cw" | "srcpref" | "xp") {
             let at = (r.coll, r.key);
             if synced.stamps.get(&at).is_some_and(|held| held >= &r.stamp) {
                 return;
@@ -2969,7 +3096,7 @@ impl Link {
     fn apply_account(&self, synced: &mut Synced, got: Vec<records::Record>) {
         if got.iter().any(|r| matches!(r.coll.as_str(), "rm" | "pr" | "fv" | "cw")) { crate::notices::look(); }
         for r in got {
-            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "srcpref" | "sk") {
+            if matches!(r.coll.as_str(), "pl" | "st" | "wp" | "fv" | "cw" | "srcpref" | "sk" | "xp") {
                 Self::apply_client_record(synced, r);
                 continue;
             }
@@ -3104,6 +3231,7 @@ fn adopt_profiles(s: &mut Synced) -> Vec<(String, String)> {
             match coll {
                 "wp" | "cw" | "tv" | "rm" => after(key).map(|r| format!("{to}{r}")),
                 "fv" => key.strip_prefix("p:").and_then(after).map(|r| if to == "main" { r[1..].to_string() } else { format!("p:{to}{r}") }),
+                "xp" => key.strip_prefix("p:").and_then(after).map(|r| format!("p:{to}{r}")),
                 _ => None,
             }
         };
@@ -4281,6 +4409,105 @@ mod tests {
             .message(),
             None
         );
+    }
+
+    #[test]
+    fn many_records_at_once_are_idempotent_and_a_failed_batch_keeps_what_was_taken() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        #[derive(Default)]
+        struct Fake {
+            records: std::collections::BTreeMap<String, (String, String)>,
+            seq: i64,
+            refuse: Option<String>,
+            down: bool,
+            requests: usize,
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(Fake::default()));
+        let at = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut line) = (0usize, String::new());
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).is_err() { break; }
+                    if line.trim().is_empty() { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if length == 0 { continue; }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() { continue; }
+                let sent: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut s = at.lock().unwrap();
+                s.requests += 1;
+                if s.down {
+                    let reply = json!({ "error": "server_error", "message": "The account server is busy" }).to_string();
+                    let _ = write!(stream, "HTTP/1.1 500 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                    continue;
+                }
+                let (mut accepted, mut stale, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
+                for r in sent["records"].as_array().into_iter().flatten() {
+                    let (id, stamp) = (r["id"].as_str().unwrap_or("").to_string(), r["stamp"].as_str().unwrap_or("").to_string());
+                    if s.refuse.as_deref() == Some(id.as_str()) {
+                        rejected.push(json!({ "id": id, "reason": "Bad record data" }));
+                        continue;
+                    }
+                    if let Some(cur) = s.records.get(&id) {
+                        if cur.0 >= stamp {
+                            if cur.0 == stamp { accepted.push(json!({ "id": id, "seq": s.seq })); }
+                            else { stale.push(json!({ "id": id, "stamp": cur.0, "data": cur.1, "seq": s.seq })); }
+                            continue;
+                        }
+                    }
+                    s.seq += 1;
+                    let seq = s.seq;
+                    accepted.push(json!({ "id": id, "seq": seq }));
+                    s.records.insert(id, (stamp, r["data"].as_str().unwrap_or("").to_string()));
+                }
+                let reply = json!({ "seq": s.seq, "accepted": accepted, "stale": stale, "rejected": rejected, "now": now_ms() }).to_string();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        let key: AccountKey = [7u8; 32];
+        let (dir, link) = load_saved("put-many", Saved { server: Some(url.clone()), ..complete_saved() }, &url);
+        let shared = Mutex::new(Vec::new());
+        let rows = |pairs: &[(&str, Value)]| pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>();
+
+        link.put_many("xp", rows(&[("old", json!(1))]), |r| shared.lock().unwrap().push(r.clone())).unwrap();
+        { let s = state.lock().unwrap(); assert_eq!((s.records.len(), s.requests), (1, 1)); }
+        // One record refused: the other is taken and shared, the refused one isn't kept, and the error names why.
+        state.lock().unwrap().refuse = Some(records::id_of(&key, "xp", "b"));
+        let err = link.put_many("xp", rows(&[("a", json!(2)), ("b", json!(3))]), |r| shared.lock().unwrap().push(r.clone())).unwrap_err();
+        assert_eq!(err, "Bad record data");
+        { let s = state.lock().unwrap(); assert_eq!((s.records.len(), s.requests), (2, 2), "both rows went in one put"); }
+        assert_eq!(link.shared("xp", "old"), Some(json!(1)));
+        assert_eq!(link.shared("xp", "a"), Some(json!(2)));
+        assert!(link.shared("xp", "b").is_none(), "the refused one isn't kept");
+        // Account unreachable: a kept collection keeps the row here until it can be sent.
+        state.lock().unwrap().refuse = None;
+        state.lock().unwrap().down = true;
+        link.put_many("xp", rows(&[("c", json!(4))]), |r| shared.lock().unwrap().push(r.clone())).unwrap();
+        assert_eq!(link.shared("xp", "c"), Some(json!(4)));
+        assert_eq!(state.lock().unwrap().records.len(), 2);
+        assert!(link.synced(|s| s.pending.contains_key(&("xp".into(), "c".into()))));
+        // Back up: sending the rows again lands all of them, keeps the earlier ones, and clears the waiting copy.
+        state.lock().unwrap().down = false;
+        link.put_many("xp", rows(&[("a", json!(2)), ("b", json!(3)), ("c", json!(4))]), |r| shared.lock().unwrap().push(r.clone())).unwrap();
+        assert_eq!(state.lock().unwrap().records.len(), 4);
+        assert_eq!((link.shared("xp", "a"), link.shared("xp", "b"), link.shared("xp", "c")), (Some(json!(2)), Some(json!(3)), Some(json!(4))));
+        assert!(link.synced(|s| s.pending.is_empty()));
+        // The same rows again change nothing and leave one record per key.
+        link.put_many("xp", rows(&[("a", json!(2)), ("b", json!(3)), ("c", json!(4))]), |r| shared.lock().unwrap().push(r.clone())).unwrap();
+        assert_eq!(state.lock().unwrap().records.len(), 4);
+        let b = state.lock().unwrap().records.get(&records::id_of(&key, "xp", "b")).cloned().unwrap();
+        let wire = records::WireRecord { id: records::id_of(&key, "xp", "b"), stamp: b.0, data: b.1, seq: 0 };
+        assert_eq!(records::open(&key, &wire).and_then(|r| r.value), Some(json!(3)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

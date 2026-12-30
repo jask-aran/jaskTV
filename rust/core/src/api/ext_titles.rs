@@ -1,0 +1,522 @@
+//! Titles that came from an add-on or an import rather than TMDB. They get ids in a reserved range of their own
+//! (`LOCAL_BASE`), made from the title's Stremio kind and id so the same title keeps the same id over restarts and
+//! devices. A collision is refused, never aliased. The metadata is kept in `ext-titles.json` in core's cache; a
+//! profile's imported progress and saved state is the synced "xp" collection, merged into Library and activity.
+//!
+//! Nothing here asks the network: a page is built from what was stored for it. A title with no metadata still has a
+//! minimal page (its id and external id), and its metadata can be stored again when an add-on answers.
+
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Local ids start above TMDB's and providers' made-up ids (api.rs `MADE_UP`) and stay below 2^53, so JSON and
+/// JavaScript keep them exact.
+pub(crate) const LOCAL_BASE: i64 = 2 << 44;
+const LOCAL_SPAN: i64 = 1 << 40;
+/// The most metadata kept for one title in `ext-titles.json`.
+const META_MOST: usize = 512 * 1024;
+/// The most metadata copied into a profile's imported record: an account record holds 64 KiB sealed
+/// (accounts/server/account.ts `RECORD_LIMITS`).
+const IMPORT_MOST: usize = 24 * 1024;
+const FILE: &str = "ext-titles.json";
+/// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
+static REMEMBER: Mutex<()> = Mutex::new(());
+
+/// The stable local id for one title: base plus the first 40 bits of SHA-256(`kind\0stremio-id`).
+pub(crate) fn local_id(show: bool, item: &str) -> i64 {
+    let kind = kind_of(show);
+    let digest = Sha256::digest(format!("{kind}\0{item}").as_bytes());
+    let first = u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 24;
+    LOCAL_BASE + first as i64
+}
+
+fn kind_of(show: bool) -> &'static str { if show { "series" } else { "movie" } }
+
+fn is_local(local: i64) -> bool { (LOCAL_BASE..LOCAL_BASE + LOCAL_SPAN).contains(&local) }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExtTitle {
+    pub local: i64,
+    pub show: bool,
+    pub item: String,
+    pub imdb: Option<String>,
+    pub meta: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImportedRow {
+    pub show: bool,
+    pub item: String,
+    pub at: Option<(i64, i64)>,
+    pub p: i64,
+    pub d: i64,
+    pub t: i64,
+    pub saved: bool,
+    pub watched: bool,
+    pub meta: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredTitle {
+    show: bool,
+    item: String,
+    #[serde(default)]
+    imdb: Option<String>,
+    meta: Value,
+}
+
+pub(crate) struct ExtTitles {
+    file: PathBuf,
+    titles: Mutex<HashMap<i64, ExtTitle>>,
+}
+
+impl ExtTitles {
+    /// Loads `ext-titles.json` from `dir`. No network and no threads: a missing or damaged file is an empty registry.
+    pub(crate) fn at(dir: &Path) -> Self {
+        let file = dir.join(FILE);
+        let saved: HashMap<String, StoredTitle> = crate::link::read_kept(&file).unwrap_or_default();
+        let mut titles = HashMap::new();
+        for (key, s) in saved {
+            let Ok(local) = key.parse::<i64>() else { continue };
+            if !is_local(local) || check_item(&s.item).is_err() || check_meta(&s.meta).is_err() { continue; }
+            let imdb = s.imdb.filter(|i| imdb_id(i).is_some()).or_else(|| imdb_of(&s.item, &s.meta));
+            titles.insert(local, ExtTitle { local, show: s.show, item: s.item, imdb, meta: s.meta });
+        }
+        ExtTitles { file, titles: Mutex::new(titles) }
+    }
+
+    fn save(&self, titles: &HashMap<i64, ExtTitle>) -> Result<(), String> {
+        let out: std::collections::BTreeMap<String, StoredTitle> = titles.iter().map(|(local, t)| {
+            (local.to_string(), StoredTitle { show: t.show, item: t.item.clone(), imdb: t.imdb.clone(), meta: t.meta.clone() })
+        }).collect();
+        let text = serde_json::to_string(&out).map_err(|e| format!("The title's details can't be saved: {e}"))?;
+        if let Some(dir) = self.file.parent() { let _ = std::fs::create_dir_all(dir); }
+        crate::link::write_kept(&self.file, &text).map_err(|e| format!("The title's details can't be saved: {e}"))
+    }
+
+    /// Stores a title's metadata under its stable local id; the same title again updates it, a different title on
+    /// the same id is refused.
+    pub(crate) fn put(&self, show: bool, item: &str, meta: Value) -> Result<i64, String> {
+        check_item(item)?;
+        check_meta(&meta)?;
+        check_kind(&meta, show)?;
+        let local = local_id(show, item);
+        let imdb = imdb_of(item, &meta);
+        let mut titles = self.titles.lock().unwrap();
+        if let Some(old) = titles.get(&local) {
+            if old.show != show || old.item != item {
+                return Err("Another title already has that local id.".into());
+            }
+            if old.meta == meta && old.imdb == imdb { return Ok(local); }
+        }
+        let old = titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta });
+        if let Err(e) = self.save(&titles) {
+            match old { Some(o) => { titles.insert(local, o); }, None => { titles.remove(&local); } }
+            return Err(e);
+        }
+        Ok(local)
+    }
+
+    pub(crate) fn get(&self, show: bool, local: i64) -> Option<ExtTitle> {
+        if !is_local(local) { return None; }
+        self.titles.lock().unwrap().get(&local).filter(|t| t.show == show).cloned()
+    }
+
+    /// The title page's metadata in TMDB's shape, made from the stored Stremio metadata (no key or network).
+    pub(crate) fn details(&self, show: bool, local: i64) -> Option<Value> {
+        self.get(show, local).map(|t| details_of(&t))
+    }
+
+    /// A show's episodes from the stored metadata, each with its `season` and `episode`; empty when none are known.
+    pub(crate) fn episodes(&self, local: i64) -> Vec<Value> {
+        let meta = { let titles = self.titles.lock().unwrap(); match titles.get(&local) { Some(t) => t.meta.clone(), None => return Vec::new() } };
+        episodes_of(&meta)
+    }
+
+    /// What an add-on stream or subtitle request needs: the external id, and its IMDb id when known.
+    pub(crate) fn stream_ref(&self, show: bool, local: i64) -> Option<(String, Option<String>)> {
+        let t = self.get(show, local)?;
+        Some((t.item, t.imdb))
+    }
+
+    /// Records an imported row for the active profile: adds a missing record, advances progress only when the incoming
+    /// time is newer, and keeps a saved or watched mark once set. Writes through the synced "xp" collection.
+    pub(crate) fn remember(&self, core: &Core, row: ImportedRow) -> Result<(), String> {
+        self.remember_with(&core.link, row, |r| core.lan.share(r))
+    }
+
+    fn remember_with(&self, link: &crate::link::Link, row: ImportedRow, share: impl Fn(&jasktv_engine::records::WireRecord)) -> Result<(), String> {
+        let _one = REMEMBER.lock().unwrap_or_else(|e| e.into_inner());
+        check_item(&row.item)?;
+        check_meta(&row.meta)?;
+        check_kind(&row.meta, row.show)?;
+        if let Some((s, e)) = row.at {
+            if s < 0 || e < 0 { return Err("That episode number can't be right.".into()); }
+        }
+        let meta = compact_meta(&row.meta);
+        if serde_json::to_vec(&meta).map(|b| b.len()).unwrap_or(usize::MAX) > IMPORT_MOST {
+            return Err("The title's details are too large to sync.".into());
+        }
+        let profile = link.profile();
+        if profile.is_empty() || profile.contains('|') { return Err("The profile can't be named in a record.".into()); }
+        let p = row.p.max(0);
+        let d = row.d.max(0);
+        let p = if d > 0 { p.min(d) } else { p };
+        let t = row.t.max(0);
+        let key = xp_key(&profile, row.show, &row.item, row.at);
+        let existing = link.shared("xp", &key);
+        let saved = row.saved || existing.as_ref().is_some_and(|v| v["saved"] == true);
+        let watched = row.watched || existing.as_ref().is_some_and(|v| v["watched"] == true);
+        let newer = existing.as_ref().and_then(|v| v["t"].as_i64()).is_none_or(|old| t > old);
+        let (p, d, t, meta) = if newer {
+            (p, d, t, meta)
+        } else {
+            let old = existing.as_ref().expect("only when an old record is there");
+            (p_of(old), d_of(old), old["t"].as_i64().unwrap_or(0).max(0), compact_meta(&old["meta"]))
+        };
+        let value = json!({ "p": p, "d": d, "t": t, "saved": saved, "watched": watched, "meta": meta });
+        if existing.as_ref() == Some(&value) { return Ok(()); }
+        link.put_and_share("xp", &key, value, share)
+    }
+
+    /// This profile's imported titles of one kind, newest first, with their cards: one row per title, merging its
+    /// episode records (newest progress wins, saved and watched stick). Rows carry `card` for activity and the card's
+    /// own fields for Library.
+    pub(crate) fn imported(&self, core: &Core, show: bool) -> Vec<Value> {
+        self.imported_from(&core.link, show)
+    }
+
+    fn imported_from(&self, link: &crate::link::Link, show: bool) -> Vec<Value> {
+        let profile = link.profile();
+        let prefix = format!("p:{profile}|ext|");
+        let mut entries: Vec<(String, Value)> = link.synced(|s| {
+            s.shared.iter().filter(|((c, _), _)| c == "xp").map(|((_, k), v)| (k.clone(), v.clone())).collect()
+        });
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        struct Sum { meta: Value, initialized: bool, p: i64, d: i64, t: i64, saved: bool, watched: bool, completed: bool, at: Option<(i64, i64)> }
+        let mut groups: HashMap<String, Sum> = HashMap::new();
+        for (key, v) in entries {
+            let Some(rest) = key.strip_prefix(&prefix) else { continue };
+            let mut parts = rest.splitn(3, '|');
+            let (Some(kind), Some(item), Some(se)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let Some(rec_show) = (match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None }) else { continue };
+            if rec_show != show || check_item(item).is_err() { continue; }
+            let at = if se.is_empty() { None } else {
+                let Some((s, e)) = se.split_once(':') else { continue };
+                let (Ok(s), Ok(e)) = (s.parse::<i64>(), e.parse::<i64>()) else { continue };
+                if s < 0 || e < 0 { continue; }
+                Some((s, e))
+            };
+            let stored = &v["meta"];
+            if check_meta(stored).is_err() { continue; }
+            let p = v["p"].as_i64().unwrap_or(0).max(0);
+            let d = v["d"].as_i64().unwrap_or(0).max(0);
+            let p = if d > 0 { p.min(d) } else { p };
+            let t = v["t"].as_i64().unwrap_or(0).max(0);
+            let saved = v["saved"] == true;
+            let watched = v["watched"] == true;
+            let completed = watched || (d > 0 && p as f64 / d as f64 > 0.95);
+            let sum = groups.entry(item.to_string()).or_insert_with(|| Sum { meta: json!({}), initialized: false, p: 0, d: 0, t: 0, saved: false, watched: false, completed: false, at: None });
+            sum.saved |= saved;
+            sum.watched |= watched;
+            if !sum.initialized || t > sum.t {
+                sum.meta = compact_meta(stored);
+                sum.p = p;
+                sum.d = d;
+                sum.t = t;
+                sum.completed = completed;
+                sum.at = at;
+                sum.initialized = true;
+            }
+        }
+        let mut out: Vec<(i64, String, Value)> = groups.into_iter().map(|(item, s)| {
+            let local = local_id(show, &item);
+            let card = card_from_meta(show, local, &item, &s.meta);
+            let title = card["title"].as_str().unwrap_or(item.as_str()).to_string();
+            let progress = if s.completed { 1.0 } else if s.d > 0 { (s.p as f64 / s.d as f64).clamp(0.0, 1.0) } else { 0.0 };
+            let identity = format!("{}|tmdb|{local}", if show { "show" } else { "movie" });
+            let (season, episode, detail) = match s.at {
+                Some((se, ep)) => (json!(se), json!(ep), json!(format!("S{se} E{ep}"))),
+                None => (Value::Null, Value::Null, Value::Null),
+            };
+            let mut row = card.clone();
+            row["card"] = card;
+            row["name"] = json!(title.clone());
+            let art = row["backdrop"].clone();
+            row["art"] = art;
+            row["identity"] = json!(identity);
+            row["updated_at"] = json!(s.t);
+            row["progress"] = json!(progress);
+            row["left"] = json!(left_text(s.p, s.d));
+            row["completed"] = json!(s.completed);
+            row["saved"] = json!(s.saved);
+            row["watched"] = json!(s.watched);
+            row["state"] = json!(if s.completed { if show { "caught_up" } else { "watched" } } else { "in_progress" });
+            row["season"] = season;
+            row["episode"] = episode;
+            row["detail"] = detail;
+            row["episode_name"] = Value::Null;
+            row["up_next"] = json!(false);
+            row["new_episode"] = json!(false);
+            row["play"] = Value::Null;
+            (s.t, title, row)
+        }).collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        out.into_iter().map(|(_, _, row)| row).collect()
+    }
+}
+
+fn xp_key(profile: &str, show: bool, item: &str, at: Option<(i64, i64)>) -> String {
+    let se = at.map(|(s, e)| format!("{s}:{e}")).unwrap_or_default();
+    format!("p:{profile}|ext|{}|{item}|{se}", kind_of(show))
+}
+
+/// Shape checks on the fields people and add-ons supply.
+fn check_item(item: &str) -> Result<(), String> {
+    if item.is_empty() || item.len() > 200 || item.chars().any(|c| c == '|' || c.is_control()) {
+        return Err("That title id can't be used.".into());
+    }
+    Ok(())
+}
+
+fn check_kind(meta: &Value, show: bool) -> Result<(), String> {
+    if let Some(t) = meta.get("type").filter(|v| !v.is_null()).and_then(Value::as_str) {
+        if t != kind_of(show) {
+            return Err("The title's type doesn't match its kind.".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_meta(meta: &Value) -> Result<(), String> {
+    let Some(o) = meta.as_object() else { return Err("The title's details must be a JSON object.".into()) };
+    let name = o.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("The title has no name.")?;
+    if name.chars().count() > 500 { return Err("The title's name is too long.".into()); }
+    let text_field = |k: &str| -> Result<(), String> {
+        match o.get(k) {
+            None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+            _ => Err(format!("The title's details have a bad {k}.")),
+        }
+    };
+    for k in ["id", "poster", "background", "backdrop", "logo", "description", "overview", "releaseInfo", "released", "status", "tagline", "imdb_id", "imdbId"] {
+        text_field(k)?;
+    }
+    if let Some(t) = o.get("type").filter(|v| !v.is_null()) {
+        let t = t.as_str().ok_or("The title's details have a bad type.")?;
+        if !matches!(t, "movie" | "series") { return Err("The title's details have a bad type.".into()); }
+    }
+    for k in ["runtime", "imdbRating", "rating", "year", "imdbVotes", "vote_average", "vote_count"] {
+        if let Some(v) = o.get(k).filter(|v| !v.is_null()) {
+            if !(v.is_string() || v.is_number()) { return Err(format!("The title's details have a bad {k}.")); }
+        }
+    }
+    if let Some(g) = o.get("genres").filter(|v| !v.is_null()) {
+        let arr = g.as_array().ok_or("The title's details have bad genres.")?;
+        if arr.iter().any(|x| !x.is_string()) { return Err("The title's details have bad genres.".into()); }
+    }
+    if let Some(g) = o.get("genre").filter(|v| !v.is_null()) {
+        if !(g.is_string() || g.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
+            return Err("The title's details have bad genres.".into());
+        }
+    }
+    if let Some(c) = o.get("cast").filter(|v| !v.is_null()) {
+        if !c.is_array() { return Err("The title's details have a bad cast.".into()); }
+    }
+    if let Some(v) = o.get("videos").filter(|v| !v.is_null()) {
+        let arr = v.as_array().ok_or("The title's details have bad videos.")?;
+        for e in arr {
+            let e = e.as_object().ok_or("The title's details have bad videos.")?;
+            for k in ["season", "episode", "number"] {
+                if let Some(x) = e.get(k).filter(|x| !x.is_null()) {
+                    if !(x.is_i64() || x.is_u64() || x.as_str().is_some_and(|s| s.parse::<i64>().is_ok())) {
+                        return Err("The title's details have bad videos.".into());
+                    }
+                }
+            }
+        }
+    }
+    if serde_json::to_vec(meta).map(|b| b.len()).unwrap_or(usize::MAX) > META_MOST {
+        return Err("The title's details are too large.".into());
+    }
+    Ok(())
+}
+
+const CARD_FIELDS: [&str; 38] = [
+    "id", "type", "name", "poster", "posterShape", "background", "backdrop", "logo", "description", "overview",
+    "releaseInfo", "released", "year", "runtime", "imdbRating", "rating", "genres", "genre", "imdb_id", "imdbId",
+    "imdbVotes", "vote_average", "vote_count", "status", "originalLanguage", "language", "nsfw", "adult", "ageRating",
+    "certification", "tagline", "networks", "network", "originalTitle", "moviedb_id", "cast", "director", "writer",
+];
+
+/// The fields a Library card and activity row need, without an add-on's full episode list or streams.
+fn compact_meta(meta: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(o) = meta.as_object() {
+        for k in CARD_FIELDS {
+            if let Some(v) = o.get(k).filter(|v| !v.is_null()) { out.insert(k.to_string(), v.clone()); }
+        }
+    }
+    Value::Object(out)
+}
+
+fn imdb_of(item: &str, meta: &Value) -> Option<String> {
+    [meta.get("imdb_id"), meta.get("imdbId"), meta.get("id")].into_iter().flatten()
+        .filter_map(Value::as_str).chain(std::iter::once(item)).find_map(imdb_id)
+}
+
+fn imdb_id(text: &str) -> Option<String> {
+    let t = text.trim();
+    let rest = t.strip_prefix("tt")?;
+    (!rest.is_empty() && rest.len() <= 12 && rest.bytes().all(|b| b.is_ascii_digit())).then(|| t.to_string())
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok()).filter(|n| n.is_finite())
+}
+
+fn int_of(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn image_url(v: &Value) -> Option<String> {
+    v.as_str().map(str::trim).filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(String::from)
+}
+
+fn first_number(s: &str) -> Option<i64> {
+    let run: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    run.parse().ok()
+}
+
+fn minutes_of(v: &Value) -> Option<i64> {
+    let clamp = |n: i64| (1..=100_000).contains(&n).then_some(n);
+    if let Some(n) = v.as_i64() { return clamp(n); }
+    if let Some(f) = v.as_f64() { return (f.is_finite() && f > 0.0 && f <= 100_000.0).then(|| f.round() as i64).filter(|n| *n > 0); }
+    let s = v.as_str()?.trim().to_lowercase();
+    if let Some((h, rest)) = s.split_once('h') {
+        let h = first_number(h)?.min(1000);
+        let m = first_number(rest).unwrap_or(0).min(1000);
+        return clamp(h.saturating_mul(60).saturating_add(m));
+    }
+    first_number(&s).and_then(clamp)
+}
+
+fn year_of(meta: &Value) -> Option<i64> {
+    let own = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())).filter(|y| (1880..=2100).contains(y));
+    own(&meta["year"]).or_else(|| {
+        let s = meta["releaseInfo"].as_str().or_else(|| meta["released"].as_str())?;
+        s.split(|c: char| !c.is_ascii_digit()).find_map(|p| (p.len() == 4).then(|| p.parse::<i64>().ok()).flatten()).filter(|y| (1880..=2100).contains(y))
+    })
+}
+
+fn rating_of(meta: &Value) -> Option<f64> {
+    number(&meta["imdbRating"]).or_else(|| number(&meta["rating"])).filter(|n| *n > 0.0 && *n <= 10.0)
+}
+
+fn names_of(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(_) => text(v).into_iter().collect(),
+        Value::Array(a) => a.iter().filter_map(|x| text(x).or_else(|| x.as_object().and_then(|o| text(o.get("name")?)))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn genres_of(meta: &Value) -> Vec<String> {
+    let mut all = names_of(&meta["genres"]);
+    if all.is_empty() { all = names_of(&meta["genre"]); }
+    let mut out: Vec<String> = Vec::new();
+    for g in all { if !out.contains(&g) { out.push(g); } if out.len() >= 32 { break; } }
+    out
+}
+
+fn seasons_of(meta: &Value) -> Option<i64> {
+    let videos = meta["videos"].as_array().into_iter().flatten().filter_map(|v| int_of(&v["season"])).filter(|s| *s > 0).max();
+    videos
+        .or_else(|| int_of(&meta["number_of_seasons"]).filter(|s| *s > 0))
+        .or_else(|| match &meta["seasons"] {
+            Value::Number(_) => int_of(&meta["seasons"]).filter(|s| *s > 0),
+            Value::Array(a) => a.iter().filter_map(|s| int_of(s).or_else(|| int_of(&s["season_number"]))).filter(|s| *s > 0).max(),
+            _ => None,
+        })
+}
+
+fn status_of(meta: &Value) -> Option<String> {
+    text(&meta["status"]).map(|s| match s.as_str() { "Continuing" => "Returning".to_string(), _ => s })
+}
+
+fn episodes_of(meta: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = meta["videos"].as_array().into_iter().flatten().filter_map(|v| {
+        let season = int_of(&v["season"]).unwrap_or(0).max(0);
+        let episode = int_of(&v["episode"]).or_else(|| int_of(&v["number"]))?.max(0);
+        let name = text(&v["name"]).or_else(|| text(&v["title"]));
+        let overview = text(&v["overview"]).or_else(|| text(&v["description"]));
+        let still = image_url(&v["thumbnail"]).or_else(|| image_url(&v["still"]));
+        let air = text(&v["released"]).or_else(|| text(&v["airDate"])).map(|d| d.chars().take(10).collect::<String>()).filter(|d| !d.is_empty());
+        let runtime = minutes_of(&v["runtime"]);
+        Some(json!({ "season": season, "episode": episode, "name": name, "overview": overview, "still": still, "airDate": air, "runtime": runtime }))
+    }).collect();
+    out.sort_by_key(|e| (e["season"].as_i64().unwrap_or(0), e["episode"].as_i64().unwrap_or(0)));
+    out
+}
+
+fn details_of(t: &ExtTitle) -> Value {
+    let meta = &t.meta;
+    let title = text(&meta["name"]).unwrap_or_else(|| t.item.clone());
+    let imdb_rating = number(&meta["imdbRating"]).filter(|n| *n > 0.0 && *n <= 10.0);
+    let score = imdb_rating.or_else(|| number(&meta["rating"]).filter(|n| *n > 0.0 && *n <= 10.0));
+    let rated_by = if imdb_rating.is_some() { Some("IMDb".to_string()) } else { text(&meta["ratedBy"]) };
+    let votes = number(&meta["imdbVotes"]).or_else(|| number(&meta["vote_count"])).filter(|n| *n >= 0.0).map(|n| n.min(i64::MAX as f64) as i64);
+    let cast: Vec<Value> = names_of(&meta["cast"]).into_iter().take(40).enumerate()
+        .map(|(n, name)| json!({ "id": n as i64, "name": name, "role": null, "photo": null })).collect();
+    let mut crew: Vec<Value> = Vec::new();
+    for (names, role) in [(&meta["director"], "Director"), (&meta["writer"], "Writer")] {
+        for name in names_of(names).into_iter().take(20) {
+            crew.push(json!({ "id": 0, "name": name, "role": role, "photo": null }));
+        }
+    }
+    let mut networks = names_of(&meta["networks"]);
+    if networks.is_empty() { networks = names_of(&meta["network"]); }
+    let seasons = if t.show { seasons_of(meta) } else { None };
+    let original_title = text(&meta["originalTitle"]).unwrap_or_else(|| title.clone());
+    json!({
+        "tmdb": t.local, "movie": !t.show, "title": title, "logo": image_url(&meta["logo"]),
+        "backdrop": image_url(&meta["background"]).or_else(|| image_url(&meta["backdrop"])), "poster": image_url(&meta["poster"]),
+        "year": year_of(meta), "tagline": text(&meta["tagline"]), "overview": text(&meta["description"]).or_else(|| text(&meta["overview"])),
+        "ageRating": text(&meta["ageRating"]).or_else(|| text(&meta["certification"])), "runtime": minutes_of(&meta["runtime"]),
+        "tmdbScore": score, "ratedBy": rated_by, "votes": votes, "genres": genres_of(meta), "cast": cast, "crew": crew,
+        "imdb": t.imdb, "collectionName": null, "collection": [], "recommendations": [], "review": null,
+        "status": status_of(meta), "nextEpisode": null, "networks": networks, "seasons": seasons, "seasonPosters": {},
+        "originalLanguage": text(&meta["originalLanguage"]).or_else(|| text(&meta["language"])),
+        "nsfw": meta["nsfw"] == true || meta["adult"] == true, "originalTitle": original_title,
+    })
+}
+
+fn card_from_meta(show: bool, local: i64, item: &str, meta: &Value) -> Value {
+    let title = text(&meta["name"]).unwrap_or_else(|| item.to_string());
+    let original = text(&meta["originalTitle"]).unwrap_or_else(|| title.clone());
+    json!({
+        "key": format!("{}:{local}", if show { "show" } else { "movie" }), "title": title,
+        "poster": image_url(&meta["poster"]), "backdrop": image_url(&meta["background"]).or_else(|| image_url(&meta["backdrop"])),
+        "year": year_of(meta), "rating": rating_of(meta), "overview": text(&meta["description"]).or_else(|| text(&meta["overview"])),
+        "tmdb": local, "show": show, "genres": genres_of(meta),
+        "originalLanguage": text(&meta["originalLanguage"]).or_else(|| text(&meta["language"])),
+        "nsfw": meta["nsfw"] == true || meta["adult"] == true, "quality": 0, "originalTitle": original,
+    })
+}
+
+fn p_of(v: &Value) -> i64 { v["p"].as_i64().unwrap_or(0).max(0) }
+fn d_of(v: &Value) -> i64 { v["d"].as_i64().unwrap_or(0).max(0) }
+
+fn left_text(p: i64, d: i64) -> Option<String> {
+    if d <= p { return None; }
+    let m = (d.saturating_sub(p) / 60_000).max(1);
+    Some(if m >= 60 { format!("{}h {}m left", m / 60, m % 60) } else { format!("{m}m left") })
+}
+
+#[cfg(test)]
+#[path = "ext_titles_tests.rs"]
+mod tests;

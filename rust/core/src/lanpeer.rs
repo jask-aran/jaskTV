@@ -431,6 +431,25 @@ impl LanPeer {
         }
     }
 
+    /// Tells the local app and linked devices that something shared changed. Only the type and what go in the
+    /// message: never credentials or payloads. Returns how many were told.
+    pub fn tell_all(&self, command: Value) -> usize {
+        let Some(kind) = command["type"].as_str() else { return 0; };
+        let mut clean = serde_json::Map::new();
+        clean.insert("type".into(), json!(kind));
+        if let Some(what) = command["what"].as_str() { clean.insert("what".into(), json!(what)); }
+        let clean = Value::Object(clean);
+        let mut told = 0;
+        if self.link.in_app() {
+            crate::lanpeer::receive(clean.clone());
+            told += 1;
+        }
+        for device in self.linked() {
+            if self.command(&device, clean.clone()) { told += 1; }
+        }
+        told
+    }
+
     fn send_to(&self, device: &str, mut f: Value) -> bool {
         if !self.allowed(device) {
             return false;
@@ -1234,5 +1253,60 @@ mod once_each_tests {
         let left = |mut rows: Vec<Value>| { once_each(&mut rows); rows.iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
         assert_eq!(left(vec![d("old", "Jo's S25", "phone", 1, false), d("new", "Jo's S25", "phone", 2, false), d("?", "zedTV on this machine", "phone", 3, false), d("??", "Device", "phone", 3, false), d("tv", "TV", "tv", 1, false)]), ["new", "tv"]);
         assert_eq!(left(vec![d("a", "Phone", "phone", 1, true), d("b", "Phone", "phone", 9, false), d("c", "Phone", "phone", 2, true)]), ["a", "c"], "two that are here are two");
+    }
+}
+
+#[cfg(test)]
+mod tell_tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_to_linked_devices_is_sealed_and_carries_no_secret() {
+        let dir = std::env::temp_dir().join(format!("jasktv-tell-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key: AccountKey = [9u8; 32];
+        let saved = json!({ "access_secret": "test-secret", "device_id": "me-test", "paired_mesh_key": crypto::key_to_text(&key), "tag": "tagtag12" });
+        std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider, false).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut writers = HashMap::new();
+        writers.insert("tv-1".to_string(), (Arc::new(Mutex::new(writer)), "srv".to_string()));
+        let lan = LanPeer {
+            link: link.clone(),
+            matcher,
+            unproven: AtomicUsize::new(0),
+            rtt: Mutex::new(HashMap::new()),
+            http_base: None,
+            discovered: Mutex::new(HashMap::new()),
+            found: Mutex::new(HashMap::new()),
+            writers: Mutex::new(writers),
+            presence: Mutex::new(HashMap::new()),
+            offers: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
+            questions: AtomicU64::new(1),
+            answer: OnceLock::new(),
+            answering: AtomicUsize::new(0),
+            heard: OnceLock::new(),
+            devices: Mutex::new((None, Vec::new())),
+            roster: Mutex::new(Roster::load(dir.join("roster.json"))),
+        };
+        assert_eq!(lan.tell_all(json!({ "what": "addons", "key": "x" })), 0, "no type, nothing sent");
+        assert_eq!(lan.tell_all(json!({ "type": "settingsChanged", "what": "addons", "key": "tv-secret", "password": "payload-value" })), 1);
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).unwrap();
+        assert!(!line.contains("settingsChanged") && !line.contains("secret") && !line.contains("payload-value"), "sealed on the wire: {line}");
+        let opened = crypto::open(&key, "lan", "frame", line.trim_end()).expect("sealed with the mesh key");
+        let f: Value = serde_json::from_str(&opened).unwrap();
+        assert_eq!(f["to"].as_str(), Some("tv-1"));
+        assert_eq!(f["command"], json!({ "type": "settingsChanged", "what": "addons" }));
+        assert!(!opened.contains("tv-secret") && !opened.contains("payload-value"));
+        drop(lan);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
