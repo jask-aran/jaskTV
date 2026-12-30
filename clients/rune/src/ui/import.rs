@@ -26,6 +26,20 @@ pub(crate) fn open(s: &mut State, tx: &mut Tx) {
     tx.instant();
 }
 
+/// Back within the wizard: leaves an open key grid for the field it was editing, keeping what was typed; otherwise
+/// closes the wizard and cancels any pending plan. False when the wizard isn't open.
+pub(crate) fn back(s: &mut State, tx: &mut Tx) -> bool {
+    if let Some(field) = active_field(s) {
+        s.settings_form = Some("import");
+        s.tv_keyboard_shift = false;
+        tx.focus_when_shown(field, true);
+        return true;
+    }
+    if !is_open(s) { return false; }
+    close(s);
+    true
+}
+
 /// Closes the wizard and discards its pending plan (if one was previewed) or its local form, without applying anything.
 pub(crate) fn close(s: &mut State) {
     bump_read_gen();
@@ -315,7 +329,7 @@ fn keyboard(s: &State, field: &'static str) -> El {
             char_key(ch, shown)
         })));
     }
-    for row_chars in ["1234567890", ".-_@:/?&=", "+,%#;'\"()"] {
+    for row_chars in ["1234567890", ".-_@:/?&=", "+,%#;'\"()", "!$*^~`<>", "[]{}|\\"] {
         keys = keys.child(row().w_full().gap(5.0).children(row_chars.chars().map(|ch| char_key(ch, ch))));
     }
     let toggle = if shift { "abc" } else { "ABC" };
@@ -707,5 +721,56 @@ mod tests {
         assert!(rt.presented("import-kb-x").is_some());
         click(&mut rt, "import-kb-clear");
         assert!(rt.state.ext.import.password.text.is_empty(), "secure fields too");
+    }
+
+    #[test]
+    fn a_tv_key_grid_has_every_printable_symbol_and_types_a_password_with_them() {
+        if !on_tv() { return; }
+        let mut rt = opened();
+        click(&mut rt, "import-source-stremio");
+        click(&mut rt, "import-password");
+        assert!(rt.presented("import-keyboard").is_some(), "tapping the password opens the key grid");
+        let missing: Vec<char> = (33u8..=126).map(char::from)
+            .filter(|ch| rt.presented(&format!("import-kb-{}", kb_id(ch.to_ascii_lowercase()))).is_none())
+            .collect();
+        assert!(missing.is_empty(), "no printable ASCII character is missing from the TV key grid: {missing:?}");
+        let want = r"Summer2024!$*^~`<>[]{}\|";
+        for ch in want.chars() {
+            let shift = ch.is_ascii_uppercase();
+            if shift { click(&mut rt, "import-kb-shift"); }
+            click(&mut rt, &format!("import-kb-{}", kb_id(ch.to_ascii_lowercase())));
+            if shift { click(&mut rt, "import-kb-shift"); }
+        }
+        assert_eq!(rt.state.ext.import.password.text, want);
+    }
+
+    #[test]
+    fn back_leaves_the_key_grid_keeping_typed_text_and_a_second_back_cancels_the_plan() {
+        if !on_tv() { return; }
+        let mut rt = opened();
+        click(&mut rt, "import-source-stremio");
+        click(&mut rt, "import-email");
+        for key in ["import-kb-a", "import-kb-s64", "import-kb-b"] { click(&mut rt, key); }
+        click(&mut rt, "import-password");
+        click(&mut rt, "import-kb-x");
+        rt.update(|s, _| s.ext.import.preview = Some(preview("p9", vec![], true)));
+        frames(&mut rt, 8);
+        rt.update(|s, tx| assert!(back(s, tx), "Back with the key grid open is handled"));
+        frames(&mut rt, 8);
+        assert!(is_open(&rt.state), "Back leaves the wizard open");
+        assert_eq!(rt.state.settings_form, Some("import"), "the key grid closes");
+        assert_eq!(rt.state.ext.import.email.text, "a@b");
+        assert_eq!(rt.state.ext.import.password.text, "x", "the partly typed password is kept");
+        assert!(rt.presented("import-keyboard").is_none() && rt.presented("import-password").is_some(),
+            "the grid goes and the field returns");
+        let mut focus = None;
+        rt.update(|_, tx| focus = tx.focused().map(str::to_string));
+        assert_eq!(focus.as_deref(), Some("import-password"), "focus returns to the field the grid edited");
+        assert!(rt.state.ext.import.preview.is_some(), "leaving the grid keeps the previewed plan");
+        rt.update(|s, tx| assert!(back(s, tx), "Back in the wizard is handled"));
+        frames(&mut rt, 8);
+        assert!(!is_open(&rt.state) && rt.state.settings_form.is_none(), "a second Back closes the wizard");
+        assert!(rt.state.ext.import.preview.is_none() && !rt.state.ext.import.busy, "closing cancels and discards the pending plan");
+        rt.update(|s, tx| assert!(!back(s, tx), "Back outside the wizard is not handled"));
     }
 }
