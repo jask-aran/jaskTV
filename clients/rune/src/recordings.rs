@@ -109,7 +109,14 @@ thread_local! {
     static CLASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DONE_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MARK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RULE_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(crate) fn clear_rule_clones() { RULE_CLONES.with(|c| c.set(0)); }
+
+#[cfg(test)]
+pub(crate) fn rule_clones() -> usize { RULE_CLONES.with(|c| c.get()) }
 
 #[cfg(test)]
 pub(crate) fn clear_clash_calls() { CLASH_CALLS.with(|c| c.set(0)); }
@@ -233,12 +240,25 @@ pub(crate) struct ClashOut<'a> {
 }
 
 /// A rule someone is setting, filled from a title, guide programme, team or game.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum RuleWhat {
     Programme { title: String, source: String, stream: String, channel: String, at: i64, end: i64 },
     Series { title: String, source: String, stream: String },
     Team { key: String, title: String, source: String, stream: String },
     Game { title: String, source: String, stream: String, channel: String, at: i64, end: i64 },
+}
+
+impl Clone for RuleWhat {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        RULE_CLONES.with(|c| c.set(c.get() + 1));
+        match self {
+            RuleWhat::Programme { title, source, stream, channel, at, end } => RuleWhat::Programme { title: title.clone(), source: source.clone(), stream: stream.clone(), channel: channel.clone(), at: *at, end: *end },
+            RuleWhat::Series { title, source, stream } => RuleWhat::Series { title: title.clone(), source: source.clone(), stream: stream.clone() },
+            RuleWhat::Team { key, title, source, stream } => RuleWhat::Team { key: key.clone(), title: title.clone(), source: source.clone(), stream: stream.clone() },
+            RuleWhat::Game { title, source, stream, channel, at, end } => RuleWhat::Game { title: title.clone(), source: source.clone(), stream: stream.clone(), channel: channel.clone(), at: *at, end: *end },
+        }
+    }
 }
 
 impl RuleWhat {

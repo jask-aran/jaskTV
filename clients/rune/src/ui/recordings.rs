@@ -71,7 +71,7 @@ pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
             .fill(white(0.12)).hover_fill(white(0.22))
             .focusable(true).press_on_return().tv().focus_fill(white(0.18))
             .help(format!("{} · {}", what.label(), pad_text(sport)))
-            .on_press({ let what = what.clone(); move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()) })
+            .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
             .child(icon(&icons::CALENDAR, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE))
             .child(label(what.label(), if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
     };
@@ -91,7 +91,7 @@ pub(super) fn record_icon(s: &State, key: &str, what: RuleWhat) -> El {
         let help = format!("{} · {}", what.label(), pad_text(sport));
         el().key(key.to_string()).role("button").label(what.label()).help(help).size(24.0, 24.0).radius(12.0).center().cursor(Cursor::Pointer)
             .hover_fill(white(0.12)).press_fill(white(0.24)).focusable(true).press_on_return().tv().focus_fill(white(0.18))
-            .on_press({ let what = what.clone(); move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()) })
+            .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
             .child(icon(&icons::CALENDAR, 13.0).color(Color::WHITE))
     }
 }
@@ -729,6 +729,25 @@ mod tests {
             .child(programme_button(s, "rec-prog", "News", "p", "s", "BBC One", 100, 200))
             .child(team_button(s, "rec-team", "arsenal", "Arsenal", "", ""))
             .child(game_button(s, "rec-game", "Arsenal v Chelsea", "p", "s", "Sky", 100, 200))
+    }
+
+    /// Drawing record buttons moves their rule into the press callback without copying its words every frame.
+    #[test]
+    fn record_buttons_do_not_clone_their_rule_on_every_frame() {
+        let app = App::new(AppSpec::without_init("t", (600.0, 400.0), record_buttons_view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.rec.made_up = true;
+        crate::recordings::clear_rule_clones();
+        let mut rt = rune::Runtime::new(s, record_buttons_view, (600.0, 400.0), rune::Env::new(true, 1.0));
+        frames(&mut rt, 10);
+        assert_eq!(crate::recordings::rule_clones(), 0, "drawing unset record buttons copied their rules");
+        press(&mut rt, "rec-game");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains("game|p|s|100"));
+        assert!(text(&mut rt, "Recording set"), "the pressed button becomes its set badge");
+        crate::recordings::clear_rule_clones();
+        frames(&mut rt, 6);
+        assert_eq!(crate::recordings::rule_clones(), 0, "drawing a set record button copied its rule");
     }
 
     /// Drawing a record button checks its rule against the rules set without formatting a mark on every frame.
