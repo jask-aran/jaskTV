@@ -6980,6 +6980,8 @@ impl State {
     fn ensure_slow_sources(&mut self, now: f64) {
         let Some(p) = &self.play else { return };
         if !p.stalled() || p.slow_seen || p.is_live() || p.is_past() { return; }
+        let rated = self.dl.away.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.bps.is_some_and(|b| b.is_finite() && b > 0.0));
+        if !rated { return; }
         let Some(tmdb) = p.item.tmdb else { return };
         let path = self.sources_path(tmdb, p.item.show, p.item.season.zip(p.item.episode));
         if self.sources.as_ref().is_some_and(|(at, _)| *at == path) { return; }
@@ -14221,6 +14223,27 @@ mod tests {
         rt.click("away-save");
         assert_eq!(rt.state.source_note.as_deref(), Some("Starting download…"));
         assert!(rt.state.play.as_ref().unwrap().slow_line.is_none());
+        crate::STALLED.set(false);
+    }
+
+    /// A stall with no away line, or no measured rate on it, asks core for no sources; the offer could not use them.
+    #[test]
+    fn a_stall_without_a_measured_away_line_asks_no_sources() {
+        if cfg!(engine) { return; }
+        let lines = [
+            Vec::new(),
+            vec![ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(20.0), bps: None }],
+        ];
+        for line in lines {
+            let mut rt = away_stall_rt(true);
+            rt.update(move |s, _| {
+                *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) = line;
+                s.sources = None;
+            });
+            stall_tick(&mut rt);
+            assert!(rt.state.slow_sources_asked.is_none(), "a stall asked for sources with no measured away line");
+            assert!(rt.presented("away-stall").is_none());
+        }
         crate::STALLED.set(false);
     }
 
