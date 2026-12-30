@@ -19,6 +19,26 @@ zedTV comes with no movies or channels of its own: you bring yours.
 
 On a TV, enter `zedtv.jask-aran.com/app` in the Downloader app. The Mac app needs Apple silicon and macOS 15, and the first time you allow it in System Settings, Privacy & Security.
 
+## Features
+
+| | zedTV | Tuvora | Stremio | Jellyfin | Plex | TiviMate |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Live TV from an IPTV playlist** | ✅ | ✅ | 🟡 Add-on | ✅ | ❌ Tuner only | ✅ |
+| **Recording** | 🟡 Soon | ✅ | ❌ | ✅ | 🟡 Paid | 🟡 Paid |
+| **Multiview** | 🟡 Soon | 🟡 TV only | ❌ | ? | ? | 🟡 Paid |
+| **Add-ons for movies and shows** | ✅ | 🟡 Not in store builds | ✅ | 🟡 Plugins | ❌ | ❌ |
+| **Torrent streaming** | ✅ | ? | ✅ | 🟡 Plugin | ❌ | ❌ |
+| **Your own folders** | ✅ | ? | ✅ | ✅ | ✅ | ❌ |
+| **Jellyfin, Emby or Plex as a source** | 🟡 Jellyfin | 🟡 Jellyfin, Emby | ❌ | ? | ? | ❌ |
+| **Sports view** | ✅ | 🟡 Claimed | ❌ | 🟡 Plugin | 🟡 A guide row | ❌ |
+| **Watch together** | 🟡 Soon | ? | 🟡 Paid | 🟡 Not on TV | ✅ | ❌ |
+| **Profiles and parental PIN** | ✅ | 🟡 Profiles | 🟡 3 free, 6 paid | ✅ | ✅ | 🟡 PIN paid |
+| **Downloads** | ✅ | ? | 🟡 Paid | 🟡 Phones | 🟡 Paid | ❌ |
+| **Skip intro** | ✅ | ? | 🟡 Paid | 🟡 Plugin | 🟡 Paid | ❌ |
+| **Free with no paywall** | ✅ | ✅ | 🟡 Paid perks | ✅ | ❌ | ❌ |
+
+“?” is where we couldn’t find out. As of December 2026.
+
 ## Where it runs
 
 | | zedTV | Tuvora | Nuvio | Stremio | Jellyfin | Plex |
