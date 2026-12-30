@@ -1875,7 +1875,7 @@ fn run_loop(core: Arc<crate::Core>) {
         }
         let active = machine.captures.keys().map(|(j, _)| j.clone()).collect::<Vec<_>>();
         if active.iter().any(|j| machine.coord.run(j).is_some_and(|r| r.capture_epoch.is_some())) {
-            let free = crate::library::free_bytes(&machine.active_folder());
+            let free = crate::library::free_bytes_kept(&machine.active_folder());
             inputs.push(Input::Disk { free });
         }
         let acts = machine.coord.step(now, &inputs);
@@ -1905,7 +1905,7 @@ impl Machine {
 
     fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut Option<Vec<(String, Value)>>) {
         let folder = folder_of(&self.core);
-        let free = crate::library::free_bytes(&folder).unwrap_or(0);
+        let free = crate::library::free_bytes_kept(&folder).unwrap_or(0);
         let kind = kind_of(&self.core);
         let folder_ok = kind != Device::Tv || self.core.library.is_some();
         let recorder = Recorder { id: self.me.clone(), kind, able: true, main: false, free, folder: folder_ok };
@@ -2820,13 +2820,8 @@ mod tests {
         assert!(missed.iter().any(|a| matches!(a, Act::Unmark { job } if job == "j2")));
     }
 
-    #[test]
-    fn a_rule_with_nothing_timed_rests_until_its_records_change() {
-        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = drain_events();
-        let dir = std::env::temp_dir().join(format!("jasktv-run-rest-{}-{}", std::process::id(), crate::link::now_ms()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn recording_core(dir: &std::path::Path, r: &Rule) -> Arc<crate::Core> {
+        std::fs::create_dir_all(dir).unwrap();
         let account = "https://account.example.invalid";
         let saved = json!({
             "access_secret": "test-secret",
@@ -2839,10 +2834,7 @@ mod tests {
             "tag": "tagtag12"
         });
         std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
-        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
-            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
-            by: who("device-1", "Sam"), ..Default::default() };
-        let synced = json!({ "profiles": true, "reminders": true, "shared": [["rec", "rule|r1", serde_json::to_value(&r).unwrap()]] });
+        let synced = json!({ "profiles": true, "reminders": true, "shared": [["rec", format!("rule|{}", r.id), serde_json::to_value(r).unwrap()]] });
         std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
         let link = crate::link::Link::load(dir.join("state.json"), account, 7000, "full", vec![]);
         let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
@@ -2853,7 +2845,7 @@ mod tests {
         let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
         let images = Arc::new(crate::images::Images::new(dir.join("cache/images"), 0));
         let search = crate::search::Search::new(crate::Config::default(), services.clone());
-        let core = Arc::new(crate::Core {
+        Arc::new(crate::Core {
             account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: vec![],
             shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
             services, lan, tv: Default::default(), images,
@@ -2862,7 +2854,19 @@ mod tests {
             library: Some(Arc::new(crate::library::Library::new(dir.join("library")))),
             media: Some(Arc::new(crate::media::Media::new(&dir.join("media")))),
             api: crate::api::Api::new(dir.join("cache/api")),
-        });
+        })
+    }
+
+    #[test]
+    fn a_rule_with_nothing_timed_rests_until_its_records_change() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-rest-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
         ROUNDS.store(0, Ordering::Relaxed);
         assert!(start(&core), "a rule starts the runner");
         let at = std::time::Instant::now();
@@ -2879,6 +2883,36 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!RUNNING.load(Ordering::SeqCst), "a changed recording record must wake the resting runner so it ends");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_wakes_reuse_the_free_space_instead_of_asking_the_disk_each_time() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-free-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
+        let folder = folder_of(&core);
+        let me = me_of(&core);
+        let mut machine = Machine {
+            core: core.clone(), me: me.clone(), coord: Coordinator::new(&me),
+            captures: HashMap::new(), active_path: dir.join("active.json"),
+            seen_acts: Default::default(), followers: HashMap::new(),
+        };
+        let mut last = None;
+        let before = crate::library::free_reads(&folder);
+        machine.record_inputs(&mut Vec::new(), &mut last);
+        let first = crate::library::free_reads(&folder);
+        machine.record_inputs(&mut Vec::new(), &mut last);
+        let second = crate::library::free_reads(&folder);
+        assert_eq!(first - before, 1, "the first report asks the disk once");
+        assert_eq!(second, first, "the next wake reused the free space instead of asking the disk again");
+        drop(machine);
+        drop(core);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

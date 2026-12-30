@@ -1045,8 +1045,25 @@ fn continues(range: Option<&str>, have: u64, size: u64, length: u64) -> bool {
     from == Some(have) && (size == 0 || total.trim().parse::<u64>().map_or(true, |t| t == size))
 }
 
+#[cfg(test)]
+static FREE_READS: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+/// How many times the disk was asked for free space in `dir`, for tests counting probes.
+#[cfg(test)]
+pub(crate) fn free_reads(dir: &Path) -> usize {
+    FREE_READS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == dir).map_or(0, |(_, n)| *n)
+}
+
 /// Free space on the disk holding [dir]; None where it can't be read.
 pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
+    #[cfg(test)]
+    {
+        let mut reads = FREE_READS.lock().unwrap_or_else(|e| e.into_inner());
+        match reads.iter_mut().find(|(p, _)| p == dir) {
+            Some((_, n)) => *n += 1,
+            None => reads.push((dir.clone(), 1)),
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1094,6 +1111,21 @@ pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
             .ok()
             .map(|k| k.saturating_mul(1024))
     }
+}
+
+/// Free space where frequent wakes check it: read again only after [FREE_TTL], so a wake doesn't spawn `df`.
+pub(crate) fn free_bytes_kept(dir: &PathBuf) -> Option<u64> {
+    static LAST: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Instant, Option<u64>)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut all = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bytes)) = all.get(dir) {
+        if now.saturating_duration_since(*at) < FREE_TTL { return *bytes; }
+    }
+    let bytes = free_bytes(dir);
+    all.retain(|_, (at, _)| now.saturating_duration_since(*at) < FREE_TTL);
+    all.insert(dir.clone(), (now, bytes));
+    bytes
 }
 
 #[cfg(test)]
