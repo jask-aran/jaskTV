@@ -684,14 +684,18 @@ impl Servers {
             use std::hash::Hasher;
             let mut h = std::collections::hash_map::DefaultHasher::new();
             let adapters = self.adapters();
-            for (key, v) in &s.settings {
-                let Some(kind) = adapters.iter().map(|a| a.kind()).find(|kind| {
-                    key == kind.setting() || key.strip_prefix(kind.setting()).is_some_and(|rest| rest.starts_with(':'))
-                }) else {
-                    continue;
-                };
-                if let Some((key, base, token, user, name)) = connection_fields(kind, key, v) {
-                    hash_connection(&mut h, key, base, token, user, name);
+            for adapter in &adapters {
+                let kind = adapter.kind();
+                let setting = kind.setting();
+                for (key, v) in s.settings.range(setting.to_string()..).take_while(|(key, _)| key.starts_with(setting)) {
+                    #[cfg(test)]
+                    SETTINGS_SCANNED.with(|c| c.set(c.get() + 1));
+                    if key != setting && !key.strip_prefix(setting).is_some_and(|rest| rest.starts_with(':')) {
+                        continue;
+                    }
+                    if let Some((key, base, token, user, name)) = connection_fields(kind, key, v) {
+                        hash_connection(&mut h, key, base, token, user, name);
+                    }
                 }
             }
             h.finish()
@@ -1577,6 +1581,27 @@ mod tests {
         CONNECTION_CLONES.with(|c| c.set(0));
         assert_ne!(servers.revision_for(&link), before, "a connection edit still invalidates the revision");
         assert_eq!(CONNECTION_CLONES.with(|c| c.get()), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_revision_hashes_only_media_server_settings() {
+        let (servers, link, dir) = all_servers("revision-range");
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for i in 0..400u32 {
+            rows.push((format!("a-other-{i:04}"), json!({ "kept": true })));
+            rows.push((format!("z-other-{i:04}"), json!({ "kept": true })));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        SETTINGS_SCANNED.with(|c| c.set(0));
+        let rev = servers.revision_for(&link);
+        let scanned = SETTINGS_SCANNED.with(|c| c.get());
+        assert!(scanned <= 16, "hashing a revision scanned {scanned} of 800 unrelated settings");
+        link.put_record("st", "a-other-0000", json!({ "kept": false })).unwrap();
+        assert_eq!(servers.revision_for(&link), rev, "an unrelated setting does not move the revision");
+        link.put_record("st", Kind::Plex.setting(), json!({ "base": "http://changed.test", "token": "t", "user": "u", "name": "Plex" }))
+            .unwrap();
+        assert_ne!(servers.revision_for(&link), rev, "a connection edit still invalidates the revision");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
