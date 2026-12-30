@@ -435,6 +435,9 @@ fn keys(s: &State) -> Vec<El> {
 
 // ---- Playback ----------------------------------------------------------------------------------------------------
 
+/// Whether Android-only controls are here: an Android phone, or the tests that run the phone layout on a computer.
+fn android_phone(android: bool, phone: bool, test: bool) -> bool { (android || test) && phone }
+
 fn playback(s: &State) -> Vec<El> {
     let p = &s.prefs;
     #[allow(unused_mut)]
@@ -448,7 +451,7 @@ fn playback(s: &State) -> Vec<El> {
     if on_tv() {
         watching.push(setting("Match frame rate", Some("The screen changes its refresh rate to suit what’s playing"), toggle("match-fps", p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
     }
-    if (cfg!(target_os = "android") || crate::ui::phone_layout()) && !on_tv() {
+    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) && !on_tv() {
         use crate::outside::{Leaving, picture_allowed};
         let hint = match Leaving::of(p.leaving) {
             Leaving::Picture if !picture_allowed() => "Picture in picture is off for zedTV in Android’s settings, so what’s playing pauses",
@@ -552,7 +555,7 @@ fn look(s: &State) -> Vec<El> {
         setting("Reduce motion", None, toggle("reduce-motion", p.reduce_motion, |s, tx| s.set_prefs(|p| p.reduce_motion = !p.reduce_motion, tx))),
     ];
     // The new one is said as it's chosen, so it can be felt.
-    if crate::notices::phone() { screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| { s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On); }))); }
+    if android_phone(cfg!(target_os = "android"), crate::notices::phone(), cfg!(test)) { screen.push(setting_choice("Haptics", None, segmented("haptics", &haptics::LEVELS, p.haptics.into(), |s, i, tx| { s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On); }))); }
     if on_tv() { screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx)))); }
     let mut posters = vec![
         setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
@@ -699,6 +702,14 @@ mod tests {
     fn a_computer_that_keeps_a_library_calls_the_server_page_server() {
         assert_eq!(Page::Server.name(true), "Server");
         assert_eq!(Page::Server.name(false), "Home server", "a phone, TV or website is another device");
+    }
+
+    #[test]
+    fn android_only_settings_are_only_where_they_work() {
+        assert!(android_phone(true, true, false), "an Android phone");
+        assert!(!android_phone(true, false, false), "an Android TV");
+        assert!(!android_phone(false, true, false), "a phone preview on a computer");
+        assert!(android_phone(false, true, true), "tests run the phone layout on a computer");
     }
 
     #[test]

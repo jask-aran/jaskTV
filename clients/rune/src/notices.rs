@@ -26,10 +26,13 @@ const AGAIN: f64 = 300.0;
 
 pub(crate) fn asked(p: &crate::prefs::Prefs) -> Asked { Asked { reminders: p.reminders.clone(), teams: p.remind_teams.clone(), ..Default::default() } }
 
-/// Whether this device tells people things with the app closed: a phone, or a Windows PC (telling.rs).
-pub(crate) fn tells() -> bool { phone() || computer() }
+/// Whether this device tells people things with the app closed: an Android phone, or a Windows PC (telling.rs). A phone
+/// layout drawn on another platform tells nothing, though tests run both layouts on a computer.
+pub(crate) fn tells() -> bool { tells_here(cfg!(target_os = "android"), cfg!(windows), phone(), ui::desktop_layout(), cfg!(test)) }
 
-fn computer() -> bool { cfg!(any(windows, test)) && ui::desktop_layout() }
+fn tells_here(android: bool, windows: bool, phone: bool, desktop_layout: bool, test: bool) -> bool {
+    ((android || test) && phone) || ((windows || test) && desktop_layout)
+}
 
 /// Whether this is a phone.
 pub(crate) fn phone() -> bool {
@@ -306,3 +309,19 @@ pub(crate) fn allow() {
 #[cfg(test)]
 #[path = "notices_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tells_tests {
+    use super::tells_here;
+
+    #[test]
+    fn only_an_android_phone_or_a_windows_pc_tells_people_things() {
+        assert!(tells_here(true, false, true, false, false), "an Android phone");
+        assert!(!tells_here(true, false, false, false, false), "an Android TV");
+        assert!(tells_here(false, true, false, true, false), "a Windows PC");
+        assert!(!tells_here(false, true, true, false, false), "a phone preview on a Windows PC");
+        assert!(!tells_here(false, false, true, false, false), "a phone preview on the website or a Mac or Linux computer");
+        assert!(tells_here(false, false, true, false, true), "tests run the phone layout on a computer");
+        assert!(tells_here(false, false, false, true, true), "tests run the computer layout on a computer");
+    }
+}
