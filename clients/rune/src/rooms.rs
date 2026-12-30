@@ -1431,14 +1431,14 @@ fn pick_game_key(v: &Value, id: &str, title: &str) -> Option<String> {
     Some(key.to_string())
 }
 
-fn source_still(s: &State, sig: &str, gen: u64) -> bool {
-    ui(|u| u.source_gen == gen && u.lookup_for.as_deref() == Some(sig) && u.snapshot.open && !u.made_up)
+fn source_still(s: &State, sig: &str, turn: u64) -> bool {
+    ui(|u| u.source_gen == turn && u.lookup_for.as_deref() == Some(sig) && u.snapshot.open && !u.made_up)
 }
 
 /// Takes the answer to a room title lookup: plays the own copy at the room's place, or remembers no copy was found
 /// and tells the guest to stay or leave. Anything for an older room or title is dropped.
-fn finish_source(s: &mut State, sig: String, gen: u64, item: Option<Playing>) {
-    if !source_still(s, &sig, gen) { return; }
+fn finish_source(s: &mut State, sig: String, turn: u64, item: Option<Playing>) {
+    if !source_still(s, &sig, turn) { return; }
     let current = snapshot(s);
     if media_sig_of(&current).as_deref() != Some(sig.as_str()) { return; }
     ui(|u| u.lookup_for = None);
@@ -1461,8 +1461,8 @@ fn finish_source(s: &mut State, sig: String, gen: u64, item: Option<Playing>) {
 }
 
 /// Failed source ask: wait before trying again rather than marking the title missing for the whole room.
-fn source_failed(s: &mut State, sig: &str, gen: u64) {
-    if !source_still(s, sig, gen) { return; }
+fn source_failed(s: &mut State, sig: &str, turn: u64) {
+    if !source_still(s, sig, turn) { return; }
     let retry = s.clock + 5.0;
     ui(|u| {
         u.lookup_for = None;
@@ -1470,40 +1470,40 @@ fn source_failed(s: &mut State, sig: &str, gen: u64) {
     });
 }
 
-fn ask_live_game(s: &State, sig: String, gen: u64, media: Media, id: String) {
+fn ask_live_game(s: &State, sig: String, turn: u64, media: Media, id: String) {
     get_json(s, "/api/live/on".into(), move |s, r| {
         let picked = match r {
             Ok(v) => Some(pick_game_key(&v, &id, &media.title).map(|key| live_item(&media, &key, ""))),
             Err(_) => None,
         };
         match picked {
-            Some(item) => finish_source(s, sig, gen, item),
-            None => source_failed(s, &sig, gen),
+            Some(item) => finish_source(s, sig, turn, item),
+            None => source_failed(s, &sig, turn),
         }
     });
 }
 
-fn ask_source(s: &State, sig: String, gen: u64, media: Media) {
+fn ask_source(s: &State, sig: String, turn: u64, media: Media) {
     match media.kind.as_str() {
         "movie" => match tmdb_of(&media) {
             Some(tmdb) => {
                 let media_cb = media.clone();
                 get_json(s, format!("/api/sources/movie/{tmdb}"), move |s, r| match r {
-                    Ok(v) => finish_source(s, sig, gen, pick_movie_source(&v).map(|key| room_item(&media_cb, &key))),
-                    Err(_) => source_failed(s, &sig, gen),
+                    Ok(v) => finish_source(s, sig, turn, pick_movie_source(&v).map(|key| room_item(&media_cb, &key))),
+                    Err(_) => source_failed(s, &sig, turn),
                 });
             }
-            None => finish_source(s, sig, gen, None),
+            None => finish_source(s, sig, turn, None),
         },
         "episode" => match (tmdb_of(&media), media.season, media.episode) {
             (Some(tmdb), Some(_), Some(_)) => {
                 let media_cb = media.clone();
                 get_json(s, format!("/api/show-sources/{tmdb}"), move |s, r| match r {
-                    Ok(v) => finish_source(s, sig, gen, pick_episode_source(&v, &media_cb).map(|key| room_item(&media_cb, &key))),
-                    Err(_) => source_failed(s, &sig, gen),
+                    Ok(v) => finish_source(s, sig, turn, pick_episode_source(&v, &media_cb).map(|key| room_item(&media_cb, &key))),
+                    Err(_) => source_failed(s, &sig, turn),
                 });
             }
-            _ => finish_source(s, sig, gen, None),
+            _ => finish_source(s, sig, turn, None),
         },
         "live" => {
             // A channel is found by its name (the room's channel field when it is a name); a game by its title.
@@ -1512,25 +1512,25 @@ fn ask_source(s: &State, sig: String, gen: u64, media: Media) {
             let query = channel.or_else(|| Some(media.title.trim()).filter(|t| !t.is_empty()))
                 .or_else(|| media.channel.as_deref().map(str::trim).filter(|c| !c.is_empty())).unwrap_or("");
             if query.is_empty() {
-                finish_source(s, sig, gen, None);
+                finish_source(s, sig, turn, None);
                 return;
             }
             let media_cb = media.clone();
             get_json(s, format!("/api/search/all?q={}", crate::enc(query)), move |s, r| {
-                if !source_still(s, &sig, gen) { return; }
+                if !source_still(s, &sig, turn) { return; }
                 let pick = match r {
                     Ok(v) => Some(pick_live(&v, &media_cb)),
                     Err(_) => None,
                 };
                 match pick {
-                    Some(Some(LivePick::Channel { key, name })) => finish_source(s, sig, gen, Some(live_item(&media_cb, &key, &name))),
-                    Some(Some(LivePick::Game { id })) => ask_live_game(s, sig, gen, media_cb, id),
-                    Some(None) => finish_source(s, sig, gen, None),
-                    None => source_failed(s, &sig, gen),
+                    Some(Some(LivePick::Channel { key, name })) => finish_source(s, sig, turn, Some(live_item(&media_cb, &key, &name))),
+                    Some(Some(LivePick::Game { id })) => ask_live_game(s, sig, turn, media_cb, id),
+                    Some(None) => finish_source(s, sig, turn, None),
+                    None => source_failed(s, &sig, turn),
                 }
             });
         }
-        _ => finish_source(s, sig, gen, None),
+        _ => finish_source(s, sig, turn, None),
     }
 }
 
@@ -1551,7 +1551,7 @@ fn open_room_title(s: &State, now: f64) {
         u.missing_for = None;
         Some((sig, u.source_gen, media))
     });
-    if let Some((sig, gen, media)) = start { ask_source(s, sig, gen, media); }
+    if let Some((sig, turn, media)) = start { ask_source(s, sig, turn, media); }
 }
 
 /// Tells core when this guest's own player is buffering, so the room's target holds as `Follower::step`'s waiting
