@@ -293,6 +293,8 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
         line = line.child(holds(row().key(me.clone()).w(width).h(H).px(16.0).radius(10.0).items_center().fill(c(0x181818)).hover_fill(c(0x222222)).press_fill(c(0x2C2C2C)).cursor(Cursor::Pointer)
             .child(label(if g.tv.guide_loading { t!("Loading guide…").to_owned() } else { tf!("live.watchName", "name" => &cd.name) }, 14.0, 500.0, c(DIM))).stop().on_press(move |s: &mut State| watch_card(s, card)), &me, Offer::channel(&cd.key, &cd.name, &cd.keys)));
     }
+    // On a TV the trailing Watch alongside button is a stop after the programmes, so Right reaches it.
+    if on_tv() && cfg!(engine) && !cd.keys.is_empty() { stops.push((format!("watch-alongside-{}", cd.key), width + row_action_w() / 2.0)); }
     sport::remote_line(s, format!("tvrow-{}", cd.key), stops, None);
     let name = |e: El| if p.tv() { e } else { e.stop() };
     let name = name(col().key("chan").role("button").label(tf!("live.watchName", "name" => &cd.name)).w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(tf!("live.watchName", "name" => &cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5))).on_press(move |s: &mut State| watch_card(s, card));
@@ -608,5 +610,33 @@ mod tests {
     fn watch_alongside_is_hidden_without_an_engine() {
         let rt = runtime((412.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec!["p|1".into()], t - 10 * MIN, t + 50 * MIN); });
         assert!(!has(&rt, "watch-alongside-GB:one"), "without an engine the card entry is hidden instead of a dead button");
+    }
+
+    #[cfg(engine)]
+    #[test]
+    fn a_tv_reaches_watch_alongside_from_the_last_programme_tile_with_right() {
+        if !on_tv() { return; }
+        let start = crate::net::wall_ms() - 10 * MIN;
+        let mut rt = runtime((960.0, 540.0), move |s| with_tv(s, vec!["p|1".into()], start, start + 50 * MIN));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        let tile = format!("prog-GB:one-{start}");
+        assert!(has(&rt, &tile), "the live programme tile is drawn");
+        let k = tile.clone();
+        rt.update(move |_, tx| tx.focus_when_shown(k, true));
+        frames(&mut rt, 10);
+        assert_eq!(rt.core().focused_key().unwrap_or_default().to_string(), tile, "focus starts on the last tile");
+        let right = rune::KeyEvent { key: rune::Key::Right, mods: Default::default() };
+        rt.key(right.clone());
+        rt.key_up(right);
+        frames(&mut rt, 20);
+        assert!(has(&rt, "watch-alongside-GB:one"), "the row's Watch alongside button is drawn");
+        assert_eq!(rt.core().focused_key().unwrap_or_default().to_string(), "watch-alongside-GB:one", "Right from the last tile reaches the row's Watch alongside");
+        let enter = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        rt.key(enter.clone());
+        rt.key_up(enter);
+        frames(&mut rt, 20);
+        assert!(rt.state.mv_chooser && rt.state.multiview.is_some(), "OK opens the chooser");
+        assert!(rt.state.play.is_none(), "OK starts nothing before a chooser row is picked");
     }
 }
