@@ -55,6 +55,8 @@ pub struct Prefs {
     pub subtitle_style: crate::subs::Style,
     /// How much later or earlier they are, of the copies it was set for.
     pub subtitle_timing: Vec<crate::subs::Timing>,
+    /// Language chosen on this device: "auto" or en/es/fr/de/pt-BR, for first paint and when no profile overrides it.
+    pub language: String,
     /// On a TV, switch the display's refresh rate to suit what's playing.
     pub match_frame_rate: bool,
     /// What a playing film does when a phone leaves the app or is locked (`outside::Leaving`): picture in picture, sound only, pause.
@@ -352,6 +354,7 @@ impl Prefs {
         self.subtitle_size = self.subtitle_size.min(crate::subs::SIZES.len() as u8 - 1);
         self.subtitle_height = self.subtitle_height.min(crate::subs::HEIGHTS.len() as u8 - 1);
         self.subtitle_style = self.subtitle_style.sane();
+        self.language = crate::i18n::LanguagePref::parse(&self.language).unwrap_or_default().code().to_owned();
         self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, 2.0) } else { 1.0 };
     }
 
@@ -589,7 +592,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), language: "auto".into(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
 }
 
 #[cfg(test)]
@@ -755,6 +758,29 @@ mod tests {
         let read: Prefs = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(read, next);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_without_a_language_read_auto() {
+        let p: Prefs = serde_json::from_slice(br#"{"size":130}"#).unwrap();
+        assert_eq!(p.language, "auto");
+        assert_eq!(p.size, 130);
+    }
+
+    #[test]
+    fn a_corrupt_or_odd_language_becomes_canonical_or_auto() {
+        let mut p = Prefs { language: " PT_br ".into(), ..Default::default() };
+        p.normalize();
+        assert_eq!(p.language, "pt-BR");
+        let mut bad = Prefs { language: "klingon".into(), ..Default::default() };
+        bad.normalize();
+        assert_eq!(bad.language, "auto", "a corrupt saved language falls back to Auto");
+        let mut empty = Prefs { language: String::new(), ..Default::default() };
+        empty.normalize();
+        assert_eq!(empty.language, "auto");
+        let bytes = serde_json::to_vec(&Prefs { language: "fr".into(), ..Default::default() }).unwrap();
+        let back: Prefs = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.language, "fr");
     }
 
     #[test]
