@@ -372,20 +372,20 @@ pub(crate) fn watch_away(s: &State) -> bool {
         return false;
     }
     let now = rune::time::Instant::now();
-    let gen = {
+    let turn = {
         let mut at = s.dl.away_at.lock().unwrap_or_else(|e| e.into_inner());
         if !away_due(*at, now) { return false; }
         if s.dl.away_asking.swap(true, Ordering::SeqCst) { return false; }
         *at = Some(now);
         s.dl.away_gen.fetch_add(1, Ordering::SeqCst) + 1
     };
-    net::get(&s.handle, "/api/away", move |s: &mut State, r: Result<Value, String>, tx| away_came(s, gen, r, tx));
+    net::get(&s.handle, "/api/away", move |s: &mut State, r: Result<Value, String>, tx| away_came(s, turn, r, tx));
     true
 }
 
 /// Core's answer to GET /api/away. Only a list is one: anything else drops the line and lets it be asked again.
-fn away_came(s: &mut State, gen: u64, r: Result<Value, String>, tx: &mut Tx) {
-    if s.dl.away_gen.load(Ordering::SeqCst) != gen { return; }
+fn away_came(s: &mut State, turn: u64, r: Result<Value, String>, tx: &mut Tx) {
+    if s.dl.away_gen.load(Ordering::SeqCst) != turn { return; }
     s.dl.away_asking.store(false, Ordering::SeqCst);
     let lines = match &r {
         Ok(v) => v["lines"].as_array().map(|all| all.iter().filter_map(|l| serde_json::from_value::<AwayLine>(l.clone()).ok()).collect::<Vec<_>>()),
@@ -839,16 +839,16 @@ mod tests {
             rt.update(|s, _| away_state(s, false));
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             assert!(says(&rt, "Through a relay"), "the line was shown");
-            let gen = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let turn = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
             let answer = bad.clone();
-            rt.update(move |s, tx| away_came(s, gen, answer, tx));
+            rt.update(move |s, tx| away_came(s, turn, answer, tx));
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             assert!(away_for(&rt.state, None).is_none(), "a failed answer clears the line: {bad:?}");
             assert!(!says(&rt, "Through a relay"));
             // A late answer from the old generation is ignored while a newer ask is in flight.
             let now_gen = rt.state.dl.away_gen.load(std::sync::atomic::Ordering::SeqCst);
-            assert!(now_gen > gen, "a new ask makes the old generation stale");
-            rt.update(move |s, tx| away_came(s, gen, Ok(json!({ "lines": [{ "device": "home", "straight": false, "ms": 42.0 }] })), tx));
+            assert!(now_gen > turn, "a new ask makes the old generation stale");
+            rt.update(move |s, tx| away_came(s, turn, Ok(json!({ "lines": [{ "device": "home", "straight": false, "ms": 42.0 }] })), tx));
             for _ in 0..5 { rt.frame(1.0 / 60.0); }
             assert!(away_for(&rt.state, None).is_none(), "a stale answer writes nothing");
         }
