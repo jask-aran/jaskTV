@@ -449,6 +449,8 @@ impl Room {
         self.seq += 1;
         let mut out = vec![(To::All, Down::Playback(self.playback.clone()))];
         if !same_media {
+            // Sending the host's stream belongs to the item that played when it was turned on; another item turns it off.
+            self.sharing = Sharing::default();
             // What anyone had of the last title says nothing of this one.
             for s in self.members.iter_mut() {
                 s.member.has = if s.member.host { Has::Own } else { Has::Looking };
@@ -529,6 +531,7 @@ impl Room {
             return Vec::new();
         }
         self.ended = true;
+        self.sharing = Sharing::default();
         self.seq += 1;
         vec![(To::All, Down::End)]
     }
@@ -1532,5 +1535,22 @@ mod tests {
             assert!(t.play <= 3 && t.pause <= 3 && t.jump <= 6 && t.speed <= 60, "{}: {} {} {} {}", n.id, t.play, t.pause, t.jump, t.speed);
         }
         assert!(sim.nodes[0].tally.pause >= 1 && sim.nodes[0].tally.jump >= 1, "the host's own player obeyed the member");
+    }
+
+    #[test]
+    fn sending_the_hosts_stream_is_off_at_first_and_ends_with_the_item_or_the_room() {
+        let mut r = room();
+        assert!(!r.view().sharing.on, "off by default");
+        r.host_plays(media("A film"), true, 0, 1_000);
+        r.set_sharing(true, 4_000_000, true);
+        assert!(r.view().sharing.on);
+        r.host_plays(media("Another"), true, 0, 2_000);
+        assert!(!r.view().sharing.on, "another item turns sharing off");
+        r.set_sharing(true, 4_000_000, true);
+        r.set_sharing(false, 0, false);
+        assert!(!r.view().sharing.on, "the host can turn it off");
+        r.set_sharing(true, 4_000_000, true);
+        r.end();
+        assert!(!r.view().sharing.on, "the room ending clears it");
     }
 }

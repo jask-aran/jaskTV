@@ -293,6 +293,13 @@ struct HostState {
     ended: bool,
     /// One seat-expiry timer is running for this host.
     sweep: bool,
+    /// Send my stream: off unless the host turns it on, and good only for the item playing then.
+    share: super::share::Share,
+}
+
+/// The item key sharing is granted for: the media the room is showing, never a URL or path.
+fn share_item(media: Option<&Media>) -> Option<String> {
+    media.map(|m| format!("{:?}|{}|{}", m.kind, m.title, m.channel.as_deref().unwrap_or("")))
 }
 
 struct GuestState {
@@ -383,6 +390,7 @@ impl Node {
                     reaction: None,
                     ended: false,
                     sweep: false,
+                    share: super::share::Share::new(id),
                 }),
                 rev: 1,
             }),
@@ -503,6 +511,7 @@ impl Node {
                     "open": !h.ended, "ended": h.ended, "role": "host", "you": h.host_id.clone(), "code": h.code.clone(),
                     "state": if h.ended { "ended" } else { "joined" }, "view": view, "knocks": knocks,
                     "chat": h.chat.clone(), "reaction": h.reaction.clone(), "rev": s.rev,
+                    "share": h.share.view(Instant::now()),
                 })
             }
             Me::Guest(g) => {
@@ -899,6 +908,8 @@ impl Node {
                     if old.playing { old.at_ms.saturating_add(now.saturating_sub(old.host_ms)) } else { old.at_ms }
                 });
                 let outs = h.room.host_plays(media, playing, at, now);
+                let item = share_item(h.room.view().playback.media.as_ref());
+                h.share.item_changed(item.as_deref());
                 self.bump_locked(&mut s);
                 outs
             };
@@ -992,6 +1003,14 @@ impl Node {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can send their stream.")); };
             if h.ended { return Err(Fail::conflict("The room has ended.")); }
+            if on {
+                match share_item(h.room.view().playback.media.as_ref()) {
+                    Some(item) => { h.share.enable(&item, "video"); }
+                    None => { h.share.disable(); }
+                }
+            } else {
+                h.share.disable();
+            }
             let outs = h.room.set_sharing(on, up_bps, fits);
             self.bump_locked(&mut s);
             outs
@@ -1006,6 +1025,7 @@ impl Node {
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can end the room.")); };
             if h.ended { return Ok(()); }
             h.ended = true;
+            h.share.ended();
             let outs = h.room.end();
             self.bump_locked(&mut s);
             outs
@@ -1342,6 +1362,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let current = h.conns.get(&id).is_some_and(|l| l.token == token);
         if current {
             h.conns.remove(&id);
+            h.share.left(&id);
             if !h.ended { let outs = h.room.lost(&id, node.now()); node.bump_locked(&mut s); outs } else { Vec::new() }
         } else { Vec::new() }
     };
