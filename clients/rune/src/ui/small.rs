@@ -26,7 +26,7 @@ pub(super) fn player(s: &State, p: &Play, w: f32, h: f32) -> El {
     if let Some(pl) = &p.player { root = root.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert().video(pl, SurfaceFit::Fit)); }
     root = root.child(grip());
     // Why there is no picture, in a line or two: the whole of it is a press away.
-    let why = p.in_use.holder.as_ref().map(|h| h.words()).or_else(|| p.waits.as_ref().map(|wait| wait.words(s.clock).0)).or_else(|| p.error.clone());
+    let why = p.in_use.holder.as_ref().map(|h| h.words()).or_else(|| p.waits.as_ref().map(|wait| wait.words(s.clock).0)).or_else(|| p.error.as_deref().map(|e| crate::plain_why(e)));
     let nothing = why.is_some();
     if let Some(why) = why {
         root = root.child(col().pin(Some(16.0), None, Some(16.0), Some(14.0)).items_center().inert()

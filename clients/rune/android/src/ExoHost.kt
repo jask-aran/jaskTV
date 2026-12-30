@@ -57,6 +57,11 @@ import kotlin.math.abs
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** Language-free prefixes Rust reads to classify translated player errors (lib.rs NET_ERROR/TIMEOUT_ERROR/DEVICE_ERROR). */
+internal const val NET_ERROR = "NET: "
+internal const val TIMEOUT_ERROR = "TIMEOUT: "
+internal const val DEVICE_ERROR = "DEVICE: "
+
 /**
  * The ExoPlayer fast-path host: a [SurfaceView] (MediaCodec writes straight to the hardware
  * plane) under RuneView. RuneView is translucent app-wide on Android
@@ -737,7 +742,7 @@ class ExoHost internal constructor(
             buildPlayer()
         } catch (t: Throwable) {
             Log.e("jasktv-exo", "ExoPlayer build failed", t)
-            errorText = Strings.exoUnavailable(context)
+            errorText = DEVICE_ERROR + Strings.exoUnavailable(context)
             // Decoder-init code: Rust reports this unsupported error directly, without retries.
             errorCode = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
             null
@@ -1099,6 +1104,11 @@ class ExoHost internal constructor(
                     ?: languageName(lang).takeIf { it.isNotEmpty() }
                     ?: Strings.exoTrack(context, index.toString())
                 if (kind == 1) {
+                    val english = when (format.channelCount) {
+                        1 -> "Mono"
+                        2 -> "Stereo"
+                        else -> null
+                    }
                     val ch = when (format.channelCount) {
                         1 -> Strings.exoMono(context)
                         2 -> Strings.exoStereo(context)
@@ -1106,7 +1116,10 @@ class ExoHost internal constructor(
                         8 -> "7.1"
                         else -> format.channelCount.let { n -> if (n > 0) Strings.exoChannels(context, n.toString()) else "" }
                     }
-                    if (ch.isNotEmpty() && !label.contains(ch)) label = "$label · $ch"
+                    // Files often label their own tracks "Stereo"; don't add it again in any language or case.
+                    val present = ch.isNotEmpty() && (label.contains(ch, ignoreCase = true) ||
+                        english?.let { label.contains(it, ignoreCase = true) } == true)
+                    if (ch.isNotEmpty() && !present) label = "$label · $ch"
                 }
                 lines += listOf(
                     kind.toString(),
@@ -1177,11 +1190,11 @@ class ExoHost internal constructor(
                 else -> Strings.exoHttpFailed(context, code.toString())
             }
         }
-        if (error.cause is UnknownHostException) return Strings.exoCouldNotReach(context)
-        if (error.cause is SocketTimeoutException) return Strings.exoTimedOut(context)
+        if (error.cause is UnknownHostException) return NET_ERROR + Strings.exoCouldNotReach(context)
+        if (error.cause is SocketTimeoutException) return TIMEOUT_ERROR + Strings.exoTimedOut(context)
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> Strings.exoCouldNotReach(context)
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> NET_ERROR + Strings.exoCouldNotReach(context)
 
             PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ->
                 Strings.exoNoVideo(context)
@@ -1192,12 +1205,12 @@ class ExoHost internal constructor(
 
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
-                Strings.exoNoDecoder(context)
+                DEVICE_ERROR + Strings.exoNoDecoder(context)
 
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_DECODING_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ->
-                Strings.exoUnsupportedFormat(context)
+                DEVICE_ERROR + Strings.exoUnsupportedFormat(context)
 
             PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ->
                 Strings.exoBehindLive(context)

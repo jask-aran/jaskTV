@@ -348,8 +348,8 @@ pub(super) fn last_words(s: &State) -> String {
         let says = |words: &[&str]| words.iter().any(|w| why.contains(w));
         return if tried > 1 { tf!("live.nonePlay", "tried" => tried) }
             else if says(&["401", "403", "405"]) { t!("Your provider refused this stream.").into() }
-            else if says(&["reach", "timed out"]) { t!("This stream couldn’t be reached.").into() }
-            else if says(&["on this device"]) { t!("This device can’t play this stream.").into() }
+            else if says(&[crate::NET_ERROR, crate::TIMEOUT_ERROR, "reach", "timed out"]) { t!("This stream couldn’t be reached.").into() }
+            else if says(&[crate::DEVICE_ERROR, "on this device"]) { t!("This device can’t play this stream.").into() }
             else { t!("This stream won’t play.").into() };
     }
     if tried == 1 && s.play.as_ref().is_some_and(|p| p.nothing == "gone") { return t!("This stream is no longer in your playlist.").into(); }
@@ -674,6 +674,29 @@ mod tests {
         s.play.as_mut().unwrap().error = Some(crate::BROADCAST_ENDED.into());
         assert_eq!(last_words(&s), "Die Live-Übertragung ist zu Ende.");
         assert_ne!(last_words(&s), crate::BROADCAST_ENDED);
+    }
+
+    /// Translated Android player errors carry markers, so a French phone says why its live stream failed.
+    #[test]
+    fn translated_live_errors_keep_their_reason() {
+        struct French;
+        impl French { fn new() -> Self { crate::i18n::install(crate::i18n::LanguagePref::Fr); Self } }
+        impl Drop for French { fn drop(&mut self) { crate::i18n::install(crate::i18n::LanguagePref::En); } }
+        let _locale = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        let _french = French::new();
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.play(crate::Playing { media_key: "live|p|1".into(), title: "A game".into(), ..Default::default() }, vec![]);
+        s.live.given_up.push(GivenUp { way: String::new(), key: "p|1".into(), dead: false });
+        for (why, expected) in [
+            ("NET: Impossible de joindre le flux", "Impossible de joindre ce flux."),
+            ("TIMEOUT: Délai d’attente du flux dépassé", "Impossible de joindre ce flux."),
+            ("DEVICE: Aucun décodeur pour ce flux sur cet appareil", "Cet appareil ne peut pas lire ce flux."),
+        ] {
+            s.play.as_mut().unwrap().error = Some(crate::cannot_play(why));
+            assert_eq!(last_words(&s), expected, "{why}");
+        }
     }
 
 }

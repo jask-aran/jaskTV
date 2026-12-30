@@ -2,6 +2,7 @@
 """Checks the Android catalogue generator: completeness, failure on missing keys, plurals and generated files."""
 import importlib.util
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -113,6 +114,51 @@ class GenStringsTest(unittest.TestCase):
             path = ROOT / rel
             self.assertTrue(path.is_file(), rel)
             self.assertEqual(path.read_text(encoding="utf-8"), content, f"{rel} is stale; run gen_strings.py")
+
+    def test_german_tv_wording_is_grammatical_in_every_slot(self):
+        _ids, catalog = gen.load_catalog(ROOT / "i18n")
+        de = catalog["de"]
+        self.assertEqual(de["android.notification.typing"], "Für einen TV tippen")
+        tv = de["android.notice.the_tv"]
+        self.assertEqual(tv, "den TV")
+        for key, expected in [
+            ("android.notice.type_for", "Für den TV tippen"),
+            ("android.notice.sent_to", "An den TV gesendet"),
+            ("android.notice.no_longer_waits", "Kein Text erreicht den TV mehr"),
+            ("android.notice.could_not_reach", "Man konnte den TV nicht erreichen"),
+        ]:
+            self.assertEqual(de[key].replace("{{tv}}", tv), expected, key)
+        self.assertEqual(de["android.notice.type_for"].replace("{{tv}}", de["android.notice.your_tv"]), "Für deinen TV tippen")
+
+    def test_android_locale_reads_the_system_default_each_time(self):
+        source = (HERE / "src" / "Language.kt").read_text(encoding="utf-8")
+        self.assertNotIn("systemLocale", source)
+        match = re.search(r"fun locale\(context: Context\): Locale \{(.*?)\n    \}", source, re.S)
+        self.assertIsNotNone(match)
+        self.assertIn("Locale.getDefault()", match.group(1))
+
+    def test_android_player_errors_carry_language_free_markers(self):
+        exo = (HERE / "src" / "ExoHost.kt").read_text(encoding="utf-8")
+        activity = (HERE / "src" / "JaskActivity.kt").read_text(encoding="utf-8")
+        self.assertIn('internal const val NET_ERROR = "NET: "', exo)
+        self.assertIn('internal const val TIMEOUT_ERROR = "TIMEOUT: "', exo)
+        self.assertIn('internal const val DEVICE_ERROR = "DEVICE: "', exo)
+        for needle in [
+            "NET_ERROR + Strings.exoCouldNotReach(context)",
+            "TIMEOUT_ERROR + Strings.exoTimedOut(context)",
+            "DEVICE_ERROR + Strings.exoNoDecoder(context)",
+            "DEVICE_ERROR + Strings.exoUnsupportedFormat(context)",
+            "DEVICE_ERROR + Strings.exoUnavailable(context)",
+        ]:
+            self.assertIn(needle, exo)
+        self.assertIn("DEVICE_ERROR + Strings.exoUnavailable(it)", activity)
+
+    def test_android_audio_label_checks_english_and_translated_channel_words_ignoring_case(self):
+        exo = (HERE / "src" / "ExoHost.kt").read_text(encoding="utf-8")
+        start = exo.index("if (kind == 1) {")
+        block = exo[start:exo.index("lines += listOf(", start)]
+        for needle in ['"Mono"', '"Stereo"', "label.contains(ch, ignoreCase = true)", "label.contains(it, ignoreCase = true)"]:
+            self.assertIn(needle, block)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@ internal object AppLanguage {
     private const val PREFS = "language"
     private const val KEY = "tag"
     private val SUPPORTED = setOf("en", "es", "fr", "de", "pt-BR")
-    private val systemLocale: Locale = Locale.getDefault()
 
     /** Canonical tag for a stored or incoming value; "auto" is the system language, unknown values are ignored. */
     private fun canonical(raw: String): String? {
@@ -40,7 +39,7 @@ internal object AppLanguage {
 
     /** The locale used for Android's own text, track selection and notifications. */
     fun locale(context: Context): Locale {
-        val tag = saved(context) ?: return systemLocale
+        val tag = saved(context) ?: return Locale.getDefault()
         return Locale.forLanguageTag(tag)
     }
 

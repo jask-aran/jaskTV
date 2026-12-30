@@ -52,16 +52,16 @@
     <string name="android_lang_swedish" formatted="false">Schwedisch</string>
     <string name="android_lang_unknown" formatted="false">Unbekannt</string>
     <string name="android_notice_closed" formatted="false">zedTV wurde geschlossen. Tippen zum Eingeben in der App</string>
-    <string name="android_notice_could_not_reach" formatted="false">{{tv}} war nicht erreichbar</string>
+    <string name="android_notice_could_not_reach" formatted="false">Man konnte {{tv}} nicht erreichen</string>
     <plurals name="android_notice_new_episodes">
         <item quantity="one">{{count}} neue Folge</item>
         <item quantity="other">{{count}} neue Folgen</item>
     </plurals>
-    <string name="android_notice_no_longer_waits" formatted="false">{{tv}} wartet nicht mehr auf Text</string>
+    <string name="android_notice_no_longer_waits" formatted="false">Kein Text erreicht {{tv}} mehr</string>
     <string name="android_notice_sent_to" formatted="false">An {{tv}} gesendet</string>
     <string name="android_notice_started_at" formatted="false">Begann um {{time}}</string>
     <string name="android_notice_text" formatted="false">Text</string>
-    <string name="android_notice_the_tv" formatted="false">dein TV</string>
+    <string name="android_notice_the_tv" formatted="false">den TV</string>
     <string name="android_notice_type" formatted="false">Tippen</string>
     <string name="android_notice_type_for" formatted="false">Für {{tv}} tippen</string>
     <string name="android_notice_your_tv" formatted="false">deinen TV</string>
@@ -72,7 +72,7 @@
     <string name="android_notification_playing_channel" formatted="false">Wiedergabe</string>
     <string name="android_notification_programmes" formatted="false">Sendungen</string>
     <string name="android_notification_recordings" formatted="false">Aufnahmen</string>
-    <string name="android_notification_typing" formatted="false">Für eine TV tippen</string>
+    <string name="android_notification_typing" formatted="false">Für einen TV tippen</string>
     <string name="android_record_recording" formatted="false">Aufnahme</string>
     <string name="android_record_recording_now" formatted="false">Aufnahme läuft</string>
     <string name="android_shortcut_live_tv" formatted="false">Live-TV</string>

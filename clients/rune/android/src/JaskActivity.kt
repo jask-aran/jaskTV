@@ -957,7 +957,7 @@ class JaskActivity : RuneActivity() {
         }
 
         private fun openUnavailable(gen: Int, context: Context?): String {
-            val text = context?.let { Strings.exoUnavailable(it) }.orEmpty()
+            val text = context?.let { DEVICE_ERROR + Strings.exoUnavailable(it) }.orEmpty()
             // errorCode 4001 (decoder-init-failed): Rust shows this unsupported error directly
             // instead of spending its retries on it.
             return "$gen|0|-1|0|1|0|0|0|0|0|0|0|0|0|0|1000|0|0|0|4001|$text||"

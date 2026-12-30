@@ -8509,6 +8509,19 @@ fn stand_in_clip(duration: f64) -> bool { duration > 0.5 && duration <= 120.0 }
 /// What the player says when a live stream stays closed after it has played.
 pub(crate) const BROADCAST_ENDED: &str = "The live broadcast ended.";
 
+/// Language-free prefixes Android's player puts before its translated errors, so Rust can classify them without
+/// reading words that change with the language. Matched by ExoHost.kt; stripped before people see them.
+pub(crate) const NET_ERROR: &str = "NET: ";
+pub(crate) const TIMEOUT_ERROR: &str = "TIMEOUT: ";
+pub(crate) const DEVICE_ERROR: &str = "DEVICE: ";
+
+/// The engine's error without those markers, for showing to people.
+pub(crate) fn plain_why(why: &str) -> String {
+    let mut text = why.to_owned();
+    for marker in [NET_ERROR, TIMEOUT_ERROR, DEVICE_ERROR] { text = text.replace(marker, ""); }
+    text
+}
+
 /// Whether what is being opened has: there is something to see. An engine that failed isn't loading either (ExoPlayer's
 /// says so), and counting that as open kept a live stream that wouldn't play from ever giving way to the next.
 #[cfg(any(engine, test))]
@@ -8523,6 +8536,10 @@ fn core_found(why: &str) -> Option<&'static str> {
 /// Whether a failure is the provider having no stream free just now, which says nothing of what was asked for.
 #[cfg(any(engine, test))]
 fn too_busy(why: &str) -> bool { why.contains("5XX") || why.contains("429") }
+
+/// Whether an engine error was a timed-out open: Android's marker, or an English engine's words.
+#[cfg(any(engine, test))]
+fn timed_out(why: &str) -> bool { why.contains(TIMEOUT_ERROR) || why.contains("timed out") }
 
 /// Why a live stream is given up that had a picture and never played, or had played and stopped.
 #[cfg(any(engine, test))]
@@ -9302,7 +9319,7 @@ impl State {
                     let Some(id) = self.multiview.as_ref().and_then(|m| m.panes.get(i)).map(|p| p.id.clone()) else { continue };
                     let mut book = self.mv_book.remove(&id).unwrap_or_default();
                     if too_busy(&why) {
-                        let limit = if why.contains("timed out") { 5 } else { 10 };
+                        let limit = if timed_out(&why) { 5 } else { 10 };
                         if book.busy_tries < limit {
                             book.busy_tries += 1;
                             if !live { self.save_pane_position(&id, false, true, now); }
@@ -9310,7 +9327,7 @@ impl State {
                             if self.reopen_pane(&id, at, std::time::Duration::from_secs(2), false) { changed = true; obs[i] = None; }
                         } else {
                             book.busy_tries = 0;
-                            book.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 };
+                            book.retry_at = now + if timed_out(&why) { 10.0 } else { 2.0 };
                             let msg = crate::t!("The provider is busy: another stream is using your connection. Retrying automatically…").to_string();
                             self.mark_pane_failed(&id, &why, msg, &mut changed);
                         }
@@ -11164,7 +11181,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // ExoPlayer cannot play this stream at all (unsupported container/manifest/
                 // decoder class): retrying cannot fix it, so fail the item directly through Exo.
                 if v.engine_unsupported() {
-                    report_fault(format!("the player can't play this ({why})"));
+                    report_fault(format!("the player can't play this ({})", plain_why(&why)));
                     p.unplayable = true;
                     p.error = Some(cannot_play(&why));
                     if p.is_live() { p.opened = false; }
@@ -11199,9 +11216,9 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // direct play again shortly, for up to about 20 s, rather than the server's stream.
                 // A timed-out open is a stalled provider connection, not a full one: retry it
                 // briefly, then let the fallback below switch source instead of spinning for minutes.
-                let busy_limit = if why.contains("timed out") { 5 } else { 10 };
+                let busy_limit = if timed_out(&why) { 5 } else { 10 };
                 // A live stream that has sent nothing in all that time has others to go to.
-                let busy = too_busy(&why) && !(live && others && why.contains("timed out"));
+                let busy = too_busy(&why) && !(live && others && timed_out(&why));
                 if busy && p.busy_tries < busy_limit {
                     p.busy_tries += 1;
                     eprintln!("jasktv: the provider is busy ({why}); trying again ({})", p.busy_tries);
@@ -11218,13 +11235,13 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 // FFmpeg plays anything a converted stream could, and the provider's limits are the same either
                 // way: say what went wrong instead of switching paths.
-                report_fault(format!("couldn't play this ({why})"));
+                report_fault(format!("couldn't play this ({})", plain_why(&why)));
                 p.error = Some(if busy { crate::t!("The provider is busy: another stream is using your connection. Retrying automatically…").to_owned() }
                     else { cannot_play(&why) });
                 // Busy is transient (the other stream ends, or core's idle work aborts): keep trying
                 // for as long as the player stays open, and as often: a channel is let go of after about a minute, and starts
                 // as soon as it is. One that only says nothing is asked less.
-                if busy { p.retry_at = now + if why.contains("timed out") { 10.0 } else { 2.0 }; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
+                if busy { p.retry_at = now + if timed_out(&why) { 10.0 } else { 2.0 }; if p.item.tmdb.is_some() { p.fallback_requested = true; } }
                 // It may have played before: it's as good as never opened now, and the next one is tried. Remembered
                 // against it only when it is the stream's own doing.
                 if live { p.opened = false; p.stream_noted |= !its_own_doing(&why); }
@@ -12810,6 +12827,15 @@ mod tests {
     fn a_busy_or_unreachable_provider_is_not_the_streams_fault() {
         for why in ["5XX: 509", "Server returned 5XX Server Error reply", "5XX: open timed out", "HTTP 429", "The stream timed out", "Couldn't reach the stream", "it stopped coming", "Connection refused"] { assert!(!its_own_doing(why), "{why}"); }
         for why in ["The provider refused this stream (403)", "Server returned 403 Forbidden (access denied)", "Playback failed (HTTP 410)", NEVER_PLAYED] { assert!(its_own_doing(why), "{why}"); }
+    }
+
+    /// Android's markers classify translated errors, then stay out of the words shown to people.
+    #[test]
+    fn translated_engine_markers_are_read_and_hidden() {
+        assert!(timed_out("TIMEOUT: Délai d’attente du flux dépassé"));
+        assert!(!timed_out("NET: Impossible de joindre le flux"));
+        assert_eq!(plain_why("Couldn't play this (NET: Impossible de joindre le flux)"), "Couldn't play this (Impossible de joindre le flux)");
+        assert_eq!(plain_why("DEVICE: Aucun décodeur pour ce flux sur cet appareil"), "Aucun décodeur pour ce flux sur cet appareil");
     }
 
     /// How long one row of the phone's Library takes to build while it scrolls, on this computer: run it alone with

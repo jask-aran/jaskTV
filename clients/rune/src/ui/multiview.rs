@@ -130,9 +130,9 @@ pub(crate) fn view(s: &State, p: &Play, w: f32, h: f32) -> El {
         let pane = &m.panes[i];
         let [x, y, rw, rh] = rects.get(i).copied().unwrap_or([0.0, 0.0, w, h]);
         let chosen = i == m.chosen;
-        let failed_now = pane.video.failed();
+        let failed_now = pane.video.failed().map(|why| crate::plain_why(&why));
         let fail = match &pane.state {
-            PaneState::Failed(why) => Some(if why.is_empty() { "This stream won't play.".to_string() } else { why.clone() }),
+            PaneState::Failed(why) => Some(if why.is_empty() { "This stream won't play.".to_string() } else { crate::plain_why(why) }),
             PaneState::Unsupported => Some("This device can't decode this stream.".to_string()),
             _ => failed_now,
         };
