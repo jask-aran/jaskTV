@@ -321,7 +321,7 @@ pub(super) fn begin(s: &State) -> El {
         let have: Vec<&str> = list.iter().filter(|f| (f["kind"] == "shows") == (kind == "shows")).map(|f| str_of(f, "path")).collect();
         row().w_full().min_h(68.0).px(18.0).py(12.0).gap(16.0).items_center().child(icon(face, 24.0).color(c(0xD8D8D8)))
             .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(label(name, 15.0, 600.0, c(INK)).wrap().min_w(0.0))
-                .child(label(if have.is_empty() { crate::t!("No folder chosen").to_string() } else { have.join(", ") }, 12.5, 400.0, white(0.55)).wrap().min_w(0.0)))
+                .child(label(if have.is_empty() { crate::t!("No folder chosen").to_string() } else { have.join(", ") }, 12.5, 400.0, white(0.55)).truncate().min_w(0.0)))
             .child(main_or_plain(have.is_empty(), key, if have.is_empty() { crate::t!("Choose folder") } else { crate::t!("Add another") }, move |s, tx| s.choose_folder(kind, tx)))
     };
     let mut out = col().key("library-begin").w_full().max_w(640.0).pt(28.0).gap(18.0)
@@ -737,4 +737,31 @@ mod i18n_tests {
             assert_eq!(counted(&json!({ "files": 2, "matched": 1 })), testkit::in_language(pref, &partly), "{pref:?}: counts");
         });
     }
+    const LONG_FOLDER: &str = "D:\\Users\\Someone\\Videos\\FilmsAndTelevisionSeriesCollectionFolderName\\MoreSubfolders\\AnotherVeryLongFolderName\\YetAnotherFolderWithAFilmCollection\\AndOneMoreFolderForGoodMeasure";
+
+    fn begin_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        el().w_full().h_full().fill(c(CANVAS)).child(col().w_full().h_full().padding(16.0).child(super::begin(s)))
+    }
+
+    fn begin_fill(s: &mut State) {
+        s.manage.here = Some(json!({
+            "server": "DESKTOP", "folders_here": true, "app": true, "tmdb": true,
+            "files": 1, "matched": 1, "scanned": 1, "scanning": false, "skips_tools": false,
+            "folders": [{ "path": LONG_FOLDER, "kind": "movies", "files": 1, "size": 8.0e9 }],
+        }));
+    }
+
+    /// A long folder path ends in an ellipsis before the Add another button on every layout, never under it.
+    #[test]
+    fn a_long_folder_path_ends_before_the_add_another_button() {
+        let size = if crate::ui::on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 892.0) } else { (1440.0, 900.0) };
+        let rt = testkit::view_of(size, begin_fill, begin_view);
+        let (button, _) = rt.presented("begin-films").expect("the Add another button");
+        let found = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(LONG_FOLDER)).expect("the folder path");
+        assert!(found.truncate && !found.wrap, "the path truncates rather than wrapping under the button: wrap={} truncate={}", found.wrap, found.truncate);
+        assert!(found.rect[0] >= 0.0 && found.rect[0] + found.rect[2] <= size.0 + 0.5, "the path stays inside the window: {:?}", found.rect);
+        assert!(found.rect[0] + found.rect[2] <= button[0] + 0.5, "the path ends before the button: path {:?} button {:?}", found.rect, button);
+        assert!(button[0] >= 0.0 && button[0] + button[2] <= size.0 + 0.5, "the button stays inside the window: {button:?}");
+    }
+
 }

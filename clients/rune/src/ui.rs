@@ -9147,6 +9147,8 @@ struct DesktopDensePlan {
     pip: bool,
     /// Watch alongside fits directly on the toolbar (only a computer's toolbar draws it).
     alongside: bool,
+    /// Watch together sits in the bottom row beside Devices when it fits; otherwise More carries it.
+    room: bool,
     more: bool,
     more_label: bool,
 }
@@ -9180,6 +9182,7 @@ fn desktop_dense_plan_width(
     if plan.fullscreen { width += btn; children += 1.0; }
     if plan.pip { width += btn; children += 1.0; }
     if plan.alongside { width += btn; children += 1.0; }
+    if plan.room { width += btn; children += 1.0; }
     if plan.more { width += if plan.more_label { DESKTOP_DENSE_OVERFLOW_MORE_W } else { btn }; children += 1.0; }
     width + gap * (children - 1.0).max(0.0)
 }
@@ -9249,6 +9252,7 @@ fn desktop_dense_plan(
         fullscreen,
         pip,
         alongside: direct_alongside,
+        room: true,
         more: more_for_alongside,
         more_label: more_for_alongside && bar_w >= 480.0,
     };
@@ -9290,6 +9294,7 @@ fn desktop_dense_plan(
     enable!(episodes = (has_tmdb || live) && is_show && row_secondary);
     enable!(sleep = row_secondary);
     enable!(pip = pip);
+    enable!(room = true);
     enable!(mute = !tv || quiet);
     enable!(alongside = direct_alongside);
     picked
@@ -9361,13 +9366,14 @@ mod desktop_player_tests {
     }
 
     #[test]
-    fn a_phone_on_its_side_shows_every_control_without_more() {
+    fn a_phone_on_its_side_fits_its_row_and_puts_watch_together_behind_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
-        // sleep timer running is the widest row there is.
+        // sleep timer running is the widest row there is; Watch together waits behind More rather than crowding it.
         let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false, false);
-        assert!(!p.more, "{p:?}");
+        assert!(p.more && !p.room, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
-        assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
+        assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.devices && p.next);
+        assert!(desktop_dense_plan_width(&p, 44.0, 8.0, 110.5, true) <= 732.0);
         // Upright, the rest waits behind More and the row still fits.
         let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false, false);
         assert!(up.more && !up.mute);
@@ -10445,6 +10451,14 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
                 .on_press(|s: &mut State| { crate::devices::show(s, None); s.devices.over_button = true; }),
         );
     }
+    if dense_plan.room {
+        rooms::note_room_button();
+        let room = player_circle(&icons::DEVICES, "Watch together", btn).label("Watch together")
+            .key("player-room").tv()
+            .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx));
+        let room = if rooms::chrome(s).in_room { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
+        buttons = buttons.child(room);
+    }
     #[cfg(engine)]
     // Audio track switching seeks to the current position, which a live stream cannot do: it has its subtitles there.
     if p.video.is_some() && direct_tracks {
@@ -11040,6 +11054,17 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                     crate::devices::show(s, None);
                 }),
         );
+    }
+    {
+        rooms::note_room_button();
+        let lit = rooms::chrome(s).in_room;
+        let mut room = row_btn("more-room", &icons::DEVICES, "Watch together", None, "Watch together")
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
+                rooms::open_room(s, tx);
+            });
+        if lit { room = room.fill(white(0.14)); }
+        body = body.child(room);
     }
     body = body.child(
         row_btn(

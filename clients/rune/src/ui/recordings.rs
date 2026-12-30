@@ -259,14 +259,17 @@ fn done_row(s: &State, d: &DoneRow, i: usize, width: f32) -> El {
 /// The Library's Recordings area: a heading, the three tabs with counts, and their rows or an honest empty state.
 pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
     if !rec::enabled() { return None; }
-    let width = widest(w);
+    // One column owns the whole area's width: the tabs and the rows end at the same right edge, and the column's
+    // padding is outside the rows so a row is as wide as the space the tabs have.
     let inset = page_start() + content_inset();
+    let total = (inset + widest(w)).min(w);
+    let width = (total - inset).max(0.0);
     let tabs = row().gap(8.0).items_center().children(Tab::ALL.into_iter().map(|t| tab_chip(t, s.rec.tab_count(t), t == s.rec.tab)));
-    let mut out = col().key("library-recordings").w_full().gap(8.0)
-        .child(row().w_full().pl(inset).pr(right_pad()).gap(10.0).items_center().flex_wrap()
+    let mut out = col().key("library-recordings").w(total).pl(inset).gap(8.0)
+        .child(row().w_full().gap(10.0).items_center().flex_wrap()
             .child(section_title("Recordings")).child(el().grow(1.0).shrink()).child(tabs));
     if let Some(note) = &s.rec.note {
-        out = out.child(el().pl(inset).pr(right_pad()).child(label(note.clone(), 12.5, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.7) }).wrap()));
+        out = out.child(el().w_full().child(label(note.clone(), 12.5, 500.0, if s.rec.failed { c(0xFF9A8A) } else { white(0.7) }).wrap()));
     }
     let body = match s.rec.tab {
         Tab::Upcoming => s.rec.upcoming.iter().enumerate().take(60).map(|(i, j)| upcoming_row(s, j, i, width)).collect::<Vec<_>>(),
@@ -279,7 +282,7 @@ pub(super) fn library_section(s: &State, w: f32) -> Option<El> {
     } else {
         col().w_full().gap(6.0).children(body)
     };
-    out = out.child(el().w(width).pl(inset).child(list));
+    out = out.child(list);
     Some(out)
 }
 
@@ -314,17 +317,21 @@ pub(super) fn clash_card(s: &State, w: f32, h: f32) -> Option<El> {
         let mut record = main_button("clash-record", "Let it record", move |s, _| s.record_act(&j, "record", None));
         if on_tv() { record = record.autofocus(); }
         buttons = buttons.child(keep).child(record);
-        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().key("clash-title"))
+        card = card.child(label(format!("Recording {} · {}", title, if watchers.is_empty() { "a stream is needed" } else { watchers.as_str() }), if on_tv() { tv_metrics::BODY } else { 15.0 }, 600.0, c(INK)).wrap().max_lines(2).key("clash-title"))
             .child(label(format!("{when} · {where_}"), if on_tv() { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.75)).wrap().key("clash-when"))
             .child(buttons.key("clash-buttons"));
     }
     let card = glass_menu(row().key("rec-clash").w((w - 32.0).min(560.0)).padding(if on_tv() { 14.0 } else { 16.0 }).radius(if on_tv() { 16.0 } else { 20.0 }).child(card), 32.0, if on_tv() { 0.92 } else { 0.78 });
-    // A banner at the top on a computer or phone; a bottom card on a TV, clear of the system bars.
-    Some(if on_tv() {
-        col().w_full().pin(Some(0.0), None, Some(0.0), Some(16.0 + foot())).items_center().child(card).directional_focus()
-    } else {
-        col().w_full().pin(Some(0.0), Some(14.0), Some(0.0), None).items_center().child(card).directional_focus()
-    })
+    // Under the player's title bar, clear of the back button, title, clock and the seek and control row; on a page
+    // with no player it is the page's top banner. The small player has no bar, so it stays at its top.
+    let top = match (s.play.is_some() && !s.small, on_tv(), phone_layout()) {
+        (true, true, _) => tv_metrics::PLAYER_TOP_H + 8.0,
+        (true, false, true) => 112.0 + 8.0,
+        // Windowed, the desktop player keeps a band for its window strip above the title row (see `player`).
+        (true, false, false) => 180.0 + if !s.fullscreen && desktop_layout() { 34.0 } else { 0.0 } + 8.0,
+        _ => 14.0,
+    };
+    Some(col().w_full().pin(Some(0.0), Some(top), Some(0.0), None).items_center().child(card).directional_focus())
 }
 
 // ---- Settings > Recordings ----------------------------------------------------------------------------------------
@@ -443,8 +450,7 @@ mod tests {
         if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1440.0, 900.0) }
     }
 
-    fn runtime(which: &str, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
-        let size = size();
+    fn runtime_at(size: (f32, f32), which: &str, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
         let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.prefs.size = 100;
@@ -455,6 +461,17 @@ mod tests {
         let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
         rt
+    }
+
+    fn runtime(which: &str, fill: impl FnOnce(&mut State)) -> rune::Runtime<State> { runtime_at(size(), which, fill) }
+
+    /// The three layout test sizes: computer, phone, TV.
+    fn layout_size() -> (f32, f32) { if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 892.0) } else { (1440.0, 900.0) } }
+
+    fn inside(r: [f32; 4], w: f32, h: f32) -> bool { r[0] >= -0.5 && r[1] >= -0.5 && r[0] + r[2] <= w + 0.5 && r[1] + r[3] <= h + 0.5 }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] - 0.5 && a[0] + a[2] > b[0] + 0.5 && a[1] < b[1] + b[3] - 0.5 && a[1] + a[3] > b[1] + 0.5
     }
 
     fn frames(rt: &mut rune::Runtime<State>, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
@@ -854,6 +871,42 @@ mod tests {
         rt.update(|s, tx| s.select(Dest::Live, tx));
         frames(&mut rt, 6);
         assert!(!rt.state.rec.streams_open, "leaving Settings closes its streams view");
+    }
+
+    /// The clash card sits whole under the player's title bar and clear of the back button, title, clock, seek bar
+    /// and controls on every layout; a long title wraps to two lines at most and ends with an ellipsis.
+    #[test]
+    fn the_clash_card_stays_whole_below_the_title_and_clear_of_the_controls_on_every_layout() {
+        let sz = layout_size();
+        let (w, h) = sz;
+        let mut rt = runtime_at(sz, "clash", |s| {
+            let long = "Blue Planet II: The Longest Episode Title That Keeps Going and Going Across Several Lines Until It Is Cut Short by the Card's Two Line Limit at the End and Still Has More Words After That";
+            if let Some(j) = s.rec.upcoming.iter_mut().find(|j| j.id == "job-clash") { j.title = long.into(); }
+        });
+        let (card, _) = rt.presented("rec-clash").expect("the clash card is drawn");
+        assert!(inside(card, w, h), "the clash card is whole inside the window: {card:?} in {w}x{h}");
+        for k in ["player-back", "player-top", "seek"] {
+            let (r, _) = rt.presented(k).unwrap_or_else(|| panic!("no {k}"));
+            assert!(!overlaps(card, r), "the clash card must not cover {k}: {card:?} vs {r:?}");
+        }
+        let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("clash-title")).expect("the clash title");
+        assert!(title.wrap && title.truncate && title.text_cut, "a long clash title clamps to two lines with an ellipsis: truncate={} cut={}", title.truncate, title.text_cut);
+        let lh = title.text_style.as_ref().map_or(20.0, |t| t.line_height);
+        assert!(title.rect[3] <= 2.0 * lh + 2.5, "the title takes at most two lines: {:?} line {:?}", title.rect, lh);
+        assert!(inside(title.rect, w, h) && title.rect[0] >= card[0] - 0.5 && title.rect[0] + title.rect[2] <= card[0] + card[2] + 0.5,
+            "the title stays inside the card: {:?} in {card:?}", title.rect);
+    }
+
+    /// On a computer the tabs and the recording rows end at the same right edge, not the tabs at the page's edge.
+    #[test]
+    fn the_recordings_tabs_and_rows_share_their_right_edge_on_every_layout() {
+        let sz = layout_size();
+        let (w, h) = sz;
+        let rt = runtime_at(sz, "", |_| {});
+        let (tabs, _) = rt.presented("rec-tab-done").expect("the Done tab");
+        let (row, _) = rt.presented("rec-upcoming-0-box").expect("the first recording row");
+        assert!(inside(tabs, w, h) && inside(row, w, h), "tabs {tabs:?} and row {row:?} inside {w}x{h}");
+        assert!((tabs[0] + tabs[2] - (row[0] + row[2])).abs() <= 1.0, "the choice and the rows share a right edge: tabs end {} rows end {}", tabs[0] + tabs[2], row[0] + row[2]);
     }
 
 }

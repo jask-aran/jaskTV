@@ -25,7 +25,15 @@ pub(crate) fn title_button(s: &State) -> El {
     super::title_growth_slot(s, "watch-together", est.min(if on_tv() { 230.0 } else { 260.0 }), base)
 }
 
-fn open_room(s: &mut State, tx: &mut Tx) {
+const JOIN_GLYPH: &'static rune::Icon = &icons::ENTER;
+const SHARE_GLYPH: &'static rune::Icon = &icons::SHARE;
+const SEND_GLYPH: &'static rune::Icon = &icons::SEND;
+const COPY_GLYPH: &'static rune::Icon = &icons::COPY;
+
+/// Copy code has a tick only once it was copied.
+fn copy_glyph(copied: bool) -> &'static rune::Icon { if copied { &icons::CHECK } else { COPY_GLYPH } }
+
+pub(crate) fn open_room(s: &mut State, tx: &mut Tx) {
     rooms::open(s);
     if on_tv() || tx.focus_visible() { tx.focus_when_shown("room-close", true); }
 }
@@ -128,7 +136,7 @@ fn off_body(s: &State, tv: bool) -> Vec<El> {
     ];
     out.push(pill("room-start", "Start a room", &icons::PLUS, true, |s, tx| rooms::start_room(s, tx)));
     out.push(el().w_full().h(1.0).fill(white(0.10)));
-    out.push(pill("room-join-open", "Join with a code", &icons::REMOTE, false, |s: &mut State, tx: &mut Tx| rooms::show_join(s, tx)));
+    out.push(pill("room-join-open", "Join with a code", JOIN_GLYPH, false, |s: &mut State, tx: &mut Tx| rooms::show_join(s, tx)));
     let _ = s;
     out
 }
@@ -154,7 +162,7 @@ fn join_body(s: &State, tv: bool) -> Vec<El> {
     out.push(glass_live_art(row().w_full().h(if tv { 44.0 } else { 48.0 }).px(14.0).radius(12.0).items_center(), 24.0)
         .child(field));
     out.push(row().w_full().gap(10.0).items_center().flex_wrap()
-        .child(pill("room-join", "Join", &icons::REMOTE, true, |s, tx| rooms::join_room(s, tx)))
+        .child(pill("room-join", "Join", JOIN_GLYPH, true, |s, tx| rooms::join_room(s, tx)))
         .child(pill("room-join-back", "Back", &icons::BACK, false, |s, tx| {
             rooms::show_join_off(s, tx);
         })));
@@ -168,9 +176,9 @@ fn code_row(s: &State, snap: &Snapshot, tv: bool) -> El {
         .child(col().gap(2.0).child(label("Room code", if tv { tv_metrics::CAPTION } else { 11.5 }, 500.0, white(0.55)))
             .child(label(code, size, 800.0, Color::WHITE).key("room-code").tv().tv_inner_ring().label("Room code")))
         .child(el().grow(1.0))
-        .child(pill("room-copy", if rooms::copied(s) { "Copied" } else { "Copy code" }, &icons::CHECK, false,
+        .child(pill("room-copy", if rooms::copied(s) { "Copied" } else { "Copy code" }, copy_glyph(rooms::copied(s)), false,
             |s, tx| copy_code(s, tx, false)))
-        .child(pill("room-share-code", "Share invite", &icons::REMOTE, false,
+        .child(pill("room-share-code", "Share invite", SHARE_GLYPH, false,
             |s, tx| copy_code(s, tx, true)))
 }
 
@@ -180,6 +188,13 @@ fn copy_code(s: &mut State, tx: &mut Tx, invite: bool) {
     tx.copy(text);
     // The word Copied stays two seconds; rooms::poll clears it as the page's clock moves.
     rooms::mark_copied(s);
+}
+
+/// Whether the room says this device has no copy of its title (`none` is the reported lack of a copy).
+fn own_has_none() -> bool {
+    rooms::with_snapshot(|snap| {
+        snap.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == snap.you)).is_some_and(|m| m.has.as_str() == "none")
+    })
 }
 
 fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
@@ -207,7 +222,8 @@ fn in_room_body(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
     // This device's copy against the room's: own, another version nudged in time, missing, or the host's stream.
     match rooms::situation(s) {
         Own::OtherVersion(words) => out.push(notice_row("room-version", &words, c(0xF5C518), tv)),
-        Own::Missing => out.push(notice_row("room-version", "Not in your sources. Stay in the room?", c(0xF5C518), tv)),
+        // Only a room that says this device has no copy may call it missing; another open title is not a missing source.
+        Own::Missing if own_has_none() => out.push(notice_row("room-version", "Not in your sources. Stay in the room?", c(0xF5C518), tv)),
         Own::HostStream => out.push(notice_row("room-version", "Watching the host's stream.", white(0.82), tv)),
         _ => {}
     }
@@ -343,7 +359,7 @@ fn chat_section(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
         out.push(row().w_full().gap(8.0).items_center()
             .child(glass_live_art(row().h(if phone_layout() { TOUCH } else { 42.0 }).px(12.0).radius(12.0).items_center().grow(1.0).shrink().min_w(0.0), 24.0)
                 .child(field))
-            .child(pill("room-chat-send", "Send", &icons::FORWARD, true, |s, _| rooms::send_chat_field(s))));
+            .child(pill("room-chat-send", "Send", SEND_GLYPH, true, |s, _| rooms::send_chat_field(s))));
     }
     out
 }
@@ -410,8 +426,15 @@ pub(crate) fn take_room_buttons() -> usize { ROOM_BUTTONS.with(|c| c.replace(0))
 #[cfg(test)]
 pub(crate) fn take_room_layers() -> usize { ROOM_LAYERS.with(|c| c.replace(0)) }
 
-/// The player's room layer: the Room button in its top bar, the chat and reactions beside (TV, computer) or over
-/// (phone) the picture, and the pause/seek toast and version nudge. None when none of those is there to draw.
+/// Notes that the player's Watch together button was built, for the hidden-controls test.
+pub(crate) fn note_room_button() {
+    #[cfg(test)]
+    ROOM_BUTTONS.with(|c| c.set(c.get() + 1));
+}
+
+/// The room's overlays on the player: the chat and reactions beside (TV, computer) or over (phone) the picture, and
+/// the pause/seek toast and version nudge. None when none of those is there to draw; the room button itself lives
+/// among the player's own controls.
 pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
@@ -425,19 +448,6 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
     let top = (safe[0] + 12.0).max(16.0);
     let right = (safe[1] + 14.0).max(16.0);
-    if shown {
-        #[cfg(test)]
-        ROOM_BUTTONS.with(|c| c.set(c.get() + 1));
-        let words = if in_room && !chrome.code.is_empty() { format!("Room · {}", chrome.code) } else { "Watch together".into() };
-        let button = row().key("player-room").pin(None, Some(top), Some(right), None).h(if tv { 38.0 } else { 40.0 }).px(if tv { 11.0 } else { 13.0 })
-            .gap(7.0).radius(20.0).items_center().fill(white(0.18)).hover_fill(white(0.30)).border(1.0, white(0.20))
-            .cursor(Cursor::Pointer).focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.34))
-            .help("Watch together").label("Watch together")
-            .on_press(move |s: &mut State, tx: &mut Tx| open_room(s, tx))
-            .child(icon(&icons::DEVICES, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
-            .child(label(words, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate());
-        root = root.child(button);
-    }
     if let Some(text) = chrome.toast {
         root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
             .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
@@ -452,7 +462,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
                     .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
                     .child(label(nudge, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
             }
-            Own::Missing => {
+            Own::Missing if own_has_none() => {
                 root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
                     .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
                     .child(label("Not in your sources. Stay in the room?", if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
@@ -489,7 +499,7 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
             root = root.child(bubble);
         }
     }
-    let _ = live;
+    let _ = (playing, live);
     Some(root)
 }
 
@@ -712,11 +722,17 @@ mod tests {
         let snap = room_snapshot("guest", "joined", false, false, false);
         rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, snap); });
         settle(&mut rt);
-        // A guest with no player open is still looking; only a player on another title says the copy is missing.
+        // A guest with no player open is still looking; a player on another title is not a missing source when the room
+        // already says this device has the copy.
         assert!(!says(&rt, "Not in your sources. Stay in the room?"));
         rt.update(|s, _| { s.play(crate::Playing { title: "Other Film".into(), media_key: "movie|none|2".into(), ..Default::default() }, vec![]); });
         settle(&mut rt);
-        assert!(says(&rt, "Not in your sources. Stay in the room?"), "a checked player on another title says missing");
+        assert!(!says(&rt, "Not in your sources. Stay in the room?"), "the room says this device has another version");
+        let mut none = room_snapshot("guest", "joined", false, false, false);
+        if let Some(v) = none.view.as_mut() { if let Some(m) = v.members.iter_mut().find(|m| m.id == "g") { m.has = "none".into(); } }
+        rt.update(|s, _| { rooms::reset(); rooms::open(s); rooms::adopt(s, none); });
+        settle(&mut rt);
+        assert!(says(&rt, "Not in your sources. Stay in the room?"), "only the room's report of no copy says it is missing");
         assert_eq!(rooms::version_nudge(7_200_000, 7_680_000).unwrap().contains("8 min"), true);
     }
 
@@ -867,7 +883,7 @@ mod tests {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
             rooms::adopt(s, snap);
         });
-        assert!(has(&rt, "player-room"));
+        assert!(has(&rt, "player-room-layer") && !has(&rt, "player-room"), "no floating Watch together pill in the room layer");
         let keys = if on_tv() || !phone_layout() { ["room-side", "room-react-heart"] } else { ["room-over", "room-react-heart"] };
         for k in keys { assert!(has(&rt, k), "{k} is beside the picture"); }
         assert!(says(&rt, "Ready?"));
@@ -881,9 +897,8 @@ mod tests {
         settle(&mut rt);
         assert!(has(&rt, "room-toast") && says(&rt, "Sam paused"));
     }
-    fn full_runtime(fill: impl FnOnce(&mut State), poll: bool) -> Rt {
+    fn full_runtime_at(sz: (f32, f32), fill: impl FnOnce(&mut State), poll: bool) -> Rt {
         rooms::reset();
-        let sz = size();
         let app = App::new(AppSpec::without_init("t", sz, crate::ui::view));
         let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
         s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
@@ -894,6 +909,29 @@ mod tests {
         if poll { rt.poll = Some(crate::poll); }
         for _ in 0..10 { rt.frame(1.0 / 60.0); }
         rt
+    }
+
+    fn full_runtime(fill: impl FnOnce(&mut State), poll: bool) -> Rt { full_runtime_at(size(), fill, poll) }
+
+    /// The three layout test sizes: computer, phone, TV.
+    fn layout_size() -> (f32, f32) { if on_tv() { (960.0, 540.0) } else if forced_phone() || phone_layout() { (412.0, 892.0) } else { (1440.0, 900.0) } }
+
+    fn inside(r: [f32; 4], w: f32, h: f32) -> bool { r[0] >= -0.5 && r[1] >= -0.5 && r[0] + r[2] <= w + 0.5 && r[1] + r[3] <= h + 0.5 }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] - 0.5 && a[0] + a[2] > b[0] + 0.5 && a[1] < b[1] + b[3] - 0.5 && a[1] + a[3] > b[1] + 0.5
+    }
+
+    /// The player's Watch together button, opening More on a layout whose row is full, with its element.
+    fn room_button(rt: &mut Rt) -> (String, rune::ElementInfo) {
+        if !has(rt, "player-room") {
+            assert!(has(rt, "player-more"), "a full row carries More for Watch together");
+            press_key(rt, "player-more");
+            assert!(has(rt, "more-room"), "More carries Watch together");
+        }
+        let key = if has(rt, "player-room") { "player-room" } else { "more-room" };
+        let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("the Watch together button");
+        (key.to_string(), e)
     }
 
     fn title_with_copy(title: &str, tmdb: i64) -> crate::Open {
@@ -941,14 +979,15 @@ mod tests {
             let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
         }, false);
         assert!(has(&rt, "player"), "the player is drawn");
-        assert!(has(&rt, "player-room-layer") && has(&rt, "player-room"), "the room button is in the player");
+        assert!(has(&rt, "player-room-layer") && (has(&rt, "player-room") || has(&rt, "player-more")), "the room button is among the player's controls");
         assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the open panel is drawn over the player");
         assert!(has(&rt, "player"), "the picture stays under the panel");
         // Closed, the player's room button opens the sheet too.
         rt.update(|s, _| rooms::close(s));
         settle(&mut rt);
         assert!(!has(&rt, "room-panel"));
-        press_key(&mut rt, "player-room");
+        let (key, _) = room_button(&mut rt);
+        press_key(&mut rt, &key);
         assert!(has(&rt, "room-panel") && has(&rt, "player"), "the button opens the panel over the picture");
     }
 
@@ -997,29 +1036,37 @@ mod tests {
         assert_eq!(rooms::snapshot_clones(), 0, "the player copied the room snapshot on each frame");
     }
 
-    /// Hidden controls build no Watch together button; showing them builds it again.
+    /// Hidden controls build no Watch together button; showing them builds it again, directly or in More.
     #[test]
     fn a_hidden_players_controls_build_no_room_button() {
-        let mut rt = runtime(|s| {
+        let mut rt = full_runtime_at(layout_size(), |s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
-        });
+        }, false);
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
         settle(&mut rt);
         let _ = take_room_buttons();
         for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert_eq!(take_room_buttons(), 0, "the hidden player built its Watch together button every frame");
+        assert!(!has(&rt, "player-room") && !has(&rt, "more-room") && !has(&rt, "player-more"), "the hidden player built no room control");
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
         for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
-        assert!(take_room_buttons() > 0, "a shown player still builds its Watch together button");
-        assert!(has(&rt, "player-room"));
+        if has(&rt, "player-room") {
+            assert!(take_room_buttons() > 0, "a shown player builds its Watch together button");
+            assert!(has(&rt, "player-room"));
+        } else {
+            assert!(has(&rt, "player-more"), "a full row carries Watch together behind More");
+            let _ = take_room_buttons();
+            press_key(&mut rt, "player-more");
+            assert!(has(&rt, "more-room") && take_room_buttons() > 0, "the shown player's More builds Watch together");
+        }
     }
 
     /// With no room and the controls hidden, the player builds no empty room layer; showing the controls brings it back.
     #[test]
     fn a_hidden_player_with_no_room_builds_no_empty_room_layer() {
-        let mut rt = runtime(|s| {
+        let mut rt = full_runtime_at(layout_size(), |s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
-        });
+        }, false);
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
         settle(&mut rt);
         let _ = take_room_layers();
@@ -1029,7 +1076,13 @@ mod tests {
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
         for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert!(take_room_layers() > 0, "a shown player still builds its room layer");
-        assert!(has(&rt, "player-room-layer") && has(&rt, "player-room"));
+        assert!(has(&rt, "player-room-layer"));
+        if has(&rt, "player-room") { assert!(has(&rt, "player-room")); }
+        else {
+            assert!(has(&rt, "player-more"), "a full row carries Watch together behind More");
+            press_key(&mut rt, "player-more");
+            assert!(has(&rt, "more-room"));
+        }
     }
 
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
@@ -1044,7 +1097,7 @@ mod tests {
             rooms::adopt(s, snap);
         });
         assert!(has(&rt, "room-reaction-bubble"));
-        assert!(has(&rt, "player-room"));
+        assert!(!has(&rt, "player-room"), "no floating Watch together pill in the room layer");
         if on_tv() || !phone_layout() {
             let w = size().0;
             let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("room-reaction-bubble")).expect("reaction bubble");
@@ -1052,9 +1105,60 @@ mod tests {
         }
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
         settle(&mut rt);
-        assert!(!has(&rt, "player-room"), "the button hides with the player's controls");
+        assert!(!has(&rt, "player-room"), "no room button while the controls are hidden");
         let quiet = runtime(|_| {});
         assert!(!has(&quiet, "player-room"), "no player means no Watch together button over anything");
+    }
+
+    /// Watch together is one of the player's own buttons on every layout: with the controls, beside devices, lit
+    /// while a room is open, and behind More when the row is full. It is never a floating pill over the title bar.
+    #[test]
+    fn the_watch_together_button_sits_in_the_players_controls_on_every_layout() {
+        let sz = layout_size();
+        let (w, h) = sz;
+        let mut closed = full_runtime_at(sz, |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+        }, false);
+        let (key, dark) = room_button(&mut closed);
+        assert_eq!(dark.help.as_deref(), Some("Watch together"));
+        assert!(inside(dark.rect, w, h), "the button stays inside the window: {:?}", dark.rect);
+        assert!(dark.path.contains("player-bottom") || dark.path.contains("player-more-sheet"), "in the player's controls: {}", dark.path);
+        assert!(!dark.path.contains("player-room-layer"), "not in the floating room layer: {}", dark.path);
+        if dark.path.contains("player-bottom") {
+            for other in ["player-back", "player-top", "seek"] {
+                if let Some((r, _)) = closed.presented(other) {
+                    assert!(!overlaps(dark.rect, r), "the button must not cover {other}: {:?} vs {r:?}", dark.rect);
+                }
+            }
+        }
+        press_key(&mut closed, &key);
+        assert!(has(&closed, "room-panel"), "the button opens the room sheet");
+        let mut lit = full_runtime_at(sz, |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            rooms::reset();
+            rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+        }, false);
+        let (key, bright) = room_button(&mut lit);
+        assert_eq!(bright.help.as_deref(), Some("Watch together"));
+        assert!(inside(bright.rect, w, h) && (bright.path.contains("player-bottom") || bright.path.contains("player-more-sheet")));
+        assert!(bright.fill.a > dark.fill.a, "lit while a room is open: {:?} vs {:?}", bright.fill, dark.fill);
+        press_key(&mut lit, &key);
+        assert!(has(&lit, "room-panel"), "the lit button opens the room sheet");
+    }
+
+    /// The room sheet's actions have their own glyphs, and Copy code only shows a tick while the copied word does.
+    #[test]
+    fn the_room_sheets_actions_have_fitting_glyphs_and_a_tick_only_after_copying() {
+        assert!(std::ptr::eq(JOIN_GLYPH, &icons::ENTER));
+        assert!(std::ptr::eq(SHARE_GLYPH, &icons::SHARE));
+        assert!(std::ptr::eq(SEND_GLYPH, &icons::SEND));
+        assert!(std::ptr::eq(COPY_GLYPH, &icons::COPY));
+        assert!(std::ptr::eq(copy_glyph(false), &icons::COPY) && std::ptr::eq(copy_glyph(true), &icons::CHECK));
+        let mut rt = runtime(|s| shown(s, room_snapshot("host", "joined", false, false, false)));
+        assert!(!says(&rt, "Copied"));
+        press_key(&mut rt, "room-copy");
+        assert!(rt.take_copy_request().is_some_and(|c| c.content().text().contains("ABCD2345")));
+        assert!(says(&rt, "Copied") && std::ptr::eq(copy_glyph(rooms::copied(&rt.state)), &icons::CHECK));
     }
 
 }
