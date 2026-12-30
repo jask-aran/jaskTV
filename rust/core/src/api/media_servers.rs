@@ -396,7 +396,9 @@ impl Servers {
             for (index, adapter) in adapters.iter().enumerate() {
                 let kind = adapter.kind();
                 let setting = kind.setting();
-                for (key, v) in &s.settings {
+                for (key, v) in s.settings.range(setting.to_string()..).take_while(|(key, _)| key.starts_with(setting)) {
+                    #[cfg(test)]
+                    SETTINGS_SCANNED.with(|c| c.set(c.get() + 1));
                     if key != setting && !key.strip_prefix(setting).is_some_and(|rest| rest.starts_with(':')) {
                         continue;
                     }
@@ -1524,6 +1526,24 @@ mod tests {
         let scanned = SETTINGS_SCANNED.with(|c| c.get());
         assert!(scanned > 0, "looking up connections did not walk the settings");
         assert!(scanned <= 6, "looking up connections visited {scanned} settings instead of stopping at the next key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolving_an_id_scans_only_media_server_setting_keys() {
+        let (servers, link, dir) = all_servers("resolve-range");
+        let mut rows: Vec<(String, Value)> = Vec::new();
+        for i in 0..300u32 {
+            rows.push((format!("a-other-{i:04}"), json!({ "kept": true })));
+            rows.push((format!("z-other-{i:04}"), json!({ "kept": true })));
+        }
+        link.put_many("st", rows, |_| {}).unwrap();
+        let id = format!("{}item123", Kind::Jellyfin.prefix());
+        SETTINGS_SCANNED.with(|c| c.set(0));
+        let (kind, _, got, item) = servers.resolve(&link, &id).expect("resolves");
+        assert_eq!((kind, got.key.as_str(), item.as_str()), (Kind::Jellyfin, Kind::Jellyfin.setting(), "item123"));
+        let scanned = SETTINGS_SCANNED.with(|c| c.get());
+        assert!(scanned <= 8, "resolving one id scanned {scanned} of 600 unrelated settings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
