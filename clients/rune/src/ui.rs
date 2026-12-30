@@ -3862,7 +3862,8 @@ fn poster_card_in(s: &State, card: &Card, width: f32, key: String, line: Option<
 /// logo, and building and comparing every card on it was over half of that.
 ///
 /// Whatever `media_card` reads for a plain poster or wide card must be in the version here, or the card goes stale:
-/// `a_remembered_card_shows_every_change` checks each of them.
+/// `a_remembered_card_shows_every_change` checks each of them. The art and logo URLs carry core's address, which changes
+/// when another server is chosen.
 fn remembered_card(s: &State, card: &Card, wide: bool, key: &str, args: impl std::hash::Hash, build: impl FnOnce() -> El) -> El {
     // A wide card's branded backdrop and title art load through owners of their own: built each time.
     if wide && (card.logo.is_some() || card.tmdb.is_some_and(|t| matches!(s.card_artwork.get(&(card.show, t)), Some(Some(_))))) { return build(); }
@@ -3874,8 +3875,9 @@ fn remembered_card(s: &State, card: &Card, wide: bool, key: &str, args: impl std
     let marks = (s.any_downloaded(), s.downloaded_title(card.show, card.tmdb), s.downloading_title(card.show, card.tmdb),
         s.watchlisted(card), s.watchlist_pending, s.library.is_none());
     let grown = (card_grow_focused(s, key), card_grow_active(s, key));
-    let pictures = (art.map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, ""), &u)),
-        logo.map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, "logo"), &u)));
+    let pictures = ((art.as_deref(), logo.as_deref()),
+        art.as_deref().map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, ""), u)),
+        logo.as_deref().map(|u| s.images.card_picture_version(&art_owner_base(key, &card.key, "logo"), u)));
     rune::memo(format!("card-{key}"), (card, args, layout, marks, grown, score, pictures), build)
 }
 
@@ -5958,12 +5960,13 @@ fn title_play_widths(card: &Card, width: f32) -> (f32, f32) {
     (source, play)
 }
 
-/// Whether the title's action row will carry Manage files: exact once the page lists its own files, else what the card
-/// already says. A streamed-only TMDB card has neither mark, so no line is kept for a button that won't come.
+/// Whether the title's action row may carry Manage files: exact once the page lists its own files or is complete, else
+/// what the card already says or whether the page or its files are still coming. A finished streamed-only TMDB card has
+/// neither mark, so no line is kept for a button that won't come.
 fn title_files_may_appear(page: Option<&TitlePage>, card: &Card) -> bool {
     match page.filter(|p| !p.own.is_empty()) {
         Some(p) => of_this_library(p),
-        None => card.mine || card.owned,
+        None => card.mine || card.owned || page.is_none_or(|p| p.waits_for("files")),
     }
 }
 
@@ -5995,16 +5998,28 @@ fn title_actions_reserve_h(s: &State, page: Option<&TitlePage>, card: &Card, wid
         widths.push(title_action_slot_w(s, title_action_pill_w(words), 58.0 + words.chars().count() as f32 * 9.0));
     }
     let files = title_files_may_appear(page, card);
-    if desktop_layout() {
-        if files { widths.push(title_action_slot_w(s, side, side)); }
+    let room_pill = desktop_layout().then(|| {
         let (words, _) = rooms::title_words(s);
         let est = (70.0 + words.chars().count() as f32 * 9.0).min(260.0);
-        widths.push(title_action_slot_w(s, title_action_pill_w(&words), est));
-    } else if files {
+        title_action_slot_w(s, title_action_pill_w(&words), est)
+    });
+    let files_pill = (!desktop_layout() && files).then(|| {
         let est = 58.0 + MANAGE_FILES.chars().count() as f32 * 9.0;
-        widths.push(title_action_slot_w(s, title_action_pill_w(MANAGE_FILES), est));
-    }
-    let lines = title_action_lines(&widths, width, TITLE_ACTION_GAP).max(if phone { 2 } else { 1 });
+        title_action_slot_w(s, title_action_pill_w(MANAGE_FILES), est)
+    });
+    // With the files' pill the row can wrap onto one more line than without it, so keep room for the taller layout:
+    // what sits below must not move as the files arrive.
+    let lines_with = |with_files: bool| {
+        let mut w = widths.clone();
+        if desktop_layout() {
+            if with_files && files { w.push(title_action_slot_w(s, side, side)); }
+            if let Some(pill) = room_pill { w.push(pill); }
+        } else if with_files {
+            if let Some(pill) = files_pill { w.push(pill); }
+        }
+        title_action_lines(&w, width, TITLE_ACTION_GAP)
+    };
+    let lines = lines_with(false).max(if files { lines_with(true) } else { 0 }).max(if phone { 2 } else { 1 });
     title_action_line_h(s) * lines as f32 + TITLE_ACTION_GAP * (lines - 1) as f32
 }
 
@@ -12306,7 +12321,7 @@ mod sources_instant_tests {
 
 #[cfg(test)]
 mod title_action_room_tests {
-    use super::{title_action_lines, title_action_pill_w, title_action_text_w, TITLE_ACTION_GAP};
+    use super::*;
 
     #[test]
     fn a_longer_action_label_takes_a_line_its_room_counts() {
@@ -12324,5 +12339,23 @@ mod title_action_room_tests {
         let (a, b) = (title_action_pill_w("Sources"), title_action_pill_w("Sources and episodes"));
         assert_eq!(title_action_lines(&[a, b], a + b + TITLE_ACTION_GAP + 1.0, TITLE_ACTION_GAP), 1);
         assert_eq!(title_action_lines(&[a, a], a * 2.0 + TITLE_ACTION_GAP - 1.0, TITLE_ACTION_GAP), 2);
+    }
+
+    /// A library title's action row keeps room for the files' pill from the press, while the page and its files are
+    /// still coming, so the overview under it does not move when they arrive.
+    #[test]
+    fn a_titles_actions_keep_their_room_while_the_files_are_coming() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), view));
+        let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let card = Card { key: "movie:7".into(), title: "A title".into(), tmdb: Some(7), ..Default::default() };
+        let waiting = TitlePage { card: card.clone(), coming: vec!["files".into()], ..Default::default() };
+        let known = TitlePage { card: card.clone(), own: vec![Episode { media_key: "own:1".into(), ..Default::default() }], ..Default::default() };
+        // Narrow enough that each pill takes a line of its own, so the files' pill always adds one.
+        let high = |page: Option<&TitlePage>| title_actions_reserve_h(&s, page, &card, 10.0);
+        let files = high(Some(&known));
+        assert_eq!(high(None), files, "before the page has come at all");
+        assert_eq!(high(Some(&waiting)), files, "and while its files are still coming");
+        let streamed = TitlePage { card: card.clone(), copies: vec![crate::model::Copy { media_key: "movie|p|1".into(), ..Default::default() }], ..Default::default() };
+        assert!(high(Some(&streamed)) < files, "a finished streamed-only title keeps no room for Manage files");
     }
 }
