@@ -101,8 +101,12 @@ struct Shared {
     wait: Mutex<()>,
     wake: Condvar,
     state: Mutex<View>,
+    /// Wakes keep_synced when a write made it dirty, its deadline came or the file is closed.
+    sync_cv: Condvar,
     done: Mutex<Option<(End, Vec<PathBuf>, u64)>>,
     done_cv: Condvar,
+    #[cfg(test)]
+    sync_wakes: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -116,8 +120,11 @@ impl Shared {
             wait: Mutex::new(()),
             wake: Condvar::new(),
             state: Mutex::new(View { paths: vec![path], bytes: 0, store: None, dirty: false, synced: Instant::now(), closed: false, safe: None }),
+            sync_cv: Condvar::new(),
             done: Mutex::new(None),
             done_cv: Condvar::new(),
+            #[cfg(test)]
+            sync_wakes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -171,6 +178,7 @@ impl Capture {
             return result;
         }
         view.seal();
+        shared.sync_cv.notify_all();
         let mut end = End::Asked;
         if let Some(store) = view.store.as_mut() {
             if let Err(e) = store.sync() {
@@ -196,17 +204,22 @@ fn end_of(e: &io::Error) -> End {
 }
 
 /// Syncs what was written every few seconds although nothing arrives, and ends the recording if the disk says no.
+/// Sleeps until a write needs syncing, its deadline or the end, rather than looking every fifth of a second.
 fn keep_synced(shared: Arc<Shared>) {
+    let mut view = lock(&shared.state);
     loop {
-        std::thread::sleep(Duration::from_millis(200));
-        if lock(&shared.done).is_some() {
-            return;
-        }
-        let mut view = lock(&shared.state);
+        #[cfg(test)]
+        shared.sync_wakes.fetch_add(1, Ordering::Relaxed);
         if view.closed {
             return;
         }
-        if !view.dirty || view.synced.elapsed() < SYNC_EVERY {
+        if !view.dirty {
+            view = shared.sync_cv.wait(view).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let left = SYNC_EVERY.saturating_sub(view.synced.elapsed());
+        if !left.is_zero() {
+            view = shared.sync_cv.wait_timeout(view, left).unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
         let result = match view.store.as_mut() {
@@ -374,8 +387,12 @@ impl Out {
         if media {
             self.media += kept as u64;
         }
+        let was_clean = !v.dirty;
         v.bytes = self.bytes;
         v.dirty = true;
+        if was_clean {
+            shared.sync_cv.notify_all();
+        }
         match failed {
             Some(fail) => Err(fail),
             None => Ok(()),
@@ -390,6 +407,7 @@ impl Out {
             return end;
         }
         view.seal();
+        shared.sync_cv.notify_all();
         let mut end = end;
         if let Some(store) = view.store.as_mut() {
             if let Err(e) = store.sync() {
@@ -3103,6 +3121,27 @@ mod tests {
         until("a sync during the silence", || !syncs.lock().unwrap().is_empty());
         let first = syncs.lock().unwrap()[0].saturating_duration_since(t0);
         assert!(first >= Duration::from_secs(4) && first <= Duration::from_secs(7), "first sync after {first:?}");
+        cap.stop();
+        let _ = cap.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sync_thread_rests_between_syncs_instead_of_waking_every_two_hundred_milliseconds() {
+        let base = server(|_, _, stream| {
+            stream_head(stream, "video/mp2t");
+            let _ = stream.write_all(&packet(35, 0));
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let dir = temp("sync-wakes");
+        let (data, syncs) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let cap = start_with(&format!("{base}/live.ts"), &[], &dir, "quiet", || false, |_| {}, probe_make(&data, &syncs, None));
+        until("the packet", || data.lock().unwrap().len() >= 188);
+        let before = cap.shared.sync_wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(700));
+        let after = cap.shared.sync_wakes.load(Ordering::Relaxed);
+        let woke = after - before;
+        assert!(woke <= 1, "the sync thread woke {woke} times in 700 ms of quiet");
         cap.stop();
         let _ = cap.wait();
         let _ = std::fs::remove_dir_all(&dir);
