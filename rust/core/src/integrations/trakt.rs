@@ -231,6 +231,7 @@ struct Pending {
     interval_ms: i64,
     expires_at: i64,
     next_poll: i64,
+    in_flight: bool,
     api: String,
     auth: String,
     client_id: String,
@@ -239,6 +240,14 @@ struct Pending {
 fn devices() -> &'static Mutex<HashMap<String, Pending>> {
     static DEVICES: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
     DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the in-flight mark of a poll that ended without saving or removing the flow, leaving any newer flow alone.
+fn poll_finished(profile: &str, device_code: &str) {
+    let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = map.get_mut(profile).filter(|p| p.device_code == device_code) {
+        p.in_flight = false;
+    }
 }
 
 /// Trakt's episode id by API address, show and episode, so start, pause and stop look it up once.
@@ -497,6 +506,7 @@ impl Trakt {
             interval_ms,
             expires_at,
             next_poll: now.saturating_add(interval_ms),
+            in_flight: false,
             api: self.api.clone(),
             auth: self.auth.clone(),
             client_id: self.client_id.clone(),
@@ -518,13 +528,14 @@ impl Trakt {
                 }
                 return Err("That Trakt code has expired; start again.".into());
             }
-            if now < p.next_poll {
+            if p.in_flight || now < p.next_poll {
                 return Ok(json!({ "state": "pending", "code": p.user_code }));
             }
-            // Advance before the request: a second poll arriving while the token exchange is in flight must not reach
-            // /oauth/device/token again and see the code as already used.
+            // Reserve the poll until it finishes: even when the exchange and the settings lookup together outlast one
+            // interval, a second poll must not reach /oauth/device/token again and see the code as already used.
             if let Some(q) = map.get_mut(profile).filter(|q| q.device_code == p.device_code) {
                 q.next_poll = now.saturating_add(q.interval_ms);
+                q.in_flight = true;
             }
             p
         };
@@ -535,11 +546,23 @@ impl Trakt {
             client_id: pending.client_id.clone(),
         };
         let body = json!({ "code": pending.device_code.clone(), "client_id": pending.client_id.clone() });
-        let answer = client.auth_call(profile, "POST", "/oauth/device/token", Some(&body))?;
+        let answer = match client.auth_call(profile, "POST", "/oauth/device/token", Some(&body)) {
+            Ok(answer) => answer,
+            Err(e) => {
+                poll_finished(profile, &pending.device_code);
+                return Err(e);
+            }
+        };
         let same_pending = |map: &HashMap<String, Pending>| map.get(profile).is_some_and(|p| p.device_code == pending.device_code);
         match answer.status {
             200 => {
-                let token = token_connection(&answer.body, "", now)?;
+                let token = match token_connection(&answer.body, "", now) {
+                    Ok(token) => token,
+                    Err(e) => {
+                        poll_finished(profile, &pending.device_code);
+                        return Err(e);
+                    }
+                };
                 if !same_pending(&devices().lock().unwrap_or_else(|e| e.into_inner())) {
                     return Err("That Trakt sign-in was cancelled.".into());
                 }
@@ -551,7 +574,10 @@ impl Trakt {
                 if !same_pending(&devices().lock().unwrap_or_else(|e| e.into_inner())) {
                     return Err("That Trakt sign-in was cancelled.".into());
                 }
-                client.write_connection(profile, &conn)?;
+                if let Err(e) = client.write_connection(profile, &conn) {
+                    poll_finished(profile, &pending.device_code);
+                    return Err(e);
+                }
                 let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
                 if same_pending(&map) {
                     map.remove(profile);
@@ -562,6 +588,7 @@ impl Trakt {
                 let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = map.get_mut(profile).filter(|p| p.device_code == pending.device_code) {
                     p.next_poll = now_ms().saturating_add(p.interval_ms);
+                    p.in_flight = false;
                 }
                 Ok(json!({ "state": "pending", "code": pending.user_code }))
             }
@@ -579,7 +606,10 @@ impl Trakt {
                 }
                 Err("Trakt sign-in was refused.".into())
             }
-            _ => Err(client.status_error(answer.status)),
+            _ => {
+                poll_finished(profile, &pending.device_code);
+                Err(client.status_error(answer.status))
+            }
         }
     }
 
@@ -1574,11 +1604,15 @@ mod tests {
         }
         TEST_NOW.with(|c| c.set(Some(t + 2_500)));
         let second = trakt.device_poll("race");
+        // Past the reserved next interval, but the first poll is still waiting on /users/settings: it stays reserved.
+        TEST_NOW.with(|c| c.set(Some(t + 5_000)));
+        let third = trakt.device_poll("race");
         g.1 = true;
         cv.notify_all();
         drop(g);
         let first_result = first.join().unwrap();
-        assert_eq!(second.unwrap()["state"], json!("pending"), "a poll during the token exchange waits for the next interval");
+        assert_eq!(second.unwrap()["state"], json!("pending"), "a poll during the token exchange waits");
+        assert_eq!(third.unwrap()["state"], json!("pending"), "a poll after the interval still waits while the exchange is in flight");
         assert_eq!(first_result.unwrap(), json!({ "state": "connected", "user": "sam" }));
         assert_eq!(tokens.load(Ordering::SeqCst), 1, "the code is exchanged once");
         let conn = stored(&link, "race");
