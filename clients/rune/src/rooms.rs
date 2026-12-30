@@ -420,9 +420,8 @@ pub(crate) fn sent_log() -> Vec<(String, String)> { SENT.with(|q| q.borrow().clo
 
 #[cfg(test)]
 pub(crate) fn clear_sent() {
+    // Requests still out stay answerable: only what was sent is forgotten.
     SENT.with(|q| q.borrow_mut().clear());
-    SNAP_GETS.with(|q| q.borrow_mut().clear());
-    JSON_GETS.with(|q| q.borrow_mut().clear());
 }
 
 /// Answers a JSON GET the app asked for, through the callback it registered. Used by the screen tests too.

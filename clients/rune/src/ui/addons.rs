@@ -217,7 +217,7 @@ mod tests {
         frames(&mut rt, 5);
         // The import panel overlay is mounted once; the Settings page must not draw a second copy of its fields.
         for key in ["import-panel", "import-email", "import-password", "import-preview", "import-cancel"] {
-            let n = rt.elements().iter().filter(|e| e.path.split('/').any(|k| k == key)).count();
+            let n = rt.elements().iter().filter(|e| e.key.as_deref() == Some(key)).count();
             assert_eq!(n, 1, "{key} drawn once");
         }
     }

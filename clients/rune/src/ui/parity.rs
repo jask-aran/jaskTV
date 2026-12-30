@@ -1221,6 +1221,9 @@ fn the_tv_keyboard_names_server_fields_as_their_form_does() {
 fn the_tv_keyboard_names_every_field_as_its_form_does() {
     fn check(field: &'static str, fill: impl FnOnce(&mut State), want: &str, old: &str) {
         let mut rt = runtime(fill);
+        // The open form may sit below the page's fold, where Rune leaves its rows unmounted until scrolled to.
+        rt.update(|_, tx| { tx.instant(); tx.scroll_into_view(field); });
+        frames(&mut rt, 10);
         let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<String>>();
         let shows = |rt: &Runtime<State>, word: &str| rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref()].into_iter().flatten().any(|t| t == word));
         let shown = texts(&rt);

@@ -1021,6 +1021,8 @@ mod tests {
         frames(&mut rt, 6);
         assert!(rt.state.play.is_some());
         assert!(rt.state.rec.open.is_none(), "Play closes the row under the player");
+        // A TV's first Back hides shown controls; with them hidden it leaves the player.
+        rt.update(|s, _| if let Some(p) = s.play.as_mut() { p.tv_controls_hidden = true; });
         rt.hooks.on_key_capture = Some(crate::on_key);
         rt.hooks.on_key_up_capture = Some(crate::on_key_up);
         let esc = rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() };

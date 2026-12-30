@@ -15244,6 +15244,8 @@ mod tests {
         s.prefs.source_height = 720;
         s.prefs.server_base = "http://home.invalid".into();
         s.server = ServerState::Connected(ServerStatus { name: "DESKTOP".into(), reachable: true, public: Some(true), ..Default::default() });
+        // The stall tests answer only /api/away; no other poll ask (which would overwrite the away server).
+        (s.server_due, s.account_at, s.asked.at) = (f64::MAX, f64::MAX, f64::MAX);
         *s.dl.away.lock().unwrap_or_else(|e| e.into_inner()) =
             vec![ui::downloads::AwayLine { device: "home".into(), straight: false, ms: Some(20.0), bps: Some(2_000_000.0) }];
         if let Ok(mut at) = s.dl.away_at.lock() { *at = Some(rune::time::Instant::now()); }
@@ -15261,7 +15263,8 @@ mod tests {
         }
         let path = s.sources_path(7, false, None);
         let sources = Sources { sources: list, ..Default::default() };
-        let mut rt = rune::Runtime::new(s, ui::view, size, rune::Env::new(true, 1.0));
+        // Headless runtime so net::get's test answers land in this state, as the window's do.
+        let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
         rt.update(move |s, _| {
             let item = Playing { media_key: "own:big".into(), title: "Film".into(), tmdb: Some(7), ..Default::default() };
             #[cfg(engine)]
@@ -15300,10 +15303,9 @@ mod tests {
         for _ in 0..3 { stall_tick(&mut rt); }
         assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Your line to home is too slow for this copy")).count(), 1, "said once, not a dialog every tick");
         // It is not said again after playback moves and stalls once more.
-        rt.update(|s, _| { let p = s.play.as_mut().unwrap(); p.opened = false; });
-        stall_tick(&mut rt);
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        rt.frame(1.0 / 60.0);
         assert!(rt.presented("away-stall").is_none(), "gone when it plays again");
-        rt.update(|s, _| { let p = s.play.as_mut().unwrap(); p.opened = true; });
         stall_tick(&mut rt);
         assert!(rt.presented("away-stall").is_none(), "once per play");
 
