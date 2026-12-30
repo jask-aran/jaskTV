@@ -120,8 +120,9 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
     p.subtitle_clear.set(foot / h.max(1.0));
     let v = video(p)?;
     let track = v.subtitle_track();
-    if track < 0 { return None; }
-    let now = v.subtitles(t);
+    let found = p.found.up(t, s.subtitle_timing(p));
+    if track < 0 && found.is_none() { return None; }
+    let now = found.unwrap_or_else(|| v.subtitles(t));
     let f = Frame::of(w, h, v.frame_aspect().filter(|_| !p.filled(w, h)), head, foot);
     if let Some(picture) = &now.picture {
         let [x, y, pw, ph] = f.picture;
@@ -140,12 +141,17 @@ pub(super) fn overlay(s: &State, p: &Play, t: f64, w: f32, h: f32, head: f32, fo
 
 // ---- what they're set with ------------------------------------------------------------------------------------------
 
+/// What a timing is kept by: the copy, and which of OpenSubtitles' when one is on. Each has its own time.
+fn timed(p: &Play) -> String {
+    match &p.found.on { Some(t) => format!("{}#{}", p.item.media_key, t.meta.file), None => p.item.media_key.clone() }
+}
+
 impl State {
     /// The profile's, or while core hasn't said, what this device had last.
     pub(crate) fn subtitle_style(&self) -> Style { self.prefs.subtitle_style.sane() }
 
     /// How much later than the file says they are, in ms, of the copy that plays.
-    pub(crate) fn subtitle_timing(&self, p: &Play) -> i32 { subs::timing(&self.prefs.subtitle_timing, &p.item.media_key) }
+    pub(crate) fn subtitle_timing(&self, p: &Play) -> i32 { subs::timing(&self.prefs.subtitle_timing, &timed(p)) }
 
     pub(crate) fn subtitle_how(&self, p: &Play) -> How {
         How { later_ms: self.subtitle_timing(p), scale: subs::scale(self.prefs.subtitle_size), lift: if self.prefs.subtitle_height >= 2 { LIFT } else { 0.0 }, clear: p.subtitle_clear.get() }
@@ -159,7 +165,7 @@ impl State {
 
     /// `by` ms later, or earlier below 0; None: as in the file.
     pub(crate) fn time_subtitles(&mut self, by: Option<i32>, tx: &mut Tx) {
-        let Some((key, now)) = self.play.as_ref().map(|p| (p.item.media_key.clone(), self.subtitle_timing(p))) else { return };
+        let Some((key, now)) = self.play.as_ref().map(|p| (timed(p), self.subtitle_timing(p))) else { return };
         let to = by.map_or(0, |by| now + by);
         self.set_prefs(|p| subs::set_timing(&mut p.subtitle_timing, &key, to), tx);
         self.tell_subtitles();

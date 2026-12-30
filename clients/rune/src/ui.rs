@@ -4,6 +4,7 @@
 pub(crate) mod live;
 pub(crate) mod settings;
 mod small;
+mod find_subs;
 mod subs;
 pub(crate) mod manage;
 pub(crate) mod shortcuts;
@@ -10449,9 +10450,10 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     #[cfg(engine)]
     if p.player_menu == Some(PlayerMenu::Tracks) {
         if let Some(v) = &p.video {
-            root = root.child(tracks_panel(v.as_ref(), live, h, w, phone, pad_l, pad_r, seek_bottom));
+            root = root.child(tracks_panel(s, p, v.as_ref(), live, h, w, phone, pad_l, pad_r, seek_bottom));
         }
     }
+    if p.player_menu == Some(PlayerMenu::FindSubtitles) { root = root.children(find_subs::panel(s, p, w, h, pad_t, pad_l, pad_r)); }
     if setting_subtitles { root = root.children(subs::panel(s, p, w, h, pad_t, pad_l, pad_r)); }
     if p.player_more {
         root = root.child(player_more_sheet(s, p, w, h, pad_t, pad_b, pad_l, pad_r));
@@ -11372,8 +11374,14 @@ fn stats_panel(
         )
 }
 
+/// In the place of a track's number while subtitles from outside the film are on.
+#[cfg(engine)]
+const FOUND: i32 = -2;
+
 #[cfg(engine)]
 fn tracks_panel(
+    s: &State,
+    p: &Play,
     v: &dyn crate::backend::Backend,
     live: bool,
     h: f32,
@@ -11426,8 +11434,9 @@ fn tracks_panel(
         tracks.iter().find(|t| t.kind == 1).map(|t| t.index)
     };
     for (kind, heading) in [(1, "Audio"), (2, "Subtitles")].into_iter().filter(|(kind, _)| !live || *kind == 2) {
-        let selected = if kind == 1 { v.audio_track() } else { v.subtitle_track() };
+        let selected = if kind == 1 { v.audio_track() } else if p.found.on.is_some() { FOUND } else { v.subtitle_track() };
         let choose = move |index| move |s: &mut State| {
+            if kind == 2 { s.drop_found_subtitles(index < 0); }
             if let Some(p) = &mut s.play {
                 if let Some(v) = &p.video {
                     if kind == 1 { v.select_audio(index); } else { v.select_subtitle(index); }
@@ -11441,9 +11450,9 @@ fn tracks_panel(
         if kind == 2 {
             let mut off = row().key("subtitle-off").w_full().items_center().px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 })
                 .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(choose(-1))
-                .child(label(if selected < 0 { "✓" } else { "" }, if on_tv() { 14.0 } else { 16.0 }, 600.0, Color::WHITE).w(if on_tv() { 22.0 } else { 26.0 }))
+                .child(label(if selected == -1 { "✓" } else { "" }, if on_tv() { 14.0 } else { 16.0 }, 600.0, Color::WHITE).w(if on_tv() { 22.0 } else { 26.0 }))
                 .child(label("Off", if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 500.0, Color::WHITE));
-            if audio_target.is_none() && selected < 0 { off = off.autofocus(); }
+            if audio_target.is_none() && selected == -1 { off = off.autofocus(); }
             list = list.child(off);
         } else if selected < 0 {
             list = list.child(label("No audio", if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 400.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 }));
@@ -11465,7 +11474,8 @@ fn tracks_panel(
             }
             list = list.child(option);
         }
-        if kind == 2 && selected >= 0 {
+        if kind == 2 { list = list.children(find_subs::rows(s, p)); }
+        if kind == 2 && selected != -1 {
             list = list.child(row().key("subtitle-settings").w_full().items_center().gap(8.0).px(if on_tv() { 15.0 } else { 18.0 }).py(if on_tv() { 9.0 } else { 10.0 })
                 .cursor(Cursor::Pointer).hover_fill(white(0.1)).tv().tv_inner_ring().on_press(|s: &mut State, tx: &mut Tx| subs::open_panel(s, tx))
                 .child(label("Timing, size and style", if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 }, 600.0, Color::WHITE).grow(1.0))
@@ -11596,7 +11606,7 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
     if on_tv() {
         // TV text entry: a focusable field button opens the in-app TV keyboard modal, which also
         // offers the inline/system text field. No raw inline field focus trap on the page.
-        let secure = matches!(key, "tmdb-key" | "omdb-key" | "pl-pass" | "server-secret" | "jellyfin-password");
+        let secure = matches!(key, "tmdb-key" | "omdb-key" | "pl-pass" | "server-secret" | "jellyfin-password" | "opensubtitles-password");
         let shown = if edit.text.is_empty() {
             hint.to_string()
         } else if secure {

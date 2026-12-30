@@ -1,0 +1,165 @@
+//! "Find more subtitles" on whatever screen the run is for, over the stand-in engine of the shortcuts' tests. Nothing here
+//! asks core, let alone OpenSubtitles: what it would have answered is put in place.
+use super::*;
+use super::super::shortcuts::tests::{Rt, engine, film, focused, frames, press, runtime};
+
+fn has(rt: &Rt, key: &str) -> bool { rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key)) }
+fn says(rt: &Rt, words: &str) -> bool { rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words))) }
+fn status(on: bool) -> Option<Status> { Some(Status { available: true, on, languages: vec!["en".into()], ..Default::default() }) }
+fn meta(file: i64) -> Meta { Meta { file, language: "en".into(), name: format!("Pilot.1080p.{file}"), ..Default::default() } }
+fn track(file: i64, words: &str) -> Track {
+    Track::of(&serde_json::json!({ "meta": meta(file), "cues": [[0.0, 2000.0, format!("0,0,Default,,0,0,0,,{words}")]] })).unwrap()
+}
+
+/// A film that plays, and core's answer that there is nothing here for it.
+fn playing(rt: &mut Rt, on: bool) {
+    film(rt);
+    rt.update(move |s, _| {
+        s.found_service.status = status(on);
+        let p = s.play.as_mut().unwrap();
+        p.found = Found { of: p.item.media_key.clone(), ..Default::default() };
+    });
+    frames(rt, 5);
+}
+fn open(rt: &mut Rt) { rt.update(|s, tx| open_panel(s, tx)); frames(rt, 12); rt.update(|_, tx| tx.focus(TOP, true)); frames(rt, 5); }
+
+#[test]
+fn one_from_outside_is_drawn_in_place_of_the_films_own() {
+    let engine = engine();
+    engine.subtitle.set(4);
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, true);
+    rt.update(|s, tx| { s.time_subtitles(Some(500), tx); s.show_found_subtitles(track(7, "From outside")); });
+    frames(rt, 10);
+    assert_eq!(engine.subtitle.get(), -1, "the engine's are off");
+    assert!(says(rt, "From outside"));
+    let timing = |rt: &Rt| rt.state.subtitle_timing(rt.state.play.as_ref().unwrap());
+    assert_eq!(timing(rt), 0, "the film's own were late, not these");
+    rt.update(|s, tx| s.time_subtitles(Some(-100), tx));
+    assert_eq!(timing(rt), -100);
+    // An engine that chooses its own once it has the film is put right.
+    engine.subtitle.set(4);
+    rt.update(|s, _| s.tend_found_subtitles());
+    assert_eq!(engine.subtitle.get(), -1);
+    rt.update(|s, tx| { s.drop_found_subtitles(false); tx.instant(); });
+    engine.subtitle.set(4);
+    frames(rt, 5);
+    assert!(!says(rt, "From outside"));
+    assert_eq!(timing(rt), 500);
+}
+
+#[test]
+fn the_next_copy_begins_without_them() {
+    engine();
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, true);
+    rt.update(|s, tx| { s.show_found_subtitles(track(7, "From outside")); s.next(tx); });
+    frames(rt, 40);
+    rt.update(|s, _| s.tend_found_subtitles());
+    let p = rt.state.play.as_ref().unwrap();
+    assert_eq!((p.found.of.as_str(), p.found.on.is_none(), p.found.have.len()), ("movie|x|2", true, 0));
+}
+
+#[test]
+fn c_turns_them_off_and_on_again() {
+    // A computer's key: a phone and a TV have none.
+    if !desktop_layout() { return; }
+    let engine = engine();
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, true);
+    rt.update(|s, _| s.show_found_subtitles(track(7, "From outside")));
+    let note = |rt: &Rt| rt.state.play.as_ref().unwrap().note.as_ref().map(|n| n.0.clone()).unwrap_or_default();
+    let on = |rt: &Rt| rt.state.play.as_ref().unwrap().found.on.is_some();
+    press(rt, "c");
+    assert_eq!((on(rt), note(rt).as_str()), (false, "Subtitles off"));
+    press(rt, "c");
+    assert_eq!((on(rt), note(rt).as_str(), engine.subtitle.get()), (true, "Subtitles: English", -1));
+    // The film's own chosen instead: C is about those.
+    rt.update(|s, _| s.drop_found_subtitles(false));
+    press(rt, "c");
+    assert_eq!((on(rt), engine.subtitle.get()), (false, 4));
+}
+
+/// Every control of it, with the arrows alone, and what it says of each.
+#[test]
+fn a_remote_reaches_all_of_the_panel() {
+    engine();
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, true);
+    let found = vec![Meta { exact: true, ..meta(1) }, Meta { hearing: true, ..meta(2) }, Meta { made: "machine".into(), ..meta(3) }];
+    rt.update(move |s, _| s.play.as_mut().unwrap().found.rows = Some(found));
+    open(rt);
+    assert_eq!(focused(rt), TOP);
+    for words in [CREDIT, "Made for this file", "For the hard of hearing", "Machine translated"] { assert!(says(rt, words), "{words}"); }
+    for file in 1..=3 { press(rt, "down"); assert_eq!(focused(rt), format!("found-{file}")); }
+    press(rt, "enter");
+    // Nobody answers here, and how soon that shows is chance.
+    let f = &rt.state.play.as_ref().unwrap().found;
+    assert!(f.getting == Some(3) || f.trouble.is_some());
+    // The languages, in the same place.
+    for _ in 0..3 { press(rt, "up"); }
+    assert_eq!(focused(rt), TOP);
+    press(rt, "enter");
+    assert!(has(rt, "language-fr") && says(rt, "Done"));
+    press(rt, "down");
+    assert_eq!(focused(rt), "language-af");
+    press(rt, "enter");
+    assert_eq!(rt.state.play.as_ref().unwrap().found.choosing.as_deref(), Some(&["en".to_string(), "af".into()][..]));
+    press(rt, "escape");
+    assert!(rt.state.play.as_ref().is_some_and(|p| p.player_menu.is_none()), "Back closes the panel and not the film");
+}
+
+#[test]
+fn what_went_wrong_is_said() {
+    engine();
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, true);
+    rt.update(|s, _| { let f = &mut s.play.as_mut().unwrap().found; (f.rows, f.trouble) = (Some(vec![]), None); });
+    open(rt);
+    assert!(says(rt, "There are none in this language"));
+    rt.update(|s, _| { let f = &mut s.play.as_mut().unwrap().found; f.rows = None; f.trouble = Some(("limit-sign-in".into(), "Today’s free downloads are used up.".into())); });
+    frames(rt, 5);
+    assert!(says(rt, "Today’s free downloads are used up.") && says(rt, "Settings, Playback"));
+    press(rt, "down");
+    assert_eq!(focused(rt), "find-subtitles-again");
+}
+
+#[test]
+fn it_says_what_is_told_before_it_is_on_and_is_nowhere_without_a_key() {
+    engine();
+    let mut rt = runtime();
+    let rt = &mut rt;
+    playing(rt, false);
+    open(rt);
+    assert!(says(rt, TOLD) && says(rt, "Turn on") && !says(rt, "Looking…"));
+    assert!(!rt.state.play.as_ref().unwrap().found.looking, "nothing is asked while it's off");
+    let listed = |rt: &Rt| rows(&rt.state, rt.state.play.as_ref().unwrap()).len();
+    assert_eq!(listed(rt), 1);
+    rt.update(|s, _| { s.play.as_mut().unwrap().found.have = vec![meta(1)]; s.found_service.status = Some(Status::default()); });
+    frames(rt, 5);
+    assert!(!has(rt, "find-subtitles-panel"));
+    assert_eq!(listed(rt), 1, "what is here already still is");
+}
+
+#[test]
+fn settings_have_the_switch_and_the_login() {
+    let mut rt = runtime();
+    let rt = &mut rt;
+    rt.update(|s, tx| { s.select(Dest::Settings, tx); s.settings_page = Some(super::super::settings::Page::Playback); });
+    frames(rt, 20);
+    assert!(!has(rt, "toggle-found-subtitles"), "not in a build without the key");
+    rt.update(|s, _| s.found_service.status = status(false));
+    frames(rt, 10);
+    assert!(has(rt, "toggle-found-subtitles") && says(rt, TOLD) && says(rt, CREDIT) && !has(rt, "open-subtitles-account"));
+    rt.update(|s, _| { s.found_service.status = status(true); s.settings_form = Some("subtitles-account"); });
+    frames(rt, 10);
+    assert!(has(rt, "opensubtitles-user") && has(rt, "opensubtitles-password") && has(rt, "subtitles-sign-in"));
+    rt.update(|s, _| s.found_service.status = Some(Status { username: "sam".into(), left: Some(18), ..status(true).unwrap() }));
+    frames(rt, 10);
+    assert!(says(rt, "sam · 18 downloads left today") && has(rt, "subtitles-sign-out") && !has(rt, "opensubtitles-password"));
+}

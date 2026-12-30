@@ -85,3 +85,5 @@ None are built automatically until the new app has its first one. The workflow t
 GPL-3.0-or-later. jaskTV is derived from [OpenTV Mobile](https://github.com/opentv-mobile/opentv-mobile); see `LICENSE`.
 
 More about anime comes from [AniList](https://anilist.co). Which of its titles is which of TMDB's comes from [anime-lists](https://github.com/Fribb/anime-lists), made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/).
+
+Subtitles provided by [OpenSubtitles.com](https://opensubtitles.com): once you turn it on, the player can look there for more. A build needs the app's own key for that, in `.local/opensubtitles-key`.

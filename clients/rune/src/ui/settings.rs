@@ -180,7 +180,7 @@ pub(super) fn small(t: impl Into<String>) -> El { label(t, if on_tv() { tv_metri
 pub(super) fn entry(field: El, go: El) -> El { inset(row().w_full().gap(10.0).items_center().child(field).child(go)) }
 
 /// Opens a form under its row, and closes it again. One is open at a time.
-fn opener(form: &'static str, s: &State, name: &str) -> El {
+pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
     let open = s.settings_form == Some(form);
     button(format!("open-{form}"), if open { "Cancel" } else { name }, move |s, _| s.settings_form = if s.settings_form == Some(form) { None } else { Some(form) })
 }
@@ -456,6 +456,7 @@ fn playback(s: &State) -> Vec<El> {
     }
     #[allow(unused_mut)]
     let mut out = vec![card(watching), super::subs::settings(s)];
+    out.extend(super::find_subs::settings(s));
     #[cfg(engine)]
     {
         out.insert(1, section("Languages", vec![
