@@ -216,7 +216,7 @@ fn post_json(handle: &AppHandle<State>, path: &str, body: String, apply: impl Fn
     #[cfg(test)]
     { let _ = handle; test::push("POST", path.to_string(), body.into_bytes(), Box::new(apply)); }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
-    post_native(handle, path.to_string(), "text/plain", body.into_bytes(), 30, apply);
+    post_native(handle.clone(), path.to_string(), "text/plain", body.into_bytes(), 30, apply);
     #[cfg(all(not(test), target_arch = "wasm32"))]
     post_web(handle.clone(), path.to_string(), body.into_bytes(), apply);
 }
@@ -226,7 +226,7 @@ fn post_upload(handle: &AppHandle<State>, path: &str, bytes: Vec<u8>, apply: imp
     #[cfg(test)]
     { let _ = handle; test::push("POST", path.to_string(), bytes, Box::new(apply)); }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
-    post_native(handle, path.to_string(), "application/octet-stream", bytes, 120, apply);
+    post_native(handle.clone(), path.to_string(), "application/octet-stream", bytes, 120, apply);
     #[cfg(all(not(test), target_arch = "wasm32"))]
     post_web(handle.clone(), path.to_string(), bytes, apply);
 }

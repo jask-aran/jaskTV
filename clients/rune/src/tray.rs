@@ -291,7 +291,7 @@ fn menu(g: Option<&serde_json::Value>) -> (Vec<TrayItem>, String) {
         items.push(line(match (g["looking"].as_str(), g["files"].as_i64().unwrap_or(0)) {
             (Some(l), _) if !l.is_empty() => l.to_string(),
             (_, 0) => crate::t!("No movies or shows of your own").to_string(),
-            (_, n) if n > 0 => crate::tp!("tray.libraryFiles", n as u64),
+            (_, n) => crate::tp!("tray.libraryFiles", n as u64),
         }));
         if let Some(at) = g["fetched"].as_i64() {
             let when = crate::ui::manage::since(at);
