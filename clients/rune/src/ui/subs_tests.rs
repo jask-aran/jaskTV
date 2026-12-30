@@ -14,6 +14,7 @@ fn open(rt: &mut Rt) { rt.update(|s, tx| open_panel(s, tx)); frames(rt, 12); rt.
 
 #[test]
 fn a_line_stands_on_the_picture_and_clear_of_the_controls() {
+    let _lock = crate::i18n::lock_locale();
     let engine = engine();
     engine.subtitle.set(4);
     *engine.up.borrow_mut() = said("Who is there?");
@@ -54,6 +55,7 @@ fn a_second_language_goes_under_the_first() {
 
 #[test]
 fn reading_the_subtitle_timing_at_each_poll_copies_no_key() {
+    let _lock = crate::i18n::lock_locale();
     let mut rt = runtime();
     film(&mut rt);
     rt.state.prefs.subtitle_timing = vec![crate::subs::Timing { key: "movie|x|1".into(), ms: 250 }];
@@ -66,6 +68,7 @@ fn reading_the_subtitle_timing_at_each_poll_copies_no_key() {
 
 #[test]
 fn the_panel_sets_the_time_and_the_size() {
+    let _lock = crate::i18n::lock_locale();
     let engine = engine();
     engine.subtitle.set(4);
     let mut rt = runtime();
@@ -105,6 +108,7 @@ fn mpv_only_shows_subtitle_style_choices_it_can_apply() {
 
 #[test]
 fn mpv_settings_leave_out_the_style_choices_it_cannot_apply() {
+    let _lock = crate::i18n::lock_locale();
     fn mpv_view(s: &State, _: &mut rune::Cx<State>) -> rune::El { super::settings_with(s, true) }
     let app = rune::App::new(rune::AppSpec::without_init("t", (520.0, 900.0), mpv_view));
     let style = subs::Style { back: subs::BOX, ..Default::default() };
@@ -121,6 +125,7 @@ fn mpv_settings_leave_out_the_style_choices_it_cannot_apply() {
 /// Every control of it, with the arrows alone.
 #[test]
 fn a_remote_reaches_all_of_the_panel() {
+    let _lock = crate::i18n::lock_locale();
     for picture in [false, true] {
         let engine = engine();
         engine.subtitle.set(if picture { 5 } else { 4 });
@@ -147,6 +152,7 @@ fn a_remote_reaches_all_of_the_panel() {
 
 #[test]
 fn a_look_is_the_profiles_and_a_size_the_devices() {
+    let _lock = crate::i18n::lock_locale();
     let mut rt = runtime();
     let of = |on: &str, sam: serde_json::Value| serde_json::json!({ "profiles": [
         { "id": "main", "name": "", "colour": 0, "active": on == "main", "subtitles": null }, { "id": "sam", "name": "Sam", "colour": 1, "active": on == "sam", "subtitles": sam }] });
@@ -171,6 +177,7 @@ fn a_look_is_the_profiles_and_a_size_the_devices() {
 
 #[test]
 fn a_live_stream_can_have_them_set_too() {
+    let _lock = crate::i18n::lock_locale();
     let engine = engine();
     engine.subtitle.set(4);
     *engine.up.borrow_mut() = said("And it’s a goal");
@@ -186,6 +193,7 @@ fn a_live_stream_can_have_them_set_too() {
 
 #[test]
 fn settings_show_a_line_as_it_will_be() {
+    let _lock = crate::i18n::lock_locale();
     let mut rt = runtime();
     let rt = &mut rt;
     rt.update(|s, tx| { s.select(Dest::Settings, tx); s.settings_page = Some(super::super::settings::Page::Playback); });
@@ -198,6 +206,7 @@ fn settings_show_a_line_as_it_will_be() {
 
 #[test]
 fn timing_controls_shift_by_a_tenth_and_a_second_and_reset_for_text_and_picture_subtitles() {
+    let _lock = crate::i18n::lock_locale();
     for picture in [false, true] {
         let engine = engine();
         engine.subtitle.set(if picture { 5 } else { 4 });

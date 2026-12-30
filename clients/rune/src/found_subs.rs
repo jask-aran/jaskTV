@@ -198,6 +198,7 @@ mod tests {
 
     #[test]
     fn a_row_says_what_it_is() {
+        let _lock = crate::i18n::lock_locale();
         assert_eq!(Meta { exact: true, hearing: true, made: "machine".into(), ..Default::default() }.marks(), ["Made for this file", "Machine translated", "For the hard of hearing"]);
         assert!(Meta::default().marks().is_empty());
     }

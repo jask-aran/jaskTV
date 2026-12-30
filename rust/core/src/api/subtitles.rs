@@ -680,24 +680,21 @@ mod prefer_tests {
     fn a_preferred_language_is_searched_first_and_the_saved_list_stays_as_it_was() {
         let (base, asked) = serve();
         let dir = folder("order");
-        let s = Subtitles::with(&dir, &base, "app");
         let account = Account { on: true, prefer: "es".into(), languages: vec!["en".into(), "fr".into()], ..Default::default() };
         let title = Title { tmdb: Some(603), ..Default::default() };
-        s.find(&account, &title, None).unwrap();
+        Subtitles::with(&dir, &base, "app").find(&account, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["es", "en", "fr"]);
         assert_eq!(account.languages, ["en", "fr"], "the saved list is not rewritten");
-        // One already in the list is searched once, where the preferred language puts it.
-        // What was found is remembered, so clear it to see the next order asked for.
+        // One already in the list is searched once, where the preferred language puts it. Each case has its own
+        // `Subtitles`, so a remembered answer from the one before cannot hide the order this one asks for.
         asked.lock().unwrap().clear();
-        s.found.lock().unwrap().clear();
         let both = Account { prefer: "fr".into(), ..account };
-        s.find(&both, &title, None).unwrap();
+        Subtitles::with(&dir, &base, "app").find(&both, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["fr", "en"]);
         // A preferred language takes one of the five places, never a sixth.
         asked.lock().unwrap().clear();
-        s.found.lock().unwrap().clear();
         let full = Account { on: true, prefer: "de".into(), languages: vec!["en".into(), "fr".into(), "it".into(), "pt".into(), "ru".into()], ..Default::default() };
-        s.find(&full, &title, None).unwrap();
+        Subtitles::with(&dir, &base, "app").find(&full, &title, None).unwrap();
         assert_eq!(languages_asked(&asked), ["de", "en", "fr", "it", "pt"]);
         let _ = std::fs::remove_dir_all(dir);
     }

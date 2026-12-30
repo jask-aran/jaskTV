@@ -277,6 +277,7 @@ fn check(what: Do, at: Place, chord: &Chord, nth: usize) {
 
 #[test]
 fn every_shortcut_does_what_it_says() {
+    let _lock = crate::i18n::lock_locale();
     if !on_computer() { return; }
     let mut all = vec![];
     for (k, keys) in TABLE.iter() {
@@ -291,6 +292,7 @@ fn every_shortcut_does_what_it_says() {
 /// Which of two shortcuts a key is never depends on their order, whatever the computer; and the list has them all.
 #[test]
 fn no_two_hold_in_one_place_and_the_list_shows_them_all() {
+    let _lock = crate::i18n::lock_locale();
     let holds = |k: &Shortcut, chord: &Chord, at: Place| k.holds.contains(&at) || at == Place::Search && k.holds.contains(&Place::Page) && !types(chord);
     for platform in [KeyPlatform::Windows, KeyPlatform::Mac] {
         for at in [Place::Page, Place::Search, Place::Film, Place::Live] {

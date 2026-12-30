@@ -92,6 +92,7 @@ fn a_line_read_twice_is_there_once() {
 
 #[test]
 fn later_is_later() {
+    let _lock = crate::i18n::lock_locale();
     // Two seconds later: at 12 s the film shows what the file has at 10 s.
     assert_eq!((asked(12.0, 2000), asked(12.0, -2000), asked(12.0, 0)), (10.0, 14.0, 12.0));
     assert_eq!((timing_words(300), timing_words(-1200), timing_words(0)), ("0.3 s later".into(), "1.2 s earlier".into(), "As in the file".into()));
@@ -146,6 +147,7 @@ fn looks_from_another_version_are_kept_to_what_there_is() {
 
 #[test]
 fn tracks_are_called_by_their_language_and_what_sets_them_apart() {
+    let _lock = crate::i18n::lock_locale();
     let name = |code: &str, title: &str, forced| track_name(code, title, forced);
     assert_eq!(name("eng", "", false), "English");
     assert_eq!(name("eng", "SDH", false), "English · SDH");
