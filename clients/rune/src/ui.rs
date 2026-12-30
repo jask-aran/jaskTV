@@ -11,6 +11,10 @@ pub(crate) mod manage;
 pub(crate) mod shortcuts;
 #[cfg(test)]
 mod parity;
+#[cfg(test)]
+mod a11y_tests;
+#[cfg(test)]
+mod i18n_tests;
 pub(crate) mod anime;
 pub(crate) mod setup;
 pub(crate) mod import;
