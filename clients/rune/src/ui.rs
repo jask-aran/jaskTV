@@ -12212,11 +12212,22 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
 #[cfg(test)]
 thread_local! { static QR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The same rows for a code that stays on screen: drawn from Rune every frame, so keep the one last built.
+/// Addresses whose code rows are kept: a TV can show a Quick Connect code and a watch-history code together.
+const QR_KEPT: usize = 4;
+
+/// The same rows for a code that stays on screen: drawn from Rune every frame, so keep each recent address's rows
+/// (a second code would evict a single slot every frame) and forget the oldest once a few are held.
 /// Core's own maker (`jasktv_core::qr`); the website's preview has no core and draws no code.
 pub(crate) fn qr_rows_cached(text: &str) -> std::rc::Rc<Vec<String>> {
-    thread_local! { static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<String>>)>> = const { std::cell::RefCell::new(None) }; }
-    let held = LAST.with(|c| c.borrow().as_ref().filter(|(was, _)| was.as_str() == text).map(|(_, rows)| rows.clone()));
+    thread_local! { static HELD: std::cell::RefCell<Vec<(String, std::rc::Rc<Vec<String>>)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let held: Option<std::rc::Rc<Vec<String>>> = HELD.with(|c| {
+        let mut held = c.borrow_mut();
+        let at = held.iter().position(|(was, _)| was.as_str() == text)?;
+        let found = held.remove(at);
+        let rows = found.1.clone();
+        held.push(found);
+        Some(rows)
+    });
     if let Some(rows) = held { return rows; }
     #[cfg(test)]
     QR_BUILDS.with(|c| c.set(c.get() + 1));
@@ -12224,7 +12235,11 @@ pub(crate) fn qr_rows_cached(text: &str) -> std::rc::Rc<Vec<String>> {
     let rows = std::rc::Rc::new(jasktv_core::qr(text));
     #[cfg(target_arch = "wasm32")]
     let rows = std::rc::Rc::new(Vec::new());
-    LAST.with(|c| *c.borrow_mut() = Some((text.to_string(), rows.clone())));
+    HELD.with(|c| {
+        let mut held = c.borrow_mut();
+        if held.len() >= QR_KEPT { held.remove(0); }
+        held.push((text.to_string(), rows.clone()));
+    });
     rows
 }
 

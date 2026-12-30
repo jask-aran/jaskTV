@@ -1308,6 +1308,46 @@ mod tests {
         assert!(keys(&rt).iter().any(|k| k.starts_with("qr-")), "the new code is drawn");
     }
 
+    /// Two addresses drawn together keep both sets of rows instead of evicting each other every frame.
+    #[test]
+    fn two_qr_addresses_alternating_are_each_built_once() {
+        let (a, b) = ("https://pair.test/activate-one", "https://pair.test/activate-two");
+        let _ = crate::ui::qr_rows_cached(a);
+        let _ = crate::ui::qr_rows_cached(b);
+        crate::ui::QR_BUILDS.with(|c| c.set(0));
+        for _ in 0..10 {
+            let _ = crate::ui::qr_rows_cached(a);
+            let _ = crate::ui::qr_rows_cached(b);
+        }
+        assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 0, "neither held address is rebuilt while the two alternate");
+    }
+
+    /// On a TV a Quick Connect code and a watch-history code share the Sources page and each build once.
+    #[test]
+    fn a_quick_connect_and_a_watch_history_qr_share_the_settings_page() {
+        if !on_tv() { return; }
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.server_pending = Some((crate::model::ServerKind::Silo, serde_json::json!({
+                "code": "482913", "instructions": "Open https://silo.test/activate/paired and enter the code.",
+                "activate": "https://silo.test/activate/paired"
+            })));
+            s.integrations = Some(serde_json::json!({ "profile": "main", "services": [] }));
+            s.integration_pending = Some(serde_json::json!({
+                "service": "trakt", "code": "ABCD-1234", "url": "https://trakt.tv/activate/paired", "interval": 5
+            }));
+            s.server_check_at = f64::MAX;
+            s.integration_poll_at = f64::MAX;
+        });
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "silo-cancel") && all.iter().any(|k| k == "trakt-cancel"), "both pending codes are on the page");
+        let words = texts(&rt);
+        assert!(words.iter().any(|t| t.contains("https://silo.test/activate/paired")) && words.iter().any(|t| t.contains("https://trakt.tv/activate/paired")), "both addresses are drawn");
+        assert_eq!(all.iter().filter(|k| k.as_str() == "qr-0-0").count(), 2, "both addresses draw their own QR code");
+        crate::ui::QR_BUILDS.with(|c| c.set(0));
+        for _ in 0..10 { rt.frame(1.0 / 60.0); }
+        assert_eq!(crate::ui::QR_BUILDS.with(|c| c.get()), 0, "both held QR codes stay cached while the settings frames redraw");
+    }
+
     struct RestoreEnglish;
     impl RestoreEnglish {
         fn new() -> Self { crate::i18n::install(crate::i18n::LanguagePref::En); RestoreEnglish }
