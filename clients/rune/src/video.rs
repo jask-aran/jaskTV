@@ -19,7 +19,7 @@ use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, 
 use rune::{AudioOutput, AudioOutputSpec, NativeSurface, SampleFormat, Waker};
 
 use crate::backend::{self, Backend, Place, Reading, Track};
-use crate::subs::{self, Cue, How, Picture, Subtitles};
+use crate::subs::{self, Cue, How, Subtitles};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -335,7 +335,7 @@ pub struct Video {
     opened_at: Instant,
     /// How much later the subtitles are, and the picture subtitle last made ready.
     how: Mutex<How>,
-    last_picture: Mutex<Option<Picture>>,
+    last_picture: Mutex<Option<subs::Picture>>,
 }
 
 impl Drop for Video {
@@ -573,7 +573,7 @@ impl Video {
     }
 
     /// A picture subtitle, made ready once however often it is asked for.
-    fn picture(&self, s: &Shared, at: &JpPicture) -> Option<Picture> {
+    fn picture(&self, s: &Shared, at: &JpPicture) -> Option<subs::Picture> {
         let mut last = self.last_picture.lock().unwrap();
         if let Some(p) = last.as_ref().filter(|p| p.id == at.id) { return Some(p.clone()); }
         let (wide, tall) = (at.wide.max(1) as f32, at.tall.max(1) as f32);
@@ -585,7 +585,7 @@ impl Video {
             Some(([at.x[i] as f32 / wide, at.y[i] as f32 / tall, w as f32 / wide, h as f32 / tall], rune::Pixels::from_rgba(w, h, rgba)))
         }).collect::<Vec<_>>();
         if parts.is_empty() { return None; }
-        *last = Some(Picture { id: at.id, parts });
+        *last = Some(subs::Picture { id: at.id, parts });
         last.clone()
     }
 

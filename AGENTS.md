@@ -32,7 +32,7 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 
 | What | Where | Command | Result |
 |---|---|---|---|
-| Core and engine tests | Linux | `cd rust && cargo +1.99.1 test -p jasktv-core -p jasktv-engine --lib` | |
+| Core and engine tests | Linux | `cd rust && cargo +1.99.1 test -p jasktv-core -p jasktv-engine --tests` | |
 | The app's tests as PC, phone and TV | Linux | `tools/dev/rune-src.sh` once and after a patch changes, then `tools/dev/apptests.sh` | ends in `ALL DONE` |
 | Android app | Linux | `tools/rune-android.sh --abi arm64-v8a` (phone), `--abi armeabi-v7a` (Fire TV) | `.local/android/*.apk` |
 | Website's preview, the site | Linux | `tools/rune.sh demo`, then `tools/site.sh` (`deploy` publishes) | `site/app/` |

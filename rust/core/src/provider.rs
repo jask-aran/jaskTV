@@ -608,9 +608,14 @@ impl Provider {
         self.vod_version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Goes up when the channels are others, or are named otherwise, whichever loop brought them.
+    /// Another number when the channels are others, or are named otherwise, whichever loop brought them, and when a
+    /// playlist is turned on or off: its lists can be here from before, with nothing new in them.
     pub fn slots_version(&self) -> u64 {
-        self.slots_version.load(std::sync::atomic::Ordering::SeqCst)
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut on: Vec<String> = self.playlists().into_iter().map(|p| p.key).collect();
+        on.sort();
+        let which = if on.is_empty() { 0 } else { let mut h = DefaultHasher::new(); on.hash(&mut h); h.finish() };
+        which.wrapping_add(self.slots_version.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Takes the slots renamed since the last time from a server in the account. None: no server has them.

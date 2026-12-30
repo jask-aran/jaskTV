@@ -236,7 +236,7 @@ pub fn region_label(code: &str) -> &str {
         ("IR", "Iran"), ("RU", "Russia"), ("CZ", "Czechia"), ("HU", "Hungary"), ("RO", "Romania"), ("BG", "Bulgaria"),
         ("HR", "Croatia"), ("PH", "Philippines"), ("TH", "Thailand"), ("ID", "Indonesia"), ("KR", "Korea"),
         ("JP", "Japan"), ("AFR", "Africa"), ("ASIA", "Asia (other)"), ("EXYU", "Former Yugoslavia"),
-        ("LA", "Latin America"),
+        ("LA", "Latin America"), ("?", "Other countries"),
     ];
     LABELS.iter().find(|(c, _)| *c == code).map_or(code, |(_, label)| label)
 }
