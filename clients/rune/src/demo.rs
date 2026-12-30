@@ -27,6 +27,8 @@ struct Scene {
     taken: bool,
     /// A film is on in it, as its canvas says (`data-playing`).
     playing: bool,
+    /// How high a phone's own keyboard stands over its foot, in points, while the page shows one.
+    keys: f32,
     /// What it's called among the page's devices; empty for one that isn't.
     name: String,
     /// What it's playing, as it tells the others.
@@ -53,10 +55,10 @@ pub fn quiet() -> bool { of(|s| !s.live && !s.taken).unwrap_or(false) }
 pub fn still() -> bool { of(|s| !s.live).unwrap_or(false) }
 
 /// What an Android phone's screen keeps for itself, at the top, right, bottom and left: upright, the bar with the clock and
-/// the camera, and the one to swipe from; on its side for a film, only the camera. The page draws them.
+/// the camera, and the one to swipe from, or the keyboard; on its side for a film, only the camera. The page draws them.
 pub fn insets(w: f32, h: f32) -> [f32; 4] {
     if layout() != Some(Layout::Phone) || part().is_some() { return [0.0; 4]; }
-    if w > h { [0.0, 0.0, 0.0, 34.0] } else { [34.0, 0.0, 18.0, 0.0] }
+    if w > h { [0.0, 0.0, 0.0, 34.0] } else { [34.0, 0.0, of(|s| s.keys).unwrap_or(0.0).max(18.0), 0.0] }
 }
 
 /// Whether the page opens scenes, so that the app doesn't open by itself.
@@ -91,7 +93,7 @@ pub fn scene_open(id: String, layout: String, part: String, zoom: f32, live: boo
         let mut s = s.borrow_mut();
         if s.iter().any(|x| x.id == id) { return None; }
         let layout = match layout.as_str() { "tv" => Layout::Tv, "phone" => Layout::Phone, _ => Layout::Desktop };
-        s.push(Scene { id, layout, part, zoom, live, taken: false, playing: false, name, presence: serde_json::Value::Null, app: None });
+        s.push(Scene { id, layout, part, zoom, live, taken: false, playing: false, keys: 0.0, name, presence: serde_json::Value::Null, app: None });
         Some(s.len() - 1)
     });
     if n.is_none() { return; }
@@ -109,6 +111,13 @@ fn with(id: &str, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
 pub fn scene_zoom(id: String, zoom: f32) {
     SCENES.with(|s| if let Some(x) = s.borrow_mut().iter_mut().find(|x| x.id == id) { x.zoom = zoom; });
     with(&id, |s, _| s.apply_size());
+}
+
+/// The page shows a phone's keyboard, so high in the app's points, or takes it away (0): what's at the foot stands on it.
+#[wasm_bindgen]
+pub fn scene_keys(id: String, high: f32) {
+    SCENES.with(|s| if let Some(x) = s.borrow_mut().iter_mut().find(|x| x.id == id) { x.keys = high; });
+    with(&id, |s, tx| { tx.animated(); s.apply_size() });
 }
 
 /// Marks this scene's canvas while a film is on, for the page: its phone turns on its side.
