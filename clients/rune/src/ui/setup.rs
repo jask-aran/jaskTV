@@ -14,7 +14,7 @@ pub(crate) enum Step {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Added { Playlist, Addon, Server(crate::model::ServerKind) }
+pub(crate) enum Added { Playlist, Addon, Mdblist, Server(crate::model::ServerKind) }
 
 struct Sizes { k: f32, phone: bool, short: bool, wide: f32, gap: f32 }
 
@@ -210,6 +210,7 @@ fn added(s: &State, z: &Sizes, what: Added) -> Vec<El> {
             }
         }
         Added::Addon => out.push(heading("Your add-on is added", z)),
+        Added::Mdblist => out.push(heading("Your MDBList key is saved", z)),
         Added::Server(kind) => out.push(heading(&format!("{} is connected", kind.label()), z)),
     }
     out.push(lines);
@@ -261,21 +262,14 @@ impl State {
     }
 
     fn phone_form_came(&mut self, v: serde_json::Value, tx: &mut Tx) {
-        if let Some("mdblist") = v["added"]["what"].as_str() {
-            self.phone_form = Some(v);
-            if self.settings_form == Some("mdblist") { self.settings_form = None; }
-            self.account_note = Some("MDBList key saved.".into());
-            self.load_settings_keys();
-            self.load_mdblist();
-            self.load_home(0, tx.clock()); self.load_home(1, tx.clock());
-            return;
-        }
+        let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
-        let from_settings = self.dest == Dest::Settings && self.settings_form.and_then(crate::model::ServerKind::parse).is_some();
-        if !in_setup && !from_settings { return; }
-        let what = match v["added"]["what"].as_str() {
+        let from_settings = self.dest == Dest::Settings && self.settings_form.as_deref().is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some());
+        if !in_setup && !from_settings && added != Some("mdblist") { return; }
+        let what = match added {
             Some("playlist") => Added::Playlist,
             Some("addon") => Added::Addon,
+            Some("mdblist") => Added::Mdblist,
             Some(name) => match crate::model::ServerKind::parse(name) { Some(kind) => Added::Server(kind), None => { self.phone_form = Some(v); return } },
             None => { self.phone_form = Some(v); return }
         };
@@ -284,10 +278,18 @@ impl State {
         // It may have been open on the field the phone filled in.
         if self.tv_keys { self.close_tv_keyboard(); }
         self.server_pending = None;
-        if let Added::Server(kind) = what {
-            if self.settings_form == Some(kind.origin()) { self.settings_form = None; }
-            self.server_note = Some(format!("{} connected.", kind.label()));
-        } else { self.server_note = None; }
+        // The page may have switched tabs, so a form it was opened for is done whichever kind came back.
+        if self.settings_form.is_some_and(|f| f == "mdblist" || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
+        match what {
+            Added::Server(kind) => self.server_note = Some(format!("{} connected.", kind.label())),
+            Added::Mdblist => {
+                self.account_note = Some("MDBList key saved.".into());
+                self.load_settings_keys();
+                self.load_mdblist();
+                self.server_note = None;
+            }
+            _ => self.server_note = None,
+        }
         self.mark_welcomed();
         self.load_playlists();
         self.load_addons();
@@ -313,8 +315,8 @@ impl State {
     pub(crate) fn set_up_added(&mut self, what: Added, tx: &mut Tx) {
         haptics::say(Feel::Done);
         self.mark_welcomed();
-        let from = match what { Added::Playlist => Step::Playlist, Added::Addon => Step::Addon, Added::Server(k) => Step::Server(k) };
-        if self.setup == Some(from) { self.set_up(Step::Added(what), tx); }
+        let from = match what { Added::Playlist => Some(Step::Playlist), Added::Addon => Some(Step::Addon), Added::Server(k) => Some(Step::Server(k)), Added::Mdblist => None };
+        if from.is_some_and(|from| self.setup == Some(from)) { self.set_up(Step::Added(what), tx); }
     }
 
     pub(crate) fn set_up_done(&mut self) {
@@ -588,5 +590,26 @@ mod tests {
             rt.update(|s, _| { s.setup = Some(Step::Server(kind)); s.server_kind = kind; });
             assert_eq!(rt.state.phone_form_name(), kind.origin());
         }
+    }
+
+    /// Every kind the phone page offers leaves the TV's open form, including Emby, Silo, Plex and the MDBList key.
+    #[test]
+    fn every_phone_form_add_leaves_the_tvs_jellyfin_form() {
+        use crate::model::ServerKind;
+        fn reset(s: &mut State) { s.setup = Some(Step::Server(ServerKind::Jellyfin)); s.server_kind = ServerKind::Jellyfin; s.phone_form = None; }
+        let mut rt = runtime(false, reset);
+        for kind in [ServerKind::Emby, ServerKind::Silo, ServerKind::Plex] {
+            rt.update(|s, _| reset(s));
+            rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": kind.origin() } }), tx));
+            settle(&mut rt);
+            assert_eq!(rt.state.setup, Some(Step::Added(Added::Server(kind))), "{} must leave the Jellyfin form", kind.origin());
+        }
+        rt.update(|s, _| reset(s));
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist" } }), tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.setup, Some(Step::Added(Added::Mdblist)), "the MDBList key must leave the Jellyfin form");
+        assert!(rt.state.prefs.welcomed && rt.state.account_note.as_deref() == Some("MDBList key saved."));
+        rt.update(|s, tx| s.follow_phone_form(2e9, tx));
+        assert!(rt.state.phone_form.is_none(), "the phone page closes once the TV has moved on");
     }
 }
