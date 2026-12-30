@@ -1317,7 +1317,10 @@ impl Api {
         let torrent_key = title.best_torrent().text();
         let to = self.torrent_url(core, &torrent_key, host)?;
         // An add-on's key fell back to this torrent: keep what it is, for Stream info and the row.
-        let opened = { self.opened_torrents.lock().unwrap().get(&torrent_key).cloned() };
+        let opened = {
+            let opened = self.opened_torrents.lock().unwrap().get(&torrent_key).cloned();
+            opened.or_else(|| self.torrents.lock().unwrap().get(&torrent_key).cloned())
+        };
         if let Some(t) = opened { self.opened_torrent(core, key, t); }
         Some(to)
     }

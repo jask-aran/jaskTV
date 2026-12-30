@@ -2142,11 +2142,11 @@ impl Api {
         }
         // The hash it opened as wins: a .torrent release's key hash can be short, and after.<old> may open another torrent.
         let (link, name, hash) = match known {
-            Some(t) => (
-                if t.link.is_empty() { format!("magnet:?xt=urn:btih:{key_hash}") } else { t.link },
-                t.name,
-                if t.hash.is_empty() { key_hash.to_string() } else { t.hash },
-            ),
+            Some(t) => {
+                let hash = if t.hash.is_empty() { key_hash.to_string() } else { t.hash };
+                let link = if t.link.is_empty() { format!("magnet:?xt=urn:btih:{hash}") } else { t.link };
+                (link, t.name, hash)
+            }
             None => (format!("magnet:?xt=urn:btih:{key_hash}"), String::new(), key_hash.to_string()),
         };
         if hash.is_empty() { return json!({ "found": false }); }

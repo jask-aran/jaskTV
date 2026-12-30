@@ -1505,9 +1505,10 @@ impl Addons {
         })
     }
 
-    /// Whether what they were last asked about is there as a torrent.
+    /// Whether the add-ons have a torrent for it: asked when the answer isn't kept, since Play can reach here
+    /// after the copies it had were let go.
     pub(super) fn has_torrents(&self, core: &Core, key: &Key) -> bool {
-        self.find(core, key.show, key.tmdb, key.at, false).streams.iter().any(|(_, s)| s.iter().any(|s| s.magnet.is_some()))
+        self.find(core, key.show, key.tmdb, key.at, true).streams.iter().any(|(_, s)| s.iter().any(|s| s.magnet.is_some()))
     }
 
     /// Which copy a key opened, for the player that has it on.
