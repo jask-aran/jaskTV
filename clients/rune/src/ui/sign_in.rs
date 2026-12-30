@@ -90,6 +90,7 @@ mod i18n_tests {
         let pick = ["Or open zedTV where you’re signed in, and pick", "O abre zedTV donde tengas la sesión iniciada y elige",
             "Ou ouvrez zedTV là où vous êtes connecté, puis choisissez", "Oder öffne zedTV dort, wo du angemeldet bist, und wähle",
             "Ou abra o zedTV onde você está conectado e escolha"];
+        let scan = ["Scan with your phone", "Escanea con tu teléfono", "Scannez avec votre téléphone", "Mit dem Handy scannen", "Escaneie com o celular"];
         testkit::each_locale(|pref| {
             let rt = testkit::view(|s| {
                 s.sign_up_open = true;
@@ -100,9 +101,14 @@ mod i18n_tests {
             }, sign_view);
             assert_eq!(testkit::unnamed(&rt), Vec::<String>::new(), "{pref:?}: unnamed controls");
             assert_eq!(testkit::overflow(&rt), Vec::<String>::new(), "{pref:?}: overflow");
-            for forms in [&again, &pick] {
-                let word = testkit::in_language(pref, forms);
-                assert!(testkit::says(&rt, word), "{pref:?}: no {word:?}");
+            let pick_word = testkit::in_language(pref, &pick);
+            assert!(testkit::says(&rt, pick_word), "{pref:?}: no {pick_word:?}");
+            let again_word = testkit::in_language(pref, &again);
+            if on_tv() {
+                assert!(testkit::says(&rt, testkit::in_language(pref, &scan)), "{pref:?}: no scan hint");
+                assert!(!testkit::says(&rt, again_word), "{pref:?}: a TV has no browser button: {again_word:?}");
+            } else {
+                assert!(testkit::says(&rt, again_word), "{pref:?}: no {again_word:?}");
             }
         });
     }
