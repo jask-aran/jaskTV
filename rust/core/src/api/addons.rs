@@ -849,7 +849,7 @@ fn launch_fan(work: Job) {
 /// Runs `job` for each item on the shared bounded fan-out pool, handing each answer to `each` as it arrives. Stops as
 /// soon as `each` says so, skipping work that has not started, and never starts a thread per item or a second one per
 /// request.
-fn all_in_parallel_early<T, R, F>(
+pub(super) fn all_in_parallel_early<T, R, F>(
     items: &[T],
     job: F,
     mut each: impl FnMut(usize, R) -> bool,
