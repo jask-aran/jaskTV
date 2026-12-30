@@ -1581,6 +1581,32 @@ fn refresh_records(link: &crate::link::Link, last: &mut Option<Vec<(String, Valu
     })
 }
 
+/// Turns changed `rec` records into coordinator inputs and always reports this device's current room and folder, so
+/// an unchanged wake copies no records yet a device that has since gained room or a folder can still take work.
+fn record_inputs_for(
+    link: &crate::link::Link,
+    me: &str,
+    mut recorder: Recorder,
+    seen_acts: &mut std::collections::BTreeSet<String>,
+    last: &mut Option<Vec<(String, Value)>>,
+    inputs: &mut Vec<Input>,
+) {
+    let changed = refresh_records(link, last);
+    let rec = last.as_ref().map(Vec::as_slice).unwrap_or_default();
+    if changed {
+        inputs.extend(rec_inputs(rec, me, seen_acts));
+    }
+    let fleet = rec
+        .iter()
+        .find_map(|(k, v)| match k.as_str() {
+            "fleet" => serde_json::from_value::<Fleet>(v.clone()).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    recorder.main = fleet.main.is_empty() || fleet.main == me;
+    inputs.push(Input::Devices(vec![recorder]));
+}
+
 static EVENTS: OnceLock<(Mutex<Vec<Input>>, Condvar)> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -1867,18 +1893,12 @@ impl Machine {
     fn active_folder(&self) -> PathBuf { folder_of(&self.core) }
 
     fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut Option<Vec<(String, Value)>>) {
-        if !refresh_records(&self.core.link, last) {
-            return;
-        }
-        let rec = last.as_ref().map(Vec::as_slice).unwrap_or_default();
-        inputs.extend(rec_inputs(rec, &self.me, &mut self.seen_acts));
-        let fleet = inputs.iter().rev().find_map(|i| match i { Input::Fleet(f) => Some(f.clone()), _ => None }).unwrap_or_default();
         let folder = folder_of(&self.core);
         let free = crate::library::free_bytes(&folder).unwrap_or(0);
         let kind = kind_of(&self.core);
-        let main = fleet.main.is_empty() || fleet.main == self.me;
         let folder_ok = kind != Device::Tv || self.core.library.is_some();
-        inputs.push(Input::Devices(vec![Recorder { id: self.me.clone(), kind, able: true, main, free, folder: folder_ok }]));
+        let recorder = Recorder { id: self.me.clone(), kind, able: true, main: false, free, folder: folder_ok };
+        record_inputs_for(&self.core.link, &self.me, recorder, &mut self.seen_acts, last, inputs);
     }
 
     fn use_inputs(&mut self, inputs: &mut Vec<Input>) {
@@ -2570,6 +2590,41 @@ mod tests {
         RECORD_COPIES.with(|c| c.set(0));
         assert!(refresh_records(&link, &mut last), "a changed record is noticed");
         assert_eq!(RECORD_COPIES.with(|c| c.get()), 2);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unchanged_wake_still_reports_the_device_with_its_current_room_and_folder() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-device-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        link.keep("rec", "fleet", Some(serde_json::json!({ "main": "main" })));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut last = None;
+        let rec = |free: u64, folder: bool| Recorder { id: "phone".into(), kind: Device::Phone, able: true, main: false, free, folder };
+        let device = |inputs: &[Input]| match inputs.iter().find_map(|i| match i { Input::Devices(d) => Some(d.to_vec()), _ => None }) {
+            Some(d) if d.len() == 1 => d.into_iter().next(),
+            _ => None,
+        };
+        let mut first = Vec::new();
+        record_inputs_for(&link, "phone", rec(ROOM - 1, true), &mut seen, &mut last, &mut first);
+        assert!(first.iter().any(|i| matches!(i, Input::Rules { .. })), "the first wake loads the records");
+        let d = device(&first).expect("the first wake reports the device");
+        assert_eq!((d.main, d.free, d.folder), (false, ROOM - 1, true), "the fleet record decides the main device");
+        RECORD_COPIES.with(|c| c.set(0));
+        let mut second = Vec::new();
+        record_inputs_for(&link, "phone", rec(ROOM, false), &mut seen, &mut last, &mut second);
+        assert_eq!(second.len(), 1, "an unchanged wake sends only the device");
+        assert_eq!(RECORD_COPIES.with(|c| c.get()), 0, "an unchanged wake copies no records");
+        let d = device(&second).expect("an unchanged wake still reports the device");
+        assert_eq!((d.main, d.free, d.folder), (false, ROOM, false), "fresh room and folder reach the coordinator");
+        link.keep("rec", "rule|r1", Some(serde_json::json!({ "id": "r1" })));
+        let mut third = Vec::new();
+        record_inputs_for(&link, "phone", rec(ROOM, true), &mut seen, &mut last, &mut third);
+        assert!(third.iter().any(|i| matches!(i, Input::Rules { rules, .. } if rules.len() == 1)), "a changed record is loaded");
+        let d = device(&third).expect("the device is reported beside changed records");
+        assert_eq!((d.main, d.free, d.folder), (false, ROOM, true), "the fleet record still decides the main device");
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
     }
