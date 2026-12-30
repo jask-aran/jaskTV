@@ -1,1 +1,86 @@
-[]
+[
+  {
+    "id": "ebs",
+    "name": "EbS (Europe by Satellite)",
+    "url": "https://streams.prd.commavservices.eu/live/ebs/index.m3u8",
+    "country": "",
+    "language": "en",
+    "logo": "",
+    "group": "Parliaments and governments",
+    "about": "The European Commission's own channel: press conferences, summits and speeches. © European Union, CC BY 4.0.",
+    "owner": "European Union",
+    "words": "Unless otherwise indicated (e.g. in individual copyright notices), content owned by the EU on this website is licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0). This means that reuse is allowed provided appropriate credit is given and changes made are clearly indicated.",
+    "evidence": "https://audiovisual.ec.europa.eu/en/conditions-of-use",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "ebs-plus",
+    "name": "EbS+",
+    "url": "https://streams.prd.commavservices.eu/live/ebsplus/index.m3u8",
+    "country": "",
+    "language": "en",
+    "logo": "",
+    "group": "Parliaments and governments",
+    "about": "The European Commission's own channel: press conferences, summits and speeches. © European Union, CC BY 4.0.",
+    "owner": "European Union",
+    "words": "Unless otherwise indicated (e.g. in individual copyright notices), content owned by the EU on this website is licensed under the Creative Commons Attribution 4.0 International License (CC BY 4.0). This means that reuse is allowed provided appropriate credit is given and changes made are clearly indicated.",
+    "evidence": "https://audiovisual.ec.europa.eu/en/conditions-of-use",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "senato-tv",
+    "name": "Senato TV",
+    "url": "https://senato-live.morescreens.com/SENATO_1_001/playlist.m3u8",
+    "country": "IT",
+    "language": "it",
+    "logo": "https://webtv.senato.it/themes/custom/senato_webtv/logo.svg",
+    "group": "Parliaments and governments",
+    "about": "The Italian Senate's channel: sittings and events. © Senato della Repubblica, CC BY 3.0 IT.",
+    "owner": "Senato della Repubblica",
+    "words": "L'utilizzo, la riproduzione, l'estrazione di copia, ovvero la distribuzione delle informazioni testuali e degli elementi multimediali disponibili sul sito del Senato è autorizzata esclusivamente nei limiti in cui la stessa avvenga nel rispetto dell'interesse pubblico all'informazione, della licenza di tipo Creative Commons CC-BY indicata, garantendo l'integrità degli elementi riprodotti e mediante indicazione della fonte.",
+    "evidence": "https://www.senato.it/guida-al-sito/avviso-legale",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "dc-network",
+    "name": "DCN, District of Columbia Network",
+    "url": "https://video.oct.dc.gov/out/u/DCN.m3u8",
+    "country": "US",
+    "language": "en",
+    "logo": "",
+    "group": "Local and culture",
+    "about": "Washington DC's city channel: city news, culture and local programmes. © District of Columbia, CC BY 3.0.",
+    "owner": "District of Columbia",
+    "words": "Except for third party content that is copyright protected or for content otherwise noted, content on this site is licensed under a Creative Commons Attribution 3.0 License.",
+    "evidence": "https://entertainment.dc.gov/page/terms-and-conditions-use",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "dc-council",
+    "name": "DCC, DC Council Channel",
+    "url": "https://video.oct.dc.gov/out/u/DCC.m3u8",
+    "country": "US",
+    "language": "en",
+    "logo": "",
+    "group": "Parliaments and governments",
+    "about": "Meetings of the Council of the District of Columbia. © District of Columbia, CC BY 3.0.",
+    "owner": "District of Columbia",
+    "words": "Except for third party content that is copyright protected or for content otherwise noted, content on this site is licensed under a Creative Commons Attribution 3.0 License.",
+    "evidence": "https://entertainment.dc.gov/page/terms-and-conditions-use",
+    "checked": "2026-12-30"
+  },
+  {
+    "id": "tv-maya",
+    "name": "TV Maya",
+    "url": "https://5ca9af4645e15.streamlock.net:443/mayas/videomayas/playlist.m3u8",
+    "country": "GT",
+    "language": "es",
+    "logo": "https://almg.org.gt/wp-content/uploads/2026/07/cropped-Logotipo-ALMG-scaled-1.png",
+    "group": "Local and culture",
+    "about": "The channel of Guatemala's Academy of Mayan Languages, in Mayan languages and Spanish. Shown at the invitation of the Academia de Lenguas Mayas de Guatemala.",
+    "owner": "Shown at the invitation of the Academia de Lenguas Mayas de Guatemala.",
+    "words": "Si desea retrasmitir nuestra señal con la mejor calidad de audio y video puede copiar el siguiente Protocolo de Transmisión (HLS) https://5ca9af4645e15.streamlock.net:443/mayas/videomayas/playlist.m3u8",
+    "evidence": "https://almg.org.gt/",
+    "checked": "2026-12-30"
+  }
+]
