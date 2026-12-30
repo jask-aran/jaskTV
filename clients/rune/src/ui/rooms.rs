@@ -29,6 +29,7 @@ const JOIN_GLYPH: &'static rune::Icon = &icons::ENTER;
 const SHARE_GLYPH: &'static rune::Icon = &icons::SHARE;
 const SEND_GLYPH: &'static rune::Icon = &icons::SEND;
 const COPY_GLYPH: &'static rune::Icon = &icons::COPY;
+const RETRY_GLYPH: &'static rune::Icon = &icons::RETRY;
 
 /// Copy code has a tick only once it was copied.
 fn copy_glyph(copied: bool) -> &'static rune::Icon { if copied { &icons::CHECK } else { COPY_GLYPH } }
@@ -114,7 +115,7 @@ fn room_body(s: &State, tv: bool) -> Vec<El> {
             let code = snap.code.clone();
             out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
             if !code.is_empty() {
-                out.push(pill("room-retry", "Try again", &icons::REMOTE, true, move |s, tx| {
+                out.push(pill("room-retry", "Try again", RETRY_GLYPH, true, move |s, tx| {
                     s.pair_code_edit = rune::TextEdit::new(&code);
                     rooms::join_room(s, tx);
                 }));
@@ -1165,12 +1166,16 @@ mod tests {
         assert!(std::ptr::eq(SHARE_GLYPH, &icons::SHARE));
         assert!(std::ptr::eq(SEND_GLYPH, &icons::SEND));
         assert!(std::ptr::eq(COPY_GLYPH, &icons::COPY));
+        assert!(std::ptr::eq(RETRY_GLYPH, &icons::RETRY));
         assert!(std::ptr::eq(copy_glyph(false), &icons::COPY) && std::ptr::eq(copy_glyph(true), &icons::CHECK));
         let mut rt = runtime(|s| shown(s, room_snapshot("host", "joined", false, false, false)));
         assert!(!says(&rt, "Copied"));
         press_key(&mut rt, "room-copy");
         assert!(rt.take_copy_request().is_some_and(|c| c.content().text().contains("ABCD2345")));
         assert!(says(&rt, "Copied") && std::ptr::eq(copy_glyph(rooms::copied(&rt.state)), &icons::CHECK));
+        // The failed state's Try again button uses the Retry glyph, not a remote.
+        let failed = runtime(|s| shown(s, room_snapshot("guest", "failed", false, false, false)));
+        assert!(has(&failed, "room-retry") && says(&failed, "Couldn't reach the host."));
     }
 
 }
