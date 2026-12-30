@@ -29,9 +29,59 @@
 //!  - POST /api/saves/<id>/retry: requeues a failed download.
 
 use super::*;
+use super::debrid::{Debrid, Play, Service, TorrentRef};
+use super::ext_titles::ExtTitles;
 use crate::search::Named;
 use jasktv_engine::release::Release;
 use std::collections::BTreeMap;
+
+/// A title's details without asking TMDB when it came from an add-on or an import: its stored metadata first.
+fn about_title(core: &Core, titles: &ExtTitles, show: bool, tmdb: i64) -> Option<Value> {
+    titles.details(show, tmdb).or_else(|| details(core, show, tmdb))
+}
+
+/// A bare info hash that a debrid service can be asked about: 40 hex letters, in either case.
+fn info_hash(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Why the last play of a torrent fell back from its debrid service, by media key, only for a short while.
+const NOTE_KEPT: Duration = Duration::from_secs(600);
+const NOTES_MOST: usize = 200;
+static TORRENT_NOTES: std::sync::LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn remember_note(key: &str, note: String) {
+    let mut all = TORRENT_NOTES.lock().unwrap();
+    all.retain(|_, (_, at)| at.elapsed() < NOTE_KEPT);
+    if all.len() >= NOTES_MOST {
+        if let Some(oldest) = all.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) {
+            all.remove(&oldest);
+        }
+    }
+    all.insert(key.to_string(), (note, Instant::now()));
+}
+
+fn forget_note(key: &str) {
+    TORRENT_NOTES.lock().unwrap().remove(key);
+}
+
+/// The note a torrent's last play left when a debrid service was tried and the usual engine took over.
+pub(super) fn torrent_note(key: &str) -> Option<String> {
+    let mut all = TORRENT_NOTES.lock().unwrap();
+    let fresh = all.get(key).filter(|(_, at)| at.elapsed() < NOTE_KEPT).map(|(n, _)| n.clone());
+    if fresh.is_none() {
+        all.remove(key);
+    }
+    fresh
+}
+
+impl Debrid {
+    /// The active service's instant answers for these torrents, by each ref's own hash; nothing for Real-Debrid.
+    pub(super) fn instant_map(&self, core: &Core, refs: &[TorrentRef]) -> HashMap<String, Service> {
+        self.check(core, refs)
+    }
+}
 
 /// Where the library fetches a copy from, as it is kept on disk. Your own copies come through core's /api/direct,
 /// whatever they are: named without core's token, which `Library::own_token` adds when it fetches.
@@ -42,6 +92,14 @@ pub(super) fn saved_address(key: &str, source: String, core: &str) -> String {
     } else {
         source
     }
+}
+
+/// One discovered torrent a debrid cache check is asked about, owned so no list lock is held over the request.
+struct WantedTorrent {
+    hash: String,
+    magnet: String,
+    file: String,
+    size: Option<u64>,
 }
 
 /// A torrent that was found or opened, by its key ("tor|<title>|<hash>", addons.rs).
@@ -143,6 +201,32 @@ impl Api {
         torrents: bool,
         addons: bool,
         policy: SourcePolicy,
+        debrid: &Debrid,
+        titles: &ExtTitles,
+    ) -> Value {
+        self.sources_run(core, ix, show, tmdb, at, torrents, addons, policy, titles, |core, want| {
+            let refs: Vec<TorrentRef> = want
+                .iter()
+                .map(|r| TorrentRef { hash: &r.hash, magnet: &r.magnet, file: &r.file, size: r.size })
+                .collect();
+            debrid.instant_map(core, &refs)
+        })
+    }
+
+    /// The source list itself; `instant` is the debrid cache check, passed in so tests can answer without a provider.
+    #[allow(clippy::too_many_arguments)]
+    fn sources_run(
+        &self,
+        core: &Core,
+        ix: &Index,
+        show: bool,
+        tmdb: i64,
+        at: Option<(i64, i64)>,
+        torrents: bool,
+        addons: bool,
+        policy: SourcePolicy,
+        titles: &ExtTitles,
+        instant: impl FnOnce(&Core, &[WantedTorrent]) -> HashMap<String, Service>,
     ) -> Value {
         let positions = self.positions(core);
         self.recall(ix, show, tmdb);
@@ -156,7 +240,7 @@ impl Api {
                    res: u8,
                    size: Option<u64>| {
             json!({ "key": key, "origin": origin, "from": from, "version": version, "res": res, "size": size,
-                "position": positions.get(key), "probe": probes.get(key),
+                "position": positions.get(key), "probe": probes.get(key), "instant": null,
                 "stream": true, "device": true, "server": origin != "server", "home": origin != "playlist" })
         };
         let matches = |s: Option<i64>, e: Option<i64>| {
@@ -360,7 +444,7 @@ impl Api {
             searched = "not asked";
             if torrents {
                 searched = "done";
-                let about = details(core, show, tmdb);
+                let about = about_title(core, titles, show, tmdb);
                 let named = about.as_ref().and_then(Named::from_details);
                 let imdb = about.as_ref().and_then(|d| d["imdb"].as_str().map(String::from));
                 if let Some(imdb) = imdb {
@@ -458,7 +542,7 @@ impl Api {
         }
         if (torrents || addons) && out.iter().any(|r| r["origin"] == "torrent") {
             torrent_health::count(&mut out);
-            let minutes = details(core, show, tmdb).and_then(|d| d["runtime"].as_f64()).filter(|m| *m > 4.0);
+            let minutes = about_title(core, titles, show, tmdb).and_then(|d| d["runtime"].as_f64()).filter(|m| *m > 4.0);
             let seconds = minutes.unwrap_or(if show { 45.0 } else { 110.0 }) * 60.0;
             let failed = self.failed_torrents.lock().unwrap().clone();
             torrent_health::judge(&mut out, Some(seconds), &failed, &|r| { let (lang, tier, distance, ..) = policy.rank_row(r); (lang, tier, distance) });
@@ -499,7 +583,45 @@ impl Api {
             r["recommended"] = json!(recommended.as_deref().is_some_and(|k| r["key"] == k));
             r["preferred"] = json!(preferred.as_deref().is_some_and(|k| r["key"] == k));
         }
+        // Debrid: every torrent found, add-on magnets and Prowlarr alike, checked together once the whole list is known.
+        // Nothing is kept locked over the provider's answer, and letting a check fail only leaves all of them unknown.
+        let mut want: Vec<WantedTorrent> = Vec::new();
+        let mut ref_rows: Vec<(usize, String)> = Vec::new();
+        for (i, r) in out.iter().enumerate() {
+            if r["origin"] != "torrent" {
+                continue;
+            }
+            let Some(raw) = r["hash"].as_str() else { continue };
+            let hash = raw.trim();
+            if !info_hash(hash) {
+                continue;
+            }
+            let key = r["key"].as_str().unwrap_or("");
+            let known = self.known_torrent(key, hash);
+            let magnet = known
+                .as_ref()
+                .map(|t| t.link.trim())
+                .filter(|l| l.starts_with("magnet:"))
+                .unwrap_or("")
+                .to_string();
+            let file = r["file"]
+                .as_str()
+                .filter(|f| !f.is_empty())
+                .map(str::to_string)
+                .or_else(|| known.as_ref().map(|t| t.name.clone()))
+                .unwrap_or_default();
+            let size = r["size"].as_u64().or_else(|| known.as_ref().and_then(|t| t.size));
+            ref_rows.push((i, hash.to_string()));
+            want.push(WantedTorrent { hash: hash.to_string(), magnet, file, size });
+        }
+        let hits = if torrents && !want.is_empty() { instant(core, &want) } else { HashMap::new() };
+        for (i, hash) in ref_rows {
+            if let Some(service) = hits.get(&hash) {
+                out[i]["instant"] = json!(service.name());
+            }
+        }
         out.sort_by_key(|r| {
+            let torrent = r["origin"] == "torrent";
             (
                 match r["origin"].as_str() {
                     Some("server" | "jellyfin") => 0,
@@ -507,6 +629,8 @@ impl Api {
                     Some("addon") => 2,
                     _ => 3,
                 },
+                // Inside the torrent group only: what the active service already holds comes first.
+                i64::from(torrent && r["instant"].is_null()),
                 torrent_health::place(r),
                 policy.rank_row(r),
                 -r["seeders"].as_i64().unwrap_or(0),
@@ -974,6 +1098,17 @@ impl Api {
             })
     }
 
+    /// A torrent remembered under a key, else one with that hash, from the lists or the ones opened before.
+    fn known_torrent(&self, key: &str, hash: &str) -> Option<Torrent> {
+        let held = { self.opened_torrents.lock().unwrap().get(key).cloned() };
+        let held = held.or_else(|| self.torrents.lock().unwrap().get(key).cloned());
+        if held.is_some() {
+            return held;
+        }
+        let opened = { self.opened_torrents.lock().unwrap().values().find(|t| t.hash.eq_ignore_ascii_case(hash)).cloned() };
+        opened.or_else(|| self.torrents.lock().unwrap().values().find(|t| t.hash.eq_ignore_ascii_case(hash)).cloned())
+    }
+
     /// Where a torrent key's file streams from, through TorrServer on `host` (the address the asker reached this PC
     /// on; 127.0.0.1 for the server's own use).
     ///
@@ -1001,7 +1136,7 @@ impl Api {
         };
         let found = |of: &dyn Fn(&Value) -> bool| {
             let ix = self.index()?;
-            let list = self.sources(core, &ix, title.show, title.tmdb, title.at, true, true, SourcePolicy::default());
+            let list = self.sources_run(core, &ix, title.show, title.tmdb, title.at, true, true, SourcePolicy::default(), &self.titles, |_, _| HashMap::new());
             let key = list["sources"].as_array()?.iter().find(|r| of(r))?["key"].as_str()?.to_string();
             held(&key)
         };
@@ -1020,6 +1155,49 @@ impl Api {
         self.opened_torrent(core, key, t);
         // Core's own use of it needs the whole address.
         Some(if host == "127.0.0.1" && to.starts_with('/') { format!("{}{to}", core.link.local_url()) } else { to })
+    }
+
+    /// Plays a torrent key: through the active debrid service when it already has it (Real-Debrid only when a person
+    /// pressed play, as it has no cache check), else through this machine's TorrServer. A service that was tried and
+    /// couldn't give a link falls back to the usual engine, with a note saying why.
+    pub(super) fn play_torrent(&self, core: &Core, key: &str, host: &str, debrid: &Debrid) -> Option<String> {
+        let title = addons::Key::parse(key).filter(addons::Key::torrent)?;
+        forget_note(key);
+        let (hash, _) = title.hash();
+        let hash = hash.trim().to_string();
+        if !info_hash(&hash) {
+            return self.torrent_url(core, key, host);
+        }
+        let known = self.known_torrent(key, &hash).unwrap_or_else(|| Torrent {
+            link: format!("magnet:?xt=urn:btih:{hash}"),
+            hash: hash.clone(),
+            ..Default::default()
+        });
+        let magnet = known.link.trim();
+        let magnet = if magnet.starts_with("magnet:") { magnet.to_string() } else { String::new() };
+        let r = TorrentRef { hash: &hash, magnet: &magnet, file: &known.name, size: known.size };
+        let at = title.at.map(|(s, e)| {
+            (
+                s.clamp(0, i64::from(u32::MAX)) as u32,
+                e.clamp(0, i64::from(u32::MAX)) as u32,
+            )
+        });
+        let active = debrid.status(core)["active"].as_str().map(str::to_string);
+        let try_provider = match active.as_deref() {
+            Some("realdebrid") => true,
+            Some(_) => debrid.instant_map(core, std::slice::from_ref(&r)).get(&hash).is_some(),
+            None => false,
+        };
+        if try_provider {
+            match debrid.open(core, &r, at) {
+                Play::Link { url, .. } => {
+                    self.opened_torrent(core, key, known);
+                    return Some(url);
+                }
+                Play::Fallback(note) => remember_note(key, note),
+            }
+        }
+        self.torrent_url(core, key, host)
     }
 
     /// For a title the add-ons have no link for but do have torrents of, or whose links wouldn't play: the best torrent, as Play
@@ -1099,5 +1277,260 @@ impl Api {
             }
         }
         json!({ "ok": errors.is_empty(), "queued": ids.len(), "ids": ids, "errors": errors })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jasktv-sources-{tag}-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn config(prowlarr: &str, torrserver: &str) -> crate::Config {
+        crate::Config {
+            listen: "127.0.0.1:0".into(),
+            account_server: String::new(),
+            prowlarr_url: prowlarr.into(),
+            prowlarr_key: if prowlarr.is_empty() { String::new() } else { "test-key".into() },
+            torrserver_url: torrserver.into(),
+            torrserver_public_url: String::new(),
+            max_results: 50,
+            services: Vec::new(),
+            torrent_cache_gb: 0.0,
+            image_cache_gb: 0.0,
+            role: "full".into(),
+            advertise: Vec::new(),
+            public_url: String::new(),
+            library_dir: String::new(),
+        }
+    }
+
+    fn core_at(tag: &str, cfg: crate::Config) -> (Arc<Core>, PathBuf) {
+        let dir = temp_dir(tag);
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
+        let matcher = crate::matcher::Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let shared = crate::shared::Shared::new(link.clone(), matcher.clone(), provider.clone(), dir.join("shared"));
+        let guides = crate::guides::Guides::new(link.clone(), matcher.clone(), provider.clone(), dir.join("guides"));
+        let images = Arc::new(crate::images::Images::new(dir.join("images"), 0));
+        let meta = Arc::new(crate::meta::Meta::new(dir.join("meta")));
+        let anime = crate::anime::Anime::nobody(&dir.join("anime"));
+        let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
+        let search = crate::search::Search::new(cfg, services.clone());
+        let api = crate::api::Api::new(dir.join("api"));
+        let core = Arc::new(Core {
+            account_panel: String::new(),
+            listen: "127.0.0.1:0".into(),
+            tickets: Default::default(),
+            hosts: Vec::new(),
+            shared,
+            guides,
+            status_now: std::sync::atomic::AtomicBool::new(false),
+            search,
+            link,
+            provider,
+            matcher,
+            services,
+            lan,
+            tv: Default::default(),
+            images,
+            meta,
+            anime,
+            library: None,
+            media: None,
+            api,
+        });
+        (core, dir)
+    }
+
+    /// One local server: an add-on with a direct stream and a torrent, Prowlarr's search, and TorrServer's stat.
+    fn local_server(addon_hash: &str, prowlarr_hash: &str) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let (a, b) = (addon_hash.to_string(), prowlarr_hash.to_string());
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let url = r.url().to_string();
+                let body = if url.contains("/manifest.json") {
+                    json!({ "id": "k", "name": "Torr", "resources": ["stream"], "types": ["movie", "series"], "idPrefixes": ["tt"] })
+                } else if url.contains("/stream/movie/tt77.json") {
+                    json!({ "streams": [
+                        { "name": "Direct 720p", "title": "Film.2020.720p.mkv", "url": "https://cdn.example/film.mkv", "behaviorHints": { "filename": "Film.2020.720p.mkv" } },
+                        { "name": "Magnet 2160p", "title": "Film.2020.2160p.mkv", "infoHash": a.clone(), "fileIdx": 0, "behaviorHints": { "filename": "Film.2020.2160p.mkv" } }
+                    ] })
+                } else if url.contains("/api/v1/search") {
+                    let item = json!({ "title": "Film 2020 1080p BluRay", "indexer": "Test", "size": 2_000_000_000u64, "seeders": 1,
+                        "infoHash": b.clone(), "magnetUrl": format!("magnet:?xt=urn:btih:{b}"), "protocol": "torrent" });
+                    json!([item])
+                } else if url.contains("/stream/stat") {
+                    json!({ "file_stats": [{ "id": 0, "path": "Film.mkv", "length": 100 }] })
+                } else {
+                    let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                    continue;
+                };
+                let _ = r.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        });
+        base
+    }
+
+    fn install_addon(core: &Core, base: &str) {
+        core.link
+            .put_and_share("st", "stremioAddons", json!([{ "manifestUrl": format!("{base}/k/manifest.json"), "name": "Torr" }]), |_| {})
+            .unwrap();
+    }
+
+    /// Cinemeta's answer, already kept, so details("movie", 77) asks nobody for a TMDB key.
+    fn cinemeta(dir: &PathBuf, id: i64, imdb: &str) {
+        let meta = dir.join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let mut ids = serde_json::Map::new();
+        ids.insert(format!("movie:{id}"), json!(imdb));
+        std::fs::write(meta.join("cinemeta-ids.json"), serde_json::to_vec(&Value::Object(ids)).unwrap()).unwrap();
+        let key = format!("cinemeta meta/movie/{imdb}.json");
+        let body = json!({ "meta": { "id": imdb, "type": "movie", "name": "Film", "year": "2020", "imdb_id": imdb,
+            "poster": "https://img.example/p.jpg", "background": "https://img.example/b.jpg", "description": "About it.",
+            "released": "2020-01-01T00:00:00.000Z", "releaseInfo": "2020", "imdbRating": "7.5", "runtime": "100 min", "genres": ["Drama"], "videos": [] } });
+        std::fs::write(meta.join(format!("{:x}.json", Sha256::digest(key.as_bytes()))), serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn no_debrid_key_leaves_rows_as_they_were_with_only_instant_null() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = local_server(&a, &b);
+        let (core, dir) = core_at("no-key", config(&base, &base));
+        let titles = ExtTitles::at(&dir);
+        install_addon(&core, &base);
+        cinemeta(&dir, 77, "tt77");
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        let out = core.api.sources(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &Debrid::new(), &titles);
+        let rows = out["sources"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["origin"] == "addon"), "{out}");
+        assert_eq!(rows.iter().filter(|r| r["origin"] == "torrent").count(), 2, "{out}");
+        assert!(rows.iter().all(|r| r.get("instant").is_some_and(|v| v.is_null())), "every row has instant:null");
+        let origins: Vec<&str> = rows.iter().map(|r| r["origin"].as_str().unwrap()).collect();
+        let first_torrent = origins.iter().position(|o| *o == "torrent").unwrap();
+        assert!(origins[..first_torrent].iter().all(|o| *o == "addon"), "{origins:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addon_and_prowlarr_torrents_are_checked_together_and_instant_sorts_first_in_their_group() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = local_server(&a, &b);
+        let (core, dir) = core_at("batch", config(&base, &base));
+        let titles = ExtTitles::at(&dir);
+        install_addon(&core, &base);
+        cinemeta(&dir, 77, "tt77");
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        // With no instant answer, whatever the engine's own order is.
+        let plain = core.api.sources_run(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &titles, |_, _| HashMap::new());
+        let normal: Vec<String> = plain["sources"].as_array().unwrap().iter()
+            .filter(|r| r["origin"] == "torrent").filter_map(|r| r["hash"].as_str().map(str::to_string)).collect();
+        assert_eq!(normal.len(), 2, "{plain}");
+        let late = normal[1].clone();
+        let service = if late == a { Service::Premiumize } else { Service::TorBox };
+        let asked = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let log = asked.clone();
+        let late_for_check = late.clone();
+        let out = core.api.sources_run(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &titles, move |_, refs| {
+            log.lock().unwrap().push(refs.iter().map(|r| r.hash.to_string()).collect());
+            HashMap::from([(late_for_check, service)])
+        });
+        {
+            let calls = asked.lock().unwrap();
+            assert_eq!(calls.len(), 1, "one check request for all torrents");
+            let mut got = calls[0].clone();
+            got.sort();
+            let mut want = vec![a.clone(), b.clone()];
+            want.sort();
+            assert_eq!(got, want, "add-on magnet and Prowlarr torrent together");
+        }
+        let rows = out["sources"].as_array().unwrap();
+        let by_hash = |h: &str| rows.iter().find(|r| r["hash"].as_str() == Some(h)).unwrap();
+        assert_eq!(by_hash(&late)["instant"].as_str(), Some(service.name()));
+        assert!(by_hash(&normal[0])["instant"].is_null());
+        assert!(rows.iter().filter(|r| r["origin"] != "torrent").all(|r| r["instant"].is_null()));
+        let origins: Vec<&str> = rows.iter().map(|r| r["origin"].as_str().unwrap()).collect();
+        let first_torrent = origins.iter().position(|o| *o == "torrent").unwrap();
+        assert!(origins[..first_torrent].iter().all(|o| *o != "torrent"), "only inside the torrent group");
+        let order: Vec<&str> = rows.iter().filter(|r| r["origin"] == "torrent").filter_map(|r| r["hash"].as_str()).collect();
+        assert_eq!(order, [late.as_str(), normal[0].as_str()], "the instant torrent comes first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realdebrid_is_never_marked_instant_in_the_list() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = local_server(&a, &b);
+        let (core, dir) = core_at("rd", config(&base, &base));
+        let titles = ExtTitles::at(&dir);
+        install_addon(&core, &base);
+        cinemeta(&dir, 77, "tt77");
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        let out = core.api.sources(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &Debrid::new(), &titles);
+        let rows = out["sources"].as_array().unwrap();
+        assert_eq!(rows.iter().filter(|r| r["origin"] == "torrent").count(), 2);
+        assert!(rows.iter().all(|r| r["instant"].is_null()), "Real-Debrid has no documented cache check");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_falls_back_to_the_engine_and_records_the_note() {
+        let base = local_server(&"a".repeat(40), &"b".repeat(40));
+        let (core, dir) = core_at("play", config(&base, &base));
+        let hash = "c".repeat(40);
+        let key = format!("tor|movie:77|{hash}");
+        core.link
+            .put_and_share("st", "debrid", json!({ "service": "realdebrid", "key": "rd-secret" }), |_| {})
+            .unwrap();
+        core.api.opened_torrents.lock().unwrap().insert(
+            key.clone(),
+            Torrent {
+                link: format!("magnet:?xt=urn:btih:{hash}\nbad"),
+                name: "Film.mkv".into(),
+                hash: hash.clone(),
+                from: "Test".into(),
+                size: Some(100),
+                at: 0,
+            },
+        );
+        let url = core.api.play_torrent(&core, &key, "127.0.0.1", &Debrid::new()).expect("the engine takes over");
+        assert!(url.starts_with(&base) && url.contains("/stream/"), "{url}");
+        let note = torrent_note(&key).expect("the fallback is noted");
+        assert!(note.contains("Playing it another way") && !note.contains("rd-secret"), "{note}");
+        core.link.remove_and_share("st", "debrid", |_| {}).unwrap();
+        let again = core.api.play_torrent(&core, &key, "127.0.0.1", &Debrid::new()).expect("the engine opens");
+        assert!(again.starts_with(&base));
+        assert!(torrent_note(&key).is_none(), "an old note doesn't linger into the next play");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_title_uses_its_stored_metadata_for_prowlarr_without_tmdb() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let base = local_server(&a, &b);
+        let (core, dir) = core_at("local", config(&base, &base));
+        let titles = ExtTitles::at(&dir);
+        let id = titles
+            .put(false, "tt77", json!({ "id": "tt77", "type": "movie", "name": "Film", "year": 2020, "imdb_id": "tt77", "runtime": 100 }))
+            .unwrap();
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        let out = core.api.sources_run(&core, &ix, false, id, None, true, false, SourcePolicy::default(), &titles, |_, _| HashMap::new());
+        let rows = out["sources"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["origin"] == "torrent" && r["from"] == "Test"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
