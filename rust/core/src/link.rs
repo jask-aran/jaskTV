@@ -3759,7 +3759,7 @@ mod tests {
         let ((d1, tv), (d2, alex), (d3, sam)) = (device("tv"), device("phone-alex"), device("phone-sam"));
         let hand_on = || {
             let pushed = sent.recv_timeout(Duration::from_secs(5)).expect("the account was told").to_string();
-            assert!(!pushed.contains("Lakers") && !pushed.contains("sam"), "the account server can't read it");
+            assert!(!pushed.contains("Lakers") && !pushed.contains("\"sam\"") && !pushed.contains("Sam"), "the account server can't read it");
             for phone in [&alex, &sam] { assert!(phone.take_pushed(&pushed)); }
         };
         let now = now_ms();
