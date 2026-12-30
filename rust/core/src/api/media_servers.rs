@@ -630,9 +630,6 @@ impl Servers {
         }
         out
     }
-    pub(super) fn resolve_id(&self, core: &Core, id: &str) -> bool {
-        self.resolve(&core.link, id).is_some()
-    }
     pub(super) fn contains(&self, core: &Core, id: &str) -> bool {
         self.contains_in(&core.link, id)
     }
@@ -835,12 +832,12 @@ impl Servers {
         });
     }
 
-    pub(super) fn image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {
+    pub(super) fn image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str, legacy: Option<&str>) {
         if !matches!(kind, "Primary" | "Backdrop") {
             let _ = request.respond(tiny_http::Response::empty(404));
             return;
         }
-        let Some((request, adapter, c, item)) = self.resolve_image(&core.link, request, id) else {
+        let Some((request, adapter, c, item)) = self.resolve_image(&core.link, request, id, legacy) else {
             return;
         };
         let url = adapter.image_url(&c, &format!("{item}/{kind}"));
@@ -867,8 +864,12 @@ impl Servers {
             None,
         ));
     }
-    fn resolve_image(&self, link: &Link, request: tiny_http::Request, id: &str) -> Option<(tiny_http::Request, Arc<dyn ServerAdapter>, Connection, String)> {
-        let Some((_, adapter, c, item)) = self.resolve(link, id) else {
+    fn resolve_image(&self, link: &Link, request: tiny_http::Request, id: &str, legacy: Option<&str>) -> Option<(tiny_http::Request, Arc<dyn ServerAdapter>, Connection, String)> {
+        let found = self.resolve(link, id).or_else(|| {
+            let legacy = legacy?;
+            self.resolve(link, &format!("{legacy}{id}"))
+        });
+        let Some((_, adapter, c, item)) = found else {
             let _ = request.respond(tiny_http::Response::empty(404));
             return None;
         };
@@ -1601,6 +1602,44 @@ mod tests {
         assert_eq!(called.load(Ordering::SeqCst), 0, "no server connection means no refresh");
         assert_eq!(rounds, 0);
         assert!(read.is_some_and(|(c, _)| c.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_id_is_resolved_once_and_a_bare_id_still_finds_jellyfin() {
+        let (link, dir) = empty_link("image-resolve");
+        add_connection(&link, Kind::Jellyfin.setting(), "http://jellyfin.test", "Jellyfin");
+        let servers = Servers::new(dir.join("cache"));
+        let c = connections(&link, Kind::Jellyfin).into_iter().next().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let link2 = link.clone();
+        let prefixed = format!("{}item123", prefix(Kind::Jellyfin, &c));
+        let worker = std::thread::spawn(move || {
+            for (id, legacy, expect, resolves) in [
+                (prefixed.as_str(), Some("jf-"), "item123", 1),
+                ("item123", Some("jf-"), "item123", 2),
+            ] {
+                let request = server.recv().unwrap();
+                CONNECTION_CLONES.with(|c| c.set(0));
+                RESOLVES.with(|n| n.set(0));
+                let (request, _adapter, got, item) = servers.resolve_image(&link2, request, id, legacy).expect("image id resolves");
+                assert_eq!(got.key, "jellyfinConnection");
+                assert_eq!(item, expect);
+                assert_eq!(RESOLVES.with(|n| n.get()), resolves, "an image request resolved unnecessarily");
+                assert_eq!(CONNECTION_CLONES.with(|c| c.get()), 0, "the image id copied a connection");
+                let _ = request.respond(tiny_http::Response::empty(200));
+            }
+        });
+        use std::io::{BufRead, BufReader, Write};
+        for _ in 0..2 {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream.write_all(b"GET /img/jellyfin/x/Primary HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        }
+        worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

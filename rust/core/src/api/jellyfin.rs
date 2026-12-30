@@ -101,8 +101,7 @@ impl Jellyfin {
         self.servers.serve(core, request, id)
     }
     pub(super) fn image(&self, core: &Core, request: tiny_http::Request, id: &str, kind: &str) {
-        let id = if self.servers.resolve_id(core, id) { id.to_string() } else { format!("jf-{id}") };
-        self.servers.image(core, request, &id, kind);
+        self.servers.image(core, request, id, kind, Some(Kind::Jellyfin.prefix()));
     }
     pub(super) fn report(&self, core: &Core, id: &str, milliseconds: i64, final_: bool) {
         self.servers.report(core, id, milliseconds, final_)
