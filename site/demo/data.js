@@ -169,7 +169,7 @@ const downloads = () => {
     const { t, from, at } = asked, got = Math.min(from.size, (Date.now() - at) / 1000 * 95e6);
     items.push({ id: "d1", kind: kindOf(t), tmdb: t.tmdb, title: t.title, year: t.year, label: `${from.from} · ${from.version}`, poster: card(t).poster, state: got < from.size ? "running" : "done", size: from.size, got, speed: 95e6, added: at, updated_at: Date.now(), source_key: from.key });
   }
-  return { to: "server", server: SERVER.name, torrents_here: false, mobile: false, places: [{ id: "here", name: "MacBook", kind: "desktop", folder: "~/Movies/jaskTV", own_folder: true, used: 0, free: 2.1e11, items: [] }, { id: "server", name: SERVER.name, kind: "desktop", folder: "D:\\Library", own_folder: true, used: 9.4e11, free: 4.1e11, items }] };
+  return { to: "server", server: SERVER.name, torrents_here: false, mobile: false, places: [{ id: "here", name: "MacBook", kind: "desktop", folder: "~/Movies/Almanac", own_folder: true, used: 0, free: 2.1e11, items: [] }, { id: "server", name: SERVER.name, kind: "desktop", folder: "D:\\Library", own_folder: true, used: 9.4e11, free: 4.1e11, items }] };
 };
 const SERVER = { core: true, name: "Living room PC", account: "signed_in", version: "1.3" };
 const find = (kind, id) => ALL.find((t) => kindOf(t) === kind && t.tmdb === Number(id));

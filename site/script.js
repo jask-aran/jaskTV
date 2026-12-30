@@ -206,7 +206,7 @@ class Hand {
   /** What a phone says over whatever is on it, as it says a reminder; a press on it is the phone's to answer. */
   async told(title, text) {
     this.notice ??= this.canvas.parentElement.appendChild(Object.assign(document.createElement("div"), { className: "notice" }));
-    this.notice.replaceChildren(Object.assign(document.createElement("img"), { src: "/site/icon.png", alt: "" }), Object.assign(document.createElement("b"), { textContent: title }), Object.assign(document.createElement("span"), { textContent: text }));
+    this.notice.replaceChildren(Object.assign(document.createElement("img"), { src: "/site/almanac.png", alt: "" }), Object.assign(document.createElement("b"), { textContent: title }), Object.assign(document.createElement("span"), { textContent: text }));
     this.notice.offsetWidth; this.notice.classList.add("on"); await this.rest(2100);
   }
   async answer(page) {

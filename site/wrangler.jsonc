@@ -1,4 +1,5 @@
-// The website, on two routes in front of the account server's name (jasktv.jask-aran.com): the front page and /site/.
+// The website, at almanac.jask-aran.com, and on routes in front of the account server's name (jasktv.jask-aran.com): the front
+// page and /site/.
 // Requests for files are free on Cloudflare, with no limit on them. Its code (server/index.js) has clubs' badges,
 // under /site/live/, and the film, which Safari only plays from a server that sends a piece of it when asked.
 {
@@ -9,6 +10,8 @@
   "main": "server/index.js",
   "assets": { "directory": "../build/site", "binding": "ASSETS", "run_worker_first": ["/site/demo/clips/*", "/site/app/app_bg.wasm", "/site/legacy/app/app_bg.wasm"] },
   "routes": [
+    // The name it has since 2026-12-30, all its own. Signing in stays at the old one: a passkey only works where it was made.
+    { "pattern": "almanac.jask-aran.com", "custom_domain": true },
     { "pattern": "jasktv.jask-aran.com/", "zone_name": "jask-aran.com" },
     { "pattern": "jasktv.jask-aran.com/legacy", "zone_name": "jask-aran.com" },
     { "pattern": "jasktv.jask-aran.com/site/*", "zone_name": "jask-aran.com" }
