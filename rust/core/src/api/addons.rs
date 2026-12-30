@@ -1370,13 +1370,14 @@ impl Addons {
         // The address behind the add-on's own may be only for whoever asked, so another device gets the add-on's.
         let here = core.link.in_app();
         let imdb = || details(core, title.show, title.tmdb).and_then(|d| d["imdb"].as_str().map(String::from));
-        let opened = self.open(every(core, title.show, title.tmdb), &title, largest(core, title.show), here, &imdb, &look);
+        let opened = self.open(|| every(core, title.show, title.tmdb), &title, largest(core, title.show), here, &imdb, &look);
         self.remember(core);
         opened
     }
 
-    /// `look`: how a link is looked at; a test has its own.
-    fn open(&self, addons: Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
+    /// `look`: how a link is looked at; a test has its own. `addons` is only built when the answer isn't at hand, since a
+    /// player asks for the same link several times.
+    fn open(&self, addons: impl FnOnce() -> Vec<Addon>, key: &Key, largest: Option<u64>, here: bool, imdb: &dyn Fn() -> Option<String>,
         look: &dyn Fn(&Stream, Duration) -> Look) -> Option<(String, Vec<(String, String)>)> {
         let slot = self.slot(&key.text());
         let mut slot = slot.lock().unwrap();
@@ -1394,7 +1395,7 @@ impl Addons {
                 self.kept.lock().unwrap().retain(|place, (since, _)| !place.ends_with(&title) || since.elapsed() < AGAIN);
             }
         }
-        let open = self.first_film(addons, key, largest, here, imdb, look);
+        let open = self.first_film(addons(), key, largest, here, imdb, look);
         let out = open.as_ref().ok().map(|o| (o.url.clone(), o.headers.clone()));
         *slot = Some(Given { at: Instant::now(), open });
         out

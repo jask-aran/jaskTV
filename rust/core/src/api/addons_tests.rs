@@ -198,7 +198,7 @@ fn a_copy_that_will_not_play_gives_way_to_the_next() {
         seen.lock().unwrap().push(url.to_string());
         if url.ends_with('1') { Look::Not(Did::Refused) } else { Look::Film(format!("{url}/film")) }
     };
-    let open = |k: &Key| addons.open(vec![one.clone()], k, None, true, &|| None, &look).map(|x| x.0);
+    let open = |k: &Key| addons.open(|| vec![one.clone()], k, None, true, &|| None, &look).map(|x| x.0);
     assert_eq!(open(&title).as_deref(), Some("https://x/2/film"));
     assert_eq!(open(&title).as_deref(), Some("https://x/2/film"), "asked again at once, it isn't looked at again");
     assert_eq!(*seen.lock().unwrap(), ["https://x/1", "https://x/2"]);
@@ -216,7 +216,7 @@ fn a_copy_that_will_not_play_gives_way_to_the_next() {
     let chosen = Key { addon: one.id.clone(), pick: streams[0].pick.clone(), ..title.clone() };
     let fresh = Addons::default();
     hold(&fresh);
-    assert_eq!(fresh.open(vec![one.clone()], &chosen, None, false, &|| None, &look).map(|x| x.0).as_deref(), Some("https://x/2"), "another device gets the add-on's own address");
+    assert_eq!(fresh.open(|| vec![one.clone()], &chosen, None, false, &|| None, &look).map(|x| x.0).as_deref(), Some("https://x/2"), "another device gets the add-on's own address");
     let told = fresh.opened(&chosen.text());
     assert_eq!(told["note"], "That copy was removed by its service. This is another 4K copy.");
     assert_eq!(Key::parse(told["copy"].as_str().unwrap()).unwrap().pick, streams[1].pick);
@@ -1075,4 +1075,23 @@ fn torrent_rows_stay_when_no_addon_serves_streams() {
     assert!(only_torrents_unless(other.clone(), false).is_empty());
     assert_eq!(only_torrents_unless(other, true).len(), 2);
     assert_eq!(only_torrents_unless(rows, true).len(), 2);
+}
+
+
+#[test]
+fn an_opening_handed_out_again_does_not_build_the_addon_list_again() {
+    let one = Addon::new("https://one.example/manifest.json", "One").map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a }).unwrap();
+    let addons = Addons::default();
+    let streams = read_streams(&json!({ "streams": [{ "name": "A 1080p", "title": "F.1080p.mkv", "url": "https://x/1" }] }));
+    addons.kept.lock().unwrap().insert(format!("{}|false|7|None", one.id), (Instant::now(), Some(Arc::new(streams))));
+    let title = key("add|any|movie:7|h0");
+    let builds = std::sync::atomic::AtomicUsize::new(0);
+    let look = |_: &Stream, _: Duration| Look::Film("https://x/film".into());
+    let mut open = || addons.open(|| {
+        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec![one.clone()]
+    }, &title, None, true, &|| None, &look);
+    assert_eq!(open().map(|(url, _)| url).as_deref(), Some("https://x/film"));
+    assert_eq!(open().map(|(url, _)| url).as_deref(), Some("https://x/film"), "the second ask uses the opening at hand");
+    assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1, "the add-on list is built once, not for every ask");
 }
