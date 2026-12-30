@@ -8987,6 +8987,8 @@ struct DesktopDensePlan {
     aspect: bool,
     fullscreen: bool,
     pip: bool,
+    /// Watch alongside fits directly on the toolbar (only a computer's toolbar draws it).
+    alongside: bool,
     more: bool,
     more_label: bool,
 }
@@ -9019,6 +9021,7 @@ fn desktop_dense_plan_width(
     if plan.aspect { width += btn; children += 1.0; }
     if plan.fullscreen { width += btn; children += 1.0; }
     if plan.pip { width += btn; children += 1.0; }
+    if plan.alongside { width += btn; children += 1.0; }
     if plan.more { width += if plan.more_label { DESKTOP_DENSE_OVERFLOW_MORE_W } else { btn }; children += 1.0; }
     width + gap * (children - 1.0).max(0.0)
 }
@@ -9052,9 +9055,13 @@ fn desktop_dense_plan(
     quiet: bool,
     // A live stream that can be gone back in.
     rewinds: bool,
+    // Watch alongside is offered for this picture.
+    alongside: bool,
 ) -> DesktopDensePlan {
     let labels = row_secondary && !compact;
     let skips = (!live || rewinds) && !centre;
+    let direct_alongside = alongside && !centre && !tv;
+    let more_for_alongside = alongside && (centre || tv);
     let all = DesktopDensePlan {
         pause: !centre,
         skips,
@@ -9074,8 +9081,9 @@ fn desktop_dense_plan(
         aspect: true,
         fullscreen,
         pip,
-        more: false,
-        more_label: false,
+        alongside: direct_alongside,
+        more: more_for_alongside,
+        more_label: more_for_alongside && bar_w >= 480.0,
     };
     let width_of = |p: &DesktopDensePlan| desktop_dense_plan_width(p, btn, gap, time_w, sleep_active);
     if width_of(&all) <= bar_w { return all; }
@@ -9116,6 +9124,7 @@ fn desktop_dense_plan(
     enable!(sleep = row_secondary);
     enable!(pip = pip);
     enable!(mute = !tv || quiet);
+    enable!(alongside = direct_alongside);
     picked
 }
 
@@ -9125,7 +9134,7 @@ mod desktop_player_tests {
 
     #[test]
     fn wide_desktop_keeps_full_dense_controls_without_more() {
-        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false, false);
+        let full = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, false, true, true, false, false, false, false, false, false, false);
         assert!(!full.more);
         assert!(full.skips && full.next && full.mute && full.volume && full.time);
         assert!(full.devices && full.tracks && full.tracks_label && full.speed);
@@ -9137,7 +9146,7 @@ mod desktop_player_tests {
     fn narrow_desktop_collapses_over_right_side_controls_into_more() {
         // 800pt usable bar: make room for More and keep transport/time/seek chrome; right side
         // controls overflow on the same controls row rather than wrapping to a third line.
-        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
+        let p = desktop_dense_plan(800.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time && p.skips && p.mute && p.next);
         assert!(p.aspect && p.fullscreen);
@@ -9147,36 +9156,53 @@ mod desktop_player_tests {
 
     #[test]
     fn very_narrow_desktop_still_fits_pause_time_and_more() {
-        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
+        let p = desktop_dense_plan(560.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false, false);
         assert!(p.more);
         assert!(p.time);
         assert!(desktop_dense_plan_width(&p, 44.0, 10.0, 110.5, false) <= 560.0);
         // At an absurd width only the mandatory Pause pill, spacer and More pill remain.
-        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false);
+        let tiny = desktop_dense_plan(240.0, 44.0, 10.0, 110.5, true, true, false, true, true, true, true, true, true, false, false, false, false, false, false, false);
         let expected = DesktopDensePlan { pause: true, more: true, more_label: false, ..Default::default() };
         assert_eq!(tiny, expected);
     }
 
     #[test]
     fn active_sleep_pill_is_budgeted() {
-        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false);
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(wide.sleep && !wide.more);
         let bar_w = desktop_dense_plan_width(&wide, 44.0, 10.0, 110.5, true) - 1.0;
-        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false);
+        let tight = desktop_dense_plan(bar_w, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
         assert!(tight.more);
         assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, true) <= bar_w);
+    }
+
+    #[test]
+    fn watch_alongside_is_direct_only_with_slack_and_otherwise_behind_more() {
+        let wide = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, true);
+        assert!(wide.alongside && !wide.more, "a wide toolbar shows it directly: {wide:?}");
+        // A row that fits without Watch alongside but not with it must show the More pill so the sheet keeps it reachable.
+        let standard = desktop_dense_plan(1544.0, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, false);
+        let exact = desktop_dense_plan_width(&standard, 44.0, 10.0, 110.5, false);
+        let tight = desktop_dense_plan(exact, 44.0, 10.0, 110.5, false, true, false, true, true, true, true, true, true, true, false, false, false, false, false, true);
+        assert!(tight.more, "the row makes room for More: {tight:?}");
+        assert!(desktop_dense_plan_width(&tight, 44.0, 10.0, 110.5, false) <= exact);
+        // A phone on its side and a TV fit the ordinary row without More, so the More pill must be added for it.
+        let phone = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, false, false, false, false, true);
+        assert!(phone.more && desktop_dense_plan_width(&phone, 44.0, 8.0, 110.5, true) <= 732.0);
+        let tv = desktop_dense_plan(878.0, 41.0, 5.0, 92.0, false, true, false, true, true, true, true, true, false, false, false, false, true, false, false, true);
+        assert!(tv.more && desktop_dense_plan_width(&tv, 41.0, 5.0, 92.0, false) <= 878.0);
     }
 
     #[test]
     fn a_phone_on_its_side_shows_every_control_without_more() {
         // 732pt: a Galaxy S25 on its side, clear of the camera on both sides. An episode with one to follow and a
         // sleep timer running is the widest row there is.
-        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false);
+        let p = desktop_dense_plan(732.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, true, true, true, false, false, false, false);
         assert!(!p.more, "{p:?}");
         assert!(!p.pause && !p.skips, "those are in the middle of the picture");
         assert!(p.tracks && p.speed && p.sources && p.episodes && p.sleep && p.aspect && p.pip && p.devices && p.next && p.mute);
         // Upright, the rest waits behind More and the row still fits.
-        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false);
+        let up = desktop_dense_plan(328.0, 44.0, 8.0, 110.5, true, true, false, true, true, true, true, true, false, false, true, true, false, false, false, false);
         assert!(up.more && !up.mute);
         assert!(desktop_dense_plan_width(&up, 44.0, 8.0, 110.5, false) <= 328.0);
     }
@@ -9219,10 +9245,10 @@ mod tv_player_row_tests {
             for (show, sleeping) in [(false, false), (true, false), (true, true)] {
                 let time_w = player_time_width(time, tv_metrics::PLAYER_TIME);
                 let (btn, gap, secondary) = player_row_density(bar_w, true, false, time_w);
-                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, false, false);
+                let p = desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, false, false, false);
                 assert!(!p.more && !p.volume, "{time} show {show}: {p:?}");
                 assert!(!p.mute, "the remote has it");
-                assert!(desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, true, false).mute, "muted, it can be put back");
+                assert!(desktop_dense_plan(bar_w, btn, gap, time_w, false, secondary, false, show, true, true, show, true, false, sleeping, false, false, true, true, false, false).mute, "muted, it can be put back");
                 assert!(p.pause && p.skips && p.time && p.devices && p.tracks && p.speed && p.sources && p.sleep && p.aspect);
                 assert_eq!((p.next, p.episodes), (show, show));
                 assert!(desktop_dense_plan_width(&p, btn, gap, time_w, sleeping) <= bar_w);
@@ -9519,6 +9545,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
             bar_w_early, btn, bar_gap, desktop_time_w, compact, row_secondary, live,
             !p.queue.is_empty(), direct_tracks, if live { s.can_choose_stream() } else { p.item.tmdb.is_some() }, live || p.item.show,
             direct_cast, cfg!(not(target_os = "android")) && safe == [0.0; 4], s.sleep.is_some(), centre, direct_pip, tv, quiet, span.is_some(),
+            alongside_here(s),
         )
     };
     if live { dense_plan.speed = false; }
@@ -10294,14 +10321,11 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         buttons = buttons.child(player_circle(&icons::LIBRARY, &shortcuts::hint("On now", shortcuts::Do::OnNow), btn).key("player-on-now").tv()
             .on_press(|s: &mut State, tx: &mut Tx| s.open_on_now("player-on-now", tx)));
     }
-    // A computer's toolbar has Watch alongside only when the row already has the slack, so it never widens or wraps it;
-    // the phone/TV More sheet carries it in the row below.
-    if !phone && !tv && alongside_here(s) {
-        let used = desktop_dense_plan_width(&dense_plan, dense_btn, bar_gap, time_w, s.sleep.is_some());
-        if !dense_plan.more && used + dense_btn + bar_gap <= bar_w {
-            buttons = buttons.child(player_circle(&icons::PLUS, "Watch alongside", btn).label("Watch alongside")
-                .key("player-alongside").tv().on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player")));
-        }
+    // A computer's toolbar has Watch alongside only when the row already has the slack; elsewhere the More pill
+    // carries it in the sheet, and the dense plan never leaves it without either.
+    if dense_plan.alongside {
+        buttons = buttons.child(player_circle(&icons::PLUS, "Watch alongside", btn).label("Watch alongside")
+            .key("player-alongside").tv().on_press(|s: &mut State, tx: &mut Tx| start_alongside(s, tx, "player")));
     }
     // Sources and Episodes popovers (VOD with a known title; episodes only for shows).
     if p.item.tmdb.is_some() && !p.is_live() && row_secondary {

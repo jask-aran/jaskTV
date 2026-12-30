@@ -596,6 +596,25 @@ mod tests {
     }
 
     #[test]
+    fn watch_alongside_has_a_reachable_button_on_every_layout() {
+        let probe = Probe::new(false);
+        let p = probe.clone();
+        let mut rt = runtime(size(), move |s| {
+            let item = Playing { title: "Film".into(), media_key: "movie|u|a".into(), ..Default::default() };
+            let play = s.make_play(item, vec![], Box::new(PaneProbe(p.clone())), 0.0, false);
+            s.play = Some(play);
+        });
+        if desktop_layout() && has(&rt, "player-alongside") {
+            assert!(has(&rt, "player-alongside"), "the computer's toolbar has Watch alongside");
+            return;
+        }
+        assert!(has(&rt, "player-more"), "the More pill is there to open the sheet");
+        focus(&mut rt, "player-more");
+        press(&mut rt, Key::Enter);
+        assert!(has(&rt, "player-alongside"), "the More sheet has Watch alongside");
+    }
+
+    #[test]
     fn watch_alongside_is_in_the_pc_toolbar_and_the_phone_tv_more_sheet() {
         let probe = Probe::new(false);
         let p = probe.clone();
