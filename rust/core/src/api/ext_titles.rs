@@ -29,8 +29,9 @@ const FILE: &str = "ext-titles.json";
 /// Catalog previews kept together in one file, written once per page and capped so changing catalogs can't grow it
 /// without limit.
 const PREVIEWS: &str = "ext-previews.json";
-/// The most catalog previews kept that nobody opened, imported or saved.
-pub(crate) const MOST_PREVIEWS: usize = 2000;
+/// The most catalog previews kept that nobody opened, imported or saved: more than two full Home pages
+/// (`2 * MOST_ROWS * MOST_CARDS`), so loading Movies and Shows in turn keeps both pages' cards.
+pub(crate) const MOST_PREVIEWS: usize = 2 * super::addon_catalog::MOST_ROWS * super::addon_catalog::MOST_CARDS + 1024;
 /// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
 static REMEMBER: Mutex<()> = Mutex::new(());
 
@@ -147,19 +148,37 @@ fn stored_title(local: i64, s: StoredTitle) -> Option<(i64, ExtTitle)> {
     Some((local, ExtTitle { local, show: s.show, item: s.item, imdb, meta: s.meta }))
 }
 
-/// Local ids any profile's imported "xp" rows refer to, so pruning keeps their previews even before a page opens.
-fn xp_locals() -> HashSet<i64> {
+/// Local ids any profile's imported "xp" rows or saved "fv" keys refer to, so pruning keeps their previews even
+/// before a page opens.
+fn protected_locals() -> HashSet<i64> {
     let mut out = HashSet::new();
     for link in crate::link::alive_links() {
         link.synced(|s| {
             for ((c, key), _) in &s.shared {
-                if c != "xp" { continue; }
-                let Some((_, rest)) = key.split_once("|ext|") else { continue };
-                let mut parts = rest.splitn(3, '|');
-                let (Some(kind), Some(item)) = (parts.next(), parts.next()) else { continue };
-                let show = match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None };
-                if let Some(show) = show {
-                    if check_item(item).is_ok() { out.insert(local_id(show, item)); }
+                match c.as_str() {
+                    "xp" => {
+                        let Some((_, rest)) = key.split_once("|ext|") else { continue };
+                        let mut parts = rest.splitn(3, '|');
+                        let (Some(kind), Some(item)) = (parts.next(), parts.next()) else { continue };
+                        let show = match kind { "movie" => Some(false), "series" | "show" => Some(true), _ => None };
+                        if let Some(show) = show {
+                            if check_item(item).is_ok() { out.insert(local_id(show, item)); }
+                        }
+                    }
+                    "fv" => {
+                        // fv key: [p:<profile>|]<movie|show>|tmdb|<local id>.
+                        let rest = match key.strip_prefix("p:") {
+                            Some(prefixed) => match prefixed.split_once('|') { Some((_, rest)) => rest, None => continue },
+                            None => key.as_str(),
+                        };
+                        let mut parts = rest.splitn(3, '|');
+                        let (Some(kind), Some("tmdb"), Some(id)) = (parts.next(), parts.next(), parts.next()) else { continue };
+                        if !matches!(kind, "movie" | "show") { continue; }
+                        if let Ok(local) = id.parse::<i64>() {
+                            if is_local(local) { out.insert(local); }
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -267,7 +286,9 @@ impl ExtTitles {
         order.extend(touched.iter().copied());
         let mut dropped: Vec<i64> = Vec::new();
         if store.previews.len() + added > MOST_PREVIEWS {
-            let keep = xp_locals();
+            // Saved, imported and this page's own cards stay; the oldest other previews go.
+            let mut keep = protected_locals();
+            keep.extend(touched.iter().copied());
             let mut excess = store.previews.len() + added - MOST_PREVIEWS;
             let mut kept = Vec::with_capacity(order.len());
             for local in order {

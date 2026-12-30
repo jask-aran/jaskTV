@@ -22,8 +22,8 @@ use std::io::Read;
 
 const ROWS: &str = "addonRows";
 /// The most add-on shelves one page adds, and the most cards one shelf holds: an add-on's answer can be very large.
-const MOST_ROWS: usize = 24;
-const MOST_CARDS: usize = 60;
+pub(super) const MOST_ROWS: usize = 24;
+pub(super) const MOST_CARDS: usize = 60;
 /// The most catalog rows the settings checklist lists.
 const MOST_CATALOGS: usize = 200;
 const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
@@ -509,6 +509,12 @@ impl Addons {
                 }
             }
         }
+        // A preview that was opened becomes a title in its own file, so pruning previews can't empty its page later.
+        if titles.put(show, &known.item, known.meta.clone()).is_ok() {
+            if let Some(found) = titles.get(show, local) {
+                return Some(found);
+            }
+        }
         Some(known)
     }
 
@@ -945,24 +951,30 @@ mod tests {
         link.put_record("xp", "p:main|ext|movie|saved-one|", json!({ "p": 0, "d": 0, "t": 1, "saved": true, "watched": false, "meta": meta("saved-one", "movie", "Saved") })).unwrap();
         link.put_record("xp", "p:main|ext|movie|imported-one|", json!({ "p": 1000, "d": 2000, "t": 2, "saved": false, "watched": false, "meta": meta("imported-one", "movie", "Imported") })).unwrap();
         let opened = titles.put(false, "opened-one", meta("opened-one", "movie", "Opened")).unwrap();
-        let mut batch = vec![
+        let mut old = vec![
             (false, "saved-one".to_string(), meta("saved-one", "movie", "Saved")),
             (false, "imported-one".to_string(), meta("imported-one", "movie", "Imported")),
-            (false, "opened-one".to_string(), meta("opened-one", "movie", "Opened")),
         ];
-        for i in 0..crate::api::ext_titles::MOST_PREVIEWS {
+        for i in 0..crate::api::ext_titles::MOST_PREVIEWS - 2 {
             let item = format!("bulk-{i}");
-            batch.push((false, item.clone(), meta(&item, "movie", &item)));
+            old.push((false, item.clone(), meta(&item, "movie", &item)));
         }
+        let results = titles.put_previews(old);
+        assert!(results.iter().all(|r| r.is_ok()));
+        let last_bulk = crate::api::ext_titles::MOST_PREVIEWS - 3;
+        let batch = vec![
+            (false, "new-0".to_string(), meta("new-0", "movie", "New 0")),
+            (false, "new-1".to_string(), meta("new-1", "movie", "New 1")),
+        ];
         let results = titles.put_previews(batch);
         assert!(results.iter().all(|r| r.is_ok()));
-        for keep in ["saved-one", "imported-one", "opened-one"] {
+        for keep in ["saved-one", "imported-one", "opened-one", "new-0", "new-1"] {
             assert!(titles.get(false, local_id(false, keep)).is_some(), "{keep} must survive the cap");
         }
         assert!(titles.get(false, local_id(false, "bulk-0")).is_none(), "oldest unprotected preview is pruned");
         assert!(titles.get(false, local_id(false, "bulk-1")).is_none(), "the second oldest unprotected preview is pruned too");
         assert!(titles.get(false, local_id(false, "bulk-2")).is_some());
-        assert!(titles.get(false, local_id(false, &format!("bulk-{}", crate::api::ext_titles::MOST_PREVIEWS - 1))).is_some());
+        assert!(titles.get(false, local_id(false, &format!("bulk-{last_bulk}"))).is_some());
         let file: Value = serde_json::from_slice(&std::fs::read(d.join("ext-previews.json")).unwrap()).unwrap();
         assert_eq!(file["rows"].as_array().unwrap().len(), crate::api::ext_titles::MOST_PREVIEWS, "the file itself is capped");
         let reloaded = ExtTitles::at(&d);
@@ -970,6 +982,126 @@ mod tests {
         assert!(reloaded.get(false, opened).is_some());
         assert!(reloaded.get(false, local_id(false, "bulk-0")).is_none());
         drop(link);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_preview_batch_is_never_evicted_by_its_own_pruning() {
+        let d = dir("batch-kept");
+        let titles = ExtTitles::at(&d);
+        let mut batch = Vec::new();
+        for i in 0..crate::api::ext_titles::MOST_PREVIEWS + 2 {
+            let item = format!("own-{i}");
+            batch.push((false, item.clone(), meta(&item, "movie", &item)));
+        }
+        let results = titles.put_previews(batch);
+        assert!(results.iter().all(|r| r.is_ok()));
+        for keep in [0, 1, crate::api::ext_titles::MOST_PREVIEWS + 1] {
+            let item = format!("own-{keep}");
+            assert!(titles.get(false, local_id(false, &item)).is_some(), "this batch's own preview {keep} was pruned");
+        }
+        // The next batch prunes the oldest old previews, bringing the file back to the cap.
+        let next = vec![
+            (false, "later-0".to_string(), meta("later-0", "movie", "Later 0")),
+            (false, "later-1".to_string(), meta("later-1", "movie", "Later 1")),
+        ];
+        assert!(titles.put_previews(next).iter().all(|r| r.is_ok()));
+        assert!(titles.get(false, local_id(false, "own-0")).is_none());
+        assert!(titles.get(false, local_id(false, "own-4")).is_some());
+        assert!(titles.get(false, local_id(false, "later-1")).is_some());
+        let file: Value = serde_json::from_slice(&std::fs::read(d.join("ext-previews.json")).unwrap()).unwrap();
+        assert_eq!(file["rows"].as_array().unwrap().len(), crate::api::ext_titles::MOST_PREVIEWS, "the next write caps the file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opening_a_preview_moves_it_out_of_the_capped_preview_store() {
+        let d = dir("promote");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let cat = manifest(vec![catalog("movie", "list", "List")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), cat)], &Value::Null, false, &titles,
+            |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [meta("custom:film", "movie", "Preview Film")] })));
+        let local = rows[0]["items"][0]["tmdb"].as_i64().unwrap();
+        assert_eq!(local, local_id(false, "custom:film"));
+        assert!(titles.get(false, local).is_some());
+        let own = d.join("ext-titles").join(format!("{local}.json"));
+        assert!(!own.exists(), "a catalog preview is not a per-title file yet");
+        let no_addons: Vec<(String, Manifest)> = Vec::new();
+        let opened = addons.load_title_from(&titles, false, local, &no_addons, |_: &String, _: &str, _: &str| Ok(Value::Null), |_, _| None).unwrap();
+        assert_eq!(opened.meta["name"].as_str(), Some("Preview Film"));
+        assert!(own.exists(), "opening the preview moved it into the title's own file");
+        let mut batch = Vec::new();
+        for i in 0..crate::api::ext_titles::MOST_PREVIEWS {
+            let item = format!("other-{i}");
+            batch.push((false, item.clone(), meta(&item, "movie", &item)));
+        }
+        assert!(titles.put_previews(batch).iter().all(|r| r.is_ok()));
+        let reloaded = ExtTitles::at(&d);
+        let page = reloaded.details(false, local).expect("the opened preview survives preview pruning and a restart");
+        assert_eq!(page["title"].as_str(), Some("Preview Film"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saved_watchlist_titles_keep_their_previews_past_the_cap_and_a_restart() {
+        let d = dir("fv-keep");
+        let link = Link::load(d.join("state.json"), "", 7000, "full", vec![]);
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let movie = manifest(vec![catalog("movie", "list", "List")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let show = manifest(vec![catalog("series", "list", "List")], vec![ManifestResource::Short("catalog".into())], &["series"], &[]);
+        let ask = |_: &String, _: &str, kind: &str, _: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            let item = if kind == "series" { "saved-show" } else { "saved-film" };
+            Ok(json!({ "metas": [meta(item, kind, "Saved")] }))
+        };
+        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), movie)], &Value::Null, false, &titles, &ask).len(), 1);
+        assert_eq!(addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), show)], &Value::Null, true, &titles, &ask).len(), 1);
+        let film = local_id(false, "saved-film");
+        let series = local_id(true, "saved-show");
+        link.put_record("fv", &format!("movie|tmdb|{film}"), json!(true)).unwrap();
+        link.put_record("fv", &format!("p:other|show|tmdb|{series}"), json!(true)).unwrap();
+        let mut batch = Vec::new();
+        for i in 0..crate::api::ext_titles::MOST_PREVIEWS + 2 {
+            let item = format!("other-{i}");
+            batch.push((false, item.clone(), meta(&item, "movie", &item)));
+        }
+        assert!(titles.put_previews(batch).iter().all(|r| r.is_ok()));
+        assert!(titles.get(false, film).is_some(), "a saved film's preview survives the cap");
+        assert!(titles.get(true, series).is_some(), "a saved show on another profile survives the cap");
+        let reloaded = ExtTitles::at(&d);
+        assert!(reloaded.details(false, film).is_some(), "a saved film still resolves after a restart");
+        assert!(reloaded.details(true, series).is_some(), "a saved show still resolves after a restart");
+        drop(link);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn both_home_kinds_at_the_row_and_card_limits_keep_their_previews_open() {
+        let d = dir("both-kinds");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let mut cats = Vec::new();
+        for i in 0..MOST_ROWS {
+            cats.push(catalog("movie", &format!("m{i}"), &format!("Movies {i}")));
+            cats.push(catalog("series", &format!("s{i}"), &format!("Shows {i}")));
+        }
+        let m = manifest(cats, vec![ManifestResource::Short("catalog".into())], &["movie", "series"], &[]);
+        let all = vec![("a".to_string(), "a".into(), "A".into(), m)];
+        let ask = |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
+            let metas: Vec<Value> = (0..MOST_CARDS).map(|i| meta(&format!("{kind}-{id}-{i}"), kind, &format!("Title {id} {i}"))).collect();
+            Ok(json!({ "metas": metas }))
+        };
+        let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, &ask);
+        let shows = addons.rows_from(all, &Value::Null, true, &titles, &ask);
+        assert_eq!((movies.len(), shows.len()), (MOST_ROWS, MOST_ROWS));
+        let first = movies[0]["items"][0]["tmdb"].as_i64().unwrap();
+        let no_addons: Vec<(String, Manifest)> = Vec::new();
+        let opened = addons.load_title_from(&titles, false, first, &no_addons, |_: &String, _: &str, _: &str| Ok(Value::Null), |_, _| None)
+            .expect("a film card still opens after both Home kinds loaded");
+        assert_eq!(opened.meta["name"].as_str(), Some("Title m0 0"));
+        let reloaded = ExtTitles::at(&d);
+        assert_eq!(reloaded.details(false, first).expect("opened film survives a restart")["title"].as_str(), Some("Title m0 0"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
