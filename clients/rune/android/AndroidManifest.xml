@@ -4,8 +4,8 @@
      (app/), so both install side by side. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.jasktv.rune"
-    android:versionCode="6"
-    android:versionName="0.1.0-dev.1">
+    android:versionCode="7"
+    android:versionName="0.1.0-dev.2">
 
     <uses-sdk
         android:minSdkVersion="26"
