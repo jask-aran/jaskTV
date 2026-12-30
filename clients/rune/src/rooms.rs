@@ -1387,8 +1387,7 @@ fn tell_has(s: &mut State) {
             Own::HostStream => "host_stream",
             Own::Looking => "looking",
             Own::Missing => {
-                let sig = media_sig(media);
-                let known_none = u.missing_for.as_deref() == Some(sig.as_str())
+                let known_none = u.missing_for.as_ref() == Some(media)
                     || u.made_up && u.sample_own.as_ref().is_some_and(|o| *o == Own::Missing);
                 if known_none { "none" } else {
                     // Keep the last own/other_version for this title while another player is open; until sources are
