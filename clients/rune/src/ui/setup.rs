@@ -333,7 +333,7 @@ impl State {
         match what {
             Added::Server(kind) => self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label())),
             Added::Mdblist => {
-                self.account_note = Some("MDBList key saved.".into());
+                self.account_note = Some(crate::t!("MDBList key saved.").into());
                 self.load_settings_keys();
                 self.load_mdblist();
                 self.server_note = None;

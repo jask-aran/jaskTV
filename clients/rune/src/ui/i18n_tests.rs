@@ -75,6 +75,29 @@ fn a_collections_back_control_is_named_in_the_chosen_language_on_every_layout() 
     assert!(!words.iter().any(|w| w.contains("Back")), "{key} kept its English name: {words:?}");
 }
 
+/// A key added from a phone on a TV is noted in the chosen language, as one saved on this device is.
+#[test]
+fn a_phone_saved_mdblist_key_is_noted_in_the_chosen_language() {
+    let _locale = lock_locale();
+    let _rune = rune::labels::test_lock();
+    let _english = English::guard();
+    install(LanguagePref::Fr);
+    let saved = crate::t!("MDBList key saved.");
+    assert_ne!(saved, "MDBList key saved.", "the catalogue is French");
+    let rt = crate::ui::downloads::testkit::view(|s| {
+        s.dest = Dest::Settings;
+        s.settings_page = Some(crate::ui::settings::Page::Sources);
+        s.settings_form = Some("mdblist");
+    }, crate::ui::view);
+    rt.update(|s, tx| {
+        let generation = s.phone_form_gen;
+        let answer = serde_json::json!({ "open": true, "qr": [], "added": { "what": "mdblist", "form": "mdblist" } });
+        assert!(s.phone_form_reply("mdblist", generation, Ok(answer), tx), "the phone's key is accepted");
+    });
+    assert_eq!(rt.state.settings_form, None, "the key form closes");
+    assert_eq!(rt.state.account_note.as_deref(), Some(saved), "the note is in French, as when saved here");
+}
+
 /// A live broadcast that has ended shows its translated line at once, not the internal English marker, on every
 /// layout.
 #[test]
