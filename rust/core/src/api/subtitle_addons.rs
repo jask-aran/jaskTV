@@ -7,7 +7,7 @@
 //! 4 MiB, and the text is read by the same reader as OpenSubtitles' files (subtitles/read.rs).
 
 use super::*;
-use super::addons::{Addons, Manifest, ManifestResource};
+use super::addons::{authority_of, clean_text, gated, Addons, Manifest, ManifestResource};
 use std::io::Read;
 
 // Included here rather than reached through api::subtitles, whose `mod read` is private to that module.
@@ -34,6 +34,8 @@ pub(super) struct Offer {
     pub addon: String,
     addon_id: String,
     url: String,
+    /// The add-on's own authority, the only local destination this offer may reach.
+    owner: Option<(String, u16)>,
     pub language: String,
     pub name: String,
 }
@@ -89,8 +91,24 @@ impl SubtitleAddons {
     /// The subtitle offers for one film or episode, and the add-ons that didn't answer. Asking is the only time an
     /// add-on is contacted for subtitles, and only add-ons whose manifest declares the resource are asked.
     pub(super) fn offers(&self, core: &Core, addons: &Addons, show: bool, video: &str, hash: Option<&str>, size: Option<u64>) -> (Vec<Offer>, Vec<String>) {
-        let all = addons.manifests(core).into_iter().map(|(a, m)| (a.id.clone(), a.name.clone(), a, m)).collect();
-        self.offer_list(all, |a, res, kind, id, extra| addons.resource_json(core, a, res, kind, id, extra), show, video, hash, size)
+        let all: Vec<_> = addons.manifests(core).into_iter().map(|(a, m)| (a.id.clone(), a.name.clone(), a, m)).collect();
+        let owners: HashMap<String, (Option<(String, u16)>, String)> = all.iter()
+            .map(|(id, _, a, _)| (id.clone(), (a.origin(), a.manifest_url().to_string()))).collect();
+        let (mut offers, silent) = self.offer_list(all, |a, res, kind, id, extra| addons.resource_json(core, a, res, kind, id, extra), show, video, hash, size);
+        let clean = |o: &mut Offer| {
+            if let Some((owner, manifest)) = owners.get(&o.addon_id) {
+                o.owner = owner.clone();
+                o.name = clean_text(&o.name, manifest, &o.language);
+            }
+        };
+        for o in &mut offers { clean(o); }
+        {
+            let mut st = self.state.lock().unwrap();
+            for h in &mut st.held {
+                for o in &mut h.offers { clean(o); }
+            }
+        }
+        (offers, silent)
     }
 
     fn offer_list<T: Sync>(
@@ -168,7 +186,7 @@ impl SubtitleAddons {
                             continue;
                         }
                         let shown = label_for(&row["label"], &url, &language);
-                        offers.push(Offer { id: jasktv_engine::crypto::random_secret(18), addon: name.clone(), addon_id: id.clone(), url, language, name: shown });
+                        offers.push(Offer { id: jasktv_engine::crypto::random_secret(18), addon: name.clone(), addon_id: id.clone(), url, owner: None, language, name: shown });
                     }
                 }
                 Err(_) => silent.push(name.clone()),
@@ -203,7 +221,7 @@ impl SubtitleAddons {
         if !installed.iter().any(|id| id == &offer.addon_id) {
             return Err("That subtitle add-on isn’t installed any more.".into());
         }
-        let bytes = self.download(&offer.url)?;
+        let bytes = self.download(&offer.url, offer.owner.clone())?;
         let text = read::decode(&bytes, &offer.language).ok_or_else(|| "The letters in that subtitle can’t be read.".to_string())?;
         if !tags_are_sane(&text) {
             return Err("That subtitle file has too many tags.".into());
@@ -213,8 +231,8 @@ impl SubtitleAddons {
     }
 
     /// The file behind a link from an add-on: plain HTTP(S) only, every redirect resolved and checked again, no
-    /// cookies or keys, one deadline for the whole fetch.
-    fn download(&self, url: &str) -> Result<Vec<u8>, String> {
+    /// cookies or keys, one deadline for the whole fetch. Only the add-on's own authority may be local.
+    fn download(&self, url: &str, owner: Option<(String, u16)>) -> Result<Vec<u8>, String> {
         let bad = || "That subtitle address can’t be used.".to_string();
         let away = || "Couldn’t fetch that subtitle. Try again.".to_string();
         let too_big = || "That subtitle file is too large.".to_string();
@@ -225,8 +243,10 @@ impl SubtitleAddons {
             if left.is_zero() {
                 return Err(away());
             }
-            // A new agent per hop, so connecting is held to what is left of the one deadline too.
-            let reply = hop(left).get(&at).set("Accept-Encoding", "identity").call().map_err(|_| away())?;
+            // A new agent per hop, so connecting is held to what is left of the one deadline too, and the resolver
+            // checks the address actually connected to against the destination policy.
+            let agent = gated(ureq::AgentBuilder::new().redirects(0).timeout_connect(left).timeout(left).user_agent("jaskTV"), owner.clone());
+            let reply = agent.get(&at).set("Accept-Encoding", "identity").call().map_err(|_| away())?;
             let status = reply.status();
             if (300..400).contains(&status) {
                 let to = reply.header("Location").ok_or_else(bad)?;
@@ -250,6 +270,15 @@ impl SubtitleAddons {
         }
         Err(bad())
     }
+
+    #[cfg(test)]
+    fn allow_local(&self, base: &str) {
+        let owner = authority_of(base);
+        let mut st = self.state.lock().unwrap();
+        for h in &mut st.held {
+            for o in &mut h.offers { o.owner = owner.clone(); }
+        }
+    }
 }
 
 impl Default for SubtitleAddons {
@@ -258,7 +287,7 @@ impl Default for SubtitleAddons {
     }
 }
 
-/// An agent for one hop of a download: no redirects of its own, and connecting and the whole exchange both end within `left`.
+/// An agent for parsing addresses without following redirects; downloads build a gated agent per hop.
 fn hop(left: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new().redirects(0).timeout_connect(left).timeout(left).user_agent("jaskTV").build()
 }
@@ -606,6 +635,7 @@ mod tests {
         let (offers, silent) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(json!(rows.clone()))), false, "tt9", None, None);
         assert!(silent.is_empty());
         assert_eq!(offers.len(), 5, "the FTP link is never offered");
+        s.allow_local(&base);
         let inst = installed(&["A"]);
         let get = |i: usize| s.fetch_offer(&offers[i].id, &inst);
         assert_eq!(get(0).unwrap(), vec![(1.0, 2.5, "0,0,Default,,0,0,0,,Hello".to_string())]);
@@ -623,6 +653,7 @@ mod tests {
         let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
         let rows = json!([one(&format!("{base}/subs/one.srt"), "en", "One")]);
         let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt8", None, None);
+        s.allow_local(&base);
         assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap(), vec![(1.0, 2.5, "0,0,Default,,0,0,0,,Query".to_string())]);
     }
 
@@ -633,6 +664,7 @@ mod tests {
         let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
         let rows = json!([one(&format!("{base}/r0"), "en", "Chain")]);
         let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt4", None, None);
+        s.allow_local(&base);
         assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
     }
 
@@ -643,6 +675,7 @@ mod tests {
         let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
         let rows = json!([one(&format!("{base}/brackets"), "en", "Tags")]);
         let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt3", None, None);
+        s.allow_local(&base);
         let started = Instant::now();
         assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap_err(), "That subtitle file has too many tags.");
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -656,6 +689,7 @@ mod tests {
         let inst = installed(&["A"]);
         let rows = json!([one(&format!("{slow}/late.srt"), "en", "Late")]);
         let (offers, _) = s.offer_list(all(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt5", None, None);
+        s.allow_local(&slow);
         assert_eq!(s.fetch_offer(&offers[0].id, &inst).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
         let (fresh, _) = s.offer_list(all(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(json!([one("https://a.example/a.srt", "en", "A")]))), false, "tt6", None, None);
         std::thread::sleep(Duration::from_millis(120));
@@ -723,6 +757,7 @@ mod tests {
         let s = SubtitleAddons::default();
         let rows = json!([one(&format!("{base}/good.srt"), "en", "A")]);
         let (old, _) = s.offer_list(sub_addon(), { let r = rows.clone(); move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(r.clone())) }, false, "tt2", None, None);
+        s.allow_local(&base);
         let mut two = sub_addon();
         two.push(candidate("Sub2", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[]));
         let (new, _) = s.offer_list(two, move |who: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(if who == "Sub2" { json!([one("https://b.example/b.srt", "en", "B")]) } else { rows.clone() })), false, "tt2", None, None);
@@ -736,6 +771,7 @@ mod tests {
         let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
         let rows = json!([one(&format!("{base}/cafe.srt"), "ENG", "English"), one(&format!("{base}/rus.srt"), "rus", "Russian")]);
         let (offers, _) = s.offer_list(sub_addon(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt10", None, None);
+        s.allow_local(&base);
         let inst = installed(&["Sub"]);
         assert_eq!(s.fetch_offer(&offers[0].id, &inst).unwrap()[0].2, "0,0,Default,,0,0,0,,Café");
         assert_eq!(s.fetch_offer(&offers[1].id, &inst).unwrap()[0].2, "0,0,Default,,0,0,0,,Привет");
@@ -745,19 +781,27 @@ mod tests {
     }
 
     #[test]
-    fn a_connect_late_in_a_redirect_chain_is_held_to_the_time_left() {
-        // A listener nobody accepts from, with its queue filled, leaves further connects waiting.
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = dead.local_addr().unwrap();
-        let _filled: Vec<_> = (0..1024).filter_map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)).ok()).collect();
-        let first = jump(format!("http://{addr}/x.srt"), Duration::from_millis(1500));
+    fn a_redirect_to_another_local_host_is_refused_before_connecting() {
+        // The second server is another local authority; asking it at all is the fault.
+        let other = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let other_base = format!("http://{}", other.server_addr());
+        let hit = Arc::new(Mutex::new(false));
+        let seen = hit.clone();
+        std::thread::spawn(move || {
+            for r in other.incoming_requests() {
+                *seen.lock().unwrap() = true;
+                let _ = r.respond(tiny_http::Response::from_string("1\r\n00:00:01,000 --> 00:00:02,000\r\nOther\r\n"));
+            }
+        });
+        let first = jump(format!("{other_base}/x.srt"), Duration::from_millis(20));
         let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
         let rows = json!([one(&format!("{first}/a.srt"), "en", "A")]);
         let (offers, _) = s.offer_list(sub_addon(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt11", None, None);
+        s.allow_local(&first);
         let started = Instant::now();
         assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["Sub"])).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
-        // 1.5 s for the first hop leaves 0.5 s; a fresh 2 s connect wait would end near 3.5 s.
-        assert!(started.elapsed() < Duration::from_millis(3000), "took {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(1000), "a refused destination was not connected to: {:?}", started.elapsed());
+        assert!(!*hit.lock().unwrap(), "the other local server was never asked");
     }
 
     #[test]

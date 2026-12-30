@@ -68,8 +68,17 @@ fn row_key(addon: &str, kind: &str, catalog: &str) -> String {
     format!("{addon}:{kind}:{catalog}")
 }
 
-fn row_on(setting: &Value, addon: &str, kind: &str, catalog: &str) -> bool {
-    setting.get(row_key(addon, kind, catalog).as_str()).and_then(Value::as_bool).unwrap_or(true)
+/// The catalogue's public identifier: a local hash, never the add-on's own id, which can hold a configured key.
+pub(super) fn catalog_id(addon: &str, kind: &str, id: &str) -> String {
+    super::addons::short(&format!("catalog\0{addon}\0{kind}\0{id}"))
+}
+
+/// Whether a row is on: its opaque id first, else the old setting key that held the add-on's own id.
+fn row_on(setting: &Value, addon: &str, kind: &str, public: &str, original: &str) -> bool {
+    if let Some(on) = setting.get(row_key(addon, kind, public).as_str()).and_then(Value::as_bool) {
+        return on;
+    }
+    setting.get(row_key(addon, kind, original).as_str()).and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// A catalog that needs an extra argument (search, genre, lastWatched) can't be shown as a plain row.
@@ -158,12 +167,13 @@ fn catalogs_from(all: &[(String, Manifest)], setting: &Value) -> Vec<AddonCatalo
             if out.len() >= MOST_CATALOGS {
                 return out;
             }
+            let public = catalog_id(addon, &c.kind, &c.id);
             out.push(AddonCatalog {
                 addon: addon.clone(),
-                id: c.id.clone(),
+                id: public.clone(),
                 name: c.name.clone(),
                 kind: c.kind.clone(),
-                on: row_on(setting, addon, &c.kind, &c.id),
+                on: row_on(setting, addon, &c.kind, &public, &c.id),
             });
         }
     }
@@ -375,20 +385,21 @@ impl Addons {
         ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Vec<Value> {
         let kind = kind_word(show);
-        let mut jobs: Vec<(&T, &str, &str, &str, &str)> = Vec::new();
+        let mut jobs: Vec<(&T, &str, &str, &str, &str, &str)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (item, addon_id, addon_name, manifest) in &all {
             for c in &manifest.catalogs {
                 if jobs.len() >= MOST_ROWS {
                     break;
                 }
-                if c.kind != kind || needs_extra(c) || !row_on(setting, addon_id, &c.kind, &c.id) {
+                let public = catalog_id(addon_id, &c.kind, &c.id);
+                if c.kind != kind || needs_extra(c) || !row_on(setting, addon_id, &c.kind, &public, &c.id) {
                     continue;
                 }
-                if !seen.insert(format!("{addon_id}:{kind}:{}", c.id)) {
+                if !seen.insert(format!("{addon_id}:{kind}:{public}")) {
                     continue;
                 }
-                jobs.push((item, addon_id.as_str(), addon_name.as_str(), c.id.as_str(), c.name.as_str()));
+                jobs.push((item, addon_id.as_str(), addon_name.as_str(), c.id.as_str(), public.as_str(), c.name.as_str()));
             }
             if jobs.len() >= MOST_ROWS {
                 break;
@@ -400,16 +411,16 @@ impl Addons {
         let mut answers: Vec<Option<Result<Value, String>>> = jobs.iter().map(|_| None).collect();
         let mut waiting: Vec<usize> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
-            let (item, _, _, catalog_id, _) = *job;
-            match ready(item, "catalog", kind, catalog_id, &[]) {
+            let (item, _, _, original, _, _) = *job;
+            match ready(item, "catalog", kind, original, &[]) {
                 Some(got) => answers[i] = Some(got),
                 None => waiting.push(i),
             }
         }
         if !waiting.is_empty() {
             let work: Vec<(T, String)> = waiting.iter().map(|&i| {
-                let (item, _, _, catalog_id, _) = jobs[i];
-                (item.clone(), catalog_id.to_string())
+                let (item, _, _, original, _, _) = jobs[i];
+                (item.clone(), original.to_string())
             }).collect();
             let got = all_in_parallel(&work, move |job: &(T, String)| ask(&job.0, "catalog", kind, &job.1, &[]));
             for (i, got) in waiting.into_iter().zip(got) {
@@ -420,7 +431,7 @@ impl Addons {
         struct Row { addon_id: String, addon_name: String, catalog_id: String, catalog_name: String, drafts: Vec<Draft> }
         let mut rows: Vec<Row> = Vec::new();
         let mut batch: Vec<(bool, String, Value)> = Vec::new();
-        for ((_, addon_id, addon_name, catalog_id, catalog_name), answer) in jobs.into_iter().zip(answers) {
+        for ((_, addon_id, addon_name, _, catalog_id, catalog_name), answer) in jobs.into_iter().zip(answers) {
             let Ok(v) = answer else { continue };
             if v.is_null() {
                 continue;
@@ -676,20 +687,24 @@ mod tests {
             Ok(json!({ "metas": [meta(&format!("{who}:{id}"), kind, "A Title")] }))
         };
         let movies = addons.rows_from(all.clone(), &setting, false, &titles, ask.clone());
-        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:top"], "a movie row is only a movie catalog that is on");
+        let top = catalog_id("a", "movie", "top");
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [format!("addon:a:movie:{top}")], "a movie row is only a movie catalog that is on");
         assert_eq!((movies[0]["title"].as_str(), movies[0]["style"].as_str()), (Some("Alpha · Top films"), Some("posters")));
         assert_eq!(*asked.lock().unwrap(), ["a|catalog|movie|top"]);
         let shows = addons.rows_from(all.clone(), &setting, true, &titles, ask);
-        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:shows", "addon:b:series:drama"]);
+        let shows_id = catalog_id("a", "series", "shows");
+        let drama = catalog_id("b", "series", "drama");
+        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [format!("addon:a:series:{shows_id}"), format!("addon:b:series:{drama}")]);
         assert_eq!(shows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Alpha · Shows", "Beta · Drama"]);
         let asked = asked.lock().unwrap().clone();
         assert!(asked.contains(&"a|catalog|series|shows".to_string()) && asked.contains(&"b|catalog|series|drama".to_string()));
         assert!(!asked.iter().any(|a| a.contains("|other|") || a.contains("|x") || a.contains(":off")), "the other kind and disabled rows were never asked: {asked:?}");
         let cats: Vec<(String, Manifest)> = all.iter().map(|(_, id, _, m)| (id.clone(), m.clone())).collect();
         let list = catalogs_from(&cats, &setting);
+        let off = catalog_id("a", "movie", "off");
         assert_eq!(list.iter().map(|c| (c.addon.as_str(), c.id.as_str(), c.kind.as_str(), c.on)).collect::<Vec<_>>(),
-            [("a", "top", "movie", true), ("a", "off", "movie", false), ("a", "shows", "series", true), ("b", "drama", "series", true)]);
-        assert_eq!(serde_json::to_value(&list[0]).unwrap(), json!({ "addon": "a", "id": "top", "name": "Top films", "kind": "movie", "on": true }));
+            [("a", top.as_str(), "movie", true), ("a", off.as_str(), "movie", false), ("a", shows_id.as_str(), "series", true), ("b", drama.as_str(), "series", true)]);
+        assert_eq!(serde_json::to_value(&list[0]).unwrap(), json!({ "addon": "a", "id": top, "name": "Top films", "kind": "movie", "on": true }));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -736,12 +751,14 @@ mod tests {
         assert!(!items.iter().any(|c| c["title"] == "Wrong kind" || c["title"] == "Long" || c["title"] == "Empty"));
         // The slow add-on's row stays first, and reversing the add-ons reverses the rows.
         let both = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
-        assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:first:movie:top", "addon:second:movie:two"]);
+        let first_id = format!("addon:first:movie:{}", catalog_id("first", "movie", "top"));
+        let second_id = format!("addon:second:movie:{}", catalog_id("second", "movie", "two"));
+        assert_eq!(both.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [first_id.clone(), second_id.clone()]);
         assert_eq!(both[1]["items"][0]["title"], "Second Film");
         let mut reversed = all.clone();
         reversed.reverse();
         let movies = addons.rows_from(reversed, &Value::Null, false, &titles, ask);
-        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:second:movie:two", "addon:first:movie:top"]);
+        assert_eq!(movies.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [second_id, first_id]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -877,7 +894,7 @@ mod tests {
         } };
         let rows = addons.rows_from(all, &Value::Null, false, &titles, ask);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], "addon:good:movie:ok");
+        assert_eq!(rows[0]["id"], format!("addon:good:movie:{}", catalog_id("good", "movie", "ok")));
         assert_eq!(rows[0]["items"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -899,7 +916,9 @@ mod tests {
         let m = manifest(vec![catalog("movie", "top", "Top"), catalog("movie", "more", "More"), catalog("movie", "off", "Off")], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &setting, false, &titles,
             |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] })));
-        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:top", "addon:a:movie:more"]);
+        let top = catalog_id("a", "movie", "top");
+        let more = catalog_id("a", "movie", "more");
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [format!("addon:a:movie:{top}"), format!("addon:a:movie:{more}")]);
         for (body, want) in [
             (json!({ "catalog": "top", "kind": "movie", "on": true }), "Choose an add-on."),
             (json!({ "addon": "a", "kind": "movie", "on": true }), "Choose a catalog."),
@@ -931,8 +950,8 @@ mod tests {
         };
         let movies = addons.rows_from(all.clone(), &Value::Null, false, &titles, ask.clone());
         let shows = addons.rows_from(all.clone(), &Value::Null, true, &titles, ask);
-        assert_eq!(movies[0]["id"], "addon:a:movie:top");
-        assert_eq!(shows[0]["id"], "addon:a:series:top");
+        assert_eq!(movies[0]["id"], format!("addon:a:movie:{}", catalog_id("a", "movie", "top")));
+        assert_eq!(shows[0]["id"], format!("addon:a:series:{}", catalog_id("a", "series", "top")));
         assert_ne!(movies[0]["id"], shows[0]["id"], "one catalog id for both kinds gets two distinct shelves");
 
         // Turning off the film row leaves the series row on, in the setting and in the checklist.
@@ -941,8 +960,10 @@ mod tests {
         assert_eq!(setting, json!({ "a:movie:top": false }));
         let cats: Vec<(String, Manifest)> = vec![("a".into(), both.clone())];
         let list = catalogs_from(&cats, &setting);
+        let movie_top = catalog_id("a", "movie", "top");
+        let series_top = catalog_id("a", "series", "top");
         assert_eq!(list.iter().map(|c| (c.kind.as_str(), c.id.as_str(), c.on)).collect::<Vec<_>>(),
-            [("movie", "top", false), ("series", "top", true)]);
+            [("movie", movie_top.as_str(), false), ("series", series_top.as_str(), true)]);
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = asked.clone();
         let ask_log = move |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
@@ -951,7 +972,7 @@ mod tests {
         };
         assert!(addons.rows_from(all.clone(), &setting, false, &titles, ask_log.clone()).is_empty());
         let shows = addons.rows_from(all.clone(), &setting, true, &titles, ask_log);
-        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:series:top"]);
+        assert_eq!(shows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [format!("addon:a:series:{series_top}")]);
         assert_eq!(*asked.lock().unwrap(), ["series:top"], "the film row's off choice never silences the series row");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -967,7 +988,7 @@ mod tests {
         let m = manifest(vec![search, genre, top], vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
         let cats: Vec<(String, Manifest)> = vec![("a".into(), m.clone())];
         let list = catalogs_from(&cats, &Value::Null);
-        assert_eq!(list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["genre", "top"], "the search-only catalog is not offered in the checklist");
+        assert_eq!(list.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), [catalog_id("a", "movie", "genre"), catalog_id("a", "movie", "top")], "the search-only catalog is not offered in the checklist");
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = asked.clone();
         let ask = move |_: &String, _: &str, _: &str, id: &str, _: &[(&str, &str)]| -> Result<Value, String> {
@@ -975,7 +996,8 @@ mod tests {
             Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
         };
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, ask);
-        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:genre", "addon:a:movie:top"]);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+            [format!("addon:a:movie:{}", catalog_id("a", "movie", "genre")), format!("addon:a:movie:{}", catalog_id("a", "movie", "top"))]);
         // They're asked side by side, in no order.
         let mut seen = asked.lock().unwrap().clone();
         seen.sort();
@@ -995,7 +1017,7 @@ mod tests {
             Ok(json!({ "metas": [meta(&format!("tt{id}"), "movie", id)] }))
         };
         let rows = addons.rows_from(vec![("a".to_string(), "a".into(), "A".into(), m)], &Value::Null, false, &titles, ask);
-        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["addon:a:movie:real"]);
+        assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), [format!("addon:a:movie:{}", catalog_id("a", "movie", "real"))]);
         assert_eq!(*asked.lock().unwrap(), ["real"]);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1429,6 +1451,34 @@ mod tests {
         let again = addons.rows_from(all, &Value::Null, false, &titles, ask);
         assert_eq!(again, first, "an existing title makes the same cards");
         assert_eq!(super::super::ext_titles::count_title_clones(false), 0, "existing catalog cards copied stored title metadata");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_catalogs_public_id_is_opaque_and_old_rows_stay_off() {
+        let d = dir("secret-catalog");
+        let titles = ExtTitles::at(&d);
+        let addons = Addons::default();
+        let secret = "SECRETKEY99";
+        let raw = "token=SECRETKEY99-top";
+        let m = manifest(vec![catalog("movie", raw, &format!("{secret} picks")), catalog("movie", "plain", "Plain")],
+            vec![ManifestResource::Short("catalog".into())], &["movie"], &[]);
+        let setting = json!({ "a:movie:token=SECRETKEY99-top": false });
+        let cats: Vec<(String, Manifest)> = vec![("a".into(), m.clone())];
+        let list = catalogs_from(&cats, &setting);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].id.to_lowercase().contains(&secret.to_lowercase()) && list[0].id.as_str() != raw, "catalog id was not opaque: {}", list[0].id);
+        assert_eq!(list[0].id, catalog_id("a", "movie", raw));
+        assert!(!list[0].on, "the old setting key no longer turns the row off");
+        assert_eq!(list[1].id, catalog_id("a", "movie", "plain"));
+        let all = vec![("a".to_string(), "a".to_string(), "A".to_string(), m)];
+        let rows = addons.rows_from(all, &setting, false, &titles, |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| {
+            Ok(json!({ "metas": [meta("tt1", "movie", "One")] }))
+        });
+        assert_eq!(rows.len(), 1, "the old off choice was ignored");
+        let shelf = rows[0]["id"].as_str().unwrap();
+        assert!(!shelf.to_lowercase().contains(&secret.to_lowercase()), "the shelf id repeats the key: {shelf}");
+        assert!(shelf == format!("addon:a:movie:{}", catalog_id("a", "movie", "plain")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -163,7 +163,7 @@ fn films() -> String {
 #[test]
 fn a_clip_in_place_of_a_film_is_told_from_one() {
     let base = films();
-    let at = |path: &str| Stream { url: Some(format!("{base}{path}")), ..Default::default() };
+    let at = |path: &str| Stream { url: Some(format!("{base}{path}")), source: base.clone(), ..Default::default() };
     let see = |path: &str| match look(&at(path), Duration::from_secs(5)) {
         Look::Film(at) => at.replace(&base, ""),
         Look::Not(did) => did.word().to_string(),
@@ -1296,4 +1296,87 @@ fn slow_stream_lookups_do_not_hold_up_quick_addon_lookups() {
     assert_eq!(addons.manifest_json(&a).unwrap().name, "Q", "the quick workers still answer");
     assert!(started.elapsed() < Duration::from_secs(2), "a quick lookup waited for the stream workers: {:?}", started.elapsed());
     release(&gate);
+}
+
+#[test]
+fn an_addon_redirect_to_another_local_host_is_never_asked() {
+    let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_base = format!("http://{}", target.server_addr());
+    let hits = Arc::new(Mutex::new(0usize));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for r in target.incoming_requests() {
+            *seen.lock().unwrap() += 1;
+            let _ = r.respond(tiny_http::Response::from_string(json!({ "metas": [] }).to_string()));
+        }
+    });
+    let first = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let first_base = format!("http://{}", first.server_addr());
+    let to = format!("{target_base}/catalog/movie/top.json");
+    std::thread::spawn(move || {
+        for r in first.incoming_requests() {
+            let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+            let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+        }
+    });
+    let a = Addon::new(&format!("{first_base}/a/manifest.json"), "A").unwrap();
+    let addons = Addons::default();
+    assert!(addons.resource_at(&a, "catalog", "movie", "top", &[]).is_err(), "the redirect to another local authority was followed");
+    let s = Stream { url: Some(format!("{first_base}/start")), source: first_base.clone(), ..Default::default() };
+    assert!(matches!(look(&s, Duration::from_secs(2)), Look::Not(_)), "a stream probe followed the redirect");
+    assert_eq!(*hits.lock().unwrap(), 0, "the other local server was asked");
+}
+
+#[test]
+fn sensitive_headers_do_not_survive_a_redirect_to_another_origin() {
+    let addon = Addon::new("https://origin.example/manifest.json", "Origin")
+        .map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a }).unwrap();
+    let mut stream = read_streams(&json!({ "streams": [{ "name": "A 1080p", "title": "F.1080p.mkv", "url": "https://origin.example/1" }] }))[0].clone();
+    stream.headers = vec![("Authorization".into(), "Bearer secret".into()), ("Cookie".into(), "sid=1".into()), ("Referer".into(), "https://origin.example".into())];
+    let title = key("add|any|movie:7|h0");
+    let open = |final_url: &'static str| {
+        let addons = Addons::default();
+        addons.kept.lock().unwrap().insert(format!("{}|false|7|None", addon.id), (Instant::now(), Some(Arc::new(vec![stream.clone()]))));
+        let look = move |_: &Stream, _: Duration| Look::Film(final_url.into());
+        addons.open(|| vec![addon.clone()], &title, None, true, &|| None, &look).unwrap()
+    };
+    let (url, headers) = open("https://cdn.example/final");
+    assert_eq!(url, "https://cdn.example/final");
+    assert!(headers.iter().all(|(k, _)| !["authorization", "cookie"].contains(&k.to_ascii_lowercase().as_str())), "credentials followed the redirect: {headers:?}");
+    assert!(headers.iter().any(|(k, _)| k == "Referer"));
+    let (_, same) = open("https://origin.example/final");
+    assert!(same.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")), "same-origin headers were stripped");
+}
+
+#[test]
+fn a_stream_answer_never_sends_back_the_addons_key_in_a_name_or_file() {
+    let (base, _) = serve(|_| (200, json!({ "streams": [
+        { "name": "Source SECRETKEY99 1080p", "title": "Film SECRETKEY99 1080p.mkv", "url": "https://cdn.example/1",
+          "behaviorHints": { "filename": "Film.SECRETKEY99.1080p.mkv", "bingeGroup": "SECRETKEY99|1080p" } }
+    ] }).to_string()));
+    let a = Addon::new(&format!("{base}/tok=SECRETKEY99/manifest.json"), "A")
+        .map(|a| Addon { can: Some(Can { movie_streams: true, ..Default::default() }), ..a }).unwrap();
+    let addons = Addons::default();
+    let found = addons.find_in(vec![a], false, 7, None, true, || Some("tt7".into()));
+    assert_eq!(found.streams.len(), 1);
+    let stream = &found.streams[0].1[0];
+    let shown = format!("{}\n{}\n{}\n{:?}", stream.file, stream.version, stream.pick, stream.magnet);
+    assert!(!shown.to_ascii_lowercase().contains("secretkey99"), "the key came back in {shown}");
+    assert!(!stream.file.is_empty() && !stream.version.is_empty());
+}
+
+#[test]
+fn a_huge_stream_answer_is_capped_cut_and_cancelled() {
+    let rows: Vec<Value> = (0..MOST_STREAMS * 4).map(|i| json!({
+        "name": format!("Release {i} 1080p"), "title": format!("Film {i} 1080p.mkv"), "url": format!("https://cdn.example/{i}")
+    })).collect();
+    let big = json!({ "streams": rows });
+    let read = read_streams_for(&big, "", None);
+    assert_eq!(read.len(), MOST_STREAMS, "a large answer was not capped");
+    let long = json!({ "streams": [{ "name": "x".repeat(50_000), "title": "y".repeat(50_000), "url": "https://cdn.example/1",
+        "behaviorHints": { "filename": "z".repeat(50_000) } }] });
+    let cut = read_streams_for(&long, "", None);
+    assert_eq!(cut.len(), 1);
+    assert!(cut[0].file.chars().count() <= ABOUT_FIELD && cut[0].version.chars().count() <= FIELD, "long display fields were not cut");
+    assert!(read_streams_for(&big, "", Some(Instant::now())).is_empty(), "parsing continued past its deadline");
 }

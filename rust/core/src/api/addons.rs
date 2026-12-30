@@ -61,6 +61,12 @@ const CLIP: u64 = 16 << 20;
 const SAME: Duration = Duration::from_secs(30);
 /// How many copies' results are remembered.
 const REMEMBERED: usize = 3000;
+/// Bounds on one stream answer: entries read, streams kept, and the length of any display field.
+const MOST_STREAMS: usize = 500;
+const MOST_SCANNED: usize = 2000;
+const FIELD: usize = 512;
+const ABOUT_FIELD: usize = 2048;
+const URL_FIELD: usize = 8192;
 
 /// How a copy did when it was last opened.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +211,8 @@ pub(super) struct Stream {
     pub pieces: bool,
     /// Of a kind that can be played but not saved.
     pub unsaved: bool,
+    /// The add-on origin this stream came from, for the outbound destination policy.
+    source: String,
 }
 
 impl Stream {
@@ -443,6 +451,187 @@ pub(super) fn safe_name(name: &str, manifest: &str) -> String {
     }
 }
 
+/// The words of a manifest address that must not reach the app: its bare and base forms, and every key-bearing part.
+fn secret_needles(manifest: &str) -> Vec<String> {
+    let lower = manifest.to_lowercase();
+    let bare = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r);
+    let endpoint = bare.split_once('?').map_or(bare, |(b, _)| b);
+    let base = endpoint.trim_end_matches("/manifest.json");
+    let mut all: Vec<String> = key_parts(&lower);
+    for extra in [bare, base] {
+        if extra.len() >= 6 && !all.iter().any(|p| p == extra) {
+            all.push(extra.to_string());
+        }
+    }
+    all.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    all
+}
+
+/// A display word from an add-on with every key-bearing piece of its address taken out; `fallback` when nothing is left.
+pub(super) fn clean_text(text: &str, manifest: &str, fallback: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return fallback.to_string();
+    }
+    if manifest.is_empty() || !echoes_address(text, manifest) {
+        return text.to_string();
+    }
+    if !text.is_ascii() {
+        return fallback.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    let needles = secret_needles(manifest);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(n) = needles.iter().find(|n| lower[i..].starts_with(n.as_str())) {
+            out.push('…');
+            i += n.len();
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let cleaned = out.trim().to_string();
+    if cleaned.is_empty() { fallback.to_string() } else { cleaned }
+}
+
+/// A URL with an HTTP(S) scheme, a host, no embedded login, whitespace or control bytes.
+fn web_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.len() < 8 || url.len() > URL_FIELD || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if url.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("").contains('@')) {
+        return false;
+    }
+    let Ok(req) = ureq::get(url).request_url() else { return false };
+    let parsed = req.as_url();
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.username().is_empty() && parsed.password().is_none()
+}
+
+/// A URL's web origin, lower-cased: scheme://host:port.
+fn origin_of(url: &str) -> Option<String> {
+    let req = ureq::get(url.trim()).request_url().ok()?;
+    let parsed = req.as_url();
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// A URL's authority as (host, port), for matching the add-on's own local host.
+pub(super) fn authority_of(url: &str) -> Option<(String, u16)> {
+    let req = ureq::get(url.trim()).request_url().ok()?;
+    let parsed = req.as_url();
+    let host = parsed.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    Some((host, parsed.port_or_known_default()?))
+}
+
+fn netloc_matches(netloc: &str, own: &(String, u16)) -> bool {
+    let Some((host, port)) = netloc.rsplit_once(':') else { return false };
+    port.parse::<u16>().ok() == Some(own.1) && host.trim_matches(['[', ']']).eq_ignore_ascii_case(&own.0)
+}
+
+/// Addresses of this machine's own interfaces, found without sending anything, so core's own public address is refused.
+fn local_addresses() -> &'static Vec<std::net::IpAddr> {
+    static IPS: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    IPS.get_or_init(|| {
+        let mut out = Vec::new();
+        for (bind, target) in [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")] {
+            if let Ok(sock) = std::net::UdpSocket::bind(bind) {
+                if sock.connect(target).is_ok() {
+                    if let Ok(addr) = sock.local_addr() {
+                        if !out.contains(&addr.ip()) {
+                            out.push(addr.ip());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Whether an address is outside local, private, link-local, shared, reserved and core-owned ranges.
+fn public_address(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    if local_addresses().contains(&ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+                || o[0] == 0 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 51 && o[2] == 100 || (18..=19).contains(&o[1])))
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_address(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0))
+        }
+    }
+}
+
+/// An agent whose resolver refuses local, private, link-local and core-owned connection addresses, except the
+/// add-on's own authority. Checking here covers the address actually connected to, after DNS and at every hop.
+pub(super) fn gated(builder: ureq::AgentBuilder, allow: Option<(String, u16)>) -> ureq::Agent {
+    builder.resolver(move |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no address"));
+        }
+        if !allow.as_ref().is_some_and(|own| netloc_matches(netloc, own)) && addrs.iter().any(|a| !public_address(a.ip())) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "destination is not public"));
+        }
+        Ok(addrs)
+    }).build()
+}
+
+/// Whether a host names this machine or its local network, so a local add-on may keep talking to its own origin.
+fn local_host(url: &str) -> bool {
+    let Some(host) = origin_of(url).and_then(|o| o.split_once("://").map(|(_, r)| r.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(r))) else {
+        return false;
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !public_address(ip);
+    }
+    !host.contains('.') || host == "localhost"
+        || [".localhost", ".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".ts.net"].iter().any(|s| host.ends_with(s))
+}
+
+/// The add-on's own authority when its configured address is on a local host; a public address never gets a local pass.
+pub(super) fn local_authority(url: &str) -> Option<(String, u16)> {
+    if local_host(url) { authority_of(url) } else { None }
+}
+
+/// A request header that carries a credential or login and must stay on its original origin.
+fn sensitive_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie")
+        || n.contains("auth") || n.contains("token") || n.contains("key") || n.contains("secret")
+}
+
+/// Headers for `url`, keeping sensitive ones only while it is still on `original`'s origin.
+fn headers_for(url: &str, original: &str, headers: &[(String, String)]) -> Vec<(String, String)> {
+    let same = origin_of(url).is_some() && origin_of(url) == origin_of(original);
+    headers.iter().filter(|(k, _)| same || !sensitive_header(k)).cloned().collect()
+}
+
 impl Addon {
     fn new(manifest: &str, name: &str) -> Option<Addon> {
         let (base, query) = manifest.split_once("/manifest.json")?;
@@ -450,6 +639,13 @@ impl Addon {
     }
     fn host(&self) -> &str {
         self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("")
+    }
+    /// The add-on's own authority when local, and configured manifest address, for destination and key checks.
+    pub(super) fn origin(&self) -> Option<(String, u16)> {
+        local_authority(&self.manifest)
+    }
+    pub(super) fn manifest_url(&self) -> &str {
+        &self.manifest
     }
 }
 
@@ -605,14 +801,19 @@ fn bounded<T: Send + 'static>(queue: Instant, run: Duration, job: impl FnOnce(In
 }
 
 /// One quick lookup inside the time left: a redirect gets only what remains, and a 404 stays distinct from a bad 200.
+/// The configured add-on's own authority is the only local destination allowed, at the start and after each redirect.
 fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String> {
     let mut at = start.to_string();
+    let allow = local_authority(start);
     for _ in 0..6 {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("it didn’t answer".into());
         }
-        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(left).user_agent("jaskTV").build();
+        if !web_url(&at) {
+            return Err("it didn’t answer".into());
+        }
+        let agent = gated(ureq::AgentBuilder::new().redirects(0).timeout_connect(left).user_agent("jaskTV"), allow.clone());
         let answer = match agent.get(&at).timeout(left).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) => return Ok(None),
@@ -620,7 +821,7 @@ fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String>
             Err(_) => return Err("it didn’t answer".into()),
         };
         if (300..400).contains(&answer.status()) {
-            let Some(to) = answer.header("Location").and_then(|l| redirect(&at, l.trim())) else {
+            let Some(to) = answer.header("Location").and_then(|l| redirect(&at, l.trim())).filter(|to| web_url(to)) else {
                 return Err("it didn’t answer".into());
             };
             at = to;
@@ -629,6 +830,9 @@ fn quick_answer(start: &str, deadline: Instant) -> Result<Option<Value>, String>
         use std::io::Read;
         let mut body = Vec::new();
         answer.into_reader().take(8 << 20).read_to_end(&mut body).map_err(|_| "its answer stopped halfway".to_string())?;
+        if Instant::now() >= deadline {
+            return Err("it didn’t answer".into());
+        }
         let v = serde_json::from_slice(&body).map_err(|_| "its answer isn’t an add-on’s".to_string())?;
         return Ok(Some(v));
     }
@@ -648,9 +852,14 @@ fn ask_quick(url: &str, wait: Duration, queued: Duration) -> Option<Result<Optio
 }
 
 /// A stream answer read inside the time left; a 404 is an empty list, as before.
-fn stream_answer(url: &str, deadline: Instant) -> Result<Arc<Vec<Stream>>, String> {
+fn stream_answer(url: &str, deadline: Instant, manifest: &str) -> Result<Arc<Vec<Stream>>, String> {
     match quick_answer(url, deadline) {
-        Ok(Some(v)) => Ok(Arc::new(read_streams(&v))),
+        Ok(Some(v)) => {
+            let mut streams = read_streams_for(&v, manifest, Some(deadline));
+            let source = origin_of(url).unwrap_or_default();
+            for s in &mut streams { s.source = source.clone(); }
+            Ok(Arc::new(streams))
+        }
         Ok(None) => Ok(Arc::new(Vec::new())),
         Err(why) => Err(why),
     }
@@ -950,13 +1159,36 @@ where T: Clone + Send + Sync + 'static, R: Send + 'static {
 
 /// What an add-on's answer has that can be played, each with a pick of its own.
 fn read_streams(answer: &Value) -> Vec<Stream> {
+    read_streams_for(answer, "", None)
+}
+
+/// Reads one stream answer under a cap on entries and field lengths, cancels at `until`, and keeps manifest keys out of
+/// every display field. Duplicate picks are counted in a map, so a large answer stays linear.
+fn read_streams_for(answer: &Value, manifest: &str, until: Option<Instant>) -> Vec<Stream> {
     let mut out: Vec<Stream> = Vec::new();
+    let mut picks: HashMap<String, usize> = HashMap::new();
+    let mut scanned = 0;
+    let clipped = |v: &Value, most: usize| -> String {
+        let Some(text) = v.as_str() else { return String::new() };
+        text.trim().chars().take(most).collect()
+    };
     for s in answer["streams"].as_array().into_iter().flatten() {
-        let text = |v: &Value| v.as_str().unwrap_or("").trim().to_string();
-        let (name, hints) = (text(&s["name"]), &s["behaviorHints"]);
-        let about = Some(text(&s["description"])).filter(|d| !d.is_empty()).unwrap_or_else(|| text(&s["title"]));
-        let url = s["url"].as_str().map(str::trim).filter(|u| u.starts_with("http://") || u.starts_with("https://")).map(String::from);
-        let hash = text(&s["infoHash"]).to_ascii_lowercase();
+        if out.len() >= MOST_STREAMS || scanned >= MOST_SCANNED {
+            break;
+        }
+        scanned += 1;
+        if until.is_some_and(|at| Instant::now() >= at) {
+            break;
+        }
+        let name = clean_text(&clipped(&s["name"], FIELD), manifest, "Add-on");
+        let about_raw = Some(clipped(&s["description"], ABOUT_FIELD)).filter(|d| !d.is_empty())
+            .unwrap_or_else(|| clipped(&s["title"], ABOUT_FIELD));
+        let about = clean_text(&about_raw, manifest, "");
+        let hints = &s["behaviorHints"];
+        let url = s["url"].as_str().map(str::trim).filter(|u| {
+            u.len() <= URL_FIELD && (u.starts_with("http://") || u.starts_with("https://")) && web_url(u)
+        }).map(String::from);
+        let hash = clipped(&s["infoHash"], 40).to_ascii_lowercase();
         let torrent = url.is_none() && hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit());
         // The rest are pages on other sites and YouTube videos.
         if url.is_none() && !torrent {
@@ -966,8 +1198,10 @@ fn read_streams(answer: &Value) -> Vec<Stream> {
         let pieces = path.ends_with(".m3u8") || path.ends_with(".mpd");
         let headers: Vec<(String, String)> = hints["proxyHeaders"]["request"].as_object().into_iter().flatten()
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-            .filter(|(k, v)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !v.contains(['\r', '\n']))
+            .filter(|(k, v)| !k.is_empty() && k.len() <= 128 && v.len() <= URL_FIELD
+                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !v.contains(['\r', '\n']))
             .filter(|(k, _)| !["host", "range", "content-length", "connection"].contains(&k.to_ascii_lowercase().as_str()))
+            .take(32)
             .collect();
         // Its pieces would be asked for without the headers it needs.
         if pieces && !headers.is_empty() {
@@ -975,35 +1209,41 @@ fn read_streams(answer: &Value) -> Vec<Stream> {
         }
         let first = about.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
         // A renamed file says less of itself than the release it is from.
-        let file = Some(text(&hints["filename"])).filter(|f| !f.is_empty() && (super::quality(f) > 0 || super::quality(&first) == 0))
+        let hint_file = clean_text(&clipped(&hints["filename"], FIELD), manifest, "");
+        let file = Some(hint_file).filter(|f| !f.is_empty() && (super::quality(f) > 0 || super::quality(&first) == 0))
             .or(Some(first).filter(|f| !f.is_empty()))
             .unwrap_or_else(|| name.replace('\n', " "));
+        let file = clean_text(&file, manifest, "Add-on");
         let all = format!("{file}\n{name}\n{about}");
         let quality = match super::quality(&file) { 0 => super::quality(&all), q => q };
         let label = super::sources::picture(&all).1;
         let res = super::sources::rank_quality(quality);
-        let group = text(&hints["bingeGroup"]);
+        let group = clipped(&hints["bingeGroup"], FIELD);
         let group = if group.is_empty() { "-".into() } else { short(&group) };
         let same = if torrent { format!("{hash}:{}", s["fileIdx"]) } else { format!("{}\n{file}", name.lines().next().unwrap_or("")) };
         let mut pick = format!("{res}.{group}.{}", short(&same));
-        let twins = out.iter().filter(|o| o.pick == pick || o.pick.starts_with(&format!("{pick}~"))).count();
-        if twins > 0 {
+        let twins = picks.entry(pick.clone()).or_insert(0);
+        if *twins > 0 {
             pick = format!("{pick}~{twins}");
         }
+        *twins += 1;
         let magnet = torrent.then(|| {
             let mut m = format!("magnet:?xt=urn:btih:{hash}&dn={}", crate::search::enc(&file));
             for t in s["sources"].as_array().into_iter().flatten().filter_map(|t| t.as_str()?.strip_prefix("tracker:")).take(20) {
-                m.push_str(&format!("&tr={}", crate::search::enc(t)));
+                if t.len() <= URL_FIELD {
+                    m.push_str(&format!("&tr={}", crate::search::enc(t)));
+                }
             }
             m
         });
+        let version = if quality > 0 { label } else { name.lines().last().unwrap_or("").trim().to_string() };
+        let version = clean_text(&version, manifest, "Add-on");
         out.push(Stream {
-            pick, url, magnet, hash: if torrent { hash } else { String::new() }, headers,
-            version: if quality > 0 { label } else { name.lines().last().unwrap_or("").trim().to_string() },
+            pick, url, magnet, hash: if torrent { hash } else { String::new() }, headers, version,
             size: hints["videoSize"].as_f64().filter(|n| *n > 0.0).map(|n| n as u64).or_else(|| jasktv_engine::release::size_in(&about)),
             seeders: jasktv_engine::release::seeders_in(&about),
             waiting: name.to_ascii_lowercase().contains("download]") || name.contains(['⏳', '⬇']),
-            file, quality, pieces, unsaved: path.ends_with(".mpd"),
+            file, quality, pieces, unsaved: path.ends_with(".mpd"), source: String::new(),
         });
     }
     out
@@ -1099,20 +1339,25 @@ fn clip(url: &str) -> Did {
 }
 
 /// Asks for the first byte of a link, and says from the answer alone whether it's a film. What a failure says is never
-/// passed on: it holds the address.
+/// passed on: it holds the address. Sensitive headers stay on the link's own origin, and local destinations are only
+/// allowed for the add-on's own authority.
 fn look(s: &Stream, time: Duration) -> Look {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV").build());
     let until = Instant::now() + time;
-    let Some(mut at) = s.url.clone() else { return Look::Not(Did::Broken) };
+    let Some(original) = s.url.clone() else { return Look::Not(Did::Broken) };
+    let mut at = original.clone();
+    let allow = local_authority(&s.source);
+    let agent = gated(ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV"), allow);
     for _ in 0..6 {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
+        if !web_url(&at) {
+            return Look::Not(Did::Broken);
+        }
         let mut ask = agent.get(&at).timeout(left).set("Accept-Encoding", "identity").set("Range", "bytes=0-0");
-        for (name, value) in &s.headers {
-            ask = ask.set(name, value);
+        for (name, value) in headers_for(&at, &original, &s.headers) {
+            ask = ask.set(&name, &value);
         }
         let r = match ask.call() {
             Ok(r) => r,
@@ -1124,7 +1369,7 @@ fn look(s: &Stream, time: Duration) -> Look {
             Err(_) => return Look::Not(Did::Broken),
         };
         if (300..400).contains(&r.status()) {
-            match r.header("Location").and_then(|to| redirect(&at, to.trim())) {
+            match r.header("Location").and_then(|to| redirect(&at, to.trim())).filter(|to| web_url(to)) {
                 Some(to) => at = to,
                 None => return Look::Not(Did::Broken),
             }
@@ -1636,13 +1881,14 @@ impl Addons {
                     started.push(false);
                     waiting += 1;
                     let url = resource_url(a, "stream", kind, &id, &[]);
+                    let manifest = a.manifest.clone();
                     let (tx, cancelled) = (tx.clone(), cancelled.clone());
                     let sent = stream_workers().lock().unwrap().send(Box::new(move || {
                         if cancelled.load(Ordering::Relaxed) || Instant::now() >= until {
                             return;
                         }
                         let _ = tx.send(StreamMsg::Began(i));
-                        let got = stream_answer(&url, until);
+                        let got = stream_answer(&url, until, &manifest);
                         let _ = tx.send(StreamMsg::Done(i, got));
                     }));
                     if sent.is_err() {
@@ -1786,7 +2032,9 @@ impl Addons {
                         let exact = c.key == key.text();
                         let of = asked.map(|res| (res, chosen));
                         let note = if exact { None } else { say(of, top, c.stream.res()) };
-                        return Ok(Open { url: if here { to } else { url.clone() }, headers: c.stream.headers.clone(), copy: c.key, note });
+                        let out = if here { to } else { url.clone() };
+                        let headers = headers_for(&out, url, &c.stream.headers);
+                        return Ok(Open { url: out, headers, copy: c.key, note });
                     }
                     Look::Not(did) => {
                         eprintln!("api: add-on {}: a copy won't play: {}", c.addon.id, did.word());
@@ -1912,27 +2160,49 @@ impl Addons {
         }
     }
 
-    /// Passes a stream on that must be asked for with headers a player isn't given.
+    /// Passes a stream on that must be asked for with headers a player isn't given. Redirects are followed here so
+    /// each hop gets the destination policy and only the headers still belonging to its origin.
     pub(super) fn serve(&self, request: tiny_http::Request, url: &str, headers: &[(String, String)]) {
-        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-        let agent = AGENT.get_or_init(|| {
-            ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)).build()
-        });
-        let mut ask = agent.request(request.method().as_str(), url).set("Accept-Encoding", "identity");
-        for (name, value) in headers {
-            ask = ask.set(name, value);
-        }
-        for name in ["Range", "If-Range"] {
-            if let Some(h) = request.headers().iter().find(|h| h.field.equiv(name)) {
-                ask = ask.set(name, h.value.as_str());
+        let method = request.method().as_str().to_string();
+        let original = url.to_string();
+        let allow = local_authority(url);
+        let mut at = original.clone();
+        let reply = 'hops: loop {
+            for _ in 0..8 {
+                if !web_url(&at) {
+                    let _ = request.respond(tiny_http::Response::empty(502));
+                    return;
+                }
+                let agent = gated(ureq::AgentBuilder::new().redirects(0)
+                    .timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)), allow.clone());
+                let mut ask = agent.request(&method, &at).set("Accept-Encoding", "identity");
+                for (name, value) in headers_for(&at, &original, headers) {
+                    ask = ask.set(&name, &value);
+                }
+                for name in ["Range", "If-Range"] {
+                    if let Some(h) = request.headers().iter().find(|h| h.field.equiv(name)) {
+                        ask = ask.set(name, h.value.as_str());
+                    }
+                }
+                let reply = match ask.call() {
+                    Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                    Err(_) => {
+                        let _ = request.respond(tiny_http::Response::empty(502));
+                        return;
+                    }
+                };
+                if (300..400).contains(&reply.status()) {
+                    let Some(to) = reply.header("Location").and_then(|l| redirect(&at, l.trim())).filter(|to| web_url(to)) else {
+                        let _ = request.respond(tiny_http::Response::empty(502));
+                        return;
+                    };
+                    at = to;
+                    continue;
+                }
+                break 'hops reply;
             }
-        }
-        let reply = match ask.call() {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-            Err(_) => {
-                let _ = request.respond(tiny_http::Response::empty(502));
-                return;
-            }
+            let _ = request.respond(tiny_http::Response::empty(502));
+            return;
         };
         let status = reply.status();
         if !matches!(status, 200 | 206 | 416) {
