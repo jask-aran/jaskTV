@@ -294,30 +294,35 @@ impl Taps {
         source: impl FnOnce() -> io::Result<Box<dyn Read + Send>>,
     ) -> io::Result<Receiver<Chunk>> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
-        let pass = match self.open.get(channel) {
-            Some(p) => p.clone(),
-            None => {
-                let mut reader = source()?;
-                let pass = Arc::new(Pass {
-                    channel: channel.to_string(),
-                    inner: Mutex::new(PassInner { guests: HashMap::new(), history: Vec::new() }),
-                    stopped: AtomicBool::new(false),
-                });
-                // Subscribe the first guest before the pull starts so it cannot miss the opening bytes.
-                pass.inner.lock().unwrap_or_else(|e| e.into_inner()).guests.insert(guest.to_string(), tx);
-                let held = pass.clone();
-                std::thread::Builder::new()
-                    .name("room-live".into())
-                    .spawn(move || pump(&mut *reader, &held))?;
-                self.open.insert(channel.to_string(), pass.clone());
+        let tx = match self.open.get(channel).filter(|p| !p.stopped.load(Ordering::Acquire)).cloned() {
+            Some(pass) => {
+                let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if pass.stopped.load(Ordering::Acquire) {
+                    drop(inner);
+                    self.open.remove(channel);
+                    return self.watch(guest, channel, source);
+                }
+                for chunk in &inner.history {
+                    let _ = tx.try_send(chunk.clone());
+                }
+                inner.guests.insert(guest.to_string(), tx);
                 return Ok(rx);
             }
+            None => tx,
         };
-        let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for chunk in &inner.history {
-            let _ = tx.try_send(chunk.clone());
-        }
-        inner.guests.insert(guest.to_string(), tx);
+        let mut reader = source()?;
+        let pass = Arc::new(Pass {
+            channel: channel.to_string(),
+            inner: Mutex::new(PassInner { guests: HashMap::new(), history: Vec::new() }),
+            stopped: AtomicBool::new(false),
+        });
+        // Subscribe the first guest before the pull starts so it cannot miss the opening bytes.
+        pass.inner.lock().unwrap_or_else(|e| e.into_inner()).guests.insert(guest.to_string(), tx);
+        let held = pass.clone();
+        std::thread::Builder::new()
+            .name("room-live".into())
+            .spawn(move || pump(&mut *reader, &held))?;
+        self.open.insert(channel.to_string(), pass);
         Ok(rx)
     }
 
@@ -350,16 +355,16 @@ fn pump(reader: &mut dyn Read, pass: &Arc<Pass>) {
     let mut buf = vec![0u8; 64 << 10];
     loop {
         if pass.stopped.load(Ordering::Acquire) {
-            return;
+            break;
         }
         let n = match reader.read(&mut buf) {
-            Ok(0) => return,
+            Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(_) => break,
         };
         if pass.stopped.load(Ordering::Acquire) {
-            return;
+            break;
         }
         let chunk: Chunk = Arc::from(&buf[..n]);
         let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,7 +373,11 @@ fn pump(reader: &mut dyn Read, pass: &Arc<Pass>) {
         }
         inner.history.push(chunk.clone());
         inner.guests.retain(|_, tx| tx.try_send(chunk.clone()).is_ok());
+        if inner.guests.is_empty() {
+            break;
+        }
     }
+    pass.stopped.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -458,6 +467,49 @@ mod tests {
 
     /// Two guests of one live channel share one pull from the provider; a slow guest dropping does not stop the
     /// other, and after the last guest leaves a later guest opens one new pull.
+    #[test]
+    fn the_last_guest_leaving_stops_the_pull_and_drops_its_source() {
+        struct Slow {
+            reads: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Read for Slow {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if out.is_empty() {
+                    return Ok(0);
+                }
+                out[0] = 7;
+                Ok(1)
+            }
+        }
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut taps = Taps::new();
+        let (r, d) = (reads.clone(), dropped.clone());
+        let rx = taps
+            .watch("ada", "live|p|loop", move || -> io::Result<Box<dyn Read + Send>> {
+                Ok(Box::new(Slow { reads: r.clone(), dropped: d.clone() }))
+            })
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().first(), Some(&7u8));
+        taps.leave("ada", "live|p|loop");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(dropped.load(Ordering::SeqCst), "the source stays open after the last guest leaves");
+        let settled = reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(reads.load(Ordering::SeqCst), settled, "the orphaned pull keeps reading the provider");
+    }
+
     struct Gate {
         bytes: Vec<u8>,
         at: usize,
