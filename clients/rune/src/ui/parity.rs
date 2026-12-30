@@ -1084,3 +1084,18 @@ fn a_phones_title_page_shows_genres_only_when_they_fit_one_line() {
     frames(&mut rt, 20);
     assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("Science Fiction, Documentary, Thriller")), "long genres would wrap the line");
 }
+
+/// Watch alongside is only offered where Multiview can open: the website has no engine and hides it instead of a dead button.
+#[test]
+fn watch_alongside_is_offered_only_where_it_can_open() {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| s.play(crate::Playing { media_key: "movie|p|1".into(), title: "A film".into(), ..Default::default() }, vec![]));
+    frames(&mut rt, 5);
+    let keys = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.key.clone()).collect::<Vec<String>>();
+    let directly = keys(&rt).iter().any(|k| k == "player-alongside");
+    assert_eq!(directly, cfg!(engine) && desktop_layout(), "Watch alongside is on a computer's toolbar only with an engine");
+    rt.update(|s, _| if let Some(p) = &mut s.play { p.player_more = true; });
+    frames(&mut rt, 5);
+    let in_sheet = keys(&rt).iter().any(|k| k == "player-alongside" || k == "more-alongside");
+    assert_eq!(in_sheet, cfg!(engine), "the More sheet offers Watch alongside only with an engine");
+}

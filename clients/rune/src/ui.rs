@@ -9460,22 +9460,20 @@ fn volume_help(muted: bool, percent: f32, desktop: bool, arrows: bool) -> String
 /// The quiet line over a stalled film whose line to home is too slow for its copy.
 const SLOW_LINE: &str = "Your line to home is too slow for this copy";
 
-/// Whether the single player may offer Watch alongside: not while a Multiview session is already open.
+/// Whether the single player may offer Watch alongside: only where an engine can play several streams, and not while
+/// a Multiview session is already open.
 #[cfg(engine)]
 fn alongside_here(s: &State) -> bool { s.multiview.is_none() }
 #[cfg(not(engine))]
-fn alongside_here(_s: &State) -> bool { true }
+fn alongside_here(_s: &State) -> bool { false }
 
-/// Opens the chooser from the single player; the website has no engine and says so in its note.
+/// Opens the chooser from the single player. Without an engine the control is not drawn (see `alongside_here`).
 fn start_alongside(s: &mut State, tx: &mut Tx, from: &str) {
     if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
     #[cfg(engine)]
     s.open_alongside(from, tx);
     #[cfg(not(engine))]
-    {
-        let _ = (tx, from);
-        if let Some(p) = &mut s.play { p.note = Some(("Watch alongside is not available here.".into(), s.clock + 3.0)); }
-    }
+    let _ = (tx, from);
 }
 
 fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> El {
