@@ -594,7 +594,7 @@ pub struct Play {
 }
 
 /// Whether keyboard focus sitting on `key` must keep the TV player controls mounted:
-/// the transport controls themselves (ui.rs player view keys). Pointer-shown controls
+/// the transport controls and the slow-line actions (ui.rs player view keys). Pointer-shown controls
 /// expire after 3s (`shown_until`) even while D-pad focus rests on one, unmounting it
 /// and losing focus — poll pins `controls_pinned` while this holds (TV only, and
 /// never over an explicit Back-hide). The skip pill is excluded: it is designed to
@@ -605,6 +605,7 @@ fn player_focus_keeps_controls(key: Option<&str>) -> bool {
         | "player-next" | "player-mute" | "player-live" | "player-start"
         | "player-back" | "player-devices" | "player-sources" | "player-streams" | "player-on-now" | "player-episodes"
         | "player-tracks" | "player-pip" | "quality" | "retry-playback" | "in-use-leave" | "in-use-take" | "stream-info" | "player-more" | "player-aspect"
+        | "away-smaller" | "away-save"
     ))
 }
 
@@ -14287,7 +14288,7 @@ mod tests {
 
     #[test]
     fn player_focus_keeps_controls_only_for_transport_stops() {
-        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-on-now", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect"] {
+        for key in ["pause", "rewind", "forward", "seek", "volume-slider", "speed", "sleep", "player-back", "player-devices", "player-sources", "player-streams", "player-on-now", "player-episodes", "player-tracks", "player-pip", "quality", "retry-playback", "stream-info", "player-more", "player-aspect", "away-smaller", "away-save"] {
             assert!(player_focus_keeps_controls(Some(key)), "{key}");
         }
         // The skip pill works over hidden controls by design; nav/page keys are not
@@ -14702,6 +14703,72 @@ mod tests {
             assert!(rt.presented("away-stall").is_none());
         }
         crate::STALLED.set(false);
+    }
+
+    /// The engine that plays the slow-line check: on but not stalling, with its own time and length.
+    #[cfg(engine)]
+    struct StillVideo { surface: rune::NativeSurface }
+    #[cfg(engine)]
+    impl crate::backend::Backend for StillVideo {
+        fn surface(&self) -> &rune::NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { true }
+        fn time(&self) -> f64 { 0.0 }
+        fn duration(&self) -> f64 { 10.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, _: bool) {}
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> std::sync::Arc<[crate::backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<crate::backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    /// On a TV a remote's focus on a slow-line action keeps the controls mounted, so OK presses the action instead of
+    /// toggling playback over hidden controls.
+    #[test]
+    fn a_remote_focus_on_a_slow_line_action_keeps_the_controls() {
+        if !ui::on_tv() { return; }
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let item = Playing { media_key: "own:big".into(), title: "Film".into(), tmdb: Some(7), ..Default::default() };
+        #[cfg(engine)]
+        let mut play = s.make_play(item, vec![], Box::new(StillVideo { surface: rune::NativeSurface::new() }), 0.0, false);
+        #[cfg(not(engine))]
+        let mut play = { s.play(item, vec![]); s.play.take().expect("a play") };
+        play.item.media_key = "own:big".into();
+        play.duration = 10.0;
+        play.opened = true;
+        play.error = None;
+        #[cfg(engine)]
+        { play.was_playing = true; }
+        play.slow_seen = true;
+        play.shown_until = 0.0;
+        play.controls_pinned = false;
+        play.slow_line = Some(SlowOffer { smaller: Some(Source { key: "own:small".into(), home: true, ..Default::default() }), save: None });
+        s.play = Some(play);
+        let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.presented("away-smaller").is_some(), "the slow-line action is on screen");
+        rt.update(|_, tx| tx.focus_when_shown("away-smaller", true));
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.core().focused_key().as_deref(), Some("away-smaller"));
+        crate::STALLED.set(true);
+        rt.update(|s, tx| { let now = s.clock + 0.05; crate::poll(s, now, tx); });
+        crate::STALLED.set(false);
+        let p = rt.state.play.as_ref().unwrap();
+        assert!(p.controls_pinned, "focus on a slow-line action pins the TV controls");
+        assert!(p.controls_shown(100.0, true), "so a playing film keeps them mounted past the timer");
     }
 
     #[cfg(engine)]
