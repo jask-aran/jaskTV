@@ -33,6 +33,10 @@ const LINGER: Duration = Duration::from_secs(330);
 const LINGER_LIVE: Duration = Duration::from_secs(120);
 /// A closed stream still counted after this long isn't what is being counted.
 const GIVE_UP: Duration = Duration::from_secs(15 * 60);
+/// Now and then it counts one for nearly ten minutes: until then what is counted is ours, not a stranger's.
+const LATELY: Duration = Duration::from_secs(660);
+/// A count older than this says nothing about now (seconds).
+const FRESH_COUNT: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,6 +119,8 @@ struct Ended {
     held: Duration,
     /// Whether its end was told, not only guessed from silence: then how long it is still counted can be measured.
     told: bool,
+    /// Core read a file for itself (its details, an intro, a save): nobody watched it.
+    read: bool,
 }
 
 #[derive(Default)]
@@ -155,6 +161,8 @@ struct KeptEnd {
     at: Option<i64>,
     held: u64,
     told: bool,
+    #[serde(default)]
+    read: bool,
 }
 
 /// The id a row from a device's presence has: its core tells of the same player under the same id.
@@ -176,7 +184,7 @@ impl State {
             });
             for r in gone.into_iter().filter(|r| r.open.id != CLAIM) {
                 let held = now.saturating_duration_since(r.since);
-                ended(&mut self.ended, login, Ended { name: r.name, live: r.open.live, at: now, held, told: true });
+                ended(&mut self.ended, login, Ended { read: !r.open.kind.watched(), name: r.name, live: r.open.live, at: now, held, told: true });
             }
         }
         for (login, o) in open {
@@ -218,7 +226,7 @@ impl State {
             });
             for r in gone {
                 let held = r.heard.saturating_duration_since(r.since);
-                ended(&mut self.ended, login, Ended { name: r.name, live: r.open.live, at: r.heard, held, told: false });
+                ended(&mut self.ended, login, Ended { read: !r.open.kind.watched(), name: r.name, live: r.open.live, at: r.heard, held, told: false });
             }
         }
         self.rows.retain(|_, rows| !rows.is_empty());
@@ -274,6 +282,19 @@ impl State {
         self.ended.get(login).into_iter().flatten().filter(counted).collect()
     }
 
+    /// Those it may still count when it takes longer than it usually does.
+    fn lately(&self, login: &str, now: Instant) -> Vec<&Ended> {
+        self.ended.get(login).into_iter().flatten().filter(|e| now.saturating_duration_since(e.at) < LATELY.max(self.linger(e.live))).collect()
+    }
+
+    /// Whether all that may still be counted is what core read for itself: a page's next file doesn't wait for that. After
+    /// a film or channel somebody watched it does: a read would be counted for minutes in its turn, just as they go on
+    /// with it on another device.
+    fn only_reads(&self, login: &str, now: Instant) -> bool {
+        let ended = self.just_ended(login, now);
+        !ended.is_empty() && ended.iter().all(|e| e.read)
+    }
+
     /// `clock`: now, in ms. `own`: what this core has open itself, as (login, live).
     fn keep(&self, own: &[(String, bool)], name: &str, now: Instant, clock: i64) -> Kept {
         let end = |login: &String, e: &Ended| KeptEnd {
@@ -283,8 +304,9 @@ impl State {
             at: Some(clock - now.saturating_duration_since(e.at).as_millis() as i64),
             held: e.held.as_secs(),
             told: e.told,
+            read: e.read,
         };
-        let open = |login: &String, name: &str, live| KeptEnd { login: login.clone(), name: name.into(), live, at: None, held: 0, told: false };
+        let open = |login: &String, name: &str, live| KeptEnd { login: login.clone(), name: name.into(), live, at: None, held: 0, told: false, read: false };
         let mut all: Vec<KeptEnd> = self.ended.iter().flat_map(|(l, es)| es.iter().map(move |e| end(l, e))).collect();
         all.extend(self.rows.iter().flat_map(|(l, rows)| rows.iter().map(move |r| open(l, &r.name, r.open.live))));
         all.extend(own.iter().map(|(l, live)| open(l, name, *live)));
@@ -299,7 +321,7 @@ impl State {
             let ago = Duration::from_millis(k.at.map_or(0, |at| (clock - at).max(0)) as u64);
             // A computer that has only just started has no earlier moment to name.
             let at = now.checked_sub(ago).unwrap_or(now);
-            ended(&mut self.ended, &k.login, Ended { name: k.name, live: k.live, at, held: Duration::from_secs(k.held), told: k.told });
+            ended(&mut self.ended, &k.login, Ended { name: k.name, live: k.live, at, held: Duration::from_secs(k.held), told: k.told, read: k.read });
         }
         self.sweep(now);
     }
@@ -524,10 +546,10 @@ pub fn free_of_others(login: &str) -> bool {
     !state.used_by_others(login, "", now)
 }
 
-/// Whether the one stream the account counts, as it said a moment ago, is a file of ours that closed: it is counted for
+/// Whether the one stream the account counts, as it said a moment ago, is a file core read and closed: it is counted for
 /// minutes after. ([`claimed`] judges the same for the other devices.)
 pub(crate) fn only_the_last(core: &Core, login: &str) -> bool {
-    core.provider.last_count(login).0 == Some(1) && !LOGINS.state.lock().unwrap().just_ended(login, Instant::now()).is_empty()
+    core.provider.last_count(login).0 == Some(1) && LOGINS.state.lock().unwrap().only_reads(login, Instant::now())
 }
 
 /// Whether the provider can't be counting anything on `key`'s login, as far as is known: nobody is on it, and nothing of
@@ -540,7 +562,8 @@ pub(crate) fn quiet(core: &Core, key: &str) -> bool {
 fn nothing_counted(login: &Value, me: &str) -> bool {
     let known = login["streams"] == 0 || (login["streams"].is_null() && login["new"] != true);
     let others = login["ours"].as_array().is_some_and(|o| o.iter().any(|o| o["device"] != me));
-    known && !others && login["ended"].is_null() && login["justEnded"].as_u64().unwrap_or(0) == 0
+    // A home server running an older version doesn't say how many ended.
+    known && !others && login["justEnded"].as_u64().unwrap_or(u64::from(login["ended"].is_object())) == 0
 }
 
 /// How many players of ours are on `login` now, on any device.
@@ -589,10 +612,10 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = state.rows.entry(login.clone()).or_default();
         // Its last file may have closed a moment ago, before it said so.
-        let its_own = rows.iter().any(|r| r.device == device);
+        let its_own = rows.iter().any(|r| r.device == device && !r.open.kind.watched());
         rows.retain(|r| r.device != device || r.open.id != CLAIM);
         rows.push(Row { device: device.clone(), name: clip(&c.name, 60), open, since: now, heard: now, paused: None, released: false, far: false });
-        its_own || !state.just_ended(&login, now).is_empty()
+        its_own || state.only_reads(&login, now)
     };
     let free = || match core.provider.count(&login, ASK) {
         // A count alone doesn't stop what a person asked for: the provider says so if it won't have it.
@@ -800,7 +823,30 @@ fn post(core: &Core, what: &str, body: &Value, within: Duration) -> Option<Value
 }
 
 fn get(core: &Core, within: Duration) -> Option<Value> {
-    ask(core, |base| AGENT.get(&format!("{base}/api/logins")), None, within)
+    let at = std::cell::RefCell::new(String::new());
+    let v = ask(core, |base| { *at.borrow_mut() = base.to_string(); AGENT.get(&format!("{base}/api/logins")) }, None, within)?;
+    crate::pass::PASSES.store(v["passes"] == true && crate::api::at_home(&at.borrow()), Ordering::Relaxed);
+    Some(v)
+}
+
+/// Where the home server passes `key` on, for this device's player (pass.rs). None: it doesn't.
+pub(crate) fn passed(core: &Core, key: &str) -> Option<String> {
+    let at = std::cell::RefCell::new(String::new());
+    let v: Value = ask(core, |base| { *at.borrow_mut() = base.to_string(); AGENT.post(&format!("{base}/api/pass")) }, Some(&json!({ "k": key })), Duration::from_secs(8))?;
+    let base = at.into_inner();
+    let secret = servers(core).into_iter().find(|(_, b)| *b == base)?.0;
+    crate::api::at_home(&base).then(|| Some(format!("{base}/s/{secret}{}", v["path"].as_str()?)))?
+}
+
+/// Whether one of the devices, or this one, plays on `login`, or stands still in what it plays.
+pub(crate) fn plays_on(core: &Core, login: &str) -> bool {
+    watching(login) > 0 || playing_here().and_then(|(playlist, _)| core.api.login_of_playlist(core, &playlist)).is_some_and(|l| l == login)
+}
+
+/// The connection this server had for all of them is closed: the provider counts it from now (pass.rs).
+pub(crate) fn line_ended(core: &Core, login: &str, live: bool, held: Duration) {
+    let e = Ended { name: core.link.name(), live, at: Instant::now(), held, told: true, read: false };
+    ended(&mut LOGINS.state.lock().unwrap().ended, login, e);
 }
 
 /// An app's core: tells the server what is open here when that changes, and again while anything is.
@@ -810,6 +856,7 @@ fn tell(core: &Core) {
     let mut again = Instant::now();
     let mut server = 0;
     let mut player = None::<(String, String)>;
+    let mut began = Instant::now();
     loop {
         {
             let n = LOGINS.news.lock().unwrap();
@@ -817,12 +864,22 @@ fn tell(core: &Core) {
         }
         // The player closed what it had: the gate only knew that it was sent there.
         let now = playing_here();
-        if let Some((playlist, key)) = player.filter(|was| Some(was) != now.as_ref()) {
-            if let Some(login) = core.api.login_of_playlist(core, &playlist) {
-                GATE.heard(&login, &key, true);
+        if player != now {
+            if let Some((playlist, key)) = player {
+                if let Some(login) = core.api.login_of_playlist(core, &playlist) {
+                    GATE.heard(&login, &key, true);
+                    // This device's own is in no row, but it is counted as long as any other's.
+                    let e = Ended { name: core.link.name(), live: key.starts_with("live|"), at: Instant::now(), held: began.elapsed(), told: true, read: false };
+                    ended(&mut LOGINS.state.lock().unwrap().ended, &login, e);
+                }
             }
+            began = Instant::now();
         }
         player = now;
+        // A server's `watch` does this.
+        if !core.link.serves() {
+            note_reads(core);
+        }
         give_way();
         let served = LOGINS.server.load(Ordering::SeqCst);
         if served != server {
@@ -861,6 +918,19 @@ fn tell(core: &Core) {
     }
 }
 
+/// What core itself had open and closed: files it read.
+fn note_reads(core: &Core) {
+    let closed = GATE.closed_since();
+    if closed.is_empty() {
+        return;
+    }
+    let mut state = LOGINS.state.lock().unwrap();
+    for (login, at, held) in closed {
+        // Core's own are files, or are taken for one: they are counted the longest.
+        ended(&mut state.ended, &login, Ended { name: core.link.name(), live: false, at, held, told: true, read: true });
+    }
+}
+
 /// The server: how long does the provider go on counting a stream of ours after it ended? Written to the log, and used
 /// to tell "just ended" from "someone else".
 fn watch(core: &Core) {
@@ -878,13 +948,9 @@ fn watch(core: &Core) {
         }
         let now = Instant::now();
         let own: Vec<(String, bool)> = GATE.held().into_iter().map(|h| (h.login, h.live)).collect();
-        let closed = GATE.closed_since();
+        note_reads(core);
         let kept = {
             let mut state = LOGINS.state.lock().unwrap();
-            for (login, at, held) in closed {
-                // Core's own are files, or are taken for one: they are counted the longest.
-                ended(&mut state.ended, &login, Ended { name: core.link.name(), live: false, at, held, told: true });
-            }
             state.sweep(now);
             state.keep(&own, &core.link.name(), now, clock())
         };
@@ -940,7 +1006,8 @@ const FRESH_FAR: u64 = 75;
 /// known to be watching: a count alone, someone else's stream or a doubtful row never holds up a play.
 ///
 /// With it, why the provider may refuse one all the same: `verdict`, and in `ended` what was the last to stop (`here`: on
-/// this device), how many seconds ago, and how many the provider usually goes on counting one.
+/// this device), how many seconds ago, how many the provider usually goes on counting one, whether it was a channel
+/// (`live`), and whether core only read a file (`read`).
 pub fn asked(core: &Core, key: &str) -> Value {
     let Some((login, holder)) = login_for(core, key) else { return json!({ "holder": null }) };
     let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
@@ -955,8 +1022,9 @@ pub fn asked(core: &Core, key: &str) -> Value {
 fn verdict_without(login: &Value, me: &str) -> &'static str {
     let ours = login["ours"].as_array().map_or(0, |o| o.iter().filter(|o| o["device"] != me).count());
     // A home server running an older version doesn't say how many ended.
-    let ended = login["justEnded"].as_u64().unwrap_or(u64::from(login["ended"].is_object())) as usize;
-    verdict(ours, ended, login["streams"].as_u64().map(|n| n as usize), login["new"] == true)
+    let ended = login["lately"].as_u64().or(login["justEnded"].as_u64()).unwrap_or(u64::from(login["ended"].is_object())) as usize;
+    let fresh = login["asked"].as_u64().is_none_or(|s| s <= FRESH_COUNT);
+    verdict(ours, ended, login["streams"].as_u64().filter(|_| fresh).map(|n| n as usize), login["new"] == true)
 }
 
 pub fn holder(core: &Core, key: &str) -> Option<Value> {
@@ -1012,7 +1080,8 @@ fn in_the_way(login: &Value, me: &str) -> Option<Value> {
 
 /// POST /api/logins/stop {k, device}: has that device let go of its stream, and answers once it has: {"ok": true}, or
 /// {"ok": false, "error"} to show. Told directly when that device is linked to this one, over the account server when it
-/// said there what it plays, else by the home server.
+/// said there what it plays, else by the home server. `mine`: the asker's own profile plays there, so one that has gone
+/// to sleep isn't waited for: should it be streaming after all, the provider refuses the next one, and that is said.
 pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
     let failed = |e: &str| (200, json!({ "ok": false, "error": e }));
@@ -1056,6 +1125,12 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
                 }
                 return (200, json!({ "ok": true }));
             }
+            Some(_) if v["mine"] == true && told.elapsed() > LET_GO_MINE => {
+                if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
+                    rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
+                }
+                return (200, json!({ "ok": true }));
+            }
             _ if told.elapsed() > LET_GO => return failed(&format!("{name} didn't stop.")),
             _ => {}
         }
@@ -1064,6 +1139,7 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
 
 /// How long a device told to stop has to do it.
 const LET_GO: Duration = Duration::from_secs(8);
+const LET_GO_MINE: Duration = Duration::from_millis(2500);
 
 /// GET /api/logins: who is on each of the account's playlists. An app's core passes on the server's answer; with none,
 /// it says what it knows itself (`"server": false`).
@@ -1118,18 +1194,18 @@ fn table(core: &Core) -> Value {
                     "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": false }));
             }
             let (streams, allowed, age) = core.provider.last_count(&login);
-            let just_ended = state.just_ended(&login, now);
+            let (just_ended, lately) = (state.just_ended(&login, now), state.lately(&login, now));
             json!({
                 "playlists": playlists, "name": name, "ours": ours, "allowed": allowed, "streams": streams, "asked": age,
-                "ended": just_ended.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs(), "usual": state.usual(e.live).map(|d| d.as_secs()) })),
-                "justEnded": just_ended.len(), "new": new,
-                "verdict": verdict(ours.len(), just_ended.len(), streams, new),
+                "ended": lately.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs(), "usual": state.usual(e.live).map(|d| d.as_secs()), "live": e.live, "read": e.read })),
+                "justEnded": just_ended.len(), "lately": lately.len(), "new": new,
+                "verdict": verdict(ours.len(), lately.len(), streams.filter(|_| age.is_some_and(|s| s <= FRESH_COUNT)), new),
             })
         })
         .collect();
     drop(state);
     core.provider.count_soon(ASK);
-    json!({ "server": core.link.serves(), "logins": logins })
+    json!({ "server": core.link.serves(), "passes": crate::pass::on(core), "logins": logins })
 }
 
 #[cfg(test)]
@@ -1150,6 +1226,13 @@ mod tests {
         assert_eq!(says(json!(0), 0, &[]), "free");
         assert_eq!(says(json!(1), 0, &["tv"]), "ours");
         assert_eq!(says(Value::Null, 1, &[]), "unknown");
+        let mut old = login(json!(1), 0, &[]);
+        old["asked"] = json!(FRESH_COUNT + 1);
+        assert_eq!(verdict_without(&old, "me"), "unknown", "what was counted a while ago accuses nobody");
+        let mut long = login(json!(1), 0, &[]);
+        long["lately"] = json!(1);
+        assert_eq!(verdict_without(&long, "me"), "ended", "counted for longer than usual");
+        assert!(nothing_counted(&login(json!(0), 0, &[]), "me") && !nothing_counted(&json!({ "streams": 0, "ours": [], "ended": { "name": "TV" } }), "me"), "an older server");
         let quiet = |streams: Value, ended: u64, others: &[&str]| nothing_counted(&login(streams, ended, others), "me");
         assert!(quiet(json!(0), 0, &[]) && quiet(Value::Null, 0, &[]));
         assert!(!quiet(json!(1), 0, &[]) && !quiet(json!(0), 1, &[]) && !quiet(json!(0), 0, &["tv"]));
@@ -1266,6 +1349,22 @@ mod tests {
         assert_eq!(names(&new, "b", later), ["Server"], "what this core had open itself");
         assert_eq!(names(&new, "a", t + Duration::from_secs(90)), ["Phone"], "a channel is counted out sooner than a file");
         assert!(names(&new, "a", later + LINGER).is_empty());
+    }
+
+    /// A film that was stopped a moment ago is about to be gone on with elsewhere: no page's file is read in between.
+    #[test]
+    fn reads_follow_reads_but_not_a_film() {
+        let (mut s, t) = (State::default(), Instant::now());
+        assert!(!s.only_reads("a", t), "nothing ended");
+        s.set("tv", "TV", vec![open("core-1", Use::Details, "")], |_| true, t);
+        s.set("tv", "TV", vec![], |_| true, t);
+        assert!(s.only_reads("a", t));
+        s.set("tv", "TV", vec![open(PLAYER, Use::Play, "X")], |_| true, t);
+        s.set("tv", "TV", vec![], |_| true, t);
+        assert!(!s.only_reads("a", t));
+        let late = t + Duration::from_secs(500);
+        assert!(s.just_ended("a", late).is_empty() && s.lately("a", late).len() == 2, "past the usual, but still ours");
+        assert!(s.lately("a", t + LATELY).is_empty());
     }
 
     #[test]

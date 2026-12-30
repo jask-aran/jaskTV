@@ -172,6 +172,8 @@ pub struct Remote {
     /// Since when it has said it is busy, and how long that is waited for.
     pub busy_since: Option<Instant>,
     pub patience: Duration,
+    /// It was refused as busy since the last answer: the address it asks may have run out meanwhile.
+    waited: bool,
     failures: u32,
     not_before: Option<Instant>,
     jumped: Option<Instant>,
@@ -185,9 +187,12 @@ pub struct Remote {
 impl Remote {
     pub fn new(url: &str, agent: &str) -> Option<Remote> {
         Some(Remote { agent: agent.replace(['\r', '\n'], ""), url: Url::parse(url)?, found: None, hops: 0, conn: None, phase: Phase::Idle, size: None,
-            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, patience: BUSY_FOR, failures: 0, not_before: None, jumped: None,
+            closes: false, piece: PIECE_MIN * 2, speed: 0.0, busy_since: None, patience: BUSY_FOR, waited: false, failures: 0, not_before: None, jumped: None,
             heard: Instant::now(), connections: 0, jumps_kept: 0, asked_to: 0 })
     }
+
+    /// Where the address is known to lead: asked directly, until that has run out and the address itself is asked again.
+    pub fn leads_to(&mut self, to: &str) { self.found = Url::parse(to); }
 
     pub fn size(&self) -> Option<u64> { self.size }
 
@@ -352,7 +357,7 @@ impl Remote {
                 }
                 self.size = Some(size);
                 if !keeps && !self.closes { self.note("the server closes after each answer"); self.closes = true; }
-                self.busy_since = None;
+                (self.busy_since, self.waited) = (None, false);
                 self.hops = 0;
                 self.heard = Instant::now();
                 self.phase = Phase::Body { at, end: last + 1, reusable: keeps && end != u64::MAX, began: sent, from };
@@ -369,21 +374,23 @@ impl Remote {
             429 | 503 | 509 => {
                 self.note(&format!("busy, {status}"));
                 self.drop_connection();
+                self.waited = true;
                 let since = *self.busy_since.get_or_insert_with(Instant::now);
                 if since.elapsed() > self.patience { self.busy_since = None; return Err(Fail::Status(status)); }
                 // It lets go within seconds or, of a film, after minutes: no need to ask as often then.
-                let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(if since.elapsed() > BUSY_FOR { 3000 } else { 1500 });
+                let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(if since.elapsed() > BUSY_FOR { 2000 } else { 1500 });
                 self.not_before = Some(Instant::now() + Duration::from_millis(wait));
             }
             200 | 416 => { self.drop_connection(); return Err(Fail::Unsupported); }
             // Where the film's address led has expired: ask the address itself again.
-            401 | 403 | 404 | 410 if self.found.is_some() && self.size.is_some() && self.failures == 0 => {
+            401 | 403 | 404 | 410 if self.found.is_some() && (self.size.is_some() || self.waited || status == 410) && self.failures == 0 => {
                 self.drop_connection();
                 self.found = None;
                 self.hops = 0;
                 self.failures = 1;
             }
-            401 | 404 | 410 => { self.drop_connection(); return Err(Fail::Status(status)); }
+            // 409 is core's: another device has the stream, which asking again doesn't change.
+            401 | 404 | 409 | 410 => { self.drop_connection(); return Err(Fail::Status(status)); }
             _ => { self.note(&format!("answered {status}")); self.drop_connection(); self.failed(Fail::Status(status))?; }
         }
         Ok(true)
@@ -508,6 +515,35 @@ pub(crate) mod tests {
         // The end of the file, and past it.
         pull(&mut r, SIZE - 1000, 1000);
         assert_eq!(r.read(SIZE, &mut [0; 8]), Ok(Got::End));
+    }
+
+    /// A provider's address that ran out while it was busy: core's own is asked for another. And core's "in use" is an answer.
+    #[test]
+    fn an_address_that_ran_out_while_waiting_is_asked_for_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut old = 0;
+            for tcp in listener.incoming() {
+                let mut tcp = tcp.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).unwrap();
+                let ask = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let reply = if ask.starts_with("GET /core") { format!("HTTP/1.1 302 F\r\nLocation: http://127.0.0.1:{port}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+                    else if ask.starts_with("GET /taken") { "HTTP/1.1 409 C\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into() }
+                    else if ask.starts_with("GET /new") { "HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\n\r\n0123456789".into() }
+                    else { old += 1; format!("HTTP/1.1 {} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if old == 1 { 509 } else { 403 }) };
+                tcp.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let until = |r: &mut Remote| { let t = Instant::now(); loop { match r.head(0) { Ok(Got::Waiting) => assert!(t.elapsed() < Duration::from_secs(10)), other => return other } } };
+        let mut r = Remote::new(&format!("http://127.0.0.1:{port}/core"), "t").unwrap();
+        r.leads_to(&format!("http://127.0.0.1:{port}/old"));
+        assert_eq!((until(&mut r), r.size()), (Ok(Got::Bytes(0)), Some(10)));
+        let t = Instant::now();
+        let mut r = Remote::new(&format!("http://127.0.0.1:{port}/taken"), "t").unwrap();
+        assert_eq!(until(&mut r), Err(Fail::Status(409)));
+        assert!(t.elapsed() < Duration::from_secs(2), "said at once");
     }
 
     #[test]

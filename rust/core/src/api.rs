@@ -1534,6 +1534,13 @@ impl Api {
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
             ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or("")))),
             ["logins", "stop"] => return Some(crate::logins::stop(core, body)),
+            ["pass"] => {
+                let key = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["k"].as_str().map(str::to_string)).unwrap_or_default();
+                return Some(match crate::pass::open(core, &key) {
+                    Some(path) => (200, json!({ "path": path })),
+                    None => (404, json!({ "error": "not passed on" })),
+                });
+            }
             ["logins", "claim"] => return Some(crate::logins::claimed(core, body)),
             ["devices", id, "command"] => {
                 return Some(
@@ -2997,6 +3004,23 @@ impl Api {
         login_of(core, &format!("live|{uid}|"))
     }
 
+    pub(crate) fn login_of_key(&self, core: &Core, key: &str) -> Option<String> {
+        login_of(core, key)
+    }
+
+    /// Where the provider has `key`, and what it is asked as. `again`: where that led before has run out.
+    pub(crate) fn upstream(&self, core: &Core, key: &str, again: bool) -> Option<(String, String)> {
+        if key.starts_with("live|") {
+            let agent = core.link.synced(|s| s.playlists.get(key.split('|').nth(1)?).and_then(|p| p["userAgent"].as_str().map(str::to_string)));
+            return Some((live::direct(core, key)?, agent.unwrap_or_default()));
+        }
+        let (input, agent) = self.source(core, &*self.index()?, key)?;
+        if again {
+            self.redirects.lock().unwrap().remove(&input);
+        }
+        Some((self.redirected(&input, agent.as_deref()), agent.unwrap_or_default()))
+    }
+
     /// One of the account's playlists on a login.
     pub(crate) fn playlist_of_login(&self, core: &Core, login: &str) -> Option<String> {
         core.provider.logins().into_iter().find(|(k, ..)| k == login).and_then(|(_, _, uids)| uids.into_iter().next())
@@ -3288,6 +3312,11 @@ impl Api {
                 }
                 return;
             }
+        }
+        // The home server has the provider's connection for all of them, when that is on.
+        if let Some(to) = crate::pass::way(core, key).and_then(|to| location(&crate::located(prefix, &to))) {
+            let _ = request.respond(tiny_http::Response::empty(302).with_header(to));
+            return;
         }
         let mut added = None;
         if key.starts_with("add|") {
@@ -4730,7 +4759,7 @@ fn play_from_here(base: &str) -> tiny_http::Response<std::io::Empty> {
 
 /// Whether an address is on the home network, so playing from it needs no internet. A Tailscale address (100.64/10)
 /// may be next door too, but it can't be told from here.
-fn at_home(base: &str) -> bool {
+pub(crate) fn at_home(base: &str) -> bool {
     let host = base.split("://").last().unwrap_or("").split('/').next().unwrap_or("");
     let host = match host.strip_prefix('[') { Some(v6) => v6.split(']').next().unwrap_or(""), None => host.rsplit_once(':').map_or(host, |(h, _)| h) };
     match host.parse::<std::net::IpAddr>() {

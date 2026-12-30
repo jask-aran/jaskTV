@@ -79,6 +79,9 @@ pub struct Film(Arc<Shared>);
 /// Those being played, so quitting or going to the background can keep them.
 static OPEN: Mutex<Vec<(String, Arc<Shared>)>> = Mutex::new(Vec::new());
 
+/// Whether a film (its media key, as in an address) comes from a playlist, which has one stream.
+fn one_stream(key: &str) -> bool { ["movie%7C", "ep%7C", "past%7C"].iter().any(|kind| key.starts_with(kind)) }
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
 impl State {
@@ -175,13 +178,17 @@ impl Shared {
         if let Some(dir) = file.parent() { prune(dir); }
     }
 
-    fn fill(&self, url: String, delay: Duration, patience: Duration) {
+    /// `one`: of a playlist that has one stream.
+    fn fill(&self, url: String, to: String, delay: Duration, one: bool) {
         let Some(mut remote) = Remote::new(&url, crate::remote::USER_AGENT) else {
             lock(&self.state).refused = true;
             self.moved.notify_all();
             return;
         };
-        remote.patience = patience;
+        remote.leads_to(&to);
+        // A playlist's one stream can stay taken for minutes after a film elsewhere has stopped (the player says so
+        // meanwhile). An add-on's copy that is busy has others to go to.
+        if one { remote.patience = Duration::from_secs(3600); }
         let mut buf = vec![0u8; 64 * 1024];
         let mut st = lock(&self.state);
         let until = Instant::now() + delay;
@@ -227,11 +234,14 @@ impl Shared {
 }
 
 impl Film {
-    /// Opens the film `key` (a media key, which names what is kept of it), found at `url`, using up to `limit` bytes.
-    /// The connection is made after `delay`.
-    pub fn open(key: &str, url: &str, limit: u64, delay: Duration) -> Film { Film::open_in(dir(), key, url, limit, delay) }
+    /// Opens the film `key` (a media key, which names what is kept of it) at `url`, which leads to `to`, using up to
+    /// `limit` bytes. The connection is made after `delay`.
+    pub fn open(key: &str, url: &str, to: &str, limit: u64, delay: Duration) -> Film { Film::open_at(dir(), key, url, to, limit, delay) }
 
-    fn open_in(dir: Option<PathBuf>, key: &str, url: &str, limit: u64, delay: Duration) -> Film {
+    #[cfg(test)]
+    fn open_in(dir: Option<PathBuf>, key: &str, url: &str, limit: u64, delay: Duration) -> Film { Film::open_at(dir, key, url, url, limit, delay) }
+
+    fn open_at(dir: Option<PathBuf>, key: &str, url: &str, to: &str, limit: u64, delay: Duration) -> Film {
         let file = dir.map(|d| d.join(name(key)));
         let mut st = State { size: None, blocks: BTreeMap::new(), pins: BTreeSet::new(), want: 0, jumped: 0, marks: vec![], playing: false,
             position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, busy: None, said: None, refused: false,
@@ -242,11 +252,8 @@ impl Film {
             let s = shared.clone();
             std::thread::Builder::new().name("film-load".into()).spawn(move || load_rest(&s, from, blocks)).ok();
         }
-        let (s, url) = (shared.clone(), url.to_string());
-        // A playlist's one stream can stay taken for minutes after a film elsewhere has stopped (the player says so
-        // meanwhile). An add-on's copy that is busy has others to go to.
-        let patience = if ["movie%7C", "ep%7C", "past%7C"].iter().any(|kind| key.starts_with(kind)) { Duration::from_secs(3600) } else { crate::remote::BUSY_FOR };
-        std::thread::Builder::new().name("film".into()).spawn(move || s.fill(url, delay, patience)).ok();
+        let (s, url, to, one) = (shared.clone(), url.to_string(), to.to_string(), one_stream(key));
+        std::thread::Builder::new().name("film".into()).spawn(move || s.fill(url, to, delay, one)).ok();
         lock(&OPEN).push((key.to_string(), shared.clone()));
         Film(shared)
     }

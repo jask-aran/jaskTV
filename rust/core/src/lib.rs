@@ -27,6 +27,7 @@ mod update;
 pub use handoff::CastItem;
 mod lanpeer;
 mod nearby;
+mod pass;
 pub mod notices;
 pub use home::set_device_state;
 pub use lanpeer::{on_remote_command, set_presence};
@@ -1258,7 +1259,7 @@ fn request_class(url: &str) -> usize {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["img", ..] => 2,
-        ["api", "direct" | "stream"] | ["media", _, _] | ["torrent", _] => 3,
+        ["api", "direct" | "stream"] | ["media", _, _] | ["pass", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
         // It waits for another device.
         ["api", "logins", "stop"] => 1,
@@ -1858,6 +1859,12 @@ impl Core {
                 }
                 None => Response::from_string("no media").with_status_code(404),
             },
+            // A provider's stream that this server has for all of them. A channel's pieces take as long as they take.
+            (["pass", id, name], true) => {
+                let (id, name) = (id.to_string(), name.to_string());
+                library::on_its_own(request, move |request| pass::serve(request, &id, &name));
+                return;
+            }
             (["media", id, _name], true) => {
                 match self.media.as_ref().and_then(|m| m.file(id)) {
                     Some(file) => {

@@ -170,6 +170,10 @@ pub struct Ended {
     pub seconds: f64,
     /// How many it usually counts one for.
     pub usual: Option<f64>,
+    /// It was a channel.
+    pub live: bool,
+    /// Nobody watched it: jaskTV read a file, for its details or its intro.
+    pub read: bool,
 }
 
 /// The provider refuses the stream though none of the account's devices is in the way: the player says so, and starts as
@@ -190,8 +194,9 @@ pub struct Waiting {
 
 /// Said only once it has lasted this long: a skip is often refused for a moment.
 const REFUSED_FOR: f64 = 3.0;
-/// After this long another copy is looked for.
+/// After this long another copy is looked for; sooner when core knows that the provider will take minutes yet.
 const LOOK_ELSEWHERE: f64 = 30.0;
+const LOOK_SOONER: f64 = 8.0;
 
 impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
@@ -199,10 +204,26 @@ impl Waiting {
         if self.verdict == "others" { return ("Something else is using your playlist".into(), "Not one of your jaskTV devices. This starts when it stops.".into()); }
         if self.verdict == "free" { return ("This copy isn’t opening".into(), "Still trying. Another source may work.".into()); }
         let Some(e) = &self.ended else { return ("Your provider has no free stream yet".into(), "This starts by itself.".into()) };
-        let what = if e.here { "your last stream".to_string() } else if e.name.is_empty() { "the stream on another device".into() } else { format!("the stream on {}", e.name) };
-        let left = e.usual.map(|u| u - e.seconds - (now - self.heard_at));
-        let when = match left { Some(l) if l > 90.0 => format!(", usually within {} minutes", (l / 60.0).ceil()), Some(l) if l > 0.0 => ", usually within a minute or two".into(), _ => String::new() };
-        (format!("Your provider still counts {what}"), format!("This starts by itself{when}."))
+        let what = match (e.read, e.live) { (true, _) => "a file jaskTV checked", (_, true) => "the channel", _ => "what" };
+        let whose = match (e.read, e.here) {
+            (true, _) => String::new(),
+            (_, true) => " you stopped here".into(),
+            _ => format!("{} stopped on {}", if e.live { "" } else { " was" }, if e.name.is_empty() { "another device" } else { e.name.as_str() }),
+        };
+        let when = match self.left(now) { Some(l) if l > 90.0 => format!(", usually within {} minutes", (l / 60.0).ceil()), Some(l) if l > 0.0 => ", usually within a minute or two".into(), _ => String::new() };
+        (format!("Your provider is still counting {what}{whose}"), format!("This starts by itself{when}."))
+    }
+
+    /// How many seconds it will usually be yet. None: that isn't known.
+    fn left(&self, now: f64) -> Option<f64> {
+        let e = self.ended.as_ref()?;
+        Some(e.usual? - e.seconds - (now - self.heard_at))
+    }
+
+    /// Whether it's time to look for a copy that doesn't need this playlist.
+    fn look_elsewhere(&self, now: f64) -> bool {
+        let long = !matches!(self.verdict.as_str(), "free" | "others") && self.left(now).is_some_and(|l| l > 60.0);
+        !self.looked && !self.verdict.is_empty() && now - self.since >= if long { LOOK_SOONER } else { LOOK_ELSEWHERE }
     }
 
     /// Whether another copy on the same playlist could do better: not while it is the playlist's stream that is missing.
@@ -242,6 +263,9 @@ impl InUse {
         (self.refused, self.ask, self.asking) = (true, true, true);
         true
     }
+
+    /// `take`: the device that had the stream was just told to stop, so nobody is asked.
+    pub fn new(take: bool) -> InUse { InUse { take, ..Default::default() } }
 
     /// Someone made up, for looking at the card: nobody is asked about them.
     pub fn sample(&mut self, h: Holder) { (self.holder, self.again_at, self.asking) = (Some(h), f64::MAX, false); }
@@ -314,7 +338,7 @@ impl State {
         let new = p.waits.is_none();
         let w = p.waits.get_or_insert_with(|| Waiting { since: now, ..Default::default() });
         if refused { w.refused_at = now; }
-        if !w.looked && now - w.since >= LOOK_ELSEWHERE && !w.verdict.is_empty() {
+        if w.look_elsewhere(now) {
             w.looked = true;
             p.fallback_requested = p.item.tmdb.is_some();
         }
@@ -325,17 +349,23 @@ impl State {
         new
     }
 
+    /// Core heard that what plays elsewhere changed: whoever waits here for that asks now, not at the next turn.
+    pub fn others_moved_on(&mut self) {
+        if let Some(p) = self.play.as_mut().filter(|p| p.in_use.holder.is_some() && p.in_use.again_at != f64::MAX) { p.in_use.again_at = 0.0; }
+    }
+
     /// Has the other device let go of the stream, then plays here.
     pub fn stop_it_there(&mut self) {
         let Some(p) = &mut self.play else { return };
         let Some(h) = p.in_use.holder.clone().filter(|_| !p.in_use.stopping) else { return };
         (p.in_use.stopping, p.in_use.failed) = (true, None);
         let key = p.item.media_key.clone();
-        let body = serde_json::json!({ "k": key, "device": h.device }).to_string();
+        let body = serde_json::json!({ "k": key, "device": h.device, "mine": h.mine }).to_string();
         net::post_then(&self.handle, "/api/logins/stop", body, move |s, r, tx| {
             let now = s.clock;
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.in_use.stopping) else { return };
-            if r.as_ref().is_ok_and(|v| v["ok"] == true) {
+            // One's own on a device that sleeps or is gone doesn't hold this up: if it plays after all, the provider says so.
+            if h.mine || r.as_ref().is_ok_and(|v| v["ok"] == true) {
                 p.in_use.take = true;
                 s.retry_playback();
             } else {
@@ -379,11 +409,16 @@ mod tests {
     fn a_provider_that_refuses_is_explained() {
         let of = |json: &str| { let a = serde_json::from_str::<Asked>(json).unwrap(); Waiting { verdict: a.verdict, ended: a.ended, heard_at: 10.0, ..Default::default() } };
         let w = of(r#"{"holder":null,"verdict":"ended","ended":{"name":"Jask’s PC","here":false,"seconds":40,"usual":302}}"#);
-        assert_eq!(w.words(10.0), ("Your provider still counts the stream on Jask’s PC".into(), "This starts by itself, usually within 5 minutes.".into()));
+        assert_eq!(w.words(10.0), ("Your provider is still counting what was stopped on Jask’s PC".into(), "This starts by itself, usually within 5 minutes.".into()));
         assert_eq!(w.words(130.0).1, "This starts by itself, usually within 3 minutes.");
         assert_eq!(w.words(250.0).1, "This starts by itself, usually within a minute or two.");
         assert_eq!(w.words(900.0).1, "This starts by itself.", "past the usual, nothing is promised");
-        assert_eq!(of(r#"{"holder":null,"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":null}}"#).words(10.0), ("Your provider still counts your last stream".into(), "This starts by itself.".into()));
+        assert_eq!(of(r#"{"holder":null,"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":null}}"#).words(10.0), ("Your provider is still counting what you stopped here".into(), "This starts by itself.".into()));
+        assert_eq!(of(r#"{"verdict":"ended","ended":{"name":"TV","here":false,"seconds":1,"usual":70,"live":true}}"#).words(10.0).0, "Your provider is still counting the channel stopped on TV");
+        assert_eq!(of(r#"{"verdict":"ended","ended":{"name":"X","here":true,"seconds":1,"usual":300,"read":true}}"#).words(10.0).0, "Your provider is still counting a file jaskTV checked");
+        // Minutes to go: a copy from elsewhere is looked for soon. Nearly there, or not known: after half a minute.
+        assert!(Waiting { since: 10.0, ..w.clone() }.look_elsewhere(19.0) && !Waiting { since: 10.0, ..w.clone() }.look_elsewhere(15.0));
+        assert!(!Waiting { since: 230.0, ..w.clone() }.look_elsewhere(239.0) && Waiting { since: 230.0, ..w.clone() }.look_elsewhere(261.0));
         assert_eq!(of(r#"{"holder":null,"verdict":"others","ended":null}"#).words(10.0).0, "Something else is using your playlist");
         // An older server says only who is in the way.
         assert_eq!(of(r#"{"holder":null}"#).words(10.0).0, "Your provider has no free stream yet");

@@ -566,6 +566,14 @@ unsafe extern "system" {
     fn SetThreadExecutionState(how: u32) -> u32;
 }
 
+/// Keeps this computer from going to sleep while a stream passes through it (pass.rs): for the thread that asks.
+pub(crate) fn stay_awake(on: bool) {
+    // SAFETY: as in `Awake`.
+    #[cfg(windows)]
+    unsafe { SetThreadExecutionState(if on { 0x8000_0001 } else { 0x8000_0000 }) };
+    let _ = on;
+}
+
 impl Awake {
     fn new(title: String, tv: &str) -> Awake {
         // SAFETY: it takes flags and no pointers, and holds for this thread: ES_CONTINUOUS and ES_SYSTEM_REQUIRED.
