@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub(crate) struct Manage {
     /// The home server's library is showing, not this device's.
-    server: bool,
+    pub(crate) server: bool,
     /// What `/api/manage` said of this device, and of the server. `error` in it says why there's nothing.
     here: Option<Value>,
     there: Option<Value>,
@@ -21,7 +21,7 @@ pub(crate) struct Manage {
     busy: bool,
     /// The folder being looked in, while one is chosen.
     folder: Option<Value>,
-    path: TextEdit,
+    pub(crate) path: TextEdit,
     /// The film or show whose files are open, by its key in the library, and those files.
     open: Option<(String, crate::model::Card)>,
     files: Option<Value>,

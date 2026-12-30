@@ -1,7 +1,7 @@
 //! What can be done on one of the PC, the phone and the TV can be done on the others, each in its own way. The tests run in
 //! whichever layout is asked for: as they are, with `JASKTV_PHONE=1`, or with `JASKTV_TV=1`.
 use super::*;
-use rune::{App, AppSpec, Runtime};
+use rune::{App, AppSpec, Runtime, TextEdit};
 
 const FRAME: f64 = 1.0 / 60.0;
 
