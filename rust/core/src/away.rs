@@ -85,7 +85,9 @@ fn prune_rates(rates: &mut HashMap<String, Arc<Mutex<Figure>>>, live: impl Fn(&s
 
 /// Counts the bytes that arrived while the reader waited for them. Data already buffered behind a slow write, a
 /// blocked write, the first byte after a request, and idle time are all left out.
-struct Activity { sent: AtomicU64, last: Mutex<Instant>, line: Option<Arc<Activity>> }
+struct Activity { sent: AtomicU64, last: Mutex<Instant>, line: Option<Arc<Activity>>     /// Bytes are waiting for our own player to take them: it is paused or full, and nothing is stalled.
+    held: std::sync::atomic::AtomicBool,
+}
 
 impl Default for Activity {
     fn default() -> Self { Self { sent: AtomicU64::new(0), last: Mutex::new(Instant::now()), line: None } }
@@ -102,7 +104,11 @@ impl Activity {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         if let Some(l) = &self.line { *l.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now(); }
     }
-    fn idle(&self) -> Duration { self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed() }
+    fn hold(&self, on: bool) { self.held.store(on, Ordering::SeqCst); self.touch(); }
+    fn idle(&self) -> Duration {
+        if self.held.load(Ordering::SeqCst) { return Duration::ZERO; }
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
     fn changed(&self, seen: &mut u64) -> bool {
         let now = self.sent.load(Ordering::SeqCst);
         if now == *seen { false } else { *seen = now; true }
@@ -187,9 +193,14 @@ where R: AsyncRead + Unpin, W: AsyncWrite + Unpin {
         let wait = at.elapsed();
         if n == 0 { let _ = to.shutdown().await; return Ok(total); }
         if let Some(a) = &activity { a.sent(); }
+        // What comes down is movement as well, and so is a wait for the player to take it.
+        let down = meter.as_ref().and_then(|m| m.activity.clone());
+        if let Some(a) = &down { a.hold(true); }
         let wrote = Instant::now();
-        to.write_all(&buf[..n]).await?;
+        let done = to.write_all(&buf[..n]).await;
         let took = wrote.elapsed();
+        if let Some(a) = &down { a.hold(false); }
+        done?;
         total += n as u64;
         if let Some(m) = meter.as_mut() {
             m.read(n as u64, wait);
@@ -1051,8 +1062,30 @@ mod tests {
             let stalled = exchange_over(Duration::from_millis(80), 1, Duration::from_millis(400)).await;
             assert!(matches!(stalled, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut), "{stalled:?}");
             assert!(started.elapsed() < Duration::from_millis(300), "ended at the stall limit, not the late byte: {:?}", started.elapsed());
-            let healthy = exchange_over(Duration::from_millis(100), 8, Duration::from_millis(20)).await;
-            assert_eq!(healthy.unwrap().1, 8 * 1024, "bytes every 20 ms keep the transfer going past the limit");
+            let healthy = exchange_over(Duration::from_millis(400), 40, Duration::from_millis(20)).await;
+            assert_eq!(healthy.unwrap().1, 40 * 1024, "bytes every 20 ms keep the transfer going past the limit");
+        });
+    }
+
+    /// A paused player takes nothing for longer than the limit; when it goes on, the film is whole.
+    #[test]
+    fn a_player_paused_past_the_limit_goes_on_with_every_byte() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            const ALL: usize = 24 << 20;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ours = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let mut player = listener.accept().await.unwrap().0;
+            let (send, _sent) = tokio::io::duplex(64 << 10);
+            let (mut feed, recv) = tokio::io::duplex(64 << 10);
+            tokio::spawn(async move { let _ = feed.write_all(&vec![7u8; ALL]).await; let _ = feed.shutdown().await; });
+            let moved = tokio::spawn(exchange(send, recv, ours, Arc::new(Mutex::new(Figure::default())), Arc::new(Activity::default()), Duration::from_millis(400)));
+            let _ = player.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            assert!(!moved.is_finished(), "a paused film is not a stalled one");
+            let mut got = Vec::new();
+            player.read_to_end(&mut got).await.unwrap();
+            assert_eq!((got.len(), moved.await.unwrap().unwrap().1), (ALL, ALL as u64));
         });
     }
 
