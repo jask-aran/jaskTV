@@ -3885,6 +3885,7 @@ impl State {
         self.account_note = None;
         if matches!(page, Some(ui::settings::Page::Library | ui::settings::Page::Server)) { self.manage.opened(); }
         if page == Some(ui::settings::Page::Account) { self.load_account_devices(); self.account_at = -10.0; }
+        if page == Some(ui::settings::Page::Sources) { self.load_debrid(); }
         self.page_scroll[self.scroll_slot()] = 0.0;
         tx.scroll_to_y("page", 0.0);
         // On a phone the page and the list replace each other, so a keyboard's place goes with them.
@@ -3923,22 +3924,12 @@ impl State {
             if s.account_devices_asked != asked { return; }
             // A server from before this answers with an error: the page does without the list.
             match r {
-                Ok(v) if v["devices"].is_array() => {
-                    s.set_premium(v["plan"]["active"] == true);
-                    s.account_devices = Some(v);
-                }
+                Ok(v) if v["devices"].is_array() => s.account_devices = Some(v),
                 Ok(_) => s.account_devices = None,
                 Err(_) => {}
             }
         });
     }
-
-    fn set_premium(&mut self, has: bool) {
-        if self.prefs.premium != has { self.prefs.premium = has; self.save_prefs_checked(); }
-    }
-
-    /// Whether to show Premium's mark: the account's word, or what it last said until it's known to be signed in.
-    pub(crate) fn premium(&self) -> bool { self.prefs.premium && (self.account.is_none() || self.in_account()) }
 
     /// Signs another device out of the account.
     pub(crate) fn remove_account_device(&mut self, id: String) {
@@ -3995,7 +3986,6 @@ impl State {
             s.account = None;
             s.account_devices = None;
             s.account_devices_asked += 1;
-            s.set_premium(false);
             s.account_sync_until = 0.0;
             s.approve_pending = None;
             s.join_showing = None;
@@ -4971,7 +4961,7 @@ impl State {
             let auto_approve = auto_approve_staged(was_in_account, s.in_account(), &s.approve_code_edit.text, s.approve_pending.is_some());
             if auto_approve { s.approve_pair_check(); }
             if s.dest == Dest::Settings && s.in_account() && !was_in_account { s.approve_code_edit = TextEdit::new(""); s.account_note = None; }
-            // At the start too: whether it has Premium is shown on every page.
+            // At the start too: the account's devices are shown on its page.
             if s.in_account() && !was_in_account { s.load_account_devices(); }
             if joined || s.server_due == 0.0 { s.check_servers(); }
             if s.pending_open_url.is_some() { s.consume_pending_open_url(tx); }
@@ -5843,7 +5833,7 @@ impl State {
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
                 self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered();
-                self.load_servers(); self.load_integrations(); self.load_mdblist(); self.load_catalogs(); self.load_debrid(); self.load_found_service(); }
+                self.load_servers(); self.load_integrations(); self.load_mdblist(); self.load_catalogs(); self.load_found_service(); }
         }
         // The selected top tab / sidebar row is the destination's stable focus. A nav press keeps
         // its own focus (the element stays mounted); a programmatic route change or leaving a text
@@ -12293,6 +12283,8 @@ fn fill(s: &mut State) {
             }
         }
     }
+    // Settings can open straight on a page (`JASKTV_START=settings:1`), which skips `select`'s loads.
+    if s.dest == Dest::Settings && s.settings_page == Some(ui::settings::Page::Sources) { s.load_debrid(); }
     s.preload_cached_views();
     // The first screen is Home, which reads the library (watching/watchlist/owned) and
     // downloads — not either catalogue home or the separate owned list. Those load

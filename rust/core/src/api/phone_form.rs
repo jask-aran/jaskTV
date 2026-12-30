@@ -45,7 +45,8 @@ impl PhoneForm {
     }
 }
 
-fn qr(text: &str) -> Vec<String> {
+/// A QR code as module rows of '1' dark and '0' light, for a client to draw.
+pub fn qr(text: &str) -> Vec<String> {
     let Ok(q) = qrcode::QrCode::new(text.as_bytes()) else { return Vec::new() };
     q.to_colors().chunks(q.width()).map(|r| r.iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect()).collect()
 }
@@ -130,6 +131,18 @@ fn add(core: &Core, mut v: Value) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exported QR maker answers square module rows for short and long addresses alike.
+    #[test]
+    fn the_qr_maker_makes_square_module_rows_for_short_and_long_text() {
+        let long = format!("https://a.invalid/{}", "x".repeat(200));
+        for text in ["https://a.invalid/join#c=ABCD2345", long.as_str()] {
+            let rows = crate::qr(text);
+            assert!(rows.len() >= 21 && rows.iter().all(|r| r.len() == rows.len()), "{} rows", rows.len());
+            assert!(rows.iter().all(|r| r.bytes().all(|b| b == b'0' || b == b'1')));
+            assert!(rows.iter().any(|r| r.contains('1')));
+        }
+    }
 
     /// The page is only at its own address, adds nothing it can't read, and is gone when the form closes.
     #[test]

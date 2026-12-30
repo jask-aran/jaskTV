@@ -67,6 +67,7 @@ pub mod typing;
 mod tv;
 pub use library::{on_saving, Saved, Saving};
 pub use api::downloads::set_storages;
+pub use api::phone_form::qr;
 pub use tv::{offer_screens, on_feeding, screen_page, set_sound_maker, stop_feeding, toggle_feeding, Feeding, Maker as SoundMaker};
 
 /// Recognise named intro and end-credit chapters from a player's already-open media.

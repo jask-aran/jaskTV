@@ -63,7 +63,7 @@ mod source_policy;
 mod sources;
 mod subtitle_addons;
 mod subtitles;
-mod phone_form;
+pub(crate) mod phone_form;
 pub(crate) mod profiles;
 mod torrent_health;
 use gate::{Kind, Lease, Leave, Player, GATE};

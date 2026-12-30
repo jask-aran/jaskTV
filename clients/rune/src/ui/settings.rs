@@ -212,9 +212,6 @@ pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
 
 pub(super) fn email(s: &State) -> Option<&str> { s.account_devices.as_ref()?["email"].as_str() }
 
-/// The account's plan and whether it has it, where the account server says.
-fn plan(s: &State) -> Option<(&str, bool)> { let p = &s.account_devices.as_ref()?["plan"]; Some((p["name"].as_str()?, p["active"] == true)) }
-
 fn account(s: &State, w: f32) -> Vec<El> {
     if s.account.is_none() { return vec![card(vec![inset(small("Checking your account…"))])]; }
     if !s.in_account() { return vec![signed_out()]; }
@@ -225,18 +222,16 @@ fn account(s: &State, w: f32) -> Vec<El> {
             .child(button("sign-out-keep", "Keep a copy", |s, _| { s.settings_form = None; s.sign_out(true); }))
             .child(main_button("sign-out", "Sign out", |s, _| { s.settings_form = None; s.sign_out(false); })))
     } else {
-        setting(email(s).unwrap_or("Signed in"), plan(s).is_none().then_some(SAME), button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
+        setting(email(s).unwrap_or("Signed in"), Some(SAME), button("open-sign-out", "Sign out", |s, _| s.settings_form = Some("sign-out")))
     };
-    let premium = plan(s).map(|(name, has)| if has { setting(&format!("zedTV {name}"), Some(SAME), premium_pill(if on_tv() { 11.0 } else { 12.0 })) }
-        else { setting(&format!("zedTV {name} has ended"), Some("Everything here still works. New changes stay on this device."), el()) });
-    let mut out = vec![card(std::iter::once(who).chain(premium).collect())];
+    let mut out = vec![card(vec![who])];
     out.push(let_in(s, w));
     if let Some(d) = devices(s) { out.push(d); }
     out
 }
 
 fn signed_out() -> El {
-    card(vec![setting("Not signed in", Some("With zedTV Premium your playlists, settings and watch history are on every device. Everything here works without it."),
+    card(vec![setting("Not signed in", Some("Log in and your playlists, settings and watch history are on every device. Everything here works without it."),
         main_button("open-sign-in", "Log in or sign up", |s, tx| { s.open_sign_in(); if on_tv() { tx.focus_when_shown("signin-back", true); } }))])
 }
 
@@ -1143,6 +1138,32 @@ mod tests {
         assert!(all.iter().any(|k| k == "trakt-cancel"), "and Cancel is beside it");
         assert_eq!(all.iter().any(|k| k.starts_with("qr-")), crate::ui::on_tv(), "only a TV draws the QR code");
         assert!(texts(&rt).iter().any(|t| t.contains("https://trakt.tv/activate")), "the address is shown on every layout");
+    }
+
+    /// Not signed in says what logging in keeps on every device, and an old account answer's plan is never shown as a paid tier.
+    #[test]
+    fn the_account_page_never_speaks_of_premium_or_plans() {
+        let rt = settings_rt(Page::Account, |s| s.account = Some(crate::Account { account: "standalone".into(), ..Default::default() }));
+        let words = texts(&rt);
+        assert!(words.iter().any(|t| t == "Log in and your playlists, settings and watch history are on every device. Everything here works without it."));
+        assert!(!words.iter().any(|t| t.to_ascii_lowercase().contains("premium")), "not signed in never offers a paid version");
+        let rt = settings_rt(Page::Account, |s| {
+            s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+            s.account_devices = Some(serde_json::json!({ "email": "sam@example.invalid", "devices": [],
+                "plan": { "name": "Premium", "active": true, "until": null, "how": "account" } }));
+        });
+        let words = texts(&rt);
+        assert!(words.iter().any(|t| t == "sam@example.invalid"));
+        assert!(!words.iter().any(|t| t.to_ascii_lowercase().contains("premium") || t.starts_with("zedTV ")), "an old plan name stays understood but is not shown");
+        assert!(!keys(&rt).iter().any(|k| k == "premium-pill"));
+    }
+
+    /// A long address still makes a square QR code: the app asks core's maker, which has no short hand-rolled limit.
+    #[test]
+    fn a_long_address_makes_a_qr_code_with_cores_maker() {
+        let url = format!("https://trakt.tv/activate?code={}", "a".repeat(160));
+        let rows = crate::ui::qr_rows_cached(&url);
+        assert!(rows.len() > 21 && rows.iter().all(|r| r.len() == rows.len()), "a long address still makes a square QR code");
     }
 
     /// The watch-history QR code on a TV is built once for its address, not rebuilt from scratch every frame.

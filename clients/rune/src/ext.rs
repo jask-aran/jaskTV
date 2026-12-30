@@ -88,6 +88,8 @@ impl ImportUi {
 pub struct Ext {
     pub debrid: Option<model::DebridStatus>,
     pub debrid_note: Option<String>,
+    /// The last status read failed, so the page offers to ask again.
+    pub debrid_failed: bool,
     pub debrid_busy: bool,
     /// The service whose key field is open, if any.
     pub debrid_service: Option<String>,
@@ -105,7 +107,7 @@ pub struct Ext {
 impl Default for Ext {
     fn default() -> Self {
         Ext {
-            debrid: None, debrid_note: None, debrid_busy: false, debrid_service: None,
+            debrid: None, debrid_note: None, debrid_failed: false, debrid_busy: false, debrid_service: None,
             debrid_key: TextEdit::new("").secure(), import: ImportUi::default(),
             addons_seq: 0, addons_pending: 0, addons_burst: false, addons_epoch: 0, debrid_seq: 0, import_seq: 0,
         }
@@ -353,14 +355,17 @@ impl State {
     pub fn load_debrid(&mut self) {
         if self.ext.debrid_busy { return; }
         self.ext.debrid_note = None;
+        self.ext.debrid_failed = false;
         self.ext.debrid_seq = self.ext.debrid_seq.wrapping_add(1);
         let seq = self.ext.debrid_seq;
         get_json(&self.handle, "/api/debrid", move |s, r| {
             if s.ext.debrid_seq != seq { return; }
-            let Ok(v) = refusal(r) else { return; };
-            match debrid_of(&v) {
-                Some(st) => { s.ext.debrid = Some(st); s.ext.debrid_note = None; }
-                None => s.ext.debrid_note = Some(BAD_DEBRID.into()),
+            match refusal(r) {
+                Ok(v) => match debrid_of(&v) {
+                    Some(st) => { s.ext.debrid = Some(st); s.ext.debrid_note = None; s.ext.debrid_failed = false; }
+                    None => { s.ext.debrid_note = Some(BAD_DEBRID.into()); s.ext.debrid_failed = true; }
+                },
+                Err(e) => { s.ext.debrid_note = Some(clean_error(&e, &[])); s.ext.debrid_failed = true; }
             }
         });
     }
@@ -368,6 +373,7 @@ impl State {
     /// POST /api/debrid/set {"service","key"}. The typed key is wiped as soon as it is taken; an error never repeats it.
     pub fn set_debrid(&mut self, service: &str, key: &str) {
         if self.ext.debrid_busy { return; }
+        self.ext.debrid_failed = false;
         self.ext.debrid_key = TextEdit::new("").secure();
         self.ext.debrid_service = None;
         let secret = key.trim().to_string();
@@ -399,6 +405,7 @@ impl State {
     /// POST /api/debrid/remove {"service"}.
     pub fn remove_debrid(&mut self, service: &str) {
         if self.ext.debrid_busy { return; }
+        self.ext.debrid_failed = false;
         let service = service.trim().to_ascii_lowercase();
         let Some(service) = known_service(&service) else {
             self.ext.debrid_note = Some("Choose TorBox, Premiumize or Real-Debrid.".into());
@@ -549,7 +556,7 @@ impl State {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
     use std::cell::RefCell;
 

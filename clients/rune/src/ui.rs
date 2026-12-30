@@ -2612,8 +2612,8 @@ pub(crate) fn profile_face(name: &str, colour: usize, size: f32) -> El {
     }
 }
 
-/// Who is watching, and the way to the account. Its gold ring is Premium's. On a phone and a TV it is the way to Settings
-/// too, in the place the gear had, and goes by its key.
+/// Who is watching, and the way to the account. On a phone and a TV it is the way to Settings too, in the place the
+/// gear had, and goes by its key.
 fn account_button(s: &State, size: f32) -> El {
     let face = match s.profile().filter(|p| !p.name.is_empty() || s.profiles.len() > 1) {
         Some(p) => profile_face(&p.name, p.colour, size - 12.0),
@@ -2624,8 +2624,7 @@ fn account_button(s: &State, size: f32) -> El {
     let button = crate::components::glass_circle_around(face.live_opacity(&s.desktop_header_opacity), &if compact() { String::new() } else { shortcuts::hint(help, shortcuts::Do::Account) }, size, true).label(help).key(key)
         .on_press(|s: &mut State, tx: &mut Tx| { s.account_open = !s.account_open; s.profile_edit = None; if s.account_open { s.load_account_devices(); s.load_profiles(); } tx.instant(); });
     // On a computer Settings has a line of its own, which says it.
-    let button = button.children((!desktop_layout() && s.updates.newer().is_some()).then(|| update_dot().pin(None, Some(1.0), Some(1.0), None)));
-    if s.premium() { button.border(2.0, c(PREMIUM)) } else { button }
+    button.children((!desktop_layout() && s.updates.newer().is_some()).then(|| update_dot().pin(None, Some(1.0), Some(1.0), None)))
 }
 
 /// There's a newer version (Settings, About).
@@ -2674,8 +2673,7 @@ fn account_menu(s: &State) -> El {
     let (head, sub) = if s.in_account() { (settings::email(s).unwrap_or("Signed in"), "Account and devices") } else { ("Log in or sign up", "Everything works without one") };
     out.child(line("account-page".into()).h(if tv { 48.0 } else { 54.0 }).on_press(to_page)
         .child(el().size(30.0, 30.0).center().child(icon(if desktop_layout() { &icons::GEAR } else { &PERSON }, 18.0).color(c(0xC8C8C8))))
-        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate()))
-        .children(s.premium().then(|| premium_pill(10.0))))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).items_start().child(label(head, 13.5, 500.0, c(INK)).truncate().w_full()).child(label(sub, 12.0, 400.0, c(DIM)).truncate())))
 }
 
 fn profile_form(s: &State, e: &ProfileEdit) -> El {
@@ -2878,14 +2876,6 @@ fn bars(s: &State, w: f32, root: El) -> El {
                 .child(tabs).child(el().w(search_w).shrink().child(search_field(s, search_w)))
                 .child(el().grow(1.0)).child(buttons))
     }
-}
-
-const PREMIUM: u32 = 0xF2C265;
-
-/// The same in words, on the account's page and in its menu.
-fn premium_pill(text: f32) -> El {
-    row().key("premium-pill").h(text + 9.0).px(text * 0.75).gap(text * 0.35).radius((text + 9.0) / 2.0).items_center().fill(c(PREMIUM))
-        .child(icon(&icons::STAR_FILLED, text * 0.95).color(c(0x1A1406))).child(label("Premium", text, 700.0, c(0x1A1406)))
 }
 
 /// Open details when metadata exists, or resume the unmatched provider item directly.
@@ -12152,133 +12142,18 @@ fn scan_overlay(s: &State, w: f32, h: f32) -> El {
 #[cfg(test)]
 thread_local! { static QR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// A QR code (byte mode, ECC L, versions 1-6, up to 134 bytes) as module rows for `qr_block_sized`.
-/// Used where core has no QR to hand back, as for a watch-history sign-in's verification address.
-pub(crate) fn qr_rows(text: &str) -> Vec<String> {
-    #[cfg(test)]
-    QR_BUILDS.with(|c| c.set(c.get() + 1));
-    let bits_len = 4 + 8 + text.len() * 8;
-    const DATA: [usize; 7] = [0, 19, 34, 55, 80, 108, 136];
-    let Some(version) = (1..=6).find(|v| bits_len <= DATA[*v] * 8) else { return Vec::new() };
-    let data_cw = DATA[version];
-    let ec_cw = [0, 7, 10, 15, 20, 26, 18][version];
-    let blocks = if version == 6 { 2 } else { 1 };
-    // Bit stream: mode 4, byte count, bytes, terminator and pad codewords.
-    let mut bits: Vec<bool> = Vec::with_capacity(data_cw * 8);
-    let mut push = |val: u32, n: usize| { for i in (0..n).rev() { bits.push((val >> i) & 1 == 1); } };
-    push(0b0100, 4);
-    push(text.len() as u32, 8);
-    for &b in text.as_bytes() { push(b as u32, 8); }
-    let cap = data_cw * 8;
-    let term = (cap - bits.len()).min(4);
-    bits.resize(bits.len() + term, false);
-    while bits.len() % 8 != 0 { bits.push(false); }
-    let mut data: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect();
-    let (mut pad, mut flip) = (0xECu8, true);
-    while data.len() < data_cw { data.push(pad); pad = if flip { 0x11 } else { 0xEC }; flip = !flip; }
-    // Reed-Solomon over GF(256), primitive 0x11D.
-    fn mul(x: u8, y: u8) -> u8 {
-        let (mut a, mut b, mut r) = (x as u16, y as u16, 0u16);
-        for _ in 0..8 { if b & 1 != 0 { r ^= a; } let hi = a & 0x80 != 0; a = (a << 1) & 0xFF; if hi { a ^= 0x11D; } b >>= 1; }
-        r as u8
-    }
-    let ecc = |msg: &[u8]| -> Vec<u8> {
-        let mut generator = vec![1u8];
-        let mut pow = 1u8;
-        for _ in 0..ec_cw {
-            let mut next = vec![0u8; generator.len() + 1];
-            for (i, &coef) in generator.iter().enumerate() { next[i] ^= coef; next[i + 1] ^= mul(coef, pow); }
-            generator = next;
-            pow = mul(pow, 2);
-        }
-        let mut rem = vec![0u8; msg.len() + ec_cw];
-        rem[..msg.len()].copy_from_slice(msg);
-        for i in 0..msg.len() {
-            let coef = rem[i];
-            if coef != 0 { for j in 0..generator.len() { rem[i + j] ^= mul(generator[j], coef); } }
-        }
-        rem[msg.len()..].to_vec()
-    };
-    let per = data_cw / blocks;
-    let parts: Vec<Vec<u8>> = (0..blocks).map(|b| data[b * per..(b + 1) * per].to_vec()).collect();
-    let eccs: Vec<Vec<u8>> = parts.iter().map(|p| ecc(p)).collect();
-    let mut codewords = Vec::with_capacity(data_cw + ec_cw * blocks);
-    for i in 0..per { for part in &parts { codewords.push(part[i]); } }
-    for i in 0..ec_cw { for e in &eccs { codewords.push(e[i]); } }
-    // Function modules: finders, alignment, timing, format areas and the dark module.
-    let size = 17 + 4 * version;
-    let (mut grid, mut func) = (vec![vec![false; size]; size], vec![vec![false; size]; size]);
-    let mut set = |r: isize, c: isize, dark: bool| {
-        if r >= 0 && c >= 0 && (r as usize) < size && (c as usize) < size {
-            let (r, c) = (r as usize, c as usize);
-            grid[r][c] = dark; func[r][c] = true;
-        }
-    };
-    for (or, oc) in [(0isize, 0isize), (0, size as isize - 7), (size as isize - 7, 0)] {
-        for r in -1..=7 { for c in -1..=7 {
-            let dark = (0..7).contains(&r) && (0..7).contains(&c)
-                && (r == 0 || r == 6 || c == 0 || c == 6 || ((2..=4).contains(&r) && (2..=4).contains(&c)));
-            set(or + r, oc + c, dark);
-        } }
-    }
-    let align: &[isize] = match version { 1 => &[], 2 => &[6, 18], 3 => &[6, 22], 4 => &[6, 26], 5 => &[6, 30], _ => &[6, 34] };
-    for &r in align { for &c in align {
-        if (r == 6 && c == 6) || (r == 6 && c == size as isize - 7) || (r == size as isize - 7 && c == 6) { continue; }
-        for dr in -2isize..=2 { for dc in -2isize..=2 {
-            let d = dr.abs().max(dc.abs());
-            set(r + dr, c + dc, d != 1);
-        } }
-    } }
-    for i in 8..size - 8 { let dark = i % 2 == 0; set(6, i as isize, dark); set(i as isize, 6, dark); }
-    let mut mark = |r: usize, c: usize| { func[r][c] = true; };
-    for i in 0..=5 { mark(i, 8); }
-    mark(7, 8); mark(8, 8); mark(8, 7);
-    for i in 9..15 { mark(8, 14 - i); }
-    for i in 0..8 { mark(8, size - 1 - i); }
-    for i in 8..15 { mark(size - 15 + i, 8); }
-    mark(size - 8, 8);
-    // Data zigzag, mask 0 ((row + col) even inverts).
-    let total = codewords.len() * 8;
-    let mut bit = 0usize;
-    let mut right = size as isize - 1;
-    while right >= 1 {
-        if right == 6 { right = 5; }
-        for vert in 0..size {
-            for j in 0..2 {
-                let x = (right - j) as usize;
-                let upward = ((right + 1) & 2) == 0;
-                let y = if upward { size - 1 - vert } else { vert };
-                if !func[y][x] {
-                    let mut dark = if bit < total { (codewords[bit >> 3] >> (7 - (bit & 7))) & 1 != 0 } else { false };
-                    if bit < total { bit += 1; }
-                    if (x + y) % 2 == 0 { dark = !dark; }
-                    grid[y][x] = dark;
-                }
-            }
-        }
-        right -= 2;
-    }
-    // Format bits for ECC L (01) and mask 0 (000), BCH(15, 5), XOR 0x5412.
-    let data_bits: u32 = 0b01000;
-    let mut rem = data_bits;
-    for _ in 0..10 { rem = (rem << 1) ^ ((rem >> 9) * 0x537); }
-    let fmt = ((data_bits << 10) | rem) ^ 0x5412;
-    let get = |i: usize| (fmt >> i) & 1 != 0;
-    for i in 0..=5 { grid[i][8] = get(i); }
-    grid[7][8] = get(6); grid[8][8] = get(7); grid[8][7] = get(8);
-    for i in 9..15 { grid[8][14 - i] = get(i); }
-    for i in 0..8 { grid[8][size - 1 - i] = get(i); }
-    for i in 8..15 { grid[size - 15 + i][8] = get(i); }
-    grid[size - 8][8] = true;
-    grid.into_iter().map(|row| row.into_iter().map(|d| if d { '1' } else { '0' }).collect()).collect()
-}
-
 /// The same rows for a code that stays on screen: drawn from Rune every frame, so keep the one last built.
+/// Core's own maker (`jasktv_core::qr`); the website's preview has no core and draws no code.
 pub(crate) fn qr_rows_cached(text: &str) -> std::rc::Rc<Vec<String>> {
     thread_local! { static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<String>>)>> = const { std::cell::RefCell::new(None) }; }
     let held = LAST.with(|c| c.borrow().as_ref().filter(|(was, _)| was.as_str() == text).map(|(_, rows)| rows.clone()));
     if let Some(rows) = held { return rows; }
-    let rows = std::rc::Rc::new(qr_rows(text));
+    #[cfg(test)]
+    QR_BUILDS.with(|c| c.set(c.get() + 1));
+    #[cfg(not(target_arch = "wasm32"))]
+    let rows = std::rc::Rc::new(jasktv_core::qr(text));
+    #[cfg(target_arch = "wasm32")]
+    let rows = std::rc::Rc::new(Vec::new());
     LAST.with(|c| *c.borrow_mut() = Some((text.to_string(), rows.clone())));
     rows
 }

@@ -48,21 +48,18 @@ pub(super) fn last_row() -> Option<(String, String, String, bool)> { LAST_ROW.wi
 /// never filled from a status (statuses have no key in them).
 pub(super) fn debrid(s: &State) -> Vec<El> {
     let mut rows = Vec::new();
-    let Some(st) = s.ext.debrid.as_ref() else {
-        rows.push(inset(small("Loading…")));
-        return rows;
-    };
     for (service, name) in SERVICES {
-        let set = st.services.iter().find(|x| x.service == service).is_some_and(|x| x.set);
-        let active = st.active.as_deref() == Some(service);
+        let set = s.ext.debrid.as_ref().and_then(|st| st.services.iter().find(|x| x.service == service)).is_some_and(|x| x.set);
+        let active = s.ext.debrid.as_ref().and_then(|st| st.active.as_deref()) == Some(service);
         let sub = if set { Some(if active { "Connected · the active service" } else { "Connected" }) } else { None };
         let control = if set {
             button(format!("debrid-remove-{service}"), "Remove", move |s, _| s.remove_debrid(service))
         } else {
-            button(format!("debrid-set-{service}"), "Set key", move |s, _| {
+            button(format!("debrid-set-{service}"), "Connect", move |s, _| {
                 s.ext.debrid_service = Some(service.into());
                 s.ext.debrid_key = rune::TextEdit::new("").secure();
                 s.ext.debrid_note = None;
+                s.ext.debrid_failed = false;
             })
         };
         rows.push(setting(name, sub, control));
@@ -81,7 +78,13 @@ pub(super) fn debrid(s: &State) -> Vec<El> {
                     })))));
         }
     }
-    if let Some(note) = &s.ext.debrid_note { rows.push(inset(small(note.clone()))); }
+    if s.ext.debrid_failed {
+        let note = s.ext.debrid_note.as_deref().unwrap_or("Couldn’t read your debrid services. Try again.");
+        rows.push(inset(row().w_full().gap(10.0).items_center().child(small(note).grow(1.0).shrink())
+            .child(button("debrid-retry", "Try again", |s, _| s.load_debrid()))));
+    } else if let Some(note) = &s.ext.debrid_note {
+        rows.push(inset(small(note.clone())));
+    }
     rows
 }
 
@@ -162,6 +165,35 @@ mod tests {
         assert!(rt.state.ext.debrid_key.text.is_empty(), "the field starts empty");
         assert_eq!(rt.state.ext.debrid_service.as_deref(), Some("premiumize"));
         assert!(!says(&rt, "old-secret"), "an old key is never shown");
+    }
+
+    #[test]
+    fn opening_the_page_asks_for_the_debrid_services_and_a_failure_offers_a_retry() {
+        crate::ext::test::clear();
+        let mut rt = runtime();
+        rt.update(|s, tx| { s.playlists = Some(Vec::new()); s.show_settings_page(Some(super::super::settings::Page::Sources), tx); });
+        let req = crate::ext::test::take().into_iter().next().expect("the page asked GET /api/debrid");
+        assert_eq!((req.method, req.path.as_str()), ("GET", "/api/debrid"));
+        frames(&mut rt, 5);
+        // With nothing connected each service offers Connect at once, before the answer lands.
+        let offers_connect = |rt: &rune::Runtime<State>| ["torbox", "premiumize", "realdebrid"].iter().all(|s| {
+            let key = format!("debrid-set-{s}");
+            rt.elements().iter().any(|e| e.path.split('/').any(|k| k == key) && e.text.as_deref() == Some("Connect"))
+        });
+        assert!(offers_connect(&rt), "the three services offer Connect");
+        assert!(!says(&rt, "Loading"), "the debrid section no longer says Loading");
+        req.answer(&mut rt.state, Err("offline".into()));
+        frames(&mut rt, 5);
+        assert!(says(&rt, "Couldn’t reach the server. Try again."), "the failure says so");
+        assert!(has(&rt, "debrid-retry"), "and offers a way to try again");
+        click(&mut rt, "debrid-retry");
+        let retry = crate::ext::test::take().into_iter().next().expect("Try again asked again");
+        assert_eq!((retry.method, retry.path.as_str()), ("GET", "/api/debrid"));
+        retry.answer(&mut rt.state, Ok(serde_json::json!({ "active": null, "services": [
+            { "service": "torbox", "set": false }, { "service": "premiumize", "set": false }, { "service": "realdebrid", "set": false }] })));
+        frames(&mut rt, 5);
+        assert!(!says(&rt, "Couldn’t reach") && !has(&rt, "debrid-retry"));
+        assert!(offers_connect(&rt));
     }
 
     #[test]
