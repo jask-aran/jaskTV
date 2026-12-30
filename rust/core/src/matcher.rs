@@ -221,6 +221,12 @@ impl Matcher {
 
     /// Embedded Android (Fire TV/phone): this core shares the UI's CPU, so its passes
     /// start far later and run with fewer TMDB workers than on a server/desktop.
+    /// Whether every playlist's films and shows are here and one of them has never been matched.
+    fn a_new_playlist(&self) -> bool {
+        let sources = self.provider.vod_sources();
+        self.may_match.load(std::sync::atomic::Ordering::SeqCst) && self.provider.vod_lists_in(None) && sources.iter().any(|s| !self.has_matches(s))
+    }
+
     fn embedded_android(&self) -> bool {
         self.link.in_app() && cfg!(target_os = "android")
     }
@@ -264,6 +270,7 @@ impl Matcher {
         };
         let epoch = self.link.sign_in_epoch();
         let started = Instant::now();
+        let mut looked = String::new();
         while !crate::link::deferral_over(
             epoch,
             self.link.sign_in_epoch(),
@@ -271,6 +278,12 @@ impl Matcher {
             span,
         ) {
             std::thread::sleep(Duration::from_secs(2));
+            // A first playlist, added with nobody signed in, is as new as an account's: nothing of it is known yet.
+            let stamp = self.provider_stamp();
+            if self.link.in_app() && looked != stamp && self.tmdb_key().is_some() {
+                looked = stamp;
+                if self.a_new_playlist() { break; }
+            }
         }
         let mut copied_at: Option<Instant> = None;
         loop {
@@ -1301,6 +1314,30 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once its lists are here, and only until something of it is known.
+    #[test]
+    fn a_playlist_never_matched_is_matched_without_the_wait_after_opening() {
+        let dir = std::env::temp_dir().join(format!("jasktv-matcher-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        // The free channels are a playlist too while there is no other.
+        link.put_record("st", crate::free::SETTING, json!(false)).unwrap();
+        let provider = Provider::new(dir.join("provider"), link.clone(), true);
+        let m = Matcher::new(dir.join("core.db"), link.clone(), provider.clone(), false).unwrap();
+        m.may_match.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!m.a_new_playlist(), "there is none");
+        link.put_record("pl", "one", json!({ "kind": "XTREAM", "url": "http://made.up", "username": "u" })).unwrap();
+        assert!(!m.a_new_playlist(), "its lists are still coming");
+        let source = provider.vod_sources().remove(0);
+        std::fs::create_dir_all(dir.join("provider").join(&source)).unwrap();
+        for list in ["get_vod_streams", "get_series"] { std::fs::write(dir.join("provider").join(&source).join(format!("{list}.json")), "[]").unwrap(); }
+        assert!(m.a_new_playlist());
+        m.may_match.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!m.a_new_playlist(), "another device does the account's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn embedded_android_matching_is_capped_below_the_server_workers() {

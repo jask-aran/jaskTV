@@ -736,6 +736,7 @@ fn genre_word(g: Genre) -> &'static str {
 pub(super) fn channels(core: &Core, region: Option<&String>) -> Value {
     let (stations, guide_loading) = core.api.live.stations(core);
     let Some(all) = core.api.whats_on.channels() else { return json!({"loading": true}) };
+    if all.channels.is_empty() && core.api.whats_on.sorting(core) { return json!({"loading": true}); }
     let shown = Shown { all: &all, stations: &stations, now: now_ms(), learnt: known(core) };
     let homes = homes(core, &all);
     let region = region.cloned().or_else(|| homes.first().cloned()).unwrap_or_default();
@@ -991,6 +992,7 @@ pub(super) fn tv(core: &Core) -> Value {
         last["loading"] = json!(true);
         return last;
     };
+    if all.channels.is_empty() && core.api.whats_on.sorting(core) { return json!({"loading": true}); }
     let index = core.api.index();
     let mine = mine(core, &all);
     let from = TvFrom {

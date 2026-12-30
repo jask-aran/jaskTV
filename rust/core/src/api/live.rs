@@ -681,6 +681,9 @@ impl Guide {
         (out, loading)
     }
 
+    /// Whether there is a playlist that can have channels.
+    pub(super) fn any(&self, core: &Core) -> bool { !sources(core).is_empty() }
+
     /// Every stream of every playlist, for sorting into channels.
     pub(super) fn rows(&self, core: &Core, marks: &HashMap<String, Value>, hidden: &[String]) -> Vec<Row> {
         let mut cache = self.listings.lock().unwrap();

@@ -112,6 +112,8 @@ pub struct Provider {
     /// When they were last read from the provider, not copied.
     slots_read: std::sync::atomic::AtomicI64,
     slots_version: std::sync::atomic::AtomicU64,
+    /// Goes up when a playlist's films or shows have come and aren't what they were.
+    vod_version: std::sync::atomic::AtomicU64,
     /// Per source: the server's time to ask for changes from next, and the list those go on top of.
     slots_from: Mutex<std::collections::HashMap<String, (i64, String)>>,
 }
@@ -185,6 +187,7 @@ impl Provider {
             slots_done: Default::default(),
             slots_read: Default::default(),
             slots_version: Default::default(),
+            vod_version: Default::default(),
             slots_from: Default::default(),
         })
     }
@@ -286,6 +289,13 @@ impl Provider {
         self.vod_sources().iter().all(|s| ["get_vod_streams", "get_series"].iter().all(|a| (self.cached_file(s, a).is_some() && (since == 0 || state.get(&format!("{s}/{a}")).is_some_and(|l| l.fetched_at >= since))) || tried(&format!("{s}/{a}"))))
     }
 
+    /// Whether a playlist of any kind has a list of channels, films or shows that was never here and wasn't tried for.
+    fn awaited(&self) -> bool {
+        let state = self.state.lock().unwrap().clone();
+        let lists = |p: &Playlist| actions_for(p).into_iter().filter(|a| *a != GUIDE && (self.live || !LIVE.contains(a)));
+        self.playlists().iter().any(|p| lists(p).any(|a| self.cached_file(&p.key, a).is_none() && !state.get(&format!("{}/{a}", p.key)).is_some_and(|s| s.last_error.is_some())))
+    }
+
     /// Each playlist's key and name, for showing its lists.
     pub fn names(&self) -> std::collections::HashMap<String, String> {
         self.playlists()
@@ -344,7 +354,7 @@ impl Provider {
             span,
         ) {
             // Lists that aren't here at all are what the person is waiting for.
-            if self.link.in_app() && !self.vod_lists_in(None) {
+            if self.link.in_app() && self.awaited() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -511,7 +521,6 @@ impl Provider {
                 let overdue = self.live_overdue(&p);
                 if !overdue.is_empty() {
                     self.refresh(&p, &overdue, None);
-                    self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 if self.copy_slots(&p).is_none() && p.kind == "XTREAM" && !crate::skips::playback_wanted() {
                     self.read_slots(&p, &mut checked);
@@ -595,6 +604,11 @@ impl Provider {
     }
 
     /// Goes up when a slot is renamed.
+    pub fn vod_version(&self) -> u64 {
+        self.vod_version.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Goes up when the channels are others, or are named otherwise, whichever loop brought them.
     pub fn slots_version(&self) -> u64 {
         self.slots_version.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1251,6 +1265,8 @@ impl Provider {
     fn refresh(&self, p: &Playlist, due: &[&str], mut provider_allowed: Option<bool>) {
         let dir = self.dir.join(&p.key);
         let _ = std::fs::create_dir_all(&dir);
+        let films = |a: &str| matches!(a, "get_vod_streams" | "get_series");
+        let mut films_new = false;
         for (n, &action) in due.iter().enumerate() {
             // Breath between lists on embedded Android: each fetch+index burst is
             // seconds of hashing/parsing on the UI's cores.
@@ -1312,6 +1328,10 @@ impl Provider {
                             started.elapsed().as_secs_f64()
                         );
                     }
+                    // Before the list counts as here, so there is no moment in which it is neither coming nor to be sorted.
+                    if changed && LIVE.contains(&action) {
+                        self.slots_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     self.state.lock().unwrap().insert(
                         id,
                         ListState {
@@ -1321,6 +1341,7 @@ impl Provider {
                             last_error: None,
                         },
                     );
+                    films_new |= changed && films(action);
                 }
                 Err(e) => {
                     eprintln!(
@@ -1337,6 +1358,11 @@ impl Provider {
                         },
                     );
                 }
+            }
+            // Said once for both, so the catalogue takes them in together.
+            if films_new && !due[n + 1..].iter().any(|a| films(a)) {
+                films_new = false;
+                self.vod_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
     }
@@ -1431,7 +1457,8 @@ impl Provider {
             None
         };
         // With no server to be reached, a list that isn't here at all comes from another of the account's devices.
-        let from_device = (from_server.is_none() && self.link.in_app() && self.cached_file(&p.key, action).is_none())
+        // Signed out and paired with nobody there is no other, and none is waited for. The free channels are built in.
+        let from_device = (from_server.is_none() && self.link.in_app() && !crate::free::ours(&p.url) && self.link.mesh_identity().is_some() && self.cached_file(&p.key, action).is_none())
             .then(|| crate::home::list_of_another(&p.key, action)).flatten();
         if synthetic && from_server.is_none() && from_device.is_none() {
             return self.fetch_synthetic(p, dir, action);
@@ -1870,6 +1897,26 @@ mod tests {
         assert!(due(now - 7 * hour, None, false) && !due(now - hour, None, false));
         assert!(due(now - hour, Some("busy"), false) && !due(now - 60_000, Some("busy"), false));
         assert!(due(now - hour, None, true) && !due(now - 60_000, None, true), "nothing tracked of it");
+    }
+
+    /// A phone or TV puts its lists off for ten minutes after it is opened, but not one it never had, of whichever kind.
+    #[test]
+    fn a_first_playlist_of_any_kind_is_not_put_off() {
+        let dir = temp_dir("first");
+        let link = Link::load(dir.join("state.json"), "", 7000, "full", vec![]);
+        // The free channels are a playlist too while there is no other.
+        link.put_record("st", crate::free::SETTING, serde_json::json!(false)).unwrap();
+        let p = Provider::new(dir.join("provider"), link.clone(), true);
+        assert!(!p.awaited(), "with no playlist nothing is waited for");
+        for kind in ["M3U", "STALKER", "XTREAM"] {
+            link.put_record("pl", "one", serde_json::json!({ "kind": kind, "url": "http://made.up", "username": "u" })).unwrap();
+            assert!(p.awaited(), "{kind}");
+            let here = p.dir.join(&p.playlists()[0].key);
+            std::fs::create_dir_all(&here).unwrap();
+            for a in actions_for(&p.playlists()[0]).into_iter().filter(|a| *a != GUIDE) { std::fs::write(here.join(file_name(a)), "[]").unwrap(); }
+            assert!(!p.awaited(), "{kind}: its lists are here, and a guide that isn't can wait");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
