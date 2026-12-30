@@ -78,6 +78,11 @@ impl Meta {
         self.cached(&format!("tmdb {path}?{own}"), keep, &url)
     }
 
+    /// That answer as it is kept here, however old, and nobody is asked for a newer one.
+    pub fn kept_tmdb(&self, path: &str, query: &str) -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(self.file(&format!("tmdb {path}?{}", own(query)))).ok()?).ok()
+    }
+
     /// Whether that answer is kept here, however old, so that asking for it won't wait for TMDB.
     pub fn has_tmdb(&self, path: &str, query: &str) -> bool {
         self.file(&format!("tmdb {path}?{}", own(query))).exists()
