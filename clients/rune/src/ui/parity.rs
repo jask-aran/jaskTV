@@ -1058,6 +1058,9 @@ fn the_more_sheets_keys_do_what_its_rows_do() {
         assert!(sheet_closed(&rt), "Tracks closes the sheet");
     }
 
+    // Without an engine the span a live game can be moved in is made up.
+    #[cfg(not(engine))]
+    {
     crate::HELD.set(Some((100.0, 400.0)));
     let mut rt = runtime(|_| {});
     rt.update(|s, _| {
@@ -1077,6 +1080,7 @@ fn the_more_sheets_keys_do_what_its_rows_do() {
     key(&mut rt, "s");
     assert!(rt.state.play.as_ref().is_some_and(|p| p.streams_open && !p.player_more) && !live::on_now_open(&rt.state), "Streams (S)");
     crate::HELD.set(None);
+    }
 }
 
 /// A TV's keyboard edits a folder path in the folder field, on its keys and from another device, and not in search.
