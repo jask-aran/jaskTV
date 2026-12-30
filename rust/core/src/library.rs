@@ -12,11 +12,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod filing;
+mod pieces;
+mod receive;
+mod send;
+#[cfg(test)]
+mod flow_tests;
+pub use send::Copying;
+pub(crate) use send::{Place as ServerPlace, Servers};
+/// The most one request to /api/receive may bring.
+pub(crate) const RECEIVE_MOST: u64 = 10 << 20;
+
 /// How often waiting copies are looked at again.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5_000 });
 /// How long a playlist's copy waits after its provider refused it or cut it off, and how often that may happen in a row.
 const REFUSED: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 120_000 });
 const REFUSALS: u32 = 15;
+/// How long one waits after its source couldn't be reached, once more each time and at most this many times that, and how
+/// often in a row: a night without the network costs nothing.
+const UNREACHED: Duration = Duration::from_millis(if cfg!(test) { 15 } else { 30_000 });
+const LONGEST: u32 = 20;
+const TRIES: u32 = if cfg!(test) { 20 } else { 80 };
+/// What is left free on the disk for everything else.
+pub(crate) const SPARE: u64 = if cfg!(test) { 0 } else if cfg!(target_os = "android") { 500 << 20 } else { 1 << 30 };
+/// How long a reading of the free space counts for one that waits for room.
+const ROOM_TTL: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+/// How much is written between two looks at the free space.
+const LOOK_EVERY: u64 = 256 << 20;
 
 /// Whether a copy may be fetched now. A playlist's file takes the stream its account allows: players go first.
 pub enum May {
@@ -38,6 +60,12 @@ enum End {
     Paused,
     /// The provider said no, or stopped sending: later too.
     Refused(String),
+    /// The source couldn't be reached, or the connection broke.
+    Unreached(String),
+    /// It can't go on now for a reason of this device's own ("mobile", "full", "folder"): see [`Library::hold`].
+    Held(&'static str),
+    /// Somebody paused it, or took it out: its entry says what it is now.
+    Left,
 }
 
 /// What a provider answers when its account is in use elsewhere, or it is out of order for a while.
@@ -92,17 +120,37 @@ pub struct Item {
     /// Where the copy came from, as shown to people ("Provider · 1080p", "Torrent · 2160p HDR").
     pub label: String,
     pub poster: Option<String>,
-    /// "queued", "running", "done", "failed".
+    /// "queued", "running", "paused", "done", "failed", or "incoming": another device sends it here (receive.rs).
     pub state: String,
-    /// Why a queued copy isn't fetched yet: "playing" (its playlist's stream is in use) or "refused" (the provider said
-    /// no; it is tried again). Null: it is only waiting for its turn.
+    /// Why a queued copy isn't fetched yet: "playing" (its playlist's stream is in use), "refused" (the provider said
+    /// no; it is tried again), "network" (its source couldn't be reached), "mobile" (this device is on mobile data),
+    /// "full" (the disk is) or "folder" (its folder isn't there: a drive that is unplugged). Null: it is only waiting for its turn.
     pub waiting: Option<String>,
     pub error: Option<String>,
     pub size: u64,
     pub got: u64,
     pub added: i64,
-    /// The file name in the storage folder.
+    /// The folder it is in, when that isn't the storage folder itself.
+    pub root: String,
+    /// Its file under that folder, parts divided by "/".
     pub file: String,
+    /// How the playlist wants its player to call itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Of a stream that comes in pieces: how many are here, and how many there are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pieces: Option<(u32, u32)>,
+    /// A finished one whose file isn't where it was put: "gone", or "away" when its whole folder can't be reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// On its way to the media server, or there too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copying: Option<Copying>,
+    /// The device that sent it here, by name, and what it is there ("<device>:<id>").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Where to fetch it from. Can hold provider credentials: kept in the index, never listed to devices.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
@@ -112,6 +160,26 @@ pub struct Item {
     pub speed: u64,
     /// Unix ms of the last progress or state update.
     pub updated_at: i64,
+}
+
+/// What was chosen for downloads on this device: downloads.json, beside the list.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Choices {
+    /// Where the Download button sends one: "here" or "server". Empty: never chosen.
+    pub to: String,
+    /// Mobile data may be used.
+    pub mobile: bool,
+    /// Where new ones go. Empty: the storage folder.
+    pub dir: String,
+}
+
+/// A finished copy, for the media library (media.rs): it is one of your files without its folder being added.
+#[derive(Clone)]
+pub struct Kept {
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub item: Item,
 }
 
 pub struct Library {
@@ -128,6 +196,18 @@ pub struct Library {
     /// Asked before each fetch; without it everything may go.
     pub may: Mutex<Option<Box<dyn Fn(&Item) -> May + Send>>>,
     said: Mutex<Option<Saving>>,
+    choices: Mutex<Choices>,
+    /// Where a copy is fetched from now, by its key: an address kept on disk may have run out, or name a port core no longer has.
+    pub address: Mutex<Option<Box<dyn Fn(&Item) -> Option<(String, Option<String>)> + Send>>>,
+    /// Whether this device is on mobile data.
+    pub on_mobile: Mutex<fn() -> bool>,
+    /// The free space where one waits for room.
+    room: Mutex<FreeCache>,
+    /// The media server's addresses, and what this device is there (send.rs).
+    pub servers: Mutex<Option<Servers>>,
+    /// Told when a send is asked for or its entry changes.
+    sends: Condvar,
+    receiving: Mutex<receive::Checks>,
 }
 
 fn now_ms() -> i64 {
@@ -135,20 +215,6 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// A file name that is safe on Windows and Linux: "Show S01E02 [id].mkv".
-fn file_name(item: &Item, ext: &str) -> String {
-    let mut base = match (item.season, item.episode) {
-        (Some(s), Some(e)) => format!("{} S{s:02}E{e:02}", item.title),
-        _ => match item.year {
-            Some(y) => format!("{} ({y})", item.title),
-            None => item.title.clone(),
-        },
-    };
-    base.retain(|c| !"<>:\"/\\|?*".contains(c) && !c.is_control());
-    let base: String = base.trim().chars().take(100).collect();
-    format!("{base} [{}].{ext}", item.id)
 }
 
 fn extension(url: &str, content_type: Option<&str>) -> String {
@@ -221,6 +287,8 @@ impl Library {
             i.speed = 0;
             i.updated_at = now_ms();
         }
+        for c in items.iter_mut().filter_map(|i| i.copying.as_mut()).filter(|c| c.state == "running") { (c.state, c.speed) = ("queued".into(), 0); }
+        let choices = crate::link::read_kept(&dir.join("downloads.json")).unwrap_or_default();
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(120))
@@ -235,11 +303,87 @@ impl Library {
             own_token: Mutex::new(None),
             may: Mutex::new(None),
             said: Mutex::new(None),
+            choices: Mutex::new(choices),
+            address: Mutex::new(None),
+            on_mobile: Mutex::new(crate::home::metered as fn() -> bool),
+            room: Mutex::new(FreeCache::default()),
+            servers: Mutex::new(None),
+            sends: Condvar::new(),
+            receiving: Mutex::default(),
         }
     }
 
+    /// The storage folder: the list is kept in it, and the copies too unless another was chosen.
     pub fn dir(&self) -> &PathBuf {
         &self.dir
+    }
+
+    /// Where new copies go.
+    pub fn folder(&self) -> PathBuf {
+        let c = self.choices.lock().unwrap();
+        if c.dir.is_empty() { self.dir.clone() } else { PathBuf::from(&c.dir) }
+    }
+
+    pub fn choices(&self) -> Choices {
+        self.choices.lock().unwrap().clone()
+    }
+
+    /// What was changed counts at once: those that waited for it are looked at again.
+    pub fn choose(&self, change: impl FnOnce(&mut Choices)) {
+        let mut c = self.choices.lock().unwrap();
+        change(&mut c);
+        if let Ok(text) = serde_json::to_string(&*c) {
+            if let Err(e) = crate::link::write_kept(&self.dir.join("downloads.json"), &text) { eprintln!("library: can't write what was chosen: {e}"); }
+        }
+        drop(c);
+        self.invalidate_free();
+        self.wake.notify_all();
+        self.sends.notify_all();
+    }
+
+    /// Whether new copies can be put in `dir`: in words when they can't. It is made if its parent is there.
+    pub fn usable(dir: &Path) -> Result<(), String> {
+        if !dir.is_absolute() { return Err("Give the folder’s whole address.".into()); }
+        if !dir.is_dir() { std::fs::create_dir(dir).map_err(|_| "That folder isn’t there.".to_string())?; }
+        let probe = dir.join(".jasktv-try");
+        std::fs::write(&probe, b"").map_err(|_| "jaskTV can’t write in that folder.".to_string())?;
+        let _ = std::fs::remove_file(probe);
+        Ok(())
+    }
+
+    fn root_of(&self, i: &Item) -> PathBuf {
+        if i.root.is_empty() { self.dir.clone() } else { PathBuf::from(&i.root) }
+    }
+
+    /// The file of a copy, whole or not.
+    fn place(&self, i: &Item) -> PathBuf {
+        filing::place(&self.root_of(i), &i.file)
+    }
+
+    /// Every finished copy, for the media library.
+    pub fn kept(&self) -> Vec<Kept> {
+        let items = self.items.lock().unwrap();
+        items.iter().filter(|i| i.state == "done" && !i.file.is_empty())
+            .map(|i| Kept { root: self.root_of(i), path: self.place(i), item: Item { source: String::new(), ..i.clone() } }).collect()
+    }
+
+    /// Looks whether the finished files are where they were put. It asks the disk, so not from a thread somebody waits for.
+    /// True when that changed.
+    pub fn look_for_files(&self) -> bool {
+        let all: Vec<(String, PathBuf, PathBuf)> = self.items.lock().unwrap().iter().filter(|i| i.state == "done").map(|i| (i.id.clone(), self.root_of(i), self.place(i))).collect();
+        let mut roots: HashMap<PathBuf, bool> = HashMap::new();
+        let mut changed = false;
+        for (id, root, file) in all {
+            let is = if file.is_file() { None } else if *roots.entry(root.clone()).or_insert_with(|| root.is_dir()) { Some("gone") } else { Some("away") };
+            self.set(&id, |i| if i.missing.as_deref() != is { i.missing = is.map(Into::into); changed = true; });
+        }
+        if changed { self.save(&self.items.lock().unwrap()); }
+        changed
+    }
+
+    /// Bytes of finished copies and of the parts of others.
+    pub fn used(&self) -> u64 {
+        self.items.lock().unwrap().iter().filter(|i| i.missing.is_none()).map(|i| if i.state == "done" { i.size } else { i.got }).sum()
     }
 
     fn save(&self, items: &[Item]) {
@@ -251,15 +395,16 @@ impl Library {
     }
 
     fn free_bytes_cached(&self) -> Option<u64> {
-        let dir = &self.dir;
+        let dir = self.folder();
         self.free
             .lock()
             .unwrap()
-            .get(Instant::now(), FREE_TTL, || free_bytes(dir))
+            .get(Instant::now(), FREE_TTL, || free_bytes(&dir))
     }
 
     fn invalidate_free(&self) {
         self.free.lock().unwrap().invalidate();
+        self.room.lock().unwrap().invalidate();
     }
 
     /// Everything in the library and queue, newest first, without sources.
@@ -277,6 +422,7 @@ impl Library {
                 .map(|i| {
                     let mut i = i.clone();
                     i.source.clear();
+                    (i.agent, i.origin) = (None, None);
                     i
                 })
                 .collect()
@@ -288,6 +434,35 @@ impl Library {
             .collect();
         // Unknown free space reads as 0 ("don't show it"), never null: clients parse `free` as a plain number.
         json!({ "items": out, "free": free() })
+    }
+
+    /// Everything as the Downloads list has it: what is fetched, what comes from another device, the queue in its order, those
+    /// that are paused or failed, and then the finished ones, newest first. At most `most`; with how many more there are.
+    pub fn rows(&self, most: usize) -> (Vec<Value>, usize) {
+        let mut all: Vec<(u8, usize, Item, PathBuf)> = {
+            let items = self.items.lock().unwrap();
+            items.iter().enumerate().map(|(n, i)| {
+                let rank = match i.state.as_str() { "running" => 0, "incoming" => 1, "queued" => 2, "paused" => 3, "failed" => 4, _ => 5 };
+                (rank, if rank == 5 { usize::MAX - n } else { n }, Item { source: String::new(), agent: None, origin: None, ..i.clone() }, self.place(i))
+            }).collect()
+        };
+        all.sort_by_key(|(rank, n, ..)| (*rank, *n));
+        let more = all.len().saturating_sub(most);
+        let rows = all.into_iter().take(most).map(|(_, _, i, path)| {
+            let filed = !i.file.is_empty();
+            let mut v = serde_json::to_value(i).unwrap_or(Value::Null);
+            if filed { v["path"] = json!(path.to_string_lossy()); }
+            v
+        });
+        (rows.collect(), more)
+    }
+
+    /// The free space where new copies go.
+    pub fn free(&self) -> u64 { self.free_bytes_cached().unwrap_or(0) }
+
+    /// The finished copy whose file is at `path`.
+    pub fn at(&self, path: &Path) -> Option<String> {
+        self.items.lock().unwrap().iter().find(|i| i.state == "done" && self.place(i) == path).map(|i| i.id.clone())
     }
 
     /// Adds a copy to fetch. The body: kind, tmdb, title, year, season, episode, episode_title, label, poster, url, key.
@@ -302,10 +477,13 @@ impl Library {
             .ok_or("title missing")?;
         let source_key: Option<String> = body["key"].as_str().map(Into::into);
         let mut items = self.items.lock().unwrap();
-        // The same copy again: the existing entry, retried if it had failed.
-        if let Some(i) = items.iter_mut().find(|i| i.source == url) {
+        // The same copy again: the existing entry, retried if it had failed or its file is gone. By its key too: the address
+        // of one file isn't always the same.
+        if let Some(i) = items.iter_mut().find(|i| i.state != "incoming" && (i.source == url || source_key.is_some() && i.source_key == source_key)) {
             // Only a requeued failure changes state (as in retry); a running copy keeps its live speed sample.
-            if i.state == "failed" {
+            if i.state == "failed" || i.missing.as_deref() == Some("gone") {
+                if i.missing.take().is_some() { (i.file, i.root, i.got) = (String::new(), String::new(), 0); }
+                i.source = url.into();
                 i.state = "queued".into();
                 i.error = None;
                 i.speed = 0;
@@ -343,6 +521,7 @@ impl Library {
             added: now,
             source: url.into(),
             source_key,
+            agent: body["agent"].as_str().map(Into::into),
             speed: 0,
             updated_at: now,
             ..Default::default()
@@ -354,20 +533,22 @@ impl Library {
         Ok(id)
     }
 
-    /// Stops and deletes a copy (its file and its entry).
+    /// Stops and deletes a copy (its file and its entry). A file that can't be deleted keeps its entry, so it isn't lost sight of.
     pub fn remove(&self, id: &str) -> bool {
         let mut items = self.items.lock().unwrap();
         let Some(pos) = items.iter().position(|i| i.id == id) else {
             return false;
         };
-        let item = items.remove(pos);
-        if !item.file.is_empty() {
-            let _ = std::fs::remove_file(self.dir.join(&item.file));
-            let _ = std::fs::remove_file(self.dir.join(format!("{}.part", item.file)));
+        if let Err(e) = filing::delete(&self.root_of(&items[pos]), &items[pos].file) {
+            eprintln!("library: {} can't be deleted: {}", items[pos].file, e.kind());
+            return false;
         }
+        items.remove(pos);
         self.save(&items);
         drop(items);
         self.invalidate_free();
+        self.wake.notify_all();
+        self.sends.notify_all();
         self.say(None);
         true
     }
@@ -387,17 +568,61 @@ impl Library {
         true
     }
 
+    /// Stops one until it is told to go on. What is here of it stays.
+    pub fn pause(&self, id: &str) -> bool {
+        self.turn(id, &["queued", "running"], "paused")
+    }
+
+    pub fn resume(&self, id: &str) -> bool {
+        self.turn(id, &["paused"], "queued")
+    }
+
+    fn turn(&self, id: &str, from: &[&str], to: &str) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some(i) = items.iter_mut().find(|i| i.id == id && from.contains(&i.state.as_str())) else { return false };
+        (i.state, i.waiting, i.speed, i.updated_at) = (to.into(), None, 0, now_ms());
+        self.save(&items);
+        drop(items);
+        self.wake.notify_all();
+        self.say(None);
+        true
+    }
+
+    /// Lets one go before the others that wait.
+    pub fn first(&self, id: &str) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some(at) = items.iter().position(|i| i.id == id && i.state == "queued") else { return false };
+        let Some(to) = items.iter().position(|i| i.state == "queued").filter(|to| *to < at) else { return true };
+        let one = items.remove(at);
+        items.insert(to, one);
+        self.save(&items);
+        self.wake.notify_all();
+        true
+    }
+
     /// The finished file for [id], to serve.
     pub fn file(&self, id: &str) -> Option<(PathBuf, String)> {
         let items = self.items.lock().unwrap();
         items
             .iter()
             .find(|i| i.id == id && i.state == "done")
-            .map(|i| (self.dir.join(&i.file), i.file.clone()))
+            .map(|i| (self.place(i), i.file.clone()))
+    }
+
+    /// Why one can't be fetched now, for a reason of this device's own.
+    fn hold(&self, i: &Item) -> Option<&'static str> {
+        if !self.choices.lock().unwrap().mobile && (*self.on_mobile.lock().unwrap())() { return Some("mobile"); }
+        let root = if i.file.is_empty() { self.folder() } else { self.root_of(i) };
+        if root == self.dir { let _ = std::fs::create_dir_all(&root); }
+        // Not made anew: where a drive is unplugged that would be a folder on another one.
+        if !root.is_dir() { return Some("folder"); }
+        let free = if root == self.folder() { self.room.lock().unwrap().get(Instant::now(), ROOM_TTL, || free_bytes(&root)) } else { free_bytes(&root) };
+        let needs = SPARE + i.size.saturating_sub(i.got);
+        free.is_some_and(|f| f < needs).then_some("full")
     }
 
     /// The next copy that may be fetched. Waits for one.
-    fn next(&self, refused: &HashMap<String, (u32, Instant)>) -> (Item, Option<Permit>) {
+    fn next(&self, refused: &HashMap<String, (u32, Instant, &'static str)>) -> (Item, Option<Permit>) {
         loop {
             let queued: Vec<Item> = {
                 let mut items = self.items.lock().unwrap();
@@ -408,8 +633,8 @@ impl Library {
             };
             // Asked without the list's lock: it may take a moment. One that has to wait doesn't hold up the others.
             for item in queued {
-                let later = refused.get(&item.id).is_some_and(|(_, until)| Instant::now() < *until);
-                let may = if later { May::Wait } else { self.may.lock().unwrap().as_ref().map_or(May::Go(None), |may| may(&item)) };
+                let later = refused.get(&item.id).filter(|(_, until, _)| Instant::now() < *until).map(|(_, _, why)| *why).or_else(|| self.hold(&item));
+                let may = if later.is_some() { May::Wait } else { self.may.lock().unwrap().as_ref().map_or(May::Go(None), |may| may(&item)) };
                 let mut items = self.items.lock().unwrap();
                 let Some(i) = items.iter_mut().find(|i| i.id == item.id && i.state == "queued") else { continue };
                 match may {
@@ -420,7 +645,7 @@ impl Library {
                         i.updated_at = now_ms();
                         return (i.clone(), permit);
                     }
-                    May::Wait => i.waiting = Some(if later { "refused" } else { "playing" }.into()),
+                    May::Wait => i.waiting = Some(later.unwrap_or("playing").into()),
                 }
             }
             let items = self.items.lock().unwrap();
@@ -430,52 +655,66 @@ impl Library {
 
     /// Fetches queued copies, one at a time, for as long as core runs.
     pub fn run(&self) {
-        let mut refused: HashMap<String, (u32, Instant)> = HashMap::new();
+        // How often in a row each one was put off, until when, and why.
+        let mut refused: HashMap<String, (u32, Instant, &'static str)> = HashMap::new();
         loop {
-            let (next, permit) = self.next(&refused);
+            let (mut next, permit) = self.next(&refused);
             self.say(None);
-            let result = self.fetch(&next, permit.as_ref());
+            let before = next.got;
+            // Its address as it is now; the one it was asked with when it can't be told.
+            let now = self.address.lock().unwrap().as_ref().and_then(|a| a(&next));
+            let (address, agent) = now.unwrap_or_else(|| (next.source.clone(), next.agent.clone()));
+            let result = self.fetch(&mut next, &address, agent.as_deref(), permit.as_ref());
             // The connection is closed by now: whoever waits for the login may have it.
             drop(permit);
             let mut items = self.items.lock().unwrap();
             refused.retain(|id, _| items.iter().any(|i| i.id == *id));
-            if let Some(i) = items.iter_mut().find(|i| i.id == next.id) {
-                i.speed = 0;
-                i.updated_at = now_ms();
-                // Some of it came: it isn't refused for good.
-                if i.got > next.got {
-                    refused.remove(&next.id);
-                }
-                let times = refused.get(&next.id).map_or(0, |(n, _)| *n) + 1;
-                match result {
-                    Ok(End::Done) => {
-                        i.state = "done".into();
-                        i.error = None;
-                        eprintln!("library: saved {}", i.file);
-                        if let Some(f) = self.on_done.lock().unwrap().as_ref() {
-                            f();
+            let mut ended = None;
+            match items.iter_mut().find(|i| i.id == next.id) {
+                // Taken out while it was fetched: what was written since goes too.
+                None => { let _ = filing::delete(&self.root_of(&next), &next.file); }
+                Some(i) => {
+                    i.speed = 0;
+                    i.updated_at = now_ms();
+                    // Some of it came: it isn't refused for good.
+                    if i.got > before {
+                        refused.remove(&next.id);
+                    }
+                    let times = refused.get(&next.id).map_or(0, |(n, ..)| *n) + 1;
+                    let running = i.state == "running";
+                    let mut put_off = |i: &mut Item, why: &'static str, e: &str, wait: Duration| {
+                        eprintln!("library: {} waits: {e}", i.title);
+                        (i.state, i.waiting) = ("queued".into(), Some(why.into()));
+                        refused.insert(i.id.clone(), (times, Instant::now() + wait, why));
+                    };
+                    match result {
+                        // Even one that was paused in its last moment: it is here.
+                        Ok(End::Done) => {
+                            (i.state, i.waiting, i.error, i.missing) = ("done".into(), None, None, None);
+                            eprintln!("library: saved {}", i.file);
+                            if let Some(f) = self.on_done.lock().unwrap().as_ref() {
+                                f();
+                            }
+                        }
+                        _ if !running => {}
+                        Ok(End::Left) => i.state = "queued".into(),
+                        Ok(End::Paused) => (i.state, i.waiting) = ("queued".into(), Some("playing".into())),
+                        Ok(End::Held(why)) => (i.state, i.waiting) = ("queued".into(), Some(why.into())),
+                        Ok(End::Refused(e)) if times < REFUSALS => put_off(i, "refused", &e, REFUSED),
+                        Ok(End::Unreached(e)) if times < TRIES => put_off(i, "network", &e, UNREACHED * times.min(LONGEST)),
+                        Err(e) | Ok(End::Refused(e) | End::Unreached(e)) => {
+                            i.state = "failed".into();
+                            i.waiting = None;
+                            eprintln!("library: {} failed: {e}", i.title);
+                            i.error = Some(e);
+                            refused.remove(&next.id);
                         }
                     }
-                    Ok(End::Paused) => {
-                        i.state = "queued".into();
-                        i.waiting = Some("playing".into());
-                    }
-                    Ok(End::Refused(e)) if times < REFUSALS => {
-                        eprintln!("library: {} waits: {e}", i.title);
-                        i.state = "queued".into();
-                        i.waiting = Some("refused".into());
-                        refused.insert(next.id.clone(), (times, Instant::now() + REFUSED));
-                    }
-                    Err(e) | Ok(End::Refused(e)) => {
-                        i.state = "failed".into();
-                        eprintln!("library: {} failed: {e}", i.title);
-                        i.error = Some(e);
-                        refused.remove(&next.id);
+                    if matches!(i.state.as_str(), "done" | "failed") {
+                        ended = Some(Saved { id: i.id.clone(), title: called(i), done: i.state == "done", tmdb: i.tmdb, show: i.kind == "episode", name: i.title.clone() });
                     }
                 }
             }
-            let ended = items.iter().find(|i| i.id == next.id && matches!(i.state.as_str(), "done" | "failed"))
-                .map(|i| Saved { id: i.id.clone(), title: called(i), done: i.state == "done", tmdb: i.tmdb, show: i.kind == "episode", name: i.title.clone() });
             self.save(&items);
             drop(items);
             self.invalidate_free();
@@ -494,19 +733,84 @@ impl Library {
         }
     }
 
-    fn fetch(&self, item: &Item, permit: Option<&Permit>) -> Result<End, String> {
-        let mut name = item.file.clone();
-        let part = |n: &str| self.dir.join(format!("{n}.part"));
-        let have = if name.is_empty() {
-            0
-        } else {
-            std::fs::metadata(part(&name)).map(|m| m.len()).unwrap_or(0)
-        };
-        let mut request = self.http.get(&item.source);
-        let token = self.own_token.lock().unwrap().as_ref().and_then(|t| t(&item.source));
-        if let Some(token) = token {
-            request = request.set("Authorization", &format!("Bearer {token}"));
+    /// Gives one its place in the folder for new copies.
+    fn file_it(&self, item: &mut Item, ext: &str) -> Result<(), End> {
+        let root = self.folder();
+        if !root.is_dir() { return Err(End::Held("folder")); }
+        let mut items = self.items.lock().unwrap();
+        let taken = items.iter().filter(|i| !i.file.is_empty() && self.root_of(i) == root).map(|i| i.file.to_lowercase()).collect();
+        item.file = filing::claim(&root, item, ext, &taken);
+        item.root = if root == self.dir { String::new() } else { root.to_string_lossy().into_owned() };
+        match items.iter_mut().find(|i| i.id == item.id) {
+            Some(i) => (i.file, i.root) = (item.file.clone(), item.root.clone()),
+            None => return Err(End::Left),
         }
+        Ok(())
+    }
+
+    /// Its part, opened to be written on from `have`: everything after that goes.
+    fn open_part(&self, item: &Item, have: u64) -> Result<std::fs::File, String> {
+        let part = filing::part_of(&self.place(item));
+        let words = |e: std::io::Error| format!("Couldn’t write the download: {}", said(&e));
+        if let Some(dir) = part.parent() { std::fs::create_dir_all(dir).map_err(words)?; }
+        let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(part).map_err(words)?;
+        out.set_len(have).map_err(words)?;
+        out.seek(SeekFrom::End(0)).map_err(words)?;
+        Ok(out)
+    }
+
+    /// The part becomes the file. Never over another: one that turned up there meanwhile keeps its name.
+    fn finish(&self, item: &mut Item, got: u64) -> Result<(), String> {
+        let words = |e: std::io::Error| format!("Couldn’t finish the download: {}", said(&e));
+        let part = filing::part_of(&self.place(item));
+        if self.place(item).exists() {
+            let ext = item.file.rsplit('.').next().unwrap_or("mkv").to_string();
+            let mut items = self.items.lock().unwrap();
+            let taken = items.iter().filter(|i| self.root_of(i) == self.root_of(item)).map(|i| i.file.to_lowercase()).collect();
+            item.file = filing::claim(&self.root_of(item), item, &ext, &taken);
+            if let Some(i) = items.iter_mut().find(|i| i.id == item.id) { i.file = item.file.clone(); }
+        }
+        std::fs::rename(part, self.place(item)).map_err(words)?;
+        self.set(&item.id, |i| (i.got, i.size, i.speed, i.updated_at) = (got, got, 0, now_ms()));
+        Ok(())
+    }
+
+    /// Notes how far one is, a few times a second at most, and says when it has to stop.
+    fn tick(&self, id: &str, m: &mut Meter, got: u64) -> Option<End> {
+        let elapsed = m.shown.elapsed();
+        if elapsed <= Duration::from_millis(500) { return None; }
+        let now = got.saturating_sub(m.last) as f64 / elapsed.as_secs_f64();
+        m.speed = if m.speed == 0.0 { now } else { m.speed * 0.7 + now * 0.3 };
+        (m.shown, m.last) = (Instant::now(), got);
+        let mut running = false;
+        self.set(id, |i| {
+            running = i.state == "running";
+            (i.got, i.updated_at) = (got, now_ms());
+            i.speed = if running { m.speed as u64 } else { 0 };
+        });
+        if !running { return Some(End::Left); }
+        self.say(None);
+        if !self.choices.lock().unwrap().mobile && (*self.on_mobile.lock().unwrap())() { return Some(End::Held("mobile")); }
+        if got.saturating_sub(m.room) >= LOOK_EVERY {
+            m.room = got;
+            if free_bytes(&m.root).is_some_and(|f| f < SPARE) { return Some(End::Held("full")); }
+        }
+        None
+    }
+
+    fn fetch(&self, item: &mut Item, address: &str, agent: Option<&str>, permit: Option<&Permit>) -> Result<End, String> {
+        let part = |i: &Item| filing::part_of(&self.place(i));
+        // Of one that comes in pieces, what is whole is known by their number.
+        let have = if item.file.is_empty() || item.pieces.is_some() { 0 } else { std::fs::metadata(part(item)).map(|m| m.len()).unwrap_or(0) };
+        let ask = |url: &str| {
+            let mut request = self.http.get(url);
+            if let Some(token) = self.own_token.lock().unwrap().as_ref().and_then(|t| t(url)) {
+                request = request.set("Authorization", &format!("Bearer {token}"));
+            }
+            if let Some(agent) = agent { request = request.set("User-Agent", agent); }
+            request
+        };
+        let mut request = ask(address);
         if have > 0 {
             request = request.set("Range", &format!("bytes={have}-"));
         }
@@ -514,18 +818,10 @@ impl Library {
             Ok(r) => r,
             Err(ureq::Error::Status(416, _)) if have > 0 => {
                 // Nothing after what is here: the file on the other side changed. From the start next time.
-                let _ = std::fs::remove_file(part(&name));
+                let _ = std::fs::remove_file(part(item));
                 return Ok(End::Refused("The source has a different file now.".into()));
             }
-            Err(ureq::Error::Status(code, _)) => {
-                let e = format!("The source refused the download (HTTP {code}).");
-                return if permit.is_some() && passing(code) { Ok(End::Refused(e)) } else { Err(e) };
-            }
-            Err(e) => {
-                // Never the address: it can hold a login, and this is shown and logged.
-                let e = format!("Couldn't reach the source: {}", e.kind());
-                return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
-            }
+            Err(e) => return not_given(e, permit.is_some()),
         };
         let refused = |e: String| if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
         // An error page sent as if it were the film.
@@ -533,11 +829,14 @@ impl Library {
         if ["text/html", "application/json", "text/xml", "application/xml"].iter().any(|t| kind.starts_with(t)) {
             return refused("The source answered with a page, not the movie.".into());
         }
+        let named = |url: &str, ext: &str| url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(ext);
+        if kind.contains("dash+xml") || named(response.get_url(), ".mpd") { return Err("This kind of stream can’t be downloaded.".into()); }
+        if kind.contains("mpegurl") || named(response.get_url(), ".m3u8") { return self.fetch_pieces(item, response, ask, permit); }
         let length: u64 = response.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
         // The rest has to be of the same file, from where this one ends.
         let resumed = have > 0 && response.status() == 206;
         if resumed && !continues(response.header("Content-Range"), have, item.size, length) {
-            let _ = std::fs::remove_file(part(&name));
+            let _ = std::fs::remove_file(part(item));
             return Ok(End::Refused("The source has a different file now.".into()));
         }
         // The whole of it again, from a source that doesn't send parts: what is here already is read past, not thrown away.
@@ -545,53 +844,36 @@ impl Library {
         if have > 0 && !resumed && skip == 0 && length <= have && response.header("Content-Length").is_some() {
             return refused("The source didn't send the rest of the movie.".into());
         }
-        if name.is_empty() {
-            name = file_name(
-                item,
-                &extension(response.get_url(), response.header("Content-Type")),
-            );
-            let n = name.clone();
-            self.set(&item.id, |i| i.file = n);
+        if item.file.is_empty() {
+            if let Err(end) = self.file_it(item, &extension(response.get_url(), response.header("Content-Type"))) { return Ok(end); }
         }
-        let append = resumed || skip > 0;
-        let start = if append { have } else { 0 };
+        let start = if resumed || skip > 0 { have } else { 0 };
         let total = if length > 0 && resumed { start + length } else { length };
-        if total > 0 && free_bytes(&self.dir).is_some_and(|f| f + start < total) {
-            return Err("Not enough free space in the server's storage for this download.".into());
+        let root = self.root_of(item);
+        if total > 0 && free_bytes(&root).is_some_and(|f| f < SPARE + (total - start)) {
+            // With its size known it isn't asked for again before there's room.
+            self.set(&item.id, |i| (i.size, i.got) = (total, start));
+            return Ok(End::Held("full"));
         }
-        let mut out = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(part(&name))
-            .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
+        let mut out = self.open_part(item, start)?;
         let mut reader = response.into_reader();
-        let mut buf = vec![0u8; 1 << 20];
-        let (mut got, mut shown, mut last_got) = (start, std::time::Instant::now(), start);
-        self.set(&item.id, |i| {
-            i.size = total;
-            i.got = got;
-            i.speed = 0;
-            i.updated_at = now_ms();
-        });
+        let mut buf = vec![0u8; 256 << 10];
+        let mut got = start;
+        let mut meter = Meter::new(start, root);
+        self.set(&item.id, |i| (i.size, i.got, i.speed, i.updated_at, i.pieces) = (total, got, 0, now_ms(), None));
         // Its name and size on the disk now: they are how a core that is stopped meanwhile goes on from here.
         self.save(&self.items.lock().unwrap());
         loop {
-            if permit.is_some_and(|p| (p.stopped)()) {
+            let ended = if permit.is_some_and(|p| (p.stopped)()) { Some(End::Paused) } else { self.tick(&item.id, &mut meter, got) };
+            if let Some(end) = ended {
                 self.set(&item.id, |i| i.got = got);
-                return Ok(End::Paused);
+                return Ok(end);
             }
             let n = match reader.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) => {
-                    let e = if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                        "The source closed the connection before the download finished.".to_string()
-                    } else {
-                        format!("The download stopped: {e}")
-                    };
                     self.set(&item.id, |i| i.got = got);
-                    return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
+                    return Ok(broke(&e, permit.is_some()));
                 }
             };
             if n == 0 {
@@ -602,61 +884,145 @@ impl Library {
             if past == n {
                 continue;
             }
-            let (buf, n) = (&buf[past..n], n - past);
-            out.write_all(buf)
-                .map_err(|e| format!("Couldn't write the download to the server's storage: {e}"))?;
-            got += n as u64;
-            if shown.elapsed() > Duration::from_millis(500) {
-                let elapsed = shown.elapsed();
-                shown = std::time::Instant::now();
-                let speed = if elapsed.as_secs_f64() > 0.0 {
-                    ((got.saturating_sub(last_got)) as f64 / elapsed.as_secs_f64()).max(0.0) as u64
-                } else {
-                    0
-                };
-                last_got = got;
-                let updated = now_ms();
-                // Removed while downloading: stop and drop the partial file.
-                if !self.set(&item.id, |i| {
-                    i.got = got;
-                    i.speed = speed;
-                    i.updated_at = updated;
-                }) {
-                    drop(out);
-                    let _ = std::fs::remove_file(part(&name));
-                    return Err("removed".into());
-                }
-                self.say(None);
-            }
+            if let Err(e) = out.write_all(&buf[past..n]) { return self.not_written(item, got, &e); }
+            got += (n - past) as u64;
         }
         // On the disk before it counts as saved.
-        let _ = out.sync_all();
+        if let Err(e) = out.sync_all() { return self.not_written(item, got, &e); }
         drop(out);
         if got == 0 {
-            let _ = std::fs::remove_file(part(&name));
+            let _ = std::fs::remove_file(part(item));
             return refused("The source sent an empty file.".into());
         }
         if total > 0 && got < total {
             let e = format!("The source stopped after {got} of {total} bytes.");
             self.set(&item.id, |i| i.got = got);
-            return if permit.is_some() { Ok(End::Refused(e)) } else { Err(e) };
+            return Ok(if permit.is_some() { End::Refused(e) } else { End::Unreached(e) });
         }
         // Cancelled while downloading (the loop only notices at a progress sample): don't keep its file.
-        if !self.set(&item.id, |_| {}) {
-            let _ = std::fs::remove_file(part(&name));
-            return Err("removed".into());
-        }
-        std::fs::rename(part(&name), self.dir.join(&name)).map_err(|e| {
-            format!("Couldn't finish saving the download to the server's storage: {e}")
-        })?;
-        self.set(&item.id, |i| {
-            i.got = got;
-            i.size = got;
-            i.speed = 0;
-            i.updated_at = now_ms();
-        });
+        if !self.set(&item.id, |_| {}) { return Ok(End::Left); }
+        self.finish(item, got)?;
         Ok(End::Done)
     }
+
+    /// The disk said no. When it's full the rest waits for room.
+    fn not_written(&self, item: &Item, got: u64, e: &std::io::Error) -> Result<End, String> {
+        self.set(&item.id, |i| i.got = got);
+        if free_bytes(&self.root_of(item)).is_some_and(|f| f < SPARE.max(16 << 20)) { return Ok(End::Held("full")); }
+        if !self.root_of(item).is_dir() { return Ok(End::Held("folder")); }
+        Err(format!("Couldn’t write the download: {}", said(e)))
+    }
+
+    /// One that comes in pieces (pieces.rs): one after the other into the part. It goes on after the last whole one.
+    fn fetch_pieces(&self, item: &mut Item, list: ureq::Response, ask: impl Fn(&str) -> ureq::Request, permit: Option<&Permit>) -> Result<End, String> {
+        let text = |r: ureq::Response| {
+            let (at, mut text) = (r.get_url().to_string(), String::new());
+            r.into_reader().take(8 << 20).read_to_string(&mut text).map_err(|e| broke(&e, permit.is_some()))?;
+            Ok::<_, End>((at, text))
+        };
+        let (mut at, mut list) = match text(list) { Ok(l) => l, Err(end) => return Ok(end) };
+        let mut deeper = 0;
+        let (all, ext) = loop {
+            match pieces::read(&list, &at)? {
+                pieces::List::Pieces { all, ext } => break (all, ext),
+                pieces::List::Best(to) if deeper < 3 => {
+                    deeper += 1;
+                    let r = match ask(&to).call() { Ok(r) => r, Err(e) => return not_given(e, permit.is_some()) };
+                    (at, list) = match text(r) { Ok(l) => l, Err(end) => return Ok(end) };
+                }
+                pieces::List::Best(_) => return Err("The source answered with something else than a stream.".into()),
+            }
+        };
+        if item.file.is_empty() {
+            if let Err(end) = self.file_it(item, ext) { return Ok(end); }
+        }
+        let of = all.len() as u32;
+        // The same list, and as much of it here as there was: on from there. Otherwise from the start.
+        let here = std::fs::metadata(filing::part_of(&self.place(item))).map(|m| m.len()).unwrap_or(0);
+        let (mut done, mut got) = item.pieces.filter(|(_, n)| *n == of && item.got <= here).map_or((0, 0), |(d, _)| (d, item.got));
+        let mut out = self.open_part(item, got)?;
+        let mut meter = Meter::new(got, self.root_of(item));
+        let mut buf = vec![0u8; 128 << 10];
+        let mut kept = Instant::now();
+        self.set(&item.id, |i| (i.pieces, i.got) = (Some((done, of)), got));
+        self.save(&self.items.lock().unwrap());
+        for url in &all[done as usize..] {
+            let mut reader = match ask(url).call() { Ok(r) => r.into_reader(), Err(e) => { self.set(&item.id, |i| i.got = got); return not_given(e, permit.is_some()) } };
+            let mut now = got;
+            loop {
+                let ended = if permit.is_some_and(|p| (p.stopped)()) { Some(End::Paused) } else { self.tick(&item.id, &mut meter, now) };
+                let n = match ended {
+                    Some(end) => Err(end),
+                    None => reader.read(&mut buf).map_err(|e| broke(&e, permit.is_some())),
+                };
+                match n {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = out.write_all(&buf[..n]) { return self.not_written(item, got, &e); }
+                        now += n as u64;
+                    }
+                    // Only whole pieces count.
+                    Err(end) => { self.set(&item.id, |i| i.got = got); return Ok(end); }
+                }
+            }
+            (got, done) = (now, done + 1);
+            // How large it will be, going by those that are here.
+            self.set(&item.id, |i| (i.pieces, i.got, i.size) = (Some((done, of)), got, got / u64::from(done) * u64::from(of)));
+            if kept.elapsed() > Duration::from_secs(10) {
+                // What the list says is here has to be on the disk first.
+                let _ = out.sync_data();
+                self.save(&self.items.lock().unwrap());
+                kept = Instant::now();
+            }
+        }
+        if let Err(e) = out.sync_all() { return self.not_written(item, got, &e); }
+        drop(out);
+        if got == 0 { return Err("The source sent an empty file.".into()); }
+        if !self.set(&item.id, |_| {}) { return Ok(End::Left); }
+        self.finish(item, got)?;
+        Ok(End::Done)
+    }
+}
+
+/// How fast one goes.
+struct Meter { shown: Instant, last: u64, speed: f64, room: u64, root: PathBuf }
+
+impl Meter {
+    fn new(got: u64, root: PathBuf) -> Meter { Meter { shown: Instant::now(), last: got, speed: 0.0, room: got, root } }
+}
+
+/// What went wrong on the disk, in words.
+fn said(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "jaskTV may not write in that folder.",
+        std::io::ErrorKind::NotFound => "the folder isn’t there.",
+        _ => "the disk refused it.",
+    }
+}
+
+/// The source didn't give it. Never the address: it can hold a login, and this is shown and logged.
+fn not_given(e: ureq::Error, playlists: bool) -> Result<End, String> {
+    match e {
+        ureq::Error::Status(code, _) => {
+            let e = match code {
+                404 | 410 => format!("The source doesn’t have it any more (HTTP {code})."),
+                _ => format!("The source refused the download (HTTP {code})."),
+            };
+            if playlists && passing(code) { Ok(End::Refused(e)) } else { Err(e) }
+        }
+        // A provider that hangs up is a busy one, too: that is waited for as a refusal is.
+        e => {
+            let words = format!("Couldn't reach the source: {}", e.kind());
+            let away = matches!(e.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed);
+            Ok(if playlists && !away { End::Refused(words) } else { End::Unreached(words) })
+        }
+    }
+}
+
+/// The connection broke on the way.
+fn broke(e: &std::io::Error, playlists: bool) -> End {
+    let e = if e.kind() == std::io::ErrorKind::UnexpectedEof { "The source closed the connection before the download finished.".to_string() } else { format!("The download stopped: {}", e.kind()) };
+    if playlists { End::Refused(e) } else { End::Unreached(e) }
 }
 
 /// Whether a part answered with `range` ("bytes 100-199/200") goes on from `have` in a file of `size` (0: not known).

@@ -62,6 +62,11 @@ pub fn set_device_state(tv: bool, power: Option<bool>, metered: Option<bool>) {
     }
 }
 
+/// Whether this device is on mobile data, as far as the app has said.
+pub(crate) fn metered() -> bool {
+    DEVICE.lock().unwrap().is_some_and(|d| d.metered == Some(true))
+}
+
 /// A desktop on power first, then a TV, then a phone that charges on Wi-Fi. A phone that doesn't know offers nothing.
 fn rank(desktop: bool, device: Option<Device>, mains: Option<bool>) -> u8 {
     match (desktop, device) {
@@ -228,6 +233,8 @@ enum Asked {
     Slots(String, i64),
     /// Home or the library.
     Page(String),
+    /// What is downloaded there.
+    Downloads,
 }
 
 fn asked(path: &str) -> Option<Asked> {
@@ -238,6 +245,7 @@ fn asked(path: &str) -> Option<Asked> {
         // A playlist's own files only: never what is in this device's folders, or a torrent.
         return ["movie|", "ep|", "past|"].iter().any(|k| key.starts_with(k)).then_some(Asked::Details(key));
     }
+    if path == "/api/downloads" { return (query == "own=1").then_some(Asked::Downloads); }
     if path == "/api/first" && name == "page" {
         return ["home/movies", "home/shows", "library"].contains(&value).then(|| Asked::Page(value.into()));
     }
@@ -260,6 +268,7 @@ fn answer(core: &Core, path: &str) -> Option<Got> {
         }
         // Whoever is asked: it's at hand, and no work.
         Asked::Page(page) => Got { body: core.api.page_here(core, &page)?.to_string().into_bytes(), ..Got::default() },
+        Asked::Downloads => Got { body: crate::api::downloads::here(core).to_string().into_bytes(), ..Got::default() },
         _ => return None,
     };
     let text = std::str::from_utf8(&got.body).ok()?;
@@ -317,8 +326,9 @@ mod tests {
         assert_eq!(asked("/api/probe?k=movie%7Cp%7C21"), Some(Asked::Details("movie|p|21".into())));
         assert_eq!(asked("/api/first?page=home/shows"), Some(Asked::Page("home/shows".into())));
         assert_eq!(asked("/xtream/0aF9/get_live_streams?since=5"), Some(Asked::Slots("0aF9".into(), 5)));
+        assert_eq!(asked("/api/downloads?own=1"), Some(Asked::Downloads));
         for path in [
-            "/api/first?page=playlists", "/api/first?page=settings/keys", "/api/first?page=library/../logins", "/api/first?k=library", "/api/library?page=library",
+            "/api/downloads", "/api/downloads?own=2", "/api/downloads/set?own=1", "/api/downloads?at=server", "/api/first?page=playlists", "/api/first?page=settings/keys", "/api/first?page=library/../logins", "/api/first?k=library", "/api/library?page=library",
             "/api/probe", "/api/probe?k=own:1", "/api/probe?k=tor%3Aabc", "/api/probe?k=movie|p|1&play=1", "/api/probe/?k=movie|p|1", "//api/probe?k=movie|p|1",
             "/api/probe?key=movie|p|1", "/api/playlists?k=movie|p|1", "/api/logins?k=1", "/api/direct?k=movie|p|1", "/api/../api/probe?k=movie|p|1",
             "/xtream/0a/get_live_streams", "/xtream/0a/get_live_streams?since=0", "/xtream/0a/get_live_streams?since=-1", "/xtream/0a/get_live_streams?since=x",

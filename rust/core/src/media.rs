@@ -167,6 +167,8 @@ fn file_name(f: &MediaFile) -> &str { f.path.rsplit(['\\', '/']).next().unwrap_o
 type Was = HashMap<String, (bool, Option<i64>)>;
 
 pub struct Media {
+    /// The finished downloads (library.rs): part of the library though their folder wasn't added.
+    kept: Mutex<Vec<crate::library::Kept>>,
     /// The folders that couldn't be read the last time they were looked through.
     away: Mutex<Vec<String>>,
     path: PathBuf,
@@ -369,7 +371,34 @@ impl Media {
             dir: dir.to_path_buf(),
             detecting: AtomicBool::new(false),
             away: Mutex::default(),
+            kept: Mutex::default(),
         }
+    }
+
+    /// Takes the finished downloads as they are now. Those that were deleted leave at once; new ones are there without
+    /// waiting for a scan, which adds their pictures.
+    pub fn keep(&self, now: Vec<crate::library::Kept>) {
+        let was: std::collections::HashSet<String> = std::mem::replace(&mut *self.kept.lock().unwrap(), now.clone()).into_iter().map(|k| k.path.to_string_lossy().into_owned()).collect();
+        let mut s = self.state();
+        let State { folders, files, .. } = &mut *s;
+        let is: std::collections::HashSet<String> = now.iter().map(|k| k.path.to_string_lossy().into_owned()).collect();
+        let before = files.len();
+        // Those of a run before this one aren't in `was`: the next scan drops them.
+        files.retain(|f| !was.contains(&f.path) || is.contains(&f.path) || watched(folders, &f.path));
+        let mut changed = files.len() != before;
+        let held: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+        for k in now.iter().filter(|k| !held.contains(&*k.path.to_string_lossy())) {
+            files.push(of_kept(k));
+            changed = true;
+        }
+        if !changed { return; }
+        self.save(&s);
+        drop(s);
+        self.bump();
+    }
+
+    fn is_kept(&self, path: &str) -> bool {
+        self.kept.lock().unwrap().iter().any(|k| k.path.to_string_lossy() == path)
     }
 
     /// What it holds. The others who ask while the file is being read wait for it.
@@ -432,7 +461,7 @@ impl Media {
         s.folders.retain(|f| f.path != folder);
         // By folder, not by letters: "D:\Films" isn't "D:\Films 4K".
         let s_ = &mut *s;
-        s_.files.retain(|f| !Path::new(&f.path).starts_with(folder) || watched(&s_.folders, &f.path));
+        s_.files.retain(|f| !Path::new(&f.path).starts_with(folder) || watched(&s_.folders, &f.path) || self.is_kept(&f.path));
         self.save(&s);
         self.bump();
     }
@@ -680,6 +709,24 @@ impl Media {
                 }
             }
         }
+        // The downloads. What they are of is known, so their names aren't read.
+        let kept = self.kept.lock().unwrap().clone();
+        let of: HashMap<String, usize> = files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        for k in &kept {
+            let key = k.path.to_string_lossy().to_string();
+            let known = known.get(&key);
+            let Ok(size) = std::fs::metadata(&k.path).map(|m| m.len()) else {
+                // On a drive that isn't there now it stays as it was.
+                if let (Some(f), false, false) = (known, k.root.is_dir(), of.contains_key(&key)) { files.push(f.clone()); }
+                continue;
+            };
+            let f = match known {
+                Some(f) if f.manual || (f.tmdb.is_some() && f.tmdb == k.item.tmdb) => MediaFile { size, ..f.clone() },
+                Some(f) => { let mut new = of_kept(k); if f.size == size { new.take_skips(f); } if new.tmdb.is_none() { new = MediaFile { size, ..f.clone() }; } new }
+                None => of_kept(k),
+            };
+            match of.get(&key) { Some(i) => files[*i] = f, None => files.push(f) }
+        }
         let folders: Vec<String> = folders.into_iter().map(|f| f.path).filter(|f| away.iter().any(|a| a == Path::new(f))).collect();
         *self.away.lock().unwrap() = folders;
         let mut was: Was = known.values().map(|f| (f.path.clone(), (f.manual, f.tmdb))).collect();
@@ -743,7 +790,7 @@ impl Media {
             }
         }
         drop(held);
-        files.retain(|f| watched(&s.folders, &f.path));
+        files.retain(|f| watched(&s.folders, &f.path) || self.is_kept(&f.path));
         s.files = files;
         s.scanned = now_ms();
         self.save(&s);
@@ -1134,6 +1181,13 @@ fn details(
                 .map(Into::into);
             f.nsfw = t["adult"].as_bool().unwrap_or(false);
             f.meta_version = 1;
+            // A download is known by its number alone: the rest of what a search would have given.
+            if f.backdrop.is_none() && f.overview.is_none() {
+                let mut said = f.clone();
+                apply(&mut said, t);
+                (f.title, f.year, f.backdrop, f.overview) = (said.title.or(f.title.take()), said.year.or(f.year), said.backdrop, said.overview);
+                f.poster = said.poster.or(f.poster.take());
+            }
         }
         if let (Some(sv), Some(ep)) = (season, f.episode) {
             if let Some(e) = sv["episodes"].as_array().and_then(|a| {
@@ -1320,6 +1374,16 @@ fn search_one(
 }
 
 /// Whether a file is in one of the folders.
+/// A finished download as one of the library's files.
+fn of_kept(k: &crate::library::Kept) -> MediaFile {
+    let path = k.path.to_string_lossy().into_owned();
+    let i = &k.item;
+    MediaFile {
+        id: id_for(&path), path, size: i.size, kind: if i.kind == "episode" { "episode" } else { "movie" }.into(), guess_title: i.title.clone(), guess_year: i.year,
+        season: i.season, episode: i.episode, tmdb: i.tmdb, title: i.tmdb.map(|_| i.title.clone()), year: i.year, poster: i.poster.clone(), added: i.added, ..Default::default()
+    }
+}
+
 fn watched(folders: &[Folder], file: &str) -> bool {
     folders.iter().any(|d| Path::new(file).starts_with(&d.path))
 }
