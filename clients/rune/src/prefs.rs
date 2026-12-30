@@ -115,6 +115,36 @@ pub struct Prefs {
     pub notify: Notify,
     /// Windows: the last titles are in the list a right-click on the taskbar icon opens (jump.rs).
     pub taskbar_titles: bool,
+    /// In tests, counts copies of these settings: a poll that opens no player must copy none.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) clone_watch: CloneWatch,
+}
+
+/// Counts copies of `Prefs` in tests, without changing what a copy is.
+#[cfg(test)]
+pub(crate) struct CloneWatch(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)]
+impl CloneWatch {
+    /// The shared count. Clone this handle, not the watch, so reading it isn't counted.
+    pub(crate) fn handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> { self.0.clone() }
+}
+#[cfg(test)]
+impl Default for CloneWatch {
+    fn default() -> Self { CloneWatch(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))) }
+}
+#[cfg(test)]
+impl Clone for CloneWatch {
+    fn clone(&self) -> Self {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CloneWatch(self.0.clone())
+    }
+}
+#[cfg(test)]
+impl PartialEq for CloneWatch { fn eq(&self, _: &Self) -> bool { true } }
+#[cfg(test)]
+impl std::fmt::Debug for CloneWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("CloneWatch") }
 }
 
 /// The kinds of notification, each on or off for this device. Episodes wait until they're asked for: nobody set anything
@@ -553,7 +583,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default() } }
+    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
 }
 
 #[cfg(test)]

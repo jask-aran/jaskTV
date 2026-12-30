@@ -9076,7 +9076,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     #[cfg(engine)]
-    let (waker, prefs, others) = (s.waker.clone(), s.prefs.clone(), s.live.more_to_try());
+    let others = s.live.more_to_try();
     if let Some(p) = &mut s.play {
         let previous = p.checkpoint;
         update_checkpoint(p);
@@ -9255,7 +9255,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     flush_tap(p);
                     reset_tap(p);
                     // Asked for as the first time: another device may have taken the stream, and is not cut off.
-                    p.video = Some(backend::open(p.address(), at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
+                    p.video = Some(backend::open(p.address(), at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
@@ -9275,7 +9275,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     flush_tap(p);
                     reset_tap(p);
                     // 2 s apart, about 20 s in all: providers can take that long to let go of a closed stream.
-                    p.video = Some(backend::open(url, at, waker.clone(), prefs.clone(), std::time::Duration::from_secs(2)));
+                    p.video = Some(backend::open(url, at, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(2)));
                     p.apply_volume();
                     tx.wake_after(std::time::Duration::from_millis(250));
                     return true;
@@ -9311,7 +9311,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     p.opened = false;
                     flush_tap(p);
                     reset_tap(p);
-                    p.video = Some(backend::open(p.address(), 0.0, waker.clone(), prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
+                    p.video = Some(backend::open(p.address(), 0.0, s.waker.clone(), s.prefs.clone(), std::time::Duration::from_secs(p.recovery_tries.into())));
                     p.apply_volume();
                 } else if p.is_live() {
                     p.error = Some(BROADCAST_ENDED.into());
@@ -12852,6 +12852,20 @@ mod tests {
         assert_eq!(desktop_header_title_opacity_target(95.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(96.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(10_000.0), 0.0);
+    }
+
+    #[test]
+    fn polling_with_no_player_copies_no_settings() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Settings;
+        let mut rt = rune::Runtime::new(s, ui::view, (960.0, 540.0), rune::Env::new(true, 2.0));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.clock > 0.0, "the frame polled");
+        let copies = rt.state.prefs.clone_watch.handle();
+        copies.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(copies.load(std::sync::atomic::Ordering::Relaxed), 0, "polling without a player copied the settings");
     }
 }
 
