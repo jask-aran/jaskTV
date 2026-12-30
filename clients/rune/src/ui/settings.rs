@@ -210,10 +210,6 @@ fn account(s: &State, w: f32) -> Vec<El> {
     let mut out = vec![card(std::iter::once(who).chain(premium).collect())];
     out.push(let_in(s, w));
     if let Some(d) = devices(s) { out.push(d); }
-    #[cfg(linked)]
-    if on_tv() {
-        out.push(card(vec![setting("Play on another device", Some("Or use this one as its remote"), button("open-devices", "Choose", |s, _| crate::devices::show(s, None)))]));
-    }
     out
 }
 

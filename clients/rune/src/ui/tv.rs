@@ -80,8 +80,8 @@ fn downloads_pill(s: &State) -> El {
 }
 
 /// The approved TV navigation: a compact wordmark on the left, the destination tabs (icon + label)
-/// across the centre, and Search / Downloads / Settings on the right — no sidebar, no Devices
-/// button, no inline search field (Search opens the on-screen keyboard modal). The whole bar is one
+/// across the centre, and Search / Devices when linked / Downloads / Settings on the right — no
+/// sidebar, no inline search field (Search opens the on-screen keyboard modal). The whole bar is one
 /// horizontal `directional_focus` scope: Left/Right stay in it, and Down enters the page at its
 /// first shelf card (see the `on_key` below), never at a shelf heading's "View all" pill. No
 /// autofocus anywhere here: a nav press keeps its own focus (`select` preserves it).

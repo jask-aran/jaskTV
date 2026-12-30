@@ -793,3 +793,18 @@ fn on_now_names_its_key_only_where_there_is_one() {
     let help = rt.elements().into_iter().find_map(|e| (e.key.as_deref() == Some("player-on-now")).then_some(e.help).flatten()).expect("the On now button");
     assert_eq!(help, if desktop_layout() { "On now (C)" } else { "On now" });
 }
+
+/// A TV's Settings opens another device only the way every layout does, by the Devices button in the bar; the old
+/// settings card there was from before the TV bar had one.
+#[cfg(linked)]
+#[test]
+fn a_tv_has_no_second_way_to_devices_in_settings() {
+    let mut rt = runtime(|s| {
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        s.dest = Dest::Settings;
+        s.settings_page = Some(settings::Page::Account);
+    });
+    frames(&mut rt, 20);
+    assert!(rt.presented("nav-settings").is_some() || rt.presented("settings-list").is_some(), "Settings is up");
+    assert!(rt.presented("open-devices").is_none(), "only the header's Devices opens them");
+}
