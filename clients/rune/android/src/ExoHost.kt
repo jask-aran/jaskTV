@@ -214,7 +214,7 @@ class ExoHost(
                 401, 404, 409, 410 -> C.TIME_UNSET
                 // Its one connection is still taken, often by the one a skip has just closed, which it can take it 20
                 // seconds to notice: ask again soon and often, so the picture is back as soon as it does.
-                429, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
+                429, 456, 458, 460, 503, 509 -> if (info.errorCount > MAX_BUSY_RETRIES) C.TIME_UNSET else minOf(500L * info.errorCount, 2_000L)
                 403, 405, 500, 502, 504 -> backoffFor(info.errorCount)
                 null -> backoffFor(info.errorCount) // network blips
                 else -> if (info.errorCount > MAX_LOAD_RETRIES) C.TIME_UNSET else super.getRetryDelayMsFor(info)
@@ -1060,7 +1060,7 @@ class ExoHost(
                 405 -> "The provider refused this stream (405)"
                 // 5XX-tagged on purpose: Rust poll treats any "5XX" error as provider-busy and
                 // retries with backoff instead of failing the play outright.
-                429 -> "5XX: 429"
+                429, 456, 458, 460 -> "5XX: $code"
                 in 500..599 -> "5XX: $code"
                 else -> "Playback failed (HTTP $code)"
             }

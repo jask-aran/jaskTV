@@ -1725,6 +1725,7 @@ mod tests {
 
     /// A live stream that can be gone back in has a short bar that ends at Live; a recorded channel has its programme
     /// instead, from its start, and Live to come back by.
+    #[cfg(not(engine))]
     #[test]
     fn a_live_player_goes_back_in_what_there_is() {
         for (w, h) in [(420.0, 279.0), (820.0, 500.0), (1500.0, 850.0)] {

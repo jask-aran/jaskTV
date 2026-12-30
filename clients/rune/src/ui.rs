@@ -767,12 +767,12 @@ const DIM: u32 = 0xA6A29E;
 /// The star of what's on the watchlist: the gold of the scores under it.
 const SAVED: u32 = 0xF5C518;
 const SIDEBAR_W: f32 = 218.0;
-/// On a Mac the window's own buttons stand in the top left corner of the page, level with the header, so the sidebar begins
-/// under them, and is narrower with them. In full screen they're gone, and it has the corner. Nothing of the window's is over
-/// the header there, which stands nearer the top than on Windows.
-const MAC_BUTTONS: f32 = 50.0;
-const MAC_HEADER: f32 = 60.0;
-const MAC_HEADER_TOP: f32 = 8.0;
+/// On a Mac the sidebar is as tall as the window, and the window's own buttons stand in its top, level with the header: this
+/// far in from its corner, with this much of it theirs. In full screen they're gone, and so is that room. A window's edges
+/// are rounder than a full screen's, so what's in it keeps further from them (`Chrome::edge`).
+const MAC_BUTTONS_IN: f32 = 16.0;
+const MAC_BUTTONS: f32 = 30.0;
+const MAC_EDGE: f32 = 20.0;
 const MAC_SIDEBAR_W: f32 = 196.0;
 /// The insets of the phone this stands in for, where it isn't one: the website's has an Android's bars and camera.
 fn stood_in_insets(w: f32, h: f32) -> [f32; 4] {
@@ -811,6 +811,9 @@ struct Chrome {
     /// Heights of the system's status and navigation bars the page draws under (0 where it doesn't). `header`,
     /// `page_top` and `foot` already include them; only something pinned to a screen edge adds them itself.
     bars: [f32; 2],
+    /// How far the sidebar and the header keep from the window's edges, and whether a Mac's buttons stand in the sidebar.
+    edge: f32,
+    buttons: bool,
 }
 /// TV safe inset and top navigation height (10-foot layout). 28pt (was 36): at the designed
 /// 960dp width the top bar's intrinsic width (wordmark + tabs + buttons, see ui/tv.rs) needs
@@ -860,7 +863,7 @@ struct ChromeState {
 
 thread_local! {
     static CHROME_STATE: ChromeState = ChromeState {
-        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] }) },
+        chrome: const { std::cell::Cell::new(Chrome { start: GAP + SIDEBAR_W, header: DESKTOP_HEADER, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2], edge: GAP, buttons: false }) },
         initialized: const { std::cell::Cell::new(false) },
         waves: ShaderSpec::new(WAVES_WGSL),
     };
@@ -879,6 +882,11 @@ pub(crate) fn right_pad() -> f32 { if on_tv() { tv_metrics::PAGE_RIGHT * unit() 
 /// Right page padding for a container whose off-TV inset is `nominal` (16pt, or 44pt on
 /// desktop title pages): on TV every page's right inset is the safe one above.
 fn page_right(nominal: f32) -> f32 { if on_tv() { right_pad() } else { nominal } }
+/// Whether the window itself is in full screen, however it got there.
+static WINDOW_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+pub(crate) fn window_full() -> bool { WINDOW_FULL.load(std::sync::atomic::Ordering::Relaxed) }
+fn edge() -> f32 { CHROME_STATE.with(|s| s.chrome.get().edge) }
 fn header() -> f32 { CHROME_STATE.with(|s| { let c = &s.chrome;  c.get().header }) }
 /// Desktop layout-test override: JASKTV_PHONE=1 makes a desktop/windowed build use the Android phone chrome
 /// (top header row, bottom tab pill, no sidebar) so phone layout can be checked by resizing the window,
@@ -1491,12 +1499,19 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         let tv_page_top = if s.open.is_empty() { TV_BAR_H * unit } else { TV_BAR_H };
         if forced_phone() {
             let [t, _, b, _] = stood_in_insets(w, h);
-            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER + t, page_top: PHONE_HEADER + t, foot: PHONE_FOOT + b, compact: true, tv: false, unit: 1.0, bars: [t, b] });
+            set_chrome(Chrome { start: 0.0, header: PHONE_HEADER + t, page_top: PHONE_HEADER + t, foot: PHONE_FOOT + b, compact: true, tv: false, unit: 1.0, bars: [t, b], edge: GAP, buttons: false });
         } else if forced_tv() {
-            set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: tv_page_top, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2] });
+            set_chrome(Chrome { start: TV_INSET * unit, header: TV_BAR_H * unit, page_top: tv_page_top, foot: 0.0, compact: false, tv: true, unit, bars: [0.0; 2], edge: GAP, buttons: false });
         } else {
             let sw = if w < 700.0 { 144.0 } else if w < 900.0 { 168.0 } else if w < 1150.0 || mac() { MAC_SIDEBAR_W } else { SIDEBAR_W };
-            set_chrome(Chrome { start: GAP + sw, header: if mac() { MAC_HEADER } else { DESKTOP_HEADER }, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2] });
+            let full = s.fullscreen || cx.is_full_screen();
+            WINDOW_FULL.store(cx.is_full_screen(), std::sync::atomic::Ordering::Relaxed);
+            let edge = if mac() && !full && !cx.is_maximized() { MAC_EDGE } else { GAP };
+            #[cfg(target_os = "macos")]
+            cx.set_titlebar(rune::Titlebar::new(40.0).traffic_lights(edge + MAC_BUTTONS_IN, edge + MAC_BUTTONS_IN));
+            // The header's row is as far from the top as the sidebar, and what's under it a little further from it.
+            let header = if mac() { edge + SEARCH_H + 10.0 } else { DESKTOP_HEADER };
+            set_chrome(Chrome { start: edge + sw, header, page_top: 0.0, foot: 0.0, compact: false, tv: false, unit: 1.0, bars: [0.0; 2], edge, buttons: mac() && !full });
         }
     }
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -1522,7 +1537,7 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
             let tv = !cx.touch_controls();
             let compact_tv = !tv && (w - sl - sr) < 600.0;
             set_chrome(if compact_tv {
-                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv, unit: 1.0, bars: [0.0; 2] }
+                Chrome { start: 0.0, header: PHONE_HEADER, page_top: PHONE_HEADER, foot: PHONE_FOOT, compact: true, tv, unit: 1.0, bars: [0.0; 2], edge: GAP, buttons: false }
             } else {
                 Chrome {
                     start: if tv { TV_INSET } else { 16.0 },
@@ -1533,6 +1548,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                     tv,
                     unit: 1.0,
                 bars: [0.0; 2],
+                edge: GAP,
+                buttons: false,
             }
             });
         }
@@ -1581,6 +1598,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                 tv,
                 unit: 1.0,
                 bars: [0.0; 2],
+                edge: GAP,
+                buttons: false,
             }
         } else {
             Chrome {
@@ -1592,6 +1611,8 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
                 tv,
                 unit,
                 bars: [0.0; 2],
+                edge: GAP,
+                buttons: false,
             }
         };
         // Edge to edge, as the Compose app: a phone's pages draw under the status and navigation bars and its own bars
@@ -2424,7 +2445,7 @@ fn desktop_header(s: &State, w: f32) -> El {
         if titled { t.live_offset(s.live_tabs_offset.smooth(rune::Spring::new(0.28, 0.0))) } else { t }
     });
     let spare = tabs.is_some().then(|| el().grow(1.0));
-    let bar = row().key("desktop-header").pin(Some(page_start() + content_inset()), Some(if mac() { MAC_HEADER_TOP } else { 38.0 }), Some(16.0), None).h(SEARCH_H)
+    let bar = row().key("desktop-header").pin(Some(page_start() + content_inset()), Some(if mac() { edge() } else { 38.0 }), Some(if mac() { edge().max(16.0) } else { 16.0 }), None).h(SEARCH_H)
         .items_center().gap(16.0).window_drag().directional_focus()
         .children(titled.then(|| title.h(SEARCH_H).live_opacity(&s.desktop_header_title_opacity)))
         .children(tabs).children(spare)
@@ -2440,8 +2461,9 @@ fn sidebar(s: &State, h: f32) -> El {
     // The brand block at the surface's top, centred on the header row's height (38 + SEARCH_H / 2
     // once the top padding is in); its height comes off the available space before anything else.
     let brand_h = if mac() { 52.0 } else { 64.0 };
-    let top = if mac() && !s.fullscreen { MAC_BUTTONS } else { GAP };
-    let available = (h - top - GAP - brand_h - SPACE).max(0.0);
+    let gap = edge();
+    let buttons = if CHROME_STATE.with(|s| s.chrome.get().buttons) { MAC_BUTTONS } else { 0.0 };
+    let available = (h - 2.0 * gap - buttons - brand_h - SPACE).max(0.0);
     // Fit algebra (available already excludes the brand block): the five nav rows and the
     // footer Settings row (same `nav` height) are core and must always fit; the Keep watching
     // heading/rows take only what is left, and the vertical padding shrinks with the slack
@@ -2451,13 +2473,14 @@ fn sidebar(s: &State, h: f32) -> El {
     let fixed = 7.0 * nav + core;
     let pad = ((available - fixed) / 4.0).clamp(0.0, 14.0);
     let room = available - fixed - 2.0 * pad;
-    let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(GAP), Some(top), None, Some(GAP)).w(page_start() - GAP).radius(20.0), 24.0)
+    let mut bar = crate::components::glass_sidebar(col().key("sidebar").pin(Some(gap), Some(gap), None, Some(gap)).w(page_start() - gap).radius(20.0), 24.0)
         .px(10.0).py(pad).directional_focus();
-    let logo_width = (page_start() - GAP - 32.0).clamp(96.0, if mac() { icons::WORDMARK_W[0] } else { 144.0 });
+    let logo_width = (page_start() - gap - 32.0).clamp(96.0, if mac() { icons::WORDMARK_W[0] } else { 144.0 });
     let logo_height = logo_width * 23.3 / 136.3;
     let logo = el().w(logo_width).h(logo_height).clip_corners([0.0; 4])
         .child(icon(&icons::WORDMARK, logo_width).color(c(0xF4F4F4))
             .pin(Some(0.0), Some((logo_height - logo_width) / 2.0), None, None));
+    if buttons > 0.0 { bar = bar.child(el().key("sidebar-buttons").w_full().h(buttons).window_drag()); }
     bar = bar.child(row().key("sidebar-brand").w_full().h(brand_h).center().child(logo)).child(el().h(SPACE));
     for (i, d) in Dest::ALL.iter().copied().enumerate() {
         let selected = d == s.dest && s.search_closed() && s.open.is_empty();
@@ -2481,7 +2504,7 @@ fn sidebar(s: &State, h: f32) -> El {
     // Keep playback within reach on every destination, including Home.
     if !s.watching.is_empty() && room >= HEADING {
         // Pictures where at least one fits, as wide as the sidebar; a small window has rows.
-        let across = page_start() - GAP - 20.0;
+        let across = page_start() - gap - 20.0;
         let picture_h = across * 9.0 / 16.0;
         let pictures = across >= 140.0 && room - HEADING >= picture_h;
         let (each, between) = if pictures { (picture_h, 10.0) } else { (WATCH_H, SPACE) };

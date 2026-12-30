@@ -278,10 +278,12 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let mut film = backend::film(url, &resolved, place, memory, Duration::ZERO).map(Arc::new);
     if let Some(f) = &film {
         // Wait for the size, as video.rs's hooks do; a server that can't give parts of a file is read from end to end.
-        let begun = Instant::now();
+        let mut begun = Instant::now();
         let mut fall_back = false;
         loop {
             if quit.load(Ordering::Acquire) { return Err("closed".into()); }
+            // A provider that says it is busy has answered: that is waited out (remote.rs), and shown meanwhile.
+            if key.is_some_and(|k| crate::film::busy(k).is_some()) { begun = Instant::now(); }
             match f.head() {
                 Ok(Got::Bytes(_)) => break,
                 Ok(_) => if begun.elapsed() > Duration::from_secs(90) { return Err(f.said().unwrap_or_else(|| "the provider didn't answer".into())); },
@@ -298,6 +300,8 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "jaskTV"),
         ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::QUEUES.to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
+    #[cfg(test)]
+    h.option("ao", "null");
     if start > 0.5 { h.option("start", &format!("{start:.3}")); }
     h.option("volume", &format!("{:.0}", prefs.volume.clamp(0.0, 2.0) * 100.0));
     let code = unsafe { mpv_initialize(h.0) };
@@ -550,5 +554,66 @@ impl Backend for Mac {
     fn facts(&self, _fps: f64) -> Vec<(&'static str, String)> {
         let (w, h) = self.shared.snap.lock().unwrap().size;
         vec![("Engine", "libmpv".to_string()), ("Size", format!("{w}x{h}"))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A provider with the film at JASKTV_TEST_FILM that says 460 to its first two requests. How many it had.
+    fn provider() -> (u16, Arc<AtomicU64>) {
+        let film = Arc::new(std::fs::read(std::env::var("JASKTV_TEST_FILM").expect("a film")).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, asked) = (listener.local_addr().unwrap().port(), Arc::new(AtomicU64::new(0)));
+        let count = asked.clone();
+        std::thread::spawn(move || for tcp in listener.incoming() {
+            let (mut tcp, film, count) = (tcp.unwrap(), film.clone(), count.clone());
+            std::thread::spawn(move || loop {
+                let (mut ask, mut one) = (Vec::new(), [0u8; 1]);
+                while !ask.ends_with(b"\r\n\r\n") { if tcp.read(&mut one).unwrap_or(0) == 0 { return; } ask.push(one[0]); }
+                let ask = String::from_utf8_lossy(&ask).to_ascii_lowercase();
+                // Core's part: it says to play from the address itself.
+                if ask.contains("resolve=1") { let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); continue; }
+                if count.fetch_add(1, Ordering::SeqCst) < 2 { let _ = tcp.write_all(b"HTTP/1.1 460 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return; }
+                let range = ask.split("bytes=").nth(1).unwrap().split("\r\n").next().unwrap().to_string();
+                let (from, to) = range.split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let to = to.parse::<usize>().map_or(film.len(), |t| (t + 1).min(film.len()));
+                let head = format!("HTTP/1.1 206 P\r\nContent-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\n\r\n", to - 1, film.len(), to - from);
+                if tcp.write_all(head.as_bytes()).and_then(|()| tcp.write_all(&film[from..to])).is_err() { return; }
+            });
+        });
+        (port, asked)
+    }
+
+    #[test]
+    fn a_refused_film_plays_pauses_and_jumps() {
+        let (port, asked) = provider();
+        let v = Mac::open_after(format!("http://127.0.0.1:{port}/api/direct?k=movie%7C1"), 5.0, None, Default::default(), Duration::ZERO);
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed() < Duration::from_secs(20) && v.failed().is_none(), "{what}: at {:.2}, {:?}, asked {}", v.time(), v.failed(), asked.load(Ordering::SeqCst));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!("MAC {what}: {} ms, at {:.2} of {:.2}, {:?}", t.elapsed().as_millis(), v.time(), v.duration(), v.reading().map(|r| (r.shown, r.dropped)));
+        };
+        let shown = || v.reading().map_or(0, |r| r.shown);
+        until("begins where it was left", &|| !v.loading() && v.playing() && v.time() >= 5.0);
+        until("goes on", &|| v.time() > 6.5 && shown() > 20);
+        assert!(v.time() < 9.0 && v.duration() > 10.0 && v.picture_aspect().is_some());
+        v.set_playing(false);
+        until("pauses", &|| !v.playing());
+        std::thread::sleep(Duration::from_millis(400));
+        let at = v.time();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!((v.time() - at).abs() < 0.05, "stands still");
+        v.set_playing(true);
+        let before = shown();
+        v.seek(1.0);
+        until("jumps back", &|| v.time() > 1.5 && v.time() < 4.0 && shown() > before + 5);
+        assert!(!v.tracks().is_empty(), "its sound is listed");
     }
 }

@@ -298,7 +298,7 @@ fn snap_fps(f: f64) -> Option<f32> {
 fn too_slow(live: bool, open: f64, quiet: f64) -> bool { open > 20.0 || live && (open > 15.0 || open > 8.0 && quiet > 4.0) }
 
 /// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
-fn taken(status: i32) -> bool { matches!(status, 429 | 503 | 509) }
+fn taken(status: i32) -> bool { u16::try_from(status).is_ok_and(crate::remote::taken) }
 
 /// The styles of the ASS tracks met lately, by their numbers in Subtitles.kt.
 static SCRIPTS: Mutex<Vec<(i32, Arc<subs::Script>)>> = Mutex::new(Vec::new());
@@ -958,7 +958,7 @@ mod tests {
         assert!(!too_slow(true, 7.0, 7.0) && too_slow(true, 8.5, 5.0), "nothing comes");
         assert!(!too_slow(true, 14.0, 0.5) && too_slow(true, 15.5, 0.5), "much comes, and no picture of it");
         assert!(!too_slow(false, 19.0, 19.0) && too_slow(false, 21.0, 0.0), "a film has the time it had");
-        assert!(taken(509) && taken(429) && !taken(403) && !taken(404) && !taken(0));
+        assert!(taken(509) && taken(429) && taken(460) && !taken(403) && !taken(404) && !taken(0));
     }
 
     #[test]

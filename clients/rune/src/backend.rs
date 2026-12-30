@@ -21,7 +21,7 @@ use crate::subs::{How, Subtitles};
 pub use crate::video::wall_time;
 #[cfg(target_os = "android")]
 pub use crate::android::wall_time;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "mpv"))]
 pub use crate::mac::wall_time;
 
 /// Read-ahead and frame counts, sampled once a second for the stats panel.
@@ -246,7 +246,7 @@ pub trait Backend {
 pub fn open(url: String, start: f64, waker: Option<Waker>, prefs: crate::prefs::Prefs, delay: Duration) -> Box<dyn Backend> {
     #[cfg(windows)]
     return Box::new(crate::video::Video::open_after(url, start, waker, prefs, delay));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "mpv"))]
     return Box::new(crate::mac::Mac::open_after(url, start, waker, prefs, delay));
     #[cfg(target_os = "android")]
     {

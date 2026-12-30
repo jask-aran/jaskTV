@@ -25,6 +25,8 @@ heapprof = []
 # The website's preview (site/, `tools/rune.sh demo`): the browser build takes its layout and first page from its address,
 # and the page around it can send it to another page. What it shows comes from that page, not from a server.
 demo = []
+# The Mac's player (mac.rs) on Linux, to test it there: tools/dev/macplayer.sh.
+mpv = []
 
 [dependencies]
 serde = { workspace = true, features = ["derive", "rc"] }

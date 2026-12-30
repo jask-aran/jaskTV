@@ -184,6 +184,14 @@ pub struct Remote {
     asked_to: u64,
 }
 
+/// A provider's word that its one connection is taken: waiting helps, and another of its streams doesn't.
+pub fn taken(status: u16) -> bool { matches!(status, 429 | 503 | 509) || own_code(status) }
+
+/// Codes no standard has, which IPTV providers answer with. What each means is a guess: 460 came once, to a computer away
+/// from home. So they are waited for only as long as a closed stream is usually counted, and then shown.
+fn own_code(status: u16) -> bool { matches!(status, 456 | 458 | 460) }
+const OWN_CODE_FOR: Duration = Duration::from_secs(360);
+
 impl Remote {
     pub fn new(url: &str, agent: &str) -> Option<Remote> {
         Some(Remote { agent: agent.replace(['\r', '\n'], ""), url: Url::parse(url)?, found: None, hops: 0, conn: None, phase: Phase::Idle, size: None,
@@ -371,12 +379,12 @@ impl Remote {
                 if keeps && length == Some(0) && conn.taken == conn.early.len() { self.phase = Phase::Idle; } else { self.drop_connection(); }
                 self.found = Some(to);
             }
-            429 | 503 | 509 => {
+            _ if taken(status) => {
                 self.note(&format!("busy, {status}"));
                 self.drop_connection();
                 self.waited = true;
                 let since = *self.busy_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > self.patience { self.busy_since = None; return Err(Fail::Status(status)); }
+                if since.elapsed() > if own_code(status) { self.patience.min(OWN_CODE_FOR) } else { self.patience } { self.busy_since = None; return Err(Fail::Status(status)); }
                 // It lets go within seconds or, of a film, after minutes: no need to ask as often then.
                 let wait = (300 + since.elapsed().as_millis() as u64 / 4).min(if since.elapsed() > BUSY_FOR { 2000 } else { 1500 });
                 self.not_before = Some(Instant::now() + Duration::from_millis(wait));
@@ -532,7 +540,7 @@ pub(crate) mod tests {
                 let reply = if ask.starts_with("GET /core") { format!("HTTP/1.1 302 F\r\nLocation: http://127.0.0.1:{port}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
                     else if ask.starts_with("GET /taken") { "HTTP/1.1 409 C\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into() }
                     else if ask.starts_with("GET /new") { "HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\n\r\n0123456789".into() }
-                    else { old += 1; format!("HTTP/1.1 {} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if old == 1 { 509 } else { 403 }) };
+                    else { old += 1; format!("HTTP/1.1 {} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", if old == 1 { 460 } else { 403 }) };
                 tcp.write_all(reply.as_bytes()).unwrap();
             }
         });

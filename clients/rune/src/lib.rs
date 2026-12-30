@@ -32,7 +32,7 @@ mod live_store;
 mod backend;
 #[cfg(target_os = "android")]
 mod exo;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "mpv"))]
 mod mac;
 #[cfg(target_os = "android")]
 pub mod android;
@@ -1468,6 +1468,9 @@ pub struct State {
     film_full: bool,
     /// Whether a film was on when that was last looked at.
     film_on: bool,
+    /// Whether a Mac's window was in full screen when that was last looked at.
+    #[cfg(target_os = "macos")]
+    window_full: bool,
     /// The sleep timer: when (on `clock`) playback pauses, and how many minutes it was set for.
     pub sleep: Option<(f64, u32)>,
     /// Library filters: 0 all, 1 films, 2 shows; a genre; 0 recently added, 1 A–Z, 2 newest, 3 top rated (the same
@@ -7487,6 +7490,12 @@ haptics::answered(&r);
 
     /// A Mac's film opens in full screen, as they do there.
     fn mac_film(&mut self, tx: &mut Tx) -> bool {
+        // By the window's green button too, which only the window knows of.
+        #[cfg(target_os = "macos")]
+        {
+            let is = ui::window_full();
+            if is != self.window_full { (self.window_full, self.fullscreen) = (is, is); if !is { self.film_full = false; } }
+        }
         let on = self.play.is_some();
         if on == self.film_on { return false; }
         self.film_on = on;
@@ -10467,6 +10476,8 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         small: false,
         film_full: false,
         film_on: false,
+        #[cfg(target_os = "macos")]
+        window_full: false,
         sleep: None,
         lib_type: 0,
         sorts: [0; 7], genres: std::array::from_fn(|_| Vec::new()), anime: [anime_default; 7], nsfw: [nsfw_default; 7], unwatched: false, marking: false, page_scroll: [0.0; 8], prev_open_len: 0,

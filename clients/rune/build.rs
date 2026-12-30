@@ -20,14 +20,14 @@ fn main() {
     // Android: Media3 ExoPlayer, exo.rs + ExoHost.kt). Elsewhere the player plays the server's stream with rune::Player.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     println!("cargo::rustc-check-cfg=cfg(engine)");
-    if os == "windows" || os == "android" || os == "macos" { println!("cargo:rustc-cfg=engine"); }
+    if os == "windows" || os == "android" || os == "macos" || std::env::var_os("CARGO_FEATURE_MPV").is_some() { println!("cargo:rustc-cfg=engine"); }
     // `linked`: it works with the account's other devices (devices.rs), as every app with a core of its own does. The
     // website's screens do too, with each other (demo.rs).
     println!("cargo::rustc-check-cfg=cfg(linked)");
     // Linux compiles it for the tests, where there are none unless a test says so (devices::linked).
     if os == "windows" || os == "android" || os == "linux" || os == "macos" || std::env::var_os("CARGO_FEATURE_DEMO").is_some() { println!("cargo:rustc-cfg=linked"); }
     println!("cargo:rerun-if-env-changed=MPV_DIR");
-    if os == "macos" {
+    if os == "macos" || std::env::var_os("CARGO_FEATURE_MPV").is_some() {
         // libmpv (Homebrew's `mpv`), which mac.rs declares by hand: MPV_DIR/lib, default /opt/homebrew.
         let dir = std::env::var("MPV_DIR").unwrap_or_else(|_| "/opt/homebrew".into());
         println!("cargo:rustc-link-search=native={dir}/lib");
