@@ -204,6 +204,23 @@ fn add_on_subtitles_are_asked_for_only_when_the_menu_opens_and_hidden_when_none_
 }
 
 #[test]
+fn drawing_the_add_on_offers_does_not_copy_the_whole_list_every_frame() {
+    super::wire::take();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    req.answer(&mut rt.state, Ok(serde_json::json!({ "offers": [
+        { "id": "o1", "language": "en", "name": "Pilot.en.srt", "addon": "Subs" },
+        { "id": "o2", "language": "fr", "name": "Pilot.fr.srt", "addon": "Subs" },
+    ], "silent": [] })));
+    frames(&mut rt, 2);
+    assert!(says(&rt, "Pilot.en.srt") && says(&rt, "Pilot.fr.srt"));
+    super::OFFER_CLONES.with(|c| c.set(0));
+    for _ in 0..5 { let _ = super::rows(&rt.state, rt.state.play.as_ref().unwrap()); }
+    assert_eq!(super::OFFER_CLONES.with(|c| c.get()), 0, "drawing the menu copied the offer rows on every frame");
+}
+
+#[test]
 fn a_failed_add_on_fetch_keeps_the_track_that_was_on_and_a_good_one_replaces_it() {
     super::wire::take();
     let mut s = addon_state();

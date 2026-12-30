@@ -16,8 +16,20 @@ fn available(s: &State) -> Option<&Status> { s.found_service.status.as_ref().fil
 
 /// One subtitle an add-on offers, as core's `/api/subtitles/addons` describes it. The URL stays in core: `id` is a
 /// token that lives two minutes there.
-#[derive(Clone, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct OfferRow { id: String, language: String, name: String, addon: String }
+
+#[cfg(test)]
+thread_local! { static OFFER_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+impl Clone for OfferRow {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        OFFER_CLONES.with(|c| c.set(c.get() + 1));
+        OfferRow { id: self.id.clone(), language: self.language.clone(), name: self.name.clone(), addon: self.addon.clone() }
+    }
+}
 
 /// What add-ons offered for the copy playing, and how asking and fetching it went. Kept per copy: a new copy
 /// asks afresh, and nothing is asked before the Subtitles menu is opened.
@@ -342,25 +354,26 @@ fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
 }
 
 fn addon_rows(s: &State, p: &Play) -> Option<Vec<El>> {
-    let of = p.found.of.clone();
-    ask_addon_offers(&s.handle, &of);
-    let (offers, fetching, trouble) = ADDON_OFFERS.with(|a| { let a = a.borrow(); (a.offers.clone(), a.fetching.clone(), a.trouble.clone()) });
-    if offers.is_empty() && fetching.is_none() && trouble.is_none() { return None; }
-    let mut out = vec![label("Add-on subtitles", lines_size(), 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).pt(8.0).pb(2.0)];
-    for o in &offers {
-        let id = o.id.clone();
-        let on = p.found.on.as_ref().is_some_and(|t| t.meta.file == 0 && t.meta.name == o.name && t.meta.language == o.language);
-        let under = [o.addon.clone(), found_subs::language(&o.language)];
-        let shown = if o.name.is_empty() { found_subs::language(&o.language) } else { o.name.clone() };
-        out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press({ let of = of.clone(); move |s: &mut State| s.get_addon_offer(&of, &id) }));
-    }
-    if fetching.is_some() {
-        out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label("Fetching…", lines_size(), 500.0, white(0.8))));
-    }
-    if let Some(words) = trouble {
-        out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label(words, lines_size(), 500.0, c(0xFF9A8A)).wrap()));
-    }
-    Some(out)
+    ask_addon_offers(&s.handle, &p.found.of);
+    ADDON_OFFERS.with(|a| {
+        let a = a.borrow();
+        if a.offers.is_empty() && a.fetching.is_none() && a.trouble.is_none() { return None; }
+        let mut out = vec![label("Add-on subtitles", lines_size(), 600.0, white(0.6)).px(if on_tv() { 15.0 } else { 18.0 }).pt(8.0).pb(2.0)];
+        for o in &a.offers {
+            let (of, id) = (p.found.of.clone(), o.id.clone());
+            let on = p.found.on.as_ref().is_some_and(|t| t.meta.file == 0 && t.meta.name == o.name && t.meta.language == o.language);
+            let under = [o.addon.clone(), found_subs::language(&o.language)];
+            let shown = if o.name.is_empty() { found_subs::language(&o.language) } else { o.name.clone() };
+            out.push(line(format!("addon-offer-{}", o.id), on, &shown, &under).on_press(move |s: &mut State| s.get_addon_offer(&of, &id)));
+        }
+        if a.fetching.is_some() {
+            out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label("Fetching…", lines_size(), 500.0, white(0.8))));
+        }
+        if let Some(words) = &a.trouble {
+            out.push(row().px(if on_tv() { 15.0 } else { 18.0 }).py(6.0).child(label(words.clone(), lines_size(), 500.0, c(0xFF9A8A)).wrap()));
+        }
+        Some(out)
+    })
 }
 
 fn lines_size() -> f32 { if on_tv() { tv_metrics::PLAYER_TIME } else { 14.0 } }
