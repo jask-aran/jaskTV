@@ -104,6 +104,21 @@ pub(super) fn game_button(s: &State, key: &str, title: &str, source: &str, strea
 
 // ---- the warning and the actions ----------------------------------------------------------------------------------
 
+/// A device as its own name, or its kind where it has none.
+fn device_word(d: &rec::DeviceRow) -> String { if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() } }
+
+/// The other devices a finished recording can go to, with the default chosen in Settings first so "Send to…" offers
+/// it first and names it in its warning.
+fn send_targets(s: &State) -> Vec<&rec::DeviceRow> {
+    let here = s.rec.devices.first().map(|d| d.id.as_str()).unwrap_or("");
+    let mut others: Vec<&rec::DeviceRow> = s.rec.devices.iter().filter(|d| d.id != here).collect();
+    if let Some(n) = others.iter().position(|d| Some(d.id.as_str()) == s.rec.send_to.as_deref()) {
+        let chosen = others.remove(n);
+        others.insert(0, chosen);
+    }
+    others
+}
+
 /// The short warning under a row or in the clash card: who else sees it, that everyone sees who did it, and Cancel
 /// plus the one confirm. `send` lists the other devices instead of asking to stop.
 fn warn_box(s: &State, ask: &Ask, prefix: &str) -> El {
@@ -112,14 +127,13 @@ fn warn_box(s: &State, ask: &Ask, prefix: &str) -> El {
     let mut buttons = row().w_full().gap(8.0).flex_wrap().items_center();
     buttons = buttons.child(button(format!("{prefix}-cancel"), "Cancel", |s, _| { s.rec.ask = None; }));
     if ask.action == "send" {
-        let here = s.rec.devices.first().map(|d| d.id.as_str()).unwrap_or("");
-        let others: Vec<_> = s.rec.devices.iter().filter(|d| d.id != here).cloned().collect();
+        let others = send_targets(s);
         if others.is_empty() {
             words = words.child(label("No other device can take it.", 12.0, 400.0, c(DIM)));
         } else {
             for (i, d) in others.iter().enumerate() {
                 let (id, job) = (d.id.clone(), ask.job.clone());
-                buttons = buttons.child(button(format!("{prefix}-to-{i}"), &format!("Send to {}", if d.name.is_empty() { d.kind.as_str() } else { d.name.as_str() }),
+                buttons = buttons.child(button(format!("{prefix}-to-{i}"), &format!("Send to {}", device_word(d)),
                     move |s, _| s.record_act(&job, "send", Some(&id))));
             }
         }
@@ -151,8 +165,7 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
             acts = acts.child(button("rec-replay", "Try replay", move |s, _| s.record_act(&j, "replay", None)));
         }
         let j = job.to_string();
-        let here = s.rec.devices.first().map(|x| x.id.as_str()).unwrap_or("");
-        let other = s.rec.devices.iter().find(|x| x.id != here).map(|x| if x.name.is_empty() { x.kind.clone() } else { x.name.clone() }).unwrap_or_else(|| "another device".into());
+        let other = send_targets(s).first().map(|d| device_word(d)).unwrap_or_else(|| "another device".into());
         let warn = format!("Send {} to {}? It is copied there and stays here too.", d.title, other);
         acts = acts.child(button("rec-send", "Send to…", { let title = d.title.clone(); move |s, _| s.record_ask(&j, "send", &title, warn.clone(), "", None) }));
         let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
@@ -441,7 +454,7 @@ pub(super) fn settings(s: &State, w: f32) -> Vec<El> {
                 .fill(if on { Color::WHITE } else { white(0.1) }).hover_fill(if on { Color::WHITE } else { white(0.18) })
                 .focusable(true).press_on_return().tv().focus_fill(if on { black(0.10) } else { white(0.16) })
                 .on_press(move |s: &mut State, _: &mut Tx| s.rec.send_to = Some(id.clone()))
-                .child(label(if d.name.trim().is_empty() { d.kind.clone() } else { d.name.clone() }, 12.5, 600.0, if on { Color::BLACK } else { Color::WHITE })));
+                .child(label(device_word(d), 12.5, 600.0, if on { Color::BLACK } else { Color::WHITE })));
         }
         vec![setting_choice("Send finished recordings to", Some("Used as the default for Send to…"), chips)]
     };
@@ -589,6 +602,35 @@ mod tests {
         let mut out = None;
         rt.update(|_, tx| out = tx.focused().map(str::to_string));
         out
+    }
+
+    /// Settings' send default is what "Send to…" names in its warning and the device whose button it offers first;
+    /// without a choice the first other device is still the default.
+    #[test]
+    fn the_send_default_chooses_which_device_send_to_offers_first() {
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Recordings);
+        });
+        press(&mut rt, "rec-send-pref-1");
+        frames(&mut rt, 4);
+        assert_eq!(rt.state.rec.send_to.as_deref(), Some("tv"));
+        rt.update(|s, _| { s.dest = Dest::Library; s.rec.tab = Tab::Done; s.rec.open = Some("done-1".into()); });
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-send");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.as_ref().is_some_and(|a| a.warning.contains("Send The Repair Shop to Living room TV?")), "{:?}", rt.state.rec.ask);
+        let r = rt.presented("rec-warn-to-0").expect("the first send button").0;
+        let tv = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Send to Living room TV")).expect("the chosen default's button");
+        let (x, y) = (tv.rect[0] + tv.rect[2] / 2.0, tv.rect[1] + tv.rect[3] / 2.0);
+        assert!(x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3], "the first button {r:?} holds {tv:?}");
+        // No choice made: the first other device is the default.
+        rt.update(|s, _| { s.rec.ask = None; s.rec.send_to = None; });
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-send");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.ask.as_ref().is_some_and(|a| a.warning.contains("Send The Repair Shop to Alice’s phone?")), "{:?}", rt.state.rec.ask);
     }
 
     #[test]
