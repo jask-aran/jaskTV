@@ -40,6 +40,7 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 | All checks at once, Windows types included | the VPS | `tools/dev/vc.sh` (about 30 s) | `exit 0` three times |
 | Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
 | Windows app, cross-built here | Linux (nix, mingw) | `QUICK=1 tools/rune-win-linux.sh` | `.local/windows/jasktv-rune.exe` + `.dll` |
+| Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh`; to offer it on the site, copy the zip to `.local/site-get/` | `.local/mac-linux/jaskTV-mac.zip` |
 | Windows app, the usual build | **Windows** | `tools/dev/pc.sh` (`tools/rune.sh`) from WSL | `jaskTV-build\jasktv-rune.exe` + `.dll` |
 | Android app on Windows | **Windows** | `tools/dev/apk.sh <abi>` from WSL (`tools/rune-android-win.ps1`) | `.local/android/*.apk` |
 | Running, photographing or measuring the Windows app | **Windows** | `tools/dev/{looks,go,lay,relaunch}.sh` | |
