@@ -1460,6 +1460,22 @@ fn poster(s: &State, e: Ev, w: f32, h: f32, scale: f32, radius: f32) -> El {
 
 // ---- a game's own page -------------------------------------------------------------------------------------------------------
 
+/// A game's page offers Watch alongside only while it is live and has a stream, and only where an engine can play several.
+fn game_can_alongside(e: Ev) -> bool { e.live && e.best().is_some() }
+fn alongside_game(e: Ev) -> bool { cfg!(engine) && game_can_alongside(e) }
+
+/// Watch alongside beside Watch: the same key, name and icon on every layout; it opens the chooser without playing.
+fn game_alongside_button(h: f32) -> El {
+    let button = row().key("game-alongside").role("button").label("Watch alongside").h(h).px((h * 0.32).max(10.0)).gap(6.0).radius(h / 2.0).items_center()
+        .fill(white(0.12)).hover_fill(white(0.2)).press_fill(white(0.28)).cursor(Cursor::Pointer).help("Watch alongside")
+        .child(icon(&icons::PLUS, (h * 0.34).max(13.0)).color(c(INK)))
+        .child(label("Watch alongside", if h <= 40.0 { 12.5 } else { 13.5 }, 600.0, c(INK)))
+        .stop();
+    #[cfg(engine)]
+    let button = button.on_press(|s: &mut State, tx: &mut Tx| s.open_alongside("game-alongside", tx));
+    button
+}
+
 pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     let p = Page::of(w);
     let g = &s.live;
@@ -1493,16 +1509,23 @@ pub(super) fn game_page(s: &State, id: &str, w: f32, _h: f32) -> El {
     if e.live && !two {
         if let Some(b) = e.best() {
             let (offer, ask) = (offer_way(e, b), !b.stations.is_empty());
-            let button = row().key("game-watch").w_full().h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
+            let button = row().key("game-watch").h(52.0).radius(26.0).center().gap(12.0).fill(c(PAPER)).hover_fill(Color::WHITE).press_fill(c(0xD9D6D1)).px(20.0).cursor(Cursor::Pointer)
                 .child(icon(&icons::PLAY, 16.0).color(Color::BLACK)).child(label(tf!("live.watchOn", "name" => &b.title), 16.0, 600.0, Color::BLACK).wrap().min_w(0.0).shrink());
-            body = body.child(holds(presses(button.stop(), offer.clone(), ask), "game-watch", offer));
+            let watch = holds(presses(button.stop(), offer.clone(), ask), "game-watch", offer);
+            if alongside_game(e) {
+                body = body.child(row().w_full().gap(10.0).items_center().child(watch.grow(1.0)).child(game_alongside_button(52.0)));
+            } else {
+                body = body.child(watch.w_full());
+            }
         }
     }
     let lines = e.sides.iter().any(|x| !x.lines.is_empty());
     let table = g.sport_info(&e.sport).is_some_and(|i| i.teams);
     let none = || label(nowhere(e), 14.0, 400.0, c(DIM)).wrap();
     if two {
-        let mut side = panel(p).child(label(if e.live || e.done { t!("Watch") } else { t!("Where it will be") }, 18.0, 700.0, c(INK)).wrap());
+        let mut side = panel(p).child(row().w_full().items_center().gap(10.0)
+            .child(label(if e.live || e.done { t!("Watch") } else { t!("Where it will be") }, 18.0, 700.0, c(INK)).wrap().grow(1.0).shrink())
+            .children(alongside_game(e).then(|| game_alongside_button(34.0))));
         let list = ways(s, e, true);
         if e.best().is_none() { side = side.child(none()); }
         side = side.children(list);
@@ -1887,5 +1910,100 @@ mod slot_tests {
         assert_eq!(of(1), [(0..1, 'o'), (1..2, 'o'), (2..3, 'h'), (3..4, 'm'), (4..5, 'm'), (5..6, 'o')]);
         let over: Vec<Event> = (0..2).map(|_| game(1, true)).collect();
         assert_eq!(slots(&over.iter().collect::<Vec<_>>(), 2).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(live: bool, done: bool, stream: bool) -> Event {
+        Event {
+            id: "g".into(), sport: "nba".into(), title: "One at Two".into(), start: crate::net::wall_ms() - 5 * MIN, days: 1, live, done,
+            ways: if stream { vec![Way { title: "Channel".into(), keys: vec!["p|1".into()], count: 1, ..Default::default() }] } else { vec![] },
+            ..Default::default()
+        }
+    }
+
+    fn runtime(size: (f32, f32), e: Event) -> rune::Runtime<State> {
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = crate::Dest::Live;
+        s.live.now = crate::net::wall_ms();
+        s.live.sport = SportFeed {
+            loaded: true, followed: vec!["nba".into()],
+            sports: vec![SportInfo { key: "nba".into(), label: "NBA".into(), teams: true, ..Default::default() }],
+            events: vec![e], ..Default::default()
+        };
+        s.live.details.insert("g".into(), (f64::MAX, None));
+        s.live.tables.insert("nba".into(), (f64::MAX, None));
+        s.live.months.insert(month_first(day_of(crate::net::wall_ms()), 0), (f64::MAX, None));
+        s.live.sport_at = f64::MAX;
+        s.live.tv_at = f64::MAX;
+        s.live.browse_at = f64::MAX;
+        s.live.now_at = f64::MAX;
+        s.live.refresh = f64::MAX;
+        s.asked.at = f64::MAX;
+        s.server_due = f64::MAX;
+        s.live.view = View::Game("g".into());
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn has(rt: &rune::Runtime<State>, key: &str) -> bool {
+        rt.presented(key).is_some() || rt.elements().iter().any(|e| e.key.as_deref() == Some(key) || e.path.split('/').any(|p| p == key))
+    }
+
+    fn frames(rt: &mut rune::Runtime<State>, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
+
+    fn focus_press(rt: &mut rune::Runtime<State>, key: &str) {
+        let k = key.to_string();
+        rt.update(|_, tx| tx.focus_when_shown(k, true));
+        frames(rt, 10);
+        assert_eq!(rt.core().focused_key().unwrap_or_default().to_string(), key, "focus reached {key}");
+        let ev = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        rt.key(ev.clone());
+        rt.key_up(ev);
+        frames(rt, 14);
+    }
+
+    #[test]
+    fn a_live_game_with_a_stream_offers_watch_alongside_and_ended_or_streamless_ones_do_not() {
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        for (live, done, stream, want) in [(true, false, true, true), (false, true, true, false), (true, false, false, false)] {
+            let e = game(live, done, stream);
+            assert_eq!(game_can_alongside(&e), want, "live={live} done={done} stream={stream} decides the predicate");
+            let rt = runtime(size, e);
+            assert_eq!(has(&rt, "game-alongside"), cfg!(engine) && want, "live={live} done={done} stream={stream}: only a live game with a stream shows Watch alongside");
+            if !want { assert!(!has(&rt, "game-alongside"), "no dead row when there is no Watch"); }
+        }
+    }
+
+    #[test]
+    #[cfg(engine)]
+    fn game_alongside_follows_watch_and_opens_the_chooser_without_playing() {
+        // Narrow: beside Watch, after it. Wide: in the Watch panel's heading.
+        for size in [(412.0, 900.0), (960.0, 540.0), (1400.0, 900.0)] {
+            let mut rt = runtime(size, game(true, false, true));
+            if let (Some(watch), Some(alongside)) = (rt.presented("game-watch"), rt.presented("game-alongside")) {
+                let (watch, alongside) = (watch.0, alongside.0);
+                assert!(alongside[0] >= watch[0] + watch[2] - 0.5, "{size:?}: Watch alongside follows Watch across the row: {watch:?} {alongside:?}");
+                assert!((alongside[1] - watch[1]).abs() < 1.0, "{size:?}: beside Watch, not under it");
+            }
+            assert!(has(&rt, "game-alongside"), "{size:?}: live game with a stream has the entry");
+            focus_press(&mut rt, "game-alongside");
+            assert!(rt.state.mv_chooser && rt.state.multiview.is_some(), "{size:?}: pressing it opens the chooser");
+            assert!(rt.state.play.is_none(), "{size:?}: nothing starts before the chooser picks a pane");
+        }
+    }
+
+    #[cfg(not(engine))]
+    #[test]
+    fn game_alongside_is_hidden_without_an_engine() {
+        let rt = runtime((412.0, 900.0), game(true, false, true));
+        assert!(!has(&rt, "game-alongside"), "without an engine the entry is hidden instead of a dead button");
     }
 }

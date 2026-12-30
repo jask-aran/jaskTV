@@ -163,6 +163,22 @@ fn whose(g: &Guide) -> El {
 
 const LEAD: f32 = 74.0;
 
+/// A channel row's trailing Watch alongside button: reserved on every row, so the timelines stay in line.
+fn row_action_w() -> f32 { if cfg!(engine) { 44.0 } else { 0.0 } }
+
+/// A channel's Watch alongside button: opens the chooser without starting the channel.
+fn alongside_button(key: String, size: f32) -> El {
+    let from = key.clone();
+    let button = el().key(key).role("button").label("Watch alongside").size(size, size).radius(size / 2.0).center().cursor(Cursor::Pointer)
+        .fill(white(0.12)).hover_fill(white(0.2)).press_fill(white(0.28)).help("Watch alongside")
+        .child(icon(&icons::PLUS, size * 0.45).color(c(INK))).stop();
+    #[cfg(engine)]
+    let button = button.on_press(move |s: &mut State, tx: &mut Tx| s.open_alongside(&from, tx));
+    #[cfg(not(engine))]
+    let _ = from;
+    button
+}
+
 fn wide_page(s: &State, p: Page) -> El {
     let g = &s.live;
     let end = row().gap(10.0).child(whose(g))
@@ -176,13 +192,14 @@ fn wide_page(s: &State, p: Page) -> El {
     sport::remote_row(s, "live-tabs-tv".into(), tops, Some("live-tab-1".into()), None);
     // Four and three quarter hours, from the half hour before last.
     let from = (g.now - 20 * MIN).div_euclid(30 * MIN) * 30 * MIN;
-    let scale = (p.width - LEAD) / if p.wide() { 285.0 } else { 200.0 };
+    let span_w = (p.width - LEAD - row_action_w()).max(1.0);
+    let scale = span_w / if p.wide() { 285.0 } else { 200.0 };
     let x = |t: i64| ((t - from) as f32 / MIN as f32) * scale;
     let (at, half) = (x(g.now), 30.0 * scale);
-    let mut ruler = el().w(p.width - LEAD).h(26.0).ml(LEAD);
-    for n in 0..((p.width - LEAD) / half) as i64 + 1 {
+    let mut ruler = el().w(span_w).h(26.0).ml(LEAD);
+    for n in 0..(span_w / half) as i64 + 1 {
         let t = from + n * 30 * MIN;
-        if x(t) + 60.0 < p.width - LEAD && (x(t) + 28.0 - at).abs() > 58.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(x(t), 4.0)); }
+        if x(t) + 60.0 < span_w && (x(t) + 28.0 - at).abs() > 58.0 { ruler = ruler.child(label(clock(t), 13.0, 500.0, c(DIM)).absolute(x(t), 4.0)); }
     }
     ruler = ruler.child(now_pill(g.now).absolute(at - 25.0, 1.0));
     let sections = sections(g);
@@ -224,7 +241,7 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
     const H: f32 = 64.0;
     let g = &s.live;
     let cd = &g.tv.cards[card];
-    let width = p.width - LEAD;
+    let width = (p.width - LEAD - row_action_w()).max(1.0);
     let mut line = el().w(width).h(H).clip_rounded(0.0);
     let mut any = false;
     let mut stops = Vec::new();
@@ -279,7 +296,10 @@ fn channel_row(s: &State, p: Page, card: usize, from: i64, scale: f32, focus: Op
     sport::remote_line(s, format!("tvrow-{}", cd.key), stops, None);
     let name = |e: El| if p.tv() { e } else { e.stop() };
     let name = name(col().key("chan").role("button").label(tf!("live.watchName", "name" => &cd.name)).w(LEAD).h(H).justify_center().cursor(Cursor::Pointer).help(tf!("live.watchName", "name" => &cd.name)).child(mark(s, &cd.logo, &cd.name, if cd.logo.is_some() { 58.0 } else { 66.0 }, 40.0, 12.5))).on_press(move |s: &mut State| watch_card(s, card));
-    row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line)
+    let action_w = row_action_w();
+    let action = (action_w > 0.0).then(|| row().w(action_w).h(H).justify_center().items_center()
+        .children((!cd.keys.is_empty()).then(|| alongside_button(format!("watch-alongside-{}", cd.key), tall(38.0)))));
+    row().key(format!("tvrow-{}", cd.key)).w(p.width).child(name).child(line).children(action)
 }
 
 /// What's chosen: its picture, and every way to see it.
@@ -313,6 +333,14 @@ fn programme(s: &State, p: Page, card: usize, x: &Prog, shown: &[usize]) -> El {
             b = add(b, "prog-start", t!("Start from the beginning").into(), tf!("live.catchUp", "channel" => &cd.name), Box::new(move |s, _| s.watch_past(&t, &ch, &key, start, end)));
         }
         b = add(b, "prog-live", t!("Watch live").into(), tf!("live.left", "time" => length(x.1 - g.now)), Box::new(move |s, _| watch_card(s, card)));
+        #[cfg(engine)]
+        if !cd.keys.is_empty() {
+            // The same Plus icon as Watch alongside on the player and channel cards; the page's line look.
+            b = b.child(row().key("watch-alongside").role("button").label("Watch alongside").w_full().min_h(58.0).py(9.0).px(16.0).gap(14.0).radius(11.0).items_center()
+                .fill(c(ROW_FILL)).hover_fill(c(0x303030)).press_fill(c(0x3A3A3A)).cursor(Cursor::Pointer)
+                .child(icon(&icons::PLUS, 16.0).color(c(INK))).child(col().grow(1.0).shrink().child(label("Watch alongside", 15.0, 600.0, c(INK))))
+                .stop().on_press(|s: &mut State, tx: &mut Tx| s.open_alongside("watch-alongside", tx)));
+        }
         if cd.keys.len() > 1 {
             let offer = Offer::channel(&cd.key, &cd.name, &cd.keys);
             b = add(b, "prog-streams", t!("Choose a stream").into(), String::new(), Box::new(move |s, tx| s.choose_stream(offer.clone(), tx)));
@@ -468,7 +496,10 @@ fn phone_page(s: &State, p: Page) -> El {
             // The same menu for a tap: nothing else says a hold has one.
             let more = el().key(format!("phone-more-{}", cd.key)).role("button").label(t!("Options")).size(TOUCH, TOUCH).center().radius(12.0).cursor(Cursor::Pointer).press_fill(white(0.14)).help(t!("Options")).child(icon(&icons::MENU, 17.0).color(c(DIM)))
                 .stop().on_press(move |s: &mut State, tx: &mut Tx| { let ctx = options(&*s); open_menu(s, ctx, tx); });
-            page = page.child(menu(row().key(me.clone()).role("button").label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone())).w(p.width).gap(12.0).items_center().cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).child(more).stop().on_press(move |s: &mut State| watch_card(s, card)), held));
+            let alongside = (cfg!(engine) && !cd.keys.is_empty()).then(|| alongside_button(format!("watch-alongside-{}", cd.key), TOUCH));
+            let card_row = row().key(me.clone()).role("button").label(now.map(|x| x.2.clone()).unwrap_or_else(|| cd.name.clone())).w(p.width).gap(12.0).items_center()
+                .cursor(Cursor::Pointer).press_scale(0.98).child(face).child(words).children(alongside).child(more).stop();
+            page = page.child(menu(card_row.on_press(move |s: &mut State| watch_card(s, card)), held));
         }
         if list.len() > most { page = page.child(row().child(pick(format!("{key}-all"), &tf!("live.seeAll", "n" => list.len()), false).stop().on_press(move |s: &mut State, tx: &mut Tx| { s.live.more.insert(key.clone()); tx.instant(); }))); }
     }
@@ -481,4 +512,101 @@ fn phone_page(s: &State, p: Page) -> El {
     }
     // Whose channels these are, and the rest of them: over the timeline on a wide page.
     page.child(row().pt(6.0).gap(10.0).flex_wrap().child(whose(g)).child(pick("tv-all".into(), t!("All channels"), false).stop().on_press(|s: &mut State, tx: &mut Tx| s.live_view(View::Channels, tx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_tv(s: &mut State, keys: Vec<String>, start: i64, end: i64) {
+        let card = Card { key: "GB:one".into(), name: "One".into(), keys, on: vec![(start, end, "A programme".into())], ..Default::default() };
+        s.live.tv = TvFeed { regions: vec!["GB".into()], mine: true, cards: vec![card], lead: vec![0], ..Default::default() };
+        s.live.tv.loaded = true;
+    }
+
+    fn runtime(size: (f32, f32), fill: impl FnOnce(&mut State)) -> rune::Runtime<State> {
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = crate::Dest::Live;
+        s.live.now = crate::net::wall_ms();
+        fill(&mut s);
+        s.live.view = View::Tv;
+        s.live.sport_at = f64::MAX;
+        s.live.tv_at = f64::MAX;
+        s.live.browse_at = f64::MAX;
+        s.live.now_at = f64::MAX;
+        s.live.refresh = f64::MAX;
+        s.asked.at = f64::MAX;
+        s.server_due = f64::MAX;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(true, 1.0));
+        rt.hooks.on_key_capture = Some(crate::on_key);
+        rt.hooks.on_key_up_capture = Some(crate::on_key_up);
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        rt
+    }
+
+    fn has(rt: &rune::Runtime<State>, key: &str) -> bool {
+        rt.presented(key).is_some() || rt.elements().iter().any(|e| e.key.as_deref() == Some(key) || e.path.split('/').any(|p| p == key))
+    }
+
+    fn frames(rt: &mut rune::Runtime<State>, n: usize) { for _ in 0..n { rt.frame(1.0 / 60.0); } }
+
+    fn focus_press(rt: &mut rune::Runtime<State>, key: &str) {
+        let k = key.to_string();
+        rt.update(|_, tx| tx.focus_when_shown(k, true));
+        frames(rt, 10);
+        assert_eq!(rt.core().focused_key().unwrap_or_default().to_string(), key, "focus reached {key}");
+        let ev = rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() };
+        rt.key(ev.clone());
+        rt.key_up(ev);
+        frames(rt, 14);
+    }
+
+    #[test]
+    fn watch_alongside_appears_only_on_a_live_channel_with_streams() {
+        let engine = cfg!(engine);
+        for size in [(412.0, 900.0), (960.0, 540.0), (1400.0, 900.0)] {
+            let rt = runtime(size, |s| { let t = s.live.now; with_tv(s, vec!["p|1".into(), "p|2".into()], t - 10 * MIN, t + 50 * MIN); });
+            assert_eq!(has(&rt, "watch-alongside-GB:one"), engine, "{size:?}: a channel with streams has Watch alongside");
+            if has(&rt, "prog-live") { assert_eq!(has(&rt, "watch-alongside"), engine, "{size:?}: the channel page offers it beside Watch live"); }
+        }
+        // No streams: no dead entry, on a card or on the channel page.
+        let rt = runtime((1400.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec![], t - 10 * MIN, t + 50 * MIN); });
+        assert!(!has(&rt, "watch-alongside-GB:one"), "a streamless channel card has no Watch alongside");
+        if has(&rt, "prog-live") { assert!(!has(&rt, "watch-alongside"), "a streamless channel page has no Watch alongside"); }
+        // A programme that hasn't started: its page cannot watch it live alongside.
+        let rt = runtime((1400.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec!["p|1".into()], t + 10 * MIN, t + 50 * MIN); });
+        assert!(!has(&rt, "watch-alongside"), "an upcoming programme's page has no Watch alongside");
+    }
+
+    #[cfg(engine)]
+    #[test]
+    fn watch_alongside_follows_watch_in_focus_order_and_opens_the_chooser_without_playback() {
+        // A phone's channel card: the button opens the chooser, not the channel.
+        let mut rt = runtime((412.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec!["p|1".into(), "p|2".into()], t - 10 * MIN, t + 50 * MIN); });
+        assert!(has(&rt, "watch-alongside-GB:one"), "the phone card has Watch alongside");
+        focus_press(&mut rt, "watch-alongside-GB:one");
+        assert!(rt.state.mv_chooser && rt.state.multiview.is_some(), "pressing the card's button opens the chooser");
+        assert!(rt.state.play.is_none(), "nothing plays before a chooser row is picked");
+        // The channel page: below Watch live, before Choose a stream; the same press opens the chooser.
+        let mut rt = runtime((1400.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec!["p|1".into(), "p|2".into()], t - 10 * MIN, t + 50 * MIN); });
+        if has(&rt, "prog-live") && has(&rt, "watch-alongside") {
+            let live = rt.presented("prog-live").unwrap().0;
+            let alongside = rt.presented("watch-alongside").unwrap().0;
+            let streams = rt.presented("prog-streams").unwrap().0;
+            assert!(live[1] < alongside[1] && alongside[1] < streams[1], "Watch alongside follows Watch live: {live:?} {alongside:?} {streams:?}");
+            focus_press(&mut rt, "watch-alongside");
+            assert!(rt.state.mv_chooser && rt.state.multiview.is_some(), "the page action opens the chooser");
+            assert!(rt.state.play.is_none(), "the page action starts nothing");
+        } else if !on_tv() {
+            assert!(has(&rt, "watch-alongside"), "the wide channel page has Watch alongside");
+        }
+    }
+
+    #[cfg(not(engine))]
+    #[test]
+    fn watch_alongside_is_hidden_without_an_engine() {
+        let rt = runtime((412.0, 900.0), |s| { let t = s.live.now; with_tv(s, vec!["p|1".into()], t - 10 * MIN, t + 50 * MIN); });
+        assert!(!has(&rt, "watch-alongside-GB:one"), "without an engine the card entry is hidden instead of a dead button");
+    }
 }
