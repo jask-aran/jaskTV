@@ -4075,8 +4075,8 @@ mod tests {
                     let mut on = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
                 }
-                let mut out = Vec::new();
-                let _ = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(64 << 20)).await;
+                let mut out: Vec<u8> = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(3), async { while let Ok(Some(c)) = recv.read_chunk(64 << 10).await { out.extend_from_slice(&c.bytes); } }).await;
                 (head.status, out)
             })
         });
@@ -4193,7 +4193,7 @@ mod tests {
                     match open_guest_media(conn, &ask).await {
                         Ok((head, mut recv)) => {
                             let mut out = Vec::new();
-                            let _ = recv.read_to_end(&mut out).await;
+                            while let Ok(Some(c)) = recv.read_chunk(64 << 10).await { out.extend_from_slice(&c.bytes); }
                             (head, out)
                         }
                         Err(e) => (MediaHead::refused(0, &e), Vec::new()),
