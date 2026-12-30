@@ -9915,6 +9915,18 @@ fn poll_scene(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Whether Stream info asks core about a torrent for this key: a torrent, or an add-on stream that may have fallen back to one.
+#[cfg(engine)]
+fn torrent_stats_key(key: &str) -> bool {
+    key.starts_with("tor|") || key.starts_with("add|")
+}
+
+/// Whether it is time for the next torrent figure ask: panel open, at most once a second, never overlapping.
+#[cfg(engine)]
+fn torrent_stats_due(open: bool, key: &str, pending: bool, since: f64) -> bool {
+    open && torrent_stats_key(key) && !pending && since >= 1.0
+}
+
 fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Diagnostic stages A-D/F/G: poll frozen (no account/home/server/image/device/wave timers);
     // render, focus and scroll still work through Rune's input paths. E and H poll normally.
@@ -10027,7 +10039,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     #[cfg(engine)]
     {
         let ask = s.play.as_ref().filter(|p| {
-            p.stats_open_active() && (p.item.media_key.starts_with("tor|") || p.item.media_key.starts_with("add|")) && !p.stream.torrent_pending && now - p.stream.torrent_at >= 1.0
+            torrent_stats_due(p.stats_open_active(), &p.item.media_key, p.stream.torrent_pending, now - p.stream.torrent_at)
         }).map(|p| p.item.media_key.clone());
         if let Some(key) = ask {
             if let Some(p) = s.play.as_mut() { p.stream.torrent_at = now; p.stream.torrent_pending = true; }
@@ -14479,6 +14491,21 @@ mod tests {
         s.library_came(same);
         assert_eq!(s.listing_rev, rev + 1);
         assert_eq!(s.watching.len(), 1);
+    }
+
+    #[test]
+    #[cfg(engine)]
+    fn stream_info_asks_for_an_addon_streams_torrent_figures_only_for_torrent_keys() {
+        let add = "add|someaddon|movie:77|0.abc.def";
+        let tor = "tor|movie:77|0123456789abcdef0123456789abcdef01234567";
+        assert!(torrent_stats_due(true, add, false, 2.0), "an add-on stream may have fallen back to a torrent");
+        assert!(torrent_stats_due(true, tor, false, 2.0));
+        for key in ["movie|one|abc", "own:plex-1", "live|one|1", ""] {
+            assert!(!torrent_stats_due(true, key, false, 2.0), "{key} is not asked about as a torrent");
+        }
+        assert!(!torrent_stats_due(true, add, false, 0.5), "at most once a second");
+        assert!(!torrent_stats_due(true, add, true, 2.0), "one ask at a time");
+        assert!(!torrent_stats_due(false, add, false, 2.0), "only while Stream info is open");
     }
 
     #[test]

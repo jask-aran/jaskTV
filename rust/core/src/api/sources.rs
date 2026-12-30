@@ -165,6 +165,14 @@ pub(super) fn opened_torrents(dir: &std::path::Path) -> HashMap<String, Torrent>
     std::fs::read(dir.join(OPENED)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+fn save_opened(core: &Core, all: &HashMap<String, Torrent>) {
+    let file = core.api.dir.join(OPENED);
+    let tmp = file.with_extension("json.tmp");
+    if serde_json::to_vec(all).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
+        if let Err(e) = std::fs::rename(&tmp, &file) { eprintln!("torrents: not kept for the next start: {e}"); }
+    }
+}
+
 /// The key a title's torrent has: the one it was opened by, if it was, so that what is known of that goes with it.
 fn torrent_key(opened: &HashMap<String, Torrent>, title: &addons::Key) -> String {
     let own = title.text();
@@ -1359,11 +1367,14 @@ impl Api {
             let oldest = times[times.len() - OPENED_KEPT];
             all.retain(|_, t| t.at >= oldest);
         }
-        let file = core.api.dir.join(OPENED);
-        let tmp = file.with_extension("json.tmp");
-        if serde_json::to_vec(&*all).is_ok_and(|b| std::fs::write(&tmp, b).is_ok()) {
-            if let Err(e) = std::fs::rename(&tmp, &file) { eprintln!("torrents: not kept for the next start: {e}"); }
-        }
+        save_opened(core, &all);
+    }
+
+    /// Forgets a key's torrent when its add-on gives a direct link: the old torrent no longer describes what plays.
+    pub(super) fn forget_torrent(&self, core: &Core, key: &str) {
+        let mut all = self.opened_torrents.lock().unwrap();
+        if all.remove(key).is_none() { return; }
+        save_opened(core, &all);
     }
 
     /// POST /api/save: the server fetches a source into its library. Returns the library item's id.

@@ -85,6 +85,14 @@ impl Engine {
     }
 }
 
+/// A link's real infohash: a magnet's own, or the one inside the .torrent its address serves.
+pub(crate) fn infohash(link: &str) -> Option<String> {
+    match source(link).ok()? {
+        Source::Magnet(m) => jasktv_torrent::meta::Magnet::read(&m).map(|m| jasktv_torrent::meta::hex(&m.hash)),
+        Source::Torrent(bytes) => jasktv_torrent::meta::Meta::from_torrent(bytes.as_slice()).ok().map(|(m, _)| jasktv_torrent::meta::hex(&m.hash)),
+    }
+}
+
 /// A magnet as it is; a .torrent's address is fetched, and may lead to a magnet (Prowlarr's do).
 fn source(link: &str) -> Result<Source, String> {
     let mut at = link.to_string();

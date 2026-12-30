@@ -2242,6 +2242,13 @@ impl Api {
         self.servers.image(core, request, id, kind, None);
     }
 
+    /// The add-on's direct link for a key; once it plays that way, an old torrent fallback is forgotten.
+    fn addon_link(&self, core: &Core, key: &str) -> Option<(String, Vec<(String, String)>)> {
+        let link = self.addons.link(core, key)?;
+        self.forget_torrent(core, key);
+        Some(link)
+    }
+
     /// Where a media key's file is: a provider URL with the playlist's user agent, or a file on this PC.
     fn source(&self, core: &Core, ix: &Index, key: &str) -> Option<(String, Option<String>)> {
         if let Some(id) = key.strip_prefix("own:") {
@@ -2277,7 +2284,7 @@ impl Api {
             return live_pages::past(core, key);
         }
         if key.starts_with("add|") {
-            let Some((url, headers)) = self.addons.link(core, key) else { return self.torrent_instead(core, key, "127.0.0.1").map(|u| (u, None)) };
+            let Some((url, headers)) = self.addon_link(core, key) else { return self.torrent_instead(core, key, "127.0.0.1").map(|u| (u, None)) };
             // One that needs headers is read through core, which adds them.
             let own = || format!("{}/api/direct?k={}", core.link.local_url(), crate::search::enc(key));
             return Some((if headers.is_empty() { url } else { own() }, None));
@@ -3924,7 +3931,7 @@ impl Api {
         }
         let mut added = None;
         if key.starts_with("add|") {
-            added = self.addons.link(core, key);
+            added = self.addon_link(core, key);
             if let Some((url, headers)) = added.as_ref().filter(|(_, h)| !h.is_empty()) {
                 if resolve_only {
                     // "Play it from this address": core asks with the headers it wants.
@@ -7788,6 +7795,88 @@ mod torrent_stats_tests {
         assert_eq!((code, v["found"].as_bool()), (200, Some(true)), "an add-on's key playing as a torrent is asked about: {v}");
         assert_eq!((v["name"].as_str(), v["speed"].as_f64()), (Some("Film.2020.1080p.mkv"), Some(900_000.0)));
         assert_eq!((v["peers"].as_u64(), v["have"].as_u64(), v["size"].as_u64()), (Some(2), Some(3_000_000_000), Some(4_000_000_000)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_direct_play_after_an_addon_fell_back_to_a_torrent_forgets_the_torrent() {
+        let hash = "abcdef0123456789abcdef0123456789abcdef01";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let (b, h) = (base.clone(), hash.to_string());
+        std::thread::spawn(move || {
+            for mut r in server.incoming_requests() {
+                use std::io::Read;
+                let url = r.url().to_string();
+                let mut body = String::new();
+                let _ = r.as_reader().read_to_string(&mut body);
+                if url.starts_with("/direct.mkv") {
+                    let response = tiny_http::Response::from_string("x").with_status_code(206)
+                        .with_header(tiny_http::Header::from_bytes("Content-Range", "bytes 0-0/4000000000").unwrap())
+                        .with_header(tiny_http::Header::from_bytes("Content-Type", "video/x-matroska").unwrap());
+                    let _ = r.respond(response);
+                    continue;
+                }
+                let answer = if url.contains("/manifest.json") {
+                    json!({ "id": "k", "name": "Torr", "resources": ["stream"], "types": ["movie", "series"], "idPrefixes": ["tt"] })
+                } else if url.contains("/stream/movie/tt77.json") {
+                    json!({ "streams": [
+                        { "name": "Direct 720p", "title": "Film.2020.720p.mkv", "url": format!("{b}/direct.mkv"), "behaviorHints": { "filename": "Film.2020.720p.mkv" } },
+                        { "name": "Magnet 1080p", "description": "👤 100 💾 4.0 GB", "infoHash": h.clone(), "fileIdx": 0,
+                          "behaviorHints": { "filename": "Film.2020.1080p.mkv" } }
+                    ] })
+                } else if url.contains("/api/v1/search") {
+                    json!([])
+                } else if url.contains("/stream/stat") {
+                    json!({ "file_stats": [{ "id": 0, "path": "Film.mkv", "length": 4_000_000_000u64 }] })
+                } else if r.method().as_str() == "POST" && url == "/torrents"
+                    && serde_json::from_str::<Value>(&body).ok().is_some_and(|v| v["action"] == "list") {
+                    json!([{ "hash": h.clone(), "title": "Film.2020.1080p.mkv", "stat": 3, "loaded_size": 3_000_000_000u64,
+                        "torrent_size": 4_000_000_000u64, "download_speed": 900_000.0, "active_peers": 2, "total_peers": 10 }])
+                } else {
+                    let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                    continue;
+                };
+                let _ = r.respond(tiny_http::Response::from_string(answer.to_string()));
+            }
+        });
+        let dir = temp_dir("direct-after-fallback");
+        let ix = Arc::new(catalogue::Made::new(vec![]).index());
+        cinemeta(&dir, 77, "tt77");
+        let manifest = format!("{base}/k/manifest.json");
+        let key = {
+            let core = core_at(&dir, config(&base, &base));
+            *core.api.index.write().unwrap() = Some(ix.clone());
+            core.link.put_and_share("st", "stremioAddons", json!([{ "manifestUrl": manifest, "name": "Torr" }]), |_| {}).unwrap();
+            let titles = super::ext_titles::ExtTitles::at(&dir);
+            let list = core.api.sources(&core, &ix, false, 77, None, true, true, SourcePolicy::default(), &super::debrid::Debrid::new(), &titles);
+            let key = list["sources"].as_array().unwrap().iter().find(|r| r["origin"] == "addon")
+                .and_then(|r| r["key"].as_str()).expect("the direct stream has a row").to_string();
+            let to = core.api.torrent_instead(&core, &key, "127.0.0.1").expect("the add-on's torrent plays through TorrServer");
+            assert!(to.contains("/stream/"), "{to}");
+            let q = HashMap::from([("k".to_string(), key.clone())]);
+            let (_, v) = core.api.handle(&core, &["torrent", "stats"], &q, None).unwrap();
+            assert_eq!(v["found"].as_bool(), Some(true), "the fallback is playing as a torrent: {v}");
+            assert!(sources::opened_torrents(&core.api.dir).contains_key(&key));
+            key
+        };
+        // A restart: the fallback is remembered; then the add-on's direct link works.
+        let core = core_at(&dir, config(&base, &base));
+        *core.api.index.write().unwrap() = Some(ix.clone());
+        assert!(core.api.opened_torrents.lock().unwrap().contains_key(&key), "the fallback survived the restart");
+        let (url, headers) = core.api.source(&core, &ix, &key).expect("the add-on plays directly now");
+        assert_eq!(url, format!("{base}/direct.mkv"));
+        assert!(headers.is_none());
+        assert!(!core.api.opened_torrents.lock().unwrap().contains_key(&key), "a direct play drops the old torrent");
+        assert!(sources::opened_torrents(&core.api.dir).get(&key).is_none(), "and the removal is kept for the next start");
+        let q = HashMap::from([("k".to_string(), key.clone())]);
+        let (code, v) = core.api.handle(&core, &["torrent", "stats"], &q, None).unwrap();
+        assert_eq!((code, v["found"].as_bool()), (200, Some(false)), "a direct stream is not asked about as a torrent: {v}");
+        drop(core);
+        let core = core_at(&dir, config(&base, &base));
+        let q = HashMap::from([("k".to_string(), key)]);
+        let (_, v) = core.api.handle(&core, &["torrent", "stats"], &q, None).unwrap();
+        assert_eq!(v["found"].as_bool(), Some(false), "the forgotten torrent stays forgotten after another restart: {v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

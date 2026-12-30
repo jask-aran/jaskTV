@@ -22,6 +22,7 @@ enum Cached {
     Releases(Vec<Release>),
     Meta(Option<(String, u32)>),
     File(u64),
+    LinkHash(Option<String>),
 }
 
 impl Cache {
@@ -212,7 +213,24 @@ impl Search {
                 None => json!({ "found": false }),
             };
         }
-        self.torrserver_stats(hash, index)
+        // TorrServer lists a .torrent by its real infohash; a Prowlarr release's key hash is only 10 characters.
+        let real = if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hash.to_string()
+        } else {
+            self.link_hash(link).unwrap_or_else(|| hash.to_string())
+        };
+        self.torrserver_stats(&real, index)
+    }
+
+    /// A .torrent link's real infohash, fetched and parsed once.
+    fn link_hash(&self, link: &str) -> Option<String> {
+        let key = format!("hash|{link}");
+        if let Some(Cached::LinkHash(h)) = self.cache.get(&key) {
+            return h;
+        }
+        let h = crate::torrents::infohash(link);
+        self.cache.set(key, Cached::LinkHash(h.clone()), Duration::from_secs(if h.is_some() { 6 * 3600 } else { 60 }));
+        h
     }
 
     /// TorrServer's own figures from its list action: speed, peers, loaded bytes and the file's size when it gives them.
@@ -436,6 +454,9 @@ impl Search {
             .get("name")
             .map(|n| n.chars().take(80).collect())
             .unwrap_or_else(|| "video".into());
+        if self.engine.is_none() {
+            self.link_hash(link);
+        }
         let key = format!("file|{link}|{season}|{episode}");
         let index = match self.cache.get(&key) {
             Some(Cached::File(i)) => i,
@@ -640,6 +661,7 @@ mod torrent_stats_tests {
         let services = std::sync::Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
         let search = Search::new(cfg, services);
         assert!(search.engine.is_none(), "this test reaches TorrServer");
+        search.cache.set("file|http://example.test/film.torrent|0|0".into(), Cached::File(0), Duration::from_secs(60));
         let v = search.torrent_stats("http://example.test/film.torrent", 0, 0, hash);
         assert_eq!((v["found"].as_bool(), v["source"].as_str()), (Some(true), Some("torrserver")));
         assert_eq!(v["speed"].as_f64(), Some(1_250_000.0));
@@ -650,6 +672,54 @@ mod torrent_stats_tests {
         let v = search.torrent_stats("http://example.test/other.torrent", 0, 0, stat_only);
         assert_eq!(v["found"].as_bool(), Some(true));
         assert!(v["have"].is_null(), "a state number is not bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_key_hash_asks_torrserver_by_the_torrent_files_real_hash() {
+        let mut info = b"d6:lengthi4000e4:name4:file12:piece lengthi16384e6:pieces20:".to_vec();
+        info.extend(std::iter::repeat_n(0u8, 20));
+        info.push(b'e');
+        let torrent = [b"d4:info".as_slice(), &info, b"e"].concat();
+        use sha1::{Digest, Sha1};
+        let hash: String = Sha1::digest(&info).iter().map(|b| format!("{b:02x}")).collect();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let (h, bytes) = (hash.clone(), torrent);
+        std::thread::spawn(move || {
+            for mut r in server.incoming_requests() {
+                use std::io::Read;
+                let url = r.url().to_string();
+                let mut body = String::new();
+                let _ = r.as_reader().read_to_string(&mut body);
+                let answer = if url == "/film.torrent" {
+                    let _ = r.respond(tiny_http::Response::from_data(bytes.clone()));
+                    continue;
+                } else if url.contains("/stream/stat") {
+                    json!({ "file_stats": [{ "id": 0, "path": "film.mkv", "length": 4_000_000_000u64 }] })
+                } else if r.method().as_str() == "POST" && url == "/torrents"
+                    && serde_json::from_str::<Value>(&body).ok().is_some_and(|v| v["action"] == "list") {
+                    json!([{ "hash": h.as_str(), "title": "Film.2020.1080p.mkv", "stat": 3, "loaded_size": 3_000_000_000u64,
+                        "torrent_size": 4_000_000_000u64, "download_speed": 1_250_000.0, "active_peers": 4, "total_peers": 20,
+                        "file_stats": [{ "id": 0, "path": "film.mkv", "length": 4_000_000_000u64, "bytes_completed": 1_000u64 }] }])
+                } else {
+                    let _ = r.respond(tiny_http::Response::from_string("{}").with_status_code(404));
+                    continue;
+                };
+                let _ = r.respond(tiny_http::Response::from_string(answer.to_string()));
+            }
+        });
+        let dir = temp_dir("torrserver-short");
+        let cfg = crate::Config { torrserver_url: base.clone(), ..Default::default() };
+        let services = std::sync::Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
+        let search = Search::new(cfg, services);
+        let link = format!("{base}/film.torrent");
+        let q = HashMap::from([("link".to_string(), link.clone()), ("name".to_string(), "Film.2020.1080p.mkv".to_string())]);
+        let to = search.play(&q, "127.0.0.1").expect("TorrServer opens the .torrent");
+        assert!(to.contains("/stream/"), "{to}");
+        let v = search.torrent_stats(&link, 0, 0, "shortkey12");
+        assert_eq!((v["found"].as_bool(), v["source"].as_str()), (Some(true), Some("torrserver")), "a short key hash finds the real hash in the .torrent: {v}");
+        assert_eq!((v["name"].as_str(), v["have"].as_u64(), v["size"].as_u64()), (Some("Film.2020.1080p.mkv"), Some(3_000_000_000), Some(4_000_000_000)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
