@@ -1965,7 +1965,8 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| cached_videos(&cache, "slow", || {
+            let shared = &cache;
+            let waiter = scope.spawn(move || cached_videos(shared, "slow", || {
                 let _ = started_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(1));
                 None
@@ -2006,6 +2007,7 @@ mod tests {
         assert!(!rows.iter().find(|r| r.at == Some((2, 4))).unwrap().watched);
 
         let manifest = super::super::addons::Manifest {
+            prefixes: Default::default(),
             name: "Meta".into(), catalogs: vec![], types: vec![],
             resources: vec![super::super::addons::ManifestResource::Full {
                 name: "meta".into(), types: vec!["series".into()], prefixes: vec!["kitsu:".into()],

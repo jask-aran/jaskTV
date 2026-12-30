@@ -174,7 +174,7 @@ mod tests {
             name: "Silo".into(),
         };
         let catalog = adapter.refresh(&core, &conn).expect("Silo refresh");
-        assert_eq!(catalog.connection, Some(conn.clone()));
+        assert!(catalog.connection == Some(conn.clone()), "the connection is kept");
         assert_eq!(catalog.files.len(), 1);
         let id = format!("{}item1", prefix(Kind::Silo, &conn));
         assert_eq!(id, "silo-test-item1");

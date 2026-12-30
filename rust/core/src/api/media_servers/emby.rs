@@ -119,6 +119,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Clone)]
+    #[derive(Debug)]
     struct Seen {
         method: String,
         url: String,
