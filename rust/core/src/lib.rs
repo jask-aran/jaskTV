@@ -1855,6 +1855,13 @@ impl Core {
                     let _ = request.respond(cors(Response::from_string("").with_status_code(204)));
                     return;
                 }
+                // An import file may be up to 64 MiB: read on its own before the API's small body limit.
+                if *request.method() == tiny_http::Method::Post
+                    && rest.len() == 2 && rest[0] == "import" && rest[1] == "file"
+                {
+                    self.api.import_upload(request, query);
+                    return;
+                }
                 let mut body = Vec::new();
                 if *request.method() == tiny_http::Method::Post {
                     let _ = std::io::Read::read_to_end(
@@ -1863,8 +1870,13 @@ impl Core {
                     );
                 }
                 let rest: Vec<&str> = rest.to_vec();
-                if let ["subtitles", what @ ..] = &rest[..] {
-                    self.api.subtitles_reply(request, what.first().copied().unwrap_or(""), query, body);
+                let subtitles = match &rest[..] {
+                    ["subtitles"] => Some(""),
+                    ["subtitles", first, ..] if *first != "addons" => Some(*first),
+                    _ => None,
+                };
+                if let Some(what) = subtitles {
+                    self.api.subtitles_reply(request, what, query, body);
                     return;
                 }
                 if body.is_empty() && matches!(rest[..], ["live"]) {

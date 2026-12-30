@@ -75,7 +75,7 @@ fn eocd(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Always refuses every kind with the same words, without touching disk, the network or a Core.
-pub(super) fn tivimate_preview(bytes: &[u8]) -> Result<Preview, String> {
+pub(in crate::api) fn tivimate_preview(bytes: &[u8]) -> Result<Preview, String> {
     let _ = identify_tivimate(bytes);
     Err(REFUSED.to_string())
 }

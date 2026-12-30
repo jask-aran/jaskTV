@@ -83,6 +83,9 @@ pub struct Api {
     live_pages: live_pages::Pages,
     addons: addons::Addons,
     subtitles: subtitles::Subtitles,
+    subtitle_addons: subtitle_addons::SubtitleAddons,
+    /// Offers just listed, by opaque id: their language and name for the track's meta (never their URL).
+    addon_offers: Mutex<Vec<(String, String, String, Instant)>>,
     jellyfin: jellyfin::Jellyfin,
     remote_media: remote_media::RemoteMedia,
     watched: Mutex<Option<Watched>>,
@@ -512,7 +515,7 @@ fn add_playlist(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let value = json!({ "name": name, "kind": kind, "url": url, "username": opt(&username), "password": opt(&password),
         "macAddress": opt(&mac), "epgUrl": opt(&text("epgUrl")), "userAgent": ua, "liveFormat": "HLS", "enabled": true });
     let uid = jasktv_engine::crypto::random_secret(12);
-    match core.link.put_record("pl", &uid, value) {
+    match core.link.put_and_share("pl", &uid, value, |r| core.lan.share(r)) {
         Ok(()) => (200, json!({ "ok": true, "uid": uid })),
         Err(e) => (400, json!({ "error": e })),
     }
@@ -926,6 +929,8 @@ impl Api {
             debrid: debrid::Debrid::new(),
             addons: addons::Addons::at(&dir),
             subtitles: subtitles::Subtitles::at(&dir),
+            subtitle_addons: subtitle_addons::SubtitleAddons::at(&dir),
+            addon_offers: Mutex::new(Vec::new()),
             jellyfin: jellyfin::Jellyfin::new(dir.clone()),
             remote_media: remote_media::RemoteMedia::new(dir.join("remote-media.cache")),
             watched: Mutex::new(None),
@@ -1282,6 +1287,9 @@ impl Api {
         query: &HashMap<String, String>,
         body: Option<&[u8]>,
     ) -> Option<(u16, Value)> {
+        if let Some(answer) = self.plus_routes(core, parts, query, body) {
+            return Some(answer);
+        }
         let view_key = if body.is_none() {
             view_cache_key(parts, query).map(|k| profiles::view_of(k, &core.link.profile()))
         } else {
@@ -1329,9 +1337,26 @@ impl Api {
             [what @ ("save" | "save-batch")] if body.is_some_and(downloads::for_the_server) => return Some(downloads::save_there(core, what, body)),
             ["jellyfin", "discover"] => return Some(jellyfin::discover()),
             ["jellyfin"] => return Some((200, self.jellyfin.status(core))),
-            ["addons"] => return Some((200, self.addons.status(core))),
+            ["addons"] => return Some((200, self.addon_status(core))),
             ["addons", "opened"] => return Some((200, self.addons.opened(query.get("k").map_or("", String::as_str)))),
-            ["addons", action] if body.is_some() => return Some(self.addons.action(core, action, body)),
+            ["addons", "rows"] if body.is_some() => {
+                let v = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
+                return Some(match self.addons.set_row(core, &v) {
+                    Ok(()) => {
+                        let _ = core.lan.tell_all(json!({ "type": "settingsChanged", "what": "addons" }));
+                        (200, self.addon_status(core))
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                });
+            }
+            ["addons", action] if body.is_some() => {
+                let (code, mut v) = self.addons.action(core, action, body);
+                if code == 200 && matches!(action, "add" | "remove" | "limit") {
+                    v = self.addon_status(core);
+                    let _ = core.lan.tell_all(json!({ "type": "settingsChanged", "what": "addons" }));
+                }
+                return Some((code, v));
+            }
             ["jellyfin", action] if body.is_some() => {
                 return Some(self.jellyfin.action(core, action, body))
             }
@@ -1714,23 +1739,27 @@ impl Api {
             },
             ["sources", kind @ ("movie" | "show"), id] => match id.parse::<i64>() {
                 Ok(id) => {
+                    self.ensure_local_title(core, *kind == "show", id);
                     let n = |k: &str| query.get(k).and_then(|v| v.parse::<i64>().ok());
                     let at = n("s").zip(n("e"));
-                    (
-                        200,
-                        self.sources(
-                            core,
-                            &ix,
-                            *kind == "show",
-                            id,
-                            at,
-                            query.get("torrents").is_some_and(|t| t == "1"),
-                            query.get("addons").is_some_and(|t| t == "1"),
-                            policy,
-                            &self.debrid,
-                            &self.titles,
-                        ),
-                    )
+                    let mut v = self.sources(
+                        core,
+                        &ix,
+                        *kind == "show",
+                        id,
+                        at,
+                        query.get("torrents").is_some_and(|t| t == "1"),
+                        query.get("addons").is_some_and(|t| t == "1"),
+                        policy,
+                        &self.debrid,
+                        &self.titles,
+                    );
+                    for row in v["sources"].as_array_mut().into_iter().flatten() {
+                        if let Some(note) = row["key"].as_str().and_then(sources::torrent_note) {
+                            row["note"] = json!(note);
+                        }
+                    }
+                    (200, v)
                 }
                 Err(_) => (400, json!({ "error": "bad id" })),
             },
@@ -1847,6 +1876,253 @@ impl Api {
             }
         }
         Some(response)
+    }
+
+    // ---- add-ons, debrid, subtitles, imports (plus) ----------------------------------------------------------------
+
+    /// The add-on status with every movie or series catalog row and whether it is shown.
+    fn addon_status(&self, core: &Core) -> Value {
+        let mut v = self.addons.status(core);
+        v["catalogs"] = serde_json::to_value(self.addons.catalogs(core)).unwrap_or_else(|_| json!([]));
+        v
+    }
+
+    /// Loads a local title's metadata when its stored copy has no external id to ask an add-on with yet.
+    fn ensure_local_title(&self, core: &Core, show: bool, id: i64) {
+        if id < ext_titles::LOCAL_BASE { return; }
+        let needs = match self.titles.stream_ref(show, id) {
+            Some((_, imdb)) => imdb.is_none(),
+            None => true,
+        };
+        if needs {
+            self.addons.load_title(core, &self.titles, show, id);
+        }
+    }
+
+    /// A local show's episodes from its stored metadata, each playable from the add-ons as any other episode row is.
+    fn local_episodes(&self, id: i64, positions: &serde_json::Map<String, Value>, policy: SourcePolicy) -> Vec<Value> {
+        let known = addons::positions_of(positions, true, id);
+        self.titles.episodes(id).into_iter().filter_map(|e| {
+            let s = e["season"].as_i64()?;
+            let n = e["episode"].as_i64()?;
+            let had = known.get(&Some((s, n)));
+            let key = had.map(|(k, _)| k.clone()).unwrap_or_else(|| addons::Key::any(true, id, Some((s, n)), policy));
+            Some(json!({ "season": s, "episode": n, "label": format!("S{s} E{n}"), "name": e["name"].clone(),
+                "origin": key.origin(), "overview": e["overview"].as_str().filter(|o| !o.trim().is_empty()),
+                "still": e["still"].clone(), "url": "", "mediaKey": key.text(), "position": had.map(|(_, p)| p) }))
+        }).collect()
+    }
+
+    /// What one media key is for an add-on subtitle request: its kind, Stremio video id, and a torrent's hash and size.
+    fn subtitle_target(&self, core: &Core, key: &str) -> Option<(bool, String, Option<String>, Option<u64>)> {
+        let (show, tmdb, at, hash, size) = if let Some(k) = addons::Key::parse(key) {
+            let hash = k.torrent().then(|| k.hash().0.to_string()).filter(|h| !h.is_empty());
+            let opened = self.opened_torrents.lock().unwrap().get(key).and_then(|t| t.size);
+            let size = opened.or_else(|| self.torrents.lock().unwrap().get(key).and_then(|t| t.size));
+            (k.show, k.tmdb, k.at, hash, size)
+        } else if let Some(id) = key.strip_prefix("own:") {
+            let files = media_files(core);
+            let f = files.iter().find(|f| f.id == id)?;
+            let show = f.kind == "episode";
+            let tmdb = f.tmdb?;
+            let at = if show {
+                Some((i64::from(f.season?), i64::from(f.episode?)))
+            } else {
+                None
+            };
+            (show, tmdb, at, None, Some(f.size))
+        } else {
+            let mut parts = key.splitn(3, '|');
+            let (kind, uid, rest) = (parts.next()?, parts.next()?, parts.next()?);
+            let ix = self.index()?;
+            let li = ix.logins.iter().position(|l| l.uid == uid)?;
+            match kind {
+                "movie" => (false, ix.film_of(li, rest)?, None, None, None),
+                "ep" => {
+                    let (series, _) = rest.split_once('/')?;
+                    let (tmdb, _, _) = ix.show_of(li, series)?;
+                    let tmdb = tmdb?;
+                    let eps = self.provider_episodes_cached(ix.as_ref(), li, series, &serde_json::Map::new());
+                    let e = eps.iter().find(|e| e["mediaKey"].as_str() == Some(key))?;
+                    (true, tmdb, Some((e["season"].as_i64()?, e["episode"].as_i64()?)), None, None)
+                }
+                _ => return None,
+            }
+        };
+        let id = if tmdb >= ext_titles::LOCAL_BASE {
+            self.titles.stream_ref(show, tmdb)?.0
+        } else {
+            details(core, show, tmdb)?.get("imdb")?.as_str()?.to_string()
+        };
+        let video = match (show, at) {
+            (false, _) => id,
+            (true, Some((s, e))) => format!("{id}:{s}:{e}"),
+            (true, None) => return None,
+        };
+        Some((show, video, hash, size))
+    }
+
+    fn subtitle_offers_route(&self, core: &Core, query: &HashMap<String, String>) -> (u16, Value) {
+        let k = query.get("k").map(String::as_str).unwrap_or("");
+        if k.is_empty() {
+            return (400, json!({ "error": "Expected a playing item." }));
+        }
+        // Asking is only ever for manifests that declare subtitles, and none installed means no metadata or manifest request.
+        let declares = self.addons.manifests(core).iter().any(|(_, m)| m.resources.iter().any(|r| r.name() == "subtitles"));
+        if !declares {
+            return (200, json!({ "offers": [], "silent": [] }));
+        }
+        let Some((show, video, hash, size)) = self.subtitle_target(core, k) else {
+            return (200, json!({ "offers": [], "silent": [] }));
+        };
+        let (offers, silent) = self.subtitle_addons.offers(core, &self.addons, show, &video, hash.as_deref(), size);
+        {
+            let mut held = self.addon_offers.lock().unwrap();
+            held.retain(|(_, _, _, at)| at.elapsed() < Duration::from_secs(150));
+            if held.len() > 500 { held.drain(..100); }
+            for o in &offers {
+                held.push((o.id.clone(), o.language.clone(), o.name.clone(), Instant::now()));
+            }
+        }
+        let rows: Vec<Value> = offers.iter().map(|o| json!({ "id": o.id, "language": o.language, "name": o.name, "addon": o.addon })).collect();
+        (200, json!({ "offers": rows, "silent": silent }))
+    }
+
+    fn subtitle_addon_get(&self, core: &Core, body: &[u8]) -> (u16, Value) {
+        let Some(v) = serde_json::from_slice::<Value>(body).ok().filter(Value::is_object) else {
+            return (400, json!({ "error": "Expected {k, offer}." }));
+        };
+        let offer = v["offer"].as_str().map(str::trim).unwrap_or("");
+        if offer.is_empty() {
+            return (400, json!({ "error": "Expected {k, offer}." }));
+        }
+        match self.subtitle_addons.fetch(core, offer) {
+            Ok(cues) => {
+                let held = self.addon_offers.lock().unwrap();
+                let (language, name) = held.iter().find(|(id, _, _, _)| id == offer)
+                    .map(|(_, language, name, _)| (language.clone(), name.clone())).unwrap_or_default();
+                drop(held);
+                let meta = json!({ "file": 0, "language": language, "name": name, "exact": false, "hearing": false,
+                    "forced": false, "made": "", "here": false });
+                (200, json!({ "track": { "meta": meta, "cues": cues } }))
+            }
+            Err(e) => (200, json!({ "error": e })),
+        }
+    }
+
+    fn debrid_route(&self, core: &Core, action: &str, body: &[u8]) -> (u16, Value) {
+        let Some(v) = serde_json::from_slice::<Value>(body).ok().filter(Value::is_object) else {
+            return (400, json!({ "error": "Expected a debrid request." }));
+        };
+        let Some(service) = debrid::Service::parse(v["service"].as_str().unwrap_or("")) else {
+            return (400, json!({ "error": "Choose TorBox, Premiumize or Real-Debrid." }));
+        };
+        let done = if action == "set" {
+            let key = v["key"].as_str().unwrap_or("");
+            self.debrid.set(core, service, key).map(|status| {
+                // Save was through put_record; share the committed setting and tell the app.
+                if let Some(setting) = core.link.synced(|s| s.settings.get("debrid").cloned()) {
+                    let _ = core.link.put_and_share("st", "debrid", setting, |r| core.lan.share(r));
+                }
+                status
+            })
+        } else {
+            self.debrid.remove(core, service)
+        };
+        match done {
+            Ok(status) => {
+                let _ = core.lan.tell_all(json!({ "type": "settingsChanged", "what": "debrid" }));
+                (200, status)
+            }
+            Err(e) => (400, json!({ "error": e })),
+        }
+    }
+
+    fn import_preview_json(core: &Core, body: &[u8]) -> (u16, Value) {
+        let Some(v) = serde_json::from_slice::<Value>(body).ok().filter(Value::is_object) else {
+            return (400, json!({ "error": "Expected an import request." }));
+        };
+        match import::preview(core, &v) {
+            Ok(p) => (200, preview_json(&p)),
+            Err(e) => (400, json!({ "error": e })),
+        }
+    }
+
+    fn import_file(&self, core: &Core, source: &str, bytes: &[u8], include_secrets: bool, targets: Value) -> (u16, Value) {
+        let done = match source {
+            "nuvio" => import::nuvio::plan(core, bytes, &targets, include_secrets),
+            "tivimate" => import::tivimate::tivimate_preview(bytes),
+            _ => Err("Choose a file to import.".into()),
+        };
+        match done {
+            Ok(p) => (200, preview_json(&p)),
+            Err(e) => (400, json!({ "error": e })),
+        }
+    }
+
+    /// POST /api/import/file?source=nuvio|tivimate: raw bytes up to 64 MiB, read here before the API's 256 KiB limit.
+    pub fn import_upload(&self, request: tiny_http::Request, query: HashMap<String, String>) -> bool {
+        let mut body = Vec::new();
+        let read = std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), (64 << 20) + 1), &mut body);
+        let (code, v) = if read.is_err() {
+            (400, json!({ "error": "That upload broke off." }))
+        } else if body.len() > 64 << 20 {
+            (400, json!({ "error": "That file is too large." }))
+        } else if let Some(core) = self.core.get().and_then(std::sync::Weak::upgrade) {
+            let source = query.get("source").map(String::as_str).unwrap_or("");
+            let include = query.get("includeSecrets").is_some_and(|v| v == "1" || v == "true");
+            let targets = query.get("targets").and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
+            self.import_file(&core, source, &body, include, targets)
+        } else {
+            (400, json!({ "error": "This isn't ready yet." }))
+        };
+        let mut reply = crate::json_response(v).with_status_code(code);
+        if let Ok(h) = tiny_http::Header::from_bytes("Access-Control-Allow-Origin", "*") {
+            reply = reply.with_header(h);
+        }
+        let _ = request.respond(reply);
+        true
+    }
+
+    /// The new routes, answered before the catalogue index or the home cache can hold them up.
+    pub(super) fn plus_routes(&self, core: &Core, parts: &[&str], query: &HashMap<String, String>, body: Option<&[u8]>) -> Option<(u16, Value)> {
+        match parts {
+            ["debrid"] if body.is_none() => Some((200, self.debrid.status(core))),
+            ["debrid", action @ ("set" | "remove")] if body.is_some() => Some(self.debrid_route(core, action, body.unwrap_or(&[]))),
+            ["debrid", _] => Some((404, json!({ "error": "no such API" }))),
+            ["import", "preview"] if body.is_some() => Some(Self::import_preview_json(core, body.unwrap_or(&[]))),
+            ["import", "apply"] if body.is_some() => Some(match plan_id(body.unwrap_or(&[])) {
+                Some(plan) => {
+                    let sink = ApiSink { core };
+                    match import::apply(core, &plan, &sink) {
+                        Ok(report) => (200, serde_json::to_value(report).unwrap_or(Value::Null)),
+                        Err(e) => (400, json!({ "error": e })),
+                    }
+                }
+                None => (400, json!({ "error": "Expected {plan}." })),
+            }),
+            ["import", "cancel"] if body.is_some() => Some(match plan_id(body.unwrap_or(&[])) {
+                Some(plan) => {
+                    import::cancel(&plan);
+                    (200, json!({ "ok": true }))
+                }
+                None => (400, json!({ "error": "Expected {plan}." })),
+            }),
+            ["import", "file"] => Some(match body {
+                Some(bytes) => {
+                    let source = query.get("source").map(String::as_str).unwrap_or("");
+                    let include = query.get("includeSecrets").is_some_and(|v| v == "1" || v == "true");
+                    let targets = query.get("targets").and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
+                    self.import_file(core, source, bytes, include, targets)
+                }
+                None => (400, json!({ "error": "Choose a file to import." })),
+            }),
+            ["import", _] => Some((404, json!({ "error": "no such API" }))),
+            ["subtitles", "addons"] if body.is_none() => Some(self.subtitle_offers_route(core, query)),
+            ["subtitles", "addons", "get"] if body.is_some() => Some(self.subtitle_addon_get(core, body.unwrap_or(&[]))),
+            ["subtitles", "addons", ..] => Some((404, json!({ "error": "no such API" }))),
+            _ => None,
+        }
     }
 
     // ---- playback -----------------------------------------------------------------------------------------------
@@ -3474,7 +3750,7 @@ impl Api {
         } else if key.starts_with("past|") {
             live_pages::past(core, key).map(|p| p.0)
         } else if key.starts_with("tor|") {
-            self.torrent_url(core, key, &host)
+            self.play_torrent(core, key, &host, &self.debrid)
         } else if let Some(id) = key.strip_prefix("own:") {
             core.media.as_ref().and_then(|m| m.file(id)).map(|p| {
                 format!(
@@ -3516,7 +3792,11 @@ impl Api {
     /// as the client reads; the answer goes from its own thread, so long plays don't hold the server's workers.
     /// A new play or a seek ends the same player's one before it (gate.rs).
     pub fn stream(&self, core: &Core, request: tiny_http::Request, key: &str, start: f64) {
-        let source = self.index().and_then(|ix| self.source(core, &ix, key));
+        let source = if key.starts_with("tor|") {
+            self.play_torrent(core, key, "127.0.0.1", &self.debrid).map(|u| (u, None))
+        } else {
+            self.index().and_then(|ix| self.source(core, &ix, key))
+        };
         let (Some((input, agent)), Some((ffmpeg, _))) = (source, crate::skips::tools()) else {
             let _ = request
                 .respond(tiny_http::Response::from_string("can't open that").with_status_code(404));
@@ -3774,6 +4054,8 @@ impl Api {
             let recent: Vec<Value> = owned.iter().take(20).map(|o| o.card.clone()).collect();
             shelves.insert(shelves.len().min(1), json!({ "id": "server-recent", "title": "Recently added to your server", "style": "posters", "items": recent }));
         }
+        // Enabled add-on catalogs below the rest; with none installed this reads nothing and asks nothing.
+        shelves.extend(self.addons.rows(core, &self.titles, shows));
         // The hero's logo art, from TMDB's details (cached here, so the title page then opens at once).
         if logos {
             // At most six TMDB detail fetches (cached by meta): bounded and in featured order.
@@ -3885,6 +4167,10 @@ impl Api {
         let read: Vec<&ShowCopy> = preferred.iter().chain(resumed).collect();
         let unread: Vec<&ShowCopy> = read.iter().copied().filter(|c| !self.series_here(ix, c.login, &c.series)).collect();
         // TMDB and the playlists have nothing to do with each other: whoever isn't known yet is asked at the same time.
+        let local = id >= ext_titles::LOCAL_BASE;
+        if wait && local {
+            self.addons.load_title(core, &self.titles, show, id);
+        }
         let d = if wait {
             std::thread::scope(|scope| {
                 for c in &unread {
@@ -4003,7 +4289,9 @@ impl Api {
             }
             let set = pref.as_deref().and_then(addons::Key::parse);
             let from_addons = with_addons || set.is_some() || !addons::positions_of(&positions, true, id).is_empty();
-            if from_addons && !wait && !addons::episodes_here(core, id) {
+            if local {
+                episodes = self.local_episodes(id, &positions, policy);
+            } else if from_addons && !wait && !addons::episodes_here(core, id) {
                 if !coming.contains(&"files") { coming.push("files"); }
             } else if from_addons {
                 episodes = self.with_addon_episodes(core, id, &own_files, episodes, &positions, set, policy);
@@ -4223,7 +4511,11 @@ impl Api {
         let ix = self.index()?;
         let free = login_of(core, key).is_none_or(|login| GATE.play(&login, key, None, core.provider.streams_allowed(&login), false));
         crate::skips::note_playback();
-        let (url, agent) = self.source(core, &ix, key)?;
+        let (url, agent) = if key.starts_with("tor|") {
+            (self.play_torrent(core, key, "127.0.0.1", &self.debrid)?, None)
+        } else {
+            self.source(core, &ix, key)?
+        };
         let url = match url.starts_with("http") {
             true if free => self.redirected(&url, agent.as_deref()),
             true => self.known_redirect(&url).unwrap_or(url),
@@ -4330,6 +4622,15 @@ impl Api {
                 }
             }
         });
+        // Imported titles saved in the profile's "xp" rows are on the watchlist too.
+        for show in [false, true] {
+            for row in self.titles.imported(core, show) {
+                if row["saved"] != true { continue; }
+                if let Some(id) = row["tmdb"].as_i64().filter(|id| seen.insert((show, *id))) {
+                    out.push((show, id));
+                }
+            }
+        }
         out
     }
 
@@ -4418,8 +4719,27 @@ impl Api {
                         .remove_and_share("fv", &key, |r| core.lan.share(r))?;
                 }
             }
+            if id >= ext_titles::LOCAL_BASE {
+                self.clear_imported_saved(core, show, id)?;
+            }
         }
         Ok(())
+    }
+
+    /// Takes an imported title off the watchlist: its "xp" rows lose their saved mark for this profile.
+    fn clear_imported_saved(&self, core: &Core, show: bool, id: i64) -> Result<(), String> {
+        let Some((item, _)) = self.titles.stream_ref(show, id) else { return Ok(()) };
+        let profile = core.link.profile();
+        let prefix = format!("p:{profile}|ext|{}|{item}|", if show { "series" } else { "movie" });
+        let rows: Vec<(String, Value)> = core.link.synced(|s| {
+            s.shared.iter().filter(|((c, k), v)| c == "xp" && k.as_str().starts_with(prefix.as_str()) && v["saved"] == true).map(|((_, k), v)| {
+                let mut next = v.clone();
+                next["saved"] = json!(false);
+                (k.clone(), next)
+            }).collect::<Vec<(String, Value)>>()
+        });
+        if rows.is_empty() { return Ok(()); }
+        core.link.put_many("xp", rows, |r| core.lan.share(r))
     }
 
     /// Set (or clear) the source the user chose for a title/episode in the selector: stored in the
@@ -4664,6 +4984,21 @@ impl Api {
             shown += usize::from(core.link.synced(|s| still_watching(s, &profile, &item)));
             out.push(item);
         }
+        // Imported progress, history and saved titles come after positions, newest first like the rest.
+        for show in [false, true] {
+            for row in self.titles.imported(core, show) {
+                let identity = row["identity"].as_str().unwrap_or("").to_string();
+                if identity.is_empty() || !seen_titles.insert(identity.clone()) {
+                    continue;
+                }
+                if shown >= WATCHING_SHOWN && only.as_ref().is_some_and(|o| !o.contains(&identity)) {
+                    continue;
+                }
+                shown += usize::from(core.link.synced(|s| still_watching(s, &profile, &row)));
+                out.push(row);
+            }
+        }
+        out.sort_by(|a, b| b["updated_at"].as_i64().unwrap_or(0).cmp(&a["updated_at"].as_i64().unwrap_or(0)));
         out
     }
 
@@ -5823,8 +6158,48 @@ const SHOW_QUERY: &str = "append_to_response=aggregate_credits,images,content_ra
 
 const FILM_QUERY: &str = "append_to_response=credits,images,release_dates,recommendations,reviews&include_image_language=en,null";
 
+/// One import preview as the routes answer it, with when its plan stops being usable.
+fn preview_json(p: &import::Preview) -> Value {
+    json!({ "plan": p.plan.as_str(), "source": p.source, "expires": p.expires(), "summary": p.summary,
+        "warnings": p.warnings, "samples": p.samples, "apply": p.apply })
+}
+
+fn plan_id(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.get("plan")?.as_str().map(str::trim).filter(|p| !p.is_empty()).map(String::from)
+}
+
+/// Playlist additions from an imported plan go through the same validation as the settings form.
+struct ApiSink<'a> {
+    core: &'a Core,
+}
+
+impl import::PlaylistSink for ApiSink<'_> {
+    fn add(&self, item: import::PlaylistDraft) -> Result<String, String> {
+        let body = json!({ "name": item.name, "kind": item.kind, "url": item.url, "username": item.username,
+            "password": item.password, "macAddress": item.mac, "userAgent": item.agent });
+        let bytes = serde_json::to_vec(&body).map_err(|_| "That playlist couldn't be sent.".to_string())?;
+        let (code, v) = add_playlist(self.core, Some(&bytes));
+        if code == 200 {
+            Ok(v["uid"].as_str().unwrap_or("").to_string())
+        } else {
+            Err(v["error"].as_str().unwrap_or("That playlist couldn't be added.").to_string())
+        }
+    }
+}
+
 /// TMDB's details as the title page shows them (the app's `TitleMeta`, with the same requests so the cache is shared).
 fn details(core: &Core, show: bool, id: i64) -> Option<Value> {
+    if id >= ext_titles::LOCAL_BASE {
+        let mut page = core.api.titles.details(show, id)?;
+        // An add-on stream request takes the external id here: its IMDb id, else a custom add-on id.
+        if page["imdb"].is_null() {
+            if let Some((item, _)) = core.api.titles.stream_ref(show, id) {
+                if !item.is_empty() { page["imdb"] = json!(item); }
+            }
+        }
+        return Some(page);
+    }
     if id <= 0 || id >= MADE_UP {
         return if show { None } else { crate::free::details(id) };
     }
@@ -6024,6 +6399,9 @@ fn season(core: &Core, id: &str, n: &str) -> Value {
     let (Ok(id), Ok(n)) = (id.parse::<i64>(), n.parse::<i64>()) else {
         return json!([]);
     };
+    if id >= ext_titles::LOCAL_BASE {
+        return Value::Array(core.api.titles.episodes(id).into_iter().filter(|e| e["season"].as_i64() == Some(n)).collect());
+    }
     let Some(o) = tmdb(core, &format!("tv/{id}/season/{n}"), "") else {
         return json!([]);
     };
@@ -7268,3 +7646,7 @@ mod multiview_route_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "plus_tests.rs"]
+mod plus_tests;

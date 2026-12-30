@@ -8,7 +8,7 @@
 //! (api/profiles.rs:7). Overflows, unknown categories, and settings/collections/plugins are listed and skipped.
 //! Saved keys and media-server logins are never copied or shown; they are only counted when secrets were asked for.
 //!
-//! J6's `Source::Nuvio(Value)` carries `{"addons":[url…],"profiles":[{"profile":id|null,"new":name|null,
+//! J6's `Source::Nuvio(Value)` carries `{"profiles":[{"target":id|null,"name":name|null,"addons":[url…],
 //! "items":[{show,item,at,p,d,t,saved,watched,meta}…]}]}`; J8 only plans, J6 applies it.
 
 use super::*;
@@ -73,23 +73,31 @@ fn parse_up_to(bytes: &[u8], most: usize) -> Result<Vec<BackupProfile>, String> 
 
 /// Builds a preview plan from the backup bytes and remembers it in J6's pending plans (RAM only). Reads this
 /// account's profiles, never writes any record or fetches anything on the network.
-pub(super) fn plan(core: &Core, bytes: &[u8], targets: &Value, include_secrets: bool) -> Result<Preview, String> {
+pub(in crate::api) fn plan(core: &Core, bytes: &[u8], targets: &Value, include_secrets: bool) -> Result<Preview, String> {
     let backup = parse(bytes)?;
     let here = profiles_here(core);
-    let mapped = map(&backup, &here, targets, include_secrets)?;
+    let Mapped { addons, profiles, summary, warnings, samples, apply } = map(&backup, &here, targets, include_secrets)?;
+    // J6's apply reads {"profiles":[{"target":id|null,"name":…,"addons":[…],"items":[…]}]}; account add-ons go once.
+    let mut entries: Vec<Value> = Vec::new();
+    if !addons.is_empty() {
+        entries.push(json!({ "target": "main", "name": "", "addons": addons, "items": [] }));
+    }
+    for p in profiles {
+        entries.push(json!({ "target": p["profile"], "name": p["new"], "items": p["items"] }));
+    }
     let id = jasktv_engine::crypto::random_secret(18);
     let plan = Plan {
-        source: Source::Nuvio(json!({ "addons": mapped.addons, "profiles": mapped.profiles })),
+        source: Source::Nuvio(json!({ "profiles": entries })),
         include_secrets,
         target: core.link.profile(),
     };
     let preview = Preview {
         plan: PlanId(id),
         source: "nuvio",
-        summary: mapped.summary,
-        warnings: mapped.warnings,
-        samples: mapped.samples,
-        apply: mapped.apply,
+        summary,
+        warnings,
+        samples,
+        apply,
     };
     super::store(plan, preview)
 }
