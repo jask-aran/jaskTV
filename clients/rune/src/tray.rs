@@ -320,6 +320,12 @@ fn follow(handle: AppHandle<State>) {
         let (mut alone, mut trimmed): (Option<std::time::Instant>, bool) = (None, false);
         let mut signed_in = false;
         loop {
+            // A window waits for its first picture before core is asked; a tray with no window has no picture to wait for.
+            if !crate::startup::glance_ready(asleep()) {
+                if !visiting() { tell(&handle); }
+                let _ = NEWS.wait_timeout(CHOICES.lock().unwrap(), std::time::Duration::from_millis(100));
+                continue;
+            }
             let g = jasktv_core::glance();
             if !visiting() { tell(&handle); }
             // Signed out from another device, with no window to see it.
@@ -408,8 +414,9 @@ pub fn show(handle: &AppHandle<State>, on: bool) {
     if tray.is_some() { return; }
     let picture = match TrayIcon::from_png(include_bytes!("../assets/tray.png")) { Ok(p) => p, Err(e) => { eprintln!("jasktv: tray picture: {e}"); return; } };
     let app = handle.clone();
+    let g = if crate::startup::glance_ready(asleep()) { jasktv_core::glance() } else { None };
     let spec = TraySpec::new(ID, "zedTV", picture).tooltip("zedTV")
-        .menu(menu(jasktv_core::glance().as_ref()).0);
+        .menu(menu(g.as_ref()).0);
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => open(&app),
         TrayEvent::Menu(id) => picked(&app, id.as_str()),

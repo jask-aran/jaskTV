@@ -4847,7 +4847,7 @@ impl State {
     fn follow_pc(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EVERY: f64 = 5.0;
         // Core's glance parses the media library under its lock; a first picture must not wait for that.
-        if !crate::startup::ready() {
+        if !crate::startup::glance_ready(false) {
             tx.wake_after(std::time::Duration::from_millis(100));
             return false;
         }

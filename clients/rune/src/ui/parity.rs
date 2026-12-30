@@ -972,6 +972,8 @@ fn a_computer_waits_for_the_first_picture_before_its_glance() {
     if cfg!(any(target_arch = "wasm32", target_os = "android")) { return; }
     {
         let _ready = ReadyForTest::new(false);
+        assert!(crate::startup::glance_ready(true), "a tray with no window has no first picture to wait for");
+        assert!(!crate::startup::glance_ready(false), "a window waits for its first picture");
         let mut rt = runtime(|s| { s.pc = Some(serde_json::json!({ "shared": true })); });
         rt.update(|s, tx| assert!(!s.follow_pc(100.0, tx), "nothing is asked before the first picture"));
         assert!(rt.state.pc.is_some(), "the old glance stays when no new one is asked");

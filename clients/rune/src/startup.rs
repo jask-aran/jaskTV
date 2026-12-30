@@ -54,6 +54,10 @@ pub fn ready() -> bool {
 #[cfg(test)]
 pub(crate) fn set_ready_for_test(on: Option<bool>) { TEST_READY.with(|c| c.set(on)); }
 
+/// Whether a desktop glance may ask core now: a window waits for its first picture, a tray with no window has none to wait for.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+pub fn glance_ready(windowless: bool) -> bool { windowless || ready() }
+
 /// Whether the launch is still being timed: what poll and the view ask before looking at pictures.
 pub fn open() -> bool { !DONE.load(Ordering::Relaxed) }
 
