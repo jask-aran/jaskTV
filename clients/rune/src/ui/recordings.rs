@@ -639,6 +639,9 @@ mod tests {
         assert!(rt.presented("rec-clash").is_some());
         assert!(text(&rt, "Blue Planet II") && text(&rt, "Let it record") && text(&rt, "Keep watching"));
         assert!(text(&rt, "Living room TV") && text(&rt, "Alice’s phone"));
+        // The test runtime has no app poll: run the one that sees the clash and puts a TV's remote on the recording answer.
+        rt.update(|s, tx| { let now = s.clock; s.poll_recordings(now, tx); });
+        frames(&mut rt, 4);
         if on_tv() {
             // A remote's first focus lands on the answer that records; the recordings poll is what asks for it.
             rt.update(|s, tx| { let _ = s.poll_recordings(0.0, tx); });
