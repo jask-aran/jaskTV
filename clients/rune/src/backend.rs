@@ -111,7 +111,7 @@ pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Dura
     let key = media_key(url).filter(|k| !k.starts_with("live%7C"))?;
     let path = resolved.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     if place == Place::Here || !resolved.starts_with("http") || path.ends_with(".m3u8") || path.ends_with(".mpd") { return None; }
-    let film = crate::film::Film::open(key, resolved, (u64::from(memory_mb) << 20).saturating_sub(QUEUES), delay);
+    let film = crate::film::Film::open(key, url, resolved, (u64::from(memory_mb) << 20).saturating_sub(QUEUES), delay);
     // Your own server is there whenever it is asked, so a minute of it is plenty.
     if place.own() { film.set_ahead(60.0); }
     Some(film)
