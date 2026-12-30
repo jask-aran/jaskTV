@@ -16,13 +16,15 @@ pub(super) mod read;
 
 /// How long an offer's token and the add-ons' answer for a film or episode are kept.
 const OFFER_TTL: Duration = Duration::from_secs(120);
-/// How long one subtitle file may take to arrive.
+/// How long one subtitle file may take to arrive, redirects included.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How large one subtitle file may be, and the most offers one answer may hold.
 const LARGEST: u64 = 4 << 20;
 const MOST_OFFERS: usize = 200;
 /// How many films' or episodes' offers are remembered at once.
 const MOST_QUERIES: usize = 32;
+/// The shared reader rescans a line's text for every '<' before a '>'; more tags than this in one line are refused.
+const MOST_TAGS: usize = 32;
 
 /// One subtitle an add-on offers. `url` stays in core: it can hold the add-on's configuration or keys.
 #[derive(Clone, PartialEq)]
@@ -30,12 +32,15 @@ pub(super) struct Offer {
     /// Opaque core token, not the add-on's own id.
     pub id: String,
     pub addon: String,
+    addon_id: String,
     url: String,
     pub language: String,
     pub name: String,
 }
 
 struct Held {
+    /// The film or episode and its extras, without the add-on list.
+    media: String,
     key: String,
     at: Instant,
     offers: Vec<Offer>,
@@ -44,6 +49,7 @@ struct Held {
 
 pub(super) struct SubtitleAddons {
     http: ureq::Agent,
+    timeout: Duration,
     ttl: Duration,
     held: Mutex<Vec<Held>>,
 }
@@ -55,19 +61,19 @@ impl SubtitleAddons {
 
     fn with(timeout: Duration, ttl: Duration) -> SubtitleAddons {
         let http = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout.min(Duration::from_secs(5))).timeout(timeout).user_agent("jaskTV").build();
-        SubtitleAddons { http, ttl, held: Mutex::new(Vec::new()) }
+        SubtitleAddons { http, timeout, ttl, held: Mutex::new(Vec::new()) }
     }
 
     /// The subtitle offers for one film or episode, and the add-ons that didn't answer. Asking is the only time an
     /// add-on is contacted for subtitles, and only add-ons whose manifest declares the resource are asked.
     pub(super) fn offers(&self, core: &Core, addons: &Addons, show: bool, video: &str, hash: Option<&str>, size: Option<u64>) -> (Vec<Offer>, Vec<String>) {
-        let all = addons.manifests(core).into_iter().map(|(a, m)| (a.name.clone(), a, m)).collect();
+        let all = addons.manifests(core).into_iter().map(|(a, m)| (a.id.clone(), a.name.clone(), a, m)).collect();
         self.offer_list(all, |a, res, kind, id, extra| addons.resource_json(core, a, res, kind, id, extra), show, video, hash, size)
     }
 
     fn offer_list<T: Sync>(
         &self,
-        all: Vec<(String, T, Manifest)>,
+        all: Vec<(String, String, T, Manifest)>,
         ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Sync,
         show: bool,
         video: &str,
@@ -80,7 +86,17 @@ impl SubtitleAddons {
         }
         let kind = if show { "series" } else { "movie" };
         let size_text = size.map(|n| n.to_string());
-        let key = format!("{kind}\0{video}\0{}\0{}", hash.unwrap_or(""), size_text.as_deref().unwrap_or(""));
+        let media = format!("{kind}\0{video}\0{}\0{}", hash.unwrap_or(""), size_text.as_deref().unwrap_or(""));
+        let mut identity = String::new();
+        for (id, name, _, m) in &all {
+            if declares(m, "subtitles", kind, video) {
+                identity.push_str(id);
+                identity.push('\0');
+                identity.push_str(name);
+                identity.push('\0');
+            }
+        }
+        let key = format!("{media}\0{identity}");
         {
             // Expired answers are let go on the next request, never by a timer.
             let mut held = self.held.lock().unwrap();
@@ -96,11 +112,12 @@ impl SubtitleAddons {
         if let Some(s) = size_text.as_deref() {
             extra.push(("videoSize", s));
         }
-        let asking: Vec<(String, &T)> = all.iter().filter(|(_, _, m)| declares(m, "subtitles", kind, video)).map(|(name, item, _)| (name.clone(), item)).collect();
+        let asking: Vec<(String, String, &T)> = all.iter().filter(|(_, _, _, m)| declares(m, "subtitles", kind, video))
+            .map(|(id, name, item, _)| (id.clone(), name.clone(), item)).collect();
         // One slow add-on shouldn't hold up the others.
         let ask = &ask;
         let answers: Vec<Result<Value, String>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = asking.iter().map(|(_, item)| {
+            let jobs: Vec<_> = asking.iter().map(|(_, _, item)| {
                 let (kind, video, extra) = (kind, video, &extra);
                 scope.spawn(move || ask(*item, "subtitles", kind, video, extra))
             }).collect();
@@ -109,7 +126,7 @@ impl SubtitleAddons {
         let mut offers: Vec<Offer> = Vec::new();
         let mut silent: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for ((name, _), answer) in asking.iter().zip(answers) {
+        for ((id, name, _), answer) in asking.iter().zip(answers) {
             match answer {
                 // An add-on with nothing for it, as some say with a 404.
                 Ok(Value::Null) => {}
@@ -119,14 +136,13 @@ impl SubtitleAddons {
                         if offers.len() >= MOST_OFFERS {
                             break;
                         }
-                        let Some(url) = row["url"].as_str().and_then(web_address) else { continue };
+                        let Some(url) = row["url"].as_str().and_then(|u| web_address(&self.http, u)) else { continue };
                         let language = words(&row["lang"], 32).to_ascii_lowercase();
                         if language.is_empty() || !seen.insert(url.clone()) {
                             continue;
                         }
-                        let label = words(&row["label"], 160);
-                        let shown = if label.is_empty() { language.clone() } else { label };
-                        offers.push(Offer { id: jasktv_engine::crypto::random_secret(18), addon: name.clone(), url, language, name: shown });
+                        let shown = label_for(&row["label"], &url, &language);
+                        offers.push(Offer { id: jasktv_engine::crypto::random_secret(18), addon: name.clone(), addon_id: id.clone(), url, language, name: shown });
                     }
                 }
                 Err(_) => silent.push(name.clone()),
@@ -134,41 +150,55 @@ impl SubtitleAddons {
         }
         {
             let mut held = self.held.lock().unwrap();
-            held.retain(|h| h.at.elapsed() < self.ttl);
+            held.retain(|h| h.at.elapsed() < self.ttl && h.media != media);
             if held.len() >= MOST_QUERIES {
                 held.remove(0);
             }
-            held.push(Held { key, at: Instant::now(), offers: offers.clone(), silent: silent.clone() });
+            held.push(Held { media, key, at: Instant::now(), offers: offers.clone(), silent: silent.clone() });
         }
         (offers, silent)
     }
 
-    /// Fetches one offered subtitle, checks it is readable text, and returns its cues. The token must still be live.
-    pub(super) fn fetch(&self, _core: &Core, offer_id: &str) -> Result<Vec<read::Cue>, String> {
-        self.fetch_offer(offer_id)
+    /// Fetches one offered subtitle, checks it is readable text, and returns its cues. The token must still be live and
+    /// its add-on still installed.
+    pub(super) fn fetch(&self, core: &Core, offer_id: &str) -> Result<Vec<read::Cue>, String> {
+        let installed: Vec<String> = core.api.addons.manifests(core).into_iter().map(|(a, _)| a.id).collect();
+        self.fetch_offer(offer_id, &installed)
     }
 
-    fn fetch_offer(&self, offer_id: &str) -> Result<Vec<read::Cue>, String> {
+    fn fetch_offer(&self, offer_id: &str, installed: &[String]) -> Result<Vec<read::Cue>, String> {
         let offer = {
             let mut held = self.held.lock().unwrap();
             held.retain(|h| h.at.elapsed() < self.ttl);
             held.iter().flat_map(|h| &h.offers).find(|o| o.id == offer_id).cloned()
         };
         let Some(offer) = offer else { return Err("That subtitle offer has expired. Look again.".into()) };
+        if !installed.iter().any(|id| id == &offer.addon_id) {
+            return Err("That subtitle add-on isn’t installed any more.".into());
+        }
         let bytes = self.download(&offer.url)?;
         let text = read::decode(&bytes, &offer.language).ok_or_else(|| "The letters in that subtitle can’t be read.".to_string())?;
+        if !tags_are_sane(&text) {
+            return Err("That subtitle file has too many tags.".into());
+        }
         let cues = read::cues(&text);
         if cues.is_empty() { Err("There’s nothing to show in that subtitle.".into()) } else { Ok(cues) }
     }
 
-    /// The file behind a link from an add-on: plain HTTP(S) only, every redirect checked again, no cookies or keys.
+    /// The file behind a link from an add-on: plain HTTP(S) only, every redirect resolved and checked again, no
+    /// cookies or keys, one deadline for the whole fetch.
     fn download(&self, url: &str) -> Result<Vec<u8>, String> {
         let bad = || "That subtitle address can’t be used.".to_string();
         let away = || "Couldn’t fetch that subtitle. Try again.".to_string();
         let too_big = || "That subtitle file is too large.".to_string();
-        let mut at = web_address(url).ok_or_else(bad)?;
+        let mut at = web_address(&self.http, url).ok_or_else(bad)?;
+        let until = Instant::now() + self.timeout;
         for _ in 0..5 {
-            let reply = match self.http.get(&at).set("Accept-Encoding", "identity").call() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(away());
+            }
+            let reply = match self.http.get(&at).timeout(left).set("Accept-Encoding", "identity").call() {
                 Ok(r) => r,
                 Err(ureq::Error::Status(_, _)) => return Err(away()),
                 Err(_) => return Err(away()),
@@ -176,8 +206,9 @@ impl SubtitleAddons {
             let status = reply.status();
             if (300..400).contains(&status) {
                 let to = reply.header("Location").ok_or_else(bad)?;
-                let to = addons::redirect(&at, to.trim()).ok_or_else(bad)?;
-                at = web_address(&to).ok_or_else(bad)?;
+                let current = self.http.get(&at).request_url().map_err(|_| bad())?;
+                let next = current.as_url().join(to.trim()).map_err(|_| bad())?;
+                at = web_address(&self.http, next.as_str()).ok_or_else(bad)?;
                 continue;
             }
             if status != 200 {
@@ -203,13 +234,13 @@ impl Default for SubtitleAddons {
     }
 }
 
-/// Whether a manifest declares a resource for this kind and id, respecting its types and id prefixes when given.
+/// Whether a manifest declares a resource for this kind and id. Short resources take the manifest's types and
+/// prefixes; a full resource's own prefixes replace them, and none means any id.
 fn declares(m: &Manifest, what: &str, kind: &str, id: &str) -> bool {
     m.resources.iter().any(|r| match r {
         ManifestResource::Short(name) => name == what && fits(&m.types, &m.prefixes, kind, id),
         ManifestResource::Full { name, types, prefixes } if name == what => {
             let types = if types.is_empty() { &m.types } else { types };
-            let prefixes = if prefixes.is_empty() { &m.prefixes } else { prefixes };
             fits(types, prefixes, kind, id)
         }
         _ => false,
@@ -220,25 +251,49 @@ fn fits(types: &[String], prefixes: &[String], kind: &str, id: &str) -> bool {
     (types.is_empty() || types.iter().any(|t| t == kind)) && (prefixes.is_empty() || prefixes.iter().any(|p| !p.is_empty() && id.starts_with(p)))
 }
 
-/// A link we will fetch: HTTP(S), a host, and no embedded login or whitespace.
-fn web_address(raw: &str) -> Option<String> {
+/// A link we will fetch: HTTP(S), a host, and no embedded login or whitespace, parsed as the HTTP client will.
+fn web_address(http: &ureq::Agent, raw: &str) -> Option<String> {
     let url = raw.trim();
     if url.len() < 8 || url.len() > 4096 || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).or_else(|| {
-        if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) { Some(&url[7..]) }
-        else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) { Some(&url[8..]) }
-        else { None }
-    })?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    (!authority.is_empty() && !authority.contains('@')).then(|| url.to_string())
+    let authority = url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let request = http.get(url);
+    let parsed = request.request_url().ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.host().is_empty() {
+        return None;
+    }
+    let inner = parsed.as_url();
+    if !inner.username().is_empty() || inner.password().is_some() {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 /// Some words from a JSON value, single spaced and no longer than `most` letters.
 fn words(v: &Value, most: usize) -> String {
     let text = v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     text.chars().take(most).collect()
+}
+
+/// A display label that never carries the download link or its host: those can hold the add-on's keys.
+fn label_for(v: &Value, url: &str, language: &str) -> String {
+    let label = words(v, 160);
+    let lower = label.to_ascii_lowercase();
+    let host = url.split("://").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).unwrap_or("").to_ascii_lowercase();
+    let link = lower.contains("://") || label.contains(url) || (!host.is_empty() && lower.contains(&host));
+    if label.is_empty() || link { language.to_string() } else { label }
+}
+
+/// The shared reader rescans from each '<' to the next '>', so a line dense with them is refused before it is read.
+fn tags_are_sane(text: &str) -> bool {
+    text.lines().all(|line| line.bytes().filter(|b| *b == b'<').take(MOST_TAGS + 1).count() <= MOST_TAGS)
 }
 
 #[cfg(test)]
@@ -253,8 +308,12 @@ mod tests {
         }
     }
 
-    fn candidate(name: &str, resources: Vec<ManifestResource>, types: &[&str], prefixes: &[&str]) -> (String, String, Manifest) {
-        (name.into(), name.into(), manifest(resources, types, prefixes))
+    fn candidate(name: &str, resources: Vec<ManifestResource>, types: &[&str], prefixes: &[&str]) -> (String, String, String, Manifest) {
+        (name.into(), name.into(), name.into(), manifest(resources, types, prefixes))
+    }
+
+    fn installed(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
     }
 
     fn answer(rows: Value) -> Value {
@@ -278,6 +337,9 @@ mod tests {
                     "/away" => tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", "file:///etc/passwd")),
                     "/big" => tiny_http::Response::new(tiny_http::StatusCode(200), Vec::new(), std::io::Cursor::new(vec![b'x'; (LARGEST + 16) as usize]), None, None),
                     "/junk" => tiny_http::Response::from_string("not subtitles at all"),
+                    "/subs/one.srt" => tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", "?v=2")),
+                    "/subs/one.srt?v=2" => tiny_http::Response::from_string("1\r\n00:00:01,000 --> 00:00:02,500\r\nQuery\r\n"),
+                    "/brackets" => tiny_http::Response::from_string(format!("1\r\n00:00:01,000 --> 00:00:02,000\r\n{}>\r\n", "<".repeat(100_000))),
                     _ => tiny_http::Response::from_string("").with_status_code(404),
                 };
                 let _ = r.respond(response);
@@ -293,6 +355,29 @@ mod tests {
             for r in server.incoming_requests() {
                 std::thread::sleep(Duration::from_millis(600));
                 let _ = r.respond(tiny_http::Response::from_string("1\r\n00:00:01,000 --> 00:00:02,000\r\nLate\r\n"));
+            }
+        });
+        base
+    }
+
+    fn chain() -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let head = |n: &'static str, v: &str| tiny_http::Header::from_bytes(n, v).unwrap();
+                let url = r.url().to_string();
+                let n = url.strip_prefix("/r").and_then(|s| s.parse::<u32>().ok());
+                let response = match n {
+                    Some(n) if n < 4 => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        let to = format!("/r{}", n + 1);
+                        tiny_http::Response::from_string("").with_status_code(302).with_header(head("Location", to.as_str()))
+                    }
+                    Some(_) => tiny_http::Response::from_string("1\r\n00:00:01,000 --> 00:00:02,000\r\nChain\r\n"),
+                    None => tiny_http::Response::from_string("").with_status_code(404),
+                };
+                let _ = r.respond(response);
             }
         });
         base
@@ -317,7 +402,9 @@ mod tests {
         }, true, "tt123:1:2", Some("abc123"), Some(99));
         assert_eq!(silent, Vec::<String>::new());
         let asked = asked.lock().unwrap();
-        assert_eq!(asked.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["Every", "Shows"]);
+        let mut names: Vec<&str> = asked.iter().map(|a| a.0.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Every", "Shows"], "workers may answer in any order");
         assert_eq!(offers.iter().map(|o| (o.addon.as_str(), o.language.as_str(), o.name.as_str())).collect::<Vec<_>>(), [("Every", "eng", "Every label"), ("Shows", "eng", "Shows label")]);
         // Every ask names the resource, kind and episode id, with hash and size as extras.
         for (_, res, kind, id, extra) in asked.iter() {
@@ -333,8 +420,23 @@ mod tests {
             Ok(Value::Null)
         }, false, "tt7", None, None);
         assert!(list.is_empty() && silent.is_empty(), "a 404 is neither an offer nor a failure");
-        assert_eq!(calls.lock().unwrap().iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Films", "Unfiltered"]);
-        assert!(calls.lock().unwrap().iter().all(|c| c.1.is_empty()), "no hash or size means no extras");
+        let calls = calls.lock().unwrap();
+        let mut names: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Films", "Unfiltered"], "workers may answer in any order");
+        assert!(calls.iter().all(|c| c.1.is_empty()), "no hash or size means no extras");
+    }
+
+    #[test]
+    fn a_full_resource_without_prefixes_takes_any_id() {
+        let s = SubtitleAddons::default();
+        let all = vec![candidate("Any", vec![ManifestResource::Full { name: "subtitles".into(), types: vec!["series".into()], prefixes: vec![] }], &["series"], &["tt"])];
+        let (offers, silent) = s.offer_list(all, |_: &String, _: &str, kind: &str, id: &str, _: &[(&str, &str)]| {
+            assert_eq!((kind, id), ("series", "kitsu:123:1"));
+            Ok(answer(json!([one("https://any.example/a.srt", "en", "Any")])))
+        }, true, "kitsu:123:1", None, None);
+        assert!(silent.is_empty());
+        assert_eq!(offers.len(), 1, "a full resource with no idPrefixes is not limited by the manifest's prefixes");
     }
 
     #[test]
@@ -345,6 +447,23 @@ mod tests {
         let only_streams = vec![candidate("Streams", vec![ManifestResource::Short("stream".into())], &["movie"], &[])];
         let (offers, silent) = s.offer_list(only_streams, |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| panic!("asked without a subtitles resource"), false, "tt1", None, None);
         assert!(offers.is_empty() && silent.is_empty());
+    }
+
+    #[test]
+    fn adding_or_removing_an_addon_changes_the_offers_and_old_tokens() {
+        let s = SubtitleAddons::default();
+        let (video, hash, size) = ("tt7", Some("h7"), Some(4242));
+        let (offers, _) = s.offer_list(Vec::new(), |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| panic!("asked with no add-ons"), false, video, hash, size);
+        assert!(offers.is_empty());
+        let rows = json!([one("http://127.0.0.1:1/a.srt", "en", "A")]);
+        let all = vec![candidate("Sub", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, video, hash, size);
+        assert_eq!(offers.len(), 1, "a new add-on is asked instead of the cached empty answer");
+        let old = offers[0].id.clone();
+        assert_eq!(s.fetch_offer(&old, &[]).unwrap_err(), "That subtitle add-on isn’t installed any more.");
+        assert_eq!(s.fetch_offer(&old, &installed(&["Other"])).unwrap_err(), "That subtitle add-on isn’t installed any more.");
+        let (offers, _) = s.offer_list(Vec::new(), |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| panic!("asked after removal"), false, video, hash, size);
+        assert!(offers.is_empty(), "a removed add-on's cached offers are not returned again");
     }
 
     #[test]
@@ -371,6 +490,23 @@ mod tests {
             ("es", "Spanish", "https://a.example/caps.srt"),
         ]);
         assert!(offers.iter().all(|o| o.id.len() >= 16 && !o.id.contains("a.example")), "the token says nothing of the link");
+    }
+
+    #[test]
+    fn a_bad_port_is_skipped_and_a_label_that_echoes_the_link_is_replaced() {
+        let s = SubtitleAddons::default();
+        let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let echoed = "https://example.invalid/a.srt?token=fixture";
+        let embedded = "https://example.invalid/b.srt?token=secret";
+        let rows = json!([
+            one("https://example.invalid:bad/a.srt", "en", "Bad port"),
+            one(echoed, "en", echoed),
+            { "id": "x", "url": embedded, "lang": "es", "label": format!("Spanish {embedded}") },
+        ]);
+        let (offers, silent) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt1", None, None);
+        assert!(silent.is_empty());
+        assert_eq!(offers.iter().map(|o| (o.language.as_str(), o.name.as_str())).collect::<Vec<_>>(), [("en", "en"), ("es", "es")]);
+        assert!(offers.iter().all(|o| !o.name.contains("token") && !o.name.contains("example.invalid")), "a link never becomes display text");
     }
 
     #[test]
@@ -402,8 +538,9 @@ mod tests {
         let (offers, silent) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(json!(rows.clone()))), false, "tt9", None, None);
         assert!(silent.is_empty());
         assert_eq!(offers.len(), 5, "the FTP link is never offered");
-        let get = |i: usize| s.fetch_offer(&offers[i].id);
-        assert_eq!(get(0).unwrap(), (1.0, 2.5, "0,0,Default,,0,0,0,,Hello".to_string()));
+        let inst = installed(&["A"]);
+        let get = |i: usize| s.fetch_offer(&offers[i].id, &inst);
+        assert_eq!(get(0).unwrap(), vec![(1.0, 2.5, "0,0,Default,,0,0,0,,Hello".to_string())]);
         assert_eq!(get(1).unwrap(), get(0).unwrap(), "a redirect within HTTP is followed");
         assert_eq!(get(2).unwrap_err(), "That subtitle address can’t be used.");
         assert_eq!(get(3).unwrap_err(), "That subtitle file is too large.");
@@ -412,16 +549,49 @@ mod tests {
     }
 
     #[test]
+    fn a_query_redirect_stays_on_the_file() {
+        let base = serve();
+        let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
+        let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let rows = json!([one(&format!("{base}/subs/one.srt"), "en", "One")]);
+        let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt8", None, None);
+        assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap(), vec![(1.0, 2.5, "0,0,Default,,0,0,0,,Query".to_string())]);
+    }
+
+    #[test]
+    fn a_fetch_uses_one_deadline_across_redirects() {
+        let base = chain();
+        let s = SubtitleAddons::with(Duration::from_millis(250), Duration::from_secs(60));
+        let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let rows = json!([one(&format!("{base}/r0"), "en", "Chain")]);
+        let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt4", None, None);
+        assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
+    }
+
+    #[test]
+    fn a_long_run_of_opening_brackets_is_refused() {
+        let base = serve();
+        let s = SubtitleAddons::with(Duration::from_secs(2), Duration::from_secs(60));
+        let all = vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let rows = json!([one(&format!("{base}/brackets"), "en", "Tags")]);
+        let (offers, _) = s.offer_list(all, move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt3", None, None);
+        let started = Instant::now();
+        assert_eq!(s.fetch_offer(&offers[0].id, &installed(&["A"])).unwrap_err(), "That subtitle file has too many tags.");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn a_slow_file_times_out_and_an_expired_token_cannot_be_used_again() {
         let slow = slow();
         let s = SubtitleAddons::with(Duration::from_millis(120), Duration::from_millis(80));
         let all = || vec![candidate("A", vec![ManifestResource::Short("subtitles".into())], &["movie"], &[])];
+        let inst = installed(&["A"]);
         let rows = json!([one(&format!("{slow}/late.srt"), "en", "Late")]);
         let (offers, _) = s.offer_list(all(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(rows.clone())), false, "tt5", None, None);
-        assert_eq!(s.fetch_offer(&offers[0].id).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
+        assert_eq!(s.fetch_offer(&offers[0].id, &inst).unwrap_err(), "Couldn’t fetch that subtitle. Try again.");
         let (fresh, _) = s.offer_list(all(), move |_: &String, _: &str, _: &str, _: &str, _: &[(&str, &str)]| Ok(answer(json!([one("https://a.example/a.srt", "en", "A")]))), false, "tt6", None, None);
         std::thread::sleep(Duration::from_millis(120));
-        assert_eq!(s.fetch_offer(&fresh[0].id).unwrap_err(), "That subtitle offer has expired. Look again.");
+        assert_eq!(s.fetch_offer(&fresh[0].id, &inst).unwrap_err(), "That subtitle offer has expired. Look again.");
         // The old offer's answer is gone too, so asking again goes to the add-on afresh.
         let asked = Arc::new(Mutex::new(0));
         let count = asked.clone();
