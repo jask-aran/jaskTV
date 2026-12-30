@@ -27,7 +27,7 @@ pub struct Picture {
 impl PartialEq for Picture { fn eq(&self, other: &Picture) -> bool { self.id == other.id } }
 
 /// What is up at one moment.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Subtitles {
     /// As the file has it ("eng"), or nothing.
     pub language: String,
@@ -35,6 +35,18 @@ pub struct Subtitles {
     pub script: Option<Arc<Script>>,
     pub cues: Vec<Cue>,
     pub picture: Option<Picture>,
+}
+impl PartialEq for Subtitles {
+    fn eq(&self, other: &Subtitles) -> bool {
+        self.language == other.language
+            && match (&self.script, &other.script) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+            && self.cues == other.cues
+            && self.picture == other.picture
+    }
 }
 impl Subtitles {
     pub fn is_empty(&self) -> bool { self.cues.is_empty() && self.picture.is_none() }
@@ -320,8 +332,23 @@ impl Default for AssStyle {
 }
 
 /// The head of an ASS file: the size its numbers are for, and its styles.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Script { wide: f32, tall: f32, styles: Vec<AssStyle> }
+
+#[cfg(test)]
+thread_local! { static SCRIPT_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// How many times two ASS scripts were compared by content since the last call.
+#[cfg(test)]
+pub(crate) fn take_script_compares() -> usize { SCRIPT_COMPARES.with(|c| c.replace(0)) }
+
+impl PartialEq for Script {
+    fn eq(&self, other: &Script) -> bool {
+        #[cfg(test)]
+        SCRIPT_COMPARES.with(|c| c.set(c.get() + 1));
+        self.wide == other.wide && self.tall == other.tall && self.styles == other.styles
+    }
+}
 
 impl Script {
     pub fn of(head: &str) -> Script {

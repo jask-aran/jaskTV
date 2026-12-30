@@ -12,6 +12,23 @@ fn up(script: Option<&str>, events: &[&str]) -> Subtitles {
 }
 fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0005 }
 
+/// A script shared by two snapshots is the same without comparing its styles; separate copies are still compared by content.
+#[test]
+fn a_shared_ass_script_is_not_compared_again() {
+    let script = Arc::new(Script::of(HEAD));
+    let one = Subtitles { script: Some(script.clone()), ..Default::default() };
+    let two = Subtitles { script: Some(script), ..Default::default() };
+    let _ = take_script_compares();
+    assert_eq!(one, two);
+    assert_eq!(take_script_compares(), 0, "a shared ASS script's styles were compared again");
+    let separate = Subtitles { script: Some(Arc::new(Script::of(HEAD))), ..Default::default() };
+    assert_eq!(one, separate, "two copies of the same script are equal");
+    assert!(take_script_compares() > 0, "separate scripts are compared by their content");
+    let other = Subtitles { script: Some(Arc::new(Script::of("[Script Info]\nPlayResX: 640\n"))), ..Default::default() };
+    assert_ne!(one, other);
+    assert_ne!(one, Subtitles::default(), "a script is not no script");
+}
+
 #[test]
 fn plain_text_keeps_its_italics_breaks_and_places() {
     let got = lines(&up(None, &["0,0,Default,,0,0,0,,{\\i1}Who is there?{\\i0}\\NIt is {me} \\o/ & co", "1,0,Default,,0,0,0,,{\\an8}{\\c&HFFFF&}Up here{\\c} {\\b1}now{\\b0}"]), true);
