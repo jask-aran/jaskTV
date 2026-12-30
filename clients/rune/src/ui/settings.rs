@@ -435,6 +435,9 @@ fn keys(s: &State) -> Vec<El> {
 /// Whether Android-only controls are here: an Android phone, or the tests that run the phone layout on a computer.
 fn android_phone(android: bool, phone: bool, test: bool) -> bool { (android || test) && phone }
 
+/// Whether navigation sounds play here: a TV on an app with an audio player, not the silent website.
+fn nav_sounds_here(wasm: bool, on_tv: bool) -> bool { on_tv && !wasm }
+
 fn playback(s: &State) -> Vec<El> {
     let p = &s.prefs;
     #[allow(unused_mut)]
@@ -560,7 +563,9 @@ fn look(s: &State) -> Vec<El> {
             s.set_prefs(|p| p.haptics = i as u8, tx); haptics::say(Feel::On);
         })));
     }
-    if on_tv() { screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx)))); }
+    if nav_sounds_here(cfg!(target_arch = "wasm32"), on_tv()) {
+        screen.push(setting("Navigation sounds", None, toggle("nav-sounds", p.nav_sounds, |s, tx| s.set_prefs(|p| p.nav_sounds = !p.nav_sounds, tx))));
+    }
     let mut posters = vec![
         setting("Titles under posters", None, toggle("show-card-titles", p.show_card_titles(on_tv()), |s, tx| s.set_prefs(|p| p.show_card_titles = Some(!p.show_card_titles(on_tv())), tx))),
         setting_choice("Selected posters grow", None, segmented("card-grow", &["8%", "10%", "12%", "15%"], grow, |s, i, tx| s.set_prefs(|p| p.card_grow = Some([8, 10, 12, 15][i]), tx))),
@@ -718,6 +723,13 @@ mod tests {
         assert!(!android_phone(true, false, false), "an Android TV");
         assert!(!android_phone(false, true, false), "a phone preview on a computer");
         assert!(android_phone(false, true, true), "tests run the phone layout on a computer");
+    }
+
+    #[test]
+    fn navigation_sounds_are_not_offered_on_the_silent_website() {
+        assert!(nav_sounds_here(false, true), "a TV app with a player");
+        assert!(!nav_sounds_here(true, true), "the website's TV is silent");
+        assert!(!nav_sounds_here(false, false), "not on a computer or phone");
     }
 
     #[test]
