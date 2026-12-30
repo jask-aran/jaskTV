@@ -398,7 +398,7 @@ fn send_request(method: &str, url: &str, conn: &Connection, client_id: &str) -> 
 }
 
 fn fetch_metadata(conn: &Connection, client_id: &str, item: &str) -> Result<Value, String> {
-    let path = format!("/library/metadata/{}", crate::search::enc(item));
+    let path = format!("/library/metadata/{}?includeGuids=1", crate::search::enc(item));
     let value = get_json_at(&conn.base, &conn.token, client_id, &path)?;
     value
         .get("MediaContainer")
@@ -461,7 +461,7 @@ impl Plex {
             if !seen_sections.insert((kind.to_string(), key.clone())) {
                 continue;
             }
-            let path = format!("/library/sections/{}/all", crate::search::enc(&key));
+            let path = format!("/library/sections/{}/all?includeGuids=1", crate::search::enc(&key));
             let items = fetch_pages(conn, client_id, &path, 100_000)?;
             if kind == "movie" {
                 movies.extend(items.into_iter().filter(|v| v.get("type").and_then(Value::as_str) == Some("movie")));
@@ -477,7 +477,7 @@ impl Plex {
         let mut episodes = Vec::new();
         for chunk in shows.chunks(40) {
             let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
-            let path = format!("/library/metadata/{}/allLeaves", ids.join(","));
+            let path = format!("/library/metadata/{}/allLeaves?includeGuids=1", ids.join(","));
             let leaves = fetch_pages(conn, client_id, &path, 100_000)?;
             episodes.extend(leaves.into_iter().filter(|v| v.get("type").and_then(Value::as_str) == Some("episode")));
         }
@@ -836,6 +836,33 @@ mod tests {
         let (url, transcode) = p.stream_url_at(&c, "client", "101");
         assert_eq!(url, format!("{}/library/parts/11/file.mkv", fake.base));
         assert!(!transcode && !url.contains("tok"), "token stays in headers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn section_leaves_and_metadata_requests_ask_for_guids() {
+        let fake = Fake::start(|_, url| match url.split('?').next().unwrap() {
+            "/library/sections/all" => (200, json!({"MediaContainer": {"Directory": [section("1", "movie"), section("2", "show")]}}).to_string()),
+            "/library/sections/1/all" => (200, json!({"MediaContainer": {"Metadata": [movie()]}}).to_string()),
+            "/library/sections/2/all" => (200, json!({"MediaContainer": {"Metadata": [show()]}}).to_string()),
+            "/library/metadata/300/allLeaves" => (200, json!({"MediaContainer": {"Metadata": [episode()]}}).to_string()),
+            "/library/metadata/101" => (200, json!({"MediaContainer": {"Metadata": [movie()]}}).to_string()),
+            "/status/sessions/history/all" => (200, json!({"MediaContainer": {"Metadata": []}}).to_string()),
+            _ => (404, String::new()),
+        });
+        let (link, dir) = link("guids");
+        let c = conn(&fake.base, "tok");
+        Plex::default().refresh_link(&link, "client", &c).expect("refresh");
+        // A fresh adapter has no cached part for 101, so stream_url_at fetches its metadata.
+        let (url, _) = Plex::default().stream_url_at(&c, "client", "101");
+        assert_eq!(url, format!("{}/library/parts/11/file.mkv", fake.base));
+        let seen = fake.requests();
+        for path in ["/library/sections/1/all", "/library/sections/2/all", "/library/metadata/300/allLeaves", "/library/metadata/101"] {
+            let asked = seen
+                .iter()
+                .any(|(_, url, _)| url.split('?').next() == Some(path) && query(url).get("includeGuids").map(String::as_str) == Some("1"));
+            assert!(asked, "{path} must ask for includeGuids=1");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
