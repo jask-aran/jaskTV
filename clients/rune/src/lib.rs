@@ -6445,8 +6445,8 @@ impl State {
 
     /// The art the background takes its colour from: the open title, the hero, the first search result or the first
     /// thing you're watching.
-    fn current_art(&self) -> Option<String> {
-        let pick = |c: &Card| c.poster.clone().or(c.backdrop.clone());
+    fn current_art(&self) -> Option<&str> {
+        fn pick(c: &Card) -> Option<&str> { c.poster.as_deref().or(c.backdrop.as_deref()) }
         if let Some(o) = self.open.last() { return pick(&o.card); }
         if let Some(r) = &self.results { return r.first().and_then(pick); }
         match self.dest {
@@ -6456,7 +6456,7 @@ impl State {
                 let h = self.homes[i].as_ref()?;
                 h.featured.get(self.hero[i] % h.featured.len().max(1)).and_then(pick)
             }
-            Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.clone().or_else(|| pick(&w.card)))
+            Dest::Library | Dest::Home => self.watching.iter().find_map(|w| w.art.as_deref().or_else(|| pick(&w.card)))
                 .or_else(|| self.library.as_ref().and_then(|l| l.watchlist.iter().chain(&l.owned).find_map(pick))),
             Dest::Live | Dest::Settings => None,
         }
@@ -8280,6 +8280,12 @@ fn up_hold_tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
 }
 
+/// `now` when it differs from what was kept, copied inside `copy` only then: poll runs on
+/// every wake and frame, and the same focus key or artwork URL need not be copied each time.
+fn changed_copy<'a>(kept: Option<&str>, now: Option<&'a str>, copy: impl FnOnce(&'a str) -> String) -> Option<Option<String>> {
+    (kept != now).then(|| now.map(copy))
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.enter();
     #[cfg(all(target_arch = "wasm32", feature = "demo"))]
@@ -8585,11 +8591,11 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_reminders(tx);
     changed |= s.poll_preview(tx);
     // TV focus ticks: a D-pad move that actually changes the focused key plays the nav tick.
-    let now_focus = tx.focused().map(str::to_owned);
-    crate::trace::note_focus(now_focus.as_deref());
-    if now_focus != s.last_focus_key {
-        let prev_focus = s.last_focus_key.clone();
-        s.last_focus_key = now_focus.clone();
+    let focus = changed_copy(s.last_focus_key.as_deref(), tx.focused(), |k| k.to_owned());
+    crate::trace::note_focus(match &focus { Some(f) => f.as_deref(), None => s.last_focus_key.as_deref() });
+    if let Some(focus) = focus {
+        let prev_focus = s.last_focus_key.take();
+        s.last_focus_key = focus;
         // TV: the waves stir on an actual focus change here, not on every raw key (see
         // `on_key`, which no longer stirs on TV) — repeats and edge no-ops move nothing.
         if ui::tv_layout() && s.play.is_none() { s.stir(tx); }
@@ -8612,7 +8618,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // it) never scroll: only a crossing observed within the grace window does.
             let live = s.dest.is_live_page().then(|| s.live.scroller());
             if up_flag_fresh(set_at, now)
-                && let Some(scroller) = up_crossing_top(prev_focus.as_deref(), now_focus.as_deref(), true, live) {
+                && let Some(scroller) = up_crossing_top(prev_focus.as_deref(), s.last_focus_key.as_deref(), true, live) {
                 scroll_page_top(tx, scroller);
                 changed = true;
             }
@@ -8621,7 +8627,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // with the target. A hold that already fired keeps `tv_ok_down` until its key-up
         // consumes it (opening the menu legitimately moves focus into the menu), and a
         // pointer hold keeps its ring (keyboard focus is not the pointer's target).
-        if !s.tv_long_fired && s.tv_ok_down.as_ref().is_some_and(|(_, k)| now_focus.as_deref() != Some(k.as_str())) {
+        if !s.tv_long_fired && s.tv_ok_down.as_ref().is_some_and(|(_, k)| s.last_focus_key.as_deref() != Some(k.as_str())) {
             // Latch like the arrow gate: repeats of the still-held OK must not re-arm a
             // hold on the newly focused control; the release is swallowed in `on_key_up`.
             s.tv_long_fired = true;
@@ -8900,8 +8906,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.waves_last = now;
     let mut tint_moving = false;
     if waves_mode != "off" && waves_on_screen {
-        let art = s.current_art();
-        if art != s.art {
+        if let Some(art) = changed_copy(s.art.as_deref(), s.current_art(), |u| u.to_owned()) {
             s.art = art.clone();
             if let Some(url) = art { s.tint(url); } else { s.ink_target = ink_tones([0.16, 0.17, 0.18]); }
         }
@@ -12852,6 +12857,19 @@ mod tests {
         assert_eq!(desktop_header_title_opacity_target(95.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(96.0), 0.0);
         assert_eq!(desktop_header_title_opacity_target(10_000.0), 0.0);
+    }
+
+    #[test]
+    fn unchanged_focus_and_artwork_are_not_copied_every_poll() {
+        let mut copies = 0;
+        for _ in 0..60 {
+            assert!(changed_copy(Some("hero-0"), Some("hero-0"), |s| { copies += 1; s.to_owned() }).is_none());
+            assert!(changed_copy(None::<&str>, None::<&str>, |s| { copies += 1; s.to_owned() }).is_none());
+        }
+        assert_eq!(copies, 0, "same focus and artwork were copied");
+        assert_eq!(changed_copy(Some("hero-0"), Some("hero-1"), |s| { copies += 1; s.to_owned() }).flatten().as_deref(), Some("hero-1"));
+        assert_eq!(changed_copy(Some("hero-0"), None, |s| { copies += 1; s.to_owned() }), Some(None::<String>));
+        assert_eq!(copies, 2, "a changed focus or artwork is copied once");
     }
 
     #[test]
