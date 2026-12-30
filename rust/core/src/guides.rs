@@ -979,7 +979,7 @@ mod tests {
         assert_eq!(g.deferral_checks.load(std::sync::atomic::Ordering::Relaxed), 1, "a quiet guide deferral checked again");
         let other = link.clone();
         let mover = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(std::time::Duration::from_millis(80));
             other.sign_in_moved_for_test();
         });
         let at = std::time::Instant::now();

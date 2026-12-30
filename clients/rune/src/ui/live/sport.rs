@@ -1850,7 +1850,7 @@ pub(super) fn choose_page(s: &State, w: f32) -> El {
     let mut list: Vec<El> = codes.into_iter().map(|r| {
         let on = d.regions.contains(&r);
         let k = r.clone();
-        pick(format!("pick-region-{r}"), region_name(&r), on).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.regions, &k); })
+        pick(format!("pick-region-{r}"), &region_name(&r), on).stop().on_press(move |s: &mut State| if let Some(d) = &mut s.live.draft { flip(&mut d.regions, &k); })
     }).collect();
     let next = others.first().map_or(String::new(), |r| format!("pick-region-{r}"));
     if !all && !others.is_empty() { list.push(pick("more-countries".into(), t!("More countries"), false).stop().on_press(move |s: &mut State, tx: &mut Tx| show_more(s, tx, "countries", &next))); }
