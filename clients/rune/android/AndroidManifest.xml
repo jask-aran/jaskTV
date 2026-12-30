@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- "Alexa, pause" on a Fire TV (TvVoice.kt). Amazon's own: other devices don't know it. -->
+    <uses-permission android:name="com.amazon.permission.media.session.voicecommandcontrol" />
 
     <!-- For as long as a film goes from here to a TV (CastService.kt). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -29,9 +31,6 @@
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-
-    <!-- "Alexa, pause" on a Fire TV (TvVoice.kt). Amazon's own: other devices don't know it. -->
-    <uses-permission android:name="com.amazon.permission.media.session.voicecommandcontrol" />
 
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />

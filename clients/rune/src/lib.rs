@@ -2,11 +2,11 @@
 //! search, title pages, the player) drawn by Rune's GPU renderer, from the jaskTV server's /api. The same code runs
 //! natively on Windows and in the browser.
 
+mod app_icon;
 mod icons;
 mod model;
 mod nav_grid;
 mod notices;
-mod app_icon;
 mod held;
 mod in_use;
 mod net;
