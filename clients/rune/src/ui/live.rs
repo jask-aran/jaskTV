@@ -170,10 +170,10 @@ pub(crate) struct Guide {
     /// The tab a page inside Live TV goes back to.
     under: View,
     sport: SportFeed,
-    sport_at: f64,
+    pub(crate) sport_at: f64,
     sport_pending: bool,
     tv: TvFeed,
-    tv_at: f64,
+    pub(crate) tv_at: f64,
     tv_pending: bool,
     /// The Sport tab: one sport or all, the day shown (none: today), the week grid or a day's list, the game chosen.
     only: Option<String>,
@@ -217,7 +217,7 @@ pub(crate) struct Guide {
     programme: Option<(String, i64)>,
     /// All channels and the picker: a country's channels, the kind shown, and the one chosen with all its streams.
     browse: Browse,
-    browse_at: f64,
+    pub(crate) browse_at: f64,
     browse_pending: bool,
     region: Option<String>,
     channel_kind: Option<&'static str>,
@@ -244,7 +244,7 @@ pub(crate) struct Guide {
     /// What On now offers, once asked for, and when to ask again.
     now_feed: Option<Now>,
     now_pending: bool,
-    now_at: f64,
+    pub(crate) now_at: f64,
     /// Games whose score was asked for while scores are hidden.
     revealed: std::collections::HashSet<String>,
     /// The channel that's playing with its programmes, the stream it was asked for by, and when to ask again.
@@ -277,7 +277,7 @@ pub(crate) struct Guide {
     x: f32,
     pending: bool,
     saving: bool,
-    refresh: f64,
+    pub(crate) refresh: f64,
     error: Option<&'static str>,
     /// Every live category there is, for the parental controls to list.
     pub(crate) categories: Vec<String>,
