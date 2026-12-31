@@ -53,6 +53,7 @@ pub(crate) struct Devices {
     pending: bool,
     generation: u64,
     play_attempt: u64,
+    handoff: Option<Handoff>,
     presence_at: f64,
     playing: Option<bool>,
     /// Send the next presence even if its playing/typing state did not change (Multiview panes moved).
@@ -173,6 +174,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
                             if s.devices.remote.is_some() { s.devices.for_tv = 0.0; }
                         }
                         s.devices.rows = Some(rows);
+                        finish_cast(s, tx);
                         typing::look_for_box(s, tx);
                         // Clear only the sticky fetch error: other notes (Text sent, Connection
                         // lost) describe the LAN command path, which a successful list poll
@@ -188,6 +190,10 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
             });
         }
         if !d.fetching { tx.wake_at_key(WakeKey::new(71), d.refresh); }
+    }
+    if s.devices.handoff.as_ref().is_some_and(|h| s.clock >= h.until) {
+        s.devices.handoff = None;
+        lost(s);
     }
     if open { typing::look_for_box(s, tx); }
     // While a TV keyboard is open, look for the devices that can type for this one, so the
@@ -333,6 +339,7 @@ pub fn close(s: &mut State) {
     d.for_tv = 0.0;
     (d.sure, d.over_button) = (None, false);
     d.pending = false;
+    d.handoff = None;
     d.note = None;
     d.read_error = false;
     d.typing.close_box();
@@ -391,31 +398,78 @@ fn lost(s: &mut State) {
     tell(s, crate::t!("Connection lost. Check both devices are on the same Wi-Fi.").into());
 }
 
+struct Handoff {
+    id: String,
+    key: String,
+    generation: String,
+    attempt: u64,
+    until: f64,
+    needs_release: bool,
+}
+
+impl Handoff {
+    fn ready(&self, p: &Value, attempt: u64, key: &str) -> bool {
+        self.attempt == attempt && self.key == key && p["generation"] == self.generation && p["key"] == self.key
+            && if self.needs_release { p["ready"] == true } else { p["playing"] == true }
+    }
+}
+
+/// The TV's own row must answer for this cast. A command receipt alone can't stop the player.
+fn finish_cast(s: &mut State, tx: &mut Tx) {
+    let Some(h) = &s.devices.handoff else { return };
+    let Some(row) = s.devices.rows.iter().flatten().find(|r| r["id"] == h.id) else { return };
+    if let Some(why) = row["problem"].as_str().map(str::to_string) {
+        s.devices.handoff = None;
+        s.devices.pending = false;
+        tell(s, why);
+        return;
+    }
+    let Some(play) = &s.play else { return };
+    if !h.ready(&row["presence"], s.devices.play_attempt, &play.item.media_key) { return; }
+    let Some(h) = s.devices.handoff.take() else { return };
+    s.stop(tx);
+    say(s);
+    show(s, None);
+    s.devices.remote = Some(h.id.clone());
+    if h.needs_release {
+        let command = json!({ "type": "released", "generation": h.generation, "key": h.key });
+        let generation = s.devices.generation;
+        send(s, &h.id, command, move |s, _, sent| {
+            if !sent && s.devices.generation == generation { s.devices.remote = None; lost(s); }
+        });
+    }
+}
+
 /// Sends the title to a TV receiver, and leaves its controls open: the film is fetched from here for as long as it plays.
 fn cast_to_tv(s: &mut State, id: &str) {
     if s.devices.pending { return; }
     let Some(c) = s.devices.choice.clone().or_else(|| current(s)).filter(Choice::goes_to_a_tv) else { return };
     let playing_here = s.devices.choice.is_none();
+    let needs_release = playing_here && (c.key.starts_with("movie|") || c.key.starts_with("ep|"));
     let attempt = s.devices.play_attempt;
     let generation = s.devices.generation;
     s.devices.pending = true;
     s.devices.note = None;
     s.devices.read_error = false;
     let item = c.item().map_or_else(|| json!({ "title": c.title, "positionMs": c.at, "durationMs": c.length }), |i| json!(i));
-    let command = json!({ "type": "cast", "key": c.key, "cast": item, "sound": c.sound, "words": c.words });
+    let key = c.key.clone();
+    let command = json!({ "type": "cast", "key": key, "cast": item, "sound": c.sound, "words": c.words, "handoff": needs_release });
     let (path, id) = (format!("/api/devices/{}/command", crate::enc(id)), id.to_string());
-    net::post_then(&s.handle, &path, command.to_string(), move |s, result, tx| {
-        let sent = result.as_ref().is_ok_and(|v| v["sent"] == true);
-        // The playlist may allow one stream, and the TV's comes from here.
-        if sent && playing_here && s.devices.play_attempt == attempt { s.stop(tx); }
-        else if s.devices.generation != generation { return; }
-        s.devices.pending = false;
-        if sent {
-            show(s, None);
-            s.devices.remote = Some(id);
-        } else {
-            let why = result.ok().and_then(|v| v["error"].as_str().map(str::to_string));
-            tell(s, why.unwrap_or_else(|| crate::t!("The TV couldn’t be reached. Try again.").to_string()));
+    net::post_then(&s.handle, &path, command.to_string(), move |s, result, _| {
+        if s.devices.generation != generation || s.devices.play_attempt != attempt { return; }
+        let accepted = result.as_ref().ok().filter(|v| v["sent"] == true && v["starting"] == true)
+            .and_then(|v| v["generation"].as_str()).filter(|g| !g.is_empty()).map(str::to_string);
+        match accepted {
+            Some(generation) if playing_here => {
+                s.devices.handoff = Some(Handoff { id, key, generation, attempt, until: s.clock + 45.0, needs_release });
+                s.devices.news = true;
+            }
+            Some(_) => { show(s, None); s.devices.remote = Some(id); }
+            None => {
+                s.devices.pending = false;
+                let why = result.ok().and_then(|v| v["error"].as_str().map(str::to_string));
+                tell(s, why.unwrap_or_else(|| crate::t!("The TV couldn’t be reached. Try again.").to_string()));
+            }
         }
     });
 }

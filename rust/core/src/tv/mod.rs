@@ -11,6 +11,7 @@ mod screen;
 mod sound;
 
 use crate::Core;
+use crate::api::gate::{GATE, TvPlay};
 use bytes::{Bytes, Place};
 use castv2::{Said, CONNECTION, MEDIA, RECEIVER};
 use door::Door;
@@ -73,7 +74,7 @@ pub(crate) struct Receivers {
 struct Session { id: String, orders: Sender<Order>, state: Arc<Mutex<State>>, thread: std::thread::JoinHandle<()> }
 
 enum Order {
-    Toggle, Pause, Seek { by: bool, ms: i64 }, Volume(f64), Stop,
+    Toggle, Pause, Seek { by: bool, ms: i64 }, Volume(f64), Stop, Released,
     /// Another film takes its place on the same TV, whose player stays open for it.
     Leave,
 }
@@ -82,6 +83,8 @@ enum Order {
 struct State {
     title: String,
     key: String,
+    generation: String,
+    ready: bool,
     item: Value,
     /// "loading", "playing", "paused", "ended", "stopped" or "failed".
     how: &'static str,
@@ -231,7 +234,7 @@ impl Receivers {
             let s = now.as_ref().filter(|n| n.0 == id).map(|n| &n.1);
             let presence = s.filter(|s| s.is_there()).map(|s| json!({
                 "title": s.title, "playing": s.how == "playing", "positionMs": s.ms_now(), "durationMs": s.length, "at": crate::link::now_ms(), "item": s.item, "key": s.key,
-                "detail": "", "starting": s.how == "loading",
+                "detail": "", "starting": s.how == "loading", "generation": s.generation, "ready": s.ready,
             }));
             json!({ "id": id, "name": f.name, "kind": "tv", "platform": if f.model.is_empty() { "Chromecast" } else { &f.model }, "browser": f.at.is_none(), "receiver": true, "near": true,
                 "presence": presence, "problem": s.filter(|s| s.how == "failed").map(|s| &s.why) })
@@ -247,9 +250,19 @@ impl Receivers {
         let order = match c["type"].as_str().unwrap_or("") {
             "cast" => {
                 return Some(match self.send(id, short, c) {
-                    Ok(()) => (200, json!({ "sent": true })),
+                    Ok(generation) => (200, json!({ "sent": true, "starting": true, "generation": generation })),
                     Err(why) => (200, json!({ "sent": false, "error": why })),
                 })
+            }
+            "released" => {
+                let now = self.now.lock().unwrap();
+                let sent = now.as_ref().filter(|s| s.id == id).is_some_and(|s| {
+                    let mut state = s.state.lock().unwrap();
+                    if !state.ready || c["generation"] != state.generation || c["key"] != state.key { return false; }
+                    state.ready = false;
+                    s.orders.send(Order::Released).is_ok()
+                });
+                return Some((200, json!({ "sent": sent })));
             }
             "playPause" => Order::Toggle,
             "pause" => Order::Pause,
@@ -264,7 +277,7 @@ impl Receivers {
         Some(if sent { (200, json!({ "sent": true })) } else { (200, json!({ "sent": false, "error": "Nothing plays there." })) })
     }
 
-    fn send(&self, id: &str, short: &str, c: &Value) -> Result<(), String> {
+    fn send(&self, id: &str, short: &str, c: &Value) -> Result<String, String> {
         self.look();
         let tv = self.all().into_iter().find(|(id, _)| id == short).map(|(_, f)| f).ok_or("That TV isn’t on this Wi-Fi any more.")?;
         let item = &c["cast"];
@@ -272,6 +285,13 @@ impl Receivers {
         if key.starts_with("live|") || key.starts_with("past|") {
             return Err("Live TV can’t go to this TV yet.".into());
         }
+        let core = self.core.get().and_then(Weak::upgrade).ok_or("The app is closing.")?;
+        let handoff = if c["handoff"] == true {
+            if !core.api.known_key(&core, &key) { return Err("That title can’t be opened right now.".into()); }
+            let login = core.api.login_of_key(&core, &key).ok_or("That film isn’t on a playlist here.")?;
+            Some(GATE.local_for_tv(&login, &key, core.provider.streams_allowed(&login)).ok_or("The player here can’t hand over that stream.")?)
+        } else { None };
+        let generation = jasktv_engine::random_hex(16);
         // Whether it is there at all is known at once. What it makes of the film comes later, in its row.
         let line = match tv.at {
             Some(at) => castv2::Line::open(at).map(Line::Cast),
@@ -279,9 +299,8 @@ impl Receivers {
         }.map_err(|_| format!("{} doesn’t answer. Is it on?", tv.name))?;
         let number = |k: &str| c[k].as_u64().map(|n| n as usize);
         let choice = Choice { sound: number("sound"), language: c["language"].as_str().unwrap_or("").into(), words: number("words") };
-        let state = Arc::new(Mutex::new(State { key: key.clone(), title: item["title"].as_str().unwrap_or("").into(), item: item.clone(), how: "loading", ms: item["positionMs"].as_i64().unwrap_or(0).max(0), length: item["durationMs"].as_i64().unwrap_or(0), ..State::default() }));
+        let state = Arc::new(Mutex::new(State { generation: generation.clone(), key: key.clone(), title: item["title"].as_str().unwrap_or("").into(), item: item.clone(), how: "loading", ms: item["positionMs"].as_i64().unwrap_or(0).max(0), length: item["durationMs"].as_i64().unwrap_or(0), ..State::default() }));
         let (orders, rx) = std::sync::mpsc::channel();
-        let core = self.core.get().and_then(Weak::upgrade).ok_or("The app is closing.")?;
         let mut now = self.now.lock().unwrap();
         let before = now.take();
         if let Some(b) = &before {
@@ -294,14 +313,15 @@ impl Receivers {
             if let Some(b) = before {
                 let _ = b.thread.join();
             }
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&core, line, &tv.name, &key, &choice, &state, &rx)));
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(&core, line, &tv.name, &key, &choice, &state, &rx, handoff)));
             let ended = run.unwrap_or_else(|_| Err("Something went wrong here.".into()));
             let mut s = state.lock().unwrap();
             s.ms = s.ms_now();
+            s.ready = false;
             (s.how, s.why) = match ended { Ok(how) => (how, String::new()), Err(why) => { eprintln!("tv: {why}"); ("failed", why) } };
         });
         *now = Some(Session { id: id.into(), orders, state: shown, thread });
-        Ok(())
+        Ok(generation)
     }
 }
 
@@ -334,18 +354,9 @@ const OPENS: Duration = Duration::from_secs(20);
 const BEGINS: Duration = Duration::from_secs(45);
 
 /// The film `key` on the TV, from beginning to end. How it ended, or why it didn't play.
-fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>) -> Result<&'static str, String> {
+fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, state: &Mutex<State>, orders: &Receiver<Order>, handoff: Option<u64>) -> Result<&'static str, String> {
     let gone = |_| "The TV doesn’t answer any more.".to_string();
     let mut awake = Awake::new(state.lock().unwrap().title.clone(), tv);
-    // The film is opened while the TV opens its player.
-    let (tx, opened) = std::sync::mpsc::channel();
-    {
-        let (core, key, choice, from) = (core.clone(), key.to_string(), choice.clone(), state.lock().unwrap().ms);
-        std::thread::spawn(move || {
-            let film = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&core, &key, &choice, from)));
-            let _ = tx.send(film.unwrap_or_else(|_| Err("Something went wrong here.".into())));
-        });
-    }
     line.say("receiver-0", CONNECTION, &json!({ "type": "CONNECT" })).map_err(gone)?;
     line.say("receiver-0", RECEIVER, &json!({ "type": "GET_STATUS", "requestId": 1 })).map_err(gone)?;
     let (mut asked, until) = (false, Instant::now() + OPENS);
@@ -374,16 +385,27 @@ fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, 
         }
     };
     line.say(&app, CONNECTION, &json!({ "type": "CONNECT" })).map_err(gone)?;
-    let film = loop {
+    if orders.try_iter().any(|o| matches!(o, Order::Stop | Order::Leave)) { return Ok("stopped"); }
+    // The TV has a player. Only now ask the app to let go, and wait for its answer before opening the source.
+    if handoff.is_some() && !wait_for_release(state, orders)? { return Ok("stopped"); }
+    if orders.try_iter().any(|o| matches!(o, Order::Stop | Order::Leave)) { return Ok("stopped"); }
+    let (tx, opened) = std::sync::mpsc::channel();
+    let active = Arc::new(());
+    {
+        let (core, key, choice, from) = (core.clone(), key.to_string(), choice.clone(), state.lock().unwrap().ms);
+        let active = Arc::downgrade(&active);
+        std::thread::spawn(move || {
+            let film = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&core, &key, &choice, from, handoff, active)));
+            let _ = tx.send(film.unwrap_or_else(|_| Err("Something went wrong here.".into())));
+        });
+    }
+    let (film, _slot) = loop {
+        if orders.try_iter().any(|o| matches!(o, Order::Stop | Order::Leave)) { return Ok("stopped"); }
         let close = match opened.try_recv() {
-            Ok(Ok(film)) => break Arc::new(film),
+            Ok(Ok((film, slot))) => break (Arc::new(film), slot),
             Ok(Err(why)) => Err(why),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Something went wrong here.".into()),
-            Err(std::sync::mpsc::TryRecvError::Empty) => match orders.try_iter().find(|o| matches!(o, Order::Stop | Order::Leave)) {
-                Some(Order::Leave) => return Ok("stopped"),
-                Some(_) => Ok("stopped"),
-                None => { line.hear(Duration::from_millis(100)).map_err(gone)?; continue }
-            },
+            Err(std::sync::mpsc::TryRecvError::Empty) => { line.hear(Duration::from_millis(100)).map_err(gone)?; continue }
         };
         let _ = line.say("receiver-0", RECEIVER, &json!({ "type": "STOP", "sessionId": session, "requestId": 9 }));
         return close;
@@ -432,7 +454,7 @@ fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, 
                     Some(v) => { let to = (v + by).clamp(0.0, 1.0); volume = Some(to); say("receiver-0", RECEIVER, json!({ "type": "SET_VOLUME", "volume": { "level": to } })) }
                     None => Ok(()),
                 },
-                (_, None) => Ok(()),
+                (Order::Released, _) | (_, None) => Ok(()),
                 (Order::Toggle, Some(m)) => say(&app, MEDIA, json!({ "type": if at.how == "paused" { "PLAY" } else { "PAUSE" }, "mediaSessionId": m })),
                 (Order::Pause, Some(m)) => say(&app, MEDIA, json!({ "type": "PAUSE", "mediaSessionId": m })),
                 (Order::Seek { by, ms }, Some(m)) => {
@@ -532,17 +554,37 @@ fn play(core: &Arc<Core>, mut line: Line, tv: &str, key: &str, choice: &Choice, 
     }
 }
 
+/// A late answer about a cancelled cast can't start the film.
+fn wait_for_release(state: &Mutex<State>, orders: &Receiver<Order>) -> Result<bool, String> {
+    state.lock().unwrap().ready = true;
+    let until = Instant::now() + OPENS;
+    let got = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { break Err("The player here didn’t let go of the film.".into()); }
+        match orders.recv_timeout(left) {
+            Ok(Order::Released) => break Ok(true),
+            Ok(Order::Stop | Order::Leave) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Ok(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break Err("The player here didn’t let go of the film.".into()),
+            _ => {}
+        }
+    };
+    state.lock().unwrap().ready = false;
+    got
+}
+
 /// The film `key`, ready to be cut. A playlist that allows one stream may still count the one that has just ended here, so
 /// a source that doesn't answer is asked again.
-fn open(core: &Core, key: &str, choice: &Choice, from: i64) -> Result<Film, String> {
+fn open(core: &Core, key: &str, choice: &Choice, from: i64, handoff: Option<u64>, active: Weak<()>) -> Result<(Film, Option<TvPlay>), String> {
     let maker = MAKER.get().cloned().unwrap_or_else(|| Arc::new(sound::Program));
+    if active.strong_count() == 0 { return Err("The cast ended.".into()); }
+    let (url, agent, slot) = core.api.for_tv(core, key, handoff).ok_or("That title can’t be opened right now.")?;
     let mut trouble = Trouble::Away;
     for wait in [0, 2, 4] {
         std::thread::sleep(Duration::from_secs(wait));
-        let (url, agent) = core.api.for_tv(core, key).ok_or("That title can’t be opened right now.")?;
-        let place = if url.starts_with("http") { Place::Web { url, agent } } else { Place::File(url.into()) };
+        if active.strong_count() == 0 { return Err("The cast ended.".into()); }
+        let place = if url.starts_with("http") { Place::Web { url: url.clone(), agent: agent.clone() } } else { Place::File(url.clone().into()) };
         match Bytes::open(place).and_then(|b| Film::open(b, choice, maker.clone())).and_then(|f| f.warm(from).map(|_| f)) {
-            Ok(film) => return Ok(film),
+            Ok(film) => return Ok((film, slot)),
             Err(t) => trouble = t,
         }
         if trouble != Trouble::Away {
@@ -597,5 +639,70 @@ impl Drop for Awake {
         #[cfg(windows)]
         unsafe { SetThreadExecutionState(0x8000_0000) };
         if let Some(tell) = TOLD.get() { tell(None); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::gate::{Gate, Player};
+
+    #[test]
+    fn the_tv_waits_for_this_cast_and_keeps_its_place_through_a_late_position() {
+        let gate: &'static Gate = Box::leak(Box::new(Gate::new(|| true, || false)));
+        let key = "movie|p|a";
+        let local = Player::Near(Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        assert!(gate.play("p", key, local.clone(), 1, false));
+        let from = gate.local_for_tv("p", key, 1).unwrap();
+        let state = Arc::new(Mutex::new(State { key: key.into(), generation: "new".into(), ..Default::default() }));
+        let (orders, rx) = std::sync::mpsc::channel();
+        let (opened, answer) = std::sync::mpsc::channel();
+        let worker = state.clone();
+        let thread = std::thread::spawn(move || {
+            if wait_for_release(&worker, &rx).unwrap() {
+                opened.send(gate.tv("p", key, 1, Some(from)).unwrap()).unwrap();
+            }
+        });
+        let tv = Receivers::default();
+        *tv.now.lock().unwrap() = Some(Session { id: "cast:test".into(), orders, state: state.clone(), thread });
+        let until = Instant::now() + Duration::from_secs(3);
+        while !state.lock().unwrap().ready {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let release = |generation: &str| tv.command("cast:test", &json!({ "type": "released", "generation": generation, "key": key })).unwrap().1["sent"] == true;
+        assert!(!release("old"));
+        assert!(answer.try_recv().is_err());
+        assert!(gate.playing_at("p", &local));
+        assert!(release("new"));
+        assert!(!release("new"));
+        let slot = answer.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!gate.playing_at("p", &local));
+        gate.heard("p", key, true);
+        assert!(gate.play_checked("p", "next", local.clone(), 1, false).is_none());
+        drop(slot);
+        assert!(gate.play_checked("p", "next", local, 1, false).is_some());
+        tv.now.lock().unwrap().take().unwrap().thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_before_the_release_leaves_the_source_unopened() {
+        let (orders, rx) = std::sync::mpsc::channel();
+        orders.send(Order::Stop).unwrap();
+        orders.send(Order::Released).unwrap();
+        assert!(!wait_for_release(&Mutex::new(State::default()), &rx).unwrap());
+        let (orders, rx) = std::sync::mpsc::channel();
+        orders.send(Order::Released).unwrap();
+        assert!(wait_for_release(&Mutex::new(State::default()), &rx).unwrap());
+        let state = Arc::new(Mutex::new(State::default()));
+        let active = Arc::new(());
+        let weak = Arc::downgrade(&active);
+        drop(active);
+        let dir = std::env::temp_dir().join(format!("jasktv-tv-cancel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let core = crate::api::position_tests::test_core(&dir);
+        let err = open(&core, "movie|p|a", &Choice::default(), 0, None, weak).unwrap_err();
+        assert_eq!(err, "The cast ended.", "a cancelled cast opens no source");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

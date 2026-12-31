@@ -5036,7 +5036,7 @@ impl Api {
     }
 
     /// Where the file of `key` is, for this device to hand on to a TV: the login's stream is this device's from now on.
-    pub(crate) fn for_tv(&self, core: &Core, key: &str) -> Option<(String, Option<String>)> {
+    pub(crate) fn for_tv(&self, core: &Core, key: &str, released: Option<u64>) -> Option<(String, Option<String>, Option<gate::TvPlay>)> {
         let ix = self.index()?;
         // Resolve first: an unknown key hands nothing to the TV, so it must leave no play row behind.
         let (url, agent) = if key.starts_with("tor|") {
@@ -5046,15 +5046,19 @@ impl Api {
         };
         let login = login_of(core, key);
         let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
-        let free = login.as_deref().map_or(Some(true), |login| GATE.play_checked(login, key, Player::Near(None), allowed, false))?;
-        let url = self.resolved_url(&url, agent.as_deref(), login.as_deref(), free, allowed, |login, held| {
+        let slot = match login.as_deref() {
+            Some(login) => Some(GATE.tv(login, key, allowed, released)?),
+            None if released.is_some() => return None,
+            None => None,
+        };
+        let url = self.resolved_url(&url, agent.as_deref(), login.as_deref(), false, allowed, |login, held| {
             crate::logins::read_closed(core, login, held)
         });
         if let Some(login) = login.as_deref() {
             crate::logins::bound_opening(core, login, key);
         }
         crate::skips::note_playback();
-        Some((url, agent))
+        Some((url, agent, slot))
     }
 
     /// Keeps how far a film on a TV is, as the player here would.
@@ -7930,7 +7934,7 @@ mod playback_tests {
         *core.api.index.write().unwrap() = Some(Arc::new(made.index()));
         let key = "movie|pltv|missing";
         let login = core.api.login_of_key(&core, key).unwrap();
-        assert!(core.api.for_tv(&core, key).is_none(), "an unknown key resolves to nothing");
+        assert!(core.api.for_tv(&core, key, None).is_none(), "an unknown key resolves to nothing");
         assert!(GATE.play_age(&login, key).is_none(), "and leaves no phantom play row");
         let other = Player::Near(Some("127.0.0.2".parse().unwrap()));
         assert!(GATE.play_checked(&login, "movie|pltv|next", other, 1, false).is_some(), "another player may take the free login");
@@ -8003,11 +8007,11 @@ mod catalogue_wait_tests {
 }
 
 #[cfg(test)]
-mod position_tests {
+pub(crate) mod position_tests {
     use super::*;
 
     /// A core over `dir` with nothing in it: no playlists, no library, no account.
-    pub(super) fn test_core(dir: &Path) -> Arc<Core> {
+    pub(crate) fn test_core(dir: &Path) -> Arc<Core> {
         let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), "", 7000, "full", vec![]);
         let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
         let matcher = crate::matcher::Matcher::new(dir.join("cache/core.db"), link.clone(), provider.clone(), false).unwrap();

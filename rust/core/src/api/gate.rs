@@ -213,6 +213,8 @@ pub(crate) struct Held {
 /// One pane a player was sent to. Core doesn't see that stream; `playback_wanted` says whether it may still run.
 struct Play {
     id: u64,
+    /// A TV owns its row until its reader goes away, even if a local position arrives late.
+    tv: bool,
     key: String,
     /// The player or account device that owns this row.
     by: Player,
@@ -261,12 +263,12 @@ impl State {
 
     /// Whether a player here has this login's stream, as far as core knows.
     fn playing(&self, login: &str, wanted: bool) -> bool {
-        self.streaming(login) || (wanted && self.at_play(login).next().is_some())
+        self.streaming(login) || self.at_play(login).any(|p| wanted || p.tv)
     }
 
     /// The players sent to this login that may still be there.
     fn at_play<'a>(&'a self, login: &str) -> impl Iterator<Item = &'a Play> + 'a {
-        self.logins.get(login).into_iter().flat_map(|l| l.play.iter()).filter(|p| p.heard.elapsed() < HEARD)
+        self.logins.get(login).into_iter().flat_map(|l| l.play.iter()).filter(|p| p.tv || p.heard.elapsed() < HEARD)
     }
 
     /// How many other players or streams hold `login`: every fresh direct row and running stream counts, whether or
@@ -276,7 +278,7 @@ impl State {
         let here = |s: &Running| s.login.as_deref() == Some(login);
         let own = |s: &Running| !s.room && &s.by == by && (!beside || s.key == key);
         let streams = self.streams.iter().filter(|s| here(s) && !own(s)).count();
-        let plays = self.at_play(login).filter(|p| &p.by != by || (beside && p.key != key)).count();
+        let plays = self.at_play(login).filter(|p| p.tv || &p.by != by || (beside && p.key != key)).count();
         streams + plays + self.away_count(login, by)
     }
 
@@ -417,8 +419,8 @@ impl Gate {
                 };
                 out.push(Held { id: h.id, login: login.clone(), kind, key: None, live: false, by: Player::Near(None), since: h.since, said: false });
             }
-            if wanted {
-                for p in state.at_play(login) {
+            if wanted || l.play.iter().any(|p| p.tv) {
+                for p in state.at_play(login).filter(|p| wanted || p.tv) {
                     out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, key: Some(p.key.clone()), live: p.key.starts_with("live|"), by: p.by.clone(), since: p.at, said: p.heard > p.at });
                 }
             }
@@ -441,7 +443,7 @@ impl Gate {
     pub fn heard(&self, login: &str, key: &str, done: bool) {
         if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
             // Not the next one's: a player says it closed one title as it opens another.
-            let Some(at) = l.play.iter().position(|p| p.key == key) else { return };
+            let Some(at) = l.play.iter().position(|p| !p.tv && p.key == key) else { return };
             if done {
                 l.play.remove(at);
                 crate::logins::news();
@@ -456,11 +458,11 @@ impl Gate {
         if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
             if done {
                 let before = l.play.len();
-                l.play.retain(|p| !(p.key == key && owns(&p.by)));
+                l.play.retain(|p| p.tv || !(p.key == key && owns(&p.by)));
                 if l.play.len() != before {
                     crate::logins::news();
                 }
-            } else if let Some(p) = l.play.iter_mut().find(|p| p.key == key && owns(&p.by)) {
+            } else if let Some(p) = l.play.iter_mut().find(|p| !p.tv && p.key == key && owns(&p.by)) {
                 p.heard = Instant::now();
             }
         }
@@ -488,7 +490,7 @@ impl Gate {
         state.streaming(login)
             || state.away(Some(login))
             || state.logins.get(login).is_some_and(|l| {
-                l.holder.is_some() || (!alone && l.play.iter().any(|p| p.at.elapsed() < HANDED))
+                l.holder.is_some() || l.play.iter().any(|p| p.tv || (!alone && p.at.elapsed() < HANDED))
             })
     }
 
@@ -521,17 +523,53 @@ impl Gate {
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
         // Replace this player's row for this key and drop ones that went quiet, so panes from earlier films don't pile up.
-        l.play.retain(|p| !(p.key == key && p.by == by) && (beside || p.by != by) && p.heard.elapsed() < HEARD);
-        l.play.push(Play { id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
+        l.play.retain(|p| p.tv || (!(p.key == key && p.by == by) && (beside || p.by != by) && p.heard.elapsed() < HEARD));
+        l.play.push(Play { tv: false, id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
         l.free = None;
         crate::logins::news();
         Some(!before && !elsewhere)
     }
 
+    /// The one local player that can hand its place on. A browser or a linked device's row isn't it.
+    pub(crate) fn local_for_tv(&self, login: &str, key: &str, allowed: usize) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        let here = |by: &Player| matches!(by, Player::Near(Some(ip)) if ip.is_loopback());
+        let mut rows = state.at_play(login).filter(|p| here(&p.by) && p.key == key).map(|p| p.id)
+            .chain(state.streams.iter().filter(|s| s.login.as_deref() == Some(login) && here(&s.by) && s.key == key).map(|s| s.id));
+        let id = rows.next()?;
+        if rows.next().is_some() || state.occupied_by_others(login, key, &Player::Near(None), false) > allowed.max(1) { return None; }
+        Some(id)
+    }
+
+    /// After the app has let go, an ffmpeg may still be closing. Only the direct row it named can be exchanged.
+    pub(crate) fn tv(&'static self, login: &str, key: &str, allowed: usize, released: Option<u64>) -> Option<TvPlay> {
+        let mut state = self.state.lock().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while state.streams.iter().any(|s| Some(s.id) == released) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() { return None; }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+        let by = Player::Near(None);
+        let old = state.at_play(login).any(|p| !p.tv && Some(p.id) == released && p.key == key);
+        let busy = state.occupied_by_others(login, key, &by, false);
+        if busy.saturating_sub(usize::from(old)) >= allowed.max(1) || state.at_play(login).any(|p| p.by == by)
+            || state.streams.iter().any(|s| s.login.as_deref() == Some(login) && s.by == by) { return None; }
+        if let Some(h) = state.logins.get(login).and_then(|l| l.holder.as_ref()) { h.stop.end(); }
+        let id = self.ids.fetch_add(1, Ordering::SeqCst);
+        let now = Instant::now();
+        let l = state.logins.entry(login.to_string()).or_default();
+        l.play.retain(|p| p.tv || p.key != key || Some(p.id) != released);
+        l.play.push(Play { tv: true, id, key: key.to_string(), by, at: now, heard: now });
+        l.free = None;
+        crate::logins::news();
+        Some(TvPlay { gate: self, id, login: login.to_string() })
+    }
+
     /// Whether this core has a player or stream on `login` from `by` (the player of a request to it).
     pub fn playing_at(&self, login: &str, by: &Player) -> bool {
         let state = self.state.lock().unwrap();
-        state.logins.get(login).is_some_and(|l| l.play.iter().any(|p| &p.by == by && p.heard.elapsed() < HEARD))
+        state.logins.get(login).is_some_and(|l| l.play.iter().any(|p| &p.by == by && (p.tv || p.heard.elapsed() < HEARD)))
             || state.streams.iter().any(|s| s.login.as_deref() == Some(login) && &s.by == by)
     }
 
@@ -602,9 +640,9 @@ impl Gate {
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             if beside {
-                l.play.retain(|p| !(p.key == key && p.by == by));
+                l.play.retain(|p| p.tv || !(p.key == key && p.by == by));
             } else {
-                l.play.retain(|p| p.by != by);
+                l.play.retain(|p| p.tv || p.by != by);
             }
         }
         if state.streams.len() >= STREAMS {
@@ -650,7 +688,7 @@ impl Gate {
             state.away.remove(login);
         }
         if let Some(l) = state.logins.get_mut(login) {
-            l.play.retain(|p| !(p.key == key && owns(&p.by)));
+            l.play.retain(|p| p.tv || !(p.key == key && owns(&p.by)));
         }
         let mut ended = Vec::new();
         state.streams.retain(|s| {
@@ -733,6 +771,19 @@ impl Gate {
         state.playing(login, (self.wanted)())
             || state.away(Some(login))
             || (kind == Kind::Idle && ((self.rests)() || state.away(None)))
+    }
+}
+
+/// A receiver may fail before it reports a position, or be stopped while the film is opening.
+pub(crate) struct TvPlay { gate: &'static Gate, id: u64, login: String }
+
+impl Drop for TvPlay {
+    fn drop(&mut self) {
+        if let Some(l) = self.gate.state.lock().unwrap().logins.get_mut(&self.login) {
+            l.play.retain(|p| p.id != self.id);
+        }
+        crate::logins::news();
+        self.gate.changed.notify_all();
     }
 }
 
@@ -1606,5 +1657,15 @@ mod tests {
         let two = g.stream(Some("a"), key, tv, 2, false).unwrap();
         g.took_over("a", "phone", key);
         assert!(one.stop.stopped() && !two.stop.stopped(), "the other player's stream of the same key stays");
+    }
+
+    #[test]
+    fn a_replaced_local_row_cannot_be_handed_to_the_tv() {
+        let g = playing();
+        assert!(g.play("a", "film", HERE, 1, false));
+        let old = g.local_for_tv("a", "film", 1).unwrap();
+        g.play_checked("a", "film", HERE, 1, false).unwrap();
+        assert!(g.tv("a", "film", 1, Some(old)).is_none());
+        assert!(g.playing_at("a", &HERE));
     }
 }
