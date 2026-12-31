@@ -962,12 +962,13 @@ fn when_closed(s: &State) -> El {
 
 /// This version, and the newer one there is.
 fn version(s: &State) -> El {
-    use crate::updates::{Step, HERE};
+    use crate::updates::Step;
+    let version = crate::updates::here();
     let look = || button("update-look", crate::t!("Check for updates"), |s: &mut State, _: &mut Tx| s.look_for_update(true));
     let now = |name: &str| main_button("update-now", name, |s: &mut State, _: &mut Tx| s.update_now());
-    let here = crate::tf!("settings.versionOnly", "version" => HERE);
+    let here = crate::tf!("settings.versionOnly", "version" => &version);
     let (sub, control) = match &s.updates.step {
-        Step::Unknown => (crate::tf!("settings.versionOnly", "version" => HERE), look()),
+        Step::Unknown => (crate::tf!("settings.versionOnly", "version" => &version), look()),
         Step::Asking => (crate::tf!("settings.versionChecking", "here" => &here), el()),
         Step::Newest => (crate::tf!("settings.versionNewest", "here" => &here), look()),
         Step::NoAnswer => (crate::tf!("settings.versionNoAnswer", "here" => &here), look()),
@@ -991,8 +992,8 @@ fn about(s: &State) -> Vec<El> {
     let player = if cfg!(windows) { crate::t!("FFmpeg 8.1, on the graphics card") } else if cfg!(target_os = "macos") { crate::t!("mpv, with VideoToolbox") } else if cfg!(feature = "mpv") { "mpv" } else { crate::t!("The browser’s") };
     let mut rows = vec![if crate::updates::Updates::offered() { version(s) } else { setting("zedTV", Some(&crate::tf!("settings.versionOnly", "version" => env!("CARGO_PKG_VERSION"))), el()) }];
     if crate::updates::Updates::offered() {
-        rows.push(setting_choice(crate::t!("Updates"), Some(if s.dev_channel() { crate::t!("Dev has what’s new first, and more goes wrong in it") } else { crate::t!("Release has the versions that are ready") }),
-            segmented("update-channel", choice_words("update-channel", &["Release", "Dev"]), s.dev_channel() as usize, |s, i, _| s.set_dev_channel(i == 1))));
+        rows.push(setting_choice(crate::t!("Updates"), Some(if s.nightly_channel() { crate::t!("Nightly is built on your own computer") } else if s.dev_channel() { crate::t!("Dev has what’s new first, and more goes wrong in it") } else { crate::t!("Release has the versions that are ready") }),
+            segmented("update-channel", if s.updates.nightly.is_some() { choice_words("update-channel-nightly", &["Release", "Dev", "Nightly"]) } else { choice_words("update-channel", &["Release", "Dev"]) }, s.update_channel(), |s, i, _| s.set_update_channel(i))));
     }
     rows.push(setting(crate::t!("Player"), Some(player), el()));
     if desktop_layout() {

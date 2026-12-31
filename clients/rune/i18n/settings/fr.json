@@ -198,6 +198,8 @@
   "mpv, with VideoToolbox": "mpv, avec VideoToolbox",
   "The browser’s": "Celui du navigateur",
   "Updates": "Mises à jour",
+  "Nightly": "Nightly",
+  "Nightly is built on your own computer": "Nightly est compilé sur votre propre ordinateur",
   "Dev has what’s new first, and more goes wrong in it": "Dev a les nouveautés en premier, et plus de problèmes",
   "Release has the versions that are ready": "Release a les versions prêtes",
   "Release": "Release",

@@ -3,6 +3,9 @@
 //! meant for everybody, Dev those and the ones before them ("1.1.0-dev.2"). All are signed with one key, so either replaces
 //! the other. GitHub is told nothing but the name of the app.
 //!
+//! An account can have a third, Nightly: builds of its owner's own computer (tools/nightly.sh). Where that is and what its list
+//! is signed with are in the account's settings, so nobody else sees the channel.
+//!
 //! Windows: the files change places under the running app, which starts again. A Mac and Linux: the same with the whole app. Android:
 //! its own installer asks, and takes nothing signed with another key (Updates.kt).
 
@@ -26,6 +29,47 @@ pub(crate) fn packaged() -> bool {
     { false }
 }
 pub const HERE: &str = env!("CARGO_PKG_VERSION");
+/// When a nightly build was made, as 202612311730. None: this isn't one.
+const NIGHT: Option<&str> = option_env!("JASKTV_NIGHTLY");
+
+/// This version, as people read it.
+pub fn here() -> String { NIGHT.map_or_else(|| HERE.into(), |n| nightly_name(n)) }
+
+/// "Nightly 31.12. 17:30" for 202612311730.
+fn nightly_name(stamp: &str) -> String {
+    let at = |r: std::ops::Range<usize>| stamp.get(r).unwrap_or("");
+    format!("Nightly {}-{}-{} {}:{}", at(0..4), at(4..6), at(6..8), at(8..10), at(10..12))
+}
+
+/// Where the account's nightly builds are.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct Nightly { pub from: Vec<String>, key: String }
+
+/// The newest nightly build for `file` in a list signed with the account's key, when it is newer than this one. Its file is
+/// only had from where the list came from.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn pick_nightly(list: &[u8], signed: &str, key: &str, base: &str, file: &str, here: Option<&str>) -> Result<Option<Newer>, String> {
+    if !signed_with(key.as_bytes(), list, signed.trim()) { return Err("the nightly list isn't signed by this account".into()); }
+    let v: serde_json::Value = serde_json::from_slice(list).map_err(|e| e.to_string())?;
+    let stamp = v["build"].as_str().filter(|b| b.len() == 12 && b.bytes().all(|c| c.is_ascii_digit())).ok_or("a nightly list without a time")?;
+    if here.is_some_and(|h| stamp <= h) { return Ok(None); }
+    let Some(f) = v["files"].as_array().and_then(|a| a.iter().find(|f| f["name"] == file)) else { return Ok(None) };
+    let (Some(size), Some(sha256)) = (f["size"].as_u64(), f["sha256"].as_str()) else { return Err("a nightly file without its sum".into()) };
+    Ok(Some(Newer { version: nightly_name(stamp), url: format!("{}/{stamp}/{file}", base.trim_end_matches('/')), size, sha256: sha256.to_lowercase() }))
+}
+
+/// HMAC-SHA256, compared in constant time.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+fn signed_with(key: &[u8], what: &[u8], hex: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    if key.len() < 32 || hex.len() != 64 { return false; }
+    let mut block = [0u8; 64];
+    if key.len() > 64 { block[..32].copy_from_slice(&Sha256::digest(key)); } else { block[..key.len()].copy_from_slice(key); }
+    let inner = Sha256::new().chain_update(block.map(|b| b ^ 0x36)).chain_update(what).finalize();
+    let sum = Sha256::new().chain_update(block.map(|b| b ^ 0x5c)).chain_update(inner).finalize();
+    let said: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    said.bytes().zip(hex.to_ascii_lowercase().bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Newer { pub version: String, url: String, size: u64, sha256: String }
@@ -50,6 +94,8 @@ pub enum Step {
 #[derive(Default)]
 pub struct Updates {
     pub step: Step,
+    /// The account's own nightly builds, where it has them.
+    pub nightly: Option<Nightly>,
     /// When GitHub is asked next, by the app's clock.
     next: Option<f64>,
 }
@@ -96,6 +142,23 @@ mod native {
 
     pub(super) fn ask(dev: bool) -> Result<Option<Newer>, String> {
         Ok(pick(&releases()?, file().unwrap_or_default(), HERE, dev))
+    }
+
+    /// The account's own newest build, at the first of its addresses that answers.
+    pub(super) fn ask_nightly(n: &Nightly) -> Result<Option<Newer>, String> {
+        let mut why = "no address for the nightly builds".to_string();
+        for base in n.from.iter().filter(|b| b.starts_with("http://") || b.starts_with("https://")) {
+            let get = |name: &str| -> Result<Vec<u8>, String> {
+                let mut r = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).timeout_connect(Some(std::time::Duration::from_secs(3))).user_agent("zedTV").build())
+                    .get(&format!("{}/{name}", base.trim_end_matches('/'))).call().map_err(|_| "the computer with the nightly builds doesn't answer".to_string())?;
+                r.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
+            };
+            match get("nightly.json").and_then(|list| Ok((list, get("nightly.sig")?))) {
+                Ok((list, sig)) => return pick_nightly(&list, &String::from_utf8_lossy(&sig), &n.key, base, file().unwrap_or_default(), NIGHT),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
     }
 
     pub(super) fn releases() -> Result<serde_json::Value, String> {
@@ -251,6 +314,8 @@ mod native {
 pub static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 impl State {
+    /// The account's own builds are followed, and there are some.
+    pub(crate) fn nightly_channel(&self) -> bool { self.prefs.nightly && self.updates.nightly.is_some() }
     pub(crate) fn dev_channel(&self) -> bool { self.prefs.dev_channel.unwrap_or(HERE.contains("-dev.")) }
 
     /// Looks when it's time to. Nothing is fetched by itself.
@@ -272,15 +337,25 @@ impl State {
     pub(crate) fn look_for_update(&mut self, asked: bool) {
         self.updates.next = Some(self.clock + 6.0 * 3600.0);
         if asked { self.updates.step = Step::Asking; }
+        // Whether the account has builds of its own is core's to say, each time.
+        crate::net::get(&self.handle, "/api/nightly", move |s: &mut State, r: Result<Option<Nightly>, String>, _| {
+            if let Ok(n) = r { s.updates.nightly = n.filter(|n| !n.from.is_empty()); }
+            s.look_there(asked);
+        });
+    }
+
+    fn look_there(&mut self, asked: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (handle, dev) = (self.handle.clone(), self.dev_channel());
+            let nightly = self.updates.nightly.clone().filter(|_| self.prefs.nightly);
             std::thread::spawn(move || {
-                let r = native::ask(dev);
+                let night = nightly.is_some();
+                let r = match &nightly { Some(n) => native::ask_nightly(n), None => native::ask(dev) };
                 if let Err(e) = &r { eprintln!("jasktv: updates: {e}"); }
                 handle.update(move |s: &mut State, tx| {
                     // The channel changed meanwhile, and was asked about by itself.
-                    if s.dev_channel() != dev || matches!(s.updates.step, Step::Getting(..) | Step::Placing(_)) { return; }
+                    if s.dev_channel() != dev || s.nightly_channel() != night || matches!(s.updates.step, Step::Getting(..) | Step::Placing(_)) { return; }
                     s.updates.step = match r { Ok(Some(n)) => Step::Found(n), Ok(None) => Step::Newest, Err(_) if asked => Step::NoAnswer, Err(_) => return };
                     tx.animated();
                 });
@@ -288,9 +363,13 @@ impl State {
         }
     }
 
-    pub(crate) fn set_dev_channel(&mut self, dev: bool) {
-        if self.dev_channel() == dev { return; }
-        self.prefs.dev_channel = Some(dev);
+    /// 0: Release, 1: Dev, 2: the account's own nightly builds.
+    pub(crate) fn update_channel(&self) -> usize { if self.nightly_channel() { 2 } else { self.dev_channel() as usize } }
+
+    pub(crate) fn set_update_channel(&mut self, channel: usize) {
+        if self.update_channel() == channel { return; }
+        self.prefs.nightly = channel == 2;
+        if channel < 2 { self.prefs.dev_channel = Some(channel == 1); }
         self.save_prefs_checked();
         self.look_for_update(true);
     }
@@ -325,6 +404,21 @@ mod tests {
     fn release(tag: &str, pre: bool, file: &str) -> serde_json::Value {
         json!({ "tag_name": tag, "draft": false, "prerelease": pre, "assets": [{ "name": file, "size": 5, "digest": "sha256:AB",
             "browser_download_url": format!("https://github.com/jask-aran/jaskTV/releases/download/{tag}/{file}") }] })
+    }
+
+    #[test]
+    fn a_nightly_build_is_only_taken_from_a_signed_list() {
+        // The sum is Python's hmac's.
+        let key = "0123456789abcdef0123456789abcdef";
+        let list = br#"{"build":"202612311730","files":[{"name":"a","size":5,"sha256":"AB"}]}"#;
+        let sig = "d85f8e7ab06f3b72c72127e839f3f29fbf3c814711bf555786adc1da5485e82b";
+        let got = |sig: &str, key: &str, here| pick_nightly(list, sig, key, "http://x:1/", "a", here);
+        let n = got(sig, key, None).unwrap().unwrap();
+        assert_eq!((n.url.as_str(), n.version.as_str(), n.size, n.sha256.as_str()), ("http://x:1/202612311730/a", "Nightly 2026-12-31 17:30", 5, "ab"));
+        assert_eq!(got(sig, key, Some("202612311730")), Ok(None), "this is it");
+        assert!(got(sig, key, Some("202612301730")).unwrap().is_some());
+        assert_eq!(pick_nightly(list, sig, key, "http://x:1", "b", None), Ok(None), "none for this device");
+        assert!(got(&sig.replace('a', "b"), key, None).is_err() && got(sig, "0123456789abcdef0123456789abcdeX", None).is_err() && got("", key, None).is_err() && got(sig, "", None).is_err());
     }
 
     #[test]

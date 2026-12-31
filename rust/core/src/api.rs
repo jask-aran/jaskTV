@@ -574,6 +574,10 @@ pub(crate) fn reading_time(core: &Core) -> bool {
 
 /// Settings a client enrols into sync: one record per key, so devices changing different
 /// settings never collide (the app's st collection, written through core).
+/// Where this account's own nightly builds are: {"from": [addresses, the nearest first], "key": what they are signed with}.
+/// It is the account's, not the app's: nobody else is offered them.
+const NIGHTLY: &str = "nightly";
+
 const ENROLLED_KEYS: [&str; 10] = [
     READ_HOURS,
     "desktop.uiScale",
@@ -626,6 +630,7 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     };
     let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey", "mdblistKey"];
     keys.extend(ENROLLED_KEYS);
+    keys.push(NIGHTLY);
     for k in keys {
         let Some(val) = v.get(k) else { continue };
         let clear = val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty());
@@ -1845,6 +1850,7 @@ impl Api {
             ["screens"] => return Some((200, if core.link.in_app() && crate::screen_page().is_none() { crate::tv::of_the_server(core) } else { core.tv.shared() })),
             // Who is using each playlist, over every device of the account (logins.rs).
             ["faults"] => return Some((200, crate::faults::list(core))),
+            ["nightly"] => return Some((200, core.link.synced(|s| s.settings.get(NIGHTLY).cloned()).unwrap_or(Value::Null))),
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
             ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or(""), query.get("refused").and_then(|s| s.parse().ok())))),

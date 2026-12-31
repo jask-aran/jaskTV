@@ -16571,8 +16571,9 @@ mod tests {
         let body = r#"{"error":"Trakt isn't set up in this build."}"#;
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 2048];
-            let _ = stream.read(&mut request);
+            // All of it, its body too: closing with some unread resets the line, and the answer with it.
+            let (mut request, mut some) = (Vec::new(), [0u8; 2048]);
+            while !request.ends_with(b"\r\n\r\n{}") { let n = stream.read(&mut some).unwrap(); assert!(n > 0); request.extend_from_slice(&some[..n]); }
             write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         });
         let got = send_reply(&format!("http://{addr}/api/integrations/trakt/start"), "{}");
