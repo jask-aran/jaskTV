@@ -229,7 +229,7 @@ fn column(s: &State, top: f32, right: f32, foot: f32) -> El {
             Own::HostStream => tell(notice_row("Watching the host's stream.", white(0.8))),
             _ => {}
         }
-        for k in &snap.knocks {
+        for k in snap.knocks.iter().filter(|_| snap.role == "host") {
             let (yes, no) = (k.ask.clone(), k.ask.clone());
             let name = if k.from.name.is_empty() { "Someone" } else { k.from.name.as_str() };
             tell(row().key(format!("room-knock-{}", k.ask)).w_full().items_center().gap(6.0).pl(10.0).pr(5.0).py(5.0).radius(12.0).fill(white(0.08))
@@ -419,12 +419,7 @@ pub(crate) fn note_room_button() {
 pub(crate) fn bubble(s: &State, safe: [f32; 4]) -> Option<El> {
     if rooms::beside(s) { return None; }
     let out = rooms::with_chrome(s, |chrome| {
-        let line = if let Some(l) = chrome.said {
-            (l.name.as_str(), l.text.as_str(), false)
-        } else if let Some(r) = chrome.reaction {
-            (r.name.as_str(), rooms::react_emoji(&r.what), true)
-        } else if let Some(t) = chrome.toast { ("", t, false) } else { return None };
-        let (name, words, big) = line;
+        let (name, words, big) = chrome.news?;
         let phone = phone_layout();
         let bubble = player_panel(row().key("room-bubble")).max_w(340.0).h(if big { 44.0 } else { 38.0 }).px(15.0).gap(8.0).radius(22.0).items_center().cursor(Cursor::Pointer)
             .label(format!("{name} {words}")).on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx, "player-room"))
@@ -556,12 +551,15 @@ mod tests {
         let _ = rooms::adopt(s, snap);
     }
 
+    /// The same, with the code, the switches and the way out unfolded.
+    fn unfolded(s: &mut State, snap: Snapshot) { shown(s, snap); rooms::fold_settings(); }
+
     /// Every state of the room draws its words on every layout: no room, join, waiting, connecting, reconnecting,
     /// in room as host and guest, host-only lock, sharing confirmation, shared live, ended, refused and failed.
     #[test]
     fn every_room_state_is_drawn_on_every_layout() {
         let mut rt = runtime(|s| shown(s, room_snapshot("guest", "waiting", false, false, false)));
-        assert!(has(&rt, "room-panel") && says(&rt, "Waiting for the host to let you in."));
+        assert!(!has(&rt, "room-panel") && has(&rt, "devices-together") && says(&rt, "Waiting for the host to let you in."), "no sidebar before the room is on");
         rt.update(|s, _| shown(s, room_snapshot("guest", "connecting", false, false, false)));
         settle(&mut rt);
         assert!(says(&rt, "Joining the room"));
@@ -570,18 +568,21 @@ mod tests {
         assert!(has(&rt, "room-state"));
         rt.update(|s, _| shown(s, room_snapshot("host", "joined", false, false, false)));
         settle(&mut rt);
-        for k in ["room-code", "room-copy", "room-actor", "room-members", "room-member-h", "room-member-g", "room-member-b",
+        assert!(!has(&rt, "room-leave") && !has(&rt, "room-share"), "the host's controls are folded away until asked for");
+        rt.update(|_, _| rooms::fold_settings());
+        settle(&mut rt);
+        for k in ["room-panel", "room-code", "room-copy", "room-actor", "room-members", "room-member-h", "room-member-g", "room-member-b",
             "room-host-only", "room-share", "room-chat-list", "room-react-heart", "room-leave"] {
             assert!(has(&rt, k), "host room has {k}");
         }
-        assert!(says(&rt, "Ada paused at 12:04") && says(&rt, "Reconnecting") && says(&rt, "No copy"));
+        assert!(says(&rt, "Ada paused at 12:04") && says(&rt, "Reconnecting"));
         rt.update(|s, _| shown(s, room_snapshot("guest", "joined", true, true, false)));
         settle(&mut rt);
         assert!(says(&rt, "Only Sam can control") && !has(&rt, "room-host-only"), "guest cannot toggle host controls");
         assert!(!says(&rt, "can't play it"), "the guest is no longer told the host's stream cannot play");
         rt.update(|s, _| shown(s, room_snapshot("host", "joined", false, false, true)));
         settle(&mut rt);
-        assert!(has(&rt, "room-live") && says(&rt, "Shared live"));
+        assert!(says(&rt, "Shared live · Dune: Part Two"));
         rt.update(|s, _| shown(s, room_snapshot("guest", "ended", false, false, false)));
         settle(&mut rt);
         assert!(says(&rt, "Host ended the room.") && has(&rt, "room-leave"));
@@ -608,7 +609,7 @@ mod tests {
             let mut snap = room_snapshot("guest", "joined", false, true, false);
             snap.media = Some(crate::rooms::RoomMedia { url: "http://127.0.0.1:9/api/room/media".into(), item: "Movie|tmdb=1|||".into(), generation: 0, live: false, ranges: true });
             let mut rt = runtime(|s| {
-                shown(s, snap);
+                unfolded(s, snap);
                 #[cfg(engine)]
                 crate::test_backend(Box::new(AlwaysPlaying { surface: rune::NativeSurface::new() }));
                 s.play(crate::Playing { media_key: "movie|1|1".into(), title: "Dune: Part Two".into(), tmdb: Some(1), ..Default::default() }, vec![]);
@@ -626,9 +627,9 @@ mod tests {
     #[test]
     fn a_version_nudge_and_the_sharing_row_are_shown() {
         let mut rt = runtime(|s| {
-            rooms::reset(); rooms::open(s); rooms::adopt(s, room_snapshot("host", "joined", false, false, false));
+            unfolded(s, room_snapshot("host", "joined", false, false, false));
         });
-        assert!(has(&rt, "room-share") && says(&rt, "Off"));
+        assert!(has(&rt, "room-share") && rt.elements().iter().any(|e| e.label.as_deref() == Some("Off")));
         assert!(!has(&rt, "room-share-confirm") && !has(&rt, "room-share-yes"));
         rooms::clear_sent();
         rt.update(|s, _| rooms::set_sharing(s, true));
@@ -717,7 +718,7 @@ mod tests {
         rt.update(|s, _| { rooms::answer_room_get(s, "/api/sources/", Ok(json!({ "sources": [] }))); });
         settle(&mut rt);
         assert!(rt.state.play.is_none(), "nothing was opened");
-        assert!(says(&rt, "Not in your sources. Stay in the room?"), "the guest is told");
+        assert!(says(&rt, "Not in your sources. Stay in the room?") && says(&rt, "No copy"), "the guest is told, and so are the others");
         assert_eq!(rooms::stage(&rt.state), Stage::InRoom, "and may stay in the room");
     }
 
@@ -726,7 +727,7 @@ mod tests {
     /// short messages.
     #[test]
     fn every_control_is_reached_and_pressed_like_a_remote() {
-        let mut rt = runtime(|s| shown(s, room_snapshot("host", "joined", false, false, false)));
+        let mut rt = runtime(|s| unfolded(s, room_snapshot("host", "joined", false, false, false)));
         // A remote focuses each control and OK presses it.
         rooms::clear_sent();
         press_key(&mut rt, "room-host-only");
@@ -813,7 +814,7 @@ mod tests {
         assert!(rooms::sent_log().is_empty(), "closed sheet");
         rt.update(|s, tx| { rooms::open(s); tx.instant(); });
         settle(&mut rt);
-        assert!(has(&rt, "room-panel"));
+        assert!(has(&rt, "room-start") && !has(&rt, "room-panel"));
         for _ in 0..60 { rt.frame(1.0 / 60.0); }
         assert!(rooms::sent_log().is_empty(), "open start sheet");
         press_key(&mut rt, "room-join-open");
@@ -854,31 +855,87 @@ mod tests {
         assert!(log.first().is_some_and(|x| x.1.contains("ABCD234")));
     }
 
-    /// The player's room layer puts chat and reactions beside the picture on TV and a computer, over it on a
-    /// phone, and carries the pause toast and version nudge without covering the controls.
+    /// The room has a part of the player's window of its own, which the picture gives up; put away, the picture is whole and
+    /// one bubble says the last thing that happened.
     #[test]
-    fn the_player_keeps_chat_and_reactions_by_the_picture() {
-        let mut rt = runtime(|s| {
-            rooms::reset();
+    fn the_player_keeps_chat_and_reactions_beside_the_picture_or_in_one_bubble() {
+        let sz = layout_size();
+        let mut rt = full_runtime_at(sz, |s| {
             let mut snap = room_snapshot("guest", "joined", false, false, false);
-            snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+            rooms::adopt(s, snap.clone());
+            snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
             rooms::adopt(s, snap);
-        });
-        assert!(has(&rt, "player-room-layer") && !has(&rt, "player-room"), "no floating Watch together pill in the room layer");
-        let keys = if on_tv() || !phone_layout() { ["room-side", "room-react-heart"] } else { ["room-over", "room-react-heart"] };
-        for k in keys { assert!(has(&rt, k), "{k} is beside the picture"); }
-        assert!(says(&rt, "Ready?"));
-        // The toast appears after a newer room state names who paused.
+        }, false);
+        let rect = |rt: &Rt, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect).unwrap_or_else(|| panic!("{key} is there"));
+        for k in ["room-panel", "room-react-heart", "room-chat-list"] { assert!(has(&rt, k), "{k} is beside the picture"); }
+        assert!(!has(&rt, "room-bubble"), "the sidebar or a bubble, never both");
+        assert!(says(&rt, "Ready?") && says(&rt, "❤️"), "the reaction is among the messages");
+        let (panel, player) = (rect(&rt, "room-panel"), rect(&rt, "player"));
+        assert!(!overlaps(panel, player), "nothing of the room lies over the picture: {panel:?} {player:?}");
+        assert!(inside(panel, sz.0, sz.1) && player[2] * player[3] > sz.0 * sz.1 * 0.3, "the picture keeps its share: {player:?}");
+        if desktop_layout() { assert!(rect(&rt, "room-close")[1] >= 38.0, "clear of the window's own buttons"); }
+        rt.update(|s, _| rooms::show_side(s, false));
+        settle(&mut rt);
+        assert!(!has(&rt, "room-panel") && rect(&rt, "player")[2] > sz.0 - 1.0, "the picture has the window again");
+        assert!(has(&rt, "room-bubble") && says(&rt, "❤️"));
+        // What came last is what it says.
         rt.update(|s, _| {
-            let old = rooms::snapshot(s);
-            let mut next = old.clone();
+            let mut next = rooms::snapshot(s);
+            s.clock += 1.0;
             if let Some(v) = next.view.as_mut() { v.playback.seq += 1; v.playback.what = "paused".into(); v.playback.by = "h".into(); v.playback.at_ms = 724_000; }
             rooms::adopt(s, next);
         });
         settle(&mut rt);
-        assert!(has(&rt, "room-toast") && says(&rt, "Sam paused"));
+        assert!(has(&rt, "room-bubble") && says(&rt, "Sam paused") && !says(&rt, "❤️"), "one bubble, with the newest");
+        press_key(&mut rt, "room-bubble");
+        assert!(has(&rt, "room-panel") && says(&rt, "Sam paused") | says(&rt, "Sam") && !has(&rt, "room-bubble"), "it leads back to the room");
     }
+
+    /// What is typed to the room is never a shortcut of the player's.
+    #[test]
+    fn writing_to_the_room_presses_no_shortcut() {
+        if on_tv() { return; }
+        let mut rt = full_runtime_at(layout_size(), |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+            rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+        }, false);
+        rt.update(|_, tx| tx.focus_when_shown("room-chat-input", true));
+        settle(&mut rt);
+        assert_eq!(rt.core().focused_key().as_deref(), Some("room-chat-input"));
+        let muted = rt.state.play.as_ref().map(|p| p.muted);
+        for key in [Key::Char('m'), Key::Char('f'), Key::Char('n'), Key::Char(' ')] {
+            rt.key(rune::KeyEvent { key, mods: Default::default() });
+            rt.key_up(rune::KeyEvent { key, mods: Default::default() });
+            settle(&mut rt);
+        }
+        assert!(rt.state.play.is_some() && rt.state.play.as_ref().map(|p| p.muted) == muted && !rt.state.fullscreen && !rt.state.small, "the player did nothing");
+        press_back(&mut rt);
+        assert!(rt.state.play.is_some(), "Escape leaves the message, not the film");
+    }
+
+    /// A room begun in the popover closes it and takes its place beside the film.
+    #[cfg(linked)]
+    #[test]
+    fn a_room_begun_in_the_popover_takes_its_place_beside_the_film() {
+        let mut rt = full_runtime_at(layout_size(), |s| {
+            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
+            crate::devices::show(s, None);
+        }, false);
+        assert!(has(&rt, "devices-together") && has(&rt, "room-start") && !has(&rt, "room-panel"));
+        rooms::clear_sent();
+        press_key(&mut rt, "room-start");
+        assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/open"));
+        let mut snap = room_snapshot("host", "joined", false, false, false);
+        snap.chat.clear(); snap.knocks.clear();
+        if let Some(v) = snap.view.as_mut() { v.members.truncate(1); }
+        rt.update(|s, _| rooms::apply_reply(s, Ok(json!({ "open": true, "role": "host", "you": "h", "code": "ABCD2345", "state": "joined", "rev": 7,
+            "view": { "id": "r1", "title": "Dune", "code": "ABCD2345", "members": [{ "id": "h", "name": "Sam", "host": true, "here": true, "has": "own", "device": "pc" }], "playback": { "seq": 1 }, "seq": 1 } }))));
+        settle(&mut rt);
+        assert!(!rt.state.devices.open && has(&rt, "room-panel"), "the popover made way for the room");
+        assert!(has(&rt, "room-alone") && says(&rt, "ABCD2345"), "alone, it shows how to bring the others");
+    }
+
     fn full_runtime_at(sz: (f32, f32), fill: impl FnOnce(&mut State), poll: bool) -> Rt {
         rooms::reset();
         // The player's Devices button and Watch together fallback are part of the real layout.
@@ -936,7 +993,7 @@ mod tests {
         let mut rt = full_runtime(|s| { s.open.push(title_with_copy("Dune", 1)); }, false);
         assert!(has(&rt, "watch-together"), "the title page carries the Watch together pill");
         press_key(&mut rt, "watch-together");
-        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the pill opened the room sheet");
+        assert!(rt.state.devices.open && has(&rt, "devices-together") && !has(&rt, "room-panel"), "the pill opened the devices popover");
         assert!(says(&rt, "Start a room") && says(&rt, "Join with a code"));
         assert!(rooms::sent_log().is_empty(), "opening the sheet asks core nothing");
     }
@@ -948,33 +1005,25 @@ mod tests {
         let mut rt = full_runtime(|_| {}, false);
         rt.update(|s, tx| s.accept_open_url("https://zedtv.jask-aran.com/r/AB-CD23?from=share", tx));
         settle(&mut rt);
-        assert!(rooms::is_open(&rt.state) && rooms::join_form(&rt.state), "the link opened the join form");
+        assert!(rt.state.devices.open && rooms::join_form(&rt.state), "the link opened the join form");
         assert_eq!(rt.state.room_code_edit.text, "ABCD23");
-        assert!(has(&rt, "room-panel") && has(&rt, "room-code-input"));
+        assert!(has(&rt, "devices-together") && has(&rt, "room-code-input"));
         assert!(rooms::sent_log().is_empty(), "the link alone asks core nothing");
     }
 
-    /// The room's own button in the player opens its panel, which draws over the picture on every layout.
+    /// The room's button among the player's controls brings its part of the window back once it was put away.
     #[test]
-    fn the_room_panel_draws_over_the_player_on_every_layout() {
-        rooms::clear_sent();
+    fn the_players_room_button_brings_the_sidebar_back() {
         let mut rt = full_runtime(|s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
-            rooms::open(s);
             let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
         }, false);
-        assert!(has(&rt, "player"), "the player is drawn");
-        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the open panel is drawn over the player");
-        assert!(has(&rt, "player"), "the picture stays under the panel");
-        assert!(!has(&rt, "player-room-layer"), "the open sheet needs no empty layer behind the player's controls");
-        // Closed while still in the room, the active room's layer and its room button return and open the sheet.
-        rt.update(|s, _| rooms::close(s));
-        settle(&mut rt);
-        assert!(!has(&rt, "room-panel"));
-        assert!(has(&rt, "player-room-layer") && (has(&rt, "player-room") || has(&rt, "player-more")), "the room button is among the player's controls");
+        assert!(has(&rt, "player") && has(&rt, "room-panel"));
+        press_key(&mut rt, "room-close");
+        assert!(!has(&rt, "room-panel") && has(&rt, "player") && rooms::in_room(&rt.state), "put away, and still in the room");
         let (key, _) = room_button(&mut rt);
         press_key(&mut rt, &key);
-        assert!(has(&rt, "room-panel") && has(&rt, "player"), "the button opens the panel over the picture");
+        assert!(has(&rt, "room-panel") && has(&rt, "player"), "the button brings it back");
     }
 
     /// Back through the app's key path closes the room sheet first, not the page or the player underneath it.
@@ -988,8 +1037,8 @@ mod tests {
         }, false);
         assert!(has(&rt, "room-panel") && has(&rt, "player"));
         press_back(&mut rt);
-        assert!(!has(&rt, "room-panel") && !rooms::is_open(&rt.state), "the first Back closes the panel");
-        assert!(has(&rt, "player"), "the player stays up");
+        assert!(!rooms::is_open(&rt.state), "the first Back leaves the room's controls");
+        assert!(has(&rt, "player") && has(&rt, "room-panel"), "the film stays up, with the room beside it");
         assert!(rooms::sent_log().is_empty(), "closing the panel leaves the room alone");
     }
 
@@ -1002,7 +1051,7 @@ mod tests {
         assert!(rooms::sent_log().is_empty(), "no room means no room request: {:?}", rooms::sent_log());
         press_key(&mut rt, "watch-together");
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
-        assert!(has(&rt, "room-panel"));
+        assert!(has(&rt, "devices-together"));
         assert!(rooms::sent_log().is_empty(), "an open sheet without start or join asks nothing: {:?}", rooms::sent_log());
     }
 
@@ -1015,7 +1064,7 @@ mod tests {
             snap.chat = (0..100).map(|i| Line { from: "g".into(), name: "Ada".into(), text: format!("line {i}"), at: i }).collect();
             rooms::adopt(s, snap);
         }, false);
-        assert!(has(&rt, "player") && (has(&rt, "room-side") || has(&rt, "room-over")), "the player is drawn with the room's chat");
+        assert!(has(&rt, "player") && has(&rt, "room-panel"), "the player is drawn with the room's chat");
         assert!(says(&rt, "line 99"), "the latest chat line is drawn");
         rooms::clear_snapshot_clones();
         for _ in 0..20 { rt.frame(1.0 / 60.0); }
@@ -1030,8 +1079,9 @@ mod tests {
             let mut snap = room_snapshot("guest", "joined", false, false, false);
             snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
             rooms::adopt(s, snap);
+            rooms::show_side(s, false);
         }, false);
-        assert!(has(&rt, "player") && has(&rt, "room-reaction-bubble"), "the active reaction shows over the picture");
+        assert!(has(&rt, "player") && has(&rt, "room-bubble"), "the active reaction shows over the picture");
         rooms::clear_room_clones();
         for _ in 0..20 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert_eq!(rooms::reaction_clones(), 0, "the player copied the active reaction on each frame");
@@ -1052,12 +1102,16 @@ mod tests {
         assert_eq!(rooms::snapshot_clones(), 0, "the room sheet copied the room snapshot on each frame");
     }
 
-    /// Hidden controls build no Watch together button; showing them builds it again, directly or in More.
+    /// The room's button is there only while a room is on; hidden controls build none, and shown ones build it, directly or in More.
     #[test]
     fn a_hidden_players_controls_build_no_room_button() {
         let mut rt = full_runtime_at(layout_size(), |s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
         }, false);
+        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
+        settle(&mut rt);
+        assert!(!has(&rt, "player-room") && take_room_buttons() == 0, "without a room there is no button for one");
+        rt.update(|s, _| { let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false)); });
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
         settle(&mut rt);
         let _ = take_room_buttons();
@@ -1088,21 +1142,15 @@ mod tests {
         let _ = take_room_layers();
         for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert_eq!(take_room_layers(), 0, "the hidden player built its empty room layer every frame");
-        assert!(!has(&rt, "player-room-layer"), "no empty room layer is mounted");
+        assert!(!has(&rt, "room-panel"), "no empty room is mounted");
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
         for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert_eq!(take_room_layers(), 0, "the shown player built its empty room layer every frame");
-        assert!(!has(&rt, "player-room-layer"), "no empty room layer is mounted with nothing in it");
-        if has(&rt, "player-room") { assert!(has(&rt, "player-room")); }
-        else {
-            assert!(has(&rt, "player-more"), "a full row carries Watch together behind More");
-            press_key(&mut rt, "player-more");
-            assert!(has(&rt, "more-room"));
-        }
+                assert!(!has(&rt, "player-room") && !has(&rt, "room-panel") && !has(&rt, "room-bubble"));
         rt.update(|s, _| { let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false)); });
         for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert!(take_room_layers() > 0, "a room brings the overlay layer back");
-        assert!(has(&rt, "player-room-layer") && (has(&rt, "room-side") || has(&rt, "room-over")));
+        assert!(has(&rt, "room-panel"));
     }
 
     /// On Home with nothing going on, none of the over-page layers is in the tree and no text leaf carries an inherited
@@ -1114,7 +1162,7 @@ mod tests {
         let _ = take_room_layers();
         for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
         assert_eq!(take_room_layers(), 0);
-        for key in ["player-room-layer", "room-layer", "rec-clash", "mv-chooser", "live-banner", "taken-scrim"] {
+        for key in ["room-panel", "room-bubble", "room-layer", "rec-clash", "mv-chooser", "live-banner", "taken-scrim"] {
             assert!(!has(&rt, key), "Home mounts no empty {key}");
         }
         let texts = rt.core().tree.iter_present_nodes().filter(|n| n.text_spec().is_some()).count();
@@ -1125,37 +1173,12 @@ mod tests {
         assert!(cold.is_empty(), "Home text nodes carry an inherited language cold, so plain reuse cannot keep them: {cold:?}");
         let tag = crate::i18n::tag();
         assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| node.language() == Some(tag)), "Home still carries the active language tag");
-        rt.update(|s, _| rooms::open(s));
+        rt.update(|s, _| shown(s, room_snapshot("guest", "joined", false, false, false)));
         settle(&mut rt);
-        assert!(has(&rt, "room-layer"), "an open room sheet is drawn on Home");
+        assert!(has(&rt, "room-layer"), "an open room is drawn on Home");
         rt.update(|s, _| rooms::close(s));
         settle(&mut rt);
         assert!(!has(&rt, "room-layer"), "closing the room removes its layer");
-    }
-
-    /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
-    /// while the player's controls are shown, so a hidden or absent player layer stays clear.
-    #[test]
-    fn the_players_reaction_bubble_stays_narrow_and_the_button_follows_controls() {
-        let mut rt = runtime(|s| {
-            rooms::reset();
-            let mut snap = room_snapshot("guest", "joined", false, false, false);
-            snap.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
-            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
-            rooms::adopt(s, snap);
-        });
-        assert!(has(&rt, "room-reaction-bubble"));
-        assert!(!has(&rt, "player-room"), "no floating Watch together pill in the room layer");
-        if on_tv() || !phone_layout() {
-            let w = size().0;
-            let bubble = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("room-reaction-bubble")).expect("reaction bubble");
-            assert!(bubble.rect[2] < w * 0.5, "the bubble has its own width at the right, not a bar across the picture: {:?}", bubble.rect);
-        }
-        rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = true; } });
-        settle(&mut rt);
-        assert!(!has(&rt, "player-room"), "no room button while the controls are hidden");
-        let quiet = runtime(|_| {});
-        assert!(!has(&quiet, "player-room"), "no player means no Watch together button over anything");
     }
 
     /// While a film plays, the controls fade past their timeout; the Watch together button goes with them and
@@ -1187,6 +1210,7 @@ mod tests {
                 p.streams_open = false;
             }
             s.clock = 10.0;
+            let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
         }, false);
         assert!(rt.state.play.as_ref().is_some_and(|p| p.playing()), "the film is playing");
         assert!(!has(&rt, "player-room") && !has(&rt, "more-room") && !has(&rt, "player-more"), "the Watch together button is hidden with the faded controls");
@@ -1201,88 +1225,62 @@ mod tests {
         }
     }
 
-    /// Watch together is one of the player's own buttons on every layout: with the controls, beside devices, lit
-    /// while a room is open, and behind More when the row is full. It is never a floating pill over the title bar.
+    /// While a room is on it has a button of the player's own on every layout, with a picture unlike the devices', lit while the
+    /// sidebar is there, and behind More when the row is full.
     #[test]
-    fn the_watch_together_button_sits_in_the_players_controls_on_every_layout() {
-        let sz = layout_size();
-        let (w, h) = sz;
-        let mut closed = full_runtime_at(sz, |s| {
-            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
-        }, false);
-        let (key, dark) = room_button(&mut closed);
-        assert_eq!(dark.help.as_deref(), Some("Watch together"));
-        assert!(inside(dark.rect, w, h), "the button stays inside the window: {:?}", dark.rect);
-        assert!(dark.path.contains("player-bottom") || dark.path.contains("player-more-sheet"), "in the player's controls: {}", dark.path);
-        assert!(!dark.path.contains("player-room-layer"), "not in the floating room layer: {}", dark.path);
-        if dark.path.contains("player-bottom") {
-            for other in ["player-back", "player-top", "seek"] {
-                if let Some((r, _)) = closed.presented(other) {
-                    assert!(!overlaps(dark.rect, r), "the button must not cover {other}: {:?} vs {r:?}", dark.rect);
-                }
+    fn the_rooms_button_sits_in_the_players_controls_on_every_layout() {
+        let (w, h) = layout_size();
+        let lit = |side: bool| {
+            let mut rt = full_runtime_at((w, h), |s| {
+                s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+                rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+                rooms::show_side(s, side);
+            }, false);
+            let (_, e) = room_button(&mut rt);
+            assert_eq!(e.help.as_deref(), Some("Watch together"));
+            assert!(inside(e.rect, w, h), "the button stays inside the window: {:?}", e.rect);
+            assert!(e.path.contains("player-bottom") || e.path.contains("player-more-sheet"), "in the player's controls: {}", e.path);
+            for other in ["player-back", "player-top", "seek"].iter().filter(|_| e.path.contains("player-bottom")) {
+                if let Some((r, _)) = rt.presented(*other) { assert!(!overlaps(e.rect, r), "the button must not cover {other}: {:?} vs {r:?}", e.rect); }
             }
-        }
-        press_key(&mut closed, &key);
-        assert!(has(&closed, "room-panel"), "the button opens the room sheet");
-        let mut lit = full_runtime_at(sz, |s| {
-            s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
-            rooms::reset();
+            e.fill.a
+        };
+        assert!(lit(true) > lit(false), "lit while the sidebar is there");
+        assert_ne!(icons::CHAT.body, icons::DEVICES.body);
+        assert_ne!(icons::PEOPLE.body, icons::DEVICES.body);
+    }
+
+    /// Putting the sidebar away hands a remote back to the player's controls, which are up again, also where they had faded.
+    #[test]
+    fn putting_the_sidebar_away_returns_the_remote_to_the_controls() {
+        let mut rt = full_runtime_at(layout_size(), |s| {
+            s.play(crate::Playing { title: "Dune".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
             rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
         }, false);
-        let (key, bright) = room_button(&mut lit);
-        assert_eq!(bright.help.as_deref(), Some("Watch together"));
-        assert!(inside(bright.rect, w, h) && (bright.path.contains("player-bottom") || bright.path.contains("player-more-sheet")));
-        assert!(bright.fill.a > dark.fill.a, "lit while a room is open: {:?} vs {:?}", bright.fill, dark.fill);
-        press_key(&mut lit, &key);
-        assert!(has(&lit, "room-panel"), "the lit button opens the room sheet");
+        rt.update(|s, _| if let Some(p) = &mut s.play { p.tv_controls_hidden = true; p.shown_until = 0.0; p.controls_pinned = false; });
+        settle(&mut rt);
+        press_key(&mut rt, "room-close");
+        assert!(!has(&rt, "room-panel") && has(&rt, "player-bottom"), "the controls are back");
+        assert!(rt.core().focused_key().is_some_and(|k| k == "player-room" || k == "player-more" || k == "pause"), "on them: {:?}", rt.core().focused_key());
     }
 
-    /// Opening Watch together from More and closing the sheet with Back or its Close button brings the controls back
-    /// and returns the remote to More, the control it came from.
-    #[test]
-    fn closing_the_room_sheet_returns_the_remote_to_more() {
-        let mut rt = full_runtime_at((412.0, 900.0), |s| {
-            let item = crate::Playing { title: "Dune".into(), media_key: "ep|p|1".into(), tmdb: Some(1), show: true, ..Default::default() };
-            let next = crate::Playing { title: "Next".into(), media_key: "ep|p|2".into(), ..Default::default() };
-            s.play(item, vec![next]);
-        }, false);
-        assert!(!has(&rt, "player-room") && has(&rt, "player-more"), "a full row carries Watch together behind More");
-        for (how, key) in [("Back", None), ("Close", Some("room-close"))] {
-            press_key(&mut rt, "player-more");
-            press_key(&mut rt, "more-room");
-            assert!(has(&rt, "room-panel"), "{how}: the More row opened the room sheet");
-            rt.update(|s, _| if let Some(p) = &mut s.play { p.tv_controls_hidden = true; p.shown_until = 0.0; p.controls_pinned = false; });
-            settle(&mut rt);
-            assert!(!has(&rt, "player-more"), "{how}: the controls hid under the sheet");
-            if let Some(key) = key { press_key(&mut rt, key); } else { press_back(&mut rt); }
-            assert!(!has(&rt, "room-panel"), "{how}: the sheet closed");
-            assert_eq!(rt.core().focused_key().as_deref(), Some("player-more"), "{how}: focus returns to More and the controls are back");
-        }
-    }
-
-    /// The devices sheet carries Watch together as one ordinary row on every layout; pressing it opens the room panel
-    /// over the sheet, asking core nothing, and closing the room returns focus to the row.
+    /// The devices popover leads to a room that is on, and closes for it.
     #[cfg(linked)]
     #[test]
-    fn the_devices_sheet_row_opens_watch_together_on_every_layout() {
+    fn the_devices_popover_leads_to_the_room_that_is_on() {
         rooms::clear_sent();
         let sz = layout_size();
-        let words = crate::t!("Watch together");
         let mut rt = full_runtime_at(sz, |s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+            rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
+            rooms::show_side(s, false);
             s.devices.open = true;
         }, false);
-        assert!(has(&rt, "devices-room") && says(&rt, words), "the devices sheet carries the row");
-        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("devices-room")).expect("the Watch together row");
-        assert_eq!(row.help.as_deref(), Some(words));
-        assert!(inside(row.rect, sz.0, sz.1), "the row stays inside the window: {:?}", row.rect);
+        assert!(says(&rt, crate::t!("Watch together")) && says(&rt, "2 here"), "it says who is there");
+        assert!(!has(&rt, "room-start"), "and offers no second room");
         press_key(&mut rt, "devices-room");
-        assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the row opens the room panel");
-        assert!(rt.state.devices.open, "the devices sheet stays under the room so its row can take focus back");
+        assert!(has(&rt, "room-panel") && !rt.state.devices.open);
         assert!(rooms::sent_log().is_empty(), "opening the room asks core nothing");
-        press_back(&mut rt);
-        assert!(!rooms::is_open(&rt.state) && !has(&rt, "room-panel"), "Back closes the room sheet");
-        assert_eq!(rt.core().focused_key().as_deref(), Some("devices-room"), "focus returns to the Watch together row");
     }
 
     /// The room sheet's actions have their own glyphs, and Copy code only shows a tick while the copied word does.
@@ -1294,11 +1292,12 @@ mod tests {
         assert!(std::ptr::eq(COPY_GLYPH, &icons::COPY));
         assert!(std::ptr::eq(RETRY_GLYPH, &icons::RETRY));
         assert!(std::ptr::eq(copy_glyph(false), &icons::COPY) && std::ptr::eq(copy_glyph(true), &icons::CHECK));
-        let mut rt = runtime(|s| shown(s, room_snapshot("host", "joined", false, false, false)));
-        assert!(!says(&rt, "Copied"));
+        let mut rt = runtime(|s| unfolded(s, room_snapshot("host", "joined", false, false, false)));
+        let copied = |rt: &Rt| rt.elements().iter().any(|e| e.key.as_deref() == Some("room-share-code") && e.label.as_deref() == Some("Invite copied"));
+        assert!(!copied(&rt));
         press_key(&mut rt, "room-copy");
         assert!(rt.take_copy_request().is_some_and(|c| c.content().text().contains("ABCD2345")));
-        assert!(says(&rt, "Copied") && std::ptr::eq(copy_glyph(rooms::copied(&rt.state)), &icons::CHECK));
+        assert!(copied(&rt) && std::ptr::eq(copy_glyph(rooms::copied(&rt.state)), &icons::CHECK));
         // The failed state's Try again button uses the Retry glyph, not a remote.
         let failed = runtime(|s| shown(s, room_snapshot("guest", "failed", false, false, false)));
         assert!(has(&failed, "room-retry") && says(&failed, "Couldn't reach the host."));

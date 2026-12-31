@@ -1152,8 +1152,8 @@ pub(crate) struct ChromeRef<'a> {
     pub code: &'a str,
     pub toast: Option<&'a str>,
     pub reaction: Option<&'a Reaction>,
-    /// The last message, where it's news and someone else's.
-    pub said: Option<&'a Line>,
+    /// What happened last, where it's still news: whose (nobody's where the words say it), what, and whether it's a reaction.
+    pub news: Option<(&'a str, &'a str, bool)>,
     pub situation: Own,
     pub live_title: Option<&'a str>,
 }
@@ -1171,7 +1171,11 @@ fn chrome_ref<'a>(u: &'a Ui, s: &State, now: f64) -> ChromeRef<'a> {
         code: if in_room { snap.code.as_str() } else { "" },
         toast: u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.as_str()),
         reaction: u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
-        said: snap.chat.last().filter(|_| u.said_at.is_some_and(|at| now - at < 6.0)),
+        news: [
+            snap.chat.last().zip(u.said_at).filter(|(_, at)| now - at < 6.0).map(|(l, at)| (at, (l.name.as_str(), l.text.as_str(), false))),
+            u.reaction.as_ref().zip(u.reaction_at).filter(|(_, at)| now - at < 4.0).map(|(r, at)| (at, (r.name.as_str(), react_emoji(&r.what), true))),
+            u.toast.as_ref().filter(|t| t.until > now).map(|t| (t.until - 4.0, ("", t.text.as_str(), false))),
+        ].into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, news)| news).filter(|_| in_room),
         situation: situation_in(u, s),
         live_title: snap.view.as_ref()
             .filter(|v| v.playback.media.as_ref().is_some_and(|m| m.kind == "live"))
@@ -2955,7 +2959,7 @@ mod tests {
         let mut tx = Tx::default();
         clear_sent();
         accept_link(&mut s, "ab-cd2345", &mut tx);
-        assert!(is_open(&s) && join_form(&s), "the join form is shown");
+        assert!(s.devices.open && join_form(&s), "the join form is shown");
         assert_eq!(s.room_code_edit.text, "ABCD2345");
         assert!(sent_log().is_empty(), "opening the form asks core nothing");
     }

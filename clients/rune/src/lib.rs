@@ -15623,6 +15623,9 @@ mod tests {
         play.controls_pinned = false;
         play.tv_controls_hidden = false;
         s.play = Some(play);
+        // The button is there while a room is on; the room itself is put away here.
+        rooms::sample(&mut s, "room:player");
+        rooms::show_side(&mut s, false);
         let mut rt = rune::Runtime::new(s, ui::view, sz, rune::Env::new(true, 1.0));
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         assert!(rt.presented("player-room").is_some(), "a wide TV row carries Watch together directly");
