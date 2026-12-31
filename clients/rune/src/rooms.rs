@@ -877,8 +877,16 @@ pub(crate) fn actor_line(v: &View) -> String {
     }
 }
 
+/// The address opens the stream. The key remembers which copy the player opened, even after a new snapshot.
+fn room_reference(item: &Playing) -> Option<(u64, &str)> {
+    item.room_media.as_ref()?;
+    let (generation, identity) = item.media_key.strip_prefix("room|")?.split_once('|')?;
+    Some((generation.parse().ok()?, identity))
+}
+
 fn item_live(item: &Playing) -> bool {
     item.media_key.starts_with("live|") || item.media_key.starts_with("live:")
+        || room_reference(item).is_some_and(|(_, identity)| identity.starts_with("Live|"))
 }
 
 fn item_kind(item: &Playing) -> &'static str {
@@ -966,6 +974,9 @@ fn room_id_match(item: &Playing, room: &Media) -> (bool, bool) {
 /// Whether this device's item is the same work the room watches: live by channel, episodes by season and episode,
 /// and films or episodes by shared id or title, without building a `Media` to compare.
 fn same_playing(item: &Playing, duration: f64, room: &Media) -> bool {
+    if item.room_media.is_some() {
+        return room_reference(item).is_some_and(|(_, identity)| identity == media_ident(room));
+    }
     let kind = item_kind(item);
     if kind != room.kind.as_str() { return false; }
     if kind == "live" {
@@ -983,6 +994,7 @@ fn same_playing(item: &Playing, duration: f64, room: &Media) -> bool {
 
 /// Whether a title-only match is another cut of the same film or the same episode, not another episode or channel.
 fn same_cut_playing(item: &Playing, room: &Media) -> bool {
+    if item.room_media.is_some() { return false; }
     let kind = item_kind(item);
     if kind != room.kind.as_str() || kind == "live" { return false; }
     let (matched, shared) = room_id_match(item, room);
@@ -1043,7 +1055,7 @@ pub(crate) fn situation_in(u: &Ui, s: &State) -> Own {
     if v.members.iter().any(|m| m.id == snap.you && m.has == "host_stream") {
         return Own::HostStream;
     }
-    if s.play.as_ref().is_some_and(|p| p.item.room_media.is_some() && same_playing(&p.item, p.duration, room)) {
+    if s.play.as_ref().is_some_and(|p| playing_stream(&p.item, snap)) {
         return Own::HostStream;
     }
     let missing = u.missing_for.as_ref() == Some(room);
@@ -1052,7 +1064,7 @@ pub(crate) fn situation_in(u: &Ui, s: &State) -> Own {
         return if u.made_up || missing { Own::Missing } else { Own::Looking };
     };
     let runtime_ms = item_runtime_ms(&play.item, play.duration);
-    if same_playing(&play.item, play.duration, room) {
+    if play.item.room_media.is_none() && same_playing(&play.item, play.duration, room) {
         if let Some(words) = version_nudge(runtime_ms, room.runtime_ms) {
             return Own::OtherVersion(words);
         }
@@ -1403,7 +1415,9 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
         if u.guest_hold.is_some() { u.guest_hold = None; }
         let p = s.play.as_ref()?;
         if p.error.is_some() || waiting(p) { return None; }
-        if !same_playing(&p.item, p.duration, room) { return None; }
+        if p.item.room_media.is_some() {
+            if !playing_stream(&p.item, snap) { return None; }
+        } else if !same_playing(&p.item, p.duration, room) { return None; }
         let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
         // `sync` was worked out when core made the snapshot; a long poll may wait for its next word, so the room's
         // place on our clock moves on while it plays.
@@ -1790,21 +1804,33 @@ impl Drop for HostStreamPlayable {
 thread_local! { static HOST_STREAM_PLAYABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
 /// The item a guest plays from the host's stream: ordinary address, marked as the room's, never saved as a file.
-fn host_stream_item(media: &Media, url: &str, place_ms: i64) -> Playing {
+fn host_stream_item(media: &Media, stream: &RoomMedia, place_ms: i64) -> Playing {
     let episode = media.kind == "episode";
-    let live = media.kind == "live";
     Playing {
-        media_key: format!("room|{}", media.title),
-        room_media: Some(url.to_string()),
-        url: url.to_string(),
+        media_key: format!("room|{}|{}", stream.generation, stream.item),
+        room_media: Some(stream.url.clone()),
+        url: stream.url.clone(),
         title: media.title.clone(),
         tmdb: tmdb_of(media),
         show: episode,
         season: if episode { media.season.map(i64::from) } else { None },
         episode: if episode { media.episode.map(i64::from) } else { None },
-        start: if live { None } else { Some(place_ms.max(0)) },
+        start: if stream.live { None } else { Some(place_ms.max(0)) },
         ..Default::default()
     }
+}
+
+fn current_stream(snap: &Snapshot) -> Option<&RoomMedia> {
+    let v = snap.view.as_ref()?;
+    let room = v.playback.media.as_ref()?;
+    let stream = snap.media.as_ref()?;
+    (v.sharing.on && !stream.url.is_empty() && v.sharing.generation == stream.generation && v.sharing.item.as_deref() == Some(stream.item.as_str())
+        && stream.live == (room.kind == "live") && stream.item == media_ident(room)).then_some(stream)
+}
+
+fn playing_stream(item: &Playing, snap: &Snapshot) -> bool {
+    let Some((generation, identity)) = room_reference(item) else { return false; };
+    current_stream(snap).is_some_and(|m| m.generation == generation && m.item == identity && item.room_media.as_deref() == Some(m.url.as_str()))
 }
 
 /// Starts playing the host's stream when sending is on and this guest has no copy of the room's item.
@@ -1816,9 +1842,8 @@ fn maybe_host_stream(s: &mut State) {
         let v = snap.view.as_ref()?;
         if !v.sharing.on { return None; }
         let room = v.playback.media.as_ref()?;
-        let stream = snap.media.as_ref()?;
-        if stream.url.is_empty() || stream.item != v.sharing.item.clone().unwrap_or_default() { return None; }
-        if s.play.as_ref().is_some_and(|p| p.item.room_media.as_deref() == Some(stream.url.as_str())) { return None; }
+        let stream = current_stream(snap)?;
+        if s.play.as_ref().is_some_and(|p| playing_stream(&p.item, snap)) { return None; }
         // Keep a copy of one's own; play the host's once looking for one found none or failed.
         let own = s.play.as_ref().is_some_and(|p| p.item.room_media.is_none() && same_playing(&p.item, p.duration, room));
         if own { return None; }
@@ -1826,7 +1851,7 @@ fn maybe_host_stream(s: &mut State) {
         if s.play.is_some() && u.missing_for.as_ref() != Some(room) { return None; }
         let live = stream.live;
         let place = if live { 0 } else { room_place(snap, ((room_now(s) - u.snap_at).max(0.0) * 1000.0) as i64) };
-        Some((host_stream_item(room, &stream.url, place), live))
+        Some((host_stream_item(room, stream, place), live))
     });
     if let Some((item, live)) = start {
         let place = item.start.unwrap_or(0);
@@ -1846,11 +1871,10 @@ pub(crate) fn watch_host_stream(s: &mut State) {
         if snap.role != "guest" { return None; }
         let v = snap.view.as_ref()?;
         let room = v.playback.media.as_ref()?;
-        let stream = snap.media.as_ref()?;
-        if stream.url.is_empty() { return None; }
+        let stream = current_stream(snap)?;
         let live = stream.live;
         let place = if live { 0 } else { room_place(snap, ((room_now(s) - u.snap_at).max(0.0) * 1000.0) as i64) };
-        Some((host_stream_item(room, &stream.url, place), live))
+        Some((host_stream_item(room, stream, place), live))
     });
     if let Some((item, live)) = item {
         let place = item.start.unwrap_or(0);
@@ -1865,14 +1889,10 @@ pub(crate) fn watch_host_stream(s: &mut State) {
 /// Whether this guest's player is on the host's stream and it still belongs to the room as it is now.
 fn room_stream_ended(s: &State) -> bool {
     let Some(p) = s.play.as_ref().filter(|p| p.item.room_media.is_some()) else { return false; };
-    let played = p.item.room_media.clone().unwrap_or_default();
     ui(|u| {
         let snap = &u.snapshot;
         if u.made_up || !snap.open || snap.role != "guest" || snap.state != "joined" { return true; }
-        let Some(v) = snap.view.as_ref() else { return true; };
-        let Some(room) = v.playback.media.as_ref() else { return true; };
-        if !v.sharing.on { return true; }
-        snap.media.as_ref().is_none_or(|m| m.url != played || m.item != v.sharing.item.clone().unwrap_or_default() || v.sharing.item.as_deref() != Some(media_ident(room).as_str()))
+        !playing_stream(&p.item, snap)
     })
 }
 
@@ -3695,5 +3715,69 @@ mod tests {
         s.toggle_player();
         assert_eq!(snapshot_clones(), 0, "the host's own play/pause copied the room snapshot");
         assert!(sent_log().is_empty(), "the host does not echo its own pause through player_action");
+    }
+
+    #[cfg(engine)]
+    #[test]
+    fn a_guest_follows_pauses_and_seeks_on_the_hosts_own_file() {
+        let mut s = state();
+        s.account = None;
+        let (mut snap, _) = host_stream_snapshot();
+        let v = snap.view.as_mut().unwrap();
+        let room = v.playback.media.as_mut().unwrap();
+        room.ids = vec![("key".into(), "own:film".into())];
+        let identity = media_ident(room);
+        v.sharing.item = Some(identity.clone());
+        snap.media.as_mut().unwrap().item = identity;
+        adopt(&mut s, snap.clone());
+        crate::test_backend(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true) }));
+        watch_host_stream(&mut s);
+        let p = s.play.as_mut().unwrap();
+        p.opened = true;
+        assert!(p.item.tmdb.is_none());
+        assert!(same_playing(&p.item, p.duration, snapshot_media(&snap).unwrap()));
+        assert_eq!(situation(&s), Own::HostStream);
+        assert!(follow_guest(&mut s));
+        assert!(!s.play.as_ref().unwrap().playing());
+        let at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        s.play.as_mut().unwrap().video = Some(Box::new(TimedVideo { surface: rune::NativeSurface::new(), at: at.clone() }));
+        snap.rev += 1;
+        snap.sync = Some(Sync { playing: true, at_ms: 600_000 });
+        adopt(&mut s, snap.clone());
+        assert!(follow_guest(&mut s));
+        assert_eq!(f64::from_bits(at.load(std::sync::atomic::Ordering::Relaxed)), 600.0);
+        snap.rev += 1;
+        snap.view.as_mut().unwrap().sharing.generation += 1;
+        snap.media.as_mut().unwrap().generation += 1;
+        snap.sync = Some(Sync { playing: true, at_ms: 900_000 });
+        adopt(&mut s, snap);
+        assert!(!follow_guest(&mut s), "the next copy cannot move the old player");
+        assert!(room_stream_ended(&s));
+    }
+
+    #[cfg(engine)]
+    #[test]
+    fn a_guest_watching_the_hosts_channel_follows_a_pause_as_live_tv() {
+        let mut s = state();
+        s.account = None;
+        let (mut snap, _) = host_stream_snapshot();
+        let v = snap.view.as_mut().unwrap();
+        let room = Media { kind: "live".into(), ids: vec![("key".into(), "live|u|7".into())], channel: Some("News".into()), ..Default::default() };
+        let identity = media_ident(&room);
+        v.playback.media = Some(room);
+        v.sharing.item = Some(identity.clone());
+        let stream = snap.media.as_mut().unwrap();
+        stream.item = identity;
+        stream.live = true;
+        stream.ranges = false;
+        adopt(&mut s, snap);
+        crate::test_backend(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true) }));
+        watch_host_stream(&mut s);
+        let p = s.play.as_mut().unwrap();
+        p.opened = true;
+        assert_eq!(item_kind(&p.item), "live");
+        assert_eq!(p.item.start, None);
+        assert!(follow_guest(&mut s));
+        assert!(!s.play.as_ref().unwrap().playing());
     }
 }
