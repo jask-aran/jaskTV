@@ -16032,7 +16032,7 @@ mod tests {
             assert_eq!(existing.last_memory(), Some(share(1)), "one pane stays inside the session total");
             let added = Probe::new();
             crate::test_backend(Box::new(added.clone()));
-            s.open_claimed_pane(&Proposed::new("p1".into(), item("movie|u|b", "B")), &Accepted { id: "p1".into(), k: "movie|u|b".into(), source: "login".into() });
+            s.open_claimed_pane(&Proposed::new("p1", item("movie|u|b", "B")), &Accepted { id: "p1".into(), k: "movie|u|b".into(), source: "login".into() });
             assert_eq!(existing.last_memory(), Some(share(2)), "the pre-existing player is lowered, not left at full");
             assert_eq!(added.last_memory(), Some(share(2)));
         }
