@@ -1097,6 +1097,11 @@ impl Coordinator {
                         acts.push(Act::Stop { job: job_id.to_string(), epoch, why: StopWhy::Stopped });
                         return;
                     }
+                    if run.replay || run.replay_tries > 0 {
+                        run.replay = false;
+                        run.replay_tries = 0;
+                        acts.push(Act::Remove { key: format!("retry|{job_id}") });
+                    }
                 }
                 self.cancel_airing(now, &job, by.clone(), "stopped", false, true, acts);
             }
@@ -1561,6 +1566,8 @@ impl Coordinator {
         self.following.retain(|x| x != job_id);
         let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
         self.remove_asks(job_id, extra, acts);
+        acts.push(Act::Remove { key: format!("retry|{job_id}") });
+        run.replay_tries = 0;
         self.runs.insert(job_id.to_string(), run);
         if is_mine {
             acts.push(Act::Done(finished));
@@ -1695,14 +1702,12 @@ impl Coordinator {
                         run.beat = now;
                         run.seen = now;
                         run.replay_at = 0;
-                        run.replay_tries = 0;
                         // The reason for queuing the replay is no longer the result of this attempt.
                         run.why = None;
                         run.stop_at = now.saturating_add(job.end.saturating_sub(job.at).max(MIN));
                         run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, root: String::new(), file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
                         let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                         self.remove_asks(&id, extra, acts);
-                        acts.push(Act::Remove { key: format!("retry|{id}") });
                         acts.push(Act::Start { job: job.clone(), device: self.me.clone(), epoch, replay: true });
                     }
                 }
@@ -4523,6 +4528,48 @@ mod tests {
         assert_eq!(main.runs().get("j1").unwrap().status, Status::Done);
         assert!(denied.iter().all(|a| !matches!(a, Act::Save { key, .. } if key == "retry|j1")));
         assert!(denied.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")));
+    }
+
+    #[test]
+    fn replay_refusals_keep_counting_until_the_limit_and_a_completed_replay_clears_its_record() {
+        let mut j = job("j1", T0, "src", "one");
+        j.archive = true;
+        let queue = |me: &str| {
+            let mut c = ready(me, vec![j.clone()], T0 - HOUR);
+            c.step(T0 - 2 * MIN - MIN, &[Input::Answer { job: "j1".into(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+            c
+        };
+        let mut c = queue("main");
+        let mut at = T0 + HOUR + 1000;
+        let mut previous = 0i64;
+        for attempt in 1..=REPLAY_TRIES {
+            let started = c.step(at, &[used("src", 1, vec![])]);
+            let epoch = has_start(&started, "j1").unwrap_or_else(|| panic!("replay attempt {attempt} did not start"));
+            let refused = c.step(at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Refused, files: vec![], bytes: 0, why: Some("stream".into()) }]);
+            if attempt < REPLAY_TRIES {
+                let saved = refused.iter().find_map(|a| match a { Act::Save { key, value } if key == "retry|j1" => Some(value.clone()), _ => None }).expect("retry state persisted");
+                assert_eq!(saved["tries"].as_u64(), Some(attempt as u64), "attempt count reset by the next start");
+                let next = saved["at"].as_i64().unwrap();
+                assert!(next > previous && next > at, "backoff did not grow: {next} after {previous}");
+                previous = next;
+                at = next;
+            } else {
+                assert_eq!(c.runs().get("j1").unwrap().status, Status::Done);
+                assert!(refused.iter().all(|a| !matches!(a, Act::Save { key, .. } if key == "retry|j1")));
+                assert!(refused.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")));
+            }
+        }
+        assert!(has_start(&c.step(previous + HOUR, &[used("src", 1, vec![])]), "j1").is_none(), "a replay restarted after its limit");
+        let mut ok = queue("main");
+        let start = ok.step(T0 + HOUR + 1000, &[used("src", 1, vec![])]);
+        let epoch = has_start(&start, "j1").expect("replay starts");
+        let refused = ok.step(T0 + HOUR + 2000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Refused, files: vec![], bytes: 0, why: Some("stream".into()) }]);
+        let at = refused.iter().find_map(|a| match a { Act::Save { value, .. } => value["at"].as_i64(), _ => None }).unwrap();
+        let start = ok.step(at, &[used("src", 1, vec![])]);
+        let epoch = has_start(&start, "j1").expect("second replay starts");
+        let done = ok.step(at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
+        assert!(done.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")), "completed replay kept its retry record");
+        assert!(done.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Replay)));
     }
 
     #[test]
