@@ -581,7 +581,7 @@ fn share_item(media: Option<&Media>) -> Option<String> {
 }
 
 /// What the host can read for a guest: its own file, or a live channel pulled once. Anything else is refused plainly.
-fn host_source(media: &Media) -> Result<super::share::Source, Fail> {
+pub(super) fn host_source(media: &Media) -> Result<super::share::Source, Fail> {
     let key = media.ids.iter().find(|(k, _)| k == "key").map(|(_, v)| v.as_str());
     if let Some(key) = key {
         if let Some(id) = key.strip_prefix("own:") {
@@ -1605,6 +1605,7 @@ impl Node {
     }
 
     fn end_room(&self) -> Result<(), Fail> {
+        super::relay::close();
         let links = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host can end the room.")); };
@@ -2862,6 +2863,17 @@ fn replace_session(node: Arc<Node>) {
     if let Some(old) = old { old.abandon(); }
 }
 
+/// What the relay follows of the room it is sending for: what plays, whether it runs, where it is (ms, projected to now),
+/// which playback generation, and whether the room has ended. None: this device hosts no room.
+pub(super) fn relay_view() -> Option<(Media, bool, i64, u64, bool)> {
+    let node = current_node()?;
+    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Me::Host(h) = &s.me else { return None };
+    let pb = h.room.view().playback;
+    let at = if pb.playing { pb.at_ms.saturating_add(crate::link::now_ms().saturating_sub(pb.host_ms)) } else { pb.at_ms };
+    Some((pb.media?, pb.playing, at, h.room.media_generation(), h.ended))
+}
+
 fn current_node() -> Option<Arc<Node>> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 /// The local API's routes under `/api/room`: `parts` is what follows `room`.
@@ -2927,6 +2939,7 @@ pub(crate) fn handle(core: &Core, parts: &[&str], query: &HashMap<String, String
                 Ok(node.snapshot())
             })
         }
+        ["relay"] => return super::relay::route(core, body),
         ["cleanup"] => cleanup_route(core),
         ["waiting"] => {
             let v = body_json(body);

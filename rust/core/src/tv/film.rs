@@ -187,6 +187,14 @@ impl Film {
 
     pub fn opening(&self) -> Vec<u8> { opening(&self.outlets()) }
 
+    /// What the relay needs to know of the parts: how many, when each begins and how long it is (ms), the picture's
+    /// codec as a browser names it (with the sound's), its size, and its average bit rate.
+    pub fn count(&self) -> usize { self.parts.len() }
+    pub fn span_ms(&self, i: usize) -> (i64, i64) { self.parts.get(i).map_or((0, 0), |p| (p.from / 1_000_000, (p.to - p.from) / 1_000_000)) }
+    pub fn codec_words(&self) -> String { picture_words(&self.picture) + if self.sound.is_some() { ",mp4a.40.2" } else { "" } }
+    pub fn shape(&self) -> (u32, u32) { (self.picture.width, self.picture.height) }
+    pub fn average_bps(&self) -> u64 { (self.bytes.size as f64 * 8.0 / (self.length_ns as f64 / 1e9).max(1.0)) as u64 }
+
     /// The list that a TV begins with, which says what is in the film.
     pub fn front(&self) -> String {
         let kbit = (self.bytes.size as f64 * 8.0 / (self.length_ns as f64 / 1e9).max(1.0)) as u64;

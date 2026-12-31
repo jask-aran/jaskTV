@@ -25,6 +25,8 @@ tract-onnx = "0.21"
 mdns-sd = { version = "0.13", default-features = false }
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 base64 = "0.22"
+# The relay's parts are sealed with AES-256-GCM before they leave this device (rooms/relay).
+aes-gcm = "0.10"
 # Straight to the home server from somewhere else (away.rs). Without its public directory of addresses: ours are told in secret.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync"] }
@@ -35,3 +37,7 @@ quick-xml = "0.37"
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 # The sign-in QR code, drawn in the console and as SVG on the setup page.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[dev-dependencies]
+# A test runs the real relay server beside the host's side of it.
+zedtv-relay = { path = "../relay" }

@@ -619,7 +619,11 @@ fn settings_view(core: &Core) -> Value {
                 values.insert(k.to_string(), v.clone());
             }
         }
-        json!({ "tmdbKey": masked("tmdbKey"), "omdbKey": masked("omdbKey"), "mdblistKey": masked("mdblistKey"), "values": values })
+        // The relay's address is plain; its key is a secret, as the others are, and is only said to be set.
+        if let Some(v) = s.settings.get("relayUrl") {
+            values.insert("relayUrl".to_string(), v.clone());
+        }
+        json!({ "tmdbKey": masked("tmdbKey"), "omdbKey": masked("omdbKey"), "mdblistKey": masked("mdblistKey"), "relayKey": masked("relayKey"), "values": values })
     })
 }
 
@@ -628,7 +632,7 @@ fn set_settings(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
         return (400, json!({ "error": "expected settings keys" }));
     };
-    let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey", "mdblistKey"];
+    let mut keys: Vec<&str> = vec!["tmdbKey", "omdbKey", "mdblistKey", "relayUrl", "relayKey"];
     keys.extend(ENROLLED_KEYS);
     keys.push(NIGHTLY);
     for k in keys {

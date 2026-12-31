@@ -344,6 +344,39 @@ static READERS: OnceLock<Find> = OnceLock::new();
 /// `find` gives what the app's player still has open of the film with a media key, when it has just handed that over.
 pub fn on_film(find: impl Fn(&str) -> Option<Arc<dyn Reader>> + Send + Sync + 'static) { let _ = READERS.set(Box::new(find)); }
 
+/// What the app's own player has open of the film with this media key: the one connection a one-stream provider allows.
+/// Whatever else reads that film (a TV, the relay) takes it from here and never opens the provider's address itself.
+pub(crate) fn held(key: &str) -> Option<Arc<dyn Reader>> { READERS.get().and_then(|find| find(key)) }
+
+/// A film cut for the relay (rooms/relay): from a file here, or else from what the app's player holds of `key`. Plain
+/// words when it can't be had.
+pub(crate) fn cut_for_relay(file: Option<std::path::PathBuf>, key: &str) -> Result<Arc<dyn crate::rooms::relay::Material>, String> {
+    let place = match file {
+        Some(p) => Place::File(p),
+        None => Place::Held(held(key).ok_or("The provider allows one stream and this app isn't reading this title now. Play it here first, then turn sending on.")?),
+    };
+    let maker = MAKER.get().cloned().unwrap_or_else(|| Arc::new(sound::Program));
+    match Bytes::open(place).and_then(|b| Film::open(b, &Choice::default(), maker)) {
+        Ok(film) => Ok(Arc::new(Cut(film))),
+        Err(Trouble::Away) => Err("The source didn’t answer.".into()),
+        Err(Trouble::Format(why)) => Err(format!("This copy can’t be sent: {why}.")),
+        Err(Trouble::Sound) => Err("This device can’t make this film’s sound ready. Another copy may work.".into()),
+    }
+}
+
+struct Cut(Film);
+
+impl crate::rooms::relay::Material for Cut {
+    fn opening(&self) -> Vec<u8> { self.0.opening() }
+    fn count(&self) -> usize { self.0.count() }
+    fn span_ms(&self, i: usize) -> (i64, i64) { self.0.span_ms(i) }
+    fn part(&self, i: usize) -> Result<Arc<Vec<u8>>, String> { self.0.part(i).map_err(|_| "The source stopped answering.".to_string()) }
+    fn codec(&self) -> String { self.0.codec_words() }
+    fn shape(&self) -> (u32, u32) { self.0.shape() }
+    fn bps(&self) -> u64 { self.0.average_bps() }
+    fn duration_ms(&self) -> i64 { self.0.length_ns / 1_000_000 }
+}
+
 type Tell = Box<dyn Fn(Option<Feeding<'_>>) + Send + Sync>;
 static TOLD: OnceLock<Tell> = OnceLock::new();
 /// The orders of the film that is on a TV receiver now.
@@ -598,7 +631,7 @@ fn open(core: &Core, key: &str, choice: &Choice, from: i64, handoff: Option<u64>
     for wait in [0, 2, 4] {
         std::thread::sleep(Duration::from_secs(wait));
         if active.strong_count() == 0 { return Err("The cast ended.".into()); }
-        let held = READERS.get().filter(|_| handoff.is_some()).and_then(|find| find(key));
+        let held = if handoff.is_some() { held(key) } else { None };
         let place = if let Some(film) = held { Place::Held(film) } else if url.starts_with("http") { Place::Web { url: url.clone(), agent: agent.clone() } } else { Place::File(url.clone().into()) };
         match Bytes::open(place).and_then(|b| Film::open(b, choice, maker.clone())).and_then(|f| f.warm(from).map(|_| f)) {
             Ok(film) => return Ok((film, slot)),
