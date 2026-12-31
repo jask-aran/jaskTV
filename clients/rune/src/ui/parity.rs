@@ -432,6 +432,7 @@ fn the_website_leaves_out_engine_shortcuts() {
     }
     settings::as_website(|| {
         for what in engine_only { assert!(shortcuts::key_of(what).is_empty(), "{what:?} has no key on the website"); }
+        rt.update(|s, _| s.keys.list = true);
         frames(&mut rt, 20);
         let site = sheet(&rt);
         if desktop_layout() {

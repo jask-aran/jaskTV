@@ -615,6 +615,9 @@ mod tests {
         assert!(text(&rt, "Part recorded") && text(&rt, "Ran out of space") && text(&rt, "Stopped by Alice"));
         press(&mut rt, "rec-done-1");
         frames(&mut rt, 6);
+        assert!(rt.presented("rec-remove").is_none(), "another device's recording is that device's to remove");
+        press(&mut rt, "rec-done-0");
+        frames(&mut rt, 6);
         assert!(rt.presented("rec-remove").is_some(), "rec-remove");
         assert!(rt.presented("rec-replay").is_none(), "Try replay is hidden until core supports the action");
         assert!(rt.presented("rec-send").is_none(), "sending is not offered while core refuses it");
