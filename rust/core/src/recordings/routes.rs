@@ -474,12 +474,18 @@ impl<'a> Clashes<'a> {
             return Value::Null;
         }
         let core = self.core;
-        let logins = self.logins.get_or_insert_with(|| core.provider.logins());
-        let Some((key, ..)) = logins.iter().find(|(_, _, ps)| ps.iter().any(|p| p == &job.source)) else {
-            return Value::Null;
+        let allowed = {
+            let logins = self.logins.get_or_insert_with(|| core.provider.logins());
+            let Some((key, ..)) = logins.iter().find(|(_, _, ps)| ps.iter().any(|p| p == &job.source)) else {
+                return Value::Null;
+            };
+            core.provider.streams_allowed(key).max(1)
         };
-        let allowed = core.provider.streams_allowed(key).max(1);
-        let view = self.table.get_or_insert_with(|| crate::logins::snapshot_local(core));
+        if self.table.is_none() {
+            let logins = self.logins.as_deref().unwrap_or(&[]);
+            self.table = Some(crate::logins::snapshot_local_with(core, logins));
+        }
+        let view = self.table.as_ref().unwrap();
         let Some(rows) = view["logins"].as_array() else { return Value::Null };
         let Some(row) = rows.iter().find(|r| r["playlists"].as_array().is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some(job.source.as_str())))) else {
             return Value::Null;
@@ -1835,7 +1841,7 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(v["now"].as_array().map(Vec::len), Some(2), "both running jobs are in the snapshot");
         assert_eq!(crate::logins::snapshot_local_calls(), 1, "the logins table was built once for both running jobs");
-        assert_eq!(crate::provider::login_reads(), 2, "one clash lookup and one table read, not two per running job");
+        assert_eq!(crate::provider::login_reads(), 1, "one provider login read for both the clash lookup and its table");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
