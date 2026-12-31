@@ -2834,7 +2834,7 @@ fn account_join(core: &Core, code: &str, hello: &str) -> Result<String, Fail> {
 /// Codes of host rooms whose server delete still has to happen, kept on disk so a failed or killed cleanup is retried.
 static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
-fn cleanup_path() -> PathBuf {
+pub(crate) fn cleanup_path() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = TEST_CLEANUP_PATH.with(|p| p.borrow().clone()) { return path; }
     #[cfg(test)]
@@ -2974,7 +2974,7 @@ fn delete_room_within(core: &Core, path: &Path, code: &str, within: Duration) ->
 }
 
 /// Retries the host-room cleanups left at `path` with `core` itself, not the process-wide core. Returns how many remain.
-pub(crate) fn retry_pending(core: &Core, path: &Path) -> usize {
+fn retry_pending(core: &Core, path: &Path) -> usize {
     if load_pending(path).is_empty() { return 0; }
     flush_pending_with(path, |code| account(core, "DELETE", "/v1/rooms", Some(json!({ "code": code }))).map(|_| ()))
 }
@@ -3187,18 +3187,23 @@ fn leave_route(core: &Core, query: &HashMap<String, String>) -> Result<Value, Fa
     Ok(json!({ "ok": true }))
 }
 
+/// Starts one background retry of the host-room cleanups stored at `path` with `core`, unless one is already running.
+/// Nothing starts when no code is pending. Returns whether a retry was started.
+pub(crate) fn retry_cleanup(core: &Arc<Core>, path: &Path) -> bool {
+    static CLEANUP_BUSY: AtomicBool = AtomicBool::new(false);
+    if load_pending(path).is_empty() || CLEANUP_BUSY.swap(true, Ordering::SeqCst) { return false; }
+    let (core, path) = (core.clone(), path.to_path_buf());
+    let spawned = std::thread::Builder::new().name("core-room-cleanup".into()).spawn(move || {
+        let _ = retry_pending(&core, &path);
+        CLEANUP_BUSY.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() { CLEANUP_BUSY.store(false, Ordering::SeqCst); return false; }
+    true
+}
+
 /// A live frame from the account server. With no room open this does nothing and starts nothing.
 pub(crate) fn heard(core: &Arc<Core>, text: &str) {
-    static CLEANUP_BUSY: AtomicBool = AtomicBool::new(false);
-    let path = cleanup_path();
-    if !load_pending(&path).is_empty() && !CLEANUP_BUSY.swap(true, Ordering::SeqCst) {
-        let core = core.clone();
-        let spawned = std::thread::Builder::new().name("core-room-cleanup".into()).spawn(move || {
-            let _ = retry_pending(&core, &path);
-            CLEANUP_BUSY.store(false, Ordering::SeqCst);
-        });
-        if spawned.is_err() { CLEANUP_BUSY.store(false, Ordering::SeqCst); }
-    }
+    retry_cleanup(core, &cleanup_path());
     if !text.contains("\"t\":\"room\"") { return; }
     let Some(node) = current_node() else { return; };
     node.heard(text);

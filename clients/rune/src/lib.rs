@@ -12364,7 +12364,8 @@ pub fn start() {
 
 /// Registers the app's quit hooks: flush pending sound, and leave any open room before exit. On Android the final
 /// Activity destruction skips Rune's quit cleanup, so `on_quit` itself does a short synchronous bounded leave there;
-/// on desktop `on_quit_cleanup` holds the event loop until core has answered or its own budget ran out.
+/// on desktop `on_quit_cleanup` holds the event loop until core has answered or its own budget ran out, except for an
+/// OS session end (which skips `on_quit_cleanup`), where `on_quit` sends a short bounded leave itself.
 pub(crate) fn with_quit_hooks(app: App<State>) -> App<State> {
     app.on_quit(|s: &mut State, tx: &mut Tx| {
         #[cfg(target_os = "android")]
@@ -12375,7 +12376,11 @@ pub(crate) fn with_quit_hooks(app: App<State>) -> App<State> {
         #[cfg(target_arch = "wasm32")]
         rooms::close_for_exit(s, tx);
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-        let _ = tx;
+        {
+            // Rune skips `on_quit_cleanup` for `QuitReason::SessionEnd`, so leave now while the process still runs.
+            if rune::session_ending() { rooms::close_for_session_end(s); }
+            let _ = tx;
+        }
         // A volume change still inside poll's coalescing window must not die with the process.
         s.flush_volume();
         // The film being played too, or it couldn't start again at once.

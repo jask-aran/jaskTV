@@ -2049,22 +2049,28 @@ pub(crate) fn close_for_exit(s: &mut State, tx: &mut Tx) {
     if ui(|u| u.snapshot.open || (u.made_up && u.open)) { leave_room(s, tx); }
 }
 
-/// How long core's leave request may take and how long this app waits for it: Android's Activity destruction
-/// skips Rune's quit cleanup, so its synchronous path gives core a shorter budget that fits inside that wait.
+/// How long core's leave request may take and how long this app waits for it on Android: Activity destruction skips
+/// Rune's quit cleanup, so `on_quit` gives core a shorter budget that fits inside the time the system allows.
 #[cfg(all(not(target_arch = "wasm32"), target_os = "android"))]
 const QUIT_BUDGET_MS: u64 = 1_200;
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
-const QUIT_BUDGET_MS: u64 = 30_000;
-/// A little more than core's budget, so its answer or failure lands before this side gives up.
 #[cfg(all(not(target_arch = "wasm32"), target_os = "android"))]
 const QUIT_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
+/// Desktop: Rune holds an ordinary quit open through `on_quit_cleanup`, so the leave may take longer.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const QUIT_BUDGET_MS: u64 = 30_000;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
+/// Desktop OS session end (logout, restart, shutdown): Rune skips `on_quit_cleanup`, so `on_quit` sends the leave itself
+/// and must fit inside the brief wait the system gives it.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const SESSION_END_BUDGET_MS: u64 = 1_500;
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const SESSION_END_WAIT: std::time::Duration = std::time::Duration::from_millis(2_500);
 /// How long Rune's quit cleanup waits for the leave request before exiting regardless.
 pub(crate) const QUIT_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
 
 /// Sends one local core request and waits for its answer, bounded, so the app can finish a room end before it exits.
-/// The app can't rely on `on_quit_cleanup` here: Rune skips it when Android destroys the last activity.
+/// The app can't rely on `on_quit_cleanup` here: Rune skips it on Android and for a desktop session end.
 #[cfg(not(target_arch = "wasm32"))]
 fn post_bounded(target: &str, body: &str, waiting: std::time::Duration) -> bool {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(waiting)).build().into();
@@ -2075,28 +2081,41 @@ fn post_bounded(target: &str, body: &str, waiting: std::time::Duration) -> bool 
 }
 
 /// Forgets the room state and returns the bounded leave address core should answer, or None when no real room is
-/// open. Core's leave gives up inside the same budget, so the answer or its pending failure is known before quitting.
+/// open. Core's leave gives up inside the given budget, so the answer or its pending failure is known before quitting.
 #[cfg(not(target_arch = "wasm32"))]
-fn leave_target_for_quit(s: &mut State) -> Option<String> {
+fn leave_target_for_quit(s: &mut State, budget_ms: u64) -> Option<String> {
     if ui(|u| u.made_up) {
         if ui(|u| u.open || u.snapshot.open) { reset(); close_panel(s); }
         return None;
     }
     if !ui(|u| u.snapshot.open) { return None; }
     invalidate_poll();
-    let target = format!("{}?wait_ms={QUIT_BUDGET_MS}", crate::net::url("/api/room/leave"));
+    let target = format!("{}?wait_ms={budget_ms}", crate::net::url("/api/room/leave"));
     reset();
     if let Some(p) = &mut s.play { p.tv_controls_hidden = false; }
     Some(target)
 }
 
-/// The app is quitting: end or leave the room in one bounded request that finishes before the process can disappear,
-/// so the code room is unregistered now and guests are told, rather than waiting for expiry or a later start's retry.
-/// Android calls this synchronously from `on_quit`; other platforms use `quit_cleanup` to hold Rune's quit open.
+/// Leaves with a budget core can finish, waiting a bounded time for core's answer, so the process can't exit before
+/// the leave reaches core and its room code is forgotten.
+#[cfg(not(target_arch = "wasm32"))]
+fn leave_blocking(s: &mut State, budget_ms: u64, waiting: std::time::Duration) {
+    let Some(target) = leave_target_for_quit(s, budget_ms) else { return; };
+    let _ = post_bounded(&target, "{}", waiting);
+}
+
+/// The app is quitting on Android: end or leave the room in one bounded request that finishes before the process can
+/// disappear. Rune skips `on_quit_cleanup` when Android destroys the last activity, so `on_quit` calls this itself.
 #[cfg(all(target_os = "android", not(target_arch = "wasm32")))]
 pub(crate) fn close_for_quit(s: &mut State) {
-    let Some(target) = leave_target_for_quit(s) else { return; };
-    let _ = post_bounded(&target, "{}", QUIT_WAIT);
+    leave_blocking(s, QUIT_BUDGET_MS, QUIT_WAIT);
+}
+
+/// Desktop OS session end (logout, restart, shutdown): Rune skips `on_quit_cleanup` for `QuitReason::SessionEnd`, so
+/// `on_quit` leaves here in one short bounded request before the system ends the process.
+#[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+pub(crate) fn close_for_session_end(s: &mut State) {
+    leave_blocking(s, SESSION_END_BUDGET_MS, SESSION_END_WAIT);
 }
 
 /// Rune's bounded quit cleanup: sends the leave on a worker and finishes the token only once core answered or its
@@ -2104,7 +2123,7 @@ pub(crate) fn close_for_quit(s: &mut State) {
 pub(crate) fn quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(target) = leave_target_for_quit(s) else { cleanup.finish(); return; };
+        let Some(target) = leave_target_for_quit(s, QUIT_BUDGET_MS) else { cleanup.finish(); return; };
         std::thread::spawn(move || {
             let _ = post_bounded(&target, "{}", QUIT_WAIT);
             cleanup.finish();
@@ -3589,6 +3608,66 @@ mod tests {
         assert_eq!(completed, rune::QuitCleanupStatus::Completed, "the quit finished once core answered");
         assert!(handled && did_answer, "core's leave was answered before the quit finished: {request:?}");
         assert!(request.starts_with(&format!("POST /api/room/leave?wait_ms={QUIT_BUDGET_MS} ")), "the leave carries its bounded wait: {request:?}");
+        assert!(!snapshot(&rt.state).open && !is_open(&rt.state), "the room is forgotten after leaving");
+    }
+
+    /// An OS session end skips Rune's quit cleanup, so `on_quit` must still send the bounded leave and wait for core's
+    /// answer itself before the process can disappear.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    #[test]
+    fn session_end_leaves_the_room_before_the_quit_returns() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _lock = crate::net::test_lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let answered = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen2, answered2, stop2) = (seen.clone(), answered.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !stop2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        answered2.store(true, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+                        let _ = stream.flush();
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+            false
+        });
+        crate::net::set_manual_here(format!("http://{addr}"), String::new());
+        reset();
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
+        adopt(&mut s, Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            ..Default::default()
+        });
+        ui(|u| u.open = true);
+        let mut rt = crate::with_quit_hooks(app.with_state(s)).headless_runtime((960.0, 540.0), rune::Env::new(true, 1.0));
+        assert_eq!(rt.request_quit(rune::QuitReason::SessionEnd), rune::QuitResponse::Quit);
+        let answered_now = answered.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        let handled = server.join().unwrap();
+        let request = seen.lock().unwrap().clone();
+        crate::net::clear_manual_here();
+        assert_eq!(rt.quit_cleanup_status(), rune::QuitCleanupStatus::Idle, "Rune skips cleanup on a session end");
+        assert!(handled && answered_now, "the session-end quit sent the leave and waited for core's answer: {request:?}");
+        assert!(request.starts_with(&format!("POST /api/room/leave?wait_ms={SESSION_END_BUDGET_MS} ")), "the leave carries its short session-end wait: {request:?}");
         assert!(!snapshot(&rt.state).open && !is_open(&rt.state), "the room is forgotten after leaving");
     }
 
