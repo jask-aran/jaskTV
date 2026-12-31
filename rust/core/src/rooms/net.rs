@@ -4710,7 +4710,11 @@ mod tests {
                     return Ok(n);
                 }
                 if st.eof { return Ok(0); }
-                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                // A channel that says nothing for as long as READ_LIMIT is closed, and here that is less than a second guest may
+                // take to join: this one is quiet, not dead.
+                let (back, late) = cv.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+                if late.timed_out() { return Err(io::ErrorKind::Interrupted.into()); }
+                st = back;
             }
         }
     }
