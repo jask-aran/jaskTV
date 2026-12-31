@@ -203,6 +203,8 @@ pub(crate) struct Held {
     pub key: Option<String>,
     /// A live channel, as far as is known.
     pub live: bool,
+    /// The player or account device that owns this row.
+    pub by: Player,
     pub since: Instant,
     /// A player that has said where it is since it was sent there.
     pub said: bool,
@@ -212,6 +214,7 @@ pub(crate) struct Held {
 struct Play {
     id: u64,
     key: String,
+    /// The player or account device that owns this row.
     by: Player,
     at: Instant,
     /// When it last said where it is.
@@ -233,6 +236,7 @@ struct Running {
     id: u64,
     login: Option<String>,
     key: String,
+    /// The player or account device that owns this stream.
     by: Player,
     stop: Arc<Stop>,
     since: Instant,
@@ -409,17 +413,17 @@ impl Gate {
                     Kind::Save => Use::Save,
                     Kind::Idle => Use::Idle,
                 };
-                out.push(Held { id: h.id, login: login.clone(), kind, key: None, live: false, since: h.since, said: false });
+                out.push(Held { id: h.id, login: login.clone(), kind, key: None, live: false, by: Player::Near(None), since: h.since, said: false });
             }
             if wanted {
                 for p in state.at_play(login) {
-                    out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, key: Some(p.key.clone()), live: p.key.starts_with("live|"), since: p.at, said: p.heard > p.at });
+                    out.push(Held { id: p.id, login: login.clone(), kind: Use::Play, key: Some(p.key.clone()), live: p.key.starts_with("live|"), by: p.by.clone(), since: p.at, said: p.heard > p.at });
                 }
             }
         }
         for s in &state.streams {
             if let Some(login) = &s.login {
-                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, key: Some(s.key.clone()), live: false, since: s.since, said: true });
+                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, key: Some(s.key.clone()), live: false, by: s.by.clone(), since: s.since, said: true });
             }
         }
         out.sort_by_key(|h| h.id);
@@ -441,6 +445,21 @@ impl Gate {
                 crate::logins::news();
             } else {
                 l.play[at].heard = Instant::now();
+            }
+        }
+    }
+
+    /// [`Self::heard`] for the player of `key` owned by `owns`, so another device's row on the same key stays.
+    pub fn heard_owned(&self, login: &str, key: &str, done: bool, owns: impl Fn(&Player) -> bool) {
+        if let Some(l) = self.state.lock().unwrap().logins.get_mut(login) {
+            if done {
+                let before = l.play.len();
+                l.play.retain(|p| !(p.key == key && owns(&p.by)));
+                if l.play.len() != before {
+                    crate::logins::news();
+                }
+            } else if let Some(p) = l.play.iter_mut().find(|p| p.key == key && owns(&p.by)) {
+                p.heard = Instant::now();
             }
         }
     }
@@ -499,8 +518,8 @@ impl Gate {
         let elsewhere = state.elsewhere(login, &by) || state.streaming(login) || state.away(Some(login));
         let l = state.logins.entry(login.to_string()).or_default();
         let now = Instant::now();
-        // Replace this key's row and drop ones that went quiet, so panes from earlier films don't pile up.
-        l.play.retain(|p| p.key != key && (beside || p.by != by) && p.heard.elapsed() < HEARD);
+        // Replace this player's row for this key and drop ones that went quiet, so panes from earlier films don't pile up.
+        l.play.retain(|p| !(p.key == key && p.by == by) && (beside || p.by != by) && p.heard.elapsed() < HEARD);
         l.play.push(Play { id: self.ids.fetch_add(1, Ordering::SeqCst), key: key.to_string(), by, at: now, heard: now });
         l.free = None;
         crate::logins::news();
@@ -528,22 +547,18 @@ impl Gate {
         self.state.lock().unwrap().logins.get(login)?.play.iter().find(|p| p.key == key).map(|p| p.heard.elapsed())
     }
 
-    /// Whether a gate stream of `key` runs on `login` now: the one kind of server player a stop can really end.
-    pub(crate) fn has_stream(&self, login: &str, key: &str) -> bool {
-        self.streams_on(login, key)
+    /// Whether the gate stream with row `id` of `key` runs on `login` now: the one kind of server player a stop can end.
+    pub(crate) fn has_stream_id(&self, login: &str, key: &str, id: u64) -> bool {
+        self.state.lock().unwrap().streams.iter().any(|s| s.id == id && s.login.as_deref() == Some(login) && s.key == key)
     }
 
-    fn streams_on(&self, login: &str, key: &str) -> bool {
-        self.state.lock().unwrap().streams.iter().any(|s| s.login.as_deref() == Some(login) && s.key == key)
-    }
-
-    /// Stops the gate stream for `key` on `login`, and only that one; returns whether one ran.
-    pub fn stop_stream(&self, login: &str, key: &str) -> bool {
+    /// Stops the gate streams for `key` on `login` owned by `owns`, and only those; returns whether one ran.
+    pub fn stop_stream(&self, login: &str, key: &str, owns: impl Fn(&Player) -> bool) -> bool {
         let mut state = self.state.lock().unwrap();
         let mut stopped = false;
         let mut ended = Vec::new();
         state.streams.retain(|s| {
-            let ends = s.login.as_deref() == Some(login) && s.key == key;
+            let ends = s.login.as_deref() == Some(login) && s.key == key && owns(&s.by);
             if ends {
                 stopped = true;
                 if s.stop.ran() {
@@ -585,7 +600,7 @@ impl Gate {
             let l = state.logins.entry(login.to_string()).or_default();
             l.free = None;
             if beside {
-                l.play.retain(|p| p.key != key);
+                l.play.retain(|p| !(p.key == key && p.by == by));
             } else {
                 l.play.retain(|p| p.by != by);
             }
@@ -599,9 +614,16 @@ impl Gate {
         Some(Streaming { gate: self, id, stop, look })
     }
 
-    /// An explicit takeover of `login` has finished: `device` let go of `key`. Only that device's word and that key's
-    /// core stream are let go; other devices and streams on the login stay.
+    /// An explicit takeover of `login` has finished: `device` let go of `key`. Only that device's own row and
+    /// stream for that key are let go; other devices and streams on the login stay.
     pub fn took_over(&self, login: &str, device: &str, key: &str) {
+        let away = Player::Away(device.to_string());
+        self.took_over_owned(login, device, key, |by| by == &away);
+    }
+
+    /// [`Self::took_over`] for a device whose players are identified by `owns` (an address can stand for a linked
+    /// device here). Removes only the matching player's Play row and Running stream for this key.
+    pub(crate) fn took_over_owned(&self, login: &str, device: &str, key: &str, owns: impl Fn(&Player) -> bool) {
         let mut state = self.state.lock().unwrap();
         let empty = state.away.get_mut(login).is_some_and(|devices| {
             devices.remove(device);
@@ -610,13 +632,12 @@ impl Gate {
         if empty {
             state.away.remove(login);
         }
-        let away_player = Player::Away(device.to_string());
         if let Some(l) = state.logins.get_mut(login) {
-            l.play.retain(|p| p.key != key && &p.by != &away_player);
+            l.play.retain(|p| !(p.key == key && owns(&p.by)));
         }
         let mut ended = Vec::new();
         state.streams.retain(|s| {
-            let ends = s.login.as_deref() == Some(login) && (s.key == key || &s.by == &away_player);
+            let ends = s.login.as_deref() == Some(login) && s.key == key && owns(&s.by);
             if ends {
                 if s.stop.ran() {
                     ended.push(s.since);
@@ -1118,7 +1139,7 @@ mod tests {
         assert!(!film.stop.stopped() && !sought.stop.stopped(), "neither existing stream is cut off");
         assert!(g.play_checked("a", "movie|1", HERE, 3, false).is_some() && !sought.stop.stopped(), "another slot admits a player without ending the other's stream");
         assert!(film.stop.stopped(), "only its own earlier stream is replaced");
-        g.took_over("a", "tv", "movie|2");
+        g.took_over_owned("a", "tv", "movie|2", |by| by == &THERE);
         assert!(sought.stop.stopped());
     }
 
@@ -1502,7 +1523,7 @@ mod tests {
         assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_none(), "another device's stream refuses the play");
         assert!(!stream.stop.stopped(), "the other viewer's ffmpeg is not cut off");
         assert!(g.held().iter().all(|h| h.key.as_deref() != Some("movie|2")), "and no row is left for the refused play");
-        g.took_over("a", "tv", "movie|1");
+        g.took_over_owned("a", "tv", "movie|1", |by| by == &HERE);
         assert!(stream.stop.stopped() && stream.stop.child.lock().unwrap().is_none(), "the takeover stopped the gate stream");
         assert!(g.play_checked("a", "movie|2", THERE, 1, false).is_some(), "and then admits the new play");
     }
@@ -1541,5 +1562,32 @@ mod tests {
         g.took_over("a", "tv", "movie|1");
         assert!(g.play_checked("a", "movie|1", HERE, 2, false).is_some(), "stopping one leaves one slot free");
         assert!(g.play_checked("a", "movie|2", THERE, 2, false).is_none(), "the remaining away device still holds the other slot");
+    }
+
+    #[test]
+    fn a_takeover_removes_only_the_named_players_same_key_rows() {
+        let g = playing();
+        let phone = Player::Away("phone".into());
+        let tv = Player::Away("tv".into());
+        let key = "movie|1";
+        assert!(g.play("a", key, phone.clone(), 2, false));
+        assert!(g.play("a", key, tv.clone(), 2, false));
+        assert_eq!(g.held().iter().filter(|h| h.key.as_deref() == Some(key)).count(), 2, "two players on one key are two rows");
+        g.took_over("a", "phone", key);
+        let held = g.held();
+        assert!(held.iter().any(|h| h.key.as_deref() == Some(key) && h.by == tv), "the other player's same-key row stays");
+        assert!(!held.iter().any(|h| h.key.as_deref() == Some(key) && h.by == phone), "the named player's row goes");
+    }
+
+    #[test]
+    fn a_takeover_stops_only_the_named_players_stream_of_a_key() {
+        let g = quiet();
+        let phone = Player::Away("phone".into());
+        let tv = Player::Away("tv".into());
+        let key = "movie|1";
+        let one = g.stream(Some("a"), key, phone, 2, false).unwrap();
+        let two = g.stream(Some("a"), key, tv, 2, false).unwrap();
+        g.took_over("a", "phone", key);
+        assert!(one.stop.stopped() && !two.stop.stopped(), "the other player's stream of the same key stays");
     }
 }

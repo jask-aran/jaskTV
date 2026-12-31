@@ -1210,32 +1210,33 @@ fn held_open(h: &crate::api::gate::Held, kind: Use, playlist: String) -> Open {
     }
 }
 
-/// Everything this core has open, as (login, what). In an app its player's own word comes first: the gate only knows
-/// that a player was sent somewhere, not that it closed.
-pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
-    let mut out: Vec<(String, Open)> = Vec::new();
-    let mut add = |login: String, o: Open| {
+/// Everything this core has open, as (login, what, owner device). In an app its player's own word comes first: the
+/// gate only knows that a player was sent somewhere, not that it closed.
+fn own_rows(core: &Core) -> Vec<(String, Open, String)> {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    let mut out: Vec<(String, Open, String)> = Vec::new();
+    let mut add = |login: String, o: Open, device: String| {
         let o = tidy(o);
-        if !out.iter().any(|(l, old)| *l == login && old.id == o.id) {
-            out.push((login, o));
+        if !out.iter().any(|(l, old, _)| *l == login && old.id == o.id) {
+            out.push((login, o, device));
         }
     };
     if core.link.in_app() {
         for mut o in players(&crate::lanpeer::local_presence()) {
             o.who = core.link.who();
             if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
-                add(login, o);
+                add(login, o, me.clone());
             }
         }
     }
     for o in crate::multiview::opens(core) {
         if let Some(login) = core.api.login_of_playlist(core, &o.playlist) {
-            add(login, o);
+            add(login, o, me.clone());
         }
     }
     drop(add);
     for h in GATE.held() {
-        let shown = |(l, o): &(String, Open)| *l == h.login && app_row(&o.id);
+        let shown = |(l, o, _): &(String, Open, String)| *l == h.login && app_row(&o.id);
         // Sent to a stream, but no player says it is there: it never began, or it is a preview.
         let unowned = if h.live { SILENT } else { BEGUN };
         if h.kind.watched() && (out.iter().any(shown) || (core.link.in_app() && h.since.elapsed() > unowned)) {
@@ -1246,9 +1247,29 @@ pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
         // A live channel the player doesn't own up to is a preview.
         let kind = if core.link.in_app() && h.live && h.kind == Use::Play { Use::Preview } else { h.kind };
         let open = held_open(&h, kind, playlist);
-        out.push((h.login, open));
+        let device = owner_device(core, &me, &h.by);
+        out.push((h.login, open, device));
     }
     out
+}
+
+/// Everything this core has open, as (login, what). An app tells the server under its own device id.
+pub(crate) fn here(core: &Core) -> Vec<(String, Open)> {
+    own_rows(core).into_iter().map(|(login, o, _)| (login, o)).collect()
+}
+
+/// The account device a player belongs to: an away tunnel's device, a linked address's device, else this core's own.
+fn owner_device(core: &Core, me: &str, by: &Player) -> String {
+    match by {
+        Player::Away(id) => id.clone(),
+        Player::Near(Some(ip)) => core.lan.at(*ip).unwrap_or_else(|| me.to_string()),
+        Player::Near(None) => me.to_string(),
+    }
+}
+
+/// Whether `by` is the player of `device`, as a stopped row names it.
+fn owned_by(core: &Core, me: &str, device: &str, by: &Player) -> bool {
+    owner_device(core, me, by) == device
 }
 
 /// Where the account's home server may be, as (secret, address), in the same order on every device. Never a helper. More
@@ -1854,15 +1875,18 @@ fn in_the_way(login: &Value, me: &str) -> Option<Value> {
     in_the_way_watching(login, fresh_watchers(login, me))
 }
 
-/// Whether the server can really end its own watched row on `login` for `key`: a gate ffmpeg stream it runs, or the
-/// app's own player here, which a release reaches. A provider URL handed to a browser or TV is out of its hands.
-fn own_stoppable(core: &Core, login: &str, key: &str) -> bool {
-    if key.is_empty() {
+/// Whether the server can really end this own watched row on `login`: the exact gate ffmpeg stream row it names, or
+/// the app's own player here, which a release reaches. A provider URL handed to a browser or TV is out of its hands,
+/// and another device's stream of the same key is not this row.
+fn own_stoppable(core: &Core, login: &str, o: &Open) -> bool {
+    if o.key.is_empty() || !o.kind.watched() {
         return false;
     }
-    GATE.has_stream(login, key)
-        || (core.link.in_app()
-            && local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(_, l, k, _)| l.as_str() == login && k.as_str() == key))
+    if let Some(id) = o.id.strip_prefix("core-").and_then(|s| s.parse::<u64>().ok()) {
+        return GATE.has_stream_id(login, &o.key, id);
+    }
+    core.link.in_app()
+        && local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(id, l, k, _)| id == &o.id && l.as_str() == login && k.as_str() == o.key.as_str())
 }
 
 /// POST /api/logins/stop {k, device}: has that device let go of its stream, and answers once it has: {"ok": true}, or
@@ -1887,7 +1911,8 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
             Some(answer) => {
                 if answer["ok"] == true {
                     if let Some(login) = core.api.login_of_playlist(core, playlist) {
-                        GATE.took_over(&login, device, key);
+                        let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+                        GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
                     }
                 }
                 (200, answer)
@@ -1896,9 +1921,12 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         };
     }
     let Some(login) = core.api.login_of_playlist(core, playlist) else { return (404, json!({ "error": "no such playlist here" })) };
-    if core.link.identity().is_some_and(|(id, _)| id == device) {
+    let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
+    if me == device {
         // This server's own player: only what it can really end is stopped; a browser or TV holding a provider URL
-        // isn't, and says so as before. A running ffmpeg of the key, or the app here via release, can be.
+        // isn't, and says so as before. A running ffmpeg owned by this server's own player, or the app here via
+        // release, can be.
+        let mine = |by: &Player| owned_by(core, &me, &me, by);
         let mut stopped = false;
         if core.link.in_app() && local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(_, l, k, _)| l == &login && k.as_str() == key) {
             crate::lanpeer::receive(json!({ "type": "release", "by": v["by"] }));
@@ -1911,11 +1939,11 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        if GATE.stop_stream(&login, key) {
+        if GATE.stop_stream(&login, key, &mine) {
             stopped = true;
         }
         if stopped {
-            GATE.heard(&login, key, true);
+            GATE.heard_owned(&login, key, true, &mine);
             return (200, json!({ "ok": true }));
         }
         return failed("A web player is using it. Close it in that browser.");
@@ -1927,7 +1955,7 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
     };
     let Some((name, was_paused)) = state_of() else {
-        GATE.took_over(&login, device, key);
+        GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
         return (200, json!({ "ok": true }));
     };
     if !core.lan.command(device, json!({ "type": "release", "by": v["by"] })) && (linked || !crate::relay::stop(core, device, &v["by"])) {
@@ -1938,7 +1966,7 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         std::thread::sleep(Duration::from_millis(100));
         match state_of() {
             None => {
-                GATE.took_over(&login, device, key);
+                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
                 return (200, json!({ "ok": true }));
             }
             // The older app keeps the title, paused, with its stream closed. One that was paused before can't show that
@@ -1947,14 +1975,14 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
-                GATE.took_over(&login, device, key);
+                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
                 return (200, json!({ "ok": true }));
             }
             Some(_) if v["mine"] == true && told.elapsed() > LET_GO_MINE => {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
-                GATE.took_over(&login, device, key);
+                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
                 return (200, json!({ "ok": true }));
             }
             _ if told.elapsed() > LET_GO => return failed(&format!("{name} didn't stop.")),
@@ -2013,7 +2041,7 @@ fn table_mode(core: &Core, refresh: bool) -> Value {
 /// The table for provider logins the caller has already read, so a reply need not read and sort them twice.
 fn table_mode_with(core: &Core, refresh: bool, logins: &[(String, String, Vec<String>)]) -> Value {
     let now = Instant::now();
-    let own = here(core);
+    let own = own_rows(core);
     let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
     let near = core.lan.linked();
     let mut state = LOGINS.state.lock().unwrap();
@@ -2030,11 +2058,11 @@ fn table_mode_with(core: &Core, refresh: bool, logins: &[(String, String, Vec<St
                     "paused": r.paused.is_some(), "pausedFor": r.paused.map(|at| now.saturating_duration_since(at).as_secs()),
                     "blocks": r.blocks(now), "far": r.far, "canStop": near.contains(&r.device) || (r.far && crate::relay::can_stop(&r.device)) }));
             }
-            for (_, o) in own.iter().filter(|(l, _)| l == login) {
+            for (_, o, device) in own.iter().filter(|(l, _, _)| l == login) {
                 // A browser playing through this server isn't a device of the account.
                 let name = if o.kind.watched() && !core.link.in_app() { "A web player".into() } else { core.link.name() };
-                ours.push(json!({ "device": me, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "key": o.key, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
-                    "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": o.kind.watched() && own_stoppable(core, login, &o.key) }));
+                ours.push(json!({ "device": device, "name": name, "kind": o.kind, "title": o.title, "detail": o.detail, "key": o.key, "who": o.who, "art": o.art, "seconds": 0, "heard": 0,
+                    "paused": o.paused.is_some(), "pausedFor": o.paused, "blocks": o.kind.watched(), "canStop": o.kind.watched() && own_stoppable(core, login, o) }));
             }
             let (streams, allowed, age) = core.provider.last_count(login);
             let (just_ended, lately) = (state.just_ended(login, now), state.lately(login, now));
@@ -2576,11 +2604,11 @@ mod tests {
 
     #[test]
     fn a_gate_held_live_play_keeps_its_playing_key_for_the_login_table() {
-        let h = crate::api::gate::Held { id: 7, login: "a".into(), kind: Use::Play, key: Some("live|p1|7".into()), live: true, since: Instant::now(), said: false };
+        let h = crate::api::gate::Held { id: 7, login: "a".into(), kind: Use::Play, key: Some("live|p1|7".into()), live: true, by: Player::Near(None), since: Instant::now(), said: false };
         let o = held_open(&h, Use::Play, "p1".into());
         assert_eq!(o.key, "live|p1|7");
         assert!(o.live);
-        let no_key = crate::api::gate::Held { id: 8, login: "a".into(), kind: Use::Idle, key: None, live: false, since: Instant::now(), said: false };
+        let no_key = crate::api::gate::Held { id: 8, login: "a".into(), kind: Use::Idle, key: None, live: false, by: Player::Near(None), since: Instant::now(), said: false };
         assert!(held_open(&no_key, Use::Idle, "p1".into()).key.is_empty());
     }
     #[test]
@@ -2838,6 +2866,46 @@ mod tests {
         assert!(!two.stop.stopped(), "the other device's stream on the login stayed");
         assert!(GATE.held().iter().any(|h| h.key.as_deref() == Some(key2)), "the other stream is still held");
         drop(two);
+        drop(one);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_browser_row_is_not_stoppable_when_another_device_streams_the_same_key() {
+        let _one = PLAYLIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-same-key-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = signed_core(&dir, "plsame", &format!("http://p-same-{tag}.invalid"));
+        let key = "movie|plsame|1";
+        let login = core.api.login_of_key(&core, key).unwrap();
+        let other = Player::Away("device-b".into());
+        let one = GATE.stream(Some(login.as_str()), key, other.clone(), 2, false).unwrap();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let _started = one.stop.spawn(&mut cmd).unwrap();
+        assert!(GATE.play_checked(&login, key, Player::Near(None), 2, false).is_some());
+        crate::skips::note_playback();
+        let table = table(&core);
+        let login_json = table["logins"].as_array().unwrap().iter().find(|l| l["playlists"].as_array().is_some_and(|p| p.iter().any(|u| u == "plsame"))).expect("login row");
+        let rows: Vec<&Value> = login_json["ours"].as_array().unwrap().iter().filter(|r| r["key"].as_str() == Some(key)).collect();
+        let browser = rows.iter().find(|r| r["device"] == "device-1").expect("server browser row");
+        let stream = rows.iter().find(|r| r["device"] == "device-b").expect("other device's stream row");
+        assert_eq!(browser["canStop"], false, "the browser row has no stream of its own to end");
+        assert_eq!(stream["canStop"], true, "the running ffmpeg row can be stopped");
+        let body = json!({ "k": key, "device": "device-1" }).to_string();
+        let (code, v) = stop(&core, Some(body.as_bytes()));
+        assert_eq!(code, 200);
+        assert_eq!(v["ok"], false, "stopping the browser row is refused");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("web player")), "{v}");
+        assert!(!one.stop.stopped(), "the other device's ffmpeg on the same key was not stopped");
+        assert!(GATE.play_age(&login, key).is_some(), "the browser row still holds the login");
+        let body = json!({ "k": key, "device": "device-b" }).to_string();
+        let (code, v) = stop(&core, Some(body.as_bytes()));
+        assert_eq!((code, v["ok"].as_bool()), (200, Some(true)));
+        assert!(one.stop.stopped(), "the named device's ffmpeg ended");
+        assert!(GATE.play_age(&login, key).is_some(), "the server's browser row on the same key stayed");
+        GATE.heard(&login, key, true);
         drop(one);
         let _ = std::fs::remove_dir_all(&dir);
     }
