@@ -692,14 +692,16 @@ fn agent_builds(reset: bool) -> usize {
 /// One gated agent per policy and timeout shape, so probes and proxied range requests reuse connections and TLS
 /// sessions instead of building a fresh agent and handshake for each one. The resolver still checks every connection.
 fn cached_gated(kind: u8, allow: Option<String>, builder: impl FnOnce() -> ureq::AgentBuilder) -> Arc<ureq::Agent> {
-    #[cfg(test)]
-    AGENT_BUILDS.with(|c| c.set(c.get() + 1));
     static AGENTS: std::sync::OnceLock<Mutex<HashMap<(u8, Option<String>), Arc<ureq::Agent>>>> = std::sync::OnceLock::new();
     let mut all = AGENTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
     if all.len() > 64 {
         all.clear();
     }
-    all.entry((kind, allow.clone())).or_insert_with(|| Arc::new(gated(builder(), allow))).clone()
+    all.entry((kind, allow.clone())).or_insert_with(|| {
+        #[cfg(test)]
+        AGENT_BUILDS.with(|c| c.set(c.get() + 1));
+        Arc::new(gated(builder(), allow))
+    }).clone()
 }
 
 /// Whether a host names this machine or its local network, so a local add-on may keep talking to its own origin.

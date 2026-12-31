@@ -1402,7 +1402,8 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
         });
         f.bytes = f.parts.iter().fold(0u64, |n, p| n.saturating_add(p.bytes));
         (!f.parts.is_empty()).then(|| json!(f))
-    } else if old_done_of(&v).is_some() {
+    } else if let Some(old) = old_done_of(&v) {
+        if !old.device.is_empty() && old.device != me { return foreign(); }
         return (409, json!({ "error": "this older recording's original file cannot be confirmed; keeping its record, or forget it without deleting a file" }));
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));

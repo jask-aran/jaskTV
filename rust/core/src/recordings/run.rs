@@ -4576,6 +4576,7 @@ mod tests {
         let mut c = ready("main", vec![j.clone()], T0 - HOUR);
         let v = vec![watcher("tv", "src", "other")];
         c.step(j.from - SOON, &[used("src", 1, v.clone())]);
+        c.step(j.from - MIN, &[]); // asked again a minute before, which is the time a viewer has to answer
         let deadline = c.step(T0, &[]);
         assert!(deadline.iter().any(|a| matches!(a, Act::Release { device, key, .. } if device == "tv" && key == "live|src|other")));
         // The stop came back failed: the viewer still blocks, and no new release is sent before the retry wait.
@@ -4721,7 +4722,7 @@ mod tests {
         let at = refused.iter().find_map(|a| match a { Act::Save { value, .. } => value["at"].as_i64(), _ => None }).unwrap();
         let start = ok.step(at, &[used("src", 1, vec![])]);
         let epoch = has_start(&start, "j1").expect("second replay starts");
-        let done = ok.step(at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
+        let done = ok.step(at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::DoneWithDuration(j.end - j.at), files: vec![("one.ts".into(), 188)], bytes: 188, why: None }]);
         assert!(done.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")), "completed replay kept its retry record");
         assert!(done.iter().any(|a| matches!(a, Act::Done(f) if f.state == JobState::Replay)));
     }
