@@ -361,9 +361,10 @@ const STORIES = {
       // All three down to what's at the front. Then it's the TV's: from one to the next, on to a row, and into something.
       async discover() {
         await together(2200, async () => { await first1(h, ["hero-0"]); await h.bring("hero-0", 0.1, 1600); },
-          async () => { for (let i = 0; i < 7 && (await tv.focused()) !== "hero-0"; i++) { await tv.key("Down"); await tv.rest(260); } },
+          // A TV goes back to where it was in a row, so the second time round it comes to the banner's arrow and not its button.
+          async () => { for (let i = 0; i < 7 && !/^hero-/.test(await tv.focused()); i++) { await tv.key("Down"); await tv.rest(260); } },
           async () => { for (let i = 0; i < 4; i++) { if (await phone.where("hero-0")) { await phone.bring("hero-0", 0.2, 800); await phone.bring("hero-0", 0.2, 800); break; } await phone.scroll(360, 800); } });
-        lead("tv", ["tv"]); await tv.rest(300); await tv.aim("hero-next", "Right"); await tv.keys("OK OK OK", 1150); await tv.keys("Down Right Right", 420); await tv.key("OK"); await tv.rest(1700);
+        lead("tv", ["tv"]); await tv.rest(300); if ((await tv.focused()) !== "hero-next") await tv.aim("hero-next", "Right"); await tv.keys("OK OK OK", 1150); await tv.keys("Down Right Right", 420); await tv.key("OK"); await tv.rest(1700);
         // Out of it again as it goes dim: a title's page has no menu.
         lead("desktop", ["desktop"]); await tv.key("Back");
       },
