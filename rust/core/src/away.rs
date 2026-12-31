@@ -889,10 +889,13 @@ mod tests {
                 src.shutdown().await.unwrap();
             });
             let drain = tokio::spawn(async move { let mut b = [0u8; 16 << 10]; while keep.read(&mut b).await.unwrap() > 0 {} });
+            let began = Instant::now();
             pump(from, to, READ, Some(Meter::new(fig.clone(), None)), None).await.unwrap();
+            // 9.6 Mbit/s when the sleeps are as long as asked for; a busy machine really sends more slowly.
+            let real = 80.0 * 8.0 * 1200.0 * 8.0 / began.elapsed().as_secs_f64();
             feed.await.unwrap(); drain.await.unwrap();
-            let got = fig.lock().unwrap().bps(Instant::now()).expect("bursts make a sustained figure");
-            assert!(got > 4_000_000 && got < 25_000_000, "close to 9.6 Mbit/s: {got}");
+            let got = fig.lock().unwrap().bps(Instant::now()).expect("bursts make a sustained figure") as f64;
+            assert!(got > real * 0.42 && got < real * 2.6, "close to {real:.0} bit/s: {got:.0}");
         });
     }
 
