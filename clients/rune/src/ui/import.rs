@@ -19,6 +19,7 @@ pub(crate) fn is_open(s: &State) -> bool { s.settings_form.is_some_and(|f| f == 
 pub(crate) fn open(s: &mut State, tx: &mut Tx) {
     bump_read_gen();
     s.ext.reset_import();
+    s.adding_playlist = false;
     s.settings_form = Some("import");
     s.tv_keyboard_shift = false;
     if tx.text_focused() { tx.blur(); }

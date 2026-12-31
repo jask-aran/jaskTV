@@ -245,7 +245,7 @@ impl State {
             Some(Step::Playlist) => "xtream",
             Some(Step::Addon) => "addon",
             Some(Step::Server(kind)) => kind.origin(),
-            None if self.dest == Dest::Settings && self.adding_playlist => "xtream",
+            None if self.dest == Dest::Settings && self.adding_playlist && self.settings_page == Some(settings::Page::Sources) => "xtream",
             None if self.dest == Dest::Settings => match self.settings_form {
                 Some("mdblist") => "mdblist",
                 Some("addon") => "addon",
@@ -316,7 +316,8 @@ impl State {
         let added = v["added"]["what"].as_str();
         let in_setup = matches!(self.setup, Some(Step::Playlist | Step::Addon | Step::Server(_)));
         let from_settings = self.dest == Dest::Settings
-            && (self.adding_playlist || self.settings_form.as_deref().is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()));
+            && ((self.adding_playlist && self.settings_page == Some(settings::Page::Sources))
+                || self.settings_form.as_deref().is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()));
         if !in_setup && !from_settings && added != Some("mdblist") { return; }
         let what = match added {
             Some("playlist") => Added::Playlist,
@@ -331,11 +332,11 @@ impl State {
         // It may have been open on the field the phone filled in.
         if self.tv_keys { self.close_tv_keyboard(); }
         self.server_pending = None;
-        // The page may have switched tabs, so a form it was opened for is done whichever kind came back.
-        if self.settings_form.is_some_and(|f| matches!(f, "mdblist" | "addon") || crate::model::ServerKind::parse(f).is_some()) { self.settings_form = None; }
+        // The page may have switched tabs, so every Settings form it could have been opened for is done.
+        self.settings_form = None;
+        self.adding_playlist = false;
         match what {
             Added::Playlist => {
-                self.adding_playlist = false;
                 self.pl_name = rune::TextEdit::new("");
                 self.pl_url = rune::TextEdit::new("");
                 self.pl_user = rune::TextEdit::new("");
@@ -782,6 +783,30 @@ mod tests {
             && rt.state.pl_pass.text.is_empty() && rt.state.pl_mac.text.is_empty(), "what was typed is gone");
         assert_eq!(rt.state.playlist_added.as_deref(), Some("u-1"));
         assert_eq!(rt.state.playlist_note.as_deref(), Some(crate::t!("Playlist added. Its lists are loading.")), "the same note as adding it here");
+    }
+
+    /// A Settings playlist page that switches tabs and adds another kind closes every Settings form and drops the next poll.
+    #[test]
+    fn a_phone_adding_another_kind_closes_the_settings_playlist_form() {
+        let mut rt = runtime(false, |s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Sources);
+            s.adding_playlist = true;
+            s.addon_edit = rune::TextEdit::new("https://old.test/manifest.json");
+            s.addon_note = Some("old".into());
+        });
+        let answer = serde_json::json!({ "open": true, "qr": [], "added": { "what": "addon", "form": "xtream" } });
+        assert!(rt.update_if(|s, tx| {
+            let generation = s.phone_form_gen;
+            s.phone_form_reply("xtream", generation, Ok(answer.clone()), tx)
+        }), "the add-on from the playlist page is accepted");
+        assert!(!rt.state.adding_playlist && rt.state.settings_form.is_none(), "the playlist form closes when the phone added another kind");
+        assert_eq!(rt.state.phone_form_name(), "close");
+        assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none(), "the add-on form fields are cleared");
+        assert!(!rt.update_if(|s, tx| {
+            let generation = s.phone_form_gen;
+            s.phone_form_reply("xtream", generation, Ok(answer.clone()), tx)
+        }), "the same added reply is dropped once the form is closed");
     }
 
     /// A TV's phone page is only shown for the form it was asked for, and a late reply for an old form is dropped.

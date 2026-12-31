@@ -238,7 +238,14 @@ pub(super) fn entry(field: El, go: El) -> El { inset(row().w_full().gap(10.0).it
 /// Opens a form under its row, and closes it again. One is open at a time.
 pub(super) fn opener(form: &'static str, s: &State, name: &str) -> El {
     let open = s.settings_form == Some(form);
-    button(format!("open-{form}"), if open { crate::t!("Cancel") } else { name }, move |s, _| s.settings_form = if s.settings_form == Some(form) { None } else { Some(form) })
+    button(format!("open-{form}"), if open { crate::t!("Cancel") } else { name }, move |s, _| {
+        if s.settings_form == Some(form) {
+            s.settings_form = None;
+        } else {
+            s.adding_playlist = false;
+            s.settings_form = Some(form);
+        }
+    })
 }
 
 /// The phone page's QR while `form` is the open Settings form on a TV.
@@ -373,7 +380,10 @@ fn playlists(s: &State) -> Vec<El> {
                 rows.push(setting(crate::t!("Free channels"), Some(crate::t!("In Live TV, beside your own")), toggle("free-channels", crate::t!("Free channels"), f.channels_on, |s, _| { let on = !s.free.as_ref().is_some_and(|f| f.channels_on); s.set_free("channels", on); })));
             }
         }
-        rows.push(setting(if none { crate::t!("No playlists yet") } else { crate::t!("Another playlist") }, Some(crate::t!("Xtream, M3U or Stalker")), button("add-playlist-open", crate::t!("Add"), |s, _| s.adding_playlist = true)));
+        rows.push(setting(if none { crate::t!("No playlists yet") } else { crate::t!("Another playlist") }, Some(crate::t!("Xtream, M3U or Stalker")), button("add-playlist-open", crate::t!("Add"), |s, _| {
+            s.settings_form = None;
+            s.adding_playlist = true;
+        })));
     }
     rows
 }
@@ -1222,6 +1232,70 @@ mod tests {
         assert!(all.iter().any(|k| k.starts_with("qr-")), "the phone page's code is drawn beside the playlist form");
     }
 
+    /// On a TV opening one Settings form closes the other, so only the current form and its phone page remain.
+    #[test]
+    fn opening_one_settings_form_closes_the_other() {
+        if !crate::ui::on_tv() { return; }
+        let _ = crate::net::take_test_phone_posts();
+        let mut rt = settings_at((960.0, 3000.0), Some(Page::Sources), |s| { s.playlists = Some(Vec::new()); });
+        click(&mut rt, "open-jellyfin");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.settings_form, Some("jellyfin"));
+        assert!(!rt.state.adding_playlist);
+        assert_eq!(rt.state.phone_form_name(), "jellyfin");
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "jellyfin-address") && !all.iter().any(|k| k == "pl-url"), "only the server form is drawn");
+        rt.update(|s, tx| { let now = tx.clock(); s.follow_phone_form(now, tx); });
+        let posts = crate::net::take_test_phone_posts();
+        assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/jellyfin"]);
+
+        click(&mut rt, "add-playlist-open");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.settings_form.is_none() && rt.state.adding_playlist, "the playlist form replaces the server form");
+        assert_eq!(rt.state.phone_form_name(), "xtream");
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "pl-url") && !all.iter().any(|k| k == "jellyfin-address"), "only the playlist form is drawn");
+        rt.update(|s, tx| { let now = tx.clock() + 2.0; s.follow_phone_form(now, tx); });
+        let posts = crate::net::take_test_phone_posts();
+        assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/xtream"]);
+
+        click(&mut rt, "open-jellyfin");
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.settings_form, Some("jellyfin"));
+        assert!(!rt.state.adding_playlist);
+        assert_eq!(rt.state.phone_form_name(), "jellyfin");
+        let all = keys(&rt);
+        assert!(all.iter().any(|k| k == "jellyfin-address") && !all.iter().any(|k| k == "pl-url"), "the playlist form closes again");
+        rt.update(|s, tx| { let now = tx.clock() + 3.0; s.follow_phone_form(now, tx); });
+        let posts = crate::net::take_test_phone_posts();
+        assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/jellyfin"]);
+        let _ = crate::net::take_test_phone_posts();
+    }
+
+    /// On a TV leaving Sources closes the playlist form and tells core to close its phone page.
+    #[test]
+    fn leaving_sources_closes_the_playlist_phone_page() {
+        if !crate::ui::on_tv() { return; }
+        let _ = crate::net::take_test_phone_posts();
+        let mut rt = settings_at((960.0, 540.0), Some(Page::Sources), |s| {
+            s.playlists = Some(Vec::new());
+            s.adding_playlist = true;
+            s.phone_form = Some(serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null }));
+            s.phone_form_tag = Some(("xtream", s.phone_form_gen));
+            s.phone_form_asked = Some("xtream");
+            s.phone_form_at = 1e9;
+        });
+        assert_eq!(rt.state.phone_form_name(), "xtream");
+        click(&mut rt, &Page::Playback.key());
+        assert_eq!(rt.state.settings_page, Some(Page::Playback));
+        assert!(!rt.state.adding_playlist, "leaving Sources closes the playlist form");
+        assert_eq!(rt.state.phone_form_name(), "close");
+        rt.update(|s, tx| { let now = tx.clock(); s.follow_phone_form(now, tx); });
+        let posts = crate::net::take_test_phone_posts();
+        assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/close"]);
+        let _ = crate::net::take_test_phone_posts();
+    }
+
     /// The IntroDB switch is saved for this device.
     #[test]
     fn the_introdb_switch_is_saved_for_this_device() {
@@ -1282,6 +1356,7 @@ mod tests {
             s.mdblist_hint = Some("••••1234".into());
             s.addon_edit = rune::TextEdit::new("https://addon.test/addon-secret-22/manifest.json");
             s.addon_note = Some("Couldn’t add it".into());
+            s.adding_playlist = true;
         });
         rt.update(|s, _| s.forget_account());
         assert!(rt.state.server_address.text.is_empty() && rt.state.server_user.text.is_empty());
@@ -1297,6 +1372,24 @@ mod tests {
         assert!(rt.state.mdblist_key_edit.text.is_empty());
         assert_eq!(rt.state.mdblist_hint, None);
         assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none());
+        assert!(!rt.state.adding_playlist, "the open playlist form closes with the account");
+    }
+
+    /// Opening the import wizard closes the playlist form, since both use the Settings form slot.
+    #[test]
+    fn opening_the_import_wizard_closes_the_playlist_form() {
+        let mut rt = settings_rt(Page::Sources, |s| s.adding_playlist = true);
+        rt.update(|s, tx| crate::ui::import::open(s, tx));
+        assert!(!rt.state.adding_playlist, "the playlist form closes when the wizard opens");
+        assert_eq!(rt.state.settings_form, Some("import"));
+    }
+
+    /// Re-entering Settings starts with no archived playlist form left open.
+    #[test]
+    fn returning_to_settings_clears_an_abandoned_playlist_form() {
+        let mut rt = settings_rt(Page::Playback, |s| s.adding_playlist = true);
+        rt.update(|s, tx| s.select(Dest::Settings, tx));
+        assert!(!rt.state.adding_playlist);
     }
 
     /// Switching a list on stores the answer and asks Home for both kinds again; a refusal changes neither.

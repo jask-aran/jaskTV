@@ -3981,6 +3981,7 @@ impl State {
         if tx.text_focused() { tx.blur(); }
         let left = std::mem::replace(&mut self.settings_page, page);
         self.settings_form = None;
+        self.adding_playlist = false;
         self.settings_remove = None;
         if page != Some(ui::settings::Page::Recordings) { self.rec.streams_open = false; self.rec.ask = None; }
         // What was said about the page being left. A note that comes with the page being opened is set after this.
@@ -4164,6 +4165,7 @@ impl State {
         self.pl_user = TextEdit::new("");
         self.pl_pass = TextEdit::new("").secure();
         self.pl_mac = TextEdit::new("");
+        self.adding_playlist = false;
         self.mdblist_key_edit = TextEdit::new("").secure();
         self.mdblist_hint = None;
         self.addon_edit = TextEdit::new("");
@@ -6000,7 +6002,7 @@ impl State {
             if d == Dest::Library { self.manage.turned_to(); self.load_library(); self.load_owned(); }
             if d == Dest::Home { self.load_library(); }
             if d == Dest::Settings {
-                self.settings_page = None; self.settings_form = None; self.settings_remove = None;
+                self.settings_page = None; self.settings_form = None; self.adding_playlist = false; self.settings_remove = None;
                 self.page_scroll[self.scroll_slot()] = 0.0;
                 if self.in_account() { self.load_account_devices(); }
                 self.load_playlists(); self.load_settings_keys(); self.load_server_health(); self.load_discovered();
