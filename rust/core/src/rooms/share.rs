@@ -769,7 +769,7 @@ fn pump(mut pull: Pull, pass: Arc<Pass>, taps: Arc<TapsInner>) {
             Err(e) => break Err(e),
         }
     };
-    close_pass(&pass, err.as_ref());
+    close_pass(&pass, err.as_ref().err());
     drop(pull.reader);
     drop(pull.cancel);
     drop(pull.lease);
