@@ -7,6 +7,7 @@
 //! account's by trimmed, case-insensitive name; unmatched ones are created only while under the eight-profile cap
 //! (api/profiles.rs:7). Overflows, unknown categories, and settings/collections/plugins are listed and skipped.
 //! Saved keys and media-server logins are never copied or shown; they are only counted when secrets were asked for.
+//! Add-ons with a configured address are treated as secrets too: left out unless included, then kept for their profile.
 //!
 //! J6's `Source::Nuvio(Value)` carries `{"profiles":[{"target":id|null,"name":name|null,"addons":[url…],
 //! "items":[{show,item,at,p,d,t,saved,watched,meta}…]}]}`; J8 only plans, J6 applies it.
@@ -76,7 +77,7 @@ fn parse_up_to(bytes: &[u8], most: usize) -> Result<Vec<BackupProfile>, String> 
 pub(in crate::api) fn plan(core: &Core, bytes: &[u8], targets: &Value, include_secrets: bool) -> Result<Preview, String> {
     let backup = parse(bytes)?;
     let here = profiles_here(core);
-    let Mapped { addons, profiles, summary, warnings, samples, apply } = map(&backup, &here, targets, include_secrets)?;
+    let Mapped { addons, profiles, summary, warnings, samples, apply } = map(&backup, &here, targets, include_secrets, &core.link.profile())?;
     // J6's apply reads {"profiles":[{"target":id|null,"name":…,"addons":[…],"items":[…]}]}; account add-ons go once.
     let mut entries: Vec<Value> = Vec::new();
     if !addons.is_empty() {
@@ -176,13 +177,16 @@ struct Mapped {
     apply: bool,
 }
 
-fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, include_secrets: bool) -> Result<Mapped, String> {
+fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, include_secrets: bool, fallback: &str) -> Result<Mapped, String> {
     let mut warnings: Vec<String> = Vec::new();
     let mut samples: Vec<Value> = Vec::new();
     let mut addons: Vec<String> = Vec::new();
+    let mut scoped: Vec<(Slot, Vec<String>)> = Vec::new();
     let mut planned: Vec<(Slot, Vec<Row>)> = Vec::new();
     let mut made: Vec<(String, String)> = Vec::new();
     let mut addon_urls: HashSet<String> = HashSet::new();
+    let mut secret_urls: HashSet<(String, String)> = HashSet::new();
+    let mut addon_count = 0usize;
     let (mut saved, mut watched, mut progress, mut secrets, mut skipped) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let mut total_rows = 0usize;
     let overrides = target_map(targets);
@@ -274,15 +278,15 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
         }
 
         let has_items = rows.iter().any(|r| r.saved || r.watched || r.has_progress);
+        let chosen = overrides.get(&key).and_then(|id| here.iter().any(|(i, _)| i == id).then(|| id.to_string()));
+        let existing = chosen.or_else(|| {
+            here.iter().find(|(_, n)| !cut(n).is_empty() && cut(n).to_lowercase() == key).map(|(i, _)| i.clone())
+        });
         // A profile with no rows takes no slot: its add-ons still belong to the account, but nothing would create it.
         let slot = if !has_items {
             None
         } else {
-            let chosen = overrides.get(&key).and_then(|id| here.iter().any(|(i, _)| i == id).then(|| id.to_string()));
-            let existing = chosen.or_else(|| {
-                here.iter().find(|(_, n)| !cut(n).is_empty() && cut(n).to_lowercase() == key).map(|(i, _)| i.clone())
-            });
-            Some(if let Some(id) = existing {
+            Some(if let Some(id) = existing.clone() {
                 Slot::Here(id)
             } else if let Some((_, name)) = made.iter().find(|(k, _)| *k == key) {
                 Slot::New(name.clone())
@@ -292,6 +296,14 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
             } else {
                 Slot::Full
             })
+        };
+        // Where add-ons carrying a key go: the profile this backup profile lands on, else the active target.
+        let addon_slot = if let Some(id) = existing {
+            Slot::Here(id)
+        } else if let Some((_, name)) = made.iter().find(|(k, _)| *k == key) {
+            Slot::New(name.clone())
+        } else {
+            Slot::Here(fallback.to_string())
         };
         if let Some(Slot::Full) = &slot {
             warnings.push(format!("Profile “{name}” wasn't brought over: there can be at most {MOST_PROFILES} profiles."));
@@ -308,7 +320,8 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
             _ => {}
         }
 
-        // Add-ons are the account's, so one URL from any profile is added once. The URL can hold a key: never shown.
+        // Plain add-ons are the account's, so one URL from any profile is added once. A configured address can hold a
+        // key: it is left out unless secrets are included, and then kept for the one profile it came from. Never shown.
         if let Some(v) = p.data.get("addons") {
             if let Some(list) = v.as_array() {
                 for a in list {
@@ -325,11 +338,48 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
                         push_once(&mut warnings, "An add-on in the backup had no usable address and was skipped.");
                         continue;
                     }
-                    if addon_urls.insert(url.to_string()) {
-                        if addons.len() < MOST_ADDONS {
+                    let configured = super::super::addons::carries_secret(url);
+                    let sample_name = || {
+                        let safe = super::super::addons::safe_name(a["name"].as_str().unwrap_or(""), url);
+                        super::safe_label(&safe, "Add-on", &[url])
+                    };
+                    if configured {
+                        let scope_key = match &addon_slot {
+                            Slot::Here(id) => format!("id:{id}"),
+                            Slot::New(name) => format!("new:{}", name.to_lowercase()),
+                            Slot::Full => String::new(),
+                        };
+                        if !secret_urls.insert((scope_key, url.to_string())) { continue; }
+                        if !include_secrets {
+                            skipped += 1;
+                            push_once(&mut warnings, "Configured add-ons whose addresses hold keys were left out unless secrets are included.");
+                            continue;
+                        }
+                        if addon_count >= MOST_ADDONS {
+                            secret_urls.remove(&(match &addon_slot {
+                                Slot::Here(id) => format!("id:{id}"),
+                                Slot::New(name) => format!("new:{}", name.to_lowercase()),
+                                Slot::Full => String::new(),
+                            }, url.to_string()));
+                            skipped += 1;
+                            push_once(&mut warnings, "The backup had more add-ons than zedTV keeps; the extras were skipped.");
+                            continue;
+                        }
+                        addon_count += 1;
+                        secrets = secrets.saturating_add(1);
+                        let name = sample_name();
+                        add_sample(&mut samples, "Add-on", &name);
+                        if let Some((_, list)) = scoped.iter_mut().find(|(s, _)| same_slot(s, &addon_slot)) {
+                            list.push(url.to_string());
+                        } else {
+                            scoped.push((addon_slot.clone(), vec![url.to_string()]));
+                        }
+                    } else if addon_urls.insert(url.to_string()) {
+                        if addon_count < MOST_ADDONS {
                             addons.push(url.to_string());
-                            let title = words(a["name"].as_str().unwrap_or(""), 120);
-                            add_sample(&mut samples, "Add-on", if title.is_empty() { "Add-on" } else { &title });
+                            addon_count += 1;
+                            let name = sample_name();
+                            add_sample(&mut samples, "Add-on", &name);
                         } else {
                             addon_urls.remove(url);
                             skipped += 1;
@@ -442,17 +492,33 @@ fn map(backup: &[BackupProfile], here: &[(String, String)], targets: &Value, inc
         if items.is_empty() {
             continue;
         }
+        let slot_addons: Vec<String> = scoped.iter().find(|(s, _)| same_slot(s, &slot)).map(|(_, list)| list.clone()).unwrap_or_default();
         let (profile, new) = match slot {
             Slot::Here(id) => (json!(id), Value::Null),
             Slot::New(name) => (Value::Null, json!(name)),
             Slot::Full => (Value::Null, Value::Null),
         };
-        profiles.push(json!({ "profile": profile, "new": new, "items": items }));
+        profiles.push(json!({ "profile": profile, "new": new, "items": items, "addons": slot_addons }));
+    }
+    for (slot, list) in scoped {
+        if list.is_empty() || profiles.iter().any(|p| match &slot {
+            Slot::Here(id) => p["profile"].as_str() == Some(id.as_str()),
+            Slot::New(name) => p["new"].as_str() == Some(name.as_str()),
+            Slot::Full => false,
+        }) {
+            continue;
+        }
+        let (profile, new) = match slot {
+            Slot::Here(id) => (json!(id), Value::Null),
+            Slot::New(name) => (Value::Null, json!(name)),
+            Slot::Full => (Value::Null, Value::Null),
+        };
+        profiles.push(json!({ "profile": profile, "new": new, "items": [], "addons": list }));
     }
 
     let apply = !addons.is_empty() || !profiles.is_empty();
     let summary = json!({
-        "addons": addons.len(), "playlists": 0, "saved": saved, "watched": watched,
+        "addons": addon_count, "playlists": 0, "saved": saved, "watched": watched,
         "progress": progress, "secrets": secrets, "skipped": skipped,
     });
     Ok(Mapped { addons, profiles, summary, warnings, samples, apply })
@@ -658,9 +724,9 @@ mod tests {
     fn a_valid_backup_maps_addons_progress_watched_and_library() {
         let backup = parse(&sample_bytes()).unwrap();
         let here = [("main".to_string(), String::new()), ("sam".to_string(), "Sam".to_string())];
-        let got = map(&backup, &here, &json!({}), false).unwrap();
-        assert_eq!(got.addons, ["https://one.example/manifest.json", "https://two.example/secret-key/manifest.json"], "duplicates and disabled ones left out");
-        assert_eq!(got.summary, json!({ "addons": 2, "playlists": 0, "saved": 1, "watched": 1, "progress": 1, "secrets": 0, "skipped": 1 }));
+        let got = map(&backup, &here, &json!({}), false, "main").unwrap();
+        assert_eq!(got.addons, ["https://one.example/manifest.json"], "duplicates, disabled and keyed ones left out");
+        assert_eq!(got.summary, json!({ "addons": 1, "playlists": 0, "saved": 1, "watched": 1, "progress": 1, "secrets": 0, "skipped": 2 }));
         assert_eq!(got.profiles.len(), 1);
         let p = &got.profiles[0];
         assert_eq!((p["profile"].as_str(), &p["new"]), (Some("sam"), &Value::Null));
@@ -675,10 +741,40 @@ mod tests {
         assert_eq!((show["show"].as_bool(), show["saved"].as_bool()), (Some(true), Some(true)));
         assert_eq!((show["meta"]["name"].as_str(), show["meta"]["genres"].as_array().unwrap().len()), (Some("Breaking Bad"), 2));
         assert_eq!(show["meta"]["imdbRating"].as_f64(), Some(9.5));
-        // An add-on URL can hold a key: it is in the plan, never in the preview's words or samples.
+        // An add-on URL can hold a key: left out here, and never in the preview's words or samples.
         let shown = json!({ "warnings": got.warnings, "samples": got.samples }).to_string();
         assert!(!shown.contains("secret-key") && !shown.contains("https://"), "{shown}");
+        let planned = json!({ "addons": got.addons, "profiles": got.profiles }).to_string();
+        assert!(!planned.contains("secret-key"), "{planned}");
         assert!(got.apply);
+    }
+
+    #[test]
+    fn configured_addons_are_counted_and_scoped_to_their_profile_only_when_secrets_are_included() {
+        let read = parse(&sample_bytes()).unwrap();
+        let here = [("main".to_string(), String::new()), ("sam".to_string(), "Sam".to_string())];
+        let got = map(&read, &here, &json!({}), true, "main").unwrap();
+        assert_eq!(got.addons, ["https://one.example/manifest.json"], "the plain add-on stays account-wide");
+        assert_eq!(got.summary, json!({ "addons": 2, "playlists": 0, "saved": 1, "watched": 1, "progress": 1, "secrets": 1, "skipped": 1 }));
+        assert_eq!(got.profiles[0]["addons"], json!(["https://two.example/secret-key/manifest.json"]), "the keyed one is scoped to Sam");
+        let shown = json!({ "warnings": got.warnings, "samples": got.samples }).to_string();
+        assert!(!shown.contains("secret-key") && !shown.contains("https://"), "{shown}");
+
+        // A supplied name echoing the key is not repeated in a preview sample.
+        let bytes = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
+            "addons": [{ "url": "https://x.example/echo-key-123/manifest.json", "name": "https://x.example/echo-key-123/manifest.json", "enabled": true }],
+            "progress": [{ "content_id": "tt1", "content_type": "movie", "position": 1, "duration": 2, "last_watched": 1 }]
+        } }]));
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), true, "main").unwrap();
+        let shown = json!({ "warnings": got.warnings, "samples": got.samples }).to_string();
+        assert!(!shown.contains("echo-key-123") && !shown.contains("x.example"), "{shown}");
+        assert!(got.samples.iter().any(|s| s["what"] == "Add-on" && s["name"] == "Add-on"), "{:?}", got.samples);
+        // Without secrets the keyed address never reaches the plan even under another name.
+        let left = map(&parse(&bytes).unwrap(), &here, &json!({}), false, "main").unwrap();
+        assert!(left.addons.is_empty());
+        assert!(left.profiles.iter().all(|p| p["addons"].as_array().is_none_or(Vec::is_empty)));
+        assert_eq!(left.summary["secrets"], 0);
+        assert_eq!(left.summary["skipped"], 1);
     }
 
     #[test]
@@ -694,7 +790,7 @@ mod tests {
         } }]));
         let backup = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new())];
-        let left_out = map(&backup, &here, &json!({}), false).unwrap();
+        let left_out = map(&backup, &here, &json!({}), false, "main").unwrap();
         assert_eq!(left_out.summary["secrets"], 0);
         assert_eq!(left_out.summary["skipped"], 6, "settings, one collection, one plugin, one key, one server and the unknown category");
         assert!(left_out.warnings.iter().any(|w| w.contains("mystery")), "{:?}", left_out.warnings);
@@ -703,7 +799,7 @@ mod tests {
         for secret in ["SECRET-DEBRID-TOKEN", "SECRET-PLEX-PASSWORD", "SECRET-UNKNOWN-VALUE"] {
             assert!(!all.contains(secret), "{secret} leaked: {all}");
         }
-        let counted = map(&backup, &here, &json!({}), true).unwrap();
+        let counted = map(&backup, &here, &json!({}), true, "main").unwrap();
         assert_eq!(counted.summary["secrets"], 2, "debrid key + one media server");
         let all = json!({ "summary": counted.summary, "warnings": counted.warnings, "samples": counted.samples }).to_string();
         for secret in ["SECRET-DEBRID-TOKEN", "SECRET-PLEX-PASSWORD"] {
@@ -724,7 +820,7 @@ mod tests {
             "data": { "progress": [{ "content_id": format!("tt{:07}", n + 1), "content_type": "movie", "position": 1, "duration": 2, "last_watched": 1 }] }
         })).collect();
         let backup = parse(&backup(Value::Array(profiles))).unwrap();
-        let got = map(&backup, &here, &json!({}), false).unwrap();
+        let got = map(&backup, &here, &json!({}), false, "main").unwrap();
         let planned = &got.profiles;
         assert_eq!(planned.len(), 2, "matched, and one new profile that the later same-name profile joins; overflow skipped");
         assert_eq!(planned[0]["profile"].as_str(), Some("id3"));
@@ -735,7 +831,7 @@ mod tests {
         assert_eq!(got.summary["progress"], 3, "the overflow profile's item is not counted as planned");
         assert!(got.summary["skipped"].as_u64().unwrap() >= 1);
         // A target named in the request overrides matching by name.
-        let forced = map(&backup[..1], &here, &json!({ "profiles": { "a3": "id1" } }), false).unwrap();
+        let forced = map(&backup[..1], &here, &json!({ "profiles": { "a3": "id1" } }), false, "main").unwrap();
         assert_eq!(forced.profiles[0]["profile"].as_str(), Some("id1"));
     }
 
@@ -753,7 +849,7 @@ mod tests {
         } }]));
         let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new())];
-        let got = map(&read, &here, &json!({}), false).unwrap();
+        let got = map(&read, &here, &json!({}), false, "main").unwrap();
         let items = got.profiles[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "the library, watched and progress rows for one film are one row");
         assert_eq!((items[0]["p"].as_i64(), items[0]["t"].as_i64()), (Some(20), Some(200)));
@@ -763,7 +859,7 @@ mod tests {
         let old = backup(json!([{ "profile": { "profile_index": 1, "name": "Sam" }, "data": {
             "progress": [{ "content_id": "tt1", "content_type": "movie", "position": 5, "duration": 50, "last_watched": 1700000000 }]
         } }]));
-        let got = map(&parse(&old).unwrap(), &here, &json!({}), false).unwrap();
+        let got = map(&parse(&old).unwrap(), &here, &json!({}), false, "main").unwrap();
         assert_eq!(got.profiles[0]["items"][0]["t"].as_i64(), Some(1700000000000));
     }
 
@@ -776,7 +872,7 @@ mod tests {
         } }]));
         let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new())];
-        let got = map(&read, &here, &json!({}), false).unwrap();
+        let got = map(&read, &here, &json!({}), false, "main").unwrap();
         let items = got.profiles[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["t"].as_i64(), Some(1700000000000), "progress keeps last_watched even when saved or watched later");
@@ -787,7 +883,7 @@ mod tests {
             "watched": [{ "content_id": "tt0068646", "content_type": "movie", "title": "The Godfather", "watched_at": 1760000000000i64 }],
             "library": [{ "content_id": "tt0068646", "content_type": "movie", "name": "The Godfather", "added_at": 1750000000000i64 }]
         } }]));
-        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false, "main").unwrap();
         assert_eq!(got.profiles[0]["items"][0]["t"].as_i64(), Some(1760000000000));
     }
 
@@ -807,7 +903,7 @@ mod tests {
                 "progress": [{ "content_id": "tt1", "content_type": "movie", "position": 5, "duration": 50, "last_watched": 100 }]
             } }
         ]));
-        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false, "main").unwrap();
         assert_eq!(got.profiles.len(), 1, "Spare has no rows so no profile is planned; Kids still fits in the eighth slot");
         assert_eq!(got.profiles[0]["new"].as_str(), Some("Kids"));
         assert_eq!(got.summary["progress"], 1);
@@ -830,7 +926,7 @@ mod tests {
                 "progress": [{ "content_id": "tt2", "content_type": "movie", "position": 1, "duration": 2, "last_watched": 1 }]
             } }
         ]));
-        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false).unwrap();
+        let got = map(&parse(&bytes).unwrap(), &here, &json!({}), false, "main").unwrap();
         assert_eq!(got.profiles.len(), 2);
         assert_eq!(got.profiles[0]["profile"].as_str(), Some("p1"), "the longer backup name matches the stored 24-character profile");
         assert_eq!(got.profiles[1]["new"].as_str(), Some("A Very Long Profile Name"), "a new profile's planned name is cut to 24");
@@ -852,8 +948,8 @@ mod tests {
         ]));
         let read = parse(&bytes).unwrap();
         let here = [("main".to_string(), String::new()), ("sam".to_string(), "Sam".to_string())];
-        let one = map(&read, &here, &json!({}), false).unwrap();
-        let two = map(&read, &here, &json!({}), false).unwrap();
+        let one = map(&read, &here, &json!({}), false, "main").unwrap();
+        let two = map(&read, &here, &json!({}), false, "main").unwrap();
         assert_eq!(one.profiles, two.profiles, "planning the same backup twice gives the same rows");
         assert_eq!(one.summary, two.summary);
         assert_eq!(one.warnings, two.warnings);

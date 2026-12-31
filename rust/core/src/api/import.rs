@@ -351,10 +351,33 @@ fn stremio_preview_with(
             },
         ),
         Ok(raw) => {
-            let (plan_addons, valid_addons, mut skipped) = split_addons(&raw.addons);
+            let (planned, _, mut skipped) = split_addons(&raw.addons);
+            let mut plan_addons = Vec::with_capacity(planned.len());
+            let mut valid_addons: Vec<String> = Vec::new();
+            let (mut secrets, mut left_out) = (0u32, 0u32);
+            for url in planned {
+                if valid_addon_url(&url) && super::addons::carries_secret(&url) {
+                    if include_secrets {
+                        secrets = secrets.saturating_add(1);
+                        valid_addons.push(url.clone());
+                        plan_addons.push(url);
+                    } else {
+                        skipped = skipped.saturating_add(1);
+                        left_out = left_out.saturating_add(1);
+                    }
+                } else {
+                    if valid_addon_url(&url) {
+                        valid_addons.push(url.clone());
+                    }
+                    plan_addons.push(url);
+                }
+            }
             let (items, not_looked) = enrich_items_bounded(&raw.items, fetch, MOST_LOOKUPS, LOOKUP_DEADLINE);
             let (rows, mut warnings, item_skips) = map_items(&items);
             skipped += item_skips;
+            if left_out > 0 && warnings.len() < MOST_WARNINGS {
+                warnings.push("Add-ons whose addresses hold keys were left out unless secrets are included.".into());
+            }
             if not_looked > 0 && warnings.len() < MOST_WARNINGS {
                 warnings.push(format!("Skipped episode lookups for {not_looked} show(s); their watched history may be incomplete."));
             }
@@ -365,7 +388,7 @@ fn stremio_preview_with(
             let watched = rows.iter().filter(|r| r.watched).count() as u32;
             let progress = rows.iter().filter(|r| r.p > 0).count() as u32;
             let summary = json!({ "addons": valid_addons.len(), "playlists": 0, "saved": saved, "watched": watched,
-                "progress": progress, "secrets": 0, "skipped": skipped });
+                "progress": progress, "secrets": secrets, "skipped": skipped });
             let mut samples = Vec::new();
             for url in &valid_addons {
                 if samples.len() >= MOST_SAMPLES { break; }
@@ -908,8 +931,8 @@ struct XpChange {
 }
 
 trait Target {
-    fn has_addon(&self, normalized: &str) -> bool;
-    fn add_addon(&self, url: &str) -> Result<(), String>;
+    fn has_addon(&self, profile: &str, normalized: &str) -> bool;
+    fn add_addon(&self, profile: &str, url: &str) -> Result<(), String>;
     fn profile_exists(&self, profile: &str) -> bool;
     fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String>;
     fn draft_exists(&self, draft: &PlaylistDraft) -> bool;
@@ -922,6 +945,13 @@ fn xp_key(profile: &str, row: &PlannedRow) -> String {
     format!("p:{profile}|ext|{kind}|{}|{at}", row.item)
 }
 
+/// Whether the incoming row's time is newer than the stored record's, as [merge_xp] sees it.
+fn xp_is_newer(existing: Option<&Value>, row: &PlannedRow) -> bool {
+    let old = existing.filter(|v| v.is_object());
+    let old_t = old.and_then(|v| v["t"].as_i64()).unwrap_or(0);
+    old.is_none() || row.t > old_t
+}
+
 fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     let old = existing.filter(|v| v.is_object());
     let old_p = old.map_or(0, |v| whole(&v["p"]));
@@ -930,7 +960,7 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     let old_saved = old.is_some_and(|v| v["saved"].as_bool().unwrap_or(false));
     let old_watched = old.is_some_and(|v| v["watched"].as_bool().unwrap_or(false));
     let old_meta = old.map(|v| v["meta"].clone()).unwrap_or(Value::Null);
-    let newer = old.is_none() || row.t > old_t;
+    let newer = xp_is_newer(existing, row);
     // A newer saved/watched flag alone is not a newer position: never erase an existing place with p=0. A newer
     // completion (watched with Stremio's p=0) does clear the old place, keeping its duration only when none came.
     let completion = newer && row.watched && row.p == 0 && old.is_some();
@@ -942,7 +972,9 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
     };
     let saved = old_saved || row.saved;
     let watched = old_watched || row.watched;
-    let meta = if old.is_none() || old_meta.is_null() || newer { row.meta.clone() } else { old_meta };
+    let mut meta = json!({});
+    super::ext_titles::merge_meta(&mut meta, &old_meta, false);
+    super::ext_titles::merge_meta(&mut meta, &row.meta, newer);
     let saved_changed = row.saved && !old_saved;
     let watched_changed = row.watched && !old_watched;
     let progress_changed = if old.is_none() {
@@ -955,12 +987,19 @@ fn merge_xp(existing: Option<&Value>, row: &PlannedRow) -> (Value, XpChange) {
         XpChange { changed, saved: saved_changed, watched: watched_changed, progress: progress_changed })
 }
 
-fn addon_urls(core: &Core) -> Vec<String> {
-    let setting = core.link.synced(|s| s.settings.get(STREMIO_SETTING).cloned());
-    let parsed = setting.and_then(|v| if let Some(text) = v.as_str() { serde_json::from_str::<Value>(text).ok() } else { Some(v) });
-    parsed.and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().filter_map(|a| {
-        a["manifestUrl"].as_str().or_else(|| a.as_str()).map(norm_addon)
-    }).collect()
+fn addon_urls(core: &Core, profile: &str) -> Vec<String> {
+    let private = format!("{STREMIO_SETTING}:{profile}");
+    let settings: Vec<Value> = core.link.synced(|s| {
+        [s.settings.get(STREMIO_SETTING).cloned(), s.settings.get(&private).cloned()].into_iter().flatten().collect()
+    });
+    let mut out = Vec::new();
+    for setting in settings {
+        let parsed = if let Some(text) = setting.as_str() { serde_json::from_str::<Value>(text).ok() } else { Some(setting) };
+        out.extend(parsed.and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().filter_map(|a| {
+            a["manifestUrl"].as_str().or_else(|| a.as_str()).map(norm_addon)
+        }));
+    }
+    out
 }
 
 fn playlist_identity(kind: &str, url: &str, username: &str, mac: &str) -> String {
@@ -1017,24 +1056,62 @@ fn link_profile_for(link: &crate::link::Link, name: &str, share: impl Fn(&jasktv
     Ok(id)
 }
 
+/// Reads, merges and writes one profile's row for one title under the shared xp lock, retrying if the record changed
+/// while the title was being stored. The title's metadata is merged without discarding existing fields, used for the
+/// row too, and put back if the row can't be saved.
+fn link_remember_with(
+    link: &crate::link::Link,
+    profile: &str,
+    row: &PlannedRow,
+    mut register: impl FnMut(&Value, bool) -> Result<(Value, Option<super::ext_titles::TitleUndo>), String>,
+    mut restore: impl FnMut(super::ext_titles::TitleUndo) -> Result<(), String>,
+    mut write: impl FnMut(Vec<(String, Value)>) -> Result<(), String>,
+) -> Result<XpChange, String> {
+    let _one = super::ext_titles::XP_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = xp_key(profile, row);
+    for _ in 0..8 {
+        if !link_profile_exists(link, profile) {
+            return Err("That profile isn’t here any more.".into());
+        }
+        let existing = link.shared("xp", &key);
+        let (mut value, change) = merge_xp(existing.as_ref(), row);
+        if !change.changed {
+            return Ok(change);
+        }
+        let old_meta = existing.as_ref().map(|v| v["meta"].clone()).unwrap_or(Value::Null);
+        let newer = xp_is_newer(existing.as_ref(), row);
+        let (merged, undo) = register(&old_meta, newer)?;
+        value["meta"] = super::ext_titles::compact_meta(&merged);
+        if link.shared("xp", &key) != existing || !link_profile_exists(link, profile) {
+            if let Some(undo) = undo {
+                let _ = restore(undo);
+            }
+            continue;
+        }
+        match write(vec![(key.clone(), value)]) {
+            Ok(()) => return Ok(change),
+            Err(why) => {
+                if let Some(undo) = undo {
+                    if let Err(put_back) = restore(undo) {
+                        return Err(format!("{why} The title’s details couldn’t be put back: {put_back}"));
+                    }
+                }
+                return Err(why);
+            }
+        }
+    }
+    Err("That title kept changing while it was being imported. Try again.".into())
+}
+
 fn link_remember(
     link: &crate::link::Link,
     profile: &str,
     row: &PlannedRow,
-    register: impl FnOnce() -> Result<(), String>,
+    register: impl FnMut(&Value, bool) -> Result<(Value, Option<super::ext_titles::TitleUndo>), String>,
+    restore: impl FnMut(super::ext_titles::TitleUndo) -> Result<(), String>,
     share: impl Fn(&jasktv_engine::records::WireRecord),
 ) -> Result<XpChange, String> {
-    if !link_profile_exists(link, profile) {
-        return Err("That profile isn’t here any more.".into());
-    }
-    let key = xp_key(profile, row);
-    let (value, change) = merge_xp(link.shared("xp", &key).as_ref(), row);
-    if !change.changed {
-        return Ok(change);
-    }
-    register()?;
-    link.put_many("xp", vec![(key, value)], share)?;
-    Ok(change)
+    link_remember_with(link, profile, row, register, restore, |rows| link.put_many("xp", rows, |r| share(r)))
 }
 
 struct CoreTarget<'a> {
@@ -1042,12 +1119,12 @@ struct CoreTarget<'a> {
 }
 
 impl Target for CoreTarget<'_> {
-    fn has_addon(&self, normalized: &str) -> bool {
-        addon_urls(self.core).iter().any(|u| u == normalized)
+    fn has_addon(&self, profile: &str, normalized: &str) -> bool {
+        addon_urls(self.core, profile).iter().any(|u| u == normalized)
     }
 
-    fn add_addon(&self, url: &str) -> Result<(), String> {
-        self.core.api.addons.add_any(self.core, url)
+    fn add_addon(&self, profile: &str, url: &str) -> Result<(), String> {
+        self.core.api.addons.add_any(self.core, profile, url)
     }
 
     fn profile_exists(&self, profile: &str) -> bool {
@@ -1056,11 +1133,13 @@ impl Target for CoreTarget<'_> {
 
     fn remember(&self, profile: &str, row: &PlannedRow) -> Result<XpChange, String> {
         // The key names the destination profile explicitly: importing never switches the active one.
+        let titles = &self.core.api.titles;
         link_remember(
             self.core.link.as_ref(),
             profile,
             row,
-            || self.core.api.titles.put(row.show, &row.item, row.meta.clone()).map(|_| ()),
+            |old_meta, newer| titles.put_imported(row.show, &row.item, &row.meta, old_meta, newer),
+            |undo| titles.undo_imported(undo),
             |r| self.core.lan.share(r),
         )
     }
@@ -1106,12 +1185,16 @@ fn apply_stremio(plan: &Plan, addons: &[String], items: &[Value], target: &dyn T
             failed.push(json!({ "what": "addon", "name": "Add-on", "why": "That add-on’s address isn’t usable." }));
             continue;
         }
+        if super::addons::carries_secret(url) && !plan.include_secrets {
+            failed.push(json!({ "what": "addon", "name": host_of(url), "why": "That add-on’s address holds a key; include secrets to import it." }));
+            continue;
+        }
         let normalized = norm_addon(url);
-        if target.has_addon(&normalized) {
+        if target.has_addon(&plan.target, &normalized) {
             *unchanged += 1;
             continue;
         }
-        match target.add_addon(url) {
+        match target.add_addon(&plan.target, url) {
             Ok(()) => tally.addons += 1,
             Err(why) => failed.push(json!({ "what": "addon", "name": host_of(url), "why": redact(&why, &[url.as_str()]) })),
         }
@@ -1346,6 +1429,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         addons: HashSet<String>,
+        addon_scope: Vec<(String, String)>,
         xp: HashMap<String, Value>,
         playlists: Vec<PlaylistDraft>,
         profiles: Vec<(String, String)>,
@@ -1379,12 +1463,14 @@ mod tests {
     }
 
     impl Target for FakeTarget {
-        fn has_addon(&self, normalized: &str) -> bool { self.state.lock().unwrap().addons.contains(normalized) }
-        fn add_addon(&self, url: &str) -> Result<(), String> {
+        fn has_addon(&self, _profile: &str, normalized: &str) -> bool { self.state.lock().unwrap().addons.contains(normalized) }
+        fn add_addon(&self, profile: &str, url: &str) -> Result<(), String> {
             if self.bad_addon.as_deref() == Some(url) {
                 return Err(format!("Couldn’t add that add-on: it didn’t answer at {url}"));
             }
-            self.state.lock().unwrap().addons.insert(norm_addon(url));
+            let mut s = self.state.lock().unwrap();
+            s.addons.insert(norm_addon(url));
+            s.addon_scope.push((profile.to_string(), norm_addon(url)));
             Ok(())
         }
         fn profile_exists(&self, profile: &str) -> bool {
@@ -1492,7 +1578,8 @@ mod tests {
         let (plan_addons, valid, skipped) = split_addons(&["".into(), "not a url".into(), good.clone(), good]);
         assert_eq!((valid.len(), skipped, plan_addons.len()), (1, 3, 3));
         let target = FakeTarget::new();
-        let report = run_apply(&stremio_plan(vec![], plan_addons), &target, &FakeSink::new()).unwrap();
+        let plan = Plan { include_secrets: true, ..stremio_plan(vec![], plan_addons) };
+        let report = run_apply(&plan, &target, &FakeSink::new()).unwrap();
         assert_eq!(report.added["addons"], 1);
         assert_eq!(report.failed.len(), 2, "each unusable address is its own failed addition");
         for f in &report.failed {
@@ -1727,7 +1814,7 @@ mod tests {
         let mut target = FakeTarget::with_addon(old);
         target.bad_addon = Some(bad.into());
         let sink = FakeSink::new();
-        let plan = stremio_plan(vec![movie_item()], vec![old.into(), good.into(), bad.into()]);
+        let plan = Plan { include_secrets: true, ..stremio_plan(vec![movie_item()], vec![old.into(), good.into(), bad.into()]) };
         let report = run_apply(&plan, &target, &sink).unwrap();
         assert_eq!(report.added["addons"], 1);
         assert_eq!(report.added["saved"], 1);
@@ -1841,14 +1928,26 @@ mod tests {
         let p = stremio_preview("main".into(), Ok(raw()), false).unwrap();
         assert_eq!(p.source, "stremio");
         assert!(p.apply);
-        assert_eq!(p.summary["addons"], 1);
-        assert_eq!(p.summary["skipped"], 2, "one bad add-on and one non-title item");
+        assert_eq!(p.summary["addons"], 0, "the keyed add-on is left out unless secrets are included");
+        assert_eq!(p.summary["skipped"], 3, "the keyed add-on, one bad add-on and one non-title item");
         assert_eq!(p.summary["secrets"], 0);
         let text = serde_json::to_string(&p).unwrap();
-        assert!(!text.contains("secret-path-token") && !text.contains("https://good.example"), "{text}");
-        assert!(p.samples.iter().any(|s| s["what"] == "addon" && s["name"] == "good.example"));
+        assert!(!text.contains("secret-path-token") && !text.contains("good.example"), "{text}");
         let stored = pending(p.plan.as_str()).unwrap();
+        match &stored.plan.source {
+            Source::Stremio { addons, .. } => {
+                assert!(addons.iter().all(|a| !a.contains("secret-path-token") && !a.contains("good.example")), "{addons:?}");
+                assert_eq!(addons.len(), 1, "only the unusable entry stays for apply to report");
+            }
+            _ => panic!("wrong source"),
+        }
         assert_eq!(stored.plan.target, "main");
+        cancel(p.plan.as_str());
+        let p = stremio_preview("main".into(), Ok(raw()), true).unwrap();
+        assert_eq!((p.summary["addons"].as_u64(), p.summary["secrets"].as_u64(), p.summary["skipped"].as_u64()), (Some(1), Some(1), Some(2)));
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(!text.contains("secret-path-token") && !text.contains("good.example"), "{text}");
+        assert!(p.samples.iter().any(|s| s["what"] == "addon" && s["name"] == "good.example"));
         cancel(p.plan.as_str());
     }
 
@@ -2202,11 +2301,11 @@ mod tests {
         let (rows, _, _) = map_items(&[movie_item()]);
         let row = rows[0].clone();
         let shared = Cell::new(0u32);
-        let change = link_remember(&link, "sam", &row, || {
+        let change = link_remember(&link, "sam", &row, |_, _| {
             link.remember_position("main|movie|playing", json!({ "p": 1000, "d": 2000, "t": 50 }));
             link.set_profile("third");
-            Ok(())
-        }, |_| shared.set(shared.get() + 1)).unwrap();
+            Ok((row.meta.clone(), None))
+        }, |_| Ok(()), |_| shared.set(shared.get() + 1)).unwrap();
         assert!(change.changed && change.saved);
         assert_eq!(link.profile().as_str(), "third", "a profile switch made during the write stays");
         assert_eq!(link.synced(|s| s.positions.get("main|movie|playing").cloned()).unwrap()["p"].as_i64(), Some(1000));
@@ -2214,7 +2313,7 @@ mod tests {
         assert!(link.shared("xp", "p:main|ext|movie|tt0133093|").is_none());
         assert_eq!(link.synced(|s| s.shared.keys().filter(|(c, _)| c == "xp").count()), 1, "one record for one profile");
         assert_eq!(shared.get(), 0, "signed out: there is no sealed record to share");
-        let err = link_remember(&link, "deleted", &row, || Ok(()), |_| {}).unwrap_err();
+        let err = link_remember(&link, "deleted", &row, |_, _| Ok((row.meta.clone(), None)), |_| Ok(()), |_| {}).unwrap_err();
         assert_eq!(err, "That profile isn’t here any more.");
         assert!(link.shared("xp", "p:main|ext|movie|tt0133093|").is_none());
         drop(link);
@@ -2263,5 +2362,117 @@ mod tests {
         assert_eq!(row(json!({ "id": "tt0111161", "type": "movie", "name": "  " })).meta["name"].as_str(), Some("tt0111161"));
         assert_eq!(row(json!({ "id": "tt0111161", "type": "movie", "name": "The Shawshank Redemption" })).meta["name"].as_str(), Some("The Shawshank Redemption"));
         assert!(row(json!("not an object")).meta.is_object());
+    }
+
+    #[test]
+    fn an_older_import_keeps_richer_title_details_and_uses_the_merged_metadata() {
+        let (link, dir) = fresh_link("merge-meta");
+        let titles = crate::api::ext_titles::ExtTitles::at(&dir);
+        let complete = json!({
+            "id": "tt42", "type": "movie", "name": "Complete Film",
+            "poster": "https://img.example/p.jpg", "description": "Rich details.", "genres": ["Drama"]
+        });
+        let local = titles.put(false, "tt42", complete.clone()).unwrap();
+        let key = "p:main|ext|movie|tt42|";
+        let minimal = json!({ "id": "tt42", "type": "movie", "name": "Complete Film" });
+        link.put_record("xp", key, json!({ "p": 500_000, "d": 1_000_000, "t": 5000, "saved": false, "watched": false, "meta": minimal.clone() })).unwrap();
+        let row = PlannedRow {
+            show: false, item: "tt42".into(), at: None, p: 10_000, d: 1_000_000, t: 1000,
+            saved: true, watched: false, meta: minimal, name: "Complete Film".into(), label: "Complete Film".into(),
+        };
+        let change = link_remember(&link, "main", &row,
+            |old_meta, newer| titles.put_imported(false, "tt42", &row.meta, old_meta, newer),
+            |undo| titles.undo_imported(undo),
+            |_| {}).unwrap();
+        assert!(change.changed && change.saved && !change.progress);
+        let stored = link.shared("xp", key).unwrap();
+        assert_eq!((stored["p"].as_i64(), stored["t"].as_i64(), stored["saved"].as_bool()), (Some(500_000), Some(5000), Some(true)));
+        assert_eq!(stored["meta"]["poster"].as_str(), Some("https://img.example/p.jpg"), "the profile row keeps the complete details: {stored}");
+        assert_eq!(stored["meta"]["genres"], json!(["Drama"]));
+        let title = titles.get(false, local).unwrap();
+        assert_eq!(title.meta["description"].as_str(), Some("Rich details."));
+        assert_eq!(title.meta["poster"].as_str(), Some("https://img.example/p.jpg"));
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_profile_write_puts_the_title_back_as_it_was() {
+        let (link, dir) = fresh_link("rollback-meta");
+        let titles = crate::api::ext_titles::ExtTitles::at(&dir);
+        let original = json!({
+            "id": "tt43", "type": "movie", "name": "Original Film",
+            "poster": "https://img.example/old.jpg", "description": "Old details."
+        });
+        let local = titles.put(false, "tt43", original.clone()).unwrap();
+        let row = PlannedRow {
+            show: false, item: "tt43".into(), at: None, p: 20_000, d: 1_000_000, t: 9000,
+            saved: true, watched: false,
+            meta: json!({ "id": "tt43", "type": "movie", "name": "Changed Film", "description": "New details." }),
+            name: "Changed Film".into(), label: "Changed Film".into(),
+        };
+        let err = link_remember_with(&link, "main", &row,
+            |old_meta, newer| titles.put_imported(false, "tt43", &row.meta, old_meta, newer),
+            |undo| titles.undo_imported(undo),
+            |_| Err("The account refused the record.".into())).unwrap_err();
+        assert_eq!(err, "The account refused the record.");
+        let kept = titles.get(false, local).unwrap();
+        assert_eq!(kept.meta["name"].as_str(), Some("Original Film"));
+        assert_eq!(kept.meta["description"].as_str(), Some("Old details."), "the title file was put back");
+        let reloaded = crate::api::ext_titles::ExtTitles::at(&dir);
+        assert_eq!(reloaded.get(false, local).unwrap().meta, original);
+        assert!(link.shared("xp", "p:main|ext|movie|tt43|").is_none());
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_made_while_the_title_is_registered_is_merged_not_lost() {
+        let (link, dir) = fresh_link("xp-race");
+        let titles = crate::api::ext_titles::ExtTitles::at(&dir);
+        let key = "p:main|ext|movie|tt44|";
+        let row = PlannedRow {
+            show: false, item: "tt44".into(), at: None, p: 100_000, d: 1_000_000, t: 1000,
+            saved: true, watched: false,
+            meta: json!({ "id": "tt44", "type": "movie", "name": "Race Film" }),
+            name: "Race Film".into(), label: "Race Film".into(),
+        };
+        let mut changed_once = false;
+        let change = link_remember(&link, "main", &row,
+            |old_meta, newer| {
+                if !changed_once {
+                    changed_once = true;
+                    link.put_record("xp", key, json!({
+                        "p": 900_000, "d": 1_000_000, "t": 2000, "saved": false, "watched": true,
+                        "meta": { "id": "tt44", "type": "movie", "name": "Race Film", "description": "Updated meanwhile" }
+                    })).unwrap();
+                }
+                titles.put_imported(false, "tt44", &row.meta, old_meta, newer)
+            },
+            |undo| titles.undo_imported(undo),
+            |_| {}).unwrap();
+        assert!(change.saved);
+        let stored = link.shared("xp", key).unwrap();
+        assert_eq!((stored["p"].as_i64(), stored["t"].as_i64(), stored["watched"].as_bool()), (Some(900_000), Some(2000), Some(true)));
+        assert_eq!(stored["saved"].as_bool(), Some(true), "both the intervening update and the import survive: {stored}");
+        assert_eq!(stored["meta"]["description"].as_str(), Some("Updated meanwhile"));
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stremio_import_excludes_keyed_addons_unless_allowed_and_scopes_them_to_the_target() {
+        let target = FakeTarget::new();
+        let plan = stremio_plan(vec![], vec!["https://two.example/key/manifest.json".into()]);
+        let report = run_apply(&plan, &target, &FakeSink::new()).unwrap();
+        assert_eq!(report.added["addons"], 0);
+        assert_eq!(report.failed.len(), 1);
+        let why = report.failed[0]["why"].as_str().unwrap();
+        assert!(why.contains("holds a key") && !why.contains("two.example/key") && !why.contains("https://"), "{why}");
+        assert!(target.state.lock().unwrap().addons.is_empty());
+        let allowed = Plan { include_secrets: true, target: "sam".into(), ..plan };
+        let report = run_apply(&allowed, &target, &FakeSink::new()).unwrap();
+        assert_eq!(report.added["addons"], 1);
+        assert_eq!(target.state.lock().unwrap().addon_scope, vec![("sam".to_string(), norm_addon("https://two.example/key/manifest.json"))]);
     }
 }

@@ -32,8 +32,17 @@ const PREVIEWS: &str = "ext-previews.json";
 /// The most catalog previews kept that nobody opened, imported or saved: more than two full Home pages
 /// (`2 * MOST_ROWS * MOST_CARDS`), so loading Movies and Shows in turn keeps both pages' cards.
 pub(crate) const MOST_PREVIEWS: usize = 2 * super::addon_catalog::MOST_ROWS * super::addon_catalog::MOST_CARDS + 1024;
-/// One imported row's read-merge-write at a time, so two imports of the same title can't undo each other.
-static REMEMBER: Mutex<()> = Mutex::new(());
+/// One imported row's read-merge-write at a time across profiles and imports, so two writes can't undo each other.
+pub(crate) static XP_WRITE: Mutex<()> = Mutex::new(());
+
+/// What an imported title write changed, enough to put it back if the profile's record can't be saved.
+pub(crate) struct TitleUndo {
+    local: i64,
+    before: Option<ExtTitle>,
+    in_titles: bool,
+    order: Vec<i64>,
+    file: PathBuf,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -247,6 +256,67 @@ impl ExtTitles {
         Ok(local)
     }
 
+    /// Stores metadata imported for one title beside what is already kept for it: fields the incoming copy lacks keep
+    /// their stored value, and a newer copy replaces only the fields it carries. Returns the merged metadata and how
+    /// to put the title back if the profile's record can't be saved.
+    pub(crate) fn put_imported(&self, show: bool, item: &str, meta: &Value, base: &Value, incoming_newer: bool)
+        -> Result<(Value, Option<TitleUndo>), String> {
+        check_item(item)?;
+        check_meta(meta)?;
+        check_kind(meta, show)?;
+        let local = local_id(show, item);
+        let mut store = self.store.lock().unwrap();
+        if let Some(old) = store.titles.get(&local).or_else(|| store.previews.get(&local)) {
+            if old.show != show || old.item != item { return Err("Another title already has that local id.".into()); }
+        }
+        let existing = store.titles.get(&local).or_else(|| store.previews.get(&local)).cloned();
+        let mut merged = json!({});
+        merge_meta(&mut merged, base, false);
+        if let Some(old) = &existing { merge_meta(&mut merged, &old.meta, false); }
+        merge_meta(&mut merged, meta, incoming_newer);
+        check_meta(&merged)?;
+        check_kind(&merged, show)?;
+        let imdb = imdb_of(item, &merged);
+        if let Some(old) = store.titles.get(&local) {
+            if old.meta == merged && old.imdb == imdb { return Ok((merged, None)); }
+        }
+        let in_titles = store.titles.contains_key(&local);
+        let order = if existing.is_some() && !in_titles { store.order.clone() } else { Vec::new() };
+        let stored = StoredTitle { show, item: item.to_string(), imdb: imdb.clone(), meta: merged.clone() };
+        let text = serde_json::to_string(&stored).map_err(|e| format!("The title's details can't be saved: {e}"))?;
+        let file = self.folder.join(format!("{local}.json"));
+        std::fs::create_dir_all(&self.folder).and_then(|_| crate::link::write_kept(&file, &text))
+            .map_err(|e| format!("The title's details can't be saved: {e}"))?;
+        if store.previews.remove(&local).is_some() { store.order.retain(|l| *l != local); }
+        store.titles.insert(local, ExtTitle { local, show, item: item.to_string(), imdb, meta: merged.clone() });
+        Ok((merged, Some(TitleUndo { local, before: existing, in_titles, order, file })))
+    }
+
+    /// Puts a title back as [ExtTitles::put_imported] found it after its profile record couldn't be saved.
+    pub(crate) fn undo_imported(&self, undo: TitleUndo) -> Result<(), String> {
+        let TitleUndo { local, before, in_titles, order, file } = undo;
+        let mut store = self.store.lock().unwrap();
+        match before {
+            Some(old) if in_titles => {
+                let stored = StoredTitle { show: old.show, item: old.item.clone(), imdb: old.imdb.clone(), meta: old.meta.clone() };
+                let text = serde_json::to_string(&stored).map_err(|e| format!("The title's details can't be saved: {e}"))?;
+                crate::link::write_kept(&file, &text).map_err(|e| format!("The title's details can't be saved: {e}"))?;
+                store.titles.insert(local, old);
+            }
+            Some(old) => {
+                let _ = std::fs::remove_file(&file);
+                store.titles.remove(&local);
+                store.previews.insert(local, old);
+                store.order = order;
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+                store.titles.remove(&local);
+            }
+        }
+        Ok(())
+    }
+
     /// Stores a page's catalog previews in one file write when anything changed. A title already stored from a page
     /// or an import is left alone, a preview updated when its metadata changed, and older previews nobody opened,
     /// imported or saved are dropped past the cap. Returns one result per row, in order.
@@ -439,7 +509,7 @@ impl ExtTitles {
     }
 
     fn remember_with(&self, link: &crate::link::Link, row: ImportedRow, share: impl Fn(&jasktv_engine::records::WireRecord)) -> Result<(), String> {
-        let _one = REMEMBER.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = XP_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         check_item(&row.item)?;
         check_meta(&row.meta)?;
         check_kind(&row.meta, row.show)?;
@@ -461,11 +531,14 @@ impl ExtTitles {
         let saved = row.saved || existing.as_ref().is_some_and(|v| v["saved"] == true);
         let watched = row.watched || existing.as_ref().is_some_and(|v| v["watched"] == true);
         let newer = existing.as_ref().and_then(|v| v["t"].as_i64()).is_none_or(|old| t > old);
+        let mut merged = json!({});
+        if let Some(old) = existing.as_ref() { merge_meta(&mut merged, &compact_meta(&old["meta"]), false); }
+        merge_meta(&mut merged, &meta, newer);
         let (p, d, t, meta) = if newer {
-            (p, d, t, meta)
+            (p, d, t, merged)
         } else {
             let old = existing.as_ref().expect("only when an old record is there");
-            (p_of(old), d_of(old), old["t"].as_i64().unwrap_or(0).max(0), compact_meta(&old["meta"]))
+            (p_of(old), d_of(old), old["t"].as_i64().unwrap_or(0).max(0), merged)
         };
         let value = json!({ "p": p, "d": d, "t": t, "saved": saved, "watched": watched, "meta": meta });
         if existing.as_ref() == Some(&value) { return Ok(()); }
@@ -650,8 +723,30 @@ const CARD_FIELDS: [&str; 38] = [
     "certification", "tagline", "networks", "network", "originalTitle", "moviedb_id", "cast", "director", "writer",
 ];
 
+/// Whether a metadata value says something: null, blank text and empty arrays or objects don't.
+fn present_meta(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    }
+}
+
+/// Copies what `from` says into `into`, keeping `into`'s existing non-blank fields unless `overwrite`.
+pub(crate) fn merge_meta(into: &mut Value, from: &Value, overwrite: bool) {
+    if !into.is_object() { *into = json!({}); }
+    let Some(to) = into.as_object_mut() else { return };
+    for (k, v) in from.as_object().into_iter().flatten() {
+        if !present_meta(v) { continue; }
+        let blank = to.get(k).is_none_or(|o| !present_meta(o));
+        if blank || overwrite { to.insert(k.clone(), v.clone()); }
+    }
+}
+
 /// The fields a Library card and activity row need, without an add-on's full episode list or streams.
-fn compact_meta(meta: &Value) -> Value {
+pub(crate) fn compact_meta(meta: &Value) -> Value {
     let mut out = serde_json::Map::new();
     if let Some(o) = meta.as_object() {
         for k in CARD_FIELDS {

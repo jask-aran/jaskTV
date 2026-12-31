@@ -7,6 +7,7 @@
 //!
 //! They are kept in the account's "stremioAddons" setting ([{manifestUrl, name, can}]), which the Android app and the
 //! server's panel read and write too; `can` is ours (what the manifest said the add-on offers) and they may leave it out.
+//! Credential-bearing add-ons imported for one profile are kept in "stremioAddons:<profile>" instead, read beside it.
 //! Manifest and resource answers live in memory only: address queries can hold keys.
 //!
 //! A stream's link can stop working after some hours, so it is never kept. Its media key says which stream it was
@@ -31,6 +32,10 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const SETTING: &str = "stremioAddons";
+/// Credential-bearing add-ons imported for one profile live in their own setting: `<SETTING>:<profile>`.
+fn private_key(profile: &str) -> String {
+    format!("{SETTING}:{profile}")
+}
 /// How long an add-on's answer is used, and one with nothing in it.
 const KEPT: Duration = Duration::from_secs(600);
 const KEPT_EMPTY: Duration = Duration::from_secs(60);
@@ -405,6 +410,20 @@ fn key_parts(manifest: &str) -> Vec<String> {
     out
 }
 
+/// Whether an add-on address is configured with a key or login: any query, user info or path word that isn't plain.
+/// Plain public addresses (`https://host/manifest.json`) are safe to share between profiles; the rest are credentials.
+pub(super) fn carries_secret(manifest: &str) -> bool {
+    let rest = manifest.trim().split_once("://").map_or(manifest.trim(), |(_, r)| r);
+    let (before, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if !query.is_empty() { return true; }
+    let (authority, path) = before.split_once('/').unwrap_or((before, ""));
+    if authority.contains('@') { return true; }
+    path.split('/').any(|segment| {
+        let segment = segment.to_lowercase();
+        !segment.is_empty() && !PLAIN.contains(&segment.as_str())
+    })
+}
+
 /// Whether `name` repeats the add-on's address, or any part of it that can hold a key.
 fn echoes_address(name: &str, manifest: &str) -> bool {
     let (name, manifest) = (name.to_lowercase(), manifest.to_lowercase());
@@ -415,7 +434,7 @@ fn echoes_address(name: &str, manifest: &str) -> bool {
 }
 
 /// A manifest's own name, unless it repeats the address or a key in it.
-fn safe_name(name: &str, manifest: &str) -> String {
+pub(super) fn safe_name(name: &str, manifest: &str) -> String {
     let name = name.trim();
     if name.is_empty() || echoes_address(name, manifest) {
         "Add-on".into()
@@ -434,8 +453,32 @@ impl Addon {
     }
 }
 
-fn list(core: &Core) -> Vec<Addon> {
+fn shared_list(core: &Core) -> Vec<Addon> {
     core.link.synced(|s| s.settings.get(SETTING).map(read_list).unwrap_or_default())
+}
+
+fn private_list(core: &Core, profile: &str) -> Vec<Addon> {
+    let key = private_key(profile);
+    core.link.synced(|s| s.settings.get(&key).map(read_list).unwrap_or_default())
+}
+
+/// The add-ons usable on this device now: the account's shared list and the active profile's private ones.
+fn list(core: &Core) -> Vec<Addon> {
+    let mut all = shared_list(core);
+    for addon in private_list(core, &core.link.profile()) {
+        if !all.iter().any(|a| a.id == addon.id) {
+            all.push(addon);
+        }
+    }
+    all
+}
+
+fn put_list(core: &Core, key: &str, addons: &[Addon]) -> Result<(), String> {
+    core.link.put_and_share("st", key, setting_rows(addons), |r| core.lan.share(r))
+}
+
+fn profile_here(core: &Core, profile: &str) -> bool {
+    profile == "main" || core.link.shared("pr", profile).is_some()
 }
 
 /// Those, and core's own with the films that are free to watch.
@@ -1303,23 +1346,43 @@ impl Addons {
         self.learnt.lock().unwrap().get(&a.id).copied().or(a.can)
     }
 
-    /// Writes what manifests have said into the account's list, beside each name, where it differs. The list is read again
-    /// under the lock: a change made meanwhile is kept.
+    fn take_learnt(&self) -> Option<HashMap<String, Can>> {
+        let learnt = self.learnt.lock().unwrap();
+        if !self.changed.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        Some(learnt.clone())
+    }
+
+    /// Writes what manifests have said into the account's list and the active profile's private list, beside each name,
+    /// where it differs. Each list is read again under the lock: a change made meanwhile is kept.
     fn remember(&self, core: &Core) {
-        self.remember_into(|| list(core), |addons| {
-            core.link.put_and_share("st", SETTING, setting_rows(addons), |r| core.lan.share(r)).is_ok()
-        });
+        let Some(learnt) = self.take_learnt() else { return; };
+        let _one = self.editing.lock().unwrap();
+        let mut ok = true;
+        let profile = core.link.profile();
+        let mut update = |key: &str, mut addons: Vec<Addon>| {
+            let mut changed = false;
+            for a in &mut addons {
+                if let Some(can) = learnt.get(&a.id).filter(|c| a.can != Some(**c)) {
+                    a.can = Some(*can);
+                    changed = true;
+                }
+            }
+            if changed && put_list(core, key, &addons).is_err() {
+                ok = false;
+            }
+        };
+        update(SETTING, shared_list(core));
+        update(&private_key(&profile), private_list(core, &profile));
+        if !ok {
+            self.changed.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Only reads the list when a manifest has taught something new; a failed write is tried again next time.
     fn remember_into(&self, read: impl FnOnce() -> Vec<Addon>, write: impl FnOnce(&[Addon]) -> bool) {
-        let learnt = {
-            let learnt = self.learnt.lock().unwrap();
-            if !self.changed.swap(false, Ordering::Relaxed) {
-                return;
-            }
-            learnt.clone()
-        };
+        let Some(learnt) = self.take_learnt() else { return; };
         let _one = self.editing.lock().unwrap();
         let mut addons = read();
         let mut changed = false;
@@ -1377,10 +1440,24 @@ impl Addons {
         }).collect()
     }
 
-    /// Adds any add-on whose manifest offers something to use, keeping the account's list and sharing it.
-    pub(super) fn add_any(&self, core: &Core, address: &str) -> Result<(), String> {
-        let v = json!({ "address": address });
-        self.change("add", &v, || list(core), |addons| core.link.put_and_share("st", SETTING, setting_rows(addons), |r| core.lan.share(r)))
+    /// Adds any add-on whose manifest offers something to use. One with a key in its address is kept private to
+    /// `profile`; a plain one joins the account's shared list and is shared.
+    pub(super) fn add_any(&self, core: &Core, profile: &str, input: &str) -> Result<(), String> {
+        if !profile_here(core, profile) {
+            return Err("That profile isn’t here any more.".into());
+        }
+        let v = json!({ "address": input });
+        let private = address(input).map(|url| carries_secret(&url)).unwrap_or(false);
+        self.change("add", &v, || if private { private_list(core, profile) } else { shared_list(core) }, |addons| {
+            if !profile_here(core, profile) {
+                return Err("That profile isn’t here any more.".into());
+            }
+            if private {
+                put_list(core, &private_key(profile), addons)
+            } else {
+                put_list(core, SETTING, addons)
+            }
+        })
     }
 
     /// Prepares a list change before the setting is locked, so only the fetching of a manifest is outside the lock.
@@ -1803,8 +1880,31 @@ impl Addons {
                 Err(e) => (400, json!({ "error": e })),
             };
         }
-        let done = self.change(action, &v, || list(core), |addons| {
-            core.link.put_and_share("st", SETTING, setting_rows(addons), |r| core.lan.share(r))
+        let profile = core.link.profile();
+        if action == "remove" {
+            let id = v["id"].as_str().unwrap_or("").to_string();
+            let _one = self.editing.lock().unwrap();
+            let mut shared = shared_list(core);
+            let before = shared.len();
+            shared.retain(|a| a.id != id);
+            let shared_done = if shared.len() != before { put_list(core, SETTING, &shared) } else { Ok(()) };
+            if let Err(e) = shared_done {
+                return (400, json!({ "error": e }));
+            }
+            let key = private_key(&profile);
+            let mut own = private_list(core, &profile);
+            let before = own.len();
+            own.retain(|a| a.id != id);
+            let private_done = if own.len() != before { put_list(core, &key, &own) } else { Ok(()) };
+            return match private_done {
+                Ok(()) => (200, self.status(core)),
+                Err(e) => (400, json!({ "error": e })),
+            };
+        }
+        let private_add = action == "add" && address(v["address"].as_str().unwrap_or("")).is_ok_and(|url| carries_secret(&url));
+        let key = if private_add { private_key(&profile) } else { SETTING.to_string() };
+        let done = self.change(action, &v, || if private_add { private_list(core, &profile) } else { shared_list(core) }, |addons| {
+            put_list(core, &key, addons)
         });
         match done {
             Ok(()) => (200, self.status(core)),
@@ -1922,6 +2022,27 @@ pub(super) fn film_copy(tmdb: i64, positions: &serde_json::Map<String, Value>, s
     let (label, provider) = if key.torrent() { ("Torrent", "Torrents") } else { ("Add-on", "Add-ons") };
     json!({ "label": label, "url": "", "mediaKey": key.text(), "quality": 0, "position": position, "name": "", "provider": provider,
         "origin": key.origin(), "ext": "", "added": 0, "version": "" })
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    #[test]
+    fn plain_addon_addresses_are_shared_and_configured_ones_are_credentials() {
+        for plain in ["https://one.example/manifest.json", "https://torrentio.strem.fun/stream/manifest.json"] {
+            assert!(!carries_secret(plain), "{plain}");
+        }
+        for configured in [
+            "https://two.example/key/manifest.json",
+            "https://one.example/manifest.json?token=secret",
+            "https://user:pass@one.example/manifest.json",
+            "https://one.example/debrid=KEY/manifest.json",
+        ] {
+            assert!(carries_secret(configured), "{configured}");
+        }
+        assert_ne!(private_key("main"), SETTING);
+    }
 }
 
 #[cfg(test)]
