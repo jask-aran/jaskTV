@@ -2668,9 +2668,14 @@ fn account(core: &Core, method: &str, path: &str, body: Option<Value>) -> Result
 fn account_within(core: &Core, method: &str, path: &str, body: Option<Value>, within: Duration) -> Result<Value, Fail> {
     let (client, token, _, _) = core.link.file_access().ok_or_else(Fail::unauth)?;
     let url = format!("{}{path}", client.base());
+    account_call(method, &url, &token, body, within)
+}
+
+/// One account-server call whose connect and whole response fit inside `within`.
+fn account_call(method: &str, url: &str, token: &str, body: Option<Value>, within: Duration) -> Result<Value, Fail> {
     let within = within.max(Duration::from_millis(1));
     let agent = ureq::AgentBuilder::new().timeout_connect(within.min(Duration::from_secs(5))).timeout(within).build();
-    let mut req = agent.request(method, &url).set("Authorization", &format!("Bearer {token}"));
+    let req = agent.request(method, url).set("Authorization", &format!("Bearer {token}"));
     let res = match body {
         Some(b) => req.set("Content-Type", "application/json").send_json(b),
         None => req.call(),
@@ -2935,10 +2940,31 @@ fn delete_room_with(core: &Core, path: &Path, code: &str) -> Result<(), Fail> {
     delete_room_within(core, path, code, Duration::from_secs(15))
 }
 
+/// Deletes a room code with an answer that fits inside `within`; the request runs on its own thread so a slow
+/// connect, lookup or answer cannot hold the caller past its wait. A late answer is ignored and the code stays
+/// pending for the next retry.
 fn delete_room_within(core: &Core, path: &Path, code: &str, within: Duration) -> Result<(), Fail> {
+    let started = Instant::now();
     remember_pending(path, code);
-    if core.link.file_access().is_none() { return Err(Fail::unauth()); }
-    let result = account_within(core, "DELETE", "/v1/rooms", Some(json!({ "code": code })), within).map(|_| ());
+    let (client, token, _, _) = core.link.file_access().ok_or_else(Fail::unauth)?;
+    let left = within.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(Fail::server("The room delete stayed pending; the wait ran out."));
+    }
+    let url = format!("{}/v1/rooms", client.base());
+    let body = json!({ "code": code });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("core-room-delete".into()).spawn(move || {
+        let _ = tx.send(account_call("DELETE", &url, &token, Some(body), left));
+    });
+    if spawned.is_err() {
+        return Err(Fail::server("Couldn't start the room cleanup."));
+    }
+    let result = match rx.recv_timeout(left) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Fail::server("The account server didn't answer in time.")),
+    };
     match &result {
         Ok(()) => forget_pending(path, code),
         Err(e) if e.status == 404 || e.status == 403 => forget_pending(path, code),

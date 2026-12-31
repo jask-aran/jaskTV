@@ -1477,6 +1477,23 @@ pub(crate) fn kept(core: &Core) -> Vec<crate::library::Kept> {
             add(path, folder.clone(), d.title.clone(), d.episode.clone(), d.at, size, format!("rec:{}", d.job));
         }
     }
+    // Parts already finished while their job goes on: the done record is authoritative once it lands, so only
+    // jobs without one are listed here, in the order they were made.
+    let mut parts: Vec<Part> = rec
+        .iter()
+        .filter(|(k, _)| k.starts_with("part|"))
+        .filter_map(|(_, v)| serde_json::from_value::<Part>(v.clone()).ok())
+        .filter(|p| !rec.contains_key(&format!("done|{}", p.job)))
+        .collect();
+    parts.sort_by(|a, b| (a.started, a.epoch, a.index, &a.device).cmp(&(b.started, b.epoch, b.index, &b.device)));
+    for p in parts {
+        let Some(path) = part_file(core, &me, &folder, &p) else { continue };
+        let root = if p.root.is_empty() { folder.clone() } else { root_folder(core, &p.root).unwrap_or_else(|| folder.clone()) };
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(p.bytes);
+        let title = jobs.get(&p.job).map(|j| j.title.clone()).unwrap_or_else(|| "Recording".into());
+        let episode = jobs.get(&p.job).and_then(|j| j.episode.clone());
+        add(path, root, title, episode, p.started, size, format!("rec:{}:{}", p.job, p.index));
+    }
     out
 }
 
@@ -2715,8 +2732,32 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 404"), "an unrelated prefix file was served for a new capture: {head}");
         let legacy = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "Show", "started": crate::link::now_ms() });
         let _ = crate::link::write_kept(&ap, &serde_json::to_string(&vec![legacy]).unwrap());
-        let (head, _) = ask_file(&core, &job_id, None);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let job2 = job_id.clone();
+        let client = std::thread::spawn(move || {
+            let mut told_head = false;
+            let req = format!("GET /api/recordings/file/{job2} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            ask_http(port, &req, CLIENT_PATIENCE, |all| {
+                if !told_head && all.windows(4).any(|w| w == b"\r\n\r\n") {
+                    told_head = true;
+                    let _ = tx.send(1);
+                }
+            }).unwrap()
+        });
+        let request = server.recv().unwrap();
+        file(&core, request, &job_id, &Query::new());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(1), "a legacy marker's headers did not arrive");
+        // The capture is still running, so the response stays open until its marker goes: end it before joining.
+        let _ = crate::link::write_kept(&ap, "[]");
+        let all = client.join().unwrap();
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&all[..at]);
+        let body = &all[at + 4..];
         assert!(head.starts_with("HTTP/1.1 200"), "a legacy marker no longer serves its prefix file: {head}");
+        assert!(head.contains("Transfer-Encoding: chunked"), "a growing legacy response must be chunked: {head}");
+        assert!(body.windows(188).any(|w| w.iter().all(|&b| b == 0x47)), "a legacy marker's prefix file did not stream: {body:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
