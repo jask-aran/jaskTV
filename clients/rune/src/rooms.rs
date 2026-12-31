@@ -670,8 +670,9 @@ pub(crate) fn opened_from(key: &'static str) { ui(|u| u.back_to = Some(key)); }
 fn focus_back(s: &mut State, tx: &mut Tx) {
     let key = ui(|u| u.back_to.take());
     if !(crate::ui::on_tv() || tx.focus_visible()) { return; }
-    // The room's own button moves in and out of More as the row gets its width back; Devices is always in it.
-    let key = key.unwrap_or(if s.play.is_none() { "watch-together" } else { "player-devices" });
+    // The room's own button moves in and out of More as the row gets its width back; Devices is always in it, but for a
+    // phone, which has More.
+    let key = key.unwrap_or(if s.play.is_none() { "watch-together" } else if crate::ui::phone_layout() && !crate::ui::on_tv() { "player-more" } else { "player-devices" });
     let clock = s.clock;
     if let Some(p) = &mut s.play {
         p.tv_controls_hidden = false;

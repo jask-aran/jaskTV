@@ -1610,7 +1610,12 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         #[cfg(linked)]
         let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(typing_popup(s, w));
         // The TV keyboard sits over the room, as it does over any sheet.
-        let root = match rooms::side(s, whole[0], whole[1], safe) {
+        // What a phone's keyboard covers is no place to write in.
+        #[cfg(target_os = "android")]
+        let below = [safe[0], safe[1], safe[2].max(cx.keyboard_inset()), safe[3]];
+        #[cfg(not(target_os = "android"))]
+        let below = safe;
+        let root = match rooms::side(s, whole[0], whole[1], below) {
             Some(side) => el().key("player-and-room").w_full().h_full().child(el().pin(Some(0.0), Some(0.0), None, None).size(w, h).clip_x().child(root)).child(side),
             None => root,
         };
