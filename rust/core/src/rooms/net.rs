@@ -4405,7 +4405,14 @@ mod tests {
                     while !*on { on = cv.wait(on).unwrap_or_else(|e| e.into_inner()); }
                 }
                 let mut out = Vec::new();
-                if let Ok(all) = recv.read_to_end(64 << 20).await { out.extend_from_slice(&all); }
+                let mut buf = vec![0u8; 64 << 10];
+                loop {
+                    match recv.read(&mut buf).await {
+                        Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+                        Ok(None | Some(0)) => break,
+                        Err(_) => break,
+                    }
+                }
                 (head, out)
             }));
             (gate, j)

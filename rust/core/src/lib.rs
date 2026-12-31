@@ -4055,6 +4055,7 @@ mod room_route_tests {
             "device_id": "device-1",
             "email": "a@example.invalid",
             "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "record_rev": 0,
             "tag": "tagtag12"
         });
         std::fs::write(dir.join("jasktv-core-state.json"), state.to_string()).unwrap();
