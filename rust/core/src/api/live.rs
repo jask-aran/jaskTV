@@ -744,6 +744,19 @@ impl Guide {
     }
 }
 
+/// Whether the playlist says this channel plays HLS rather than MPEG-TS. Room sharing relays raw bytes only.
+pub(crate) fn configured_hls(core: &Core, key: &str) -> bool {
+    let Some((uid, id)) = key.strip_prefix("live|").and_then(|rest| rest.split_once('|')) else { return false; };
+    core.link.synced(|s| {
+        let Some(p) = s.playlists.get(uid) else { return false; };
+        if p["enabled"] == false { return false; }
+        match p["kind"].as_str() {
+            Some("XTREAM") => id.parse::<u64>().is_ok() && p["liveFormat"] != "MPEG_TS",
+            _ => false,
+        }
+    })
+}
+
 pub(super) fn direct(core: &Core, key: &str) -> Option<String> {
     let (uid, id) = key.strip_prefix("live|")?.split_once('|')?;
     // M3U entries carry their playable URL; Stalker entries carry a cmd the portal resolves now.
@@ -812,6 +825,18 @@ pub(super) fn favourite(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     mark["f"] = v["favourite"].clone();
     let ok = core.link.put_record("cm", key, mark).is_ok();
     (200, json!({"ok":ok}))
+}
+
+/// A core over a new temporary folder with the playlists `playlists` (uid to record), for tests outside this module.
+#[cfg(test)]
+pub(crate) fn test_core_with_playlists(tag: &str, playlists: serde_json::Value) -> std::sync::Arc<Core> {
+    let dir = std::env::temp_dir().join(format!("jasktv-live-{tag}-{}-{}", std::process::id(), jasktv_engine::random_hex(4)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let core = super::position_tests::test_core(&dir);
+    for (uid, p) in playlists.as_object().unwrap() {
+        core.link.put_record("pl", uid, p.clone()).unwrap();
+    }
+    core
 }
 
 #[cfg(test)]

@@ -732,6 +732,8 @@ struct Node {
     live_source: Mutex<Option<Arc<dyn Fn() -> io::Result<super::share::Upstream> + Send + Sync>>>,
     #[cfg(test)]
     fail_read: Mutex<Option<(PathBuf, u64)>>,
+    #[cfg(test)]
+    test_core: Mutex<Option<Arc<Core>>>,
 }
 
 struct AnswerPlan {
@@ -807,6 +809,8 @@ impl Node {
             live_source: Mutex::new(None),
             #[cfg(test)]
             fail_read: Mutex::new(None),
+            #[cfg(test)]
+            test_core: Mutex::new(None),
         });
         node.start_accept();
         node.schedule_expiry();
@@ -863,6 +867,8 @@ impl Node {
             live_source: Mutex::new(None),
             #[cfg(test)]
             fail_read: Mutex::new(None),
+            #[cfg(test)]
+            test_core: Mutex::new(None),
         })
     }
 
@@ -1518,6 +1524,13 @@ impl Node {
         Ok(())
     }
 
+    /// The core this room belongs to; tests may give a host one of their own.
+    fn core(&self) -> Option<Arc<Core>> {
+        #[cfg(test)]
+        if let Some(core) = self.test_core.lock().unwrap_or_else(|e| e.into_inner()).clone() { return Some(core); }
+        crate::share::core()
+    }
+
     fn set_sharing(&self, on: bool, up_bps: u64, fits: bool) -> Result<(), Fail> {
         let outs = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1528,6 +1541,11 @@ impl Node {
                 let item = media.identity();
                 let generation = h.room.media_generation();
                 let source = host_source(&media)?;
+                if let super::share::Source::Live(key) = &source {
+                    if self.core().is_some_and(|core| crate::api::live::configured_hls(&core, key)) {
+                        return Err(Fail::unavailable("HLS channels can't be sent to the room."));
+                    }
+                }
                 let path = match &source { super::share::Source::File(_) => "video", super::share::Source::Live(_) => "live" };
                 let same = h.share.on() && h.share.item() == Some(item.as_str()) && h.share.generation() == generation
                     && h.share.source() == Some(&source) && h.share.ticket().is_some();
@@ -2352,19 +2370,58 @@ fn live_watch(node: &Arc<Node>, sub: &str, channel: &str, taps: &super::share::T
         }
     }
     let _ = node;
-    let core = crate::share::core().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no host core"))?;
+    let core = node.core().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no host core"))?;
     let key = channel.to_string();
+    if crate::api::live::configured_hls(&core, &key) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "HLS channels can't be sent to the room"));
+    }
     let login = core.api.login_of_key(&core, &key).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no channel login"))?;
     let allowed = core.provider.streams_allowed(&login);
     let source = move || -> io::Result<super::share::Upstream> {
         let (url, agent) = core.api.upstream(&core, &key, false).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no channel address"))?;
+        if hls_url(&url) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "HLS channels can't be sent to the room"));
+        }
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
         let mut req = http.get(&url);
         if !agent.is_empty() { req = req.set("User-Agent", &agent); }
         let reply = req.call().map_err(|_| io::Error::new(io::ErrorKind::Other, "the provider refused the channel"))?;
-        Ok(super::share::Upstream::new(reply.into_reader(), super::share::Cancel::new(|| {})))
+        if hls_type(reply.header("content-type").unwrap_or("")) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "HLS channels can't be sent to the room"));
+        }
+        let mut reader = reply.into_reader();
+        let mut head = Vec::with_capacity(7);
+        while head.len() < 7 {
+            let mut buf = [0u8; 7];
+            match reader.read(&mut buf[..7 - head.len()]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    head.extend_from_slice(&buf[..n]);
+                    if !b"#EXTM3U".starts_with(&head) { break; }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io::Error::new(e.kind(), "the channel stopped sending")),
+            }
+        }
+        if head.as_slice() == &b"#EXTM3U"[..] {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "HLS channels can't be sent to the room"));
+        }
+        let reader = std::io::Cursor::new(head).chain(reader);
+        Ok(super::share::Upstream::new(reader, super::share::Cancel::new(|| {})))
     };
     live_pull(taps, sub, channel, &login, allowed, source)
+}
+
+/// Whether a channel address itself names a playlist rather than a raw transport stream.
+fn hls_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+/// Whether a provider's content type names an HLS playlist.
+fn hls_type(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    said.contains("mpegurl") || said.contains("m3u8")
 }
 
 /// Only the first guest takes a lease. Taps drops it after the reader, even on a failed start.
@@ -5398,4 +5455,29 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn an_hls_channel_is_refused_before_sharing_and_before_it_is_opened() {
+        let core = crate::api::live::test_core_with_playlists("room-hls", json!({
+            "h": {"kind": "XTREAM", "url": "http://127.0.0.1:9", "username": "u", "password": "p", "enabled": true, "liveFormat": "HLS"},
+            "t": {"kind": "XTREAM", "url": "http://127.0.0.1:9", "username": "u", "password": "p", "enabled": true, "liveFormat": "MPEG_TS"}
+        }));
+        let h = host();
+        *h.test_core.lock().unwrap_or_else(|e| e.into_inner()) = Some(core);
+        let g = guest("g-hls", "Ada");
+        joined(&h, &g, "ask-hls", "Ada");
+        h.play(&json!({ "media": live_media("live|h|7"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees the live channel", |s| s["view"]["playback"]["media"]["kind"] == "live");
+        let err = h.set_sharing(true, 8_000_000, true).unwrap_err();
+        assert_eq!(err.status, 501);
+        assert!(!err.message.contains("127.0.0.1") && !err.message.contains("password"));
+        assert_eq!(g.snapshot()["media"], Value::Null);
+        let taps = super::super::share::Taps::new();
+        assert_eq!(live_watch(&h, "a", "live|h|7", &taps).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        h.play(&json!({ "media": live_media("live|t|8"), "playing": true, "atMs": 0 })).unwrap();
+        h.set_sharing(true, 8_000_000, true).unwrap();
+        assert_eq!(h.snapshot()["share"]["on"], true);
+        h.set_sharing(false, 0, true).unwrap();
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
 }
