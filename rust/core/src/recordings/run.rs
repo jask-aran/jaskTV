@@ -2503,6 +2503,11 @@ fn run_loop(core: Arc<crate::Core>) {
     if let Some(entries) = crate::recordings_routes::read_active::<Vec<ActiveEntry>>(&core) {
         let now = crate::link::now_ms();
         for e in entries {
+            // A marker from before exact file names were kept cannot prove which file was its recording. Leave it and
+            // its files untouched so it can be recovered explicitly, never classified as an empty capture.
+            if e.files.is_none() {
+                continue;
+            }
             let parts = recover_files(&core, &me, &e, now);
             recovered.push(Input::Recovered { job: e.job, device: me.clone(), lease: Some(e.lease), parts });
         }
@@ -4367,13 +4372,15 @@ mod tests {
         write_active_entries(&marker, &[e, legacy]);
         assert!(marker.exists());
         run_loop(core.clone());
-        assert!(!marker.exists());
+        assert!(marker.exists(), "the older marker without a file list was discarded");
+        let left: Vec<ActiveEntry> = crate::link::read_kept(&marker).unwrap();
+        assert!(left.iter().any(|e| e.job == "j2" && e.files.is_none()) && left.iter().all(|e| e.job != "j1"), "the older marker was not preserved alone");
         let done: Finished = serde_json::from_value(core.link.shared("rec", "done|j1").unwrap()).unwrap();
         assert_eq!(done.parts.len(), 1);
         assert_eq!(done.parts[0].file, "Show.ts");
         assert_eq!(done.parts[0].bytes, 376);
         assert_eq!(std::fs::metadata(&good).unwrap().len(), 376);
-        assert!(core.link.shared("rec", "done|j2").is_none(), "a marker without an exact file list adopted a file");
+        assert!(core.link.shared("rec", "done|j2").is_none(), "a marker without an exact file list adopted or missed a file");
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 5, "an unrelated file sharing the name prefix was repaired");
         let _ = std::fs::remove_dir_all(&dir);
     }
