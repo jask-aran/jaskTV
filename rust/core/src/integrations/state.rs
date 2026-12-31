@@ -171,7 +171,7 @@ pub(crate) trait Store: Send + Sync {
     fn resolve_all(&self, keys: &[String]) -> BTreeMap<String, Target> {
         keys.iter().filter_map(|k| self.target(k).map(|t| (k.clone(), t))).collect()
     }
-    /// Put confirmed removals back as unfinished positions, never older than a later local watch.
+    /// Only the matching finished position may be put back as unfinished.
     fn put_unwatched(&self, profile: &str, plays: &[Play]) -> Result<(), String>;
 }
 
@@ -784,7 +784,8 @@ fn load_state(store: &dyn Store, service: Service, profile: &str) -> Loaded {
     let mut pending_keys = BTreeSet::new();
     for (key, value) in store.settings_with_prefix(&pp) {
         let Some(rk) = key.strip_prefix(&pp) else { continue };
-        let Ok(p) = serde_json::from_value::<Pending>(value) else { continue };
+        let Ok(mut p) = serde_json::from_value::<Pending>(value) else { continue };
+        if p.remove && pending_record_key(&p) != rk { p.confirm = false; }
         if let Some(&i) = index.get(rk) {
             state.pending[i] = p;
         } else {
@@ -993,11 +994,11 @@ fn merge_state(mut base: State, local: State) -> State {
     for p in pending_base.into_iter().chain(local.pending.into_iter()) {
         if p.remove {
             if let Some(q) = removes.iter_mut().find(|q| q.id == p.id) {
-                let confirm = q.confirm || p.confirm;
                 if p.at_ms > q.at_ms {
                     *q = p;
+                } else if p.play() == q.play() {
+                    q.confirm |= p.confirm;
                 }
-                q.confirm = confirm;
             } else {
                 removes.push(p);
             }
@@ -1005,13 +1006,18 @@ fn merge_state(mut base: State, local: State) -> State {
             plays.push(p);
         }
     }
+    // A later watch supersedes the request even if its pending record is about to be pruned.
+    removes.retain(|p| {
+        !marks.tombstone(&p.id).is_some_and(|t| p.at_ms <= t)
+            && !marks.watermark(&p.id).is_some_and(|t| p.at_ms < t)
+            && !plays.iter().any(|q| q.id == p.id && q.at_ms > p.at_ms)
+    });
     plays.retain(|p| {
         if marks.watermark(&p.id).is_some_and(|t| p.at_ms <= t) {
             return false;
         }
-        !removes.iter().any(|r| r.id == p.id && r.at_ms >= p.at_ms)
+        !removes.iter().any(|r| r.id == p.id && r.at_ms == p.at_ms)
     });
-    removes.retain(|p| !marks.tombstone(&p.id).is_some_and(|t| p.at_ms <= t));
     base.pending = plays;
     base.pending.extend(removes);
     base.cursor = base.cursor.take().or(local.cursor);
@@ -1111,9 +1117,8 @@ fn commit(
                 }
                 return marks.watermark(&p.id).is_none_or(|t| p.at_ms > t);
             }
-            let acked = removed_c.iter().any(|r| r.identity() == p.id && r.at_ms >= p.at_ms)
-                || marks.tombstone(&p.id).is_some_and(|t| t >= p.at_ms);
-            !acked
+            !marks.tombstone(&p.id).is_some_and(|t| t >= p.at_ms)
+                && !marks.watermark(&p.id).is_some_and(|t| t > p.at_ms)
         });
         if let Some(cursor) = &cursor_c {
             state.cursor = Some(cursor.clone());
@@ -1215,11 +1220,15 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     if !lease_valid(store, service, profile) {
         return Err("another device took over the sync".into());
     }
-    let state = {
+    let mut state = {
         let lock = mutate_lock(scope, service, profile);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
+    // Two devices can leave separate records for the same title. Resolve them before acting on either.
+    if state.pending.iter().any(|p| p.remove) {
+        state = merge_state(state, State::default());
+    }
     let (local, position_marks) = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
     // A request arriving during the pull needs its own check on the next pass.
@@ -1237,6 +1246,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     let mut cursor = pulled.cursor.clone();
     let mut rejected: Vec<Play> = Vec::new();
     let mut rejected_removals: Vec<Play> = Vec::new();
+    let mut refreshed = Vec::new();
     if !plan.push.is_empty() {
         if !alive(store, service, profile, seen) {
             return Ok(());
@@ -1260,6 +1270,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     // A slow push can straddle a rewatch. Recheck the titles against a fresh snapshot before deleting.
     if !remove.is_empty() && !plan.push.is_empty() {
         if !alive(store, service, profile, seen) { return Ok(()); }
+        if !lease_valid(store, service, profile) { return Err("another device took over the sync".into()); }
         let fresh = svc.pull(profile, None).map_err(|e| {
             note_error(store, service, profile, &e, seen);
             e
@@ -1269,7 +1280,10 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         expire(store, service, profile, seen, &keys, &checked.remove)?;
         remove = checked.remove;
         if remove.len() != keys.len() && alive(store, service, profile, seen) {
-            store.put_watched(profile, &checked.union)?;
+            // Record the newly seen watches too, or an empty delta could push them back to the service.
+            let titles: BTreeSet<String> = plan.remove.iter().map(Play::identity).collect();
+            refreshed.extend(checked.union.into_iter().filter(|p| titles.contains(&p.identity())));
+            if !refreshed.is_empty() { store.put_watched(profile, &refreshed)?; }
         }
     }
     if !remove.is_empty() {
@@ -1279,6 +1293,26 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         if !lease_valid(store, service, profile) {
             return Err("another device took over the sync".into());
         }
+        // A newer request or watch can arrive during the push or the account catch-up.
+        let latest = {
+            let write = write_lock(scope, service, profile);
+            let _guard = write.lock().unwrap_or_else(|e| e.into_inner());
+            if !alive(store, service, profile, seen) { return Ok(()); }
+            let lock = mutate_lock(scope, service, profile);
+            let _read = lock.lock().unwrap_or_else(|e| e.into_inner());
+            merge_state(read_state(store, service, profile), State::default())
+        };
+        let (local, _) = local_plays(store, profile, &latest);
+        let current = confirmations(&latest);
+        remove.retain(|p| current.contains(&p.key()));
+        if !remove.is_empty() {
+            let keys: BTreeSet<String> = remove.iter().map(Play::key).collect();
+            remove.retain(|p| !local.iter().any(|q| q.identity() == p.identity()));
+            expire(store, service, profile, seen, &keys, &remove)?;
+        }
+    }
+    if !remove.is_empty() {
+        if !alive(store, service, profile, seen) { return Ok(()); }
         match svc.remove(profile, &remove) {
             Ok(ack) => {
                 if ack.cursor.is_some() {
@@ -1303,6 +1337,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     let mut done: BTreeSet<String> = plan
         .push
         .iter()
+        .chain(&refreshed)
         .chain(pulled.plays.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .chain(local.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .map(Play::key)
@@ -1334,6 +1369,11 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
     if store.account() {
         let _ = store.catch_up();
     }
+    let write = write_lock(store.scope(), service, profile);
+    let _guard = write.lock().unwrap_or_else(|e| e.into_inner());
+    if read_connection(store, service, profile).is_none() {
+        return Ok(());
+    }
     let batch = {
         let lock = mutate_lock(store.scope(), service, profile);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1343,19 +1383,22 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
             if marks.tombstone(&id).is_some_and(|t| t >= play.at_ms) {
                 return Ok(());
             }
-            if state.pending.iter().any(|p| p.remove && p.id.as_str() == id.as_str() && p.at_ms > play.at_ms) {
+            if marks.watermark(&id).is_some_and(|t| t > play.at_ms) || state.pending.iter().any(|p| p.id == id && p.at_ms > play.at_ms) {
+                return Ok(());
+            }
+            if !confirm && state.pending.iter().any(|p| p.remove && p.confirm && p.play() == *play) {
                 return Ok(());
             }
         } else {
             let covered = marks.watermark(&id).is_some_and(|t| t >= play.at_ms) || state.sent.contains_key(&key);
-            if covered || state.pending.iter().any(|p| !p.remove && p.key() == key) {
+            if covered || state.pending.iter().any(|p| (!p.remove && p.key() == key) || (p.remove && p.id == id && p.at_ms >= play.at_ms)) {
                 return Ok(());
             }
         }
         let stale: Vec<String> = state
             .pending
             .iter()
-            .filter(|p| if remove { p.id.as_str() == id.as_str() && pending_record_key(*p) != record } else { p.remove && p.id.as_str() == id.as_str() })
+            .filter(|p| p.id == id && (p.remove && p.at_ms < play.at_ms || remove && !p.remove && p.at_ms == play.at_ms))
             .map(|p| format!("{pp}{}", pending_record_key(p)))
             .collect();
         let value = serde_json::to_value(&pending).map_err(|e| e.to_string())?;
@@ -3130,6 +3173,146 @@ mod tests {
         assert!(svc.removes.lock().unwrap().is_empty());
         assert!(svc.remote.lock().unwrap().contains(&film(4, 900)));
         assert!(memory.state(service, "main").pending.is_empty());
+        assert!(memory.state(service, "main").sent.contains_key(&film(4, 900).key()));
         assert!(memory.wp_for("main").iter().any(|(_, p)| p["t"] == json!(900)));
+    }
+
+    #[test]
+    fn a_merge_keeps_confirmation_only_for_the_same_removal_in_either_order() {
+        let old = Pending::of(&film(4, 400), true, true);
+        for at in [400, 700] {
+            let request = Pending::of(&film(4, at), true, false);
+            let a = State { pending: vec![old.clone()], ..State::default() };
+            let b = State { pending: vec![request], ..State::default() };
+            let expected = vec![Pending::of(&film(4, at), true, at == 400)];
+            assert_eq!(merge_state(a.clone(), b.clone()).pending, expected);
+            assert_eq!(merge_state(b, a).pending, expected);
+        }
+    }
+
+    #[test]
+    fn a_catch_up_cannot_lend_an_old_confirmation_to_a_newer_request() {
+        let service = Service::Trakt;
+        let net = Net::new();
+        net.connect(service, "main", "test");
+        let a = net.device("a", true);
+        let b = net.device("b", true);
+        a.catch_up();
+        b.catch_up();
+        queue(&a, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&b, service, "main", &film(4, 700), true, false).unwrap();
+        assert!(a.state(service, "main").pending[0].confirm);
+        commit(&a, service, "main", &BTreeSet::new(), &[], None, &[], None).unwrap();
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 700)];
+        sync_job(&a, service, "main", &svc).unwrap();
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(net.state(service, "main").pending, vec![Pending::of(&film(4, 700), true, false)]);
+        assert_eq!(*svc.remote.lock().unwrap(), vec![film(4, 700)]);
+    }
+
+    #[test]
+    fn a_newer_unconfirmed_record_blocks_the_old_request_before_the_worker_sends_it() {
+        let service = Service::Simkl;
+        let net = Net::new();
+        net.connect(service, "main", "test");
+        let a = net.device("a", true);
+        let b = net.device("b", true);
+        a.catch_up();
+        b.catch_up();
+        b.catch_up_ok(false);
+        queue(&a, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&b, service, "main", &film(4, 700), true, false).unwrap();
+        assert_eq!(net.state(service, "main").pending.len(), 2);
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 400)];
+        sync_job(&a, service, "main", &svc).unwrap();
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(net.state(service, "main").pending, vec![Pending::of(&film(4, 700), true, false)]);
+        assert_eq!(a.wp_for("main")[0].1["t"], json!(400));
+    }
+
+    #[test]
+    fn a_later_watch_retires_a_confirmation_before_and_after_the_watch_is_sent() {
+        let old = State { pending: vec![Pending::of(&film(4, 400), true, true)], ..State::default() };
+        let watch = Pending::of(&film(4, 900), false, false);
+        let mut newer = State { pending: vec![watch.clone()], ..State::default() };
+        assert_eq!(merge_state(old.clone(), newer.clone()).pending, vec![watch]);
+        newer.sent.insert(film(4, 900).key(), true);
+        assert!(merge_state(newer, old).pending.is_empty());
+    }
+
+    #[test]
+    fn a_newer_request_during_a_push_cancels_the_planned_removal() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 400)];
+        queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&memory, service, "main", &film(5, 500), false, false).unwrap();
+        let other = memory.clone();
+        *svc.on_push.lock().unwrap() = Some(Box::new(move || {
+            queue(&other, service, "main", &film(4, 700), true, false).unwrap();
+        }));
+        sync_job(&memory, service, "main", &svc).unwrap();
+        assert_eq!(svc.push_count(), 1);
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(memory.state(service, "main").pending, vec![Pending::of(&film(4, 700), true, false)]);
+        assert!(svc.remote.lock().unwrap().contains(&film(4, 400)));
+    }
+
+    #[test]
+    fn an_old_request_cannot_erase_a_queued_rewatch_or_cancel_a_newer_removal() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        queue(&memory, service, "main", &film(4, 900), false, false).unwrap();
+        queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&memory, service, "main", &film(5, 700), true, false).unwrap();
+        queue(&memory, service, "main", &film(5, 400), false, false).unwrap();
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 400), film(5, 700)];
+        sync_job(&memory, service, "main", &svc).unwrap();
+        assert_eq!(*svc.pushes.lock().unwrap(), vec![vec![film(4, 900)]]);
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(memory.state(service, "main").pending, vec![Pending::of(&film(5, 700), true, false)]);
+    }
+
+    #[test]
+    fn a_new_local_position_during_a_push_retires_the_old_confirmation() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 400)];
+        queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&memory, service, "main", &film(5, 500), false, false).unwrap();
+        let other = memory.clone();
+        *svc.on_push.lock().unwrap() = Some(Box::new(move || {
+            other.put_watched("main", &[film(4, 900)]).unwrap();
+        }));
+        sync_job(&memory, service, "main", &svc).unwrap();
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert!(memory.state(service, "main").pending.is_empty());
+        sync_job(&memory, service, "main", &svc).unwrap();
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(*svc.pushes.lock().unwrap(), vec![vec![film(5, 500)], vec![film(4, 900)]]);
+    }
+
+    #[test]
+    fn a_record_with_another_watch_in_its_key_cannot_authorise_a_removal() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        let request = Pending::of(&film(4, 700), true, true);
+        let key = format!("{}{}|remove", pending_prefix(service, "main"), film(4, 400).key());
+        memory.put_setting(&key, serde_json::to_value(&request).unwrap()).unwrap();
+        let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 700)];
+        sync_job(&memory, service, "main", &svc).unwrap();
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert_eq!(memory.wp_for("main")[0].1["t"], json!(700));
+        assert!(!memory.state(service, "main").pending[0].confirm);
     }
 }
