@@ -41,6 +41,7 @@ The first app (Kotlin, Compose) was removed on 2026-12-30: `git show compose-fin
 | Windows app, cross-built | the VPS (Linux, mingw) | `tools/dev/vps/vps-winapp.sh`, run there | `jasktv.exe`, `jasktv_rune.dll` |
 | Windows app, cross-built here | Linux (nix, mingw) | `QUICK=1 tools/rune-win-linux.sh` | `.local/windows/jasktv-rune.exe` + `.dll` |
 | All five apps, for everyone | GitHub (`release.yml`, on Linux) | `tools/release.sh 1.1.0-dev.1` (Dev channel) or `1.1.0` (everyone); ask first | a public release, which installed apps offer |
+| For the user's own devices, as it is made | Linux | `tools/canary.sh [windows phone tv]` | the Canary channel (Settings, About) |  |
 | Windows installer | Linux, after `rune-win-linux.sh` | `nix shell nixpkgs#nsis -c tools/win-setup.sh` | `.local/windows/zedTV-Setup.exe` |
 | Linux app | GitHub, on Ubuntu 22.04: built here it only runs here | `tools/rune-linux.sh` | `.local/linux/zedTV-linux.AppImage`, `.deb` |
 | Mac app (Apple silicon), cross-built here | Linux (nix, zig) | `tools/rune-mac-linux.sh` | `.local/mac-linux/zedTV-mac.zip` |
