@@ -944,14 +944,6 @@ static READERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 struct Reading(PathBuf);
 
-impl Reading {
-    fn enter(path: &Path) -> Reading {
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        *READERS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_insert(0) += 1;
-        Reading(key)
-    }
-}
-
 impl Drop for Reading {
     fn drop(&mut self) {
         let mut map = READERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -964,6 +956,7 @@ impl Drop for Reading {
     }
 }
 
+#[cfg(test)]
 fn being_played(path: &Path) -> bool {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     READERS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|n| *n > 0)
@@ -974,6 +967,16 @@ struct Served {
     _reading: Reading,
 }
 
+impl Served {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::fs::File::open(path)?;
+        let key = path.canonicalize()?;
+        *readers.entry(key.clone()).or_insert(0) += 1;
+        Ok(Served { file, _reading: Reading(key) })
+    }
+}
+
 impl Read for Served {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(buf)
@@ -981,15 +984,13 @@ impl Read for Served {
 }
 
 fn serve_closed(request: tiny_http::Request, path: &Path) {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut served) = Served::open(path) else {
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let reading = Reading::enter(path);
+    let len = served.file.metadata().map(|m| m.len()).unwrap_or(0);
     crate::library::serve_from(request, path, len, move |start| {
-        let mut file = file;
-        file.seek(SeekFrom::Start(start)).ok().map(|_| Served { file, _reading: reading })
+        served.file.seek(SeekFrom::Start(start)).ok().map(|_| served)
     });
 }
 
@@ -1038,7 +1039,7 @@ fn serve_growing(request: tiny_http::Request, path: &Path, job: &str, active: &P
 /// A growing file read by the response's own thread: while it waits at the end for more it checks, on the reader's
 /// own loop, whether the job has left active.json. No monitor thread outlives the response.
 struct Growing {
-    file: std::fs::File,
+    file: Served,
     job: String,
     active: PathBuf,
     checked: Instant,
@@ -1047,8 +1048,8 @@ struct Growing {
 
 impl Growing {
     fn open(path: &Path, start: u64, job: &str, active: &Path) -> std::io::Result<Growing> {
-        let mut file = std::fs::File::open(path)?;
-        file.seek(SeekFrom::Start(start))?;
+        let mut file = Served::open(path)?;
+        file.file.seek(SeekFrom::Start(start))?;
         Ok(Growing { file, job: job.to_string(), active: active.to_path_buf(), checked: Instant::now(), done: false })
     }
 }
@@ -1194,11 +1195,34 @@ pub(crate) fn serve_media(core: &Core, request: tiny_http::Request, path: &PathB
     }
 }
 
-fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64) -> Reply {
+fn confirm_file(root: &Path, file: &str, bytes: u64, readers: &BTreeMap<PathBuf, usize>) -> Result<PathBuf, Reply> {
+    let path = safe_path(root, file).ok_or_else(|| (409, json!({ "error": "couldn't confirm the recording file" })))?;
+    let meta = std::fs::metadata(&path).map_err(|_| (409, json!({ "error": "the recording file cannot be found; keeping its record" })))?;
+    if !meta.is_file() || bytes == 0 || meta.len() != bytes {
+        return Err((409, json!({ "error": "that file does not match the recording; keeping its record" })));
+    }
+    if readers.contains_key(&path) {
+        return Err((409, json!({ "error": "the recording is being played; stop playback and try again" })));
+    }
+    Ok(path)
+}
+
+fn delete_error(e: std::io::Error) -> Reply {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return (409, json!({ "error": "the recording file cannot be found; keeping its record" }));
+    }
+    (500, json!({ "error": "couldn't delete the recording file" }))
+}
+
+fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String, Value>, by: &Who, now: i64, mut unlink: impl FnMut(&Path) -> std::io::Result<()>) -> Reply {
+    // A second request may have read the same record before the first finished removing it.
+    static REMOVALS: Mutex<()> = Mutex::new(());
+    let _one = REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
     if active_for_job(core, id).is_some() {
         return (400, json!({ "error": "the recording is still running" }));
     }
-    let Some(v) = rec.get(&format!("done|{}", id)) else {
+    let key = format!("done|{id}");
+    let Some(v) = core.link.shared("rec", &key) else {
         // A planned job with a live lease is still recording, not missing. A done record means capture finished, so
         // its leftover lease is stale even when until is still ahead (stopped early, or within the padded tail).
         let leases = leases_of(rec);
@@ -1213,13 +1237,16 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     };
     let folder = folder_of(core);
     let me = me_of(core);
-    let mut deleted = 0u32;
-    let done = if let Some(mut f) = finished_of(v) {
+    let foreign = || (501, json!({ "error": "removing a recording on another device isn't available here" }));
+    let deleted;
+    let mut failed = None;
+    let readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let remaining = if let Some(mut f) = finished_of(&v) {
         let mut remove = Vec::new();
-        let mut keep = Vec::new();
-        for p in f.parts.drain(..) {
+        let mut remote = false;
+        for (i, p) in f.parts.iter().enumerate() {
             if !p.device.is_empty() && p.device != me {
-                keep.push(p);
+                remote = true;
                 continue;
             }
             if p.file.is_empty() {
@@ -1233,75 +1260,55 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
                     None => return (409, json!({ "error": "couldn't confirm where the recording is" })),
                 }
             };
-            let Some(path) = safe_path(&root, &p.file) else {
-                return (409, json!({ "error": "couldn't confirm the recording file" }));
-            };
-            let meta = match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => m,
-                Ok(_) => return (409, json!({ "error": "couldn't confirm the recording file" })),
-                Err(_) => return (409, json!({ "error": "the recording file cannot be found; keeping its record" })),
-            };
-            if p.bytes > 0 && meta.len() != p.bytes {
-                return (409, json!({ "error": "that file does not match the recording; keeping its record" }));
-            }
-            if being_played(&path) {
-                return (409, json!({ "error": "the recording is being played; stop playback and try again" }));
-            }
-            remove.push(path);
-        }
-        for path in remove {
-            match std::fs::remove_file(&path) {
-                Ok(()) => deleted += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return (409, json!({ "error": "the recording file cannot be found; keeping its record" }));
-                }
-                Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
+            match confirm_file(&root, &p.file, p.bytes, &readers) {
+                Ok(path) => remove.push((i, path)),
+                Err(reply) => return reply,
             }
         }
-        if keep.is_empty() {
-            core.link.keep("rec", &format!("done|{}", id), None);
-            Value::Null
-        } else {
-            f.parts = keep;
-            f.bytes = f.parts.iter().map(|p| p.bytes).sum();
-            let value = serde_json::to_value(&f).unwrap_or(Value::Null);
-            core.link.keep("rec", &format!("done|{}", id), Some(value.clone()));
-            done_row(&value)
+        if remove.is_empty() && remote {
+            return foreign();
         }
-    } else if let Some(d) = old_done_of(v) {
+        // Check every part before the first unlink. A retry must see only the parts still on disk.
+        let mut gone = BTreeSet::new();
+        for (i, path) in remove {
+            if let Err(e) = unlink(&path) {
+                if gone.is_empty() { return delete_error(e); }
+                failed = Some(delete_error(e));
+                break;
+            }
+            gone.insert(i);
+        }
+        deleted = gone.len();
+        let mut index = 0;
+        f.parts.retain(|p| {
+            let removed = gone.contains(&index);
+            index += 1;
+            !removed && (!p.file.is_empty() || (!p.device.is_empty() && p.device != me))
+        });
+        f.bytes = f.parts.iter().fold(0u64, |n, p| n.saturating_add(p.bytes));
+        (!f.parts.is_empty()).then(|| json!(f))
+    } else if let Some(d) = old_done_of(&v) {
         if !d.device.is_empty() && d.device != me {
-            return (501, json!({ "error": "removing a recording on another device isn't available here" }));
+            return foreign();
         }
-        let Some(path) = safe_path(&folder, &d.file) else {
-            return (409, json!({ "error": "couldn't confirm the recording file" }));
+        let path = match confirm_file(&folder, &d.file, d.bytes, &readers) {
+            Ok(path) => path,
+            Err(reply) => return reply,
         };
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => return (409, json!({ "error": "couldn't confirm the recording file" })),
-            Err(_) => return (409, json!({ "error": "the recording file cannot be found; keeping its record" })),
-        };
-        if d.bytes > 0 && meta.len() != d.bytes {
-            return (409, json!({ "error": "that file does not match the recording; keeping its record" }));
-        }
-        if being_played(&path) {
-            return (409, json!({ "error": "the recording is being played; stop playback and try again" }));
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => deleted += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (409, json!({ "error": "the recording file cannot be found; keeping its record" }));
-            }
-            Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
-        }
-        core.link.keep("rec", &format!("done|{}", id), None);
-        Value::Null
+        if let Err(e) = unlink(&path) { return delete_error(e); }
+        deleted = 1;
+        None
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));
     };
+    drop(readers);
+    let done = remaining.as_ref().map_or(Value::Null, done_row);
+    core.link.keep("rec", &key, remaining);
     if done.is_null() {
         core.link.keep("rec", &format!("lease|{}", id), None);
     }
     core.keep_downloads();
+    if let Some(reply) = failed { return reply; }
     (200, json!({
         "job": id,
         "action": "remove",
@@ -1339,7 +1346,7 @@ fn action_post(core: &Core, owned: Option<&Arc<Core>>, id: &str, action: &str, b
         if job.is_none() && !rec.contains_key(&format!("done|{}", id)) {
             return (404, json!({ "error": "no such job" }));
         }
-        return remove_action(core, id, job, &rec, &by, now);
+        return remove_action(core, id, job, &rec, &by, now, |path| std::fs::remove_file(path));
     }
     let Some(job) = jobs.get(id).cloned() else { return (404, json!({ "error": "no such job" })) };
     match action {
@@ -2661,7 +2668,7 @@ mod tests {
         std::fs::write(&file, vec![0x47u8; 188]).unwrap();
         let shared = vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 188, now - 7_200_000)])];
         let core = core_at(&dir, true, shared, None);
-        let reading = Reading::enter(&file);
+        let reading = Served::open(&file).unwrap();
         let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
         assert_eq!(code, 409, "{v}");
         assert!(file.exists() && core.link.shared("rec", "done|d1").is_some(), "an in-use recording was removed");
@@ -2832,4 +2839,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_remote_only_recording_refuses_removal_without_rewriting_the_record() {
+        let dir = temp("remote-only");
+        let mut done = done_record("d1", "Show.ts", 188, crate::link::now_ms() - 7_200_000);
+        done["parts"][0]["device"] = json!("phone");
+        done["device"] = json!("phone");
+        done["extra"] = json!(true);
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 501);
+        assert_eq!(core.link.shared("rec", "done|d1"), Some(done));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_or_missing_sizes_keep_both_the_record_and_the_same_named_file() {
+        let dir = temp("unknown-size");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        let at = crate::link::now_ms() - 7_200_000;
+        let mut missing = done_record("d1", "Show.ts", 188, at);
+        missing["parts"][0].as_object_mut().unwrap().remove("bytes");
+        let old = json!({ "job": "d2", "device": "device-1", "file": "Show.ts", "bytes": 0 });
+        let legacy = json!({ "job": "d3", "device": "device-1", "file": "Show.ts" });
+        let shared = vec![json!(["rec", "done|d1", missing]), json!(["rec", "done|d2", old]), json!(["rec", "done|d3", legacy])];
+        let core = core_at(&dir, true, shared, None);
+        for size in [188, 0] {
+            std::fs::write(&file, vec![0x47u8; size]).unwrap();
+            for id in ["d1", "d2", "d3"] {
+                let key = format!("done|{id}");
+                let before = core.link.shared("rec", &key).unwrap();
+                let (code, _) = call(&core, &[id, "remove"], &Query::new(), Some("{}"));
+                assert_eq!(code, 409, "{id} with {size} bytes on disk");
+                assert_eq!(core.link.shared("rec", &key), Some(before));
+                assert_eq!(std::fs::metadata(&file).unwrap().len(), size as u64);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_second_unlink_keeps_only_the_remaining_part_and_a_retry_removes_it() {
+        let dir = temp("partial-remove");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("first.ts");
+        let second = folder.join("second.ts");
+        std::fs::write(&first, vec![0x47u8; 188]).unwrap();
+        std::fs::write(&second, vec![0x47u8; 376]).unwrap();
+        let now = crate::link::now_ms();
+        let mut done = done_record("d1", "first.ts", 188, now - 7_200_000);
+        let mut part = done["parts"][0].clone();
+        part["index"] = json!(2);
+        part["file"] = json!("second.ts");
+        part["bytes"] = json!(376);
+        done["parts"].as_array_mut().unwrap().push(part.clone());
+        done["bytes"] = json!(564);
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        let (code, _) = remove_action(&core, "d1", None, &rec_map(&core), &actor(&core), now, |path| {
+            // A player must be unable to enter between the last check and either unlink.
+            assert!(matches!(READERS.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            if path.ends_with("second.ts") { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+            std::fs::remove_file(path)
+        });
+        assert_eq!(code, 500);
+        assert!(!first.exists() && second.exists());
+        let saved = core.link.shared("rec", "done|d1").unwrap();
+        assert_eq!(saved["parts"], json!([part]));
+        assert_eq!(saved["bytes"], 376);
+        let (code, reply) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{reply}");
+        assert_eq!(reply["removed"], 1);
+        assert!(!second.exists() && core.link.shared("rec", "done|d1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
