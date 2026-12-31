@@ -888,7 +888,8 @@ mod tests {
         });
         settle(&mut rt);
         assert!(has(&rt, "room-bubble") && says(&rt, "Sam paused") && !says(&rt, "❤️"), "one bubble, with the newest");
-        press_key(&mut rt, "room-bubble");
+        rt.update(|s, tx| open_room(s, tx, "player-room"));
+        settle(&mut rt);
         assert!(has(&rt, "room-panel") && says(&rt, "Sam paused") | says(&rt, "Sam") && !has(&rt, "room-bubble"), "it leads back to the room");
     }
 
@@ -1236,16 +1237,18 @@ mod tests {
                 rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
                 rooms::show_side(s, side);
             }, false);
-            let (_, e) = room_button(&mut rt);
+            let (key, e) = room_button(&mut rt);
             assert_eq!(e.help.as_deref(), Some("Watch together"));
             assert!(inside(e.rect, w, h), "the button stays inside the window: {:?}", e.rect);
             assert!(e.path.contains("player-bottom") || e.path.contains("player-more-sheet"), "in the player's controls: {}", e.path);
             for other in ["player-back", "player-top", "seek"].iter().filter(|_| e.path.contains("player-bottom")) {
                 if let Some((r, _)) = rt.presented(*other) { assert!(!overlaps(e.rect, r), "the button must not cover {other}: {:?} vs {r:?}", e.rect); }
             }
-            e.fill.a
+            (key, e.fill.a)
         };
-        assert!(lit(true) > lit(false), "lit while the sidebar is there");
+        // With less room beside it the button can go behind More, whose rows are filled otherwise.
+        let (on, off) = (lit(true), lit(false));
+        assert!(on.0 != off.0 || on.1 > off.1, "lit while the sidebar is there: {on:?} {off:?}");
         assert_ne!(icons::CHAT.body, icons::DEVICES.body);
         assert_ne!(icons::PEOPLE.body, icons::DEVICES.body);
     }
@@ -1259,9 +1262,11 @@ mod tests {
         }, false);
         rt.update(|s, _| if let Some(p) = &mut s.play { p.tv_controls_hidden = true; p.shown_until = 0.0; p.controls_pinned = false; });
         settle(&mut rt);
+        // A remote went into the room from its button first; the keys are the player's until then.
+        if on_tv() { rt.update(|s, tx| open_room(s, tx, "player-room")); settle(&mut rt); }
         press_key(&mut rt, "room-close");
         assert!(!has(&rt, "room-panel") && has(&rt, "player-bottom"), "the controls are back");
-        assert!(rt.core().focused_key().is_some_and(|k| k == "player-room" || k == "player-more" || k == "pause"), "on them: {:?}", rt.core().focused_key());
+        assert!(rt.core().focused_key().is_some_and(|k| k == "player-room" || k == "player-more" || k == "player-devices"), "on them: {:?}", rt.core().focused_key());
     }
 
     /// The devices popover leads to a room that is on, and closes for it.

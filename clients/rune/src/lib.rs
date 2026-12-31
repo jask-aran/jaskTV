@@ -11715,6 +11715,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    // What is written to the room is the room's, beside a film too: no letter of it is a shortcut, and Escape only leaves the box.
+    if s.play.is_some() && tx.focused() == Some("room-chat-input") {
+        if ev.key == rune::Key::Escape { tx.blur(); return true; }
+        return false;
+    }
     if ui::desktop_layout() { if let Some(done) = ui::shortcuts::press(s, ev, tx) { return done; } }
     on_key_inner(s, ev, tx)
 }
