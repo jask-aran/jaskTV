@@ -2575,7 +2575,9 @@ fn recover_files(core: &crate::Core, me: &str, e: &ActiveEntry, now: i64) -> Vec
     let mut parts = Vec::new();
     let Some(files) = e.files.as_deref() else { return parts };
     for file in files {
-        let Some(path) = crate::recordings_routes::safe_path(&folder, file).filter(|p| p.is_file()) else { continue };
+        let Some(id) = crate::recordings_routes::owned_id(core, &root, file) else { continue };
+        let Some(path) = crate::recordings_routes::owned_file_path(&folder, file, &id) else { continue };
+        let Ok(Some(len)) = capture::mend_if_owned(&path, &id) else { continue };
         let ended = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
@@ -2583,8 +2585,6 @@ fn recover_files(core: &crate::Core, me: &str, e: &ActiveEntry, now: i64) -> Vec
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(now)
             .clamp(e.started.min(now), now);
-        let _ = capture::mend(&path);
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         parts.push(Part {
             job: e.job.clone(), index: 0, device: me.to_string(), epoch: e.lease.epoch, root: root.clone(),
             file: file.clone(), bytes: len, started: e.started.min(now), ended, state: PartState::Part, why: Some("restart".into()),
@@ -2816,7 +2816,9 @@ impl Machine {
         // The exact file list is persisted before the worker may create its first file, and extended by its callback.
         self.write_active(Some(ActiveEntry { job: job_id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms(), files: Some(Vec::new()) }));
         let active_path = self.active_path.clone();
+        let owned_map = crate::recordings_routes::owned_path(&self.core);
         let cb_folder = folder.clone();
+        let cb_root = root.clone();
         let cb_job = job_id.clone();
         let cb_files = files.clone();
         let capture = capture::start_tracked(&url, &headers, &folder, &name, move || until.load(Ordering::Acquire), move |p| {
@@ -2829,6 +2831,9 @@ impl Machine {
             let mut list = cb_files.lock().unwrap_or_else(|e| e.into_inner());
             if list.iter().any(|f| f == &rel) {
                 return;
+            }
+            if let Some(id) = crate::recordings_routes::file_id_at(path) {
+                crate::recordings_routes::remember_owned_at(&owned_map, &cb_root, &rel, &id);
             }
             list.push(rel.clone());
             drop(list);
@@ -4235,6 +4240,9 @@ mod tests {
             folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: Some(vec!["Show.ts".into()]),
         };
         let legacy = ActiveEntry { job: "j2".into(), lease: Lease { job: "j2".into(), ..e.lease.clone() }, files: None, ..e.clone() };
+        let root = crate::recordings_routes::remember_root(&core, &folder);
+        let id = crate::recordings_routes::file_id_at(&good).unwrap();
+        crate::recordings_routes::remember_owned(&core, &root, "Show.ts", &id);
         let marker = crate::recordings_routes::active_path(&core);
         write_active_entries(&marker, &[e, legacy]);
         assert!(marker.exists());
@@ -4247,6 +4255,36 @@ mod tests {
         assert_eq!(std::fs::metadata(&good).unwrap().len(), 376);
         assert!(core.link.shared("rec", "done|j2").is_none(), "a marker without an exact file list adopted a file");
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 5, "an unrelated file sharing the name prefix was repaired");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_leaves_a_replacement_file_with_the_old_name_and_size_untouched() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-replace-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core_with(&dir, json!({ "shared": [] }));
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Show.ts");
+        std::fs::write(&path, vec![0x47u8; 376]).unwrap();
+        let root = crate::recordings_routes::remember_root(&core, &folder);
+        let id = crate::recordings_routes::file_id_at(&path).unwrap();
+        crate::recordings_routes::remember_owned(&core, &root, "Show.ts", &id);
+        std::fs::remove_file(&path).unwrap();
+        let replacement = vec![0x01u8; 376];
+        std::fs::write(&path, &replacement).unwrap();
+        let me = me_of(&core);
+        let e = ActiveEntry {
+            job: "j1".into(), lease: Lease { job: "j1".into(), holder: me, epoch: 1, until: None },
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: Some(vec!["Show.ts".into()]),
+        };
+        let marker = crate::recordings_routes::active_path(&core);
+        write_active_entries(&marker, &[e]);
+        run_loop(core.clone());
+        assert_eq!(std::fs::read(&path).unwrap(), replacement, "recovery cut or adopted a replacement file");
+        assert!(core.link.shared("rec", "done|j1").is_none(), "a replacement file became a recording");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

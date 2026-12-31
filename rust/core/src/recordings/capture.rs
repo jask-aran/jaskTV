@@ -1635,20 +1635,51 @@ fn poll_delay(target: Option<f64>) -> Duration {
 pub fn mend(path: &Path) -> io::Result<u64> {
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("ts") => mend_ts(path),
-        Some("mp4") => mend_mp4(path),
+        Some("ts") => {
+            let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+            mend_ts(&mut file)
+        }
+        Some("mp4") => {
+            let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+            mend_mp4(&mut file)
+        }
         _ => Ok(std::fs::metadata(path)?.len()),
     }
 }
 
-fn mend_ts(path: &Path) -> io::Result<u64> {
+/// Repairs a file only when the path is still the regular file with identity `expected`, through that open handle.
+/// A missing file, link or replacement is left untouched and returns None.
+pub(crate) fn mend_if_owned(path: &Path, expected: &str) -> io::Result<Option<u64>> {
+    let before = std::fs::symlink_metadata(path)?;
+    if !before.file_type().is_file() || crate::recordings_routes::file_id_of(&before) != expected {
+        return Ok(None);
+    }
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let handle = file.metadata()?;
+    if !handle.is_file() || crate::recordings_routes::file_id_of(&handle) != expected {
+        return Ok(None);
+    }
+    let after = std::fs::symlink_metadata(path)?;
+    if !after.file_type().is_file() || crate::recordings_routes::file_id_of(&after) != expected {
+        return Ok(None);
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    let len = match ext.as_deref() {
+        Some("ts") => mend_ts(&mut file)?,
+        Some("mp4") => mend_mp4(&mut file)?,
+        _ => handle.len(),
+    };
+    Ok(Some(len))
+}
+
+fn mend_ts(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
     let mut valid = 0u64;
     let mut buf = vec![0u8; 188 * 256];
     let mut filled = 0usize;
     {
-        let mut reader = BufReader::with_capacity(188 * 256, &mut file);
+        let mut reader = BufReader::with_capacity(188 * 256, &mut *file);
         loop {
             let n = reader.read(&mut buf[filled..])?;
             if n == 0 {
@@ -1708,15 +1739,14 @@ fn box_header(file: &mut File, pos: u64, len: u64) -> io::Result<Option<(u64, [u
     Ok(Some((end, kind)))
 }
 
-fn mend_mp4(path: &Path) -> io::Result<u64> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+fn mend_mp4(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     let mut pos = 0u64;
     let mut moof = false;
     let mut last_pair: Option<u64> = None;
     let mut init_end: Option<u64> = None;
     let mut seen_pair = false;
-    while let Some((end, kind)) = box_header(&mut file, pos, len)? {
+    while let Some((end, kind)) = box_header(file, pos, len)? {
         if &kind == b"moof" {
             moof = true;
         } else if &kind == b"mdat" {

@@ -181,9 +181,16 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
         acts = acts.child(button("rec-stop", "Stop", move |s, _| s.record_ask(&j, stop_action, &t, warn.clone(), "Stop recording", None)));
     } else if let Some(d) = done {
         let last = s.rec.last.get(job);
-        let (j, t, dev) = (job.to_string(), d.title.clone(), d.device.clone());
-        let warn = format!("Remove {} from {}? The recorded file is deleted and cannot be brought back.", t, s.rec.device_name(&dev));
-        acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));
+        let local_id = local.map(str::to_string);
+        let local_parts = d.parts.iter().filter(|p| local_id.as_deref().is_some_and(|l| p.device == l || p.device.is_empty())).count();
+        if local_parts > 0 {
+            let (j, t) = (job.to_string(), d.title.clone());
+            let device = local_id.as_deref().map(|l| s.rec.device_name(l)).unwrap_or_default();
+            let parts = if local_parts == 1 { "1 part".to_string() } else { format!("{local_parts} parts") };
+            let gone = if local_parts == 1 { "The recorded file is deleted" } else { "The recorded parts are deleted" };
+            let warn = format!("Remove {} from {} ({})? {} and cannot be brought back.", t, device, parts, gone);
+            acts = acts.child(button("rec-remove", "Remove", move |s, _| s.record_ask(&j, "remove", &t, warn.clone(), "Remove recording", None)));
+        }
         if let Some(line) = last { acts = acts.child(label(line.clone(), 12.0, 500.0, c(0xFF9A8A)).wrap().grow(1.0).shrink()); }
     }
     acts
@@ -622,6 +629,28 @@ mod tests {
         assert!(text(&rt, "Removed by Alice on Living room TV"), "the confirmed removal is shown: {:?}", rt.state.rec.last);
     }
 
+    #[test]
+    fn the_remove_warning_counts_only_local_parts_and_names_their_device() {
+        let mut rt = runtime("", |s| {
+            rec::sample(s, "");
+            let d = s.rec.done.iter_mut().find(|d| d.job == "done-1").unwrap();
+            d.device = "phone".into();
+            d.parts = vec![
+                crate::recordings::PartRow { device: "desk".into(), ..Default::default() },
+                crate::recordings::PartRow { device: "desk".into(), ..Default::default() },
+                crate::recordings::PartRow { device: "phone".into(), ..Default::default() },
+            ];
+            s.rec.tab = Tab::Done;
+        });
+        press(&mut rt, "rec-done-0");
+        frames(&mut rt, 6);
+        press(&mut rt, "rec-remove");
+        frames(&mut rt, 6);
+        let ask = rt.state.rec.ask.clone().expect("warning before remove");
+        assert!(ask.warning.contains("Jask’s PC") && ask.warning.contains("2 parts"), "{}", ask.warning);
+        assert!(!ask.warning.contains("Alice’s phone"), "the finished job's device was named: {}", ask.warning);
+    }
+
     fn focused(rt: &mut rune::Runtime<State>) -> Option<String> {
         let mut out = None;
         rt.update(|_, tx| out = tx.focused().map(str::to_string));
@@ -994,7 +1023,7 @@ mod tests {
         frames(&mut rt, 6);
         press(&mut rt, "rec-done-1");
         frames(&mut rt, 6);
-        assert!(rt.presented("rec-remove").is_some(), "the remote recording still opens its other actions");
+        assert!(rt.presented("rec-remove").is_none(), "a recording held only by another device has nothing local to remove");
         assert!(rt.presented("rec-play").is_none(), "no Play for a recording held by another device");
 
         let mut rt = runtime("", |s| { rec::sample(s, ""); s.rec.tab = Tab::Now; });
