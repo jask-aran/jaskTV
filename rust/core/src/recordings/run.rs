@@ -138,6 +138,9 @@ pub struct Run {
     pub seen: i64,
     pub asked_soon: Vec<String>,
     pub asked_now: Vec<String>,
+    /// Per viewer, when their clash question has had its response time and a stop may be issued.
+    #[serde(default)]
+    pub ask_deadline: BTreeMap<String, i64>,
     pub choice: Option<Answer>,
     pub choice_by: Option<Who>,
     pub choice_at: i64,
@@ -898,7 +901,7 @@ impl Coordinator {
 
     /// Tells each still-blocking device to let go of the key it really plays. A device counts as released only when
     /// its stop has been positively confirmed, and the login occupancy is re-read before opening a stream.
-    fn release_blockers(&mut self, now: i64, job: &Job, by: &Who, acts: &mut Vec<Act>) {
+    fn release_blockers(&mut self, now: i64, job: &Job, by: &Who, answered: Option<&str>, acts: &mut Vec<Act>) {
         let already = self.runs.get(&job.id).map(|r| r.released.clone()).unwrap_or_default();
         let blockers = self.blockers_with(job, &already);
         let Some(run) = self.runs.get_mut(&job.id) else { return };
@@ -906,6 +909,12 @@ impl Coordinator {
             let d = &v.who.device;
             if d.is_empty() || run.released.contains(d) || run.releasing.contains(d) {
                 continue;
+            }
+            if answered != Some(d.as_str()) {
+                let due = *run.ask_deadline.entry(d.clone()).or_insert_with(|| now.saturating_add(NOW));
+                if now < due {
+                    continue;
+                }
             }
             if run.retry_release.get(d).is_some_and(|at| now < *at) {
                 continue;
@@ -1004,7 +1013,7 @@ impl Coordinator {
             Answer::Record => {
                 Self::save_act(now, &self.me, job_id, "record", &fixed, acts);
                 self.drop_ask_record(job_id, &fixed.device, acts);
-                self.release_blockers(now, &job, &fixed, acts);
+                self.release_blockers(now, &job, &fixed, Some(fixed.device.as_str()), acts);
             }
         }
     }
@@ -1152,7 +1161,7 @@ impl Coordinator {
                     acts.push(Act::Heartbeat { lease, at: now, parts, bytes: 0 });
                 }
                 let by = by.clone();
-                self.release_blockers(now, &job, &by, acts);
+                self.release_blockers(now, &job, &by, None, acts);
             }
         }
     }
@@ -1736,6 +1745,9 @@ impl Coordinator {
                     Some(Clash::Soon) => {
                         let fresh: Vec<String> = targets.iter().filter(|t| !run.asked_soon.contains(t)).cloned().collect();
                         if !fresh.is_empty() {
+                            for d in &fresh {
+                                run.ask_deadline.insert(d.clone(), now.saturating_add(NOW));
+                            }
                             run.asked_soon.extend(fresh.iter().cloned());
                             acts.push(Act::Ask { job: id.clone(), to: fresh, round: Clash::Soon, title: job.title.clone(), at: now });
                         }
@@ -1743,6 +1755,9 @@ impl Coordinator {
                     Some(Clash::Now) => {
                         let fresh: Vec<String> = targets.iter().filter(|t| !run.asked_now.contains(t)).cloned().collect();
                         if !fresh.is_empty() {
+                            for d in &fresh {
+                                run.ask_deadline.insert(d.clone(), now.saturating_add(NOW));
+                            }
                             run.asked_now.extend(fresh.iter().cloned());
                             acts.push(Act::Ask { job: id.clone(), to: fresh, round: Clash::Now, title: job.title.clone(), at: now });
                         }
@@ -1815,6 +1830,10 @@ impl Coordinator {
                         for v in blockers {
                             let d = v.who.device.clone();
                             if d.is_empty() || run.released.contains(&d) || run.releasing.contains(&d) || run.retry_release.get(&d).is_some_and(|at| now < *at) {
+                                continue;
+                            }
+                            let due = *run.ask_deadline.entry(d.clone()).or_insert_with(|| now.saturating_add(NOW));
+                            if now < due {
                                 continue;
                             }
                             let key = if !v.key.is_empty() {
@@ -3242,6 +3261,19 @@ mod tests {
         let mut c2 = ready("main", vec![j.clone()], T0 - HOUR);
         let quiet = c2.step(soon, &[used("src", 2, v)]);
         assert!(quiet.iter().all(|a| !matches!(a, Act::Ask { .. })));
+    }
+
+    #[test]
+    fn a_viewer_discovered_at_the_start_is_asked_and_not_stopped_until_their_answer_time() {
+        let j = job("j1", T0, "src", "one");
+        let from = j.from;
+        let mut c = ready("main", vec![j], T0 - HOUR);
+        let ask = c.step(from, &[used("src", 1, vec![watcher("tv", "src", "other")])]);
+        assert!(ask.iter().any(|a| matches!(a, Act::Ask { round: Clash::Now, to, .. } if to == &vec!["tv".to_string()])));
+        assert!(ask.iter().all(|a| !matches!(a, Act::Release { .. })), "a newly seen viewer was stopped in the same pass");
+        assert!(c.step(from + 30_000, &[]).iter().all(|a| !matches!(a, Act::Release { .. })), "stopped before the answer time");
+        let late = c.step(from + NOW, &[]);
+        assert!(late.iter().any(|a| matches!(a, Act::Release { device, .. } if device == "tv")));
     }
 
     #[test]
