@@ -411,6 +411,36 @@ fn the_website_leaves_out_subtitle_settings_it_cannot_apply() {
     assert!(!shown(&rt, "subtitle-sample") && !shown(&rt, "seg-subtitle-size") && !shown(&rt, "toggle-found-subtitles"), "website Playback has no subtitle controls");
 }
 
+/// The website has no player engine, so its shortcut table and sheet leave out the actions that need one.
+#[test]
+fn the_website_leaves_out_engine_shortcuts() {
+    let _lock = crate::i18n::lock_locale();
+    use super::shortcuts::Do;
+    let engine_only = [Do::Subtitles, Do::Tracks, Do::Timing, Do::Letters, Do::Speed(1), Do::Speed(-1), Do::Info];
+    let names = ["Subtitles on or off", "Audio & subtitles", "Subtitles earlier or later", "Subtitles smaller or larger", "Faster", "Slower", "Stream info"];
+    let sheet = |rt: &Runtime<State>| rt.elements().iter().filter(|e| e.path.contains("shortcuts-shade")).filter_map(|e| e.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(!shortcuts::engine_shortcuts_shown(false, false, false), "a native build without an engine has no engine shortcuts");
+    assert!(shortcuts::engine_shortcuts_shown(true, false, false) && shortcuts::engine_shortcuts_shown(false, true, false), "a player engine or the tests' stand-in has them");
+    assert!(!shortcuts::engine_shortcuts_shown(true, false, true) && !shortcuts::engine_shortcuts_shown(false, true, true), "the website hides them");
+    for what in engine_only { assert!(!shortcuts::key_of(what).is_empty(), "{what:?} has its key natively"); }
+    let mut rt = runtime(|_| {});
+    rt.update(|s, _| s.keys.list = true);
+    frames(&mut rt, 20);
+    let native = sheet(&rt);
+    if desktop_layout() {
+        for name in names { assert!(native.contains(shortcuts::word(name)), "native sheet omits {name}"); }
+    }
+    settings::as_website(|| {
+        for what in engine_only { assert!(shortcuts::key_of(what).is_empty(), "{what:?} has no key on the website"); }
+        frames(&mut rt, 20);
+        let site = sheet(&rt);
+        if desktop_layout() {
+            assert!(!site.is_empty(), "the website's sheet is shown");
+            for name in names { assert!(!site.contains(shortcuts::word(name)), "the website's sheet keeps {name}"); }
+        }
+    });
+}
+
 /// About says how this kind of device is used, each its own way.
 #[test]
 fn about_says_how_it_is_used() {

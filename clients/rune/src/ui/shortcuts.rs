@@ -145,10 +145,23 @@ pub(crate) static GROUPS: [(&str, &[Shortcut]); 3] = [
     ]),
 ];
 
-/// The table with its keys read, once. An app that works with no other devices has no list of them, and only Windows has the
-/// small player.
+/// Shortcuts that act on a player engine's picture.
+fn engine_only(what: Do) -> bool { matches!(what, Do::Subtitles | Do::Tracks | Do::Timing | Do::Letters | Do::Speed(_) | Do::Info) }
+
+/// Whether the engine-only shortcuts belong on this build: one with a player engine, or the tests' stand-in, and not the
+/// website.
+pub(crate) fn engine_shortcuts_shown(engine: bool, test: bool, website: bool) -> bool { (engine || test) && !website }
+
+/// Whether a shortcut can do anything here: a native build without an engine and the website leave out the engine-only
+/// ones.
+fn usable(k: &Shortcut) -> bool { !engine_only(k.does) || engine_shortcuts_shown(cfg!(engine), cfg!(test), settings::website()) }
+
+/// The table with its keys read, once. An app that works with no other devices has no list of them, only Windows has the
+/// small player, and a native build without a player engine has no engine-only shortcuts.
 static TABLE: LazyLock<Vec<(&'static Shortcut, Keybind)>> = LazyLock::new(|| {
-    GROUPS.iter().flat_map(|(_, all)| all.iter()).filter(|k| (cfg!(linked) || k.does != Do::Devices) && (cfg!(any(windows, test)) || k.does != Do::Small)).map(|k| (k, Keybind::new(k.keys))).collect()
+    GROUPS.iter().flat_map(|(_, all)| all.iter())
+        .filter(|k| (cfg!(linked) || k.does != Do::Devices) && (cfg!(any(windows, test)) || k.does != Do::Small) && (!engine_only(k.does) || cfg!(any(engine, test))))
+        .map(|k| (k, Keybind::new(k.keys))).collect()
 });
 
 /// How keys are written here: a Mac's window has its signs, whatever it runs on.
@@ -156,7 +169,7 @@ fn written() -> rune::KeyPlatform { if mac() { rune::KeyPlatform::Mac } else { r
 
 /// The key on a button for `what`: the first of them.
 pub(crate) fn key_of(what: Do) -> String {
-    TABLE.iter().find(|(k, _)| k.does == what).and_then(|(_, keys)| keys.chords().first().map(label_of)).unwrap_or_default()
+    TABLE.iter().filter(|(k, _)| usable(k)).find(|(k, _)| k.does == what).and_then(|(_, keys)| keys.chords().first().map(label_of)).unwrap_or_default()
 }
 
 fn label_of(chord: &Chord) -> String { chord.label_on(written()) }
@@ -164,7 +177,7 @@ fn label_of(chord: &Chord) -> String { chord.label_on(written()) }
 /// Every way to press it, as the list shows them.
 fn keys_shown(k: &Shortcut) -> Vec<String> {
     if !k.shown.is_empty() { return vec![k.shown.to_string()]; }
-    TABLE.iter().filter(|(x, _)| std::ptr::eq(*x, k)).flat_map(|(_, keys)| keys.chords()).map(label_of).collect()
+    TABLE.iter().filter(|(x, _)| std::ptr::eq(*x, k) && usable(x)).flat_map(|(_, keys)| keys.chords()).map(label_of).collect()
 }
 
 /// A button's words with its key after them. A phone and a TV have the words alone.
@@ -276,7 +289,7 @@ pub(crate) fn press(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     (s.keys.play, s.keys.results) = (None, false);
     let place = if desktop { place(s, tx) } else { Place::Page };
     let more = place == Place::Panel && more_sheet_open(s);
-    let found = TABLE.iter().find_map(|(k, keys)| {
+    let found = TABLE.iter().filter(|(k, _)| usable(k)).find_map(|(k, keys)| {
         let holds = |chord: &Chord| match place {
             _ if !desktop => k.everywhere,
             Place::Panel => (showing(s, k.does) || more && more_sheet_key(s, k.does)) && !(types(chord) && tx.text_focused()),

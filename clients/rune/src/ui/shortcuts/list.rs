@@ -25,7 +25,7 @@ pub(crate) fn sheet(s: &State, w: f32) -> El {
 /// A group's lines: a name with every way to do it, once.
 fn lines(all: &'static [Shortcut]) -> Vec<El> {
     let mut named: Vec<(&'static str, Do, Vec<String>)> = vec![];
-    for k in all.iter().filter(|k| TABLE.iter().any(|(x, _)| std::ptr::eq(*x, *k))) {
+    for k in all.iter().filter(|k| usable(k) && TABLE.iter().any(|(x, _)| std::ptr::eq(*x, *k))) {
         match named.last_mut().filter(|x| x.1 == k.does) {
             Some(x) => x.2.extend(keys_shown(k)),
             None => named.push((k.name, k.does, keys_shown(k))),
