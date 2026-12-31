@@ -228,6 +228,10 @@ pub trait Backend {
     /// the audio clock running (Windows, Mac/Linux, Android) override it; the rest turn their volume down to zero.
     fn set_audible(&self, on: bool, volume: f32) { self.set_volume(if on { volume } else { 0.0 }); }
 
+    /// Changes the playback memory this backend may hold, in MB for (non-mobile, mobile data), without reopening
+    /// its stream. Multiview rebalances every pane whenever the pane count changes.
+    fn set_memory(&self, _memory: (u32, u32)) {}
+
     fn tracks(&self) -> Arc<[Track]>;
     /// The `index` of the playing audio track, -1 for none.
     fn audio_track(&self) -> i32;

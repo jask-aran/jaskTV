@@ -300,14 +300,33 @@ impl Multiview {
     }
 }
 
+/// A low-memory TV's whole Multiview playback-cache allowance, in MB: four panes share it whatever the single-film
+/// setting says, leaving the rest of a Fire TV's memory for decoders and rendering.
+pub const TV_MULTIVIEW_MB: u32 = 128;
+/// The same over mobile data, where stopping early has not paid for minutes never watched.
+pub const TV_MULTIVIEW_MOBILE_MB: u32 = 96;
+
+/// The total playback memory a Multiview session may share, in MB for (non-mobile, mobile data): the device's
+/// configured setting, capped on a low-memory TV. Every pane takes an equal share of this.
+pub fn multiview_total(prefs: &prefs::Prefs, tv: bool) -> (u32, u32) {
+    let base = prefs.memory_split.unwrap_or_else(|| (prefs.film_memory(false), prefs.film_memory(true)));
+    if tv { (base.0.min(TV_MULTIVIEW_MB), base.1.min(TV_MULTIVIEW_MOBILE_MB)) } else { base }
+}
+
+/// One of `panes` equal shares of the session's total playback memory, in MB for (non-mobile, mobile data).
+pub fn pane_memory(prefs: &prefs::Prefs, panes: usize, tv: bool) -> (u32, u32) {
+    let (wifi, mobile) = multiview_total(prefs, tv);
+    let n = panes.max(1) as u32;
+    (wifi / n, mobile / n)
+}
+
 /// Prefs for one of `panes` streams: film memory is shared between them and each network's budget is divided
 /// separately. The exact per-pane share goes in `memory_split`, so shares below the Settings minimum work too.
-pub fn pane_prefs(prefs: &prefs::Prefs, panes: usize, _mobile: bool) -> prefs::Prefs {
+/// `tv` applies the separate low-memory TV total; all panes must be rebalanced whenever the pane count changes.
+pub fn pane_prefs(prefs: &prefs::Prefs, panes: usize, tv: bool) -> prefs::Prefs {
     let mut p = prefs.clone();
-    if panes <= 1 { return p; }
-    let base = prefs.memory_split.unwrap_or_else(|| (prefs.film_memory(false), prefs.film_memory(true)));
-    let n = panes.max(1) as u32;
-    p.memory_split = Some(((base.0 / n).max(1), (base.1 / n).max(1)));
+    if panes <= 1 && !tv { return p; }
+    p.memory_split = Some(pane_memory(prefs, panes, tv));
     p
 }
 
@@ -887,6 +906,21 @@ mod tests {
         m.full(1);
         assert!(m.back());
         assert_eq!((m.full, m.layout, m.chosen), (None, Arrangement::Grid, 1));
+    }
+
+    #[test]
+    fn a_low_memory_tv_gets_its_own_multiview_total_never_above_the_setting() {
+        let p = prefs::Prefs { memory_split: Some((768, 256)), ..Default::default() };
+        assert_eq!(multiview_total(&p, false), (768, 256));
+        assert_eq!(multiview_total(&p, true), (TV_MULTIVIEW_MB, TV_MULTIVIEW_MOBILE_MB));
+        assert_eq!(pane_memory(&p, 4, true), (TV_MULTIVIEW_MB / 4, TV_MULTIVIEW_MOBILE_MB / 4));
+        let one = pane_prefs(&p, 1, true);
+        assert_eq!((one.film_memory(false), one.film_memory(true)), (TV_MULTIVIEW_MB, TV_MULTIVIEW_MOBILE_MB),
+            "even one Multiview pane stays inside the TV total");
+        let small = prefs::Prefs { memory_split: Some((64, 48)), ..Default::default() };
+        assert_eq!(multiview_total(&small, true), (64, 48), "a lower configured setting is never exceeded");
+        let four = pane_prefs(&p, 4, true);
+        assert!(4 * four.film_memory(false) <= TV_MULTIVIEW_MB, "four panes fit in the TV total");
     }
 
     #[test]

@@ -439,7 +439,8 @@ pub struct Exo {
     waiting_since: Mutex<Option<Instant>>,
     /// The film in memory, and where it is from, once the open thread knows.
     film: Arc<Mutex<(Option<Arc<crate::film::Film>>, Place)>>,
-    memory: (u32, u32),
+    /// Playback memory in MB for (non-mobile, mobile data), shared with the open thread and rebalanced in place.
+    memory: Arc<Mutex<(u32, u32)>>,
     /// The live stream in memory.
     live: Arc<Mutex<Option<Arc<crate::live_store::LiveStore>>>>,
     /// What the host was last told of subtitles.
@@ -484,9 +485,9 @@ impl Exo {
             live: Arc::default(),
             how: Mutex::new(None),
             begin_with: AtomicI32::new(i32::from(prefs.subtitles)),
-            memory: (prefs.film_memory(false), prefs.film_memory(true)),
+            memory: Arc::new(Mutex::new((prefs.film_memory(false), prefs.film_memory(true)))),
         };
-        let (film, memory, live) = (me.film.clone(), me.memory, me.live.clone());
+        let (film, memory, live) = (me.film.clone(), me.memory.clone(), me.live.clone());
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, audible, matching, begin_at) = (me.volume.clone(), me.audible.clone(), me.matching.clone(), me.begin_at.clone());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
@@ -510,19 +511,27 @@ impl Exo {
             // user who already backed out never gets resurrected audio/overlay. (The Kotlin
             // tombstone covers the remaining race where close posts first anyway.)
             if closed.load(Ordering::Acquire) { return; }
-            let opening = backend::film(&url, &resolved, place, memory.0, Duration::ZERO).map(Arc::new);
-            if let Some(opening) = &opening { crate::android::play_film(&resolved, opening, memory); }
+            let used = *memory.lock().unwrap();
+            let opening = backend::film(&url, &resolved, place, used.0, Duration::ZERO).map(Arc::new);
+            if let Some(opening) = &opening { crate::android::play_film(&resolved, opening, used); }
             *film.lock().unwrap() = (opening, place);
+            let latest = *memory.lock().unwrap();
+            if latest != used {
+                if let Some(opening) = film.lock().unwrap().0.clone() { crate::android::set_film_memory(&opening, latest); }
+            }
             if closed.load(Ordering::Acquire) { film.lock().unwrap().0 = None; crate::android::drop_films(); return; }
             // A live stream in pieces is kept as it comes, to go back in. Its list is asked for once either way; one that
             // can't be kept is ExoPlayer's to read, and to say what's wrong with.
             let mut address = resolved.clone();
             let mut pieces = None;
             if is_live && resolved.split('?').next().is_some_and(|p| p.ends_with(".m3u8")) {
-                let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, backend::film_share(memory.0)));
+                let used = *memory.lock().unwrap();
+                let store = Arc::new(crate::live_store::LiveStore::open(&resolved, USER_AGENT, backend::film_share(used.0)));
                 *live.lock().unwrap() = Some(store.clone());
                 let ready = store.ready(Duration::from_secs(8));
-                if ready { address = crate::android::play_live(&store, memory); } else { *live.lock().unwrap() = None; }
+                if ready { address = crate::android::play_live(&store, used); } else { *live.lock().unwrap() = None; }
+                let latest = *memory.lock().unwrap();
+                if ready && latest != used { crate::android::set_live_memory(&store, latest); }
                 if closed.load(Ordering::Acquire) { *live.lock().unwrap() = None; crate::android::drop_films(); return; }
                 // Still being asked: ExoPlayer would ask over a second connection, which the provider may not allow.
                 if !ready && store.unanswered() { return give_up("5XX: open timed out".into()); }
@@ -781,6 +790,14 @@ impl Backend for Exo {
     fn surface(&self) -> &NativeSurface { &self.surface }
 
     fn overlay(&self) -> bool { true }
+
+    fn set_memory(&self, memory: (u32, u32)) {
+        *self.memory.lock().unwrap() = memory;
+        let film = self.film.lock().unwrap().0.clone();
+        if let Some(film) = film { crate::android::set_film_memory(&film, memory); }
+        let live = self.live.lock().unwrap().clone();
+        if let Some(store) = live { crate::android::set_live_memory(&store, memory); }
+    }
 
     fn failed(&self) -> Option<String> {
         if let Some(e) = self.early.lock().unwrap().clone() { return Some(e); }

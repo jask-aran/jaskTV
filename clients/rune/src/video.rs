@@ -263,7 +263,8 @@ struct Shared {
     _cache: Option<Box<crate::disk_cache::DiskCache>>,
     film: Option<Box<crate::film::Film>>,
     place: Place,
-    memory: i64,
+    /// Playback memory in MB, shared with the UI owner so a Multiview rebalance reaches this player.
+    memory_mb: Arc<AtomicU32>,
     // Release the stream lease only after the cache closes and releases its entry lock.
     _stream: StreamLease,
 }
@@ -282,6 +283,21 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// Applies a new memory budget in MB to the open film and packet queues without reopening the stream.
+    fn set_memory(&self, memory_mb: u32) {
+        self.memory_mb.store(memory_mb, Ordering::Relaxed);
+        if let Some(f) = &self.film { f.set_limit(backend::film_share(memory_mb)); }
+        let (ahead, back, seconds) = if self.film.is_some() {
+            let q = backend::queues(memory_mb) as i64;
+            (q * 2 / 3, q / 3, 12.0)
+        } else {
+            let mib = i64::from(memory_mb) << 20;
+            (mib / 7 * 3, mib / 7 * 4, 60.0)
+        };
+        // SAFETY: Shared owns j until Drop, and jp_set_memory takes j's lock before changing the queue limits.
+        unsafe { jp_set_memory(self.j, ahead, back, seconds) };
+    }
+
     fn position(&self, c: &Clock) -> f64 {
         if let (Some(a), Some(base)) = (&self.audio, c.audio_base) {
             return base + a.heard_frames().saturating_sub(c.base_heard) as f64 * c.speed / 48_000.0;
@@ -337,6 +353,8 @@ pub struct Video {
     start: f64,
     quit: Arc<AtomicBool>,
     gain: Arc<AtomicU32>,
+    /// The requested playback memory in MB, kept before Shared exists too so a rebalance during open lands.
+    memory_mb: Arc<AtomicU32>,
     opened_at: Instant,
     /// How much later the subtitles are, and the picture subtitle last made ready.
     how: Mutex<How>,
@@ -377,12 +395,13 @@ impl Video {
         let quit = Arc::new(AtomicBool::new(false));
         // As loud as it was left, from the first sound.
         let gain = Arc::new(AtomicU32::new(prefs.volume.to_bits()));
-        let v = Video { gain: gain.clone(), quit: quit.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now(), how: Default::default(), last_picture: Default::default() };
+        let memory_mb = Arc::new(AtomicU32::new(prefs.film_memory(false)));
+        let v = Video { gain: gain.clone(), quit: quit.clone(), memory_mb: memory_mb.clone(), shared: Arc::new(Mutex::new(None)), surface: surface.clone(), opening_error: Arc::new(Mutex::new(None)), start, opened_at: Instant::now(), how: Default::default(), last_picture: Default::default() };
         let (slot, failed) = (Arc::downgrade(&v.shared), v.opening_error.clone());
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             if quit.load(Ordering::Relaxed) { return; }
-            let opened = start_playing(lane, &url, start, surface, waker.clone(), quit, gain, prefs);
+            let opened = start_playing(lane, &url, start, surface, waker.clone(), quit, gain, prefs, memory_mb.clone());
             match opened {
                 Ok(shared) => match slot.upgrade() {
                     Some(slot) => {
@@ -391,7 +410,8 @@ impl Video {
                             shared.clock.lock().unwrap().speed = r;
                             unsafe { jp_set_speed(shared.j, r) };
                         }
-                        *slot.lock().unwrap() = Some(shared);
+                        *slot.lock().unwrap() = Some(shared.clone());
+                        shared.set_memory(memory_mb.load(Ordering::Relaxed));
                     }
                     None => shared.quit.store(true, Ordering::Relaxed),
                 },
@@ -485,7 +505,7 @@ impl Video {
         let held = s.film.as_ref().map(|f| { f.mark(s.time(), read_to, s.info.duration); f.stats() });
         if let Some(h) = held { network = h.network as i64; ram_bytes += h.held as i64; }
         Some(Reading { bytes, read_to, fps, shown: s.shown_frames.load(Ordering::Relaxed), dropped: s.dropped_frames.load(Ordering::Relaxed),
-            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes), ram_limit: s.memory, ahead: held.map_or(0.0, |h| h.ahead), place: s.place })
+            network_bytes: (network >= 0).then_some(network), cached_bytes: cached, cache_size: size, disk_ahead, ram_bytes: Some(ram_bytes), ram_limit: i64::from(s.memory_mb.load(Ordering::Relaxed)) << 20, ahead: held.map_or(0.0, |h| h.ahead), place: s.place })
     }
 
     /// What is playing: (name, value) rows.
@@ -701,7 +721,7 @@ fn slow_copy(elapsed: Duration) -> bool {
     elapsed >= COPY_LOG_MIN
 }
 
-fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs) -> Result<Arc<Shared>, String> {
+fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker: Option<Waker>, quit: Arc<AtomicBool>, gain: Arc<AtomicU32>, prefs: crate::prefs::Prefs, memory_mb: Arc<AtomicU32>) -> Result<Arc<Shared>, String> {
     let t0 = Instant::now();
     let stream = StreamLease::acquire(lane, &quit).ok_or("closed")?;
     // The previous backend has closed. That the provider may count it for minutes yet is no reason to wait: it often lets the
@@ -721,7 +741,7 @@ fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker:
         std::env::var_os("APPDATA").map(std::path::PathBuf::from)
             .and_then(|dir| crate::disk_cache::DiskCache::open(dir.join("jaskTV").join("video-cache"), media_key.unwrap_or(&resolved)))
     } else { None };
-    let memory = prefs.film_memory(false);
+    let memory = memory_mb.load(Ordering::Relaxed);
     let mut film = if cache.is_none() { backend::film(url, &resolved, place, memory, Duration::ZERO).map(Box::new) } else { None };
     let url = resolved;
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
@@ -779,7 +799,7 @@ fn start_playing(lane: u8, url: &str, start: f64, surface: NativeSurface, waker:
         .buffer_duration(Duration::from_millis(400)).app_name("zedTV"))).and_then(Result::ok);
     if let Some(a) = &audio { a.pause(); }
     let shared = Arc::new(Shared {
-        live, _stream: stream, _cache: cache, film, place, memory: mib, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), subtitles: read_heads(j), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
+        live, _stream: stream, _cache: cache, film, place, memory_mb, j, surface, audio, quit, gain, opened: t0, tracks: tracks.into(), subtitles: read_heads(j), skips, shown_frames: Default::default(), last_picture: std::sync::atomic::AtomicU64::new(start.to_bits()), dropped_frames: Default::default(), shown_aspect: AtomicU32::new(0),
         error: Mutex::new(None), waker,
         clock: Mutex::new(Clock { serial: 0, shown: None, audio_track: info.audio_stream, subtitle_track,
             audio_base: None, base_heard: 0, speed: 1.0, hold: start, wall: None, paused: false, waiting: None, waits: 0, ended: false, hdr: false, tags: (2, 2, 2, 0.0) }), info,
@@ -1297,6 +1317,10 @@ impl Backend for Video {
     fn set_speed(&self, speed: f64) { Video::set_speed(self, speed) }
     fn set_volume(&self, volume: f32) { Video::set_volume(self, volume) }
     fn set_audible(&self, on: bool, volume: f32) { Video::set_audible(self, on, volume) }
+    fn set_memory(&self, memory: (u32, u32)) {
+        self.memory_mb.store(memory.0, Ordering::Relaxed);
+        if let Some(s) = self.get() { s.set_memory(memory.0); }
+    }
     fn tracks(&self) -> Arc<[Track]> { Video::tracks(self) }
     fn audio_track(&self) -> i32 { Video::audio_track(self) }
     fn select_audio(&self, index: i32) { Video::select_audio(self, index) }

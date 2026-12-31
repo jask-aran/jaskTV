@@ -207,6 +207,8 @@ struct Shared {
     snap: Mutex<Snap>,
     mpv: Mutex<Option<H>>,
     sound: Mutex<Sound>,
+    /// Playback memory in MB and the film holding it, rebalanced by Multiview without reopening the stream.
+    memory: Mutex<(u32, Option<Arc<Film>>)>,
     /// What was asked for before mpv was ready, and what the player has now.
     subtitle: Mutex<Option<How>>,
     waker: Option<Waker>,
@@ -219,6 +221,19 @@ struct Shared {
 impl Shared {
     fn wake(&self) { if let Some(w) = &self.waker { w(); } }
     fn with(&self, f: impl FnOnce(H)) { if let Some(h) = *self.mpv.lock().unwrap() { f(h); } }
+    /// Changes the film and packet-queue memory limits in place while the pane keeps playing.
+    fn set_memory(&self, memory: (u32, u32)) {
+        let mb = memory.0;
+        let mut held = self.memory.lock().unwrap();
+        held.0 = mb;
+        if let Some(f) = &held.1 { f.set_limit(backend::film_share(mb)); }
+        if let Some(h) = *self.mpv.lock().unwrap() { h.set_text("demuxer-max-bytes", &backend::queues(mb).to_string()); }
+    }
+    /// Sets the queue limit on a newly published handle from the latest memory budget, even if rebalanced during open.
+    fn apply_memory(&self, h: H) {
+        let held = self.memory.lock().unwrap();
+        h.set_text("demuxer-max-bytes", &backend::queues(held.0).to_string());
+    }
     /// Publishes the mpv handle with the pane's sound and the latest subtitle settings already applied.
     fn publish(&self, h: H) {
         let sound = self.sound.lock().unwrap();
@@ -296,6 +311,7 @@ fn new_shared(quit: Arc<AtomicBool>, start: f64, volume: f32, waker: Option<Wake
         snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
         mpv: Mutex::new(None),
         sound: Mutex::new(Sound { volume, audible: true }),
+        memory: Mutex::new((0, None)),
         subtitle: Mutex::new(None),
         waker,
         frames: AtomicU64::new(0),
@@ -314,6 +330,7 @@ impl Mac {
         if let Some(w) = &waker { surface.set_waker(w.clone()); }
         let quit = Arc::new(AtomicBool::new(false));
         let shared = new_shared(quit.clone(), start, prefs.volume, waker);
+        shared.memory.lock().unwrap().0 = prefs.film_memory(false);
         let (s, surf) = (shared.clone(), surface.clone());
         std::thread::Builder::new().name("mpv-open".into()).spawn(move || {
             std::thread::sleep(delay);
@@ -382,9 +399,15 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     let kept = !prefs.disk_cache && backend::kept(url);
     let (resolved, place) = if kept { (url.to_string(), Place::Internet) } else { backend::find(url)? };
     if quit.load(Ordering::Acquire) { return Err("closed".into()); }
-    let memory = prefs.film_memory(false);
+    let memory = s.memory.lock().unwrap().0;
     let mut film = backend::film(url, &resolved, place, memory, Duration::ZERO).map(Arc::new);
     if let Some(f) = &film {
+        {
+            let mut held = s.memory.lock().unwrap();
+            held.1 = Some(f.clone());
+            let mb = held.0;
+            f.set_limit(backend::film_share(mb));
+        }
         // Wait for the size, as video.rs's hooks do; a server that can't give parts of a file is read from end to end.
         let mut begun = Instant::now();
         let mut fall_back = false;
@@ -403,6 +426,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
 
     let h = H(unsafe { mpv_create() });
     if h.0.is_null() { return Err(crate::t!("couldn't start the player").into()); }
+    let memory = s.memory.lock().unwrap().0;
     for (k, v) in [("vo", "libmpv"), ("hwdec", "auto-copy"), ("terminal", "no"), ("config", "no"), ("osc", "no"), ("input-default-bindings", "no"),
         ("input-vo-keyboard", "no"), ("sub-auto", "no"), ("keep-open", "yes"), ("volume-max", "200"), ("audio-client-name", "zedTV"), ("user-agent", crate::remote::USER_AGENT), ("network-timeout", "15"),
         ("msg-level", "all=no"), ("cache", "yes"), ("demuxer-max-bytes", &backend::queues(memory).to_string()), ("load-scripts", "no"), ("ytdl", "no")] { h.option(k, v); }
@@ -437,6 +461,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     }
     unsafe { mpv_render_context_set_update_callback(render, Some(updated), Arc::as_ptr(&signal).cast_mut().cast()); }
     s.publish(h);
+    s.apply_memory(h);
 
     let target = if film.is_some() { "jtv://film".to_string() } else { resolved };
     let owned = c(&target);
@@ -794,6 +819,7 @@ impl Backend for Mac {
             h.set_flag("mute", !on);
         });
     }
+    fn set_memory(&self, memory: (u32, u32)) { self.shared.set_memory(memory); }
     fn tracks(&self) -> Arc<[Track]> { self.shared.snap.lock().unwrap().tracks.clone().unwrap_or_else(|| Arc::from(Vec::new())) }
     fn audio_track(&self) -> i32 { self.shared.snap.lock().unwrap().audio }
     fn select_audio(&self, index: i32) {

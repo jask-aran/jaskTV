@@ -1688,9 +1688,11 @@ __declspec(dllexport) void jp_set_tap_enabled(Jp *j, int enabled) {
     j->tap_enabled = enabled;
 }
 
-// Before jp_start.
+// Before jp_start or later for a Multiview memory rebalance; lock against the demux thread reading these limits.
 __declspec(dllexport) void jp_set_memory(Jp *j, long long ahead, long long back, double seconds) {
+    AcquireSRWLockExclusive(&j->lock);
     j->ahead_bytes = ahead; j->back_bytes = back; j->ahead_seconds = seconds;
+    ReleaseSRWLockExclusive(&j->lock);
 }
 
 __declspec(dllexport) void jp_set_live(Jp *j) { j->live = 1; }

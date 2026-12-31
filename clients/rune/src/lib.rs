@@ -345,6 +345,7 @@ impl backend::Backend for SharedBackend {
     fn volume_max(&self) -> f32 { self.inner.volume_max() }
     fn set_volume(&self, volume: f32) { self.inner.set_volume(volume) }
     fn set_audible(&self, on: bool, volume: f32) { self.inner.set_audible(on, volume) }
+    fn set_memory(&self, memory: (u32, u32)) { self.inner.set_memory(memory) }
     fn tracks(&self) -> std::sync::Arc<[backend::Track]> { self.inner.tracks() }
     fn audio_track(&self) -> i32 { self.inner.audio_track() }
     fn select_audio(&self, index: i32) { self.inner.select_audio(index) }
@@ -8719,6 +8720,21 @@ impl State {
             move |s, result, tx| s.finish_claim(&sess, &processed, result, preserve_note, tx));
     }
 
+    /// Gives every open pane an equal share of the session's total playback memory for the current pane count:
+    /// opening or closing a pane changes every pane's share, not only the new one's.
+    fn rebalance_panes(&self) {
+        let panes = self.multiview.as_ref().map_or(0, |m| m.panes.len());
+        if panes == 0 { return; }
+        let memory = multiview::pane_memory(&self.prefs, panes, crate::ui::tv_layout());
+        for lane in self.mv_lanes.values() { lane.shared.set_memory(memory); }
+    }
+
+    /// Restores the ordinary single player's full film memory after a Multiview session settles to one pane.
+    fn reset_single_memory(&self) {
+        let memory = (self.prefs.film_memory(false), self.prefs.film_memory(true));
+        for lane in self.mv_lanes.values() { lane.shared.set_memory(memory); }
+    }
+
     /// Saves one pane's place now (or when moved enough) to core's `/api/position`, recording the body for tests.
     fn save_pane_position(&mut self, id: &str, final_: bool, force: bool, now: f64) -> bool {
         let Some(m) = &self.multiview else { return false };
@@ -8832,12 +8848,13 @@ impl State {
         if m.panes.iter().any(|x| x.id == p.id) || !m.has_room() { return; }
         let panes = m.panes.len() + 1;
         let first = m.panes.is_empty();
+        let tv = crate::ui::tv_layout();
         let lane = self.free_lane();
         let previewed = self.mv_preview.take().and_then(|(key, video)| (key == p.item.media_key && lane == 0).then_some(video));
         let start = p.item.start.filter(|ms| *ms > 5_000).map(|ms| ms as f64 / 1000.0).unwrap_or(0.0);
         let take = if self.mv_take.as_deref() == Some(p.item.media_key.as_str()) { self.mv_take.take(); true } else { false };
         let backend = previewed.unwrap_or_else(|| {
-            let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
+            let prefs = multiview::pane_prefs(&self.prefs, panes, tv);
             self.open_pane_lane(lane, play_address(&p.item.media_key, take, true), start, prefs)
         });
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
@@ -8847,6 +8864,7 @@ impl State {
         self.mv_lanes.insert(p.id.clone(), Lane { lane, shared });
         self.mv_book.insert(p.id.clone(), PaneBook { saved_at: self.clock, playing, ..Default::default() });
         if let Some(m) = &mut self.multiview { m.add(pane); }
+        self.rebalance_panes();
         if first { self.mv_bound = None; self.sync_mv_volume(); }
         self.bind_chosen();
     }
@@ -8919,9 +8937,10 @@ impl State {
         } else if let Some(shared) = shared {
             let changed = self.mv_bound.as_deref() != Some(id.as_str()) || self.play.as_ref().is_some_and(|p| p.item.media_key != item.media_key);
             if changed {
-                // Flush and save the outgoing pane before its Play state is replaced, then give the new pane a fresh one
-                // so its prints, intro references and timers can never mix with the outgoing item's.
-                if let Some(old) = self.mv_bound.clone() { self.save_pane_position(&old, true, true, self.clock); }
+                // Flush and save the outgoing pane's place as an ordinary checkpoint before its Play state is replaced:
+                // it keeps playing, so a final report here would mark it stopped and release its gate row. Then give
+                // the new pane a fresh Play so its prints, intro references and timers never mix with the old item's.
+                if let Some(old) = self.mv_bound.clone() { self.save_pane_position(&old, false, true, self.clock); }
                 if let Some(old) = &mut self.play { flush_tap(old); }
                 let controls = self.play.as_ref().map(|p| (p.volume, p.muted, p.fill, p.fill_auto, p.shown_until));
                 let (checkpoint, duration) = (shared.checkpoint(), shared.duration());
@@ -9060,6 +9079,7 @@ impl State {
             self.prime_subtitles();
         }
         self.multiview = Some(m);
+        self.rebalance_panes();
         #[cfg(not(test))]
         self.fetch_mv_capacity();
         #[cfg(linked)]
@@ -9159,6 +9179,7 @@ impl State {
             return;
         }
         self.bind_chosen();
+        self.rebalance_panes();
         if self.mv_can_settle() { self.settle_multiview(tx); }
         else { self.request_claim(false, tx); tx.instant(); }
     }
@@ -9184,7 +9205,7 @@ impl State {
                 p.saved_at = self.clock;
             }
         }
-        let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::phone_layout());
+        let prefs = multiview::pane_prefs(&self.prefs, panes, crate::ui::tv_layout());
         let url = play_address(&key, take, true);
         let backend = self.open_pane_lane(lane, url, at, prefs);
         let shared: std::rc::Rc<Box<dyn backend::Backend>> = std::rc::Rc::new(backend);
@@ -9213,6 +9234,7 @@ impl State {
             }
             self.prime_subtitles();
         }
+        self.rebalance_panes();
         true
     }
 
@@ -9278,6 +9300,7 @@ impl State {
                 m.note = Some(crate::tf!("app.cantDecodeStreams", "before" => before, "after" => after));
             }
             self.bind_chosen();
+            self.rebalance_panes();
             self.request_claim(true, tx);
             changed = true;
         }
@@ -9440,6 +9463,7 @@ impl State {
         if !self.mv_can_settle() { return; }
         let keep = self.multiview.as_ref().is_some_and(|m| !m.panes.is_empty());
         if keep { self.bind_chosen(); }
+        if keep { self.reset_single_memory(); }
         self.drop_multiview();
         #[cfg(linked)]
         devices::presence_changed(self);
@@ -15522,14 +15546,17 @@ mod tests {
             at: Arc<Mutex<f64>>,
             dur: Arc<Mutex<f64>>,
             reads: Arc<AtomicUsize>,
+            memory: Arc<Mutex<Vec<(u32, u32)>>>,
         }
 
         impl Probe {
             fn new() -> Self {
                 Self { surface: NativeSurface::new(), log: Arc::new(Mutex::new(Vec::new())), failed: Arc::new(Mutex::new(None)),
                     unsupported: Arc::new(AtomicBool::new(false)), ended: Arc::new(AtomicBool::new(false)), loading: Arc::new(AtomicBool::new(false)),
-                    playing: Arc::new(AtomicBool::new(false)), at: Arc::new(Mutex::new(0.0)), dur: Arc::new(Mutex::new(0.0)), reads: Arc::new(AtomicUsize::new(0)) }
+                    playing: Arc::new(AtomicBool::new(false)), at: Arc::new(Mutex::new(0.0)), dur: Arc::new(Mutex::new(0.0)), reads: Arc::new(AtomicUsize::new(0)),
+                    memory: Arc::new(Mutex::new(Vec::new())) }
             }
+            fn last_memory(&self) -> Option<(u32, u32)> { self.memory.lock().unwrap().last().copied() }
             fn events(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
             fn clear_log(&self) { self.log.lock().unwrap().clear(); }
             fn set_time(&self, t: f64) { *self.at.lock().unwrap() = t; }
@@ -15559,6 +15586,7 @@ mod tests {
             fn set_speed(&self, _: f64) {}
             fn set_volume(&self, volume: f32) { self.log.lock().unwrap().push(format!("volume:{volume}")); }
             fn set_audible(&self, on: bool, volume: f32) { self.log.lock().unwrap().push(format!("audible:{on}:{volume}")); }
+            fn set_memory(&self, memory: (u32, u32)) { self.memory.lock().unwrap().push(memory); }
             fn tracks(&self) -> Arc<[backend::Track]> { Arc::from(Vec::<backend::Track>::new()) }
             fn audio_track(&self) -> i32 { -1 }
             fn select_audio(&self, _: i32) {}
@@ -15939,6 +15967,74 @@ mod tests {
             s.play.as_ref().unwrap().video.as_ref().unwrap().set_playing(true);
             assert!(r0.events().contains(&"playing:true".to_string()), "the chosen pane's replacement is still driven");
             assert!(!probes[0].events().contains(&"playing:true".to_string()), "the dropped backend is left alone");
+        }
+
+        #[test]
+        fn switching_the_chosen_pane_saves_a_normal_checkpoint_not_a_final_stop() {
+            let (mut s, probes) = fresh_mv(false, &["movie|u|a", "movie|u|b"]);
+            let mut tx = Tx::default();
+            for p in &probes { p.set_time(100.0); p.set_duration(120.0); }
+            crate::test_take_positions();
+            s.alongside_choose(1, &mut tx);
+            s.alongside_choose(0, &mut tx);
+            let positions = crate::test_take_positions();
+            let bodies: Vec<serde_json::Value> = positions.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+            assert_eq!(bodies.len(), 2, "each switch checkpoints the pane it leaves");
+            for body in &bodies {
+                assert_eq!((body["p"].as_i64(), body["d"].as_i64()), (Some(100_000), Some(120_000)));
+                assert_ne!(body["final"].as_bool(), Some(true), "a continuing pane is not reported stopped or watched: {body}");
+            }
+            assert_eq!(bodies.iter().map(|b| b["key"].as_str()).collect::<Vec<_>>(), [Some("movie|u|a"), Some("movie|u|b")]);
+        }
+
+        #[test]
+        fn every_pane_is_rebalanced_inside_the_shared_budget_as_panes_open_and_close() {
+            let (mut s, mut probes) = fresh_mv(false, &["movie|u|a"]);
+            let prefs = s.prefs.clone();
+            let share = |n: usize| crate::multiview::pane_memory(&prefs, n, crate::ui::tv_layout());
+            let full = (prefs.film_memory(false), prefs.film_memory(true));
+            assert_eq!(probes[0].last_memory(), Some(share(1)), "one Multiview pane is inside the session total");
+            for (i, key) in ["movie|u|b", "movie|u|c", "movie|u|d"].into_iter().enumerate() {
+                let probe = Probe::new();
+                crate::test_backend(Box::new(probe.clone()));
+                let id = format!("p{}", i + 1);
+                s.open_claimed_pane(&Proposed::new(id.clone(), item(key, "Added")), &Accepted { id, k: key.into(), source: "login".into() });
+                probes.push(probe);
+                let count = probes.len();
+                for (n, p) in probes.iter().enumerate() {
+                    assert_eq!(p.last_memory(), Some(share(count)), "pane {n} follows the count {count}");
+                }
+                assert!(count as u64 * u64::from(share(count).0) <= u64::from(full.0), "never over the configured total");
+            }
+            let mut tx = Tx::default();
+            crate::test_claim_reply(Ok(Claimed::default()));
+            s.alongside_close(3, &mut tx);
+            for p in probes.iter().take(3) { assert_eq!(p.last_memory(), Some(share(3)), "closing gives every remaining pane a third"); }
+            crate::test_claim_reply(Ok(Claimed::default()));
+            s.alongside_close(2, &mut tx);
+            for p in probes.iter().take(2) { assert_eq!(p.last_memory(), Some(share(2)), "closing again gives both halves"); }
+            s.alongside_close(1, &mut tx);
+            assert_eq!(probes[0].last_memory(), Some(full), "the ordinary single player gets its full budget back");
+            assert!(s.multiview.is_none());
+            crate::test_clear_claim();
+        }
+
+        #[test]
+        fn an_existing_single_player_is_brought_into_the_shared_budget_when_it_joins_multiview() {
+            let mut s = new_state();
+            let mut tx = Tx::default();
+            let prefs = s.prefs.clone();
+            let share = |n: usize| crate::multiview::pane_memory(&prefs, n, crate::ui::tv_layout());
+            let existing = Probe::new();
+            let p = s.make_play(item("movie|u|a", "A"), vec![], Box::new(existing.clone()), 0.0, false);
+            s.play = Some(p);
+            s.open_alongside("player", &mut tx);
+            assert_eq!(existing.last_memory(), Some(share(1)), "one pane stays inside the session total");
+            let added = Probe::new();
+            crate::test_backend(Box::new(added.clone()));
+            s.open_claimed_pane(&Proposed::new("p1".into(), item("movie|u|b", "B")), &Accepted { id: "p1".into(), k: "movie|u|b".into(), source: "login".into() });
+            assert_eq!(existing.last_memory(), Some(share(2)), "the pre-existing player is lowered, not left at full");
+            assert_eq!(added.last_memory(), Some(share(2)));
         }
 
         #[test]

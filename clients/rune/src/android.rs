@@ -828,6 +828,17 @@ pub(crate) fn play_film(url: &str, film: &std::sync::Arc<crate::film::Film>, mem
     films.push(Played { id, url: url.to_string(), film: std::sync::Arc::downgrade(film), memory, mobile: false });
 }
 
+/// Changes the memory a playing film may hold (MB on Wi-Fi and mobile data), applying its current network's share.
+pub(crate) fn set_film_memory(film: &std::sync::Arc<crate::film::Film>, memory: (u32, u32)) {
+    let weak = std::sync::Arc::downgrade(film);
+    let mut films = FILMS.lock().unwrap_or_else(|e| e.into_inner());
+    for played in films.iter_mut().filter(|p| p.film.ptr_eq(&weak)) {
+        played.memory = memory;
+        let mb = if played.mobile { memory.1 } else { memory.0 };
+        film.set_limit(crate::backend::film_share(mb));
+    }
+}
+
 /// A live stream being played, as ExoPlayer reads it: a list and its pieces, at addresses of our own. Keyed by
 /// its own number so several live panes can be kept at once.
 struct Living { store: std::sync::Weak<crate::live_store::LiveStore>, memory: (u32, u32), mobile: bool }
@@ -846,6 +857,17 @@ pub(crate) fn play_live(store: &std::sync::Arc<crate::live_store::LiveStore>, me
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Living { store: std::sync::Arc::downgrade(store), memory, mobile: false });
     format!("{LIVE_HOST}{id}/live.m3u8")
+}
+
+/// Changes the memory a playing live stream may hold (MB on Wi-Fi and mobile data), applying its current network's share.
+pub(crate) fn set_live_memory(store: &std::sync::Arc<crate::live_store::LiveStore>, memory: (u32, u32)) {
+    let weak = std::sync::Arc::downgrade(store);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    for l in live.values_mut().filter(|l| l.store.ptr_eq(&weak)) {
+        l.memory = memory;
+        let mb = if l.mobile { memory.1 } else { memory.0 };
+        store.set_limit(crate::backend::film_share(mb));
+    }
 }
 
 fn open_part(rest: &str) -> i64 {
