@@ -2068,10 +2068,14 @@ mod tests {
             { "id": "big", "path": "/media/big.mkv", "size": 8_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 },
             { "id": "small", "path": "/media/small.mkv", "size": 1_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 }
         ] }).to_string()).unwrap();
-        let saved = json!({ "device_id": "client", "token": "", "email": "", "account_key": jasktv_engine::crypto::key_to_text(&[0; 32]) });
+        let saved = json!({
+            "access_secret": "test-secret", "server": "https://account.example.invalid", "token": "jt1.test.token",
+            "device_id": "client", "email": "tv@example.invalid", "account_key": jasktv_engine::crypto::key_to_text(&[0u8; 32]),
+            "record_rev": 0, "tag": "tagtag12"
+        });
         std::fs::write(dir.join("away-state.json"), saved.to_string()).unwrap();
         std::fs::write(dir.join("synced.json"), json!({ "shared": [["core", "test-home", {}]] }).to_string()).unwrap();
-        let link = crate::link::Link::load(dir.join("away-state.json"), "test", 0, "full", vec![]);
+        let link = crate::link::Link::load(dir.join("away-state.json"), "https://account.example.invalid", 0, "full", vec![]);
         link.set_in_app(String::new());
         let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
         let matcher = crate::matcher::Matcher::new(dir.join("away-core.db"), link.clone(), provider.clone(), false).unwrap();
