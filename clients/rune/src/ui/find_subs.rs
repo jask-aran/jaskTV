@@ -39,24 +39,38 @@ struct AddonOffers {
     asked: bool,
     /// When the last offer list arrived; core forgets its tokens two minutes later.
     asked_at: Option<rune::time::Instant>,
+    /// When asking last failed; a short wait keeps a menu redrawn every frame from asking again and again.
+    failed_at: Option<rune::time::Instant>,
     asking: bool,
     offers: Vec<OfferRow>,
     fetching: Option<String>,
     trouble: Option<String>,
-    seq: u64,
+    /// Which ask is current; a fetch leaves this alone so an ask's answer still lands while one is chosen.
+    ask_seq: u64,
+    /// Which fetch is current.
+    fetch_seq: u64,
 }
 
 thread_local! {
     static ADDON_OFFERS: std::cell::RefCell<AddonOffers> = const {
-        std::cell::RefCell::new(AddonOffers { of: String::new(), asked: false, asked_at: None, asking: false, offers: Vec::new(), fetching: None, trouble: None, seq: 0 })
+        std::cell::RefCell::new(AddonOffers {
+            of: String::new(), asked: false, asked_at: None, failed_at: None, asking: false, offers: Vec::new(),
+            fetching: None, trouble: None, ask_seq: 0, fetch_seq: 0,
+        })
     };
 }
 
 /// Core's offer tokens live two minutes; ask again once an answer is that old.
 const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(120);
+/// A failed ask waits this long before the next try; long enough not to storm a server redrawn every frame.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn asked_fresh(asked: bool, at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
     asked && at.is_some_and(|t| now.saturating_duration_since(t) < ASK_AGAIN)
+}
+
+fn retrying(failed_at: Option<rune::time::Instant>, now: rune::time::Instant) -> bool {
+    failed_at.is_some_and(|t| now.saturating_duration_since(t) < RETRY_AFTER)
 }
 
 /// A get that tests intercept, so no request leaves the machine.
@@ -198,8 +212,8 @@ impl State {
             if a.of != of || a.fetching.is_some() { return None; }
             a.fetching = Some(id.to_string());
             a.trouble = None;
-            a.seq = a.seq.wrapping_add(1);
-            Some(a.seq)
+            a.fetch_seq = a.fetch_seq.wrapping_add(1);
+            Some(a.fetch_seq)
         });
         let Some(seq) = seq else { return };
         let (path_of, body) = (of.to_string(), serde_json::json!({ "k": of, "offer": id }).to_string());
@@ -208,7 +222,7 @@ impl State {
                 // The copy changed while this was on its way; let a later menu on the old copy ask again.
                 ADDON_OFFERS.with(|a| {
                     let mut a = a.borrow_mut();
-                    if a.seq == seq && a.of == path_of { a.fetching = None; }
+                    if a.fetch_seq == seq && a.of == path_of { a.fetching = None; }
                 });
                 return;
             }
@@ -218,9 +232,9 @@ impl State {
             let expired = matches!(&trouble, Some((_, words)) if words.contains("expired"));
             let accepted = ADDON_OFFERS.with(|a| {
                 let mut a = a.borrow_mut();
-                if a.seq != seq || a.of != path_of { return false; }
+                if a.fetch_seq != seq || a.of != path_of { return false; }
                 a.fetching = None;
-                if expired { a.asked = false; a.asked_at = None; }
+                if expired { (a.asked, a.asked_at, a.failed_at) = (false, None, None); }
                 a.trouble = match (trouble, track.is_some()) {
                     (Some((_, words)), _) => Some(words),
                     (None, true) => None,
@@ -352,33 +366,51 @@ pub(super) fn rows(s: &State, p: &Play) -> Vec<El> {
 /// Asks the installed add-ons' manifests what subtitles they have for the copy `of`. Only called when the
 /// Subtitles menu is opened; the answer is kept per copy until its core tokens are two minutes old.
 fn ask_addon_offers(handle: &rune::AppHandle<State>, of: &str) {
+    let now = rune::time::Instant::now();
     let seq = ADDON_OFFERS.with(|a| {
         let mut a = a.borrow_mut();
-        if a.of != of { *a = AddonOffers { of: of.to_string(), ..Default::default() }; }
+        if a.of != of {
+            // Counters carry on across copies, so an old copy's late reply can never match a new ask on it.
+            let (ask_seq, fetch_seq) = (a.ask_seq, a.fetch_seq);
+            *a = AddonOffers { of: of.to_string(), ask_seq, fetch_seq, ..Default::default() };
+        }
         if a.asking || a.fetching.is_some() { return None; }
-        if asked_fresh(a.asked, a.asked_at, rune::time::Instant::now()) { return None; }
+        if asked_fresh(a.asked, a.asked_at, now) || retrying(a.failed_at, now) { return None; }
         if a.asked {
             a.asked = false;
             a.asked_at = None;
         }
         a.asking = true;
-        a.seq = a.seq.wrapping_add(1);
-        Some(a.seq)
+        a.ask_seq = a.ask_seq.wrapping_add(1);
+        Some(a.ask_seq)
     });
     let Some(seq) = seq else { return };
     let (path_of, path) = (of.to_string(), format!("/api/subtitles/addons?k={}", crate::enc(of)));
     ask_get(handle, &path, move |_s: &mut State, r: Result<serde_json::Value, String>| {
-        let fresh = r.as_ref().is_ok_and(|v| v.get("error").is_none());
-        let offers = r.ok().filter(|v| v.get("error").is_none())
-            .and_then(|v| serde_json::from_value::<Vec<OfferRow>>(v["offers"].clone()).ok());
+        let offers = match &r {
+            Ok(v) if v.get("error").is_none() => serde_json::from_value::<Vec<OfferRow>>(v["offers"].clone()).ok(),
+            _ => None,
+        };
+        let trouble = refusal(&r).map(|(_, words)| words)
+            .or_else(|| offers.is_none().then(|| crate::t!("That didn’t work. Try again.").to_string()));
         ADDON_OFFERS.with(|a| {
             let mut a = a.borrow_mut();
-            if a.seq != seq || a.of != path_of { return; }
+            if a.ask_seq != seq || a.of != path_of { return; }
             a.asking = false;
-            a.asked = true;
-            a.asked_at = Some(rune::time::Instant::now());
-            a.offers = offers.unwrap_or_default();
-            if fresh { a.trouble = None; }
+            match (trouble, offers) {
+                (None, Some(offers)) => {
+                    a.asked = true;
+                    a.asked_at = Some(rune::time::Instant::now());
+                    a.failed_at = None;
+                    a.offers = offers;
+                    a.trouble = None;
+                }
+                (trouble, _) => {
+                    // A failed ask keeps the offers already shown, says why, and is not remembered as fresh.
+                    (a.asked, a.asked_at, a.failed_at) = (false, None, Some(rune::time::Instant::now()));
+                    a.trouble = Some(trouble.unwrap_or_else(|| crate::t!("That didn’t work. Try again.").to_string()));
+                }
+            }
         });
     });
 }

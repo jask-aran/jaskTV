@@ -347,3 +347,72 @@ fn offers_are_asked_again_once_their_tokens_are_old_or_an_offer_has_expired() {
     answer(&mut rt, req, Ok(serde_json::json!({ "offers": [{ "id": "o3", "language": "en", "name": "Again.srt", "addon": "Subs" }], "silent": [] })));
     assert!(says(&rt, "Again.srt") && !says(&rt, "expired"));
 }
+
+#[test]
+fn choosing_an_offer_while_a_stale_offer_get_is_out_still_lets_offers_be_asked_again() {
+    super::wire::take();
+    reset_offers();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    answer(&mut rt, req, Ok(serde_json::json!({ "offers": [
+        { "id": "o1", "language": "en", "name": "Old.srt", "addon": "Subs" },
+    ], "silent": [] })));
+    assert!(says(&rt, "Old.srt"));
+    // The tokens are two minutes old, so a refresh is asked while the old rows stay clickable.
+    super::ADDON_OFFERS.with(|a| a.borrow_mut().asked_at = None);
+    rt.update(|_, _| {});
+    frames(&mut rt, 2);
+    let refresh = super::wire::take().into_iter().next().expect("stale offers asked again");
+    assert_eq!((refresh.method, refresh.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    click(&mut rt, "addon-offer-o1");
+    let fetch = super::wire::take().into_iter().next().expect("the old offer fetched");
+    assert_eq!((fetch.method, fetch.path.as_str()), ("POST", "/api/subtitles/addons/get"));
+    // The refresh lands while the fetch is still out.
+    answer(&mut rt, refresh, Ok(serde_json::json!({ "offers": [
+        { "id": "o2", "language": "en", "name": "Fresh.srt", "addon": "Subs" },
+    ], "silent": [] })));
+    assert!(says(&rt, "Fresh.srt"), "the refresh's answer is used, not dropped");
+    answer(&mut rt, fetch, Ok(serde_json::json!({ "error": "That subtitle offer has expired. Look again." })));
+    assert!(!super::ADDON_OFFERS.with(|a| a.borrow().asking), "a finished ask does not stay marked as in flight");
+    let again = super::wire::take().into_iter().next().expect("expired offers asked again");
+    assert_eq!((again.method, again.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    answer(&mut rt, again, Ok(serde_json::json!({ "offers": [
+        { "id": "o3", "language": "en", "name": "Again.srt", "addon": "Subs" },
+    ], "silent": [] })));
+    assert!(says(&rt, "Again.srt") && !says(&rt, "expired"));
+}
+
+#[test]
+fn a_failed_offer_ask_says_why_and_tries_again_rather_than_hiding_for_two_minutes() {
+    let t = rune::time::Instant::now();
+    assert!(super::retrying(Some(t), t));
+    assert!(!super::retrying(Some(t), t + std::time::Duration::from_secs(5)), "a failed ask is tried again after the short wait");
+    assert!(!super::retrying(None, t));
+    super::wire::take();
+    reset_offers();
+    let mut rt = rune::Runtime::new(addon_state(), addon_view, (900.0, 700.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    let req = super::wire::take().into_iter().next().expect("offers asked");
+    answer(&mut rt, req, Ok(serde_json::json!({ "error": "The add-ons couldn’t be reached." })));
+    assert!(says(&rt, "Add-on subtitles") && says(&rt, "The add-ons couldn’t be reached."), "a refusal says why instead of hiding the section");
+    assert!(!super::ADDON_OFFERS.with(|a| a.borrow().asked), "a failed ask is not remembered as fresh for two minutes");
+    frames(&mut rt, 5);
+    assert!(super::wire::take().is_empty(), "the short wait keeps a redrawn menu from asking every frame");
+    super::ADDON_OFFERS.with(|a| a.borrow_mut().failed_at = None);
+    rt.update(|_, _| {});
+    frames(&mut rt, 2);
+    let retry = super::wire::take().into_iter().next().expect("asked again after the wait");
+    assert_eq!((retry.method, retry.path.as_str()), ("GET", "/api/subtitles/addons?k=movie%7Cx%7C1"));
+    // An offers answer of the wrong shape is a failure too, not an empty list kept as good.
+    answer(&mut rt, retry, Ok(serde_json::json!({ "offers": "none" })));
+    assert!(says(&rt, "That didn’t work. Try again.") && !super::ADDON_OFFERS.with(|a| a.borrow().asked));
+    super::ADDON_OFFERS.with(|a| a.borrow_mut().failed_at = None);
+    rt.update(|_, _| {});
+    frames(&mut rt, 2);
+    let retry = super::wire::take().into_iter().next().expect("asked again after a bad shape");
+    answer(&mut rt, retry, Ok(serde_json::json!({ "offers": [
+        { "id": "o1", "language": "en", "name": "Now.srt", "addon": "Subs" },
+    ], "silent": [] })));
+    assert!(says(&rt, "Now.srt") && !says(&rt, "That didn’t work. Try again."));
+}
