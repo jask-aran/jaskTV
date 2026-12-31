@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use rune::{TextEdit, Tx};
 
 use crate::{Playing, State};
@@ -374,6 +374,10 @@ pub(crate) struct Ui {
     pub source_after: f64,
     /// Whether core was last told this guest's player is buffering.
     pub waiting_sent: Option<bool>,
+    /// A rejoined guest sends its waiting state once even when not buffering, since core cleared it on the drop.
+    pub waiting_resend: bool,
+    /// The host's own player was buffering, so when it lands it catches up without reporting a jump.
+    pub host_waiting: bool,
     /// Where the host's timeline is expected to be, for the playback sequence currently shown.
     pub anchor: Option<Anchor>,
     /// The last playback sequence the host's player has followed from someone else's command.
@@ -402,17 +406,35 @@ pub(crate) struct Ui {
 
 thread_local! {
     static ROOM: RefCell<Ui> = RefCell::new(Ui::default());
+    static CALLBACK_NOW: Cell<Option<f64>> = const { Cell::new(None) };
 }
 
 fn ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
     ROOM.with(|r| f(&mut r.borrow_mut()))
 }
 
+/// The room's clock at this moment: a callback's own frame clock while an answer is landing, else the screen's.
+fn room_now(s: &State) -> f64 { CALLBACK_NOW.with(|c| c.get()).unwrap_or(s.clock) }
+
+struct AtNow(Option<f64>);
+impl AtNow {
+    fn new(now: f64) -> Self { AtNow(CALLBACK_NOW.with(|c| c.replace(Some(now)))) }
+}
+impl Drop for AtNow {
+    fn drop(&mut self) { CALLBACK_NOW.with(|c| c.set(self.0)); }
+}
+
+/// Runs a network answer under the clock of the frame that delivered it, never the clock of the last poll.
+fn at_now<R>(now: f64, f: impl FnOnce() -> R) -> R {
+    let _at = AtNow::new(now);
+    f()
+}
+
 #[cfg(test)]
 thread_local! {
     static SENT: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
-    static SNAP_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Snapshot, String>) + Send>)>> = const { RefCell::new(Vec::new()) };
-    static JSON_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Value, String>) + Send>)>> = const { RefCell::new(Vec::new()) };
+    static SNAP_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Snapshot, String>, f64) + Send>)>> = const { RefCell::new(Vec::new()) };
+    static JSON_GETS: RefCell<Vec<(String, Box<dyn FnOnce(&mut State, Result<Value, String>, f64) + Send>)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -426,27 +448,39 @@ pub(crate) fn clear_sent() {
 
 /// Answers a JSON GET the app asked for, through the callback it registered. Used by the screen tests too.
 #[cfg(test)]
-pub(crate) fn answer_room_get(s: &mut State, prefix: &str, value: Result<Value, String>) -> String {
+pub(crate) fn answer_room_get_at(s: &mut State, prefix: &str, value: Result<Value, String>, now: f64) -> String {
     let found = JSON_GETS.with(|q| {
         let mut all = q.borrow_mut();
         let at = all.iter().position(|(path, _)| path.starts_with(prefix))?;
         Some(all.remove(at))
     });
     let (path, apply) = found.unwrap_or_else(|| panic!("no JSON GET starting {prefix}: {:?}", sent_log()));
-    apply(s, value);
+    apply(s, value, now);
     path
 }
 
 #[cfg(test)]
-fn answer_snap(s: &mut State, prefix: &str, value: Result<Snapshot, String>) -> String {
+pub(crate) fn answer_room_get(s: &mut State, prefix: &str, value: Result<Value, String>) -> String {
+    let now = s.clock;
+    answer_room_get_at(s, prefix, value, now)
+}
+
+#[cfg(test)]
+fn answer_snap_at(s: &mut State, prefix: &str, value: Result<Snapshot, String>, now: f64) -> String {
     let found = SNAP_GETS.with(|q| {
         let mut all = q.borrow_mut();
         let at = all.iter().position(|(path, _)| path.starts_with(prefix))?;
         Some(all.remove(at))
     });
     let (path, apply) = found.unwrap_or_else(|| panic!("no snapshot GET starting {prefix}: {:?}", sent_log()));
-    apply(s, value);
+    apply(s, value, now);
     path
+}
+
+#[cfg(test)]
+fn answer_snap(s: &mut State, prefix: &str, value: Result<Snapshot, String>) -> String {
+    let now = s.clock;
+    answer_snap_at(s, prefix, value, now)
 }
 
 fn post(s: &State, path: &'static str, body: Value, apply: impl FnOnce(&mut State, Result<Value, String>) + Send + 'static) {
@@ -459,7 +493,7 @@ fn post(s: &State, path: &'static str, body: Value, apply: impl FnOnce(&mut Stat
     #[cfg(not(test))]
     {
         let _ = &text;
-        crate::net::post_then(&s.handle, path, text, move |s, r, _| apply(s, r));
+        crate::net::post_then(&s.handle, path, text, move |s, r, tx| at_now(tx.clock(), || apply(s, r)));
     }
 }
 
@@ -468,12 +502,12 @@ fn get(s: &State, path: String, apply: impl FnOnce(&mut State, Result<Snapshot, 
     {
         let _ = s;
         SENT.with(|q| q.borrow_mut().push((path.clone(), String::new())));
-        SNAP_GETS.with(|q| q.borrow_mut().push((path, Box::new(apply))));
+        SNAP_GETS.with(|q| q.borrow_mut().push((path, Box::new(move |s, r, now| at_now(now, || apply(s, r))))));
     }
     #[cfg(not(test))]
     {
         let _ = &path;
-        crate::net::get(&s.handle, &path, move |s, r: Result<Snapshot, String>, _| apply(s, r));
+        crate::net::get(&s.handle, &path, move |s, r: Result<Snapshot, String>, tx| at_now(tx.clock(), || apply(s, r)));
     }
 }
 
@@ -483,11 +517,11 @@ fn get_json(s: &State, path: String, apply: impl FnOnce(&mut State, Result<Value
     {
         let _ = s;
         SENT.with(|q| q.borrow_mut().push((path.clone(), String::new())));
-        JSON_GETS.with(|q| q.borrow_mut().push((path, Box::new(apply))));
+        JSON_GETS.with(|q| q.borrow_mut().push((path, Box::new(move |s, r, now| at_now(now, || apply(s, r))))));
     }
     #[cfg(not(test))]
     {
-        crate::net::get::<Value>(&s.handle, &path, move |s, r, _| apply(s, r));
+        crate::net::get::<Value>(&s.handle, &path, move |s, r, tx| at_now(tx.clock(), || apply(s, r)));
     }
 }
 
@@ -725,6 +759,8 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
                     u.source_gen = u.source_gen.wrapping_add(1);
                     u.source_after = 0.0;
                     u.waiting_sent = None;
+                    u.waiting_resend = false;
+                    u.host_waiting = false;
                 });
                 close_panel(s);
             }
@@ -735,12 +771,17 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
 
 /// Adopts one snapshot from core, setting the short-lived pause/seek toast and reaction when they changed.
 pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
-    let now = s.clock;
+    let now = room_now(s);
     let changed = ui(|u| {
         if u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.rev > snap.rev { return false; }
         u.snap_at = now;
         let same_room = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == snap.state;
-        if !same_room { u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None; u.waiting_sent = None; }
+        let rejoined = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == "reconnecting" && snap.state == "joined";
+        if !same_room {
+            u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None;
+            u.waiting_sent = None; u.waiting_resend = false; u.host_waiting = false;
+        }
+        if rejoined { u.waiting_resend = true; }
         // Another title or another room: an answer about the old one must not open it, and a title found missing
         // before is looked for afresh.
         if !same_room || snapshot_media(&u.snapshot) != snapshot_media(&snap) {
@@ -1366,7 +1407,7 @@ pub(crate) fn follow_guest(s: &mut State) -> bool {
         let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
         // `sync` was worked out when core made the snapshot; a long poll may wait for its next word, so the room's
         // place on our clock moves on while it plays.
-        let elapsed = (s.clock - u.snap_at).max(0.0) * 1000.0;
+        let elapsed = (room_now(s) - u.snap_at).max(0.0) * 1000.0;
         let room_ms = if sync.playing { sync.at_ms.saturating_add(elapsed as i64) } else { sync.at_ms };
         let target = sync_target_ms(room_ms, room.runtime_ms, own_dur);
         let now_ms = (p.time() * 1000.0) as i64;
@@ -1425,13 +1466,45 @@ fn tell_has(s: &mut State) {
 /// timeline doesn't know about. The expectation is anchored where this sequence was first seen or last reported,
 /// not on the last poll; one report is out at a time, and a guest's change is followed rather than echoed back.
 fn report_host(s: &mut State, now: f64) {
+    // Buffering is not the host pausing or seeking: hold the report, then when the player lands catch it up to the
+    // room's expected place and anchor there, so the stall is never reported as a backwards jump.
+    let resume = ui(|u| {
+        let snap = &u.snapshot;
+        if snap.role != "host" || snap.state != "joined" { u.host_waiting = false; return None; }
+        let Some(p) = s.play.as_ref() else { u.host_waiting = false; return None; };
+        if waiting(p) { u.host_waiting = true; return None; }
+        if !u.host_waiting { return None; }
+        u.host_waiting = false;
+        let v = snap.view.as_ref()?;
+        let room = v.playback.media.as_ref()?;
+        if item_live(&p.item) && !v.sharing.on { return None; }
+        if !same_playing(&p.item, p.duration, room) { return None; }
+        let anchor = u.anchor.filter(|a| a.seq == v.playback.seq)?;
+        let expected = anchor.expected(now).max(0);
+        let own_dur = if p.duration > 0.0 { (p.duration * 1000.0) as i64 } else { 0 };
+        let target = sync_target_ms(expected, room.runtime_ms, own_dur);
+        let now_ms = (p.time() * 1000.0) as i64;
+        let seek = room.kind != "live" && (now_ms - target).abs() > JUMP_MS;
+        Some((seek, target))
+    });
+    if let Some((seek, target)) = resume {
+        if seek {
+            let playing = s.play.as_ref().is_some_and(|p| p.playing());
+            let seq = ui(|u| u.snapshot.view.as_ref().map_or(0, |v| v.playback.seq));
+            {
+                let _following = Following::new();
+                s.seek_to(target as f64 / 1000.0);
+            }
+            ui(|u| u.anchor = Some(Anchor { seq, at_ms: target, playing, at: now }));
+            return;
+        }
+    }
     let send = ui(|u| {
         let snap = &u.snapshot;
         if snap.role != "host" || snap.state != "joined" { return None; }
         let v = snap.view.as_ref()?;
         let p = s.play.as_ref()?;
         if u.report_in_flight { return None; }
-        // Buffering is not the host pausing or seeking: as `Follower::step`'s waiting, leave the room's timeline alone.
         if waiting(p) { return None; }
         let playing = p.playing();
         let at = (p.time() * 1000.0).max(0.0) as i64;
@@ -1596,7 +1669,7 @@ fn finish_source(s: &mut State, media: Media, turn: u64, item: Option<Playing>) 
     ui(|u| u.missing_for = None);
     let live = item.media_key.starts_with("live|");
     let place = if live { 0 } else {
-        let elapsed = ((s.clock - ui(|u| u.snap_at)).max(0.0) * 1000.0) as i64;
+        let elapsed = ((room_now(s) - ui(|u| u.snap_at)).max(0.0) * 1000.0) as i64;
         with_snapshot(|snap| room_place(snap, elapsed))
     };
     item.start = if live { None } else { Some(place) };
@@ -1612,7 +1685,7 @@ fn finish_source(s: &mut State, media: Media, turn: u64, item: Option<Playing>) 
 /// Failed source ask: wait before trying again rather than marking the title missing for the whole room.
 fn source_failed(s: &mut State, media: &Media, turn: u64) {
     if !source_still(s, media, turn) { return; }
-    let retry = s.clock + 5.0;
+    let retry = room_now(s) + 5.0;
     ui(|u| {
         u.lookup_for = None;
         u.source_after = retry;
@@ -1752,7 +1825,7 @@ fn maybe_host_stream(s: &mut State) {
         if u.lookup_for.as_ref() == Some(room) && u.missing_for.as_ref() != Some(room) { return None; }
         if s.play.is_some() && u.missing_for.as_ref() != Some(room) { return None; }
         let live = stream.live;
-        let place = if live { 0 } else { room_place(snap, ((s.clock - u.snap_at).max(0.0) * 1000.0) as i64) };
+        let place = if live { 0 } else { room_place(snap, ((room_now(s) - u.snap_at).max(0.0) * 1000.0) as i64) };
         Some((host_stream_item(room, &stream.url, place), live))
     });
     if let Some((item, live)) = start {
@@ -1776,7 +1849,7 @@ pub(crate) fn watch_host_stream(s: &mut State) {
         let stream = snap.media.as_ref()?;
         if stream.url.is_empty() { return None; }
         let live = stream.live;
-        let place = if live { 0 } else { room_place(snap, ((s.clock - u.snap_at).max(0.0) * 1000.0) as i64) };
+        let place = if live { 0 } else { room_place(snap, ((room_now(s) - u.snap_at).max(0.0) * 1000.0) as i64) };
         Some((host_stream_item(room, &stream.url, place), live))
     });
     if let Some((item, live)) = item {
@@ -1838,8 +1911,9 @@ fn report_waiting(s: &State) {
     let send = ui(|u| {
         let snap = &u.snapshot;
         if snap.role != "guest" || snap.state != "joined" || !snap.open { return false; }
-        if u.waiting_sent == Some(on) { return false; }
-        if u.waiting_sent.is_none() && !on { u.waiting_sent = Some(false); return false; }
+        let resend = std::mem::take(&mut u.waiting_resend);
+        if !resend && u.waiting_sent == Some(on) { return false; }
+        if !resend && u.waiting_sent.is_none() && !on { u.waiting_sent = Some(false); return false; }
         u.waiting_sent = Some(on);
         !u.made_up
     });
@@ -1857,7 +1931,7 @@ fn poll_reply(s: &mut State, turn: u64, r: Result<Snapshot, String>) {
             ui(|u| u.next_poll = 0.0);
         }
         Err(why) => {
-            let retry = s.clock + 2.0;
+            let retry = room_now(s) + 2.0;
             ui(|u| {
                 u.next_poll = retry;
                 u.notice = Some(room_failure(&why));
@@ -1869,6 +1943,7 @@ fn poll_reply(s: &mut State, turn: u64, r: Result<Snapshot, String>) {
 /// Called from the app's poll. A room open asks core once, long-polling `?since=` for the next change; it asks
 /// nothing with no room open, and the join/start sheet itself asks nothing until a button is pressed.
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let _at = AtNow::new(now);
     let mut changed = expire(s, now);
     let (made_up_now, open, due, turn, since) = ui(|u| {
         let active = u.snapshot.open || (u.made_up && u.snapshot.view.is_some());
@@ -3256,6 +3331,185 @@ mod tests {
         assert!(poll(&mut s, 10.0, &mut tx), "once it has landed it follows the room again");
         assert!(s.play.as_ref().unwrap().offset > 500.0, "and lands at the room's place");
         assert!(sent_log().iter().any(|(p, b)| p == "/api/room/waiting" && b.contains("\"on\":false")), "core is told it has landed");
+    }
+
+    /// A long poll may wait for its answer while the screen's clock stands still: what it brings is stamped when it
+    /// lands, so the guest's copy starts at the room's place and its toast and reaction are still fresh.
+    #[test]
+    fn a_snapshot_that_waited_in_a_long_poll_is_stamped_when_it_lands() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 7_200_000, ..Default::default() };
+        let mut s = state();
+        s.clock = 5.0;
+        let mut idle = joined_guest(three_view(media.clone(), false, 0), "g-ada", false, 0, 1);
+        if let Some(v) = idle.view.as_mut() {
+            v.playback.media = None;
+            v.playback.seq = 1;
+            v.playback.by = "h".into();
+            v.playback.what = "started".into();
+        }
+        idle.sync = None;
+        clear_sent();
+        adopt(&mut s, idle);
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 5.0, &mut tx);
+        assert!(sent_log().iter().any(|(p, _)| p == "/api/room?since=1"), "the long poll is out: {:?}", sent_log());
+        // Thirty seconds pass with nothing to wake the screen; the long poll brings the host starting a film at 2:00.
+        let mut played = joined_guest(three_view(media, true, 120_000), "g-ada", true, 120_000, 2);
+        if let Some(v) = played.view.as_mut() {
+            v.playback.seq = 2;
+            v.playback.by = "h".into();
+            v.playback.what = "started".into();
+        }
+        played.reaction = Some(Reaction { from: "h".into(), name: "Sam".into(), what: "heart".into(), at: 1 });
+        answer_snap_at(&mut s, "/api/room?since=", Ok(played), 35.0);
+        assert!(ui(|u| (u.snap_at - 35.0).abs() < 1e-9), "the snapshot is stamped when its answer landed");
+        assert!(ui(|u| u.anchor.is_some_and(|a| (a.at - 35.0).abs() < 1e-9)), "the timeline anchor is stamped then too");
+        // The next frame, 35 s on, starts the guest's own copy at the room's place, not 30 s further on.
+        s.clock = 35.0;
+        clear_sent();
+        let _ = poll(&mut s, 35.0, &mut tx);
+        assert!(sent_log().iter().any(|(p, _)| p == "/api/sources/movie/1"), "the title is looked up: {:?}", sent_log());
+        answer_room_get_at(&mut s, "/api/sources/movie/1", Ok(json!({
+            "sources": [{ "key": "movie|ada|1", "origin": "playlist", "recommended": true }]
+        })), 35.0);
+        let p = s.play.as_ref().expect("the guest's copy opened");
+        assert_eq!(p.item.start, Some(120_000), "starting at the room's place, not 30 s ahead of it");
+        assert!(toast(&s).is_some(), "the toast adopted with the late snapshot is still showing");
+        assert!(reaction(&s).is_some(), "the reaction adopted with the late snapshot is still showing");
+    }
+
+    /// A late long-poll answer does not make follow_guest add the idle wait to the room's already-current place.
+    #[test]
+    fn a_snapshot_that_waited_in_a_long_poll_does_not_seek_a_guest_by_the_wait() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 3_600_000, ..Default::default() };
+        let mut s = state();
+        s.account = None;
+        played(&mut s, crate::Playing { media_key: "movie|ada|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() });
+        if let Some(p) = s.play.as_mut() {
+            #[cfg(engine)]
+            { p.video = None; }
+            p.duration = 3_600.0;
+            p.offset = 100.0;
+        }
+        let first = joined_guest(three_view(media, true, 100_000), "g-ada", true, 100_000, 1);
+        s.clock = 10.0;
+        adopt(&mut s, first.clone());
+        ui(|u| u.next_poll = 1e9);
+        clear_sent();
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 10.0, &mut tx);
+        let mut next = first;
+        next.rev += 1;
+        next.sync = Some(Sync { playing: true, at_ms: 100_000 });
+        answer_snap_at(&mut s, "/api/room?since=1", Ok(next), 40.0);
+        s.clock = 40.0;
+        ui(|u| u.next_poll = 1e9);
+        let _ = poll(&mut s, 40.0, &mut tx);
+        assert_eq!(s.play.as_ref().unwrap().offset, 100.0, "the long poll's wait is not added to the room's place");
+    }
+
+    /// A failed source ask waits five seconds from the frame its answer landed in, not from the previous poll.
+    #[test]
+    fn a_failed_source_ask_waits_from_the_frame_it_failed_in() {
+        let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "7".into())], title: "Dune".into(), runtime_ms: 100_000, ..Default::default() };
+        let mut s = state();
+        s.clock = 5.0;
+        adopt(&mut s, joined_guest(three_view(media, true, 0), "g-ada", true, 0, 1));
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 5.0, &mut tx);
+        answer_room_get_at(&mut s, "/api/sources/movie/7", Err("http status: 503".into()), 35.0);
+        assert!(ui(|u| (u.source_after - 40.0).abs() < 1e-9), "the retry is five seconds after the failure landed");
+        s.clock = 35.5;
+        clear_sent();
+        let _ = poll(&mut s, 35.5, &mut tx);
+        assert!(!sent_log().iter().any(|(p, _)| p.starts_with("/api/sources/")), "not retried before the five seconds: {:?}", sent_log());
+    }
+
+    /// A failed room long poll backs off two seconds from the frame the error landed in, not from the last poll.
+    #[test]
+    fn a_failed_room_ask_backs_off_from_the_frame_it_failed_in() {
+        let mut s = state();
+        s.clock = 5.0;
+        adopt(&mut s, Snapshot { open: true, role: "guest".into(), you: "g".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1, ..Default::default() });
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 5.0, &mut tx);
+        answer_snap_at(&mut s, "/api/room?since=", Err("http status: 503".into()), 35.0);
+        s.clock = 35.5;
+        clear_sent();
+        let _ = poll(&mut s, 35.5, &mut tx);
+        assert!(!sent_log().iter().any(|(p, _)| p.starts_with("/api/room?since=")), "still inside the back-off: {:?}", sent_log());
+    }
+
+    /// On rejoining, a guest sends its waiting state even when false, because core clears waiting when the link drops.
+    #[test]
+    fn a_rejoined_guest_tells_core_its_player_is_no_longer_buffering() {
+        let room = |state: &str, rev: u64| Snapshot {
+            open: true, role: "guest".into(), you: "g-ada".into(), state: state.into(), code: "ABCD2345".into(), rev, ..Default::default()
+        };
+        let mut s = state();
+        s.clock = 1.0;
+        adopt(&mut s, room("joined", 1));
+        let mut tx = Tx::default();
+        let _ = poll(&mut s, 1.0, &mut tx);
+        ui(|u| u.waiting_sent = Some(true));
+        answer_snap_at(&mut s, "/api/room?since=1", Ok(room("reconnecting", 2)), 2.0);
+        clear_sent();
+        let _ = poll(&mut s, 2.0, &mut tx);
+        answer_snap_at(&mut s, "/api/room?since=2", Ok(room("joined", 3)), 3.0);
+        clear_sent();
+        let _ = poll(&mut s, 3.0, &mut tx);
+        assert!(sent_log().iter().any(|(p, b)| p == "/api/room/waiting" && b.contains("\"on\":false")),
+            "after rejoining the guest tells core its player has landed: {:?}", sent_log());
+    }
+
+    /// The host's own player buffering for five seconds catches up to the room's place when it lands, without
+    /// reporting the frozen pre-stall position as a jump that would rewind everyone.
+    #[test]
+    fn a_host_buffering_does_not_report_its_frozen_place_as_a_jump() {
+        let mut s = state();
+        s.account = None;
+        let item = crate::Playing { media_key: "movie|1|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() };
+        s.play(item, vec![]);
+        #[cfg(engine)]
+        let at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10.0_f64.to_bits()));
+        if let Some(p) = s.play.as_mut() {
+            p.opened = true;
+            p.duration = 3_600.0;
+            p.offset = 10.0;
+            #[cfg(engine)]
+            { p.video = Some(Box::new(TimedVideo { surface: rune::NativeSurface::new(), at: at.clone() })); }
+            #[cfg(not(engine))]
+            { p.player = Some(rune::Player::url("about:blank")); }
+        }
+        let media = media_of(&s.play.as_ref().unwrap().item, 3_600.0);
+        let mut view = three_view(media, true, 10_000);
+        view.playback.seq = 2;
+        view.playback.by = "h".into();
+        view.playback.what = "played".into();
+        let snap = Snapshot {
+            open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
+            view: Some(view), ..Default::default()
+        };
+        s.clock = 10.0;
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 1e9);
+        clear_sent();
+        let mut tx = Tx::default();
+        crate::STALLED.set(true);
+        poll(&mut s, 12.0, &mut tx);
+        assert!(!sent_log().iter().any(|(p, _)| p == "/api/room/jump" || p == "/api/room/play"), "a stall is not a report: {:?}", sent_log());
+        crate::STALLED.set(false);
+        poll(&mut s, 15.0, &mut tx);
+        let at_ms = (s.play.as_ref().unwrap().time() * 1000.0).round() as i64;
+        assert!((at_ms - 15_000).abs() <= 50, "the host player landed at the room's expected place, got {at_ms}");
+        assert!(!sent_log().iter().any(|(p, _)| p == "/api/room/jump" || p == "/api/room/play"), "buffering is not reported: {:?}", sent_log());
+        #[cfg(engine)]
+        { at.store(15.1_f64.to_bits(), std::sync::atomic::Ordering::Relaxed); }
+        #[cfg(not(engine))]
+        if let Some(p) = s.play.as_mut() { p.offset = 15.1; }
+        clear_sent();
+        poll(&mut s, 15.1, &mut tx);
+        assert!(!sent_log().iter().any(|(p, _)| p == "/api/room/jump" || p == "/api/room/play"), "no jump after landing: {:?}", sent_log());
     }
 
     #[test]

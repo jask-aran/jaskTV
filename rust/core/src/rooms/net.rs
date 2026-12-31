@@ -1248,6 +1248,7 @@ impl Node {
                     g.conn = None;
                     g.tx = None;
                     g.status = GuestStatus::Reconnecting;
+                    g.waiting = false;
                     g.error = Some(why.into());
                     self.bump_locked(&mut s);
                     true
@@ -1593,6 +1594,7 @@ impl Node {
             match down {
                 Down::View(v) => {
                     if !matches!(g.status, GuestStatus::Ended | GuestStatus::Refused | GuestStatus::Failed) {
+                        if g.status != GuestStatus::Joined { g.waiting = false; }
                         g.status = GuestStatus::Joined;
                         g.error = None;
                         g.refusal = None;
@@ -1825,6 +1827,7 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
                 close = true;
             } else {
                 g.status = GuestStatus::Reconnecting;
+                g.waiting = false;
             }
             node.bump_locked(&mut s);
         }
@@ -3433,6 +3436,66 @@ mod tests {
         assert_eq!(g.snapshot()["view"]["members"].as_array().unwrap().len(), 2, "no second seat was made");
         g.set_join_hook(None);
         g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn a_guest_that_reconnects_while_buffering_is_not_held_back_for_ever() {
+        let h = host();
+        let g = guest("g0000210", "Ada");
+        let other = guest("g0000211", "Bea");
+        joined(&h, &g, "ask-stall", "Ada");
+        joined(&h, &other, "ask-stall-other", "Bea");
+        h.play(&json!({ "media": playing_media(), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "the guest has a synced timeline", |s| !s["sync"].is_null() && !s["view"].is_null());
+        wait_for(&other, "the second guest has a synced timeline", |s| !s["sync"].is_null() && !s["view"].is_null());
+        g.set_waiting(true).unwrap();
+        assert!(g.snapshot()["sync"].is_null(), "buffering holds the room's target back");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_hook = gate.clone();
+        let h2 = h.clone();
+        let weak_g = Arc::downgrade(&g);
+        g.set_join_hook(hook(move |code: &str, hello: &str| {
+            {
+                let (lock, cv) = &*gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !*open {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return Err(Fail::server("the test gate timed out")); }
+                    let (guard, _) = cv.wait_timeout(open, left).unwrap_or_else(|e| e.into_inner());
+                    open = guard;
+                }
+            }
+            let g2 = weak_g.upgrade().ok_or_else(|| Fail::server("gone"))?;
+            let hello_v: Value = serde_json::from_str(hello).map_err(|_| Fail::bad("bad hello"))?;
+            let user = hello_v["id"].as_str().unwrap_or("").to_string();
+            let ask = "resume-stall".to_string();
+            let frame = json!({ "t": "room", "what": "knock", "code": code, "from": { "user": user, "name": "Ada" }, "ask": ask, "hello": hello });
+            h2.heard(&frame.to_string());
+            let reply = h2.plan_answer(&ask, true)?;
+            h2.reserve_answer(&reply)?;
+            let text = reply.reply.clone().ok_or_else(|| Fail::server("no reply"))?;
+            h2.finish_answer(reply);
+            let ans = json!({ "t": "room", "what": "answer", "ask": ask, "reply": text }).to_string();
+            g2.heard(&ans);
+            Ok(ask)
+        }));
+        g.disconnect();
+        wait_for(&g, "the guest notices the drop", |s| s["state"] == "reconnecting");
+        assert!(!g.snapshot()["sync"].is_null(), "losing the link clears the waiting flag instead of hiding the timeline");
+        // The client may send another waiting update while reconnecting; landing must clear it too.
+        g.set_waiting(true).unwrap();
+        assert!(g.snapshot()["sync"].is_null());
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        wait_for(&g, "the guest rejoins and sees the room's target again", |s| s["state"] == "joined" && !s["sync"].is_null());
+        g.set_join_hook(None);
+        g.shutdown_for_test();
+        other.shutdown_for_test();
         h.shutdown_for_test();
     }
 
