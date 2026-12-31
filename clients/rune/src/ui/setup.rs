@@ -356,6 +356,7 @@ impl State {
                 self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label()));
             }
             Added::Mdblist => {
+                self.mdblist_key_edit = rune::TextEdit::new("").secure();
                 self.account_note = Some(crate::t!("MDBList key saved.").into());
                 self.load_settings_keys();
                 self.load_mdblist();
@@ -746,6 +747,23 @@ mod tests {
         assert!(rt.state.prefs.welcomed && rt.state.account_note.as_deref() == Some("MDBList key saved."));
         rt.update(|s, tx| s.follow_phone_form(2e9, tx));
         assert!(rt.state.phone_form.is_none(), "the phone page closes once the TV has moved on");
+    }
+
+    /// A phone saving an MDBList key from Settings clears the key typed on the TV, as saving it there does.
+    #[test]
+    fn a_phone_saves_an_mdblist_key_from_settings_and_clears_the_typed_one() {
+        let mut rt = runtime(false, |s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Sources);
+            s.settings_form = Some("mdblist");
+            s.mdblist_key_edit = rune::TextEdit::new("secret").secure();
+        });
+        assert_eq!(rt.state.phone_form_name(), "mdblist");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({
+            "open": true, "qr": [], "added": { "what": "mdblist", "form": "mdblist" } }), tx));
+        assert_eq!(rt.state.settings_form, None, "the key form closes when the phone filled it in");
+        assert!(rt.state.mdblist_key_edit.text.is_empty(), "the key typed on the TV is gone");
+        assert_eq!(rt.state.account_note.as_deref(), Some(crate::t!("MDBList key saved.")));
     }
 
     /// A phone adding an add-on from Settings closes the TV's form and clears what was typed there, as adding it there does.
