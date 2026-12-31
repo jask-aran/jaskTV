@@ -7,7 +7,7 @@
 //! 4 MiB, and the text is read by the same reader as OpenSubtitles' files (subtitles/read.rs).
 
 use super::*;
-use super::addons::{clean_text, gated, local_authority, Addons, Manifest, ManifestResource};
+use super::addons::{gated, local_authority, Addons, Cleanse, Manifest, ManifestResource};
 use std::io::Read;
 
 // Included here rather than reached through api::subtitles, whose `mod read` is private to that module.
@@ -92,13 +92,13 @@ impl SubtitleAddons {
     /// add-on is contacted for subtitles, and only add-ons whose manifest declares the resource are asked.
     pub(super) fn offers(&self, core: &Core, addons: &Addons, show: bool, video: &str, hash: Option<&str>, size: Option<u64>) -> (Vec<Offer>, Vec<String>) {
         let all: Vec<_> = addons.manifests(core).into_iter().map(|(a, m)| (a.id.clone(), a.name.clone(), a, m)).collect();
-        let owners: HashMap<String, (Option<String>, String)> = all.iter()
-            .map(|(id, _, a, _)| (id.clone(), (a.origin(), a.manifest_url().to_string()))).collect();
+        let owners: HashMap<String, (Option<String>, Cleanse)> = all.iter()
+            .map(|(id, _, a, _)| (id.clone(), (a.origin(), Cleanse::of(a.manifest_url())))).collect();
         let (mut offers, silent) = self.offer_list(all, |a, res, kind, id, extra| addons.resource_json(core, a, res, kind, id, extra), show, video, hash, size);
         let clean = |o: &mut Offer| {
-            if let Some((owner, manifest)) = owners.get(&o.addon_id) {
+            if let Some((owner, cleanse)) = owners.get(&o.addon_id) {
                 o.owner = owner.clone();
-                o.name = clean_text(&o.name, manifest, &o.language);
+                o.name = cleanse.clean(&o.name, &o.language);
             }
         };
         for o in &mut offers { clean(o); }

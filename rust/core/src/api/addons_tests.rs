@@ -336,6 +336,23 @@ fn addons_are_asked_once_and_a_broken_one_hides_nothing() {
 }
 
 #[test]
+fn a_stream_answers_manifest_words_are_worked_out_once_for_all_its_fields() {
+    let manifest = "https://two.example/SECRETKEY99-x/manifest.json?token=topsecret";
+    let many: Vec<Value> = (0..60).map(|i| json!({
+        "name": format!("SECRETKEY99-x copy {i} 1080p"),
+        "title": format!("Film {i} 1080p SECRETKEY99-x"),
+        "url": format!("https://a.example/{i}"),
+        "behaviorHints": { "filename": format!("SECRETKEY99-x.{i}.mkv") },
+    })).collect();
+    cleanse_builds(true);
+    let s = read_streams_for(&json!({ "streams": many }), manifest, None);
+    assert_eq!(cleanse_builds(false), 1, "the manifest's key words were re-read for each field of each stream");
+    assert_eq!(s.len(), 60);
+    assert!(s.iter().all(|x| !x.name.contains("SECRETKEY99") && !x.file.contains("SECRETKEY99") && !x.version.contains("SECRETKEY99")),
+        "a key stayed in a display field: {:?}", s[0].name);
+}
+
+#[test]
 fn a_long_answer_is_cut_but_not_what_was_used() {
     let many: Vec<Value> = (0..40).map(|i| json!({ "name": "A\n1080p", "title": format!("Film {i} 1080p"), "url": format!("https://a.example/{i}") }))
         .chain([json!({ "name": "A\n720p", "title": "Film 720p", "url": "https://a.example/x" })]).collect();

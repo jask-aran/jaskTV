@@ -451,50 +451,84 @@ pub(super) fn safe_name(name: &str, manifest: &str) -> String {
     }
 }
 
-/// The words of a manifest address that must not reach the app: its bare and base forms, and every key-bearing part.
-fn secret_needles(manifest: &str) -> Vec<String> {
-    let lower = manifest.to_lowercase();
-    let bare = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r);
-    let endpoint = bare.split_once('?').map_or(bare, |(b, _)| b);
-    let base = endpoint.trim_end_matches("/manifest.json");
-    let mut all: Vec<String> = key_parts(&lower);
-    for extra in [bare, base] {
-        if extra.len() >= 6 && !all.iter().any(|p| p == extra) {
-            all.push(extra.to_string());
-        }
-    }
-    all.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    all
+#[cfg(test)]
+thread_local! {
+    static CLEANSE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A display word from an add-on with every key-bearing piece of its address taken out; `fallback` when nothing is left.
-pub(super) fn clean_text(text: &str, manifest: &str, fallback: &str) -> String {
-    let text = text.trim();
-    if text.is_empty() {
-        return fallback.to_string();
-    }
-    if manifest.is_empty() || !echoes_address(text, manifest) {
-        return text.to_string();
-    }
-    if !text.is_ascii() {
-        return fallback.to_string();
-    }
-    let lower = text.to_ascii_lowercase();
-    let needles = secret_needles(manifest);
-    let mut out = String::new();
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(n) = needles.iter().find(|n| lower[i..].starts_with(n.as_str())) {
-            out.push('…');
-            i += n.len();
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+#[cfg(test)]
+fn cleanse_builds(reset: bool) -> usize {
+    CLEANSE_BUILDS.with(|c| {
+        let n = c.get();
+        if reset { c.set(0); }
+        n
+    })
+}
+
+/// One manifest address's words, worked out once for every display field of one answer: its bare and base forms for
+/// spotting an echo, and its key-bearing pieces as needles, longest first.
+pub(super) struct Cleanse {
+    empty: bool,
+    bare: String,
+    base: String,
+    keys: Vec<String>,
+    needles: Vec<String>,
+}
+
+impl Cleanse {
+    pub(super) fn of(manifest: &str) -> Cleanse {
+        #[cfg(test)]
+        CLEANSE_BUILDS.with(|c| c.set(c.get() + 1));
+        let lower = manifest.to_lowercase();
+        let bare = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r).to_string();
+        let base = bare.split_once('?').map_or(bare.as_str(), |(b, _)| b).trim_end_matches("/manifest.json").to_string();
+        let keys = key_parts(&lower);
+        let mut needles = keys.clone();
+        for extra in [bare.as_str(), base.as_str()] {
+            if extra.len() >= 6 && !needles.iter().any(|p| p == extra) {
+                needles.push(extra.to_string());
+            }
         }
+        needles.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        Cleanse { empty: manifest.is_empty(), bare, base, keys, needles }
     }
-    let cleaned = out.trim().to_string();
-    if cleaned.is_empty() { fallback.to_string() } else { cleaned }
+
+    fn echoes(&self, name_lower: &str) -> bool {
+        name_lower.contains(&self.bare) || (!self.base.is_empty() && name_lower.contains(&self.base))
+            || self.keys.iter().any(|part| name_lower.contains(part.as_str()))
+    }
+
+    /// A display word from this add-on with every key-bearing piece of its address taken out; `fallback` when nothing is left.
+    pub(super) fn clean(&self, text: &str, fallback: &str) -> String {
+        let text = text.trim();
+        if text.is_empty() {
+            return fallback.to_string();
+        }
+        if self.empty {
+            return text.to_string();
+        }
+        let lower = text.to_lowercase();
+        if !self.echoes(&lower) {
+            return text.to_string();
+        }
+        if !text.is_ascii() {
+            return fallback.to_string();
+        }
+        let mut out = String::new();
+        let mut i = 0;
+        while i < text.len() {
+            if let Some(n) = self.needles.iter().find(|n| lower[i..].starts_with(n.as_str())) {
+                out.push('…');
+                i += n.len();
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        let cleaned = out.trim().to_string();
+        if cleaned.is_empty() { fallback.to_string() } else { cleaned }
+    }
 }
 
 /// A URL with an HTTP(S) scheme, a host, no embedded login, whitespace or control bytes.
@@ -1205,6 +1239,7 @@ fn read_streams_for(answer: &Value, manifest: &str, until: Option<Instant>) -> V
     let mut out: Vec<Stream> = Vec::new();
     let mut picks: HashMap<String, usize> = HashMap::new();
     let mut scanned = 0;
+    let cleanse = Cleanse::of(manifest);
     let clipped = |v: &Value, most: usize| -> String {
         let Some(text) = v.as_str() else { return String::new() };
         text.trim().chars().take(most).collect()
@@ -1217,10 +1252,10 @@ fn read_streams_for(answer: &Value, manifest: &str, until: Option<Instant>) -> V
         if until.is_some_and(|at| Instant::now() >= at) {
             break;
         }
-        let name = clean_text(&clipped(&s["name"], FIELD), manifest, "Add-on");
+        let name = cleanse.clean(&clipped(&s["name"], FIELD), "Add-on");
         let about_raw = Some(clipped(&s["description"], ABOUT_FIELD)).filter(|d| !d.is_empty())
             .unwrap_or_else(|| clipped(&s["title"], ABOUT_FIELD));
-        let about = clean_text(&about_raw, manifest, "");
+        let about = cleanse.clean(&about_raw, "");
         let hints = &s["behaviorHints"];
         let url = s["url"].as_str().map(str::trim).filter(|u| {
             u.len() <= URL_FIELD && (u.starts_with("http://") || u.starts_with("https://")) && web_url(u)
@@ -1246,11 +1281,11 @@ fn read_streams_for(answer: &Value, manifest: &str, until: Option<Instant>) -> V
         }
         let first = about.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
         // A renamed file says less of itself than the release it is from.
-        let hint_file = clean_text(&clipped(&hints["filename"], FIELD), manifest, "");
+        let hint_file = cleanse.clean(&clipped(&hints["filename"], FIELD), "");
         let file = Some(hint_file).filter(|f| !f.is_empty() && (super::quality(f) > 0 || super::quality(&first) == 0))
             .or(Some(first).filter(|f| !f.is_empty()))
             .unwrap_or_else(|| name.replace('\n', " "));
-        let file = clean_text(&file, manifest, "Add-on");
+        let file = cleanse.clean(&file, "Add-on");
         let all = format!("{file}\n{name}\n{about}");
         let quality = match super::quality(&file) { 0 => super::quality(&all), q => q };
         let label = super::sources::picture(&all).1;
@@ -1274,7 +1309,7 @@ fn read_streams_for(answer: &Value, manifest: &str, until: Option<Instant>) -> V
             m
         });
         let version = if quality > 0 { label } else { name.lines().last().unwrap_or("").trim().to_string() };
-        let version = clean_text(&version, manifest, "Add-on");
+        let version = cleanse.clean(&version, "Add-on");
         out.push(Stream {
             pick, url, magnet, hash: if torrent { hash } else { String::new() }, headers, version,
             size: hints["videoSize"].as_f64().filter(|n| *n > 0.0).map(|n| n as u64).or_else(|| jasktv_engine::release::size_in(&about)),
