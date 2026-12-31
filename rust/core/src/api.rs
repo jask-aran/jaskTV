@@ -959,7 +959,7 @@ enum IdleShow {
 #[derive(Debug)]
 enum RestEvent {
     Entered(Duration),
-    Done(Duration, u64),
+    Done(Duration, u64, usize),
 }
 
 /// Rests the catalogue loop until the VOD lists move past `seen` or `wait` ends, returning the version then.
@@ -1155,7 +1155,7 @@ impl Api {
                     let mut rest = self.catalogue_rest.lock().unwrap();
                     let emptied = match rest.as_mut() {
                         Some((waits, events)) => {
-                            let _ = events.send(RestEvent::Done(at.elapsed(), now));
+                            let _ = events.send(RestEvent::Done(at.elapsed(), now, core.provider.vod_checks()));
                             waits.is_empty()
                         }
                         None => false,
@@ -7884,14 +7884,13 @@ mod catalogue_wait_tests {
             std::thread::sleep(Duration::from_millis(100));
             noisy.spurious_vod_wake_for_test();
         });
-        let (quiet, quiet_now) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
-            RestEvent::Done(elapsed, now) => (elapsed, now),
+        let (quiet, quiet_now, checks) = match rx.recv_timeout(Duration::from_secs(3)).expect("the quiet wait ended") {
+            RestEvent::Done(elapsed, now, checks) => (elapsed, now, checks),
             RestEvent::Entered(_) => panic!("the catalogue loop entered another wait before the first ended"),
         };
         noise.join().unwrap();
         assert_eq!(quiet_now, seen, "nothing changed during the quiet wait");
         assert!(quiet >= Duration::from_millis(1100), "the catalogue loop's wait ended early after {quiet:?}");
-        let checks = p.vod_checks();
         assert_eq!(checks, 1, "the catalogue loop's quiet wait checked {checks} times, not once");
         match rx.recv_timeout(Duration::from_secs(2)).expect("the catalogue loop rested again") {
             RestEvent::Entered(wait) => assert_eq!(wait, Duration::from_secs(5)),
@@ -7903,7 +7902,7 @@ mod catalogue_wait_tests {
             other.vod_moved_for_test();
         });
         let (elapsed, now) = match rx.recv_timeout(Duration::from_secs(2)).expect("the VOD move woke the wait") {
-            RestEvent::Done(elapsed, now) => (elapsed, now),
+            RestEvent::Done(elapsed, now, _) => (elapsed, now),
             RestEvent::Entered(_) => panic!("the catalogue loop entered another wait instead of waking"),
         };
         mover.join().unwrap();
