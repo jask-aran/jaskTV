@@ -262,6 +262,10 @@ fn folder_of(core: &Core) -> PathBuf {
     core.library.as_ref().map(|l| l.folder()).unwrap_or_else(|| crate::base_dir().join("recordings"))
 }
 
+/// Recording is switched off in this version: no recorder starts, nothing is recovered or removed, and its routes answer
+/// 404. The app hides it by the same switch (`recordings::enabled`). The tests run with it on.
+pub(crate) const ON: bool = cfg!(test);
+
 /// Where this core keeps the marker of its running recordings: in its data folder, beside its state.
 pub(crate) fn active_path(core: &Core) -> PathBuf {
     core.link.data_dir().join("active.json")
@@ -1418,6 +1422,7 @@ fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query,
 
 /// At startup: only when the account has recording records does anything get registered or start.
 pub(crate) fn start(core: &Arc<Core>) {
+    if !ON { return; }
     let any = core.link.synced(|s| s.shared.keys().any(|(c, _)| c == "rec"));
     if !any {
         return;

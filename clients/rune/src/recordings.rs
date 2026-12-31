@@ -534,8 +534,12 @@ pub(crate) fn warning(verb: &str, watchers: &[Who], devices: &[String]) -> Strin
 
 // ---- State: loading and sending -----------------------------------------------------------------------------------
 
+/// Recording is switched off in this version (core has the same switch, `recordings_routes::ON`): what removes and
+/// recovers files isn't proven yet. The tests run with it on.
+const ON: bool = cfg!(test);
+
 /// Whether recording screens and their routes exist here: the website's preview has no core to record or send.
-pub(crate) fn enabled() -> bool { !crate::ui::settings::preview() }
+pub(crate) fn enabled() -> bool { ON && !crate::ui::settings::preview() }
 
 /// Where the lists are drawn or a clash could take a viewer's stream: the Library, anywhere in Settings (its list's
 /// line says what is scheduled), while a clash is held over any page, and while a stream is playing so a clash over

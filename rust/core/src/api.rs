@@ -1516,6 +1516,7 @@ impl Api {
                 return Some((200, crate::reminders::answer(&core.link, &v, now_ms())));
             }
             ["downloads", rest @ ..] => return Some(downloads::answer(core, rest, query, body)),
+            ["recordings", ..] if !crate::recordings_routes::ON => return Some((404, json!({ "error": "Recording is switched off in this version." }))),
             ["recordings", rest @ ..] => {
                 if let Some(owned) = self.core() {
                     return Some(crate::recordings_routes::answer_method(&owned, rest, query, body, method));

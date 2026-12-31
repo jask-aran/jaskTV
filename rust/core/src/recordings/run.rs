@@ -2196,6 +2196,7 @@ fn wait_events(timeout: Option<Duration>) {
 
 /// Starts the coordinator thread only if the account already has a recording rule or job. No thread exists before.
 pub(crate) fn start(core: &Arc<crate::Core>) -> bool {
+    if !crate::recordings_routes::ON { return false; }
     let has = core.link.synced(|s| {
         s.shared.keys().any(|(c, k)| c == "rec" && (k.starts_with("rule|") || k.starts_with("job|")))
     });
