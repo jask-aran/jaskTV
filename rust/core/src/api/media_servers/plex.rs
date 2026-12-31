@@ -1,6 +1,6 @@
 //! Plex Media Server: library sections, timelines and scrobbles. Only movie and show sections are read.
 
-use super::{address, agent, connections, prefix, valid_item, valid_user, Catalog, Connection, Kind, ServerAdapter};
+use super::{address, agent, connection_current, connections, prefix, valid_item, valid_user, Catalog, Connection, Kind, ServerAdapter};
 use crate::link::Link;
 use crate::Core;
 use serde_json::{json, Value};
@@ -36,6 +36,7 @@ struct ReportState {
 
 struct Report {
     connection: Connection,
+    link: Option<Arc<Link>>,
     client_id: String,
     item: String,
     ms: i64,
@@ -409,7 +410,14 @@ fn fetch_metadata(conn: &Connection, client_id: &str, item: &str) -> Result<Valu
         .ok_or_else(|| "Plex didn't return that item.".to_string())
 }
 
+fn report_current(report: &Report) -> bool {
+    report.link.as_ref().is_none_or(|link| connection_current(link, Kind::Plex, &report.connection))
+}
+
 fn send_report(report: &Report) {
+    if !report_current(report) {
+        return;
+    }
     let duration = if report.duration > 0 {
         report.duration
     } else {
@@ -421,21 +429,39 @@ fn send_report(report: &Report) {
     let watched = report.final_ && duration > 0 && i128::from(report.ms.max(0)) * 100 >= i128::from(duration) * 80;
     let tries = if report.final_ { 3 } else { 1 };
     for i in 0..tries {
+        if !report_current(report) {
+            return;
+        }
         if send_request("POST", &timeline, &report.connection, &report.client_id) {
             break;
         }
         if i + 1 < tries {
+            if !report_current(report) {
+                return;
+            }
             std::thread::sleep(Duration::from_secs(2));
+            if !report_current(report) {
+                return;
+            }
         }
     }
     if watched {
         let scrobble = scrobble_url(&report.connection.base, &report.item);
         for i in 0..3 {
+            if !report_current(report) {
+                return;
+            }
             if send_request("PUT", &scrobble, &report.connection, &report.client_id) {
                 break;
             }
             if i + 1 < 3 {
+                if !report_current(report) {
+                    return;
+                }
                 std::thread::sleep(Duration::from_secs(2));
+                if !report_current(report) {
+                    return;
+                }
             }
         }
     }
@@ -444,6 +470,7 @@ fn send_report(report: &Report) {
 impl Plex {
     fn forget(&self, conn: &Connection) {
         self.info.lock().unwrap().retain(|(key, _), _| key != &conn.key);
+        self.reports.0.lock().unwrap().entries.retain(|r| r.connection.key != conn.key);
     }
 
     fn refresh_link(&self, link: &Link, client_id: &str, conn: &Connection) -> Result<Catalog, String> {
@@ -568,13 +595,17 @@ impl Plex {
     }
 
     fn report_at(&self, conn: &Connection, client_id: &str, item: &str, ms: i64, final_: bool) {
+        self.report_at_link(None, conn, client_id, item, ms, final_);
+    }
+
+    fn report_at_link(&self, link: Option<Arc<Link>>, conn: &Connection, client_id: &str, item: &str, ms: i64, final_: bool) {
         let duration = self
             .info
             .lock()
             .unwrap()
             .get(&(conn.key.clone(), format!("{}{item}", prefix(Kind::Plex, conn))))
             .map_or(0, |info| info.duration);
-        let report = Report { connection: conn.clone(), client_id: client_id.to_string(), item: item.to_string(), ms: ms.max(0), final_, duration };
+        let report = Report { connection: conn.clone(), link, client_id: client_id.to_string(), item: item.to_string(), ms: ms.max(0), final_, duration };
         {
             let mut state = self.reports.0.lock().unwrap();
             if !report.final_ {
@@ -601,7 +632,9 @@ impl Plex {
                     }
                 }
             };
-            send_report(&report);
+            if report_current(&report) {
+                send_report(&report);
+            }
         });
         if spawned.is_err() {
             let mut state = self.reports.0.lock().unwrap();
@@ -669,7 +702,7 @@ impl ServerAdapter for Plex {
     }
 
     fn report(&self, core: &Core, conn: &Connection, id: &str, ms: i64, final_: bool) {
-        self.report_at(conn, &client_id(core), id, ms, final_);
+        self.report_at_link(Some(core.link.clone()), conn, &client_id(core), id, ms, final_);
     }
 
     fn action(&self, core: &Core, action: &str, body: Option<&[u8]>) -> (u16, Value) {
@@ -1085,6 +1118,31 @@ mod tests {
         assert!(failed.1.get("error").is_some());
         assert!(!failed.1["error"].as_str().unwrap().contains("bad"));
         assert_eq!(connections(&link, Kind::Plex).len(), 1, "a rejected token adds nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disconnected_plex_connection_stops_retrying_queued_reports() {
+        let (link, dir) = link("disconnect-report");
+        let hook = link.clone();
+        let fake = Fake::start(move |_, url| {
+            if url.starts_with("/:/timeline") {
+                let _ = hook.remove_and_share("st", Kind::Plex.setting(), |_| {});
+                (500, String::new())
+            } else {
+                (200, String::new())
+            }
+        });
+        let c = conn(&fake.base, "tok");
+        link.put_record("st", Kind::Plex.setting(), json!({ "base": c.base.clone(), "token": c.token.clone(), "user": c.user.clone(), "name": c.name.clone() })).unwrap();
+        let p = Plex::default();
+        p.info.lock().unwrap().insert((c.key.clone(), format!("{}{}", prefix(Kind::Plex, &c), "101")), ItemInfo { duration: 60000, part: None });
+        p.report_at_link(Some(link.clone()), &c, "client", "101", 59000, true);
+        wait_idle(&p);
+        let requests = fake.requests();
+        let timelines = requests.iter().filter(|(m, u, _)| m == "POST" && u.starts_with("/:/timeline")).count();
+        assert_eq!(timelines, 1, "the report was retried after the server was disconnected");
+        assert!(!requests.iter().any(|(m, u, _)| m == "PUT" && u.starts_with("/:/scrobble")), "a disconnected server must not be scrobbled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

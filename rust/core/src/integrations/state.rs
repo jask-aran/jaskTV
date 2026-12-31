@@ -13,6 +13,22 @@ use std::sync::{Arc, Mutex};
 const LEASE_MS: i64 = 5 * 60_000;
 static MUTATE: Mutex<()> = Mutex::new(());
 static RUNNING: Mutex<(BTreeSet<(Service, String)>, BTreeSet<(Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
+static EPOCHS: Mutex<BTreeMap<(Service, String), u64>> = Mutex::new(BTreeMap::new());
+
+fn epoch(service: Service, profile: &str) -> u64 {
+    EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).get(&(service, profile.to_string())).copied().unwrap_or(0)
+}
+
+/// Stop workers already running for this profile and service; the next one starts from the new connection.
+pub(crate) fn invalidate(service: Service, profile: &str) {
+    let mut all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = all.entry((service, profile.to_string())).or_insert(0);
+    *n = n.wrapping_add(1);
+}
+
+fn alive(store: &dyn Store, service: Service, profile: &str, seen: u64) -> bool {
+    epoch(service, profile) == seen && read_connection(store, service, profile).is_some()
+}
 
 /// What a media key resolves to: show flag, TMDB id, season and episode for a show.
 pub(crate) type Target = (bool, i64, Option<i32>, Option<i32>);
@@ -73,6 +89,9 @@ pub(crate) struct State {
     pub last_error: Option<String>,
     #[serde(rename = "lastSync")]
     pub last_sync: Option<i64>,
+    /// Entries the service did not recognise on the last push; they stay pending for a retry.
+    #[serde(default)]
+    pub unresolved: Vec<Play>,
 }
 
 /// Per-event settings to write and remove together; puts go first so an acknowledged play's mark lands before its
@@ -135,8 +154,7 @@ impl LinkStore {
         LinkStore { link: core.link.clone(), core: Some(core.clone()), base: crate::base_dir() }
     }
 
-    #[cfg(test)]
-    fn from_link(link: Arc<Link>) -> Self {
+    pub(crate) fn from_link(link: Arc<Link>) -> Self {
         LinkStore { link, core: None, base: crate::base_dir() }
     }
 
@@ -788,6 +806,7 @@ fn write_state_changes(service: Service, profile: &str, before: &Loaded, after: 
         pending: Vec::new(),
         last_error: after.last_error.clone(),
         last_sync: after.last_sync,
+        unresolved: after.unresolved.clone(),
     };
     let value = serde_json::to_value(&meta).map_err(|e| e.to_string())?;
     puts.push((service.state_key(profile), value));
@@ -961,6 +980,13 @@ fn merge_state(mut base: State, local: State) -> State {
     base.cursor = base.cursor.take().or(local.cursor);
     base.last_error = base.last_error.take().or(local.last_error);
     base.last_sync = base.last_sync.or(local.last_sync);
+    let mut unresolved: Vec<Play> = Vec::new();
+    for play in base.unresolved.into_iter().chain(local.unresolved) {
+        if !unresolved.iter().any(|p| p.key() == play.key()) {
+            unresolved.push(play);
+        }
+    }
+    base.unresolved = unresolved;
     base
 }
 
@@ -1013,10 +1039,12 @@ fn commit(
     done: &BTreeSet<String>,
     removed: &[Play],
     cursor: Option<Value>,
+    rejected: &[Play],
 ) -> Result<(), String> {
     let done_c = done.clone();
     let removed_c = removed.to_vec();
     let cursor_c = cursor.clone();
+    let rejected_c = rejected.to_vec();
     let mutate = |state: &mut State| {
         for key in &done_c {
             state.sent.insert(key.clone(), true);
@@ -1040,7 +1068,18 @@ fn commit(
         if let Some(cursor) = &cursor_c {
             state.cursor = Some(cursor.clone());
         }
-        state.last_error = None;
+        let mut unresolved: Vec<Play> = Vec::new();
+        for play in &rejected_c {
+            if !unresolved.iter().any(|p| p.key() == play.key()) {
+                unresolved.push(play.clone());
+            }
+        }
+        state.unresolved = unresolved;
+        state.last_error = if rejected_c.is_empty() {
+            None
+        } else {
+            Some(format!("{} history item(s) were not accepted; they stay pending to retry.", rejected_c.len()))
+        };
         state.last_sync = Some(store.now());
     };
     let check = |state: &State| {
@@ -1084,6 +1123,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     if !claim(store, service, profile) {
         return Ok(());
     }
+    let seen = epoch(service, profile);
     let before = {
         let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
@@ -1095,7 +1135,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
             return Err(e);
         }
     };
-    if read_connection(store, service, profile).is_none() {
+    if !alive(store, service, profile, seen) {
         return Ok(());
     }
     if !lease_valid(store, service, profile) {
@@ -1135,21 +1175,27 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         }
     }
     if !plan.union.is_empty() {
-        if read_connection(store, service, profile).is_none() {
+        if !alive(store, service, profile, seen) {
             return Ok(());
         }
         store.put_watched(profile, &plan.union)?;
     }
     let mut cursor = pulled.cursor.clone();
+    let mut rejected: Vec<Play> = Vec::new();
+    let mut rejected_removals: Vec<Play> = Vec::new();
     if !plan.push.is_empty() {
+        if !alive(store, service, profile, seen) {
+            return Ok(());
+        }
         if !lease_valid(store, service, profile) {
             return Err("another device took over the sync".into());
         }
         match svc.push(profile, &plan.push) {
-            Ok(Ack { cursor: c }) => {
-                if c.is_some() {
-                    cursor = c;
+            Ok(ack) => {
+                if ack.cursor.is_some() {
+                    cursor = ack.cursor;
                 }
+                rejected.extend(ack.rejected);
             }
             Err(e) => {
                 note_error(store, service, profile, &e);
@@ -1158,14 +1204,19 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         }
     }
     if !remove.is_empty() {
+        if !alive(store, service, profile, seen) {
+            return Ok(());
+        }
         if !lease_valid(store, service, profile) {
             return Err("another device took over the sync".into());
         }
         match svc.remove(profile, &remove) {
-            Ok(Ack { cursor: c }) => {
-                if c.is_some() {
-                    cursor = c;
+            Ok(ack) => {
+                if ack.cursor.is_some() {
+                    cursor = ack.cursor;
                 }
+                rejected_removals.extend(ack.rejected.iter().cloned());
+                rejected.extend(ack.rejected);
             }
             Err(e) => {
                 note_error(store, service, profile, &e);
@@ -1173,12 +1224,13 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
             }
         }
     }
-    if read_connection(store, service, profile).is_none() {
+    if !alive(store, service, profile, seen) {
         return Ok(());
     }
     if !lease_valid(store, service, profile) {
         return Err("another device took over the sync".into());
     }
+    let rejected_keys: BTreeSet<String> = rejected.iter().map(Play::key).collect();
     let done: BTreeSet<String> = plan
         .push
         .iter()
@@ -1186,8 +1238,10 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         .chain(local.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .map(Play::key)
         .chain(resolved)
+        .filter(|key| !rejected_keys.contains(key))
         .collect();
-    commit(store, service, profile, &done, &commit_removed, cursor)
+    commit_removed.retain(|p| !rejected_removals.iter().any(|r| r.key() == p.key()));
+    commit(store, service, profile, &done, &commit_removed, cursor, &rejected)
 }
 
 /// Queue a local play (or a removal, confirmed only after the person said yes) without any network call except the
@@ -1236,6 +1290,16 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
     store.change_settings(batch)
 }
 
+/// Disconnect one service: remove its connection, sync state and every pending and sent record, and stop workers.
+pub(crate) fn disconnect(store: &dyn Store, service: Service, profile: &str) -> Result<(), String> {
+    let mut keys = vec![service.connection_key(profile), service.state_key(profile)];
+    for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
+        keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
+    }
+    invalidate(service, profile);
+    store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
+}
+
 /// Forget a deleted profile's connections and sync states for both services.
 pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), String> {
     let mut keys = Vec::new();
@@ -1245,8 +1309,14 @@ pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), Str
         for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
             keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
         }
+        invalidate(service, profile);
     }
     store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
+}
+
+/// Forget a deleted profile without needing a running core.
+pub(crate) fn forget_link(link: &Arc<Link>, profile: &str) -> Result<(), String> {
+    forget_profile(&LinkStore::from_link(link.clone()), profile)
 }
 
 /// What `trigger` starts: scan only, no request. Each connected profile+service gets one one-shot thread, and a
@@ -1701,6 +1771,7 @@ mod tests {
     struct TestService {
         pulls: Mutex<usize>,
         pushes: Mutex<Vec<Vec<Play>>>,
+        rejects: Mutex<Vec<Play>>,
         removes: Mutex<Vec<Vec<Play>>>,
         remote: Mutex<Vec<Play>>,
         offline: Mutex<bool>,
@@ -1713,6 +1784,7 @@ mod tests {
             TestService {
                 pulls: Mutex::new(0),
                 pushes: Mutex::new(Vec::new()),
+                rejects: Mutex::new(Vec::new()),
                 removes: Mutex::new(Vec::new()),
                 remote: Mutex::new(Vec::new()),
                 offline: Mutex::new(false),
@@ -1747,9 +1819,12 @@ mod tests {
             if *self.offline.lock().unwrap() {
                 return Err("offline".into());
             }
-            self.pushes.lock().unwrap().push(plays.to_vec());
-            self.remote.lock().unwrap().extend_from_slice(plays);
-            Ok(Ack::default())
+            let rejected = self.rejects.lock().unwrap().clone();
+            let keep: Vec<Play> = plays.iter().filter(|p| !rejected.iter().any(|r| r.key() == p.key())).cloned().collect();
+            let bad: Vec<Play> = plays.iter().filter(|p| rejected.iter().any(|r| r.key() == p.key())).cloned().collect();
+            self.pushes.lock().unwrap().push(keep.clone());
+            self.remote.lock().unwrap().extend_from_slice(&keep);
+            Ok(Ack { cursor: None, rejected: bad })
         }
 
         fn remove(&self, _profile: &str, plays: &[Play]) -> Result<Ack, String> {
@@ -1812,7 +1887,7 @@ mod tests {
             }
             self.pushes.lock().unwrap().push(plays.to_vec());
             self.remote.lock().unwrap().extend_from_slice(plays);
-            Ok(Ack { cursor: None })
+            Ok(Ack { cursor: None, rejected: Vec::new() })
         }
 
         fn remove(&self, _profile: &str, plays: &[Play]) -> Result<Ack, String> {
@@ -1821,7 +1896,7 @@ mod tests {
             }
             self.removes.lock().unwrap().push(plays.to_vec());
             self.remote.lock().unwrap().retain(|p| !plays.iter().any(|r| r.identity() == p.identity()));
-            Ok(Ack { cursor: None })
+            Ok(Ack { cursor: None, rejected: Vec::new() })
         }
     }
 
@@ -2176,17 +2251,74 @@ mod tests {
     }
 
     #[test]
+    fn rejected_history_entries_stay_pending_and_show_a_partial_result() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = TestService::new();
+        queue(&memory, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        queue(&memory, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
+        *fake.rejects.lock().unwrap() = vec![film(2, 200)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let state = memory.state(Service::Trakt, "main");
+        assert_eq!(state.pending.iter().map(Pending::play).collect::<Vec<_>>(), vec![film(2, 200)], "only the rejected play stays pending");
+        assert!(state.sent.contains_key(&film(1, 100).key()) && !state.sent.contains_key(&film(2, 200).key()), "only accepted entries are marked sent");
+        assert_eq!(state.unresolved, vec![film(2, 200)]);
+        assert!(state.last_error.as_deref().is_some_and(|e| e.contains("retry")), "a partial result tells the person to retry");
+
+        fake.rejects.lock().unwrap().clear();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let state = memory.state(Service::Trakt, "main");
+        assert!(state.pending.is_empty() && state.unresolved.is_empty() && state.last_error.is_none());
+        assert!(state.sent.contains_key(&film(2, 200).key()));
+        assert_eq!(fake.pushes.lock().unwrap()[1], vec![film(2, 200)], "the retry sends only the unresolved entry");
+    }
+
+    #[test]
+    fn disconnecting_removes_pending_and_sent_records_and_stops_an_in_flight_sync() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "old");
+        queue(&memory, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        memory.0.lock().unwrap().settings.insert(format!("{}Sent:main:{}", Service::Trakt.name(), film(9, 900).key()), json!(true));
+        disconnect(&memory, Service::Trakt, "main").unwrap();
+        assert!(memory.setting(&Service::Trakt.connection_key("main")).is_none());
+        assert!(memory.setting(&Service::Trakt.state_key("main")).is_none());
+        assert!(memory.settings_with_prefix(&pending_prefix(Service::Trakt, "main")).is_empty());
+        assert!(memory.settings_with_prefix(&sent_prefix(Service::Trakt, "main")).is_empty(), "sent marks of the old account do not suppress the next account's upload");
+
+        memory.connect(Service::Trakt, "main", "old");
+        queue(&memory, Service::Trakt, "main", &film(1, 100), false, false).unwrap();
+        let fake = TestService::new();
+        let m = memory.clone();
+        *fake.on_pull.lock().unwrap() = Some(Box::new(move || {
+            disconnect(&m, Service::Trakt, "main").unwrap();
+            m.connect(Service::Trakt, "main", "new");
+            queue(&m, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
+        }));
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert_eq!(fake.push_count(), 0, "a worker opened before the disconnect must not send with the new connection");
+        let state = memory.state(Service::Trakt, "main");
+        assert_eq!(state.pending.iter().map(Pending::play).collect::<Vec<_>>(), vec![film(2, 200)]);
+        assert!(state.sent.is_empty());
+    }
+
+    #[test]
     fn a_deleted_profiles_connections_and_state_are_removed() {
         let memory = Memory::new(true);
         memory.connect(Service::Trakt, "sam", "secret");
+        memory.connect(Service::Simkl, "sam", "secret");
         queue(&memory, Service::Trakt, "sam", &film(6, 600), false, false).unwrap();
+        queue(&memory, Service::Simkl, "sam", &film(6, 600), false, false).unwrap();
+        memory.0.lock().unwrap().settings.insert(format!("{}Sent:sam:{}", Service::Simkl.name(), film(8, 800).key()), json!(true));
         assert_eq!(memory.state(Service::Trakt, "sam").pending.len(), 1);
         memory.0.lock().unwrap().change_calls = 0;
         forget_profile(&memory, "sam").unwrap();
         assert_eq!(memory.0.lock().unwrap().change_calls, 1, "forget removes all its records in one batch");
-        assert!(memory.setting(&Service::Trakt.connection_key("sam")).is_none());
-        assert!(memory.setting(&Service::Trakt.state_key("sam")).is_none());
-        assert!(memory.state(Service::Trakt, "sam").pending.is_empty(), "per-event pending records are removed too");
+        for service in [Service::Trakt, Service::Simkl] {
+            assert!(memory.setting(&service.connection_key("sam")).is_none());
+            assert!(memory.setting(&service.state_key("sam")).is_none());
+            assert!(memory.settings_with_prefix(&pending_prefix(service, "sam")).is_empty());
+            assert!(memory.settings_with_prefix(&sent_prefix(service, "sam")).is_empty(), "sent records are removed too");
+        }
     }
 
     #[test]
@@ -2295,7 +2427,7 @@ mod tests {
         b.catch_up();
         queue(&b, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
         let done: BTreeSet<String> = [film(1, 100).key()].into();
-        commit(&a, Service::Trakt, "main", &done, &[], None).unwrap();
+        commit(&a, Service::Trakt, "main", &done, &[], None, &[]).unwrap();
         let state = net.state(Service::Trakt, "main");
         assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "pending queued elsewhere must not be overwritten by commit");
         assert!(state.sent.contains_key(&film(1, 100).key()), "the owner's acknowledged mark was saved");
@@ -2385,7 +2517,7 @@ mod tests {
             queue(&b_, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
         });
         let done: BTreeSet<String> = [film(1, 100).key()].into();
-        commit(&a, Service::Trakt, "main", &done, &[], None).unwrap();
+        commit(&a, Service::Trakt, "main", &done, &[], None, &[]).unwrap();
         let state = net.state(Service::Trakt, "main");
         assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "the concurrently queued play survives commit's write");
         assert!(state.sent.contains_key(&film(1, 100).key()));

@@ -877,6 +877,12 @@ fn simkl_pending_code(profile: &str) -> Option<String> {
     all.get(profile).map(|p| p.user_code.clone())
 }
 
+/// Cancel any sign-in code waiting for [profile] in either service.
+pub(crate) fn cancel_pending_sign_ins(profile: &str) {
+    crate::integrations::trakt::cancel(profile);
+    SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(profile);
+}
+
 /// What Settings shows for both watch-history services: only what is stored here, no request.
 fn integrations_status(core: &Core) -> Value {
     use crate::integrations::{state, Service};
@@ -897,6 +903,7 @@ fn integrations_status(core: &Core) -> Value {
             "lastSync": st.as_ref().and_then(|s| s.last_sync),
             "lastError": st.as_ref().and_then(|s| s.last_error.clone()),
             "pending": st.as_ref().map_or(0, |s| s.pending.len()),
+            "partial": st.as_ref().map_or(0, |s| s.unresolved.len()),
         })
     }).collect();
     json!({ "profile": profile, "services": services })
@@ -3658,9 +3665,7 @@ impl Api {
                 Ok(json!({ "ok": true }))
             }
             "disconnect" => {
-                for key in [service.connection_key(&profile), service.state_key(&profile)] {
-                    core.link.remove_and_share("st", &key, |_| {})?;
-                }
+                state::disconnect(&state::LinkStore::from_link(core.link.clone()), service, &profile)?;
                 match service {
                     crate::integrations::Service::Trakt => trakt::cancel(&profile),
                     crate::integrations::Service::Simkl => { SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile); }

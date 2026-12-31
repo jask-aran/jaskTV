@@ -320,6 +320,11 @@ pub(super) fn connection_revision(conns: &[Connection]) -> u64 {
     }
     h.finish()
 }
+/// Whether [conn] is still the stored connection, field for field; a changed token or removed server makes it stale.
+pub(super) fn connection_current(link: &Link, kind: Kind, conn: &Connection) -> bool {
+    connections(link, kind).iter().any(|c| c == conn)
+}
+
 /// Whether a successfully fetched catalogue needs a disk cache write: only when files or
 /// positions changed (a refreshed-only pass keeps the old persisted timestamp, still non-null).
 pub(super) fn needs_cache_write(old: Option<&Catalog>, next: &Catalog) -> bool {
@@ -917,6 +922,20 @@ impl Servers {
 }
 
 impl Compat {
+    /// Drop cached playback sessions and queued reports for a disconnected server key.
+    fn forget_connection(&self, key: &str) {
+        self.playback.lock().unwrap().retain(|_, p| p.connection.key != key);
+        if let Some(queue) = self.reports.lock().unwrap().as_ref() {
+            queue.entries.lock().unwrap().retain(|r| r.connection.key != key);
+        }
+    }
+    /// Remove the stored connection and invalidate its cached sessions and queued reports.
+    fn disconnect(&self, link: &Link, key: &str) -> Result<(), String> {
+        link.remove_and_share("st", key, |_| {})?;
+        self.forget_connection(key);
+        Ok(())
+    }
+
     pub(super) fn new(dialect: Dialect) -> Self {
         Self {
             dialect,
@@ -948,6 +967,7 @@ impl Compat {
             .map(|c| c.key)
             .unwrap_or_else(|| format!("{}:{}", self.dialect.kind.setting(), jasktv_engine::random_hex(16)));
         core.link.put_record("st", &key, json!({"base":base, "token":token, "user":user, "name":name}))?;
+        self.forget_connection(&key);
         *self.pending.lock().unwrap() = None;
         Ok(())
     }
@@ -1154,6 +1174,8 @@ impl ServerAdapter for Compat {
             self.playback.lock().unwrap().remove(&full_id);
         }
         let auth = self.auth(core, Some(c));
+        let link = core.link.clone();
+        let kind = self.dialect.kind;
         let mut sender = self.reports.lock().unwrap();
         let queue = sender.get_or_insert_with(|| {
             let queue = Arc::new(ReportQueue::default());
@@ -1172,6 +1194,10 @@ impl ServerAdapter for Compat {
                         entries.pop_front().unwrap()
                     };
                     let c = &report.connection;
+                    if !connection_current(&link, kind, c) {
+                        active = None;
+                        continue;
+                    }
                     let identity = (c.clone(), report.id.clone());
                     let mut payload = json!({"ItemId":report.id,"PositionTicks":report.ticks,"PlayMethod":"DirectPlay"});
                     if let Some(p) = &report.playback {
@@ -1182,6 +1208,9 @@ impl ServerAdapter for Compat {
                         }
                     }
                     let send = |path: &str| {
+                        if !connection_current(&link, kind, c) {
+                            return false;
+                        }
                         let url = format!("{}{}{}", c.base, api_base, path);
                         let mut req = agent().post(&url);
                         if token_header == "Authorization" {
@@ -1192,22 +1221,26 @@ impl ServerAdapter for Compat {
                         req.send_json(payload.clone()).is_ok()
                     };
                     let started = active.as_ref() == Some(&identity) || send("/Sessions/Playing");
-                    if started {
+                    if started && connection_current(&link, kind, c) {
                         active = Some(identity);
                     }
                     let path = if report.final_ { "/Sessions/Playing/Stopped" } else { "/Sessions/Playing/Progress" };
                     let mut success = started && send(path);
                     if report.final_ {
                         for _ in 0..3 {
-                            if success {
+                            if success || !connection_current(&link, kind, c) {
                                 break;
                             }
                             std::thread::sleep(Duration::from_secs(2));
+                            if !connection_current(&link, kind, c) {
+                                success = false;
+                                break;
+                            }
                             success = send(path);
                         }
                         active = None;
                     }
-                    if !success {
+                    if !success && connection_current(&link, kind, c) {
                         eprintln!("{label} playback report failed");
                     }
                 }
@@ -1313,7 +1346,7 @@ impl ServerAdapter for Compat {
                 if !connections(&core.link, self.dialect.kind).iter().any(|c| c.key == key) {
                     return Err(format!("Unknown {label} server."));
                 }
-                core.link.remove_and_share("st", key, |_| {})?;
+                self.disconnect(&core.link, key)?;
                 Ok(json!({"refresh": false}))
             }
             "refresh" => Ok(json!({"refresh": true})),
@@ -1752,6 +1785,27 @@ mod tests {
             assert!(line.starts_with("HTTP/1.1 200"), "{line}");
         }
         worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnecting_a_jellyfin_compatible_server_clears_playback_sessions_and_queued_reports() {
+        let (link, dir) = empty_link("compat-disconnect");
+        add_connection(&link, Kind::Jellyfin.setting(), "http://jellyfin.test", "Jellyfin");
+        let c = connections(&link, Kind::Jellyfin).into_iter().next().unwrap();
+        let compat = Compat::new(Dialect::jellyfin());
+        compat.playback.lock().unwrap().insert("jf-1".into(), Playback {
+            connection: c.clone(), source: "src".into(), session: Some("sess".into()), transcode: false, at: Instant::now(),
+        });
+        let queue = Arc::new(ReportQueue::default());
+        queue.entries.lock().unwrap().push_back(Report {
+            playback: None, auth: "auth".into(), connection: c.clone(), id: "1".into(), ticks: 1, final_: false,
+        });
+        *compat.reports.lock().unwrap() = Some(queue.clone());
+        compat.disconnect(&link, &c.key).unwrap();
+        assert!(connections(&link, Kind::Jellyfin).is_empty());
+        assert!(compat.playback.lock().unwrap().is_empty(), "cached playback sessions remain");
+        assert!(queue.entries.lock().unwrap().is_empty(), "queued reports remain for the old connection");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

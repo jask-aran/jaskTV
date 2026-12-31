@@ -24,6 +24,12 @@ pub(crate) fn provide(service: Service, open: Opener) {
     all.push((service, open));
 }
 
+/// Forget a deleted profile's integrated accounts and sync records, cancelling any sign-in waiting for it.
+pub(crate) fn forget_link(link: &Arc<crate::link::Link>, profile: &str) -> Result<(), String> {
+    trakt::cancel(profile);
+    state::forget_link(link, profile)
+}
+
 /// Start the one-shot history sync worker when at least one service has a connection. No connection means no scan
 /// beyond the settings map and no thread; nothing is pulled, refreshed or pushed without a connected profile.
 pub(crate) fn trigger(core: &Arc<Core>, why: &str) {
@@ -125,6 +131,8 @@ pub(crate) struct Pull {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Ack {
     pub cursor: Option<Value>,
+    /// The plays the service explicitly refused or could not recognise; everything else is acknowledged.
+    pub rejected: Vec<Play>,
 }
 
 pub(crate) trait HistoryService: Send + Sync {

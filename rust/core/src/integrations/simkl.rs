@@ -8,7 +8,7 @@ use super::{Ack, HistoryService, Play, Pull, Service};
 use crate::link::{now_ms, Link};
 use crate::Core;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -592,9 +592,10 @@ pub(crate) fn save_connection(link: &Link, profile: &str, conn: &Connection) -> 
 }
 
 /// Sign out this profile and forget its tokens. No request: the server's revoke always answers 200 anyway.
-pub(crate) fn disconnect(link: &Link, profile: &str) -> Result<(), String> {
+pub(crate) fn disconnect(link: &Arc<Link>, profile: &str) -> Result<(), String> {
     let _gate = refresh_gate();
-    link.remove_and_share("st", &Service::Simkl.connection_key(profile), |_| {}).map_err(|_| "Couldn't remove Simkl's sign-in.".to_string())?;
+    super::state::disconnect(&super::state::LinkStore::from_link(link.clone()), Service::Simkl, profile)
+        .map_err(|_| "Couldn't remove Simkl's sign-in.".to_string())?;
     quiet().lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("{}|{}", api_base(), profile));
     Ok(())
 }
@@ -609,6 +610,7 @@ pub(crate) fn connect(link: &Link, profile: &str, tokens: &Tokens, client_id: &s
         user,
     };
     save_connection(link, profile, &conn)?;
+    super::state::invalidate(Service::Simkl, profile);
     Ok(conn)
 }
 
@@ -822,15 +824,7 @@ impl Simkl {
         if !value.is_object() {
             return Err("Simkl didn't answer properly.".into());
         }
-        // A title Simkl doesn't know is still an answer: ack it so the same batch isn't sent for ever.
-        let missing: usize = ["movies", "shows", "episodes"]
-            .iter()
-            .map(|k| value["not_found"][*k].as_array().map_or(0, Vec::len))
-            .sum();
-        if missing > 0 {
-            eprintln!("simkl: {missing} history entries not found, treated as sent");
-        }
-        Ok(Ack { cursor: None })
+        Ok(Ack { cursor: None, rejected: simkl_rejected(&value, plays) })
     }
 
     fn remove_for(&self, plays: &[Play]) -> Result<Ack, String> {
@@ -848,7 +842,7 @@ impl Simkl {
         if !(200..300).contains(&reply.status) {
             return Err(reply_error(&reply));
         }
-        Ok(Ack { cursor: None })
+        Ok(Ack { cursor: None, rejected: Vec::new() })
     }
 
     /// Report one player action to Simkl: start, pause or stop. Simkl advances progress itself between these, so
@@ -875,6 +869,65 @@ impl Simkl {
         }
         Ok(())
     }
+}
+
+fn item_tmdb(item: &Value) -> Option<i64> {
+    let id = item["ids"]["tmdb"].as_i64()
+        .or_else(|| item["movie"]["ids"]["tmdb"].as_i64())
+        .or_else(|| item["show"]["ids"]["tmdb"].as_i64())
+        .or_else(|| item["ids"]["tmdb"].as_str().and_then(|s| s.trim().parse().ok()))
+        .or_else(|| item["movie"]["ids"]["tmdb"].as_str().and_then(|s| s.trim().parse().ok()))
+        .or_else(|| item["show"]["ids"]["tmdb"].as_str().and_then(|s| s.trim().parse().ok()));
+    id.filter(|n| *n > 0)
+}
+
+/// The submitted plays Simkl put in `not_found`; an entry without a TMDB id rejects the whole batch so none is lost.
+fn simkl_rejected(body: &Value, plays: &[Play]) -> Vec<Play> {
+    let Some(nf) = body.get("not_found") else { return Vec::new(); };
+    if nf.is_null() { return Vec::new(); }
+    let Some(obj) = nf.as_object() else { return plays.to_vec(); };
+    let mut movies = BTreeSet::new();
+    for item in obj.get("movies").and_then(Value::as_array).into_iter().flatten() {
+        match item_tmdb(item) {
+            Some(id) => { movies.insert(id); }
+            None => return plays.to_vec(),
+        }
+    }
+    let mut whole_shows = BTreeSet::new();
+    let mut episodes: BTreeSet<(i64, i32, i32)> = BTreeSet::new();
+    for item in obj.get("shows").and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = item_tmdb(item) else { return plays.to_vec(); };
+        let seasons = item["seasons"].as_array().filter(|a| !a.is_empty());
+        let Some(seasons) = seasons else { whole_shows.insert(id); continue; };
+        let mut listed = false;
+        for season in seasons {
+            let Some(number) = season["number"].as_i64().and_then(|n| i32::try_from(n).ok()) else { continue; };
+            for ep in season["episodes"].as_array().into_iter().flatten() {
+                if let Some(n) = ep["number"].as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    episodes.insert((id, number, n));
+                    listed = true;
+                }
+            }
+        }
+        if !listed { whole_shows.insert(id); }
+    }
+    for item in obj.get("episodes").and_then(Value::as_array).into_iter().flatten() {
+        let show = item_tmdb(item).or_else(|| item["show"]["ids"]["tmdb"].as_i64());
+        let season = item["season"].as_i64().and_then(|n| i32::try_from(n).ok());
+        let episode = item["episode"].as_i64().or_else(|| item["number"].as_i64()).and_then(|n| i32::try_from(n).ok());
+        match (show, season, episode) {
+            (Some(id), Some(s), Some(e)) if id > 0 => { episodes.insert((id, s, e)); }
+            _ => return plays.to_vec(),
+        }
+    }
+    plays.iter().filter(|p| {
+        if p.show {
+            whole_shows.contains(&p.tmdb)
+                || p.season.zip(p.episode).is_some_and(|(s, e)| episodes.contains(&(p.tmdb, s, e)))
+        } else {
+            movies.contains(&p.tmdb)
+        }
+    }).cloned().collect()
 }
 
 impl HistoryService for Simkl {
@@ -1272,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_push_acks_a_missing_title_so_the_batch_is_not_sent_again_for_ever() {
+    fn a_push_leaves_a_missing_title_unacknowledged_for_retry() {
         let missing = Arc::new(AtomicUsize::new(0));
         let flag = missing.clone();
         let (base, seen) = fake(move |method, url, _body, _headers| match (method, path(url)) {
@@ -1294,7 +1347,7 @@ mod tests {
         s.push("main", &[film.clone()]).unwrap();
         s.remove("main", &[film.clone()]).unwrap();
         missing.store(1, Ordering::SeqCst);
-        assert_eq!(s.push("main", &[film]).unwrap(), Ack::default());
+        assert_eq!(s.push("main", &[film.clone()]).unwrap().rejected, vec![film], "a missing title is not marked sent");
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 3);
         let sent: Value = serde_json::from_str(&calls[0].body).unwrap();
@@ -1382,7 +1435,7 @@ mod tests {
             ),
             ("POST", "/sync/history") => (
                 201,
-                json!({ "added": { "movies": 1 }, "not_found": { "movies": [{ "title": "x" }], "shows": [], "episodes": [] } }),
+                json!({ "added": { "movies": 2 }, "not_found": { "movies": [], "shows": [], "episodes": [] } }),
                 vec![],
             ),
             ("POST", "/sync/history/remove") => (200, json!({}), vec![]),
@@ -1511,5 +1564,25 @@ mod tests {
         assert_eq!(read_connection(&link, "main"), Some(conn));
         disconnect(&link, "main").unwrap();
         assert!(read_connection(&link, "main").is_none());
+    }
+
+    #[test]
+    fn push_returns_the_entries_simkl_did_not_find() {
+        let (base, _seen) = fake(|method, url, _body, _headers| match (method, path(url)) {
+            ("POST", "/sync/history") => (
+                200,
+                json!({ "added": { "movies": 1 }, "not_found": { "movies": [{ "ids": { "tmdb": "999" } }], "shows": [], "episodes": [] } }),
+                vec![],
+            ),
+            _ => (404, json!({}), vec![]),
+        });
+        let _base = Base::set(&base);
+        let link = temp_link("rejected");
+        connect_test(&link, "main", "at", "rt", now_ms() + 7 * 86_400_000);
+        let s = Simkl::from_link(&link, "main", "client-test").unwrap();
+        let good = Play { tmdb: 238, show: false, season: None, episode: None, at_ms: 1000 };
+        let bad = Play { tmdb: 999, show: false, season: None, episode: None, at_ms: 1000 };
+        let ack = s.push("main", &[good.clone(), bad.clone()]).unwrap();
+        assert_eq!(ack.rejected, vec![bad], "only the entry Simkl said it did not find is unresolved");
     }
 }

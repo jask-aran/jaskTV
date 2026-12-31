@@ -57,6 +57,10 @@ fn change_profile(link: &Arc<crate::link::Link>, v: &Value) -> Result<Value, Str
         if link.profile() == id { link.set_profile("main"); }
         link.remove_and_share("pr", id, |_| {})?;
         link.forget_profile(id);
+        crate::api::cancel_pending_sign_ins(id);
+        if let Err(e) = crate::integrations::forget_link(link, id) {
+            return Err(format!("The profile was removed, but its sync records could not be cleaned up: {e}"));
+        }
     } else if v.get("language").is_some() {
         // The route wraps Err as {"error": …} only, so the coded refusal goes back as the answer's own shape.
         let Some(want) = v["language"].as_str().and_then(parse_language) else { return Ok(language_refusal()); };
@@ -233,5 +237,24 @@ mod tests {
         drop(tv);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(phone_dir);
+    }
+
+    #[test]
+    fn removing_a_profile_also_removes_its_trakt_and_simkl_credentials_and_sync_records() {
+        let (link, dir) = fresh_link("forget-integrations");
+        link.put_record("pr", "sam", json!({ "at": 1, "name": "Sam", "c": 2 })).unwrap();
+        for service in [crate::integrations::Service::Trakt, crate::integrations::Service::Simkl] {
+            let name = service.name();
+            link.put_record("st", &service.connection_key("sam"), json!({ "token": "t", "refresh": "r", "expiresAt": 0, "user": "sam" })).unwrap();
+            link.put_record("st", &service.state_key("sam"), json!({ "sent": {}, "pending": [] })).unwrap();
+            link.put_record("st", &format!("{name}Pending:sam:movie:1|1"), json!({ "id": "movie:1", "tmdb": 1, "at_ms": 1 })).unwrap();
+            link.put_record("st", &format!("{name}Sent:sam:movie:1|1"), json!(true)).unwrap();
+        }
+        change_profile(&link, &json!({ "remove": "sam" })).unwrap();
+        assert!(link.shared("pr", "sam").is_none());
+        let left: Vec<String> = link.synced(|s| s.settings.keys().filter(|k| k.ends_with(":sam") || k.contains(":sam:")).cloned().collect());
+        assert!(left.is_empty(), "integrated credentials and sync records stayed: {left:?}");
+        drop(link);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

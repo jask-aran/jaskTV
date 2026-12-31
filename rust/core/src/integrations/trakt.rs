@@ -578,6 +578,7 @@ impl Trakt {
                     poll_finished(profile, &pending.device_code);
                     return Err(e);
                 }
+                super::state::invalidate(Service::Trakt, profile);
                 let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
                 if same_pending(&map) {
                     map.remove(profile);
@@ -676,6 +677,67 @@ impl Trakt {
     }
 }
 
+/// The submitted plays Trakt put in `not_found`; an unreadable entry rejects the whole batch so none is lost.
+fn trakt_rejected(body: &Value, plays: &[Play]) -> Vec<Play> {
+    let Some(nf) = body.get("not_found") else { return Vec::new(); };
+    if nf.is_null() { return Vec::new(); }
+    let Some(obj) = nf.as_object() else { return plays.to_vec(); };
+    let mut movies = BTreeSet::new();
+    for item in obj.get("movies").and_then(Value::as_array).into_iter().flatten() {
+        let id = item["movie"]["ids"]["tmdb"].as_i64().or_else(|| item["ids"]["tmdb"].as_i64());
+        match id {
+            Some(id) if id > 0 => { movies.insert(id); }
+            _ => return plays.to_vec(),
+        }
+    }
+    let mut whole_shows = BTreeSet::new();
+    let mut whole_seasons: BTreeSet<(i64, i32)> = BTreeSet::new();
+    let mut episodes: BTreeSet<(i64, i32, i32)> = BTreeSet::new();
+    for item in obj.get("shows").and_then(Value::as_array).into_iter().flatten() {
+        let id = item["show"]["ids"]["tmdb"].as_i64().or_else(|| item["ids"]["tmdb"].as_i64());
+        let Some(id) = id.filter(|id| *id > 0) else { return plays.to_vec(); };
+        let seasons = item["seasons"].as_array().filter(|a| !a.is_empty());
+        let Some(seasons) = seasons else { whole_shows.insert(id); continue; };
+        let mut listed = false;
+        for season in seasons {
+            let Some(number) = season["number"].as_i64().and_then(|n| i32::try_from(n).ok()) else { continue; };
+            for ep in season["episodes"].as_array().into_iter().flatten() {
+                if let Some(n) = ep["number"].as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    episodes.insert((id, number, n));
+                    listed = true;
+                }
+            }
+        }
+        if !listed { whole_shows.insert(id); }
+    }
+    for item in obj.get("seasons").and_then(Value::as_array).into_iter().flatten() {
+        let show = item["show"]["ids"]["tmdb"].as_i64().or_else(|| item["ids"]["tmdb"].as_i64());
+        let season = item["number"].as_i64().or_else(|| item["season"].as_i64()).and_then(|n| i32::try_from(n).ok());
+        match (show, season) {
+            (Some(id), Some(s)) if id > 0 => { whole_seasons.insert((id, s)); }
+            _ => return plays.to_vec(),
+        }
+    }
+    for item in obj.get("episodes").and_then(Value::as_array).into_iter().flatten() {
+        let show = item["show"]["ids"]["tmdb"].as_i64().or_else(|| item["ids"]["tmdb"].as_i64());
+        let season = item["season"].as_i64().and_then(|n| i32::try_from(n).ok());
+        let episode = item["number"].as_i64().and_then(|n| i32::try_from(n).ok());
+        match (show, season, episode) {
+            (Some(id), Some(s), Some(e)) if id > 0 => { episodes.insert((id, s, e)); }
+            _ => return plays.to_vec(),
+        }
+    }
+    plays.iter().filter(|p| {
+        if p.show {
+            whole_shows.contains(&p.tmdb)
+                || p.season.is_some_and(|s| whole_seasons.contains(&(p.tmdb, s)))
+                || p.season.zip(p.episode).is_some_and(|(s, e)| episodes.contains(&(p.tmdb, s, e)))
+        } else {
+            movies.contains(&p.tmdb)
+        }
+    }).cloned().collect()
+}
+
 impl HistoryService for Trakt {
     fn pull(&self, profile: &str, cursor: Option<&Value>) -> Result<Pull, String> {
         let (status, activities) = self.api_json(profile, "GET", "/sync/last_activities", None)?;
@@ -711,9 +773,15 @@ impl HistoryService for Trakt {
             return Ok(Ack::default());
         }
         let body = history_body(plays);
-        let (status, _) = self.api_json(profile, "POST", "/sync/history", Some(&body))?;
+        let (status, value) = self.api_json(profile, "POST", "/sync/history", Some(&body))?;
         match status {
-            200..=299 | 409 => Ok(Ack::default()),
+            200..=299 => {
+                if !value.is_object() || (value.get("added").is_none() && value.get("not_found").is_none()) {
+                    return Err("Trakt returned an unexpected response.".into());
+                }
+                Ok(Ack { cursor: None, rejected: trakt_rejected(&value, plays) })
+            }
+            409 => Ok(Ack::default()),
             _ => Err(self.status_error(status)),
         }
     }
@@ -1617,6 +1685,26 @@ mod tests {
         assert_eq!(tokens.load(Ordering::SeqCst), 1, "the code is exchanged once");
         let conn = stored(&link, "race");
         assert_eq!((conn.token.as_str(), conn.refresh.as_str(), conn.user.as_str()), ("a1", "r1", "sam"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_returns_the_entries_trakt_did_not_find() {
+        let fake = Fake::start(|method, path, _, _| match (method, path) {
+            ("POST", "/sync/history") => (
+                201,
+                json!({ "added": { "movies": 1, "episodes": 0 }, "not_found": { "movies": [{ "ids": { "tmdb": 999 } }], "shows": [], "episodes": [], "seasons": [] } }),
+                vec![],
+            ),
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("rejected");
+        connect(&link, "main", "a1", "", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let good = film(42, 1_798_624_800_000);
+        let bad = film(999, 1_798_624_800_000);
+        let ack = trakt.push("main", &[good.clone(), bad.clone()]).unwrap();
+        assert_eq!(ack.rejected, vec![bad], "only the entry Trakt said it did not find is unresolved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
