@@ -595,17 +595,41 @@ fn ended(all: &mut HashMap<String, Vec<Ended>>, login: &str, e: Ended) {
     }
 }
 
-/// What the provider's count means. `ours`: how many of its streams may be ours now; `just_ended`: how many were, and
-/// may still be counted. `new`: this core has only just started, and may not know of every one of them.
-fn verdict(ours: usize, just_ended: usize, counted: Option<usize>, new: bool) -> &'static str {
-    match counted {
-        None if ours > 0 => "ours",
-        None => "unknown",
-        Some(0) if ours == 0 => "free",
-        Some(n) if n > ours + just_ended && new => if ours > 0 { "ours" } else { "unknown" },
-        Some(n) if n > ours + just_ended => "others",
-        Some(_) if ours > 0 => "ours",
-        Some(_) => "ended",
+/// The stream of a provider's account, as far as it can be known. Every answer about it is one of these, by [`Slot::of`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub(crate) enum Slot {
+    /// Nothing says anything about now.
+    #[serde(rename = "unknown")]
+    Unknown,
+    /// The provider counts none, asked since the last thing that happened there.
+    #[serde(rename = "free")]
+    Free,
+    /// A device of the account is on it.
+    #[serde(rename = "ours")]
+    Ours,
+    /// Nobody is on it. One of ours closed, and the provider goes on counting it for minutes.
+    #[serde(rename = "ended")]
+    Counted,
+    /// It counts more than ours: someone else is on the account.
+    #[serde(rename = "others")]
+    Elsewhere,
+}
+
+impl Slot {
+    /// `ours`: how many of its streams may be ours now; `lately`: how many were, and may still be counted when it takes
+    /// long; `just`: those that usually are. `counted`: only a count asked for after the last of them closed, and after the
+    /// last refusal: an earlier one tells of another moment. `new`: this core has only just started, and may not know of
+    /// every one of them.
+    fn of(ours: usize, lately: usize, just: usize, counted: Option<usize>, new: bool) -> Slot {
+        match counted {
+            _ if ours > 0 && counted.is_none_or(|n| new || n <= ours + lately) => Slot::Ours,
+            None if just > 0 => Slot::Counted,
+            None => Slot::Unknown,
+            Some(0) => Slot::Free,
+            Some(n) if n <= ours + lately => Slot::Counted,
+            Some(_) if new => Slot::Unknown,
+            Some(_) => Slot::Elsewhere,
+        }
     }
 }
 
@@ -1598,9 +1622,8 @@ fn note_reads(core: &Core) {
         return;
     }
     let mut state = LOGINS.state.lock().unwrap();
-    for (login, at, held) in closed {
-        // Core's own are files, or are taken for one: they are counted the longest.
-        ended(&mut state.ended, &login, Ended { name: core.link.name(), live: false, at, held, told: true, read: true });
+    for c in closed {
+        ended(&mut state.ended, &c.login, Ended { name: core.link.name(), live: c.live, at: c.at, held: c.held, told: true, read: c.read });
     }
 }
 
@@ -1682,24 +1705,32 @@ const FRESH_FAR: u64 = 75;
 ///
 /// With it, why the provider may refuse one all the same: `verdict`, and in `ended` what was the last to stop (`here`: on
 /// this device), how many seconds ago, how many the provider usually goes on counting one, whether it was a channel
-/// (`live`), and whether core only read a file (`read`).
-pub fn asked(core: &Core, key: &str) -> Value {
-    let Some((login, holder)) = login_for(core, key, None) else { return json!({ "holder": null }) };
+/// (`live`), and whether core only read a file (`read`). `refused`: the seconds since the provider first refused it, if it
+/// does: what it counted before that has been proven wrong.
+pub fn asked(core: &Core, key: &str, refused: Option<u64>) -> Value {
+    let Some((mut login, holder)) = login_for(core, key, None) else { return json!({ "holder": null }) };
+    if let Some(ago) = refused { without_older(&mut login, ago); }
     let me = core.link.identity().map(|(id, _)| id).unwrap_or_default();
     let mut ended = login["ended"].clone();
     if ended.is_object() {
         ended["here"] = json!(ended["name"] == core.link.name().as_str());
     }
-    json!({ "holder": holder, "verdict": verdict_without(&login, &me), "ended": ended })
+    json!({ "holder": holder, "verdict": slot_without(&login, &me), "ended": ended })
+}
+
+/// Leaves out of `login` a count from before the provider first refused, `ago` seconds since.
+fn without_older(login: &mut Value, ago: u64) {
+    if login["asked"].as_u64().is_some_and(|asked| asked >= ago) { login["streams"] = Value::Null; }
 }
 
 /// What the provider's count means to `me`, which only waits for a stream though its row says that it plays.
-fn verdict_without(login: &Value, me: &str) -> &'static str {
+fn slot_without(login: &Value, me: &str) -> Slot {
     let ours = login["ours"].as_array().map_or(0, |o| o.iter().filter(|o| o["device"] != me).count());
     // A home server running an older version doesn't say how many ended.
-    let ended = login["lately"].as_u64().or(login["justEnded"].as_u64()).unwrap_or(u64::from(login["ended"].is_object())) as usize;
+    let just = login["justEnded"].as_u64().unwrap_or(u64::from(login["ended"].is_object())) as usize;
+    let lately = login["lately"].as_u64().map_or(just, |n| n as usize);
     let fresh = login["asked"].as_u64().is_none_or(|s| s <= FRESH_COUNT);
-    verdict(ours, ended, login["streams"].as_u64().filter(|_| fresh).map(|n| n as usize), login["new"] == true)
+    Slot::of(ours, lately, just, login["streams"].as_u64().filter(|_| fresh).map(|n| n as usize), login["new"] == true)
 }
 
 pub fn holder(core: &Core, key: &str) -> Option<Value> {
@@ -2049,7 +2080,7 @@ pub fn view(core: &Core) -> Value {
 
 /// Whether someone who isn't one of our devices is on any login, as far as the last count says.
 pub fn strangers(core: &Core) -> bool {
-    table(core)["logins"].as_array().is_some_and(|l| l.iter().any(|l| l["verdict"] == "others"))
+    table(core)["logins"].as_array().is_some_and(|l| l.iter().any(|l| l["verdict"] == json!(Slot::Elsewhere)))
 }
 
 /// How long background work rests after finding a login in use: a minute for our own devices; for someone else 10
@@ -2107,13 +2138,16 @@ fn table_mode_with(core: &Core, refresh: bool, logins: &[(String, String, Vec<St
             }
             let (streams, allowed, age) = core.provider.last_count(login);
             let (just_ended, lately) = (state.just_ended(login, now), state.lately(login, now));
+            // What was counted before the last one closed isn't about now.
+            let closed = lately.last().map(|e| e.at);
+            let streams = streams.filter(|_| closed.is_none_or(|closed| core.provider.counted_at(login).is_some_and(|asked| asked >= closed)));
             let reserved: Vec<Value> = state.reserved.get(login).map_or_else(Vec::new, |rs| rs.iter()
                 .map(|r| json!({ "device": r.device, "id": r.id, "key": r.key })).collect());
             json!({
                 "playlists": playlists, "name": name, "ours": ours, "allowed": allowed, "streams": streams, "asked": age,
                 "ended": lately.last().map(|e| json!({ "name": e.name, "seconds": now.saturating_duration_since(e.at).as_secs(), "usual": state.usual(e.live).map(|d| d.as_secs()), "live": e.live, "read": e.read })),
                 "justEnded": just_ended.len(), "lately": lately.len(), "new": new, "reserved": reserved,
-                "verdict": verdict(ours.len(), lately.len(), streams.filter(|_| age.is_some_and(|s| s <= FRESH_COUNT)), new),
+                "verdict": Slot::of(ours.len(), lately.len(), just_ended.len(), streams.filter(|_| age.is_some_and(|s| s <= FRESH_COUNT)), new),
             })
         })
         .collect();
@@ -2134,22 +2168,36 @@ mod tests {
     fn a_waiting_device_is_not_what_is_counted() {
         let login = |streams: Value, ended: u64, others: &[&str]| json!({ "streams": streams, "justEnded": ended, "new": false,
             "ours": std::iter::once(&"me").chain(others).map(|d| json!({ "device": d })).collect::<Vec<_>>() });
-        let says = |streams: Value, ended: u64, others: &[&str]| verdict_without(&login(streams, ended, others), "me");
-        assert_eq!(says(json!(1), 1, &[]), "ended");
-        assert_eq!(says(json!(1), 0, &[]), "others");
-        assert_eq!(says(json!(0), 0, &[]), "free");
-        assert_eq!(says(json!(1), 0, &["tv"]), "ours");
-        assert_eq!(says(Value::Null, 1, &[]), "unknown");
+        let says = |streams: Value, ended: u64, others: &[&str]| slot_without(&login(streams, ended, others), "me");
+        assert_eq!(says(json!(1), 1, &[]), Slot::Counted);
+        assert_eq!(says(json!(1), 0, &[]), Slot::Elsewhere);
+        assert_eq!(says(json!(0), 0, &[]), Slot::Free);
+        assert_eq!(says(json!(1), 0, &["tv"]), Slot::Ours);
+        assert_eq!(says(Value::Null, 1, &[]), Slot::Counted, "one closed a moment ago is counted, whether or not that was asked");
+        assert_eq!(says(Value::Null, 0, &[]), Slot::Unknown);
+        assert_eq!(says(json!(2), 0, &["tv"]), Slot::Elsewhere);
+        assert_eq!(serde_json::to_value([Slot::Free, Slot::Counted, Slot::Elsewhere]).unwrap(), json!(["free", "ended", "others"]), "as older apps know them");
         let mut old = login(json!(1), 0, &[]);
         old["asked"] = json!(FRESH_COUNT + 1);
-        assert_eq!(verdict_without(&old, "me"), "unknown", "what was counted a while ago accuses nobody");
+        assert_eq!(slot_without(&old, "me"), Slot::Unknown, "what was counted a while ago accuses nobody");
         let mut long = login(json!(1), 0, &[]);
         long["lately"] = json!(1);
-        assert_eq!(verdict_without(&long, "me"), "ended", "counted for longer than usual");
+        assert_eq!(slot_without(&long, "me"), Slot::Counted, "counted for longer than usual");
         assert!(nothing_counted(&login(json!(0), 0, &[]), "me") && !nothing_counted(&json!({ "streams": 0, "ours": [], "ended": { "name": "TV" } }), "me"), "an older server");
         let quiet = |streams: Value, ended: u64, others: &[&str]| nothing_counted(&login(streams, ended, others), "me");
         assert!(quiet(json!(0), 0, &[]) && quiet(Value::Null, 0, &[]));
         assert!(!quiet(json!(1), 0, &[]) && !quiet(json!(0), 1, &[]) && !quiet(json!(0), 0, &["tv"]));
+    }
+
+    /// 2026-12-31: a count of none from before the refusal had the player say that the copy was at fault, and ten seconds
+    /// later that the provider was still counting a file.
+    #[test]
+    fn a_count_from_before_the_refusal_says_nothing() {
+        let login = |asked: u64, ended: u64| json!({ "streams": 0, "asked": asked, "justEnded": ended, "new": false, "ours": [] });
+        let says = |asked: u64, ended: u64, refused: u64| { let mut l = login(asked, ended); without_older(&mut l, refused); slot_without(&l, "me") };
+        assert_eq!(says(8, 1, 3), Slot::Counted);
+        assert_eq!(says(8, 0, 3), Slot::Unknown, "nobody is accused");
+        assert_eq!(says(1, 0, 3), Slot::Free, "asked since, it stands");
     }
 
     fn names(s: &State) -> Vec<String> {

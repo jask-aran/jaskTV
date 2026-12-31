@@ -12676,7 +12676,7 @@ fn fill(s: &mut State) {
                 s.play(Playing { title: "Dune: Part Two".into(), media_key: "movie|none|1".into(), ..Default::default() }, vec![]);
                 let ended = (whose == "ended").then(|| in_use::Ended { name: "DESKTOP".into(), here: false, seconds: 40.0, usual: Some(302.0), live: false, read: false });
                 let now = s.clock;
-                if let Some(p) = &mut s.play { p.waits = Some(in_use::Waiting::sample(whose, ended, now)); #[cfg(engine)] { p.video = None; } }
+                if let Some(p) = &mut s.play { p.waits = Some(in_use::Waiting::sample(serde_json::from_value(whose.into()).unwrap_or(in_use::Slot::Unknown), ended, now)); #[cfg(engine)] { p.video = None; } }
             } else if what == "taken" {
                 s.taken = Some(in_use::Taken { title: "Foundation".into(), mine: whose == "mine", since: s.clock + 60.0, ..in_use::Taken::new(&serde_json::json!({ "name": "Jask’s PC", "who": who }), None, 0.0) });
             } else {

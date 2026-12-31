@@ -908,7 +908,7 @@ mod tests {
         s.switch_source(Playing { media_key: "ep|p|9/4".into(), ..Default::default() });
         let p = s.play.as_mut().unwrap();
         assert!(p.back_to.as_deref() == Some("own:abc") && p.tried_sources.is_empty(), "the one that played well can be gone back to");
-        p.waits = Some(crate::in_use::Waiting::sample("ended", None, 0.0));
+        p.waits = Some(crate::in_use::Waiting::sample(crate::in_use::Slot::Counted, None, 0.0));
         s.fallback_for = Some("ep|p|9/4".into());
         s.fallback_pending = true;
         // Only copies of the same playlist: there is nothing to pick, so it waits.

@@ -178,7 +178,25 @@ pub struct InUse {
 const AGAIN: f64 = 5.0;
 
 #[derive(serde::Deserialize)]
-struct Asked { #[serde(default)] holder: Option<Holder>, #[serde(default)] verdict: String, #[serde(default)] ended: Option<Ended> }
+struct Asked { #[serde(default)] holder: Option<Holder>, #[serde(default)] verdict: Option<Slot>, #[serde(default)] ended: Option<Ended> }
+
+/// What core knows of the playlist's stream (`Slot` in its logins.rs).
+#[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    #[serde(rename = "free")]
+    Free,
+    /// One of the account's devices is on it.
+    #[serde(rename = "ours")]
+    Ours,
+    /// Nobody is, but the provider still counts the last that was.
+    #[serde(rename = "ended")]
+    Counted,
+    /// Something that isn't zedTV is.
+    #[serde(rename = "others")]
+    Elsewhere,
+    #[serde(other)]
+    Unknown,
+}
 
 /// The last of the account's own streams to stop, which the provider may go on counting for minutes.
 #[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
@@ -201,8 +219,8 @@ pub struct Ended {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Waiting {
     pub since: f64,
-    /// Core's word on the playlist's streams: "ended", "others", "free", "ours" or "unknown"; empty before it has answered.
-    pub verdict: String,
+    /// Core's word on the playlist's stream. None before it has answered.
+    pub verdict: Option<Slot>,
     pub ended: Option<Ended>,
     heard_at: f64,
     again_at: f64,
@@ -221,9 +239,9 @@ const LOOK_SOONER: f64 = 8.0;
 impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
     pub fn words(&self, now: f64) -> (String, String) {
-        if self.verdict == "others" { return (crate::t!("inuse.othersTitle").to_string(), crate::t!("inuse.othersBody").to_string()); }
+        if self.verdict == Some(Slot::Elsewhere) { return (crate::t!("inuse.othersTitle").to_string(), crate::t!("inuse.othersBody").to_string()); }
         // It is refused, whatever the count says: that it's this copy's fault is only likely once that has lasted.
-        if self.verdict == "free" && now - self.since >= LOOK_ELSEWHERE { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
+        if self.verdict == Some(Slot::Free) && now - self.since >= LOOK_ELSEWHERE { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
         let Some(e) = &self.ended else { return (crate::t!("inuse.noStreamTitle").to_string(), crate::t!("inuse.startsByItself").to_string()) };
         let device = if e.name.is_empty() { crate::t!("another device") } else { e.name.as_str() };
         let title = if e.read {
@@ -253,19 +271,19 @@ impl Waiting {
 
     /// Whether it's time to look for a copy that doesn't need this playlist.
     fn look_elsewhere(&self, now: f64) -> bool {
-        let long = !matches!(self.verdict.as_str(), "free" | "others") && self.left(now).is_some_and(|l| l > 60.0);
-        !self.looked && !self.verdict.is_empty() && now - self.since >= if long { LOOK_SOONER } else { LOOK_ELSEWHERE }
+        let long = !matches!(self.verdict, Some(Slot::Free | Slot::Elsewhere)) && self.left(now).is_some_and(|l| l > 60.0);
+        !self.looked && self.verdict.is_some() && now - self.since >= if long { LOOK_SOONER } else { LOOK_ELSEWHERE }
     }
 
     /// Whether another copy on the same playlist could do better: not while it is the playlist's stream that is missing.
-    pub fn same_playlist_may_work(&self) -> bool { self.verdict == "free" }
+    pub fn same_playlist_may_work(&self) -> bool { self.verdict == Some(Slot::Free) }
 
     /// It is this stream that doesn't open: core has said all this while that the playlist's stream is free.
-    pub fn only_this(&self, now: f64) -> bool { self.verdict == "free" && now - self.since >= LOOK_ELSEWHERE }
+    pub fn only_this(&self, now: f64) -> bool { self.verdict == Some(Slot::Free) && now - self.since >= LOOK_ELSEWHERE }
 
     #[cfg(any(test, not(target_arch = "wasm32")))]
-    pub fn sample(verdict: &str, ended: Option<Ended>, now: f64) -> Waiting {
-        Waiting { since: now, verdict: verdict.into(), ended, heard_at: now, again_at: f64::MAX, refused_at: now, looked: true }
+    pub fn sample(verdict: Slot, ended: Option<Ended>, now: f64) -> Waiting {
+        Waiting { since: now, verdict: Some(verdict), ended, heard_at: now, again_at: f64::MAX, refused_at: now, looked: true }
     }
 }
 
@@ -319,7 +337,9 @@ impl State {
         if p.in_use.take && p.waits.is_none() || p.in_use.again_at == f64::MAX { return; }
         p.in_use.asking = true;
         let key = p.item.media_key.clone();
-        net::get(&self.handle, &format!("/api/logins/ask?k={}", enc(&key)), move |s, r: Result<Asked, String>, tx| {
+        // Refused for this long: what was counted before that is no news.
+        let refused = p.waits.as_ref().map_or_else(String::new, |w| format!("&refused={}", (self.clock - w.since).max(0.0).ceil() as u64));
+        net::get(&self.handle, &format!("/api/logins/ask?k={}{refused}", enc(&key)), move |s, r: Result<Asked, String>, tx| {
             let now = s.clock;
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.in_use.asking) else { return };
             p.in_use.asking = false;
@@ -503,7 +523,7 @@ mod tests {
         let _english = English;
         let h = asked(r#"{"id":"ab","name":"Sam","colour":2}"#, r#","mine":false"#);
         let ended = Ended { name: "Jask’s PC".into(), here: false, seconds: 40.0, usual: Some(302.0), live: false, read: false };
-        let w = Waiting { verdict: "ended".into(), ended: Some(ended), heard_at: 10.0, ..Default::default() };
+        let w = Waiting { verdict: Some(Slot::Counted), ended: Some(ended), heard_at: 10.0, ..Default::default() };
         let by = serde_json::json!({ "name": "Jask’s PC", "who": { "id": "ab", "name": "Sam", "colour": 2 } });
         let t = Taken::new(&by, Some("main"), 1.0);
         crate::i18n::install(crate::i18n::LanguagePref::Es);

@@ -2156,7 +2156,7 @@ mod tests {
         rt.update(|s, tx| {
             let p = s.play.as_mut().unwrap();
             (p.error, p.retry_at) = (Some("The provider is busy".into()), 10.0);
-            p.waits = Some(crate::in_use::Waiting::sample("free", None, 0.0));
+            p.waits = Some(crate::in_use::Waiting::sample(crate::in_use::Slot::Free, None, 0.0));
             assert!(!p.gave_up() && p.waits.as_ref().unwrap().only_this(31.0));
             assert!(s.next_copy(tx) && s.live_key() == Some("p|2"));
             // The one that is opening now isn't given up on.

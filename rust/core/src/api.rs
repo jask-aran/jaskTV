@@ -1847,7 +1847,7 @@ impl Api {
             ["faults"] => return Some((200, crate::faults::list(core))),
             ["logins"] => return Some((200, crate::logins::view(core))),
             ["logins", "use"] => return Some(crate::logins::used(core, body)),
-            ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or("")))),
+            ["logins", "ask"] => return Some((200, crate::logins::asked(core, query.get("k").map(String::as_str).unwrap_or(""), query.get("refused").and_then(|s| s.parse().ok())))),
             ["logins", "stop"] => return Some(crate::logins::stop(core, body)),
             ["pass"] => {
                 let key = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["k"].as_str().map(str::to_string)).unwrap_or_default();

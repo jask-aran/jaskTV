@@ -125,6 +125,7 @@ struct Playlist {
 struct Account {
     streams: usize,
     allowed: usize,
+    /// When that was asked: what opened or closed since isn't in it.
     at: std::time::Instant,
 }
 
@@ -1057,6 +1058,11 @@ impl Provider {
         self.accounts.lock().unwrap().get(key).map_or((None, 1, None), |a| (Some(a.streams), a.allowed, Some(a.at.elapsed().as_secs())))
     }
 
+    /// When the last count of this account was asked for.
+    pub fn counted_at(&self, key: &str) -> Option<std::time::Instant> {
+        self.accounts.lock().unwrap().get(key).map(|a| a.at)
+    }
+
     /// Has the accounts asked again, in a moment and not here, where what is known is older than `age`.
     pub fn count_soon(self: &Arc<Self>, age: Duration) {
         use std::sync::atomic::Ordering::SeqCst;
@@ -1101,6 +1107,7 @@ impl Provider {
     /// Whether the account has a stream open (its one connection in use).
     fn busy(&self, p: &Playlist) -> Result<bool, String> {
         let (agent, _) = self.agent(p, Duration::from_secs(30));
+        let asked = std::time::Instant::now();
         let v: Value = agent
             .get(&Self::api_url(p, None))
             .call()
@@ -1117,7 +1124,7 @@ impl Provider {
         let streams = num("active_cons").max(0) as usize;
         self.accounts.lock().unwrap().insert(
             p.key.clone(),
-            Account { streams, allowed: num("max_connections").max(1) as usize, at: std::time::Instant::now() },
+            Account { streams, allowed: num("max_connections").max(1) as usize, at: asked },
         );
         Ok(streams > 0)
     }

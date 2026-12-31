@@ -246,14 +246,30 @@ struct Running {
     since: Instant,
 }
 
+impl Running {
+    fn live(&self) -> bool { self.key.starts_with("live|") }
+}
+
 #[derive(Default)]
 struct State {
     logins: HashMap<String, Login>,
     streams: Vec<Running>,
     /// Logins someone watches on from another device of the account: device, and when that was last heard.
     away: HashMap<String, HashMap<String, Instant>>,
-    /// Connections of core's own that closed since [`Gate::closed_since`] was last asked: login, when, open for how long.
-    closed: Vec<(String, Instant, Duration)>,
+    /// Connections of core's own that closed since [`Gate::closed_since`] was last asked.
+    closed: Vec<Closed>,
+}
+
+/// A connection of core's own that closed, which the provider goes on counting.
+#[derive(Clone, Debug)]
+pub(crate) struct Closed {
+    pub login: String,
+    pub at: Instant,
+    pub held: Duration,
+    /// Of a channel, which is counted for less long than a file.
+    pub live: bool,
+    /// Core opened it for itself: nobody watched.
+    pub read: bool,
 }
 
 impl State {
@@ -296,14 +312,14 @@ impl State {
             let ends = here(s) && own(s);
             if ends {
                 if s.stop.ran() {
-                    ended.push(s.since);
+                    ended.push((s.since, s.live()));
                 }
                 s.stop.end();
             }
             !ends
         });
-        for since in ended {
-            self.note_closed(login, since);
+        for (since, live) in ended {
+            self.note_closed(login, since, live, false);
         }
     }
 
@@ -325,9 +341,9 @@ impl State {
             |l| self.away.get(l).is_some_and(|d| d.values().any(fresh)))
     }
 
-    fn note_closed(&mut self, login: &str, since: Instant) {
+    fn note_closed(&mut self, login: &str, since: Instant, live: bool, read: bool) {
         if self.closed.len() < 32 {
-            self.closed.push((login.to_string(), Instant::now(), since.elapsed()));
+            self.closed.push(Closed { login: login.to_string(), at: Instant::now(), held: since.elapsed(), live, read });
         }
     }
 
@@ -435,7 +451,7 @@ impl Gate {
     }
 
     /// Connections of core's own that closed since this was last asked.
-    pub fn closed_since(&self) -> Vec<(String, Instant, Duration)> {
+    pub fn closed_since(&self) -> Vec<Closed> {
         std::mem::take(&mut self.state.lock().unwrap().closed)
     }
 
@@ -602,14 +618,14 @@ impl Gate {
             if ends {
                 stopped = true;
                 if s.stop.ran() {
-                    ended.push(s.since);
+                    ended.push((s.since, s.live()));
                 }
                 s.stop.end();
             }
             !ends || s.room
         });
-        for since in ended {
-            state.note_closed(login, since);
+        for (since, live) in ended {
+            state.note_closed(login, since, live, false);
         }
         if stopped {
             crate::logins::news();
@@ -695,14 +711,14 @@ impl Gate {
             let ends = s.login.as_deref() == Some(login) && s.key == key && owns(&s.by);
             if ends {
                 if s.stop.ran() {
-                    ended.push(s.since);
+                    ended.push((s.since, s.live()));
                 }
                 s.stop.end();
             }
             !ends || s.room
         });
-        for since in ended {
-            state.note_closed(login, since);
+        for (since, live) in ended {
+            state.note_closed(login, since, live, false);
         }
         crate::logins::news();
         self.changed.notify_all();
@@ -819,7 +835,7 @@ impl Drop for Lease<'_> {
                 }
             }
             if let Some(since) = since.filter(|_| self.used) {
-                state.note_closed(&self.login, since);
+                state.note_closed(&self.login, since, false, true);
                 crate::logins::news();
             }
         }
@@ -883,7 +899,7 @@ impl Drop for Streaming {
             if let Some(at) = state.streams.iter().position(|s| s.id == self.id) {
                 let s = state.streams.remove(at);
                 if let Some(login) = s.login.filter(|_| s.room || self.stop.ran()) {
-                    state.note_closed(&login, s.since);
+                    state.note_closed(&login, s.since, s.key.starts_with("live|"), false);
                 }
             }
         }
@@ -1326,8 +1342,20 @@ mod tests {
         let s = g.stream(Some("b"), "movie|1", HERE, 1, false).unwrap();
         s.stop.spawn(&mut sleeper()).unwrap();
         drop(s);
-        assert_eq!(g.closed_since().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(g.closed_since().into_iter().map(|c| c.login).collect::<Vec<_>>(), ["a", "b"]);
         assert!(g.closed_since().is_empty() && g.held().is_empty());
+    }
+
+    /// A room's channel was kept as a file core had read, and then waited out for as long as a film.
+    #[test]
+    fn what_closed_is_known_for_what_it_was() {
+        let g = quiet();
+        drop(g.background("a", Kind::Look, NOW, |_| Leave::Yes));
+        let s = g.stream(Some("b"), "live|p|1", HERE, 1, false).unwrap();
+        s.stop.spawn(&mut sleeper()).unwrap();
+        drop(s);
+        let of = |c: Closed| (c.login, c.live, c.read);
+        assert_eq!(g.closed_since().into_iter().map(of).collect::<Vec<_>>(), [("a".into(), false, true), ("b".into(), true, false)]);
     }
 
     #[test]
