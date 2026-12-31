@@ -4760,8 +4760,8 @@ impl Api {
             if out["continuation"].is_null() {
                 let pref = pref_value(core, false, id, None);
                 // A known slow away line picks the first home copy that fits over the usual best copy.
-                let away_key = crate::away::fastest_bps().and_then(|bps| {
-                    let mut home: Vec<&Value> = own_files.iter().collect();
+                let away_key = measured_home(core).and_then(|(bps, ids)| {
+                    let mut home: Vec<&Value> = own_files.iter().filter(|f| f["id"].as_str().is_some_and(|id| ids.contains(id))).collect();
                     home.sort_by_key(|f| {
                         (
                             !pref
@@ -4822,18 +4822,20 @@ impl Api {
             drop(probes);
             let combined: Vec<Value> = own_files.iter().chain(episodes.iter()).cloned().collect();
             let mut merged = source_policy::ordered_episodes(combined, policy);
-            if let Some(bps) = crate::away::fastest_bps() {
+            if let Some((bps, ids)) = measured_home(core) {
                 let seconds = away_seconds(own_files.iter().chain(episodes.iter()), runtime_seconds);
                 for row in merged.iter_mut() {
                     let (Some(season), Some(episode)) = (row["season"].as_i64(), row["episode"].as_i64()) else { continue };
                     let mut home: Vec<&Value> = own_files
                         .iter()
+                        .filter(|f| f["id"].as_str().is_some_and(|id| ids.contains(id)))
                         .filter(|f| f["season"].as_i64() == Some(season) && f["episode"].as_i64() == Some(episode))
                         .collect();
                     home.sort_by_key(|f| policy.rank_row(f));
                     let Some(n) = crate::away::choice(home.iter().copied(), Some(bps), seconds) else { continue };
                     let mut fit = (*home[n]).clone();
-                    if fit["position"].is_null() && !row["position"].is_null() { fit["position"] = row["position"].clone(); }
+                    // The merge chose the position across copies. Only the file changes.
+                    fit["position"] = row["position"].take();
                     *row = fit;
                 }
             }
@@ -6229,6 +6231,17 @@ fn info_card(i: &Info, show: bool, quality: i32) -> Value {
     json!({ "key": format!("{}:{}", if show { "show" } else { "movie" }, i.tmdb), "title": i.title, "poster": i.poster, "backdrop": i.backdrop,
         "year": i.year, "rating": i.rating, "overview": i.overview, "tmdb": i.tmdb, "show": show, "network": i.network, "networkLogo": i.network_logo,
         "status": i.status, "quality": quality, "genres": i.genres, "originalLanguage": i.original_language, "nsfw": i.nsfw })
+}
+
+/// Local files and connected media servers take precedence over a remote file of the same id.
+fn measured_home(core: &Core) -> Option<(u64, HashSet<String>)> {
+    if !core.link.in_app() { return None; }
+    let (bps, mut ids) = core.api.remote_media.measured()?;
+    ids.retain(|id| !server_prefix(id));
+    if let Some(media) = &core.media {
+        for file in media.list_full() { ids.remove(&file.id); }
+    }
+    Some((bps, ids))
 }
 
 /// How long a title runs in seconds: a probed length first, else TMDB's minutes.

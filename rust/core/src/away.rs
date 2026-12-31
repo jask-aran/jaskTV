@@ -632,16 +632,15 @@ pub(crate) fn choice<'a>(rows: impl IntoIterator<Item = &'a Value>, bps: Option<
     rows.position(|r| size(r).is_some_and(|n| fits(bps, n, seconds))).map(|n| n + 1)
 }
 
-/// The best sustained figure among the lines that are open now, while it is fresh.
-pub(crate) fn fastest_bps() -> Option<u64> {
+/// Only the open line behind this door can say how fast its files will come.
+pub(crate) fn bps_at(base: &str) -> Option<u64> {
+    let port = base.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let State { lines, rates, .. } = guard.as_mut()?;
-    let now = Instant::now();
-    rates
-        .iter_mut()
-        .filter(|(device, _)| lines.get((*device).as_str()).is_some_and(|l| l.conn.close_reason().is_none()))
-        .filter_map(|(_, f)| f.lock().unwrap_or_else(|e| e.into_inner()).bps(now))
-        .max()
+    let State { doors, lines, rates, .. } = guard.as_mut()?;
+    let mut devices = doors.iter().filter(|(_, p)| **p == port);
+    let (device, _) = devices.next()?;
+    if devices.next().is_some() || lines.get(device)?.conn.close_reason().is_some() { return None; }
+    rates.get_mut(device)?.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now())
 }
 
 /// Devices reached this way now: whether straight or by a relay, and how fast it has been.
@@ -675,6 +674,7 @@ pub(crate) fn with_line_for_test<R>(device: &str, bps: Option<u64>, f: impl FnOn
         });
         let c = out.connect(addr, WEB).await.unwrap();
         with(|s| {
+            s.doors.insert(device.to_string(), number(device));
             s.lines.insert(device.to_string(), Line { id: NEXT_LINE.fetch_add(1, Ordering::SeqCst), conn: c, active: 0, activity: Arc::new(Activity::default()) });
             if let Some(bps) = bps {
                 let mut f = Figure::default();
@@ -683,7 +683,7 @@ pub(crate) fn with_line_for_test<R>(device: &str, bps: Option<u64>, f: impl FnOn
             }
         });
         let got = f();
-        with(|s| { s.lines.remove(device); s.rates.remove(device); });
+        with(|s| { s.doors.remove(device); s.lines.remove(device); s.rates.remove(device); });
         keep.abort();
         got
     })

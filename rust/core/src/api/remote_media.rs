@@ -288,6 +288,21 @@ impl RemoteMedia {
             .unwrap_or_default()
     }
 
+    /// Keep the files and the route they came from together even if a refresh changes servers.
+    pub(super) fn measured(&self) -> Option<(u64, std::collections::HashSet<String>)> {
+        let held = self.library.read().unwrap();
+        let library = held.as_ref()?;
+        let bps = crate::away::bps_at(&library.base)?;
+        Some((bps, library.files.iter().map(|f| f.id.clone()).collect()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_for_test(&self, core: &Core, files: Vec<MediaFile>) {
+        let (owner, _) = core.link.identity().unwrap();
+        let (base, secret) = core.link.servers().into_iter().next().unwrap();
+        self.replace_locked(&mut self.library.write().unwrap(), Some(Library { owner, base, secret, files, tag: None }));
+    }
+
     /// Where the library's server is.
     pub(super) fn base(&self) -> Option<String> { self.library.read().unwrap().as_ref().map(|l| l.base.clone()) }
 

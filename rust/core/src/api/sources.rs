@@ -631,8 +631,8 @@ impl Api {
         }
         // A line to home known to be too slow for the first home copy picks the first copy that fits it.
         // Without a measured away line nothing here runs: most requests have no slow line to decide for.
-        let away_fit = match crate::away::fastest_bps() {
-            Some(away_bps) => {
+        let away_fit = match measured_home(core) {
+            Some((away_bps, ids)) => {
                 let seconds = out
                     .iter()
                     .find_map(|r| r["probe"]["duration"].as_f64().filter(|d| *d > 0.0))
@@ -644,7 +644,9 @@ impl Api {
                             .filter(|m| *m > 0.0)
                             .map(|m| m * 60.0)
                     });
-                let mut home: Vec<usize> = out.iter().enumerate().filter(|(_, r)| r["home"] == true).map(|(i, _)| {
+                let mut home: Vec<usize> = out.iter().enumerate().filter(|(_, r)| {
+                    r["home"] == true && r["key"].as_str().and_then(|k| k.strip_prefix("own:")).is_some_and(|id| ids.contains(id))
+                }).map(|(i, _)| {
                     #[cfg(test)]
                     AWAY_HOMES.with(|c| c.set(c.get() + 1));
                     i
@@ -2066,7 +2068,11 @@ mod tests {
             { "id": "big", "path": "/media/big.mkv", "size": 8_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 },
             { "id": "small", "path": "/media/small.mkv", "size": 1_000_000_000u64, "kind": "movie", "tmdb": 7, "title": "Film", "added": 1 }
         ] }).to_string()).unwrap();
-        let link = crate::link::Link::load(dir.join("away-state.json"), "", 0, "full", vec![]);
+        let saved = json!({ "device_id": "client", "token": "", "email": "", "account_key": jasktv_engine::crypto::key_to_text(&[0; 32]) });
+        std::fs::write(dir.join("away-state.json"), saved.to_string()).unwrap();
+        std::fs::write(dir.join("synced.json"), json!({ "shared": [["core", "test-home", {}]] }).to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("away-state.json"), "test", 0, "full", vec![]);
+        link.set_in_app(String::new());
         let provider = crate::provider::Provider::new(dir.join("provider"), link.clone(), false);
         let matcher = crate::matcher::Matcher::new(dir.join("away-core.db"), link.clone(), provider.clone(), false).unwrap();
         let services = Arc::new(crate::services::Services::new(dir.join("services"), &[], 0));
@@ -2078,12 +2084,19 @@ mod tests {
         let lan = crate::lanpeer::LanPeer::new(link.clone(), matcher.clone(), None);
         let search = crate::search::Search::new(config("", ""), services.clone());
         let api = Api::new(dir.join("api"));
+        *api.begun.lock().unwrap() = (link.sign_in_epoch(), std::time::Instant::now());
+        api.whole.store(true, std::sync::atomic::Ordering::SeqCst);
         Arc::new(Core {
             account_panel: String::new(), listen: "127.0.0.1:0".into(), tickets: Default::default(), hosts: Vec::new(),
             shared, guides, status_now: std::sync::atomic::AtomicBool::new(false), search, link, provider, matcher,
             services, lan, tv: Default::default(), images, meta, anime,
-            library: None, media: Some(Arc::new(crate::media::Media::new(&media))), api,
+            library: None, media: None, api,
         })
+    }
+
+    fn install_home(core: &Core, dir: &std::path::Path) {
+        let files = crate::media::Media::new(&dir.join("media")).list_full();
+        core.api.remote_media.install_for_test(core, files);
     }
 
     /// Two home copies: a slow line takes the smaller one and says why; a fast or unknown line leaves the first.
@@ -2097,6 +2110,7 @@ mod tests {
             core.api.probes.lock().unwrap().insert(key.into(), json!({ "duration": 7200.0 }));
         }
         let ask = |bps: Option<u64>| crate::away::with_line_for_test("test-home", bps, || {
+            install_home(&core, &dir);
             let (code, v) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
             assert_eq!(code, 200);
             v
@@ -2130,6 +2144,7 @@ mod tests {
             core.api.probes.lock().unwrap().insert(key.into(), json!({ "duration": 7200.0 }));
         }
         let ask = |bps: Option<u64>| crate::away::with_line_for_test("test-home", bps, || {
+            install_home(&core, &dir);
             let (code, v) = core.api.handle(&core, &["title", "movie", "7"], &HashMap::new(), None).unwrap();
             assert_eq!(code, 200, "{v}");
             v
@@ -2152,16 +2167,48 @@ mod tests {
         let dir = temp_dir("away-idle");
         let core = away_core(&dir);
         *core.api.index.write().unwrap() = Some(Arc::new(crate::api::catalogue::Made::new(vec![]).index()));
-        AWAY_HOMES.with(|c| c.set(0));
-        let (code, v) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
-        assert_eq!(code, 200);
-        assert!(v["sources"].as_array().is_some_and(|r| !r.is_empty()), "the fixture has sources");
-        assert_eq!(AWAY_HOMES.with(|c| c.get()), 0, "sources with no away line scored home copies");
+        crate::away::with_line_for_test("test-home", None, || {
+            install_home(&core, &dir);
+            AWAY_HOMES.with(|c| c.set(0));
+            let (code, v) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
+            assert_eq!(code, 200);
+            assert!(v["sources"].as_array().is_some_and(|r| !r.is_empty()), "the fixture has sources");
+            assert_eq!(AWAY_HOMES.with(|c| c.get()), 0, "sources with no away line scored home copies");
+        });
         crate::away::with_line_for_test("test-home", Some(5_000_000), || {
+            install_home(&core, &dir);
             let (code, _) = core.api.handle(&core, &["sources", "movie", "7"], &HashMap::new(), None).unwrap();
             assert_eq!(code, 200);
         });
         assert!(AWAY_HOMES.with(|c| c.get()) > 0, "a measured away line still scores the home copies");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_smaller_episode_keeps_the_newest_place_even_with_a_faster_line_elsewhere() {
+        let _one = AWAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("away-episode");
+        let core = away_core(&dir);
+        let ix = crate::api::catalogue::Made::new(vec![]).index();
+        let mut files = crate::media::Media::new(&dir.join("media")).list_full();
+        for f in &mut files {
+            f.kind = "episode".into();
+            f.season = Some(1);
+            f.episode = Some(2);
+            core.api.probes.lock().unwrap().insert(format!("own:{}", f.id), json!({ "duration": 3600 }));
+        }
+        core.link.remember_position("main|own:small", json!({ "p": 300_000, "d": 3_600_000, "t": 1 }));
+        core.link.remember_position("main|own:big", json!({ "p": 900_000, "d": 3_600_000, "t": 2 }));
+        crate::away::with_line_for_test("other", Some(50_000_000), || {
+            std::thread::scope(|scope| scope.spawn(|| {
+                crate::away::with_line_for_test("test-home", Some(5_000_000), || {
+                    core.api.remote_media.install_for_test(&core, files);
+                    let v = core.api.title(&core, &ix, true, 7, SourcePolicy::default(), false);
+                    assert_eq!(v["continuation"]["play"]["mediaKey"], "own:small");
+                    assert_eq!(v["continuation"]["play"]["start"], 900_000);
+                });
+            }).join().unwrap());
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
