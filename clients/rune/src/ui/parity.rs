@@ -1083,6 +1083,13 @@ fn keys_are_named_only_where_there_is_one() {
     });
     frames(&mut rt, 20);
     assert_eq!(help(&rt, "close-show-sources"), wants("Close", shortcuts::Do::Close));
+    // The setup and sign-in Back controls are named like the other back controls too.
+    rt.update(|s, _| { s.show_sources_open = false; s.open.clear(); s.setup = Some(crate::ui::setup::Step::Playlist); });
+    frames(&mut rt, 20);
+    assert_eq!(help(&rt, "setup-back"), wants("Back", shortcuts::Do::Close));
+    rt.update(|s, _| { s.setup = None; s.show_sign_in = true; });
+    frames(&mut rt, 20);
+    assert_eq!(help(&rt, "signin-back"), wants("Back", shortcuts::Do::Close));
 }
 
 /// The More sheet's buttons are the row's buttons: the same words and the same keys where there is a keyboard.

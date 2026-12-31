@@ -1712,6 +1712,20 @@ mod tests {
         rt
     }
 
+    fn live_back_view(_: &State, _: &mut rune::Cx<State>) -> El { parts::back_button(false) }
+
+    /// Live TV's Back control names the same key as the other back controls on a computer, and just its words elsewhere.
+    #[test]
+    fn the_live_back_control_names_its_key_only_on_a_computer() {
+        let app = App::new(AppSpec::without_init("t", (120.0, 120.0), live_back_view));
+        let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let mut rt = rune::Runtime::new(s, live_back_view, (120.0, 120.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let help = rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some("live-back") { e.help } else { None });
+        let want = if desktop_layout() { format!("Back ({})", crate::ui::shortcuts::key_of(crate::ui::shortcuts::Do::Close)) } else { "Back".to_string() };
+        assert_eq!(help, Some(want));
+    }
+
     fn browse(n: usize) -> Browse {
         let card = |i: usize| serde_json::json!({ "key": format!("GB:{i}"), "name": format!("Channel {i}"), "genre": "entertainment", "main": false, "streams": 2, "now": [0, 1, "A programme"] });
         let mut b: Browse = serde_json::from_value(serde_json::json!({ "region": "GB", "homes": 1, "countries": [{ "code": "GB", "name": "United Kingdom" }], "cards": (0..n).map(card).collect::<Vec<_>>() })).unwrap();

@@ -395,7 +395,8 @@ pub(super) fn grows(e: El) -> El { e.press_scale(0.98).hover_group().hover_motio
 /// A round button, dark over a picture and lighter on the page.
 pub(super) fn back_button(over: bool) -> El {
     let (fill, hover, press) = if over { (black(0.5), black(0.7), black(0.8)) } else { (white(0.1), white(0.18), white(0.26)) };
-    el().key("live-back").role("button").label(t!("Back")).size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help(t!("Back"))
+    let words = crate::ui::shortcuts::hint(t!("Back"), crate::ui::shortcuts::Do::Close);
+    el().key("live-back").role("button").label(words.clone()).size(44.0, 44.0).radius(22.0).center().fill(fill).hover_fill(hover).press_fill(press).cursor(Cursor::Pointer).help(words)
         .child(icon(&icons::BACK, 20.0).color(Color::WHITE)).stop().on_press(|s: &mut State, tx: &mut Tx| { s.live_back(tx); })
 }
 

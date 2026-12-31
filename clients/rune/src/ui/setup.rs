@@ -33,7 +33,7 @@ pub(super) fn page(s: &State, w: f32, h: f32) -> El {
         Some(Step::Server(kind)) => server(s, &z, kind),
         Some(Step::Added(what)) => added(s, &z, what),
     };
-    let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, crate::t!("Back"), if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
+    let back = matches!(s.setup, Some(step) if !matches!(step, Step::Added(_))).then(|| glass_circle(&icons::BACK, &crate::ui::shortcuts::hint(crate::t!("Back"), crate::ui::shortcuts::Do::Close), if on_tv() { 39.0 } else { 46.0 }).key("setup-back")
         .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 }).tv().on_press(|s: &mut State, tx: &mut Tx| { s.setup_back(tx); }));
     el().key("welcome").w_full().h_full().fill(c(CANVAS))
         .child(col().key("welcome-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false })

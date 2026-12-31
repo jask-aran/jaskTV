@@ -1700,7 +1700,7 @@ fn browse(s: &State, w: f32, h: f32) -> El {
     let clear_h = (h - status_bar() - nav_bar()).max(0.0);
     if s.show_sign_in {
         let page = sign_in::page(s, w, h).tv_scope().child(
-            glass_circle(&icons::BACK, "Back", if on_tv() { 39.0 } else { 46.0 })
+            glass_circle(&icons::BACK, &shortcuts::hint(crate::t!("Back"), shortcuts::Do::Close), if on_tv() { 39.0 } else { 46.0 })
                 .key("signin-back")
                 .absolute(if on_tv() { TV_INSET } else { 20.0 }, if on_tv() { TV_TOP_PAD } else { status_bar() + 20.0 })
                 .tv()
