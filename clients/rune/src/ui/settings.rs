@@ -666,6 +666,10 @@ pub(crate) fn leaving_shown(wasm: bool) -> bool { phone_settings_shown(wasm) && 
 /// Whether the TV navigation-sound switch belongs here.
 pub(crate) fn nav_sounds_shown(wasm: bool) -> bool { nav_sounds_here(wasm, on_tv()) }
 
+/// Whether the subtitle controls have a player engine to draw and apply to: the website and a native build without mpv
+/// have none, while the tests' stand-in engine counts.
+fn subtitle_settings_shown(engine: bool, test: bool, website: bool) -> bool { (engine || test) && !website }
+
 fn playback(s: &State) -> Vec<El> {
     let p = &s.prefs;
     #[allow(unused_mut)]
@@ -694,8 +698,8 @@ fn playback(s: &State) -> Vec<El> {
             segmented("leaving", choice_words("leaving", &["Picture in picture", "Sound only", "Pause"]), p.leaving as usize, |s, i, tx| s.set_prefs(|p| p.leaving = i as u8, tx))));
     }
     let mut out = vec![card(watching)];
-    // Subtitles are drawn over a player engine's picture; the browser's player has none.
-    if !website() {
+    // Subtitles are drawn over a player engine's picture; neither the website's player nor a native build without mpv has one.
+    if subtitle_settings_shown(cfg!(engine), cfg!(test), website()) {
         out.push(super::subs::settings(s));
         out.extend(super::find_subs::settings(s));
     }
@@ -1006,6 +1010,15 @@ mod tests {
         assert!(nav_sounds_here(false, true), "a TV app with a player");
         assert!(!nav_sounds_here(true, true), "the website's TV is silent");
         assert!(!nav_sounds_here(false, false), "not on a computer or phone");
+    }
+
+    #[test]
+    fn subtitle_settings_need_a_player_engine_and_are_not_on_the_website() {
+        assert!(!subtitle_settings_shown(false, false, false), "a native build without mpv has no engine to draw subtitles");
+        assert!(subtitle_settings_shown(true, false, false), "a build with a player engine");
+        assert!(subtitle_settings_shown(false, true, false), "tests have the stand-in engine");
+        assert!(!subtitle_settings_shown(true, false, true), "the website has no player engine");
+        assert!(!subtitle_settings_shown(false, true, true), "a test pretending to be the website hides them too");
     }
 
     #[test]
