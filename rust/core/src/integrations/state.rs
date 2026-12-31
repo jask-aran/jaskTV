@@ -11,14 +11,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 const LEASE_MS: i64 = 5 * 60_000;
-static MUTATE: Mutex<()> = Mutex::new(());
+static MUTATE: Mutex<BTreeMap<(usize, Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 static RUNNING: Mutex<(BTreeSet<(usize, Service, String)>, BTreeSet<(usize, Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
 static EPOCHS: Mutex<BTreeMap<(usize, Service, String), u64>> = Mutex::new(BTreeMap::new());
-static WRITE_LOCKS: Mutex<BTreeMap<(Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+static WRITE_LOCKS: Mutex<BTreeMap<(usize, Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
-fn write_lock(service: Service, profile: &str) -> Arc<Mutex<()>> {
-    let mut all = WRITE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    all.entry((service, profile.to_string())).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+/// One lock per store, service and profile, so another store's writes never queue behind this one's.
+fn scoped_lock(all: &Mutex<BTreeMap<(usize, Service, String), Arc<Mutex<()>>>>, scope: usize, service: Service, profile: &str) -> Arc<Mutex<()>> {
+    let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry((scope, service, profile.to_string())).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
+fn write_lock(scope: usize, service: Service, profile: &str) -> Arc<Mutex<()>> {
+    scoped_lock(&WRITE_LOCKS, scope, service, profile)
+}
+
+fn mutate_lock(scope: usize, service: Service, profile: &str) -> Arc<Mutex<()>> {
+    scoped_lock(&MUTATE, scope, service, profile)
 }
 
 /// The scope of a link's account store, matching [LinkStore::scope] for callers holding the link itself.
@@ -43,7 +52,7 @@ fn bump_epoch(store: &dyn Store, service: Service, profile: &str) {
 
 /// Stop workers already running for this link, profile and service; the next one starts from the new connection.
 pub(crate) fn invalidate(link: &Link, service: Service, profile: &str) {
-    let lock = write_lock(service, profile);
+    let lock = write_lock(link_scope(link), service, profile);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     bump_scope(link_scope(link), service, profile);
 }
@@ -450,7 +459,11 @@ fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -
 fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, BTreeMap<String, BTreeSet<String>>) {
     let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
-    let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
+    let mut removed: BTreeMap<&str, i64> = BTreeMap::new();
+    for p in state.pending.iter().filter(|p| p.remove) {
+        let entry = removed.entry(p.id.as_str()).or_insert(p.at_ms);
+        if p.at_ms > *entry { *entry = p.at_ms; }
+    }
     let positions = store.wp_for(profile);
     // Resolve each position that needs the catalogue once per sync pass; marks from a previous pass skip the rest.
     let needs: Vec<String> = positions.iter().filter_map(|(key, value)| {
@@ -466,14 +479,17 @@ fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, B
         if resolved.contains_key(&key) {
             fresh.entry(play.key()).or_default().insert(position_mark(&key, play.at_ms));
         }
-        let hidden = removed.contains(play.identity().as_str())
+        let hidden = removed.get(play.identity().as_str()).is_some_and(|t| play.at_ms <= *t)
             || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
         if !hidden {
             out.push(play);
         }
     }
-    // Pending plays covered by a tombstone are stale too.
-    out.retain(|play| !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t));
+    // Pending plays at or before a pending or confirmed removal are stale too, but a later watch stays.
+    out.retain(|play| {
+        !removed.get(play.identity().as_str()).is_some_and(|t| play.at_ms <= *t)
+            && !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t)
+    });
     (out, fresh)
 }
 
@@ -1030,27 +1046,30 @@ fn update_state(
     mutate: impl Fn(&mut State),
     check: impl Fn(&State) -> bool,
 ) -> Result<bool, String> {
+    let scope = store.scope();
     for _ in 0..4 {
         let local = {
-            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = mutate_lock(scope, service, profile);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             read_state(store, service, profile)
         };
         let account = store.account();
         let fresh = !account || store.catch_up();
-        let lock = write_lock(service, profile);
+        let lock = write_lock(scope, service, profile);
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if expected.is_some_and(|seen| !alive(store, service, profile, seen)) {
             return Ok(false);
         }
         let batch = {
-            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = mutate_lock(scope, service, profile);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let loaded = load_state(store, service, profile);
             let mut state = merge_state(loaded.state.clone(), local);
             mutate(&mut state);
             write_state_changes(service, profile, &loaded, &state)?
         };
-        // Account network writes happen after the global mutation lock is released: one profile's first sync must not
-        // block others, while the per-profile write lock still keeps a disconnect from racing this write.
+        // Account network writes happen after the mutation lock is released: one profile's first sync must not block
+        // others, while the per-store write lock still keeps a disconnect from racing this write.
         store.change_settings(batch)?;
         drop(guard);
         if !account || !fresh {
@@ -1060,7 +1079,8 @@ fn update_state(
             return Ok(true);
         }
         let after = {
-            let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = mutate_lock(scope, service, profile);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             read_state(store, service, profile)
         };
         if check(&after) {
@@ -1135,7 +1155,10 @@ fn commit(
             }
         }
         for play in &removed_c {
-            if marks.tombstone(&play.identity()).is_none_or(|t| t < play.at_ms) {
+            // A tombstone proves the removal was saved; a newer watch mark proves a later watch superseded it.
+            let done = marks.tombstone(&play.identity()).is_some_and(|t| t >= play.at_ms)
+                || marks.watermark(&play.identity()).is_some_and(|t| t > play.at_ms);
+            if !done {
                 return false;
             }
         }
@@ -1153,6 +1176,28 @@ fn commit(
     Ok(())
 }
 
+fn latest_times(plays: &[Play]) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for play in plays {
+        if play.tmdb <= 0 || play.at_ms < 0 {
+            continue;
+        }
+        let entry = out.entry(play.identity()).or_insert(play.at_ms);
+        if play.at_ms > *entry {
+            *entry = play.at_ms;
+        }
+    }
+    out
+}
+
+/// Whether a confirmed removal still applies: no watch of the same title or episode is newer here, already sent or at
+/// the service. A later watch is a new watch, not something the old confirmation may delete.
+fn removal_applies(p: &Pending, local: &BTreeMap<String, i64>, remote: &BTreeMap<String, i64>, marks: &super::Marks) -> bool {
+    !local.get(&p.id).is_some_and(|t| *t > p.at_ms)
+        && !remote.get(&p.id).is_some_and(|t| *t > p.at_ms)
+        && !marks.watermark(&p.id).is_some_and(|t| t > p.at_ms)
+}
+
 /// Pull, reconcile, write the union to this profile's positions, then push new local plays and confirmed removals.
 /// Both the service's pull/push and general state rewrites happen without holding a lock across network I/O.
 pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: &dyn HistoryService) -> Result<(), String> {
@@ -1163,8 +1208,10 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         return Ok(());
     }
     let seen = epoch(store, service, profile);
+    let scope = store.scope();
     let before = {
-        let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = mutate_lock(scope, service, profile);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
     let pulled = match svc.pull(profile, before.cursor.as_ref()) {
@@ -1181,22 +1228,25 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         return Err("another device took over the sync".into());
     }
     let state = {
-        let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = mutate_lock(scope, service, profile);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
     let (local, position_marks) = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
     let marks = super::Marks::of(&sent);
+    let local_latest = latest_times(&local);
+    let remote_latest = latest_times(&pulled.plays);
     let mut confirmed: BTreeSet<String> = BTreeSet::new();
     for p in &state.pending {
-        if p.remove && p.confirm {
+        if p.remove && p.confirm && removal_applies(p, &local_latest, &remote_latest, &marks) {
             confirmed.insert(p.id.clone());
         }
     }
     let plan = reconcile(&local, &pulled, &sent, &confirmed);
     let mut remove = plan.remove.clone();
     for p in &state.pending {
-        if p.remove && p.confirm {
+        if p.remove && p.confirm && removal_applies(p, &local_latest, &remote_latest, &marks) {
             let play = p.play();
             let covered = marks.tombstone(&p.id).is_some_and(|t| t >= play.at_ms);
             if !covered && !remove.iter().any(|r| r.identity() == p.id) {
@@ -1305,7 +1355,8 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
         let _ = store.catch_up();
     }
     let batch = {
-        let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = mutate_lock(store.scope(), service, profile);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let state = read_state(store, service, profile);
         let marks = super::Marks::of(state.sent.keys());
         if remove {
@@ -1335,7 +1386,7 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
 
 /// Disconnect one service: remove its connection, sync state and every pending and sent record, and stop workers.
 pub(crate) fn disconnect(store: &dyn Store, service: Service, profile: &str) -> Result<(), String> {
-    let lock = write_lock(service, profile);
+    let lock = write_lock(store.scope(), service, profile);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut keys = vec![service.connection_key(profile), service.state_key(profile)];
     for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
@@ -1347,8 +1398,9 @@ pub(crate) fn disconnect(store: &dyn Store, service: Service, profile: &str) -> 
 
 /// Forget a deleted profile's connections and sync states for both services.
 pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), String> {
-    let trakt_lock = write_lock(Service::Trakt, profile);
-    let simkl_lock = write_lock(Service::Simkl, profile);
+    let scope = store.scope();
+    let trakt_lock = write_lock(scope, Service::Trakt, profile);
+    let simkl_lock = write_lock(scope, Service::Simkl, profile);
     let _trakt_guard = trakt_lock.lock().unwrap_or_else(|e| e.into_inner());
     let _simkl_guard = simkl_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut keys = Vec::new();
@@ -1469,7 +1521,13 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct Memory(Arc<Mutex<MemoryData>>);
+    struct Memory(Arc<Mutex<MemoryData>>, usize);
+
+    fn next_scope() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
 
     impl Memory {
         fn new(account: bool) -> Self {
@@ -1479,7 +1537,7 @@ mod tests {
             d.rank = 3;
             d.account = account;
             d.profiles.insert("main".into());
-            Memory(Arc::new(Mutex::new(d)))
+            Memory(Arc::new(Mutex::new(d)), next_scope())
         }
 
         fn connect(&self, service: Service, profile: &str, token: &str) {
@@ -1494,7 +1552,7 @@ mod tests {
 
     impl Store for Memory {
         fn scope(&self) -> usize {
-            Arc::as_ptr(&self.0) as usize
+            self.1
         }
 
         fn setting(&self, key: &str) -> Option<Value> {
@@ -1654,6 +1712,7 @@ mod tests {
         fn device(&self, name: &str, account: bool) -> Device {
             Device(Arc::new(DeviceData {
                 net: self.0.clone(),
+                scope: next_scope(),
                 name: name.into(),
                 rank: 3,
                 account,
@@ -1687,6 +1746,7 @@ mod tests {
 
     struct DeviceData {
         net: Arc<NetData>,
+        scope: usize,
         name: String,
         rank: i64,
         account: bool,
@@ -1718,7 +1778,7 @@ mod tests {
 
     impl Store for Device {
         fn scope(&self) -> usize {
-            Arc::as_ptr(&self.0) as usize
+            self.0.scope
         }
 
         fn setting(&self, key: &str) -> Option<Value> {
@@ -1983,6 +2043,12 @@ mod tests {
         Play { tmdb, show: false, season: None, episode: None, at_ms }
     }
 
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!("jasktv-{label}-{}-{}-{}", std::process::id(), crate::link::now_ms(), NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
     #[test]
     fn a_crash_after_the_ack_does_not_send_the_play_again() {
         let memory = Memory::new(false);
@@ -2125,6 +2191,34 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_removal_does_not_delete_a_watch_made_later_elsewhere() {
+        let memory = Memory::new(true);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(4, 900)];
+        queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert!(fake.removes.lock().unwrap().is_empty(), "the old confirmation must not delete a later watch at the service");
+        assert_eq!(memory.wp_for("main")[0].1["t"], json!(900), "the later watch is kept");
+        assert!(memory.state(Service::Trakt, "main").pending.is_empty(), "the stale removal is acknowledged, not left to retry");
+    }
+
+    #[test]
+    fn a_later_local_watch_is_not_deleted_by_an_old_confirmed_removal() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let fake = Fake::new(memory.clone());
+        *fake.remote.lock().unwrap() = vec![film(4, 400)];
+        memory.0.lock().unwrap().positions.insert("main|movie|tmdb|4".into(), json!({ "p": 1, "d": 1, "t": 900 }));
+        queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        assert!(fake.removes.lock().unwrap().is_empty(), "the old confirmation must not remove the later local watch");
+        assert_eq!(*fake.pushes.lock().unwrap(), vec![vec![film(4, 900)]], "the later local watch is pushed");
+        assert_eq!(memory.wp_for("main")[0].1["t"], json!(900), "the later local watch stays watched");
+        assert!(memory.state(Service::Trakt, "main").pending.is_empty(), "the old confirmation is cleared");
+    }
+
+    #[test]
     fn sent_marks_keep_only_the_newest_per_title() {
         let memory = Memory::new(false);
         memory.connect(Service::Trakt, "main", "secret");
@@ -2178,7 +2272,7 @@ mod tests {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             let _ = tell.send(sent);
         });
-        let dir = std::env::temp_dir().join(format!("jasktv-sync-link-{}-{}", std::process::id(), crate::link::now_ms()));
+        let dir = temp_dir("sync-link");
         std::fs::create_dir_all(&dir).unwrap();
         let key = [7u8; 32];
         let saved = json!({
@@ -2242,6 +2336,43 @@ mod tests {
     }
 
     #[test]
+    fn one_stores_state_write_does_not_wait_for_another_stores_account_write() {
+        let a = Memory::new(false);
+        a.connect(Service::Trakt, "main", "secret");
+        let b = Memory::new(false);
+        b.connect(Service::Trakt, "main", "secret");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        a.0.lock().unwrap().change_gate = Some((entered_tx, release_rx));
+        let writer = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                update_state(&a, Service::Trakt, "main", None, |state| {
+                    state.sent.insert(film(1, 100).key(), true);
+                }, |_| true)
+            })
+        };
+        entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("store A's state write entered");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                let r = update_state(&b, Service::Trakt, "main", None, |state| {
+                    state.sent.insert(film(2, 200).key(), true);
+                }, |_| true);
+                let _ = done_tx.send(r);
+            })
+        };
+        let second = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        let _ = release_tx.send(());
+        writer.join().unwrap().unwrap();
+        waiter.join().unwrap();
+        assert!(matches!(second, Ok(Ok(true))), "store B wrote while store A waited on its account: {second:?}");
+        assert!(a.state(Service::Trakt, "main").sent.contains_key(&film(1, 100).key()));
+        assert!(b.state(Service::Trakt, "main").sent.contains_key(&film(2, 200).key()));
+    }
+
+    #[test]
     fn link_store_batches_state_puts_and_removals_to_the_account() {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2292,7 +2423,7 @@ mod tests {
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             }
         });
-        let dir = std::env::temp_dir().join(format!("jasktv-sync-batch-{}-{}", std::process::id(), crate::link::now_ms()));
+        let dir = temp_dir("sync-batch");
         std::fs::create_dir_all(&dir).unwrap();
         let key = [7u8; 32];
         let saved = json!({
@@ -2686,7 +2817,7 @@ mod tests {
     #[test]
     fn cached_provider_files_and_matcher_rows_resolve_finished_plays_through_a_real_link_store() {
         use crate::provider::Provider;
-        let base = std::env::temp_dir().join(format!("jasktv-integrations-resolve-{}-{}", std::process::id(), crate::link::now_ms()));
+        let base = temp_dir("integrations-resolve");
         let _ = std::fs::remove_dir_all(&base);
         for d in ["cache/provider", "cache/api/series", "cache/api", "media"] { std::fs::create_dir_all(base.join(d)).unwrap(); }
         let link = Link::load(base.join("state.json"), "", 0, "full", Vec::new());
@@ -2785,7 +2916,7 @@ mod tests {
 
     #[test]
     fn loading_sync_state_reads_only_the_profiles_setting_keys() {
-        let base = std::env::temp_dir().join(format!("jasktv-state-prefix-{}-{}", std::process::id(), crate::link::now_ms()));
+        let base = temp_dir("state-prefix");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let link = Link::load(base.join("state.json"), "", 0, "full", Vec::new());
@@ -2819,7 +2950,7 @@ mod tests {
 
     #[test]
     fn loading_sync_state_keys_each_pending_record_once_not_once_per_record_already_loaded() {
-        let base = std::env::temp_dir().join(format!("jasktv-state-pending-{}-{}", std::process::id(), crate::link::now_ms()));
+        let base = temp_dir("state-pending");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let link = Link::load(base.join("state.json"), "", 0, "full", Vec::new());
@@ -2885,7 +3016,7 @@ mod tests {
 
     #[test]
     fn another_links_sign_in_does_not_stop_a_sync_job() {
-        let root = std::env::temp_dir().join(format!("jasktv-state-invalidate-{}-{}", std::process::id(), crate::link::now_ms()));
+        let root = temp_dir("state-invalidate");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let a = Link::load(root.join("a.json"), "", 0, "full", Vec::new());
