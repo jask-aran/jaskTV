@@ -12231,6 +12231,32 @@ pub fn start() {
     launch();
 }
 
+/// Registers the app's quit hooks: flush pending sound, and leave any open room before exit. On Android the final
+/// Activity destruction skips Rune's quit cleanup, so `on_quit` itself does a short synchronous bounded leave there;
+/// on desktop `on_quit_cleanup` holds the event loop until core has answered or its own budget ran out.
+pub(crate) fn with_quit_hooks(app: App<State>) -> App<State> {
+    app.on_quit(|s: &mut State, tx: &mut Tx| {
+        #[cfg(target_os = "android")]
+        {
+            rooms::close_for_quit(s);
+            let _ = tx;
+        }
+        #[cfg(target_arch = "wasm32")]
+        rooms::close_for_exit(s, tx);
+        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        let _ = tx;
+        // A volume change still inside poll's coalescing window must not die with the process.
+        s.flush_volume();
+        // The film being played too, or it couldn't start again at once.
+        #[cfg(engine)]
+        {
+            if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { let _ = v.reading(); }
+            film::keep_all();
+        }
+    })
+    .on_quit_cleanup(rooms::QUIT_CLEANUP_WAIT, rooms::quit_cleanup)
+}
+
 pub(crate) fn launch() {
     #[cfg(any(target_os = "macos", feature = "mpv"))]
     mac::init();
@@ -12317,26 +12343,13 @@ pub(crate) fn launch() {
     // Hardware mediatransport keys (keyboard ⏯/⏭/⏮ and TV remotes) arrive as Key::Media in on_key.
     #[cfg(not(all(target_arch = "wasm32", feature = "demo")))]
     let app = app.media_keys();
-    let app = app
-        .on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
+    let app = with_quit_hooks(app.on_focus(|s: &mut State, focused: bool, tx: &mut Tx| {
             #[cfg(linked)]
             devices::focus(s, focused);
             #[cfg(windows)]
             { s.telling.front = focused; }
             if focused && s.play.is_none() { s.stir(tx); }
-        })
-        // A volume change still inside poll's coalescing window must not die with the process, and an open
-        // room must be ended or left before the core beside us exits.
-        .on_quit(|s: &mut State, _tx: &mut Tx| {
-            rooms::close_for_quit(s);
-            s.flush_volume();
-            // The film being played too, or it couldn't start again at once.
-            #[cfg(engine)]
-            {
-                if let Some(v) = s.play.as_ref().and_then(|p| p.video.as_ref()) { let _ = v.reading(); }
-                film::keep_all();
-            }
-        });
+        }));
     // Astra P0 sequence trace (`trace.rs`): hooks registered only when `JASKTV_TRACE=1` /
     // `debug.jasktv.trace=1`, so the disabled path costs one `OnceLock` load and no clocks.
     let app = if crate::trace::enabled() {

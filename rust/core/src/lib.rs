@@ -4006,6 +4006,9 @@ mod room_route_tests {
     use super::*;
     use std::path::Path;
 
+    /// Serialises the route tests: the room session and cleanup are process-wide.
+    static ROUTE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A core over `dir` with nothing in it: no playlists, no library, no account.
     fn test_core(dir: &Path) -> Arc<Core> {
         let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), "", 7000, "full", vec![]);
@@ -4029,6 +4032,45 @@ mod room_route_tests {
             anime: crate::anime::Anime::nobody(&dir.join("cache/meta/anilist")),
             library: None, media: None, api: crate::api::Api::new(dir.join("cache/api")),
         })
+    }
+
+    /// A core signed in to `account_server` on disk, for routes that call the account's room API.
+    fn signed_in_core(dir: &Path, account_server: &str) -> Arc<Core> {
+        let state = serde_json::json!({
+            "access_secret": "test-secret",
+            "server": account_server,
+            "token": "jt1.test",
+            "device_id": "device-1",
+            "email": "a@example.invalid",
+            "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
+            "tag": "tagtag12"
+        });
+        std::fs::write(dir.join("jasktv-core-state.json"), state.to_string()).unwrap();
+        let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), account_server, 7000, "full", vec![]);
+        test_core_with_link(dir, link)
+    }
+
+    /// Reads one HTTP request from `stream` until `needle` appears, with a short bound.
+    fn read_request(stream: &mut std::net::TcpStream, needle: &str) -> String {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_millis(100))).ok();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        let start = std::time::Instant::now();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&data).contains(needle) || start.elapsed() > Duration::from_secs(2) { break; }
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if start.elapsed() > Duration::from_secs(2) { break; }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
     }
 
     /// One GET from a second device, answered by this core as an embedded core would answer its app.
@@ -4055,6 +4097,7 @@ mod room_route_tests {
     /// answers the off snapshot without making a room or starting an endpoint.
     #[test]
     fn the_room_api_answers_only_the_native_app_and_a_read_starts_no_room() {
+        let _guard = ROUTE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("jasktv-room-route-{}-{}", std::process::id(), crate::link::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4073,31 +4116,20 @@ mod room_route_tests {
     }
 
     /// A host process killed before its leave reached the account server leaves its room code on disk. The next
-    /// start retries that cleanup with no room frame or room request to prompt it.
+    /// start retries that cleanup with the core it was given, forgetting the code once the account server deletes it.
     #[test]
-    fn a_persisted_room_cleanup_is_retried_at_the_next_start_without_a_room_frame() {
-        use std::io::{Read, Write};
+    fn a_leftover_room_cleanup_is_retried_with_the_given_core_and_forgotten() {
+        use std::io::Write;
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _guard = ROUTE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("jasktv-room-cleanup-start-{}-{}", std::process::id(), crate::link::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let server_url = format!("http://{}", listener.local_addr().unwrap());
-        let state = serde_json::json!({
-            "access_secret": "test-secret",
-            "server": server_url.clone(),
-            "token": "jt1.test",
-            "device_id": "device-1",
-            "email": "a@example.invalid",
-            "account_key": jasktv_engine::crypto::key_to_text(&[7u8; 32]),
-            "tag": "tagtag12"
-        });
-        std::fs::write(dir.join("jasktv-core-state.json"), state.to_string()).unwrap();
-        let link = crate::link::Link::load(dir.join("jasktv-core-state.json"), &server_url, 7000, "full", vec![]);
-        let core = test_core_with_link(&dir, link);
-        crate::share::known(&core);
-        let pending_path = std::env::temp_dir().join(format!("jasktv-room-cleanup-{}.json", std::process::id()));
+        let core = signed_in_core(&dir, &server_url);
+        let pending_path = dir.join("room-cleanup.json");
         std::fs::write(&pending_path, r#"["RMTEST23"]"#).unwrap();
         let deleted = Arc::new(AtomicBool::new(false));
         let (deleted2, seen) = (deleted.clone(), Arc::new(std::sync::Mutex::new(String::new())));
@@ -4107,17 +4139,13 @@ mod room_route_tests {
             while !deleted2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                        let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let request = read_request(&mut stream, "RMTEST23");
+                        *seen2.lock().unwrap() = request.clone();
                         if request.starts_with("DELETE /v1/rooms ") {
-                            *seen2.lock().unwrap() = request;
                             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
                             let _ = stream.flush();
                             deleted2.store(true, Ordering::SeqCst);
                         } else {
-                            // The live socket attempt: refuse it so the retry before it is the only thing tested.
                             let _ = stream.write_all(b"HTTP/1.1 500 Nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                             let _ = stream.flush();
                         }
@@ -4128,18 +4156,66 @@ mod room_route_tests {
             }
             deleted2.load(Ordering::SeqCst)
         });
-        let live_core = core.clone();
-        std::thread::spawn(move || live(live_core));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while pending_path.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let gone = !pending_path.exists();
+        let left = crate::rooms::net::retry_pending(&core, &pending_path);
         let answered = server.join().unwrap();
         let request = seen.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&pending_path);
-        assert!(gone, "the leftover cleanup was retried and forgotten at start");
-        assert!(answered && request.contains("RMTEST23"), "the account server was told to delete the old code: {request:?}");
+        assert_eq!(left, 0, "nothing remains pending after the retry");
+        assert!(!pending_path.exists(), "the retried cleanup is forgotten");
+        assert!(answered, "the fake account server got the DELETE");
+        assert!(request.starts_with("DELETE /v1/rooms ") && request.contains("RMTEST23"), "the persisted code was sent: {request:?}");
+    }
+
+    /// A host leaving while the account server is slow answers within the wait the caller promised, leaving the code
+    /// pending rather than making the app wait past its quit bound.
+    #[test]
+    fn leaving_a_room_fits_inside_the_wait_the_caller_asked_for() {
+        use std::io::Write;
+        let _guard = ROUTE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("jasktv-room-leave-wait-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        *seen2.lock().unwrap() = read_request(&mut stream, "WAIT2345");
+                        // Keep the DELETE unanswered until the test has its bounded answer or three seconds pass.
+                        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        let _ = stream.flush();
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let core = signed_in_core(&dir, &server_url);
+        let pending_path = dir.join("room-cleanup.json");
+        crate::rooms::net::install_host_for_test("WAIT2345");
+        let mut query = std::collections::HashMap::new();
+        query.insert("wait_ms".to_string(), "400".to_string());
+        let started = std::time::Instant::now();
+        let (status, body) = crate::rooms::net::with_cleanup_path_for_test(&pending_path, || {
+            crate::rooms::net::handle(&core, &["leave"], &query, None)
+        });
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        let _ = server.join();
+        let request = seen.lock().unwrap().clone();
+        let pending: Vec<String> = std::fs::read(&pending_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((status, body["ok"].as_bool()), (200, Some(true)));
+        assert!(elapsed < Duration::from_millis(1500), "the leave answered within its wait, took {elapsed:?}");
+        assert!(request.starts_with("DELETE /v1/rooms ") && request.contains("WAIT2345"), "the account server was asked to delete: {request:?}");
+        assert!(pending.iter().any(|c| c == "WAIT2345"), "the unfinished delete stays pending for the next retry: {pending:?}");
     }
 }

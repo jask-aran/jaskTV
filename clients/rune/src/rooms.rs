@@ -1974,6 +1974,20 @@ pub(crate) fn close_for_exit(s: &mut State, tx: &mut Tx) {
     if ui(|u| u.snapshot.open || (u.made_up && u.open)) { leave_room(s, tx); }
 }
 
+/// How long core's leave request may take and how long this app waits for it: Android's Activity destruction
+/// skips Rune's quit cleanup, so its synchronous path gives core a shorter budget that fits inside that wait.
+#[cfg(all(not(target_arch = "wasm32"), target_os = "android"))]
+const QUIT_BUDGET_MS: u64 = 1_200;
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const QUIT_BUDGET_MS: u64 = 30_000;
+/// A little more than core's budget, so its answer or failure lands before this side gives up.
+#[cfg(all(not(target_arch = "wasm32"), target_os = "android"))]
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
+/// How long Rune's quit cleanup waits for the leave request before exiting regardless.
+pub(crate) const QUIT_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
+
 /// Sends one local core request and waits for its answer, bounded, so the app can finish a room end before it exits.
 /// The app can't rely on `on_quit_cleanup` here: Rune skips it when Android destroys the last activity.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1985,27 +1999,44 @@ fn post_bounded(target: &str, body: &str, waiting: std::time::Duration) -> bool 
     }
 }
 
-/// The app is quitting: end or leave the room in one bounded request that finishes before the process can disappear,
-/// so the code room is unregistered now and guests are told, rather than waiting for expiry or a later start's retry.
-pub(crate) fn close_for_quit(s: &mut State) {
+/// Forgets the room state and returns the bounded leave address core should answer, or None when no real room is
+/// open. Core's leave gives up inside the same budget, so the answer or its pending failure is known before quitting.
+#[cfg(not(target_arch = "wasm32"))]
+fn leave_target_for_quit(s: &mut State) -> Option<String> {
     if ui(|u| u.made_up) {
         if ui(|u| u.open || u.snapshot.open) { reset(); close_panel(s); }
-        return;
+        return None;
     }
-    if !ui(|u| u.snapshot.open) { return; }
+    if !ui(|u| u.snapshot.open) { return None; }
     invalidate_poll();
-    let target = crate::net::url("/api/room/leave");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = post_bounded(&target, "{}", std::time::Duration::from_secs(2));
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = target;
-        crate::net::post("/api/room/leave", "{}".into());
-    }
+    let target = format!("{}?wait_ms={QUIT_BUDGET_MS}", crate::net::url("/api/room/leave"));
     reset();
     if let Some(p) = &mut s.play { p.tv_controls_hidden = false; }
+    Some(target)
+}
+
+/// The app is quitting: end or leave the room in one bounded request that finishes before the process can disappear,
+/// so the code room is unregistered now and guests are told, rather than waiting for expiry or a later start's retry.
+/// Android calls this synchronously from `on_quit`; other platforms use `quit_cleanup` to hold Rune's quit open.
+#[cfg(all(target_os = "android", not(target_arch = "wasm32")))]
+pub(crate) fn close_for_quit(s: &mut State) {
+    let Some(target) = leave_target_for_quit(s) else { return; };
+    let _ = post_bounded(&target, "{}", QUIT_WAIT);
+}
+
+/// Rune's bounded quit cleanup: sends the leave on a worker and finishes the token only once core answered or its
+/// budget ran out. Desktop's event loop stays alive until then, so the DELETE is not cut off by process exit.
+pub(crate) fn quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(target) = leave_target_for_quit(s) else { cleanup.finish(); return; };
+        std::thread::spawn(move || {
+            let _ = post_bounded(&target, "{}", QUIT_WAIT);
+            cleanup.finish();
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = (s, cleanup); }
 }
 
 /// The code in a room link (`https://zedtv.jask-aran.com/r/CODE`), or None for any other address.
@@ -3240,7 +3271,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn quitting_ends_the_room_before_on_quit_returns() {
+    fn quitting_waits_for_core_to_finish_leaving_the_room() {
         use std::io::{Read, Write};
         use std::sync::{Arc, Mutex};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3253,7 +3284,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (seen2, answered2, stop2) = (seen.clone(), answered.clone(), stop.clone());
         let server = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             let mut handled = false;
             while !stop2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 match listener.accept() {
@@ -3262,36 +3293,49 @@ mod tests {
                         let mut buf = [0u8; 2048];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         *seen2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
-                        // Delay the answer so only a call that waits for it can see it before returning.
-                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        // Longer than the old two-second bound, so only a quit that waits for core sees the answer.
+                        std::thread::sleep(std::time::Duration::from_millis(2300));
                         answered2.store(true, Ordering::SeqCst);
                         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
                         let _ = stream.flush();
                         handled = true;
                         break;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
                     Err(_) => break,
                 }
             }
             handled
         });
         crate::net::set_manual_here(format!("http://{addr}"), String::new());
-        let mut s = state();
+        reset();
+        let app = rune::App::new(rune::AppSpec::without_init("t", (960.0, 540.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.account = Some(crate::Account { account: "signed_in".into(), ..Default::default() });
         adopt(&mut s, Snapshot {
             open: true, role: "host".into(), you: "h".into(), state: "joined".into(), code: "ABCD2345".into(), rev: 1,
             ..Default::default()
         });
         ui(|u| u.open = true);
-        close_for_quit(&mut s);
+        let mut rt = crate::with_quit_hooks(app.with_state(s)).headless_runtime((960.0, 540.0), rune::Env::new(true, 1.0));
+        assert_eq!(rt.request_quit(rune::QuitReason::User), rune::QuitResponse::Quit);
+        let initial = rt.quit_cleanup_status();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while rt.quit_cleanup_status() == rune::QuitCleanupStatus::Waiting && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rt.frame(0.0);
+        }
         let did_answer = answered.load(Ordering::SeqCst);
+        let completed = rt.quit_cleanup_status();
         stop.store(true, Ordering::SeqCst);
         let handled = server.join().unwrap();
         let request = seen.lock().unwrap().clone();
         crate::net::clear_manual_here();
-        assert!(handled && did_answer, "the leave was answered before quit returned: {request:?}");
-        assert!(request.starts_with("POST /api/room/leave "), "the room was left through core: {request:?}");
-        assert!(!snapshot(&s).open && !is_open(&s), "the room is forgotten once it is left");
+        assert_eq!(initial, rune::QuitCleanupStatus::Waiting, "quit keeps waiting while core leaves the room");
+        assert_eq!(completed, rune::QuitCleanupStatus::Completed, "the quit finished once core answered");
+        assert!(handled && did_answer, "core's leave was answered before the quit finished: {request:?}");
+        assert!(request.starts_with(&format!("POST /api/room/leave?wait_ms={QUIT_BUDGET_MS} ")), "the leave carries its bounded wait: {request:?}");
+        assert!(!snapshot(&rt.state).open && !is_open(&rt.state), "the room is forgotten after leaving");
     }
 
     #[test]

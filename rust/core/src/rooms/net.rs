@@ -2486,9 +2486,16 @@ fn body_json(body: Option<&[u8]>) -> Result<Value, Fail> {
 }
 
 fn account(core: &Core, method: &str, path: &str, body: Option<Value>) -> Result<Value, Fail> {
+    account_within(core, method, path, body, Duration::from_secs(15))
+}
+
+/// One account-server call whose connect and whole response fit inside `within`, for a caller that has promised to
+/// finish by then (a room leave while the app quits).
+fn account_within(core: &Core, method: &str, path: &str, body: Option<Value>, within: Duration) -> Result<Value, Fail> {
     let (client, token, _, _) = core.link.file_access().ok_or_else(Fail::unauth)?;
     let url = format!("{}{path}", client.base());
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(15)).build();
+    let within = within.max(Duration::from_millis(1));
+    let agent = ureq::AgentBuilder::new().timeout_connect(within.min(Duration::from_secs(5))).timeout(within).build();
     let mut req = agent.request(method, &url).set("Authorization", &format!("Bearer {token}"));
     let res = match body {
         Some(b) => req.set("Content-Type", "application/json").send_json(b),
@@ -2547,7 +2554,7 @@ pub(crate) fn handle(core: &Core, parts: &[&str], query: &HashMap<String, String
         ["open"] => open_route(core, body),
         ["join"] => join_route(core, body),
         ["answer"] => answer_route(core, body),
-        ["leave"] => leave_route(core),
+        ["leave"] => leave_route(core, query),
         ["end"] => end_route(core),
         ["play"] => {
             let v = body_json(body);
@@ -2650,12 +2657,38 @@ static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
 fn cleanup_path() -> PathBuf {
     #[cfg(test)]
+    if let Some(path) = TEST_CLEANUP_PATH.with(|p| p.borrow().clone()) { return path; }
+    #[cfg(test)]
     {
         static TEST_PATH: OnceLock<PathBuf> = OnceLock::new();
         return TEST_PATH.get_or_init(|| std::env::temp_dir().join(format!("jasktv-room-cleanup-{}.json", std::process::id()))).clone();
     }
     #[cfg(not(test))]
     crate::base_dir().join("room-cleanup.json")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLEANUP_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Points this test thread's room cleanup path at a file of its own, restoring the old one afterwards.
+#[cfg(test)]
+pub(crate) fn with_cleanup_path_for_test<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_CLEANUP_PATH.with(|p| *p.borrow_mut() = self.0.take()); }
+    }
+    let old = TEST_CLEANUP_PATH.with(|p| p.replace(Some(path.to_path_buf())));
+    let _restore = Restore(old);
+    f()
+}
+
+/// Seeds a host room for a route test and returns nothing; only tests use it.
+#[cfg(test)]
+pub(crate) fn install_host_for_test(code: &str) {
+    let net = Net::start(RelayMode::Disabled, false).unwrap();
+    replace_session(Node::host(net, "host", "Host", "pc", code, 0));
 }
 
 fn valid_room_code(s: &str) -> bool { !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()) }
@@ -2725,15 +2758,25 @@ fn cleanup_now(core: &Core) -> usize {
 }
 
 fn delete_room_with(core: &Core, path: &Path, code: &str) -> Result<(), Fail> {
+    delete_room_within(core, path, code, Duration::from_secs(15))
+}
+
+fn delete_room_within(core: &Core, path: &Path, code: &str, within: Duration) -> Result<(), Fail> {
     remember_pending(path, code);
     if core.link.file_access().is_none() { return Err(Fail::unauth()); }
-    let result = account(core, "DELETE", "/v1/rooms", Some(json!({ "code": code }))).map(|_| ());
+    let result = account_within(core, "DELETE", "/v1/rooms", Some(json!({ "code": code })), within).map(|_| ());
     match &result {
         Ok(()) => forget_pending(path, code),
         Err(e) if e.status == 404 || e.status == 403 => forget_pending(path, code),
         Err(_) => {}
     }
     result
+}
+
+/// Retries the host-room cleanups left at `path` with `core` itself, not the process-wide core. Returns how many remain.
+pub(crate) fn retry_pending(core: &Core, path: &Path) -> usize {
+    if load_pending(path).is_empty() { return 0; }
+    flush_pending_with(path, |code| account(core, "DELETE", "/v1/rooms", Some(json!({ "code": code }))).map(|_| ()))
 }
 
 fn cleanup_route(core: &Core) -> Result<Value, Fail> {
@@ -2888,32 +2931,73 @@ fn end_route(core: &Core) -> Result<Value, Fail> {
     Ok(json!({ "ok": true }))
 }
 
-fn leave_route(core: &Core) -> Result<Value, Fail> {
-    let _guard = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    let node = current_node().ok_or_else(|| Fail::not_found("No room is open."))?;
-    if node.is_host() {
-        let code = { let s = node.shared.lock().unwrap_or_else(|e| e.into_inner()); match &s.me { Me::Host(h) => h.code.clone(), _ => String::new() } };
-        node.end_room()?;
-        clear_session(&node);
-        let _ = delete_room_with(core, &cleanup_path(), &code);
-    } else {
-        node.leave_guest();
-        clear_session(&node);
+/// How long a leave may wait for the room lock and the account server unless the caller asks for another time.
+const LEAVE_WAIT_DEFAULT: Duration = Duration::from_secs(30);
+/// The longest a caller may ask leave to wait, so a bad query cannot hold an HTTP worker indefinitely.
+const LEAVE_WAIT_MOST: Duration = Duration::from_secs(60);
+
+fn leave_wait(query: &HashMap<String, String>) -> Duration {
+    query.get("wait_ms").and_then(|s| s.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms).min(LEAVE_WAIT_MOST))
+        .unwrap_or(LEAVE_WAIT_DEFAULT)
+}
+
+/// Takes the room lock, or gives up once `within` has passed, so a leave on the way out is bounded even if another
+/// room route is waiting on the account server.
+fn lock_changing_within(within: Duration) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let deadline = Instant::now() + within;
+    loop {
+        match CHANGING.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return None; }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+fn leave_route(core: &Core, query: &HashMap<String, String>) -> Result<Value, Fail> {
+    let budget = leave_wait(query);
+    let started = Instant::now();
+    let code = {
+        let _guard = lock_changing_within(budget).ok_or_else(|| Fail::server("The room is busy; try again."))?;
+        let node = current_node().ok_or_else(|| Fail::not_found("No room is open."))?;
+        if node.is_host() {
+            let code = { let s = node.shared.lock().unwrap_or_else(|e| e.into_inner()); match &s.me { Me::Host(h) => h.code.clone(), _ => String::new() } };
+            node.end_room()?;
+            clear_session(&node);
+            code
+        } else {
+            node.leave_guest();
+            clear_session(&node);
+            String::new()
+        }
+    };
+    if !code.is_empty() {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            remember_pending(&cleanup_path(), &code);
+        } else {
+            let _ = delete_room_within(core, &cleanup_path(), &code, left);
+        }
     }
     Ok(json!({ "ok": true }))
 }
 
 /// A live frame from the account server. With no room open this does nothing and starts nothing.
-pub(crate) fn heard(_core: &Core, text: &str) {
+pub(crate) fn heard(core: &Arc<Core>, text: &str) {
     static CLEANUP_BUSY: AtomicBool = AtomicBool::new(false);
     let path = cleanup_path();
     if !load_pending(&path).is_empty() && !CLEANUP_BUSY.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(move || {
-            if let Some(core) = crate::share::core() {
-                let _ = flush_pending_with(&path, |code| account(&core, "DELETE", "/v1/rooms", Some(json!({ "code": code }))).map(|_| ()));
-            }
+        let core = core.clone();
+        let spawned = std::thread::Builder::new().name("core-room-cleanup".into()).spawn(move || {
+            let _ = retry_pending(&core, &path);
             CLEANUP_BUSY.store(false, Ordering::SeqCst);
         });
+        if spawned.is_err() { CLEANUP_BUSY.store(false, Ordering::SeqCst); }
     }
     if !text.contains("\"t\":\"room\"") { return; }
     let Some(node) = current_node() else { return; };
