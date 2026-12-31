@@ -3366,7 +3366,24 @@ mod tests {
 
     const CODE: &str = "ABCD23";
 
+    /// Rooms are real nodes talking to each other, against real clocks. A handful of them at once, beside a thousand other
+    /// tests, starve each other: two tests at a time have one, each until its thread ends.
+    struct Turn;
+    static TURNS: (Mutex<u8>, Condvar) = (Mutex::new(2), Condvar::new());
+    impl Turn {
+        fn take() -> Turn {
+            let mut left = TURNS.1.wait_while(TURNS.0.lock().unwrap_or_else(|e| e.into_inner()), |left| *left == 0).unwrap_or_else(|e| e.into_inner());
+            *left -= 1;
+            Turn
+        }
+    }
+    impl Drop for Turn {
+        fn drop(&mut self) { *TURNS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1; TURNS.1.notify_one(); }
+    }
+    thread_local! { static MINE: Turn = Turn::take(); }
+
     fn host() -> Arc<Node> {
+        MINE.with(|_| ());
         let net = Net::start(RelayMode::Disabled, false).unwrap();
         Node::host(net, "host", "Host", "pc", CODE, 0)
     }
