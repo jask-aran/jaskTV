@@ -2035,6 +2035,12 @@ mod tests {
         }
     }
 
+    /// Whether `file` holds `len` bytes that count: a part's bytes are there a moment before it does, and a stop in between
+    /// rightly cuts it off again.
+    fn counted(cap: &Capture, file: &std::path::Path, len: usize) -> bool {
+        std::fs::metadata(file).is_ok_and(|m| m.len() >= len as u64) && lock(&cap.shared.state).safe.is_none()
+    }
+
     #[test]
     fn an_endless_ts_cut_in_a_packet_goes_on_in_the_same_file_without_the_half_one() {
         let pkts: Vec<Vec<u8>> = (0..100).map(|i| packet(1, i)).collect();
@@ -2063,7 +2069,7 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
         let file = dir.join("chan.ts");
-        until("both connections were recorded", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("both connections were recorded", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2111,7 +2117,7 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "show", move || s.load(Ordering::Relaxed), |_| {});
         let file = dir.join("show.ts");
-        until("all five segments arrived", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("all five segments arrived", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2181,7 +2187,7 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
         let file = dir.join("film.mp4");
-        until("init and all segments arrived", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("init and all segments arrived", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2459,7 +2465,7 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
         let file = dir.join("chan.ts");
-        until("the third try recorded it", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the third try recorded it", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2535,7 +2541,7 @@ mod tests {
         let cap = start(&format!("{base}/start.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
         let want: Vec<u8> = [10u8, 11, 12, 13].into_iter().flat_map(|id| packet(13, id as usize)).collect();
         let file = dir.join("live.ts");
-        until("the four parts were recorded", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the four parts were recorded", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2593,7 +2599,7 @@ mod tests {
         let cap = start(&format!("{base}/start.m3u8"), &[], &dir, "live", || false, |_| {});
         let file = dir.join("live.ts");
         let want: Vec<u8> = [10u8, 11, 12].into_iter().flat_map(|id| packet(14, id as usize)).collect();
-        until("the third part arrived on a fresh token", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the third part arrived on a fresh token", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2628,7 +2634,7 @@ mod tests {
         let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
         let want = [packet(15, 11), packet(15, 12)].concat();
         let file = dir.join("live.ts");
-        until("the next two parts were taken", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the next two parts were taken", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2674,7 +2680,7 @@ mod tests {
         let cap = start(&format!("{base}/live.m3u8"), &[], &dir, "live", move || s.load(Ordering::Relaxed), |_| {});
         let want: Vec<u8> = [10u8, 11, 12, 0, 1].into_iter().flat_map(|id| packet(16, id as usize)).collect();
         let file = dir.join("live.ts");
-        until("the restarted sequence was recorded too", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the restarted sequence was recorded too", || counted(&cap, &file, want.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         assert_eq!(end, End::Asked);
@@ -2718,8 +2724,8 @@ mod tests {
         let dir = temp("silent");
         let cap = start(&format!("{base}/live.ts"), &[], &dir, "gap", || false, |_| {});
         let file = dir.join("gap.ts");
-        until("the first ten packets", || std::fs::metadata(&file).map(|m| m.len() >= first.len() as u64).unwrap_or(false));
-        until("the later packets on the same connection", || std::fs::metadata(&file).map(|m| m.len() >= all.len() as u64).unwrap_or(false));
+        until("the first ten packets", || counted(&cap, &file, first.len()));
+        until("the later packets on the same connection", || counted(&cap, &file, all.len()));
         assert_eq!(conns.load(Ordering::Relaxed), 1, "the 2.5 s pause must not open another stream");
         let started = Instant::now();
         cap.stop();
@@ -2859,7 +2865,7 @@ mod tests {
         let cap = start(&format!("{base}/film.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
         let third = dir.join("film.3.mp4");
         let want_c = [init_box(b'B'), frag(2)].concat();
-        until("the third file was written", || std::fs::metadata(&third).map(|m| m.len() >= want_c.len() as u64).unwrap_or(false));
+        until("the third file was written", || counted(&cap, &third, want_c.len()));
         cap.stop();
         let (end, paths, bytes) = cap.wait();
         let (want_a, want_b) = ([init_box(b'A'), frag(0)].concat(), [init_box(b'A'), frag(1)].concat());
@@ -3005,7 +3011,7 @@ mod tests {
         let cap = start(&format!("{base}/film.m3u8"), &[], &dir, "film", move || s.load(Ordering::Relaxed), |_| {});
         let want_b = [init_box(b'A'), frag(2)].concat();
         let second = dir.join("film.2.mp4");
-        until("the part after the break was recorded", || std::fs::metadata(&second).map(|m| m.len() >= want_b.len() as u64).unwrap_or(false));
+        until("the part after the break was recorded", || counted(&cap, &second, want_b.len()));
         std::thread::sleep(Duration::from_millis(500));
         cap.stop();
         let (end, paths, _) = cap.wait();
@@ -3231,7 +3237,7 @@ mod tests {
         let s = stop.clone();
         let cap = start(&format!("{base}/live.ts"), &[], &dir, "chan", move || s.load(Ordering::Relaxed), |_| {});
         let file = dir.join("chan (2).ts");
-        until("the new file was written", || std::fs::metadata(&file).map(|m| m.len() >= want.len() as u64).unwrap_or(false));
+        until("the new file was written", || counted(&cap, &file, want.len()));
         cap.stop();
         let (_, paths, _) = cap.wait();
         assert_eq!(paths, vec![file.clone()]);
