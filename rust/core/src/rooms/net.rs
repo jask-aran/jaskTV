@@ -2298,26 +2298,45 @@ fn live_watch(node: &Arc<Node>, sub: &str, channel: &str, taps: &super::share::T
     let _ = node;
     let core = crate::share::core().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no host core"))?;
     let key = channel.to_string();
-    let login = core.api.login_of_key(&core, &key);
-    let allowed = login.as_deref().map_or(usize::MAX, |l| core.provider.streams_allowed(l));
-    let gate_login = login.clone();
-    let gate_key = key.clone();
-    let gate = move || -> io::Result<Box<dyn Send>> {
-        let Some(login) = gate_login.as_deref() else { return Ok(Box::new(()) as Box<dyn Send>) };
-        match crate::api::gate::GATE.play_checked(login, &gate_key, crate::api::gate::Player::Near(None), allowed, false) {
-            Some(_) => Ok(Box::new(()) as Box<dyn Send>),
-            None => Err(io::Error::new(io::ErrorKind::PermissionDenied, "the login is in use")),
-        }
-    };
+    let login = core.api.login_of_key(&core, &key).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no channel login"))?;
+    let allowed = core.provider.streams_allowed(&login);
     let source = move || -> io::Result<super::share::Upstream> {
         let (url, agent) = core.api.upstream(&core, &key, false).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no channel address"))?;
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(15)).build();
         let mut req = http.get(&url);
         if !agent.is_empty() { req = req.set("User-Agent", &agent); }
-        let reply = req.call().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let reply = req.call().map_err(|_| io::Error::new(io::ErrorKind::Other, "the provider refused the channel"))?;
         Ok(super::share::Upstream::new(reply.into_reader(), super::share::Cancel::new(|| {})))
     };
-    taps.watch(sub, channel, gate, source)
+    live_pull(taps, sub, channel, &login, allowed, source)
+}
+
+/// Only the first guest takes a lease. Taps drops it after the reader, even on a failed start.
+fn live_pull(taps: &super::share::Taps, sub: &str, channel: &str, login: &str, allowed: usize,
+    source: impl FnOnce() -> io::Result<super::share::Upstream>) -> io::Result<mpsc::Receiver<super::share::Outcome>> {
+    let stop = std::cell::OnceCell::new();
+    taps.watch(sub, channel, || {
+        let lease = crate::api::gate::GATE.room_stream(login, channel, allowed).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "the login is in use"))?;
+        stop.get_or_init(|| lease.stop.clone());
+        Ok(Box::new(lease) as Box<dyn Send>)
+    }, || {
+        let stop = stop.get().unwrap().clone();
+        if stop.stopped() { return Err(io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped")); }
+        let up = source()?;
+        Ok(super::share::Upstream::new(RoomReader { reader: up.reader, stop }, up.cancel))
+    })
+}
+
+struct RoomReader {
+    reader: Box<dyn Read + Send>,
+    stop: Arc<crate::api::gate::Stop>,
+}
+
+impl Read for RoomReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.stopped() { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the stream was stopped")); }
+        self.reader.read(buf).map_err(|e| io::Error::new(e.kind(), "the channel stopped sending"))
+    }
 }
 
 /// How a host media pump ended: cleanly at the expected end, stopped by the room, or broken by a read or write.
@@ -5145,5 +5164,45 @@ mod tests {
         g.leave_guest();
         g.shutdown_for_test();
         fake.stop_join();
+    }
+
+    #[test]
+    fn a_room_needs_a_spare_stream_and_holds_it_until_the_reader_closes() {
+        use crate::api::gate::{Player, GATE};
+        let login = jasktv_engine::random_hex(24);
+        let key = "live|u|17";
+        let host = Player::Near(None);
+        let taps = super::super::share::Taps::new();
+        assert!(GATE.play_checked(&login, key, host.clone(), 1, false).is_some());
+        let denied = live_pull(&taps, "a", key, &login, 1, || panic!("opened beside the host"));
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(GATE.playing_at(&login, &host));
+
+        let feed = Arc::new((Mutex::new(LiveFeed { chunks: Default::default(), eof: false }), Condvar::new()));
+        let reader = LiveReader { shared: feed.clone() };
+        let first = live_pull(&taps, "a", key, &login, 2, || {
+            assert!(GATE.play_checked(&login, key, host.clone(), 1, false).is_none(), "held before opening");
+            Ok(super::super::share::Upstream::new(reader, super::super::share::Cancel::new(|| {})))
+        }).unwrap();
+        let second = live_pull(&taps, "b", key, &login, 2, || panic!("opened a second pull")).unwrap();
+        GATE.heard(&login, key, true);
+        taps.leave("a", key);
+        assert!(GATE.play_checked(&login, key, host.clone(), 1, false).is_none(), "the room is not the host's pane");
+        let (lock, wake) = &*feed;
+        lock.lock().unwrap().chunks.push_back(vec![1]);
+        wake.notify_all();
+        assert_eq!(&*second.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(), &[1]);
+        taps.leave("b", key);
+        assert!(GATE.play_checked(&login, key, host.clone(), 1, false).is_none(), "a pending close still counts");
+        lock.lock().unwrap().eof = true;
+        wake.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while taps.pulling(key) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(GATE.play_checked(&login, key, host, 1, false).is_some());
+        GATE.heard(&login, key, true);
+        drop(first);
     }
 }

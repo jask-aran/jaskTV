@@ -234,6 +234,8 @@ struct Login {
 
 struct Running {
     id: u64,
+    /// A room owns its reader until it closes. No player's replacement can take its place.
+    room: bool,
     login: Option<String>,
     key: String,
     /// The player or account device that owns this stream.
@@ -272,7 +274,7 @@ impl State {
     /// not counted.
     fn occupied_by_others(&self, login: &str, key: &str, by: &Player, beside: bool) -> usize {
         let here = |s: &Running| s.login.as_deref() == Some(login);
-        let own = |s: &Running| &s.by == by && (!beside || s.key == key);
+        let own = |s: &Running| !s.room && &s.by == by && (!beside || s.key == key);
         let streams = self.streams.iter().filter(|s| here(s) && !own(s)).count();
         let plays = self.at_play(login).filter(|p| &p.by != by || (beside && p.key != key)).count();
         streams + plays + self.away_count(login, by)
@@ -286,7 +288,7 @@ impl State {
             h.stop.end();
         }
         let here = |s: &Running| s.login.as_deref() == Some(login);
-        let own = |s: &Running| &s.by == by && (!beside || s.key == key);
+        let own = |s: &Running| !s.room && &s.by == by && (!beside || s.key == key);
         let mut ended = Vec::new();
         self.streams.retain(|s| {
             let ends = here(s) && own(s);
@@ -423,7 +425,7 @@ impl Gate {
         }
         for s in &state.streams {
             if let Some(login) = &s.login {
-                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, key: Some(s.key.clone()), live: false, by: s.by.clone(), since: s.since, said: true });
+                out.push(Held { id: s.id, login: login.clone(), kind: Use::Play, key: Some(s.key.clone()), live: s.room, by: s.by.clone(), since: s.since, said: true });
             }
         }
         out.sort_by_key(|h| h.id);
@@ -566,7 +568,7 @@ impl Gate {
                 }
                 s.stop.end();
             }
-            !ends
+            !ends || s.room
         });
         for since in ended {
             state.note_closed(login, since);
@@ -609,9 +611,24 @@ impl Gate {
             return None;
         }
         let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
-        state.streams.push(Running { id, login: login.map(str::to_string), key: key.to_string(), by, stop: stop.clone(), since: Instant::now() });
+        state.streams.push(Running { id, room: false, login: login.map(str::to_string), key: key.to_string(), by, stop: stop.clone(), since: Instant::now() });
         crate::logins::news();
         Some(Streaming { gate: self, id, stop, look })
+    }
+
+    /// A room adds a connection. Count even the host's own play and leave every other user alone.
+    pub(crate) fn room_stream(&'static self, login: &str, key: &str, allowed: usize) -> Option<Streaming> {
+        let mut state = self.state.lock().unwrap();
+        let by = Player::Near(None);
+        let occupied = state.at_play(login).count() + state.streams.iter().filter(|s| s.login.as_deref() == Some(login)).count() + state.away_count(login, &by);
+        if occupied >= allowed || state.streams.len() >= STREAMS || state.logins.get(login).is_some_and(|l| l.holder.is_some()) {
+            return None;
+        }
+        state.logins.entry(login.to_string()).or_default().free = None;
+        let (id, stop) = (self.ids.fetch_add(1, Ordering::SeqCst), Arc::new(Stop::default()));
+        state.streams.push(Running { id, room: true, login: Some(login.to_string()), key: key.to_string(), by, stop: stop.clone(), since: Instant::now() });
+        crate::logins::news();
+        Some(Streaming { gate: self, id, stop, look: false })
     }
 
     /// An explicit takeover of `login` has finished: `device` let go of `key`. Only that device's own row and
@@ -644,7 +661,7 @@ impl Gate {
                 }
                 s.stop.end();
             }
-            !ends
+            !ends || s.room
         });
         for since in ended {
             state.note_closed(login, since);
@@ -814,7 +831,7 @@ impl Drop for Streaming {
             // Not there: a newer play took its place, and holds the login now.
             if let Some(at) = state.streams.iter().position(|s| s.id == self.id) {
                 let s = state.streams.remove(at);
-                if let Some(login) = s.login.filter(|_| self.stop.ran()) {
+                if let Some(login) = s.login.filter(|_| s.room || self.stop.ran()) {
                     state.note_closed(&login, s.since);
                 }
             }
