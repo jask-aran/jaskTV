@@ -244,6 +244,7 @@ pub(crate) fn say(s: &mut State) {
     if !force && s.devices.said.as_ref() == Some(&said) && s.devices.playing == playing && !(playing.is_some() && s.clock >= s.devices.presence_at) { return; }
     s.devices.playing = playing;
     s.devices.presence_at = s.clock + 1.0;
+    let generation = s.devices.play_attempt;
     let art = playing_art(s);
     let mut presence = s.play.as_ref().map(|p| {
         let item = current(s).and_then(|c| c.item());
@@ -265,7 +266,7 @@ pub(crate) fn say(s: &mut State) {
                 let kind = item.as_ref().map(|i| i.kind.clone())
                     .unwrap_or_else(|| if live { "live".into() } else if pane.item.show { "episode".into() } else { "movie".into() });
                 json!({
-                    "id": pane.id, "item": item, "mediaKey": key, "generation": s.devices.play_attempt,
+                    "id": pane.id, "item": item, "mediaKey": key, "generation": generation,
                     "title": pane.item.title, "detail": pane.item.subtitle.clone().unwrap_or_default(),
                     "kind": kind, "playing": pane.video.playing(), "positionMs": position, "durationMs": duration,
                 })
@@ -274,7 +275,7 @@ pub(crate) fn say(s: &mut State) {
             if let Some(chosen) = m.panes.get(m.chosen) { presence["chosen"] = json!(chosen.id); }
         }
     }
-    presence["generation"] = json!(s.devices.play_attempt);
+    presence["generation"] = json!(generation);
     said.put_in(&mut presence);
     s.devices.said = Some(said);
     #[cfg(all(engine, test))]
