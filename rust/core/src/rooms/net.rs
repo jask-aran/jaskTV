@@ -4818,7 +4818,7 @@ mod tests {
                     let mut buf = vec![0u8; 64 << 10];
                     loop {
                         match recv.read(&mut buf).await {
-                            Ok(None | Some(0)) => return (head, out, head.length.is_some() && out.len() as u64 != expected),
+                            Ok(None | Some(0)) => { let cut = head.length.is_some() && out.len() as u64 != expected; return (head, out, cut) },
                             Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
                             Err(_) => return (head, out, true),
                         }

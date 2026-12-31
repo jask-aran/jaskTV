@@ -1252,10 +1252,10 @@ mod tests {
         assert!(stop.stopped());
         let (id2, stop2) = sh.begin("g1", &token, "movie|u|1", "video", 1, later).expect("the guest's retry keeps its place");
         assert!(!stop2.stopped());
-        assert_eq!(sh.begin("g2", &token, "movie|u|1", "video", 1, later), Err(Refused::Full), "a new guest is still refused");
+        assert!(matches!(sh.begin("g2", &token, "movie|u|1", "video", 1, later), Err(Refused::Full)), "a new guest is still refused");
         sh.left("g1");
         assert!(stop2.stopped());
         let _ = id2;
-        assert_eq!(sh.begin("g1", &token, "movie|u|1", "video", 1, later), Err(Refused::Full), "after leaving the old guest is new again");
+        assert!(matches!(sh.begin("g1", &token, "movie|u|1", "video", 1, later), Err(Refused::Full)), "after leaving the old guest is new again");
     }
 }
