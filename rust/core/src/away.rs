@@ -640,7 +640,8 @@ pub(crate) fn bps_at(base: &str) -> Option<u64> {
     let mut devices = doors.iter().filter(|(_, p)| **p == port);
     let (device, _) = devices.next()?;
     if devices.next().is_some() || lines.get(device)?.conn.close_reason().is_some() { return None; }
-    rates.get_mut(device)?.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now())
+    let bps = rates.get_mut(device)?.lock().unwrap_or_else(|e| e.into_inner()).bps(Instant::now());
+    bps
 }
 
 /// Devices reached this way now: whether straight or by a relay, and how fast it has been.
