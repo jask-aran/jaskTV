@@ -14,16 +14,28 @@ const LEASE_MS: i64 = 5 * 60_000;
 static MUTATE: Mutex<()> = Mutex::new(());
 static RUNNING: Mutex<(BTreeSet<(Service, String)>, BTreeSet<(Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
 static EPOCHS: Mutex<BTreeMap<(Service, String), u64>> = Mutex::new(BTreeMap::new());
+static WRITE_LOCKS: Mutex<BTreeMap<(Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+fn write_lock(service: Service, profile: &str) -> Arc<Mutex<()>> {
+    let mut all = WRITE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry((service, profile.to_string())).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
 
 fn epoch(service: Service, profile: &str) -> u64 {
     EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).get(&(service, profile.to_string())).copied().unwrap_or(0)
 }
 
-/// Stop workers already running for this profile and service; the next one starts from the new connection.
-pub(crate) fn invalidate(service: Service, profile: &str) {
+fn bump_epoch(service: Service, profile: &str) {
     let mut all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
     let n = all.entry((service, profile.to_string())).or_insert(0);
     *n = n.wrapping_add(1);
+}
+
+/// Stop workers already running for this profile and service; the next one starts from the new connection.
+pub(crate) fn invalidate(service: Service, profile: &str) {
+    let lock = write_lock(service, profile);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    bump_epoch(service, profile);
 }
 
 fn alive(store: &dyn Store, service: Service, profile: &str, seen: u64) -> bool {
@@ -417,7 +429,7 @@ fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -
     }
 }
 
-fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, BTreeSet<String>) {
+fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, BTreeMap<String, BTreeSet<String>>) {
     let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
     let removed: BTreeSet<&str> = state.pending.iter().filter(|p| p.remove).map(|p| p.id.as_str()).collect();
@@ -430,11 +442,11 @@ fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, B
     }).collect();
     let resolved = store.resolve_all(&needs);
     let resolve = |key: &str| resolved.get(key).copied();
-    let mut fresh = BTreeSet::new();
+    let mut fresh: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, value) in positions {
         let Some(play) = wp_play(&key, &value, &resolve) else { continue };
         if resolved.contains_key(&key) {
-            fresh.insert(position_mark(&key, play.at_ms));
+            fresh.entry(play.key()).or_default().insert(position_mark(&key, play.at_ms));
         }
         let hidden = removed.contains(play.identity().as_str())
             || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
@@ -836,9 +848,9 @@ fn error_text(error: &str) -> String {
     out.chars().take(200).collect()
 }
 
-fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str) {
+fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str, seen: u64) {
     let text = error_text(error);
-    let result = update_state(store, service, profile, |state| state.last_error = Some(text.clone()), |_| true);
+    let result = update_state(store, service, profile, Some(seen), |state| state.last_error = Some(text.clone()), |_| true);
     if let Err(e) = result {
         eprintln!("integrations: couldn't save sync error: {}", error_text(&e));
     }
@@ -996,9 +1008,10 @@ fn update_state(
     store: &dyn Store,
     service: Service,
     profile: &str,
+    expected: Option<u64>,
     mutate: impl Fn(&mut State),
     check: impl Fn(&State) -> bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     for _ in 0..4 {
         let local = {
             let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1006,6 +1019,11 @@ fn update_state(
         };
         let account = store.account();
         let fresh = !account || store.catch_up();
+        let lock = write_lock(service, profile);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|seen| !alive(store, service, profile, seen)) {
+            return Ok(false);
+        }
         let batch = {
             let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
             let loaded = load_state(store, service, profile);
@@ -1013,20 +1031,22 @@ fn update_state(
             mutate(&mut state);
             write_state_changes(service, profile, &loaded, &state)?
         };
-        // Account network writes happen after the lock is released: one profile's first sync must not block others.
+        // Account network writes happen after the global mutation lock is released: one profile's first sync must not
+        // block others, while the per-profile write lock still keeps a disconnect from racing this write.
         store.change_settings(batch)?;
+        drop(guard);
         if !account || !fresh {
-            return Ok(());
+            return Ok(true);
         }
         if !store.catch_up() {
-            return Ok(());
+            return Ok(true);
         }
         let after = {
             let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
             read_state(store, service, profile)
         };
         if check(&after) {
-            return Ok(());
+            return Ok(true);
         }
     }
     Err("another device kept changing the sync state".into())
@@ -1040,6 +1060,7 @@ fn commit(
     removed: &[Play],
     cursor: Option<Value>,
     rejected: &[Play],
+    seen: Option<u64>,
 ) -> Result<(), String> {
     let done_c = done.clone();
     let removed_c = removed.to_vec();
@@ -1107,8 +1128,8 @@ fn commit(
         }
         true
     };
-    update_state(store, service, profile, mutate, check)?;
-    if !removed.is_empty() {
+    let wrote = update_state(store, service, profile, seen, mutate, check)?;
+    if wrote && !removed.is_empty() && seen.is_none_or(|seen| alive(store, service, profile, seen)) {
         store.put_unwatched(profile, removed)?;
     }
     Ok(())
@@ -1131,7 +1152,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     let pulled = match svc.pull(profile, before.cursor.as_ref()) {
         Ok(p) => p,
         Err(e) => {
-            note_error(store, service, profile, &e);
+            note_error(store, service, profile, &e, seen);
             return Err(e);
         }
     };
@@ -1145,7 +1166,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
-    let (local, resolved) = local_plays(store, profile, &state);
+    let (local, position_marks) = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
     let marks = super::Marks::of(&sent);
     let mut confirmed: BTreeSet<String> = BTreeSet::new();
@@ -1198,7 +1219,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
                 rejected.extend(ack.rejected);
             }
             Err(e) => {
-                note_error(store, service, profile, &e);
+                note_error(store, service, profile, &e, seen);
                 return Err(e);
             }
         }
@@ -1219,7 +1240,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
                 rejected.extend(ack.rejected);
             }
             Err(e) => {
-                note_error(store, service, profile, &e);
+                note_error(store, service, profile, &e, seen);
                 return Err(e);
             }
         }
@@ -1231,17 +1252,21 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         return Err("another device took over the sync".into());
     }
     let rejected_keys: BTreeSet<String> = rejected.iter().map(Play::key).collect();
-    let done: BTreeSet<String> = plan
+    let mut done: BTreeSet<String> = plan
         .push
         .iter()
         .chain(pulled.plays.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .chain(local.iter().filter(|p| p.tmdb > 0 && p.at_ms >= 0))
         .map(Play::key)
-        .chain(resolved)
         .filter(|key| !rejected_keys.contains(key))
         .collect();
+    for (play_key, marks) in &position_marks {
+        if !rejected_keys.contains(play_key) {
+            done.extend(marks.iter().cloned());
+        }
+    }
     commit_removed.retain(|p| !rejected_removals.iter().any(|r| r.key() == p.key()));
-    commit(store, service, profile, &done, &commit_removed, cursor, &rejected)
+    commit(store, service, profile, &done, &commit_removed, cursor, &rejected, Some(seen))
 }
 
 /// Queue a local play (or a removal, confirmed only after the person said yes) without any network call except the
@@ -1292,16 +1317,22 @@ pub(crate) fn queue(store: &dyn Store, service: Service, profile: &str, play: &P
 
 /// Disconnect one service: remove its connection, sync state and every pending and sent record, and stop workers.
 pub(crate) fn disconnect(store: &dyn Store, service: Service, profile: &str) -> Result<(), String> {
+    let lock = write_lock(service, profile);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut keys = vec![service.connection_key(profile), service.state_key(profile)];
     for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
         keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
     }
-    invalidate(service, profile);
+    bump_epoch(service, profile);
     store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
 }
 
 /// Forget a deleted profile's connections and sync states for both services.
 pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), String> {
+    let trakt_lock = write_lock(Service::Trakt, profile);
+    let simkl_lock = write_lock(Service::Simkl, profile);
+    let _trakt_guard = trakt_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _simkl_guard = simkl_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut keys = Vec::new();
     for service in [Service::Trakt, Service::Simkl] {
         keys.push(service.connection_key(profile));
@@ -1309,7 +1340,7 @@ pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), Str
         for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
             keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
         }
-        invalidate(service, profile);
+        bump_epoch(service, profile);
     }
     store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
 }
@@ -2132,7 +2163,7 @@ mod tests {
         let writer = {
             let memory = memory.clone();
             std::thread::spawn(move || {
-                update_state(&memory, Service::Trakt, "main", |state| {
+                update_state(&memory, Service::Trakt, "main", None, |state| {
                     for i in 1..=120i64 {
                         state.sent.insert(film(i, 1_700_000_000_000).key(), true);
                     }
@@ -2226,7 +2257,7 @@ mod tests {
         std::fs::write(&path, saved.to_string()).unwrap();
         let link = Link::load(path, &url, 7000, "full", vec![]);
         let store = LinkStore::from_link(link);
-        update_state(&store, Service::Trakt, "main", |state| {
+        update_state(&store, Service::Trakt, "main", None, |state| {
             for i in 1..=120i64 { state.sent.insert(film(i, 1_700_000_000_000).key(), true); }
         }, |_| true).unwrap();
         {
@@ -2236,7 +2267,7 @@ mod tests {
             assert!(p.iter().sum::<usize>() >= 121);
         }
         posts.lock().unwrap().clear();
-        update_state(&store, Service::Trakt, "main", |state| {
+        update_state(&store, Service::Trakt, "main", None, |state| {
             for i in 1..=60i64 { state.sent.remove(&film(i, 1_700_000_000_000).key()); }
         }, |_| true).unwrap();
         {
@@ -2271,6 +2302,64 @@ mod tests {
         assert!(state.pending.is_empty() && state.unresolved.is_empty() && state.last_error.is_none());
         assert!(state.sent.contains_key(&film(2, 200).key()));
         assert_eq!(fake.pushes.lock().unwrap()[1], vec![film(2, 200)], "the retry sends only the unresolved entry");
+    }
+
+    #[test]
+    fn a_rejected_watched_playlist_position_is_resolved_and_pushed_again_on_retry() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        memory.0.lock().unwrap().positions.insert("main|movie|uid|stream".into(), json!({ "p": 1, "d": 1, "t": 500 }));
+        memory.0.lock().unwrap().targets.insert("movie|uid|stream".into(), (false, 42, None, None));
+        let fake = TestService::new();
+        *fake.rejects.lock().unwrap() = vec![film(42, 500)];
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let state = memory.state(Service::Trakt, "main");
+        assert_eq!(state.unresolved, vec![film(42, 500)]);
+        assert!(!state.sent.contains_key(&position_mark("movie|uid|stream", 500)), "a rejected position must not be marked handled");
+        assert!(state.last_error.as_deref().is_some_and(|e| e.contains("retry")));
+        fake.rejects.lock().unwrap().clear();
+        sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
+        let state = memory.state(Service::Trakt, "main");
+        assert!(state.unresolved.is_empty() && state.last_error.is_none());
+        assert!(state.sent.contains_key(&film(42, 500).key()));
+        assert!(state.sent.contains_key(&position_mark("movie|uid|stream", 500)));
+        assert_eq!(fake.pushes.lock().unwrap().last().cloned(), Some(vec![film(42, 500)]), "the retry pushes the watched position again");
+    }
+
+    #[test]
+    fn a_disconnect_during_a_state_write_leaves_no_state_or_marks_behind() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        memory.0.lock().unwrap().change_gate = Some((entered_tx, release_rx));
+        let done: BTreeSet<String> = [film(1, 100).key()].into();
+        let seen = epoch(Service::Trakt, "main");
+        let m = memory.clone();
+        let committer = std::thread::spawn(move || commit(&m, Service::Trakt, "main", &done, &[], None, &[], Some(seen)));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("state write entered");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let m2 = memory.clone();
+        let disconnector = std::thread::spawn(move || {
+            let r = disconnect(&m2, Service::Trakt, "main");
+            let _ = done_tx.send(r);
+        });
+        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(200));
+        let _ = release_tx.send(());
+        committer.join().unwrap().unwrap();
+        disconnector.join().unwrap();
+        assert!(memory.setting(&Service::Trakt.state_key("main")).is_none(), "commit re-created state after disconnect");
+        assert!(memory.state(Service::Trakt, "main").sent.is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_prevents_a_late_sync_error_from_writing_state() {
+        let memory = Memory::new(false);
+        memory.connect(Service::Trakt, "main", "secret");
+        let seen = epoch(Service::Trakt, "main");
+        disconnect(&memory, Service::Trakt, "main").unwrap();
+        note_error(&memory, Service::Trakt, "main", "offline", seen);
+        assert!(memory.setting(&Service::Trakt.state_key("main")).is_none(), "an error for the old connection was written");
     }
 
     #[test]
@@ -2427,7 +2516,7 @@ mod tests {
         b.catch_up();
         queue(&b, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
         let done: BTreeSet<String> = [film(1, 100).key()].into();
-        commit(&a, Service::Trakt, "main", &done, &[], None, &[]).unwrap();
+        commit(&a, Service::Trakt, "main", &done, &[], None, &[], None).unwrap();
         let state = net.state(Service::Trakt, "main");
         assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "pending queued elsewhere must not be overwritten by commit");
         assert!(state.sent.contains_key(&film(1, 100).key()), "the owner's acknowledged mark was saved");
@@ -2517,7 +2606,7 @@ mod tests {
             queue(&b_, Service::Trakt, "main", &film(2, 200), false, false).unwrap();
         });
         let done: BTreeSet<String> = [film(1, 100).key()].into();
-        commit(&a, Service::Trakt, "main", &done, &[], None, &[]).unwrap();
+        commit(&a, Service::Trakt, "main", &done, &[], None, &[], None).unwrap();
         let state = net.state(Service::Trakt, "main");
         assert!(state.pending.iter().any(|p| p.key() == film(2, 200).key()), "the concurrently queued play survives commit's write");
         assert!(state.sent.contains_key(&film(1, 100).key()));

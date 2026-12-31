@@ -58,7 +58,7 @@ fn post_gate() -> MutexGuard<'static, ()> {
     GATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn refresh_gate() -> MutexGuard<'static, ()> {
+pub(crate) fn refresh_gate() -> MutexGuard<'static, ()> {
     static GATE: Mutex<()> = Mutex::new(());
     GATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -708,6 +708,10 @@ impl Simkl {
             return Err("Another device is syncing Simkl.".into());
         }
         let got = refresh_tokens(&self.client_id, &current.refresh, now_ms())?;
+        let still = self.connection().ok_or_else(|| "Not connected to Simkl.".to_string())?;
+        if still.token != current.token || still.refresh != current.refresh {
+            return Ok(still);
+        }
         let refresh = if got.refresh.trim().is_empty() { current.refresh.clone() } else { got.refresh };
         let next = Connection { token: got.token, refresh, expires_at: got.expires_at, user: current.user.clone() };
         write_connection(&self.link, &self.profile, &next)?;
@@ -1585,4 +1589,54 @@ mod tests {
         let ack = s.push("main", &[good.clone(), bad.clone()]).unwrap();
         assert_eq!(ack.rejected, vec![bad], "only the entry Simkl said it did not find is unresolved");
     }
+
+    #[test]
+    fn disconnecting_during_a_simkl_refresh_cannot_put_the_connection_back() {
+        let gate = Arc::new((StdMutex::new((false, false)), std::sync::Condvar::new()));
+        let g = gate.clone();
+        let (base, _seen) = fake(move |method, url, _body, _headers| match (method, path(url)) {
+            ("POST", "/oauth2/token") => {
+                let (lock, cv) = &*g;
+                let mut s = lock.lock().unwrap();
+                s.0 = true;
+                cv.notify_all();
+                while !s.1 {
+                    s = cv.wait(s).unwrap();
+                }
+                (200, json!({ "access_token": "a2", "token_type": "Bearer", "expires_in": 604800, "refresh_token": "r2" }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let _base = Base::set(&base);
+        let link = temp_link("refresh-disconnect");
+        connect_test(&link, "main", "a1", "r1", now_ms() + 86_400_000);
+        let s = Simkl::from_link(&link, "main", "client-test").unwrap();
+        let stale = read_connection(&link, "main").unwrap();
+        let control_gate = gate.clone();
+        let disconnect_link = link.clone();
+        let control = std::thread::spawn(move || {
+            let (lock, cv) = &*control_gate;
+            let mut g = lock.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+            drop(g);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let disconnector = std::thread::spawn(move || {
+                let r = crate::integrations::disconnect_link(&disconnect_link, Service::Simkl, "main");
+                let _ = done_tx.send(r);
+            });
+            let _ = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+            let (lock, cv) = &*control_gate;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+            drop(g);
+            disconnector.join().unwrap();
+        });
+        let _ = s.refresh_connection(&stale);
+        control.join().unwrap();
+        assert!(read_connection(&link, "main").is_none(), "the refreshed token was saved after disconnect");
+    }
+
 }

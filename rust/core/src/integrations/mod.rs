@@ -24,9 +24,20 @@ pub(crate) fn provide(service: Service, open: Opener) {
     all.push((service, open));
 }
 
+/// Disconnect one service under the same lock its token refresh uses, so a refresh cannot put the connection back.
+pub(crate) fn disconnect_link(link: &Arc<crate::link::Link>, service: Service, profile: &str) -> Result<(), String> {
+    match service {
+        Service::Trakt => trakt::disconnect(link, profile),
+        Service::Simkl => simkl::disconnect(link, profile),
+    }
+}
+
 /// Forget a deleted profile's integrated accounts and sync records, cancelling any sign-in waiting for it.
 pub(crate) fn forget_link(link: &Arc<crate::link::Link>, profile: &str) -> Result<(), String> {
     trakt::cancel(profile);
+    let refresh = trakt::Trakt::refresh_lock(profile);
+    let _trakt = refresh.lock().unwrap_or_else(|e| e.into_inner());
+    let _simkl = simkl::refresh_gate();
     state::forget_link(link, profile)
 }
 

@@ -868,6 +868,41 @@ struct PendingSimkl {
 static SIMKL_PENDING: std::sync::LazyLock<Mutex<HashMap<String, PendingSimkl>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Serialises cancelling a Simkl sign-in with saving its finished connection, so one cannot overtake the other.
+fn simkl_sign_in_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remove_simkl_pending(profile: &str) {
+    SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(profile);
+}
+
+fn cancel_simkl_pending(profile: &str) {
+    let _gate = simkl_sign_in_gate();
+    remove_simkl_pending(profile);
+}
+
+/// Save a finished Simkl sign-in only while the same device code is still waiting, with cancel excluded.
+fn complete_simkl_sign_in<T>(
+    profile: &str,
+    device_code: &str,
+    save: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _gate = simkl_sign_in_gate();
+    let waiting = SIMKL_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(profile)
+        .is_some_and(|p| p.device_code == device_code);
+    if !waiting {
+        return Err("That Simkl sign-in was cancelled.".into());
+    }
+    let value = save()?;
+    remove_simkl_pending(profile);
+    Ok(value)
+}
+
 fn simkl_pending_code(profile: &str) -> Option<String> {
     let now = now_ms();
     let mut all = SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -879,8 +914,9 @@ fn simkl_pending_code(profile: &str) -> Option<String> {
 
 /// Cancel any sign-in code waiting for [profile] in either service.
 pub(crate) fn cancel_pending_sign_ins(profile: &str) {
+    let _gate = simkl_sign_in_gate();
     crate::integrations::trakt::cancel(profile);
-    SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(profile);
+    remove_simkl_pending(profile);
 }
 
 /// What Settings shows for both watch-history services: only what is stored here, no request.
@@ -3621,6 +3657,7 @@ impl Api {
                     let client_id = simkl::client_id()?;
                     let auth = simkl::device_start(client_id)?;
                     let expires_at = now_ms().saturating_add(i64::try_from(auth.expires_in).unwrap_or(900).saturating_mul(1000));
+                    let _gate = simkl_sign_in_gate();
                     SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(profile.clone(), PendingSimkl {
                         device_code: auth.device_code, user_code: auth.user_code.clone(), expires_at,
                     });
@@ -3640,18 +3677,17 @@ impl Api {
                         (p.device_code.clone(), p.user_code.clone(), p.expires_at)
                     };
                     if now_ms() >= expires_at {
-                        SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                        cancel_simkl_pending(&profile);
                         return Err("That Simkl code has expired; start again.".into());
                     }
                     match simkl::device_poll(client_id, &code, now_ms())? {
                         simkl::DevicePoll::Ready(tokens) => {
-                            let conn = simkl::connect(&core.link, &profile, &tokens, client_id)?;
-                            SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                            let conn = complete_simkl_sign_in(&profile, &code, || simkl::connect(&core.link, &profile, &tokens, client_id))?;
                             Ok(json!({ "state": "connected", "user": conn.user }))
                         }
                         simkl::DevicePoll::Pending | simkl::DevicePoll::SlowDown => Ok(json!({ "state": "pending", "code": user_code })),
                         simkl::DevicePoll::Expired => {
-                            SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile);
+                            cancel_simkl_pending(&profile);
                             Err("That Simkl code has expired; start again.".into())
                         }
                     }
@@ -3660,15 +3696,21 @@ impl Api {
             "cancel" => {
                 match service {
                     crate::integrations::Service::Trakt => trakt::cancel(&profile),
-                    crate::integrations::Service::Simkl => { SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile); }
+                    crate::integrations::Service::Simkl => cancel_simkl_pending(&profile),
                 }
                 Ok(json!({ "ok": true }))
             }
             "disconnect" => {
-                state::disconnect(&state::LinkStore::from_link(core.link.clone()), service, &profile)?;
                 match service {
-                    crate::integrations::Service::Trakt => trakt::cancel(&profile),
-                    crate::integrations::Service::Simkl => { SIMKL_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&profile); }
+                    crate::integrations::Service::Trakt => {
+                        crate::integrations::disconnect_link(&core.link, service, &profile)?;
+                        trakt::cancel(&profile);
+                    }
+                    crate::integrations::Service::Simkl => {
+                        let _gate = simkl_sign_in_gate();
+                        crate::integrations::disconnect_link(&core.link, service, &profile)?;
+                        remove_simkl_pending(&profile);
+                    }
                 }
                 Ok(json!({ "ok": true }))
             }
@@ -8582,6 +8624,57 @@ mod multiview_route_tests {
             let got = multiview_end(body.as_deref().map(str::as_bytes), |_| called.set(true));
             assert_eq!((got.0, called.get()), (400, false), "{body:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod integration_pending_tests {
+    use super::*;
+
+    fn put_pending(profile: &str, code: &str) {
+        SIMKL_PENDING.lock().unwrap().insert(profile.into(), PendingSimkl {
+            device_code: code.into(),
+            user_code: "TEST".into(),
+            expires_at: i64::MAX,
+        });
+    }
+
+    #[test]
+    fn a_cancelled_simkl_sign_in_is_not_saved_when_its_poll_finishes() {
+        put_pending("cancel-before", "d1");
+        cancel_simkl_pending("cancel-before");
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        let result = complete_simkl_sign_in("cancel-before", "d1", || {
+            saved.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!saved.load(std::sync::atomic::Ordering::SeqCst), "the save ran after the sign-in was cancelled");
+        assert!(SIMKL_PENDING.lock().unwrap().get("cancel-before").is_none());
+    }
+
+    #[test]
+    fn cancelling_a_simkl_sign_in_waits_for_a_save_in_progress() {
+        put_pending("cancel-after", "d2");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let saver = std::thread::spawn(move || complete_simkl_sign_in("cancel-after", "d2", move || -> Result<(), String> {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("save entered");
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            cancel_simkl_pending("cancel-after");
+            let _ = cancel_tx.send(());
+        });
+        let early = cancel_rx.recv_timeout(std::time::Duration::from_millis(150));
+        let _ = release_tx.send(());
+        saver.join().unwrap().unwrap();
+        canceller.join().unwrap();
+        assert!(early.is_err(), "cancel overtook a save that was already running");
+        assert!(SIMKL_PENDING.lock().unwrap().get("cancel-after").is_none());
     }
 }
 

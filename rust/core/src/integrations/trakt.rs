@@ -383,7 +383,7 @@ impl Trakt {
     }
 
     /// One refresh at a time per profile, so a token is spent once, while another profile's exchange isn't held up.
-    fn refresh_lock(profile: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn refresh_lock(profile: &str) -> Arc<Mutex<()>> {
         static REFRESH: Mutex<Vec<(String, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
         let mut all = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, lock)) = all.iter().find(|(p, _)| p == profile) {
@@ -436,6 +436,11 @@ impl Trakt {
             return Err(format!("Trakt couldn't refresh the sign-in (HTTP {}).", answer.status));
         }
         let fresh = token_connection(&answer.body, &conn.user, now_ms())?;
+        self.link.catch_up_now();
+        let current = read_connection(&self.link, profile)?;
+        if current.token != conn.token {
+            return Ok(current);
+        }
         self.write_connection(profile, &fresh)?;
         Ok(fresh)
     }
@@ -797,6 +802,13 @@ impl HistoryService for Trakt {
             _ => Err(self.status_error(status)),
         }
     }
+}
+
+/// Disconnect Trakt under its refresh lock so a token exchange cannot save the connection back afterwards.
+pub(crate) fn disconnect(link: &Arc<Link>, profile: &str) -> Result<(), String> {
+    let refresh = Trakt::refresh_lock(profile);
+    let _guard = refresh.lock().unwrap_or_else(|e| e.into_inner());
+    super::state::disconnect(&super::state::LinkStore::from_link(link.clone()), Service::Trakt, profile)
 }
 
 /// Register the Trakt opener with the history sync worker; the profile's connection must already exist.
@@ -1707,4 +1719,97 @@ mod tests {
         assert_eq!(ack.rejected, vec![bad], "only the entry Trakt said it did not find is unresolved");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn disconnecting_during_a_trakt_refresh_cannot_put_the_connection_back() {
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let g = gate.clone();
+        let fake = Fake::start(move |method, path, _, _| match (method, path) {
+            ("POST", "/oauth/token") => {
+                let (lock, cv) = &*g;
+                let mut s = lock.lock().unwrap();
+                s.0 = true;
+                cv.notify_all();
+                while !s.1 {
+                    s = cv.wait(s).unwrap();
+                }
+                (200, json!({ "access_token": "a2", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r2", "scope": "public", "created_at": 1 }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("refresh-disconnect");
+        connect(&link, "main", "a1", "r1", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let refresher = std::thread::spawn(move || trakt.refresh("main"));
+        let (lock, cv) = &*gate;
+        let mut s = lock.lock().unwrap();
+        while !s.0 {
+            s = cv.wait(s).unwrap();
+        }
+        drop(s);
+        let disconnect_link = link.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let disconnector = std::thread::spawn(move || {
+            let r = super::super::disconnect_link(&disconnect_link, Service::Trakt, "main");
+            let _ = done_tx.send(r);
+        });
+        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+        {
+            let (lock, cv) = &*gate;
+            let mut s = lock.lock().unwrap();
+            s.1 = true;
+            cv.notify_all();
+        }
+        let _ = refresher.join().unwrap();
+        disconnector.join().unwrap();
+        assert!(read_connection(&link, "main").is_err(), "the refreshed token was saved after disconnect");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_profile_during_a_trakt_refresh_leaves_no_tokens_behind() {
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let g = gate.clone();
+        let fake = Fake::start(move |method, path, _, _| match (method, path) {
+            ("POST", "/oauth/token") => {
+                let (lock, cv) = &*g;
+                let mut s = lock.lock().unwrap();
+                s.0 = true;
+                cv.notify_all();
+                while !s.1 {
+                    s = cv.wait(s).unwrap();
+                }
+                (200, json!({ "access_token": "a2", "token_type": "bearer", "expires_in": 604800, "refresh_token": "r2", "scope": "public", "created_at": 1 }), vec![])
+            }
+            _ => (404, json!({}), vec![]),
+        });
+        let (link, dir) = folder("refresh-forget");
+        connect(&link, "main", "a1", "r1", now_ms() + 86_400_000);
+        let trakt = client(&fake.base, link.clone());
+        let refresher = std::thread::spawn(move || trakt.refresh("main"));
+        let (lock, cv) = &*gate;
+        let mut s = lock.lock().unwrap();
+        while !s.0 {
+            s = cv.wait(s).unwrap();
+        }
+        drop(s);
+        let forget_link = link.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let deleter = std::thread::spawn(move || {
+            let r = super::super::forget_link(&forget_link, "main");
+            let _ = done_tx.send(r);
+        });
+        let _ = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+        {
+            let (lock, cv) = &*gate;
+            let mut s = lock.lock().unwrap();
+            s.1 = true;
+            cv.notify_all();
+        }
+        let _ = refresher.join().unwrap();
+        deleter.join().unwrap();
+        assert!(read_connection(&link, "main").is_err(), "the refreshed token re-created a deleted profile's connection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
