@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 const LEASE_MS: i64 = 5 * 60_000;
 static MUTATE: Mutex<()> = Mutex::new(());
 static RUNNING: Mutex<(BTreeSet<(Service, String)>, BTreeSet<(Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
-static EPOCHS: Mutex<BTreeMap<(Service, String), u64>> = Mutex::new(BTreeMap::new());
+static EPOCHS: Mutex<BTreeMap<(usize, Service, String), u64>> = Mutex::new(BTreeMap::new());
 static WRITE_LOCKS: Mutex<BTreeMap<(Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 fn write_lock(service: Service, profile: &str) -> Arc<Mutex<()>> {
@@ -21,25 +21,32 @@ fn write_lock(service: Service, profile: &str) -> Arc<Mutex<()>> {
     all.entry((service, profile.to_string())).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
 }
 
-fn epoch(service: Service, profile: &str) -> u64 {
-    EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).get(&(service, profile.to_string())).copied().unwrap_or(0)
+/// A store's own epoch and the process-wide invalidation epoch, so one store's disconnect never stops another's worker.
+fn epoch(store: &dyn Store, service: Service, profile: &str) -> (u64, u64) {
+    let all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+    let of = |scope: usize| all.get(&(scope, service, profile.to_string())).copied().unwrap_or(0);
+    (of(store.scope()), of(0))
 }
 
-fn bump_epoch(service: Service, profile: &str) {
+fn bump_scope(scope: usize, service: Service, profile: &str) {
     let mut all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
-    let n = all.entry((service, profile.to_string())).or_insert(0);
+    let n = all.entry((scope, service, profile.to_string())).or_insert(0);
     *n = n.wrapping_add(1);
+}
+
+fn bump_epoch(store: &dyn Store, service: Service, profile: &str) {
+    bump_scope(store.scope(), service, profile);
 }
 
 /// Stop workers already running for this profile and service; the next one starts from the new connection.
 pub(crate) fn invalidate(service: Service, profile: &str) {
     let lock = write_lock(service, profile);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    bump_epoch(service, profile);
+    bump_scope(0, service, profile);
 }
 
-fn alive(store: &dyn Store, service: Service, profile: &str, seen: u64) -> bool {
-    epoch(service, profile) == seen && read_connection(store, service, profile).is_some()
+fn alive(store: &dyn Store, service: Service, profile: &str, seen: (u64, u64)) -> bool {
+    epoch(store, service, profile) == seen && read_connection(store, service, profile).is_some()
 }
 
 /// What a media key resolves to: show flag, TMDB id, season and episode for a show.
@@ -116,6 +123,10 @@ pub(crate) struct SettingBatch {
 /// What the worker needs from core, apart from the service's own HTTP. A fake implementation drives the tests
 /// without a Core, account server or network.
 pub(crate) trait Store: Send + Sync {
+    /// Distinguishes stores sharing a process, so one link's disconnect doesn't cancel another link's worker.
+    fn scope(&self) -> usize {
+        0
+    }
     fn setting(&self, key: &str) -> Option<Value>;
     fn settings_with_prefix(&self, prefix: &str) -> Vec<(String, Value)>;
     fn put_setting(&self, key: &str, value: Value) -> Result<(), String>;
@@ -208,6 +219,10 @@ fn reset_setting_keys_read() { SETTING_KEYS_READ.with(|c| c.set(0)); }
 fn setting_keys_read() -> usize { SETTING_KEYS_READ.with(|c| c.get()) }
 
 impl Store for LinkStore {
+    fn scope(&self) -> usize {
+        Arc::as_ptr(&self.link) as usize
+    }
+
     fn setting(&self, key: &str) -> Option<Value> {
         self.link.synced(|s| s.settings.get(key).cloned())
     }
@@ -848,7 +863,7 @@ fn error_text(error: &str) -> String {
     out.chars().take(200).collect()
 }
 
-fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str, seen: u64) {
+fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str, seen: (u64, u64)) {
     let text = error_text(error);
     let result = update_state(store, service, profile, Some(seen), |state| state.last_error = Some(text.clone()), |_| true);
     if let Err(e) = result {
@@ -1008,7 +1023,7 @@ fn update_state(
     store: &dyn Store,
     service: Service,
     profile: &str,
-    expected: Option<u64>,
+    expected: Option<(u64, u64)>,
     mutate: impl Fn(&mut State),
     check: impl Fn(&State) -> bool,
 ) -> Result<bool, String> {
@@ -1060,7 +1075,7 @@ fn commit(
     removed: &[Play],
     cursor: Option<Value>,
     rejected: &[Play],
-    seen: Option<u64>,
+    seen: Option<(u64, u64)>,
 ) -> Result<(), String> {
     let done_c = done.clone();
     let removed_c = removed.to_vec();
@@ -1144,7 +1159,7 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     if !claim(store, service, profile) {
         return Ok(());
     }
-    let seen = epoch(service, profile);
+    let seen = epoch(store, service, profile);
     let before = {
         let _guard = MUTATE.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
@@ -1323,7 +1338,7 @@ pub(crate) fn disconnect(store: &dyn Store, service: Service, profile: &str) -> 
     for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
         keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
     }
-    bump_epoch(service, profile);
+    bump_epoch(store, service, profile);
     store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
 }
 
@@ -1340,7 +1355,7 @@ pub(crate) fn forget_profile(store: &dyn Store, profile: &str) -> Result<(), Str
         for prefix in [pending_prefix(service, profile), sent_prefix(service, profile)] {
             keys.extend(store.settings_with_prefix(&prefix).into_iter().map(|(k, _)| k));
         }
-        bump_epoch(service, profile);
+        bump_epoch(store, service, profile);
     }
     store.change_settings(SettingBatch { puts: Vec::new(), removes: keys })
 }
@@ -1474,6 +1489,10 @@ mod tests {
     }
 
     impl Store for Memory {
+        fn scope(&self) -> usize {
+            Arc::as_ptr(&self.0) as usize
+        }
+
         fn setting(&self, key: &str) -> Option<Value> {
             self.0.lock().unwrap().settings.get(key).cloned()
         }
@@ -1694,6 +1713,10 @@ mod tests {
     }
 
     impl Store for Device {
+        fn scope(&self) -> usize {
+            Arc::as_ptr(&self.0) as usize
+        }
+
         fn setting(&self, key: &str) -> Option<Value> {
             self.0.local_settings.lock().unwrap().get(key).cloned()
         }
@@ -2334,7 +2357,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         memory.0.lock().unwrap().change_gate = Some((entered_tx, release_rx));
         let done: BTreeSet<String> = [film(1, 100).key()].into();
-        let seen = epoch(Service::Trakt, "main");
+        let seen = epoch(&memory, Service::Trakt, "main");
         let m = memory.clone();
         let committer = std::thread::spawn(move || commit(&m, Service::Trakt, "main", &done, &[], None, &[], Some(seen)));
         entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("state write entered");
@@ -2356,7 +2379,7 @@ mod tests {
     fn a_disconnect_prevents_a_late_sync_error_from_writing_state() {
         let memory = Memory::new(false);
         memory.connect(Service::Trakt, "main", "secret");
-        let seen = epoch(Service::Trakt, "main");
+        let seen = epoch(&memory, Service::Trakt, "main");
         disconnect(&memory, Service::Trakt, "main").unwrap();
         note_error(&memory, Service::Trakt, "main", "offline", seen);
         assert!(memory.setting(&Service::Trakt.state_key("main")).is_none(), "an error for the old connection was written");
@@ -2816,5 +2839,22 @@ mod tests {
         assert_eq!(sent, 201, "every distinct sent mark is kept");
         assert_eq!(merged.pending.len(), 80, "uncovered pending plays stay, a tombstoned removal is dropped");
         assert!(parsed <= sent * 2, "merging parsed {parsed} marks for {sent} sent marks and 81 pending plays");
+    }
+
+    #[test]
+    fn another_stores_disconnect_does_not_stop_a_sync_job() {
+        let a = Memory::new(false);
+        a.connect(Service::Trakt, "main", "secret");
+        let b = Memory::new(false);
+        b.connect(Service::Trakt, "main", "secret");
+        queue(&a, Service::Trakt, "main", &film(7, 700), false, false).unwrap();
+        let svc = TestService::new();
+        let b_ = b.clone();
+        *svc.on_pull.lock().unwrap() = Some(Box::new(move || {
+            disconnect(&b_, Service::Trakt, "main").unwrap();
+        }));
+        sync_job(&a, Service::Trakt, "main", &svc).unwrap();
+        assert_eq!(svc.push_count(), 1, "another store's disconnect must not stop this worker");
+        assert!(a.state(Service::Trakt, "main").pending.is_empty());
     }
 }
