@@ -19,6 +19,7 @@
 <link rel="preload" href="/site/devices/first-phone.webp" as="image" fetchpriority="high">
 <link rel="modulepreload" href="/site/app/app.js">
 <script type="module" src="/site/i18n.js"></script>
+<script type="module" src="/site/language.js"></script>
 <script>/* The app is a big download: at once, but not for someone saving data. */ if (!navigator.connection?.saveData) document.head.append(Object.assign(document.createElement("link"), { rel: "preload", as: "fetch", crossOrigin: "", href: "/site/app/app_bg.wasm" }));</script>
 </head>
 <body>
@@ -49,9 +50,9 @@
         <li><a href="#get-lg" title="LG TV" aria-label="LG TV"><svg aria-hidden="true" style="--w:1.506;--h:0.664"><use href="#m-lg"/></svg></a></li>
       </ul>
     </div>
-    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240" data-name="MacBook"></canvas></div><p class="say"><button id="pause" aria-label="Pause" data-i18n-aria-label="Pause"></button><span></span><span id="along" role="group" aria-label="Parts of the story" data-i18n-aria-label="Parts of the story"></span></p><div class="who"><span data-i18n="The real app, on a computer">The real app, on a computer</span><button data-i18n="Try it yourself">Try it yourself</button></div></div>
-    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960" data-name="Living room TV"></canvas></div><p class="say"><span></span></p><div class="who"><span data-i18n="The real app, on a TV">The real app, on a TV</span><button data-i18n="Try it yourself">Try it yourself</button><small data-i18n="Use the remote, or your arrow keys, Enter and Esc">Use the remote, or your arrow keys, Enter and Esc</small></div></div>
-    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412" data-name="Phone"></canvas><div class="bar" aria-hidden="true"><time></time><svg viewBox="0 0 52 14"><path d="M1 13 13 1v12z"/><path d="M24.500 13 17.200 5.600a10.400 10.400 0 0 1 14.600 0z"/><rect x="38" y="2.500" width="12.500" height="9" rx="2.600"/></svg></div></div><p class="say"><span></span></p><div class="who"><span data-i18n="The real app, on a phone">The real app, on a phone</span><button data-i18n="Try it yourself">Try it yourself</button></div></div>
+    <div class="tile lit computer"><div class="screen window"><canvas id="hero-desktop" data-layout="desktop" data-w="1240" data-name="MacBook"></canvas></div><p class="say"><button id="pause" aria-label="Pause" data-i18n-aria-label="Pause"></button><span></span><span id="along" role="group" aria-label="Parts of the story" data-i18n-aria-label="Parts of the story"></span></p><div class="who"><button data-i18n="Try it yourself">Try it yourself</button></div></div>
+    <div class="tile lit telly"><div class="screen tv"><canvas id="hero-tv" data-layout="tv" data-w="960" data-name="Living room TV"></canvas></div><p class="say"><span></span></p><div class="who"><button data-i18n="Try it yourself">Try it yourself</button><small data-i18n="Use the remote, or your arrow keys, Enter and Esc">Use the remote, or your arrow keys, Enter and Esc</small></div></div>
+    <div class="tile lit handset"><div class="screen phone"><canvas id="hero-phone" data-layout="phone" data-w="412" data-name="Phone"></canvas><div class="bar" aria-hidden="true"><time></time><svg viewBox="0 0 52 14"><path d="M1 13 13 1v12z"/><path d="M24.500 13 17.200 5.600a10.400 10.400 0 0 1 14.600 0z"/><rect x="38" y="2.500" width="12.500" height="9" rx="2.600"/></svg></div></div><p class="say"><span></span></p><div class="who"><button data-i18n="Try it yourself">Try it yourself</button></div></div>
   </section>
 
   <section class="tile films" data-play="films">
