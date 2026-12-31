@@ -275,6 +275,26 @@ impl Clone for Reaction {
 /// A short line shown over the player, and when it goes.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Toast { pub text: String, pub until: f64 }
+
+/// Something that happened in the room, kept on this screen among its messages: a reaction, or who paused or jumped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Event {
+    pub name: String,
+    /// The reaction's emoji, or what they did, in words.
+    pub what: String,
+    pub reaction: bool,
+    /// The time of the message it came after.
+    pub after: i64,
+}
+
+const EVENTS: usize = 60;
+
+fn happened(u: &mut Ui, name: String, what: String, reaction: bool, after: i64) {
+    // Someone looking for a place jumps many times: the last says it.
+    if !reaction && u.feed.last().is_some_and(|e| !e.reaction && e.after == after && e.name == name) { u.feed.pop(); }
+    if u.feed.len() >= EVENTS { u.feed.remove(0); }
+    u.feed.push(Event { name, what, reaction, after });
+}
 impl Clone for Toast {
     fn clone(&self) -> Self {
         #[cfg(test)]
@@ -396,8 +416,14 @@ pub(crate) struct Ui {
     pub told_has: Option<HasKey>,
     pub tick: f64,
     /// Pairing's code field is borrowed while the room sheet is open; the old value is put back on close.
-    pub saved_pair: Option<TextEdit>,
-    pub saved_chat: Option<TextEdit>,
+    /// Someone put the player's sidebar away: the room goes on, and its button and one bubble are left.
+    pub side_hidden: bool,
+    /// The room's code, the host's switches and the way out are unfolded.
+    pub settings: bool,
+    /// What happened between the messages, newest last.
+    pub feed: Vec<Event>,
+    /// When the last message from someone else came.
+    pub said_at: Option<f64>,
     /// Made-up sample only: what the guest's copy is, since no player is open in the still.
     pub sample_own: Option<Own>,
     /// The control that opened the sheet: where Back or Close returns the remote's focus.
@@ -610,7 +636,7 @@ pub(crate) fn stage_of(u: &Ui) -> Stage {
     }
 }
 
-/// Opening the panel keeps what was in the pairing fields and gives the sheet its own empty ones.
+/// Opens the panel, with nothing typed yet.
 pub(crate) fn open(s: &mut State) {
     ui(|u| {
         if u.open { return; }
@@ -619,21 +645,17 @@ pub(crate) fn open(s: &mut State) {
         u.notice = None;
         u.confirm_share = false;
         u.join_form = false;
-        u.saved_pair = Some(s.pair_code_edit.clone());
-        u.saved_chat = Some(s.approve_code_edit.clone());
-        s.pair_code_edit = TextEdit::new("");
-        s.approve_code_edit = TextEdit::new("");
     });
+    s.room_code_edit = TextEdit::new("");
 }
 
-fn close_panel(s: &mut State) {
+fn close_panel(_: &mut State) {
     ui(|u| {
         u.open = false;
         u.join_form = false;
         u.confirm_share = false;
         u.notice = None;
-        if let Some(old) = u.saved_pair.take() { s.pair_code_edit = old; }
-        if let Some(old) = u.saved_chat.take() { s.approve_code_edit = old; }
+        u.settings = false;
     });
 }
 
@@ -772,11 +794,14 @@ pub(crate) fn apply_reply(s: &mut State, r: Result<Value, String>) {
 /// Adopts one snapshot from core, setting the short-lived pause/seek toast and reaction when they changed.
 pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
     let now = room_now(s);
+    let was_in = in_room(s);
     let changed = ui(|u| {
         if u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.rev > snap.rev { return false; }
         u.snap_at = now;
         let same_room = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == snap.state;
         let rejoined = u.snapshot.open && u.snapshot.code == snap.code && u.snapshot.state == "reconnecting" && snap.state == "joined";
+        if u.snapshot.code != snap.code { u.feed.clear(); u.said_at = None; u.settings = false; }
+        if same_room && snap.chat.last().is_some_and(|l| l.from != snap.you && u.snapshot.chat.last() != Some(l)) { u.said_at = Some(now); }
         if !same_room {
             u.host_seen = 0; u.report_in_flight = false; u.anchor = None; u.guest_hold = None;
             u.waiting_sent = None; u.waiting_resend = false; u.host_waiting = false;
@@ -819,12 +844,18 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
                         _ => "moved".to_string(),
                     };
                     u.toast = Some(Toast { text: format!("{name} {verb}"), until: now + 4.0 });
+                    let after = snap.chat.last().map_or(i64::MIN, |l| l.at);
+                    happened(u, name, verb, false, after);
                 }
             }
         }
         if snap.reaction.is_some() && snap.reaction != u.snapshot.reaction {
             u.reaction = snap.reaction.clone();
             u.reaction_at = Some(now);
+            if let Some(r) = &snap.reaction {
+                let after = snap.chat.last().map_or(i64::MIN, |l| l.at);
+                happened(u, if r.name.is_empty() { "Someone".into() } else { r.name.clone() }, react_emoji(&r.what).into(), true, after);
+            }
         } else if snap.reaction.is_none() {
             u.reaction = None;
             u.reaction_at = None;
@@ -841,8 +872,30 @@ pub(crate) fn adopt(s: &mut State, snap: Snapshot) -> bool {
         u.snapshot = snap;
         changed
     });
+    if !was_in && in_room(s) { entered(s); }
     changed
 }
+
+/// The room began: what it was begun from makes way for the room itself, beside the film or over the page.
+fn entered(s: &mut State) {
+    ui(|u| { u.side_hidden = false; u.join_form = false; });
+    #[cfg(linked)]
+    if s.devices.open {
+        crate::devices::close(s);
+        if s.play.is_none() { ui(|u| u.open = true); }
+    }
+}
+
+/// Whether the player gives the room a part of its window.
+pub(crate) fn beside(s: &State) -> bool { with_room(|u| in_room_of(u) && !u.side_hidden) && s.play.is_some() && !s.small }
+
+/// Shows the player's sidebar, or puts it away.
+pub(crate) fn show_side(s: &mut State, on: bool) {
+    ui(|u| { u.side_hidden = !on; u.said_at = None; });
+    if !on { close_panel(s); }
+}
+
+pub(crate) fn fold_settings() { ui(|u| u.settings = !u.settings); }
 
 pub(crate) fn name_of(members: &[Member], id: &str) -> String {
     members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "Someone".into())
@@ -1099,6 +1152,8 @@ pub(crate) struct ChromeRef<'a> {
     pub code: &'a str,
     pub toast: Option<&'a str>,
     pub reaction: Option<&'a Reaction>,
+    /// The last message, where it's news and someone else's.
+    pub said: Option<&'a Line>,
     pub situation: Own,
     pub live_title: Option<&'a str>,
 }
@@ -1116,6 +1171,7 @@ fn chrome_ref<'a>(u: &'a Ui, s: &State, now: f64) -> ChromeRef<'a> {
         code: if in_room { snap.code.as_str() } else { "" },
         toast: u.toast.as_ref().filter(|t| t.until > now).map(|t| t.text.as_str()),
         reaction: u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| now - at < 4.0)),
+        said: snap.chat.last().filter(|_| u.said_at.is_some_and(|at| now - at < 6.0)),
         situation: situation_in(u, s),
         live_title: snap.view.as_ref()
             .filter(|v| v.playback.media.as_ref().is_some_and(|m| m.kind == "live"))
@@ -1165,6 +1221,10 @@ pub(crate) fn react_words(what: &str) -> &'static str {
     }
 }
 
+pub(crate) fn react_emoji(what: &str) -> &'static str {
+    match what { "heart" => "❤️", "laugh" => "😂", "wow" => "😮", "sad" => "😢", "clap" => "👏", "fire" => "🔥", _ => "👍" }
+}
+
 pub(crate) const REACTIONS: [&str; 6] = ["heart", "laugh", "wow", "sad", "clap", "fire"];
 pub(crate) const QUICK_LINES: [&str; 4] = ["Nice!", "Go!", "Wait for me", "Paused?"];
 
@@ -1175,7 +1235,7 @@ pub(crate) fn start_room(s: &mut State, tx: &mut Tx) {
     }
     ui(|u| { u.notice = None; u.join_form = false; });
     post(s, "/api/room/open", json!({}), apply_reply);
-    if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-close", true); }
+    if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-leave", true); }
 }
 
 pub(crate) fn show_join(s: &mut State, tx: &mut Tx) {
@@ -1195,7 +1255,7 @@ pub(crate) fn mark_copied(s: &mut State) {
 }
 
 pub(crate) fn join_room(s: &mut State, tx: &mut Tx) {
-    let code = join_code_clean(&s.pair_code_edit.text);
+    let code = join_code_clean(&s.room_code_edit.text);
     if code.len() < 6 {
         fault(s, "Enter the room code.");
         return;
@@ -1206,7 +1266,7 @@ pub(crate) fn join_room(s: &mut State, tx: &mut Tx) {
     }
     ui(|u| u.notice = None);
     post(s, "/api/room/join", json!({ "code": code }), apply_reply);
-    if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-close", true); }
+    if crate::ui::on_tv() || tx.focus_visible() { tx.focus_when_shown("room-leave", true); }
 }
 
 pub(crate) fn answer_knock(s: &mut State, ask: &str, allow: bool, tx: &mut Tx) {
@@ -1301,9 +1361,9 @@ pub(crate) fn send_chat(s: &mut State, text: &str) {
 }
 
 pub(crate) fn send_chat_field(s: &mut State) {
-    let text = s.approve_code_edit.text.clone();
+    let text = s.room_chat_edit.text.clone();
     if text.trim().is_empty() { return; }
-    if !ui(|u| u.made_up) { s.approve_code_edit = TextEdit::new(""); }
+    if !ui(|u| u.made_up) { s.room_chat_edit = TextEdit::new(""); }
     send_chat(s, &text);
 }
 
@@ -1314,6 +1374,8 @@ pub(crate) fn react(s: &mut State, what: &str) {
         ui(|u| {
             let me = u.snapshot.you.clone();
             let name = u.snapshot.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == me).map(|m| m.name.clone())).unwrap_or_else(|| "You".into());
+            let after = u.snapshot.chat.last().map_or(i64::MIN, |l| l.at);
+            happened(u, name.clone(), react_emoji(what).into(), true, after);
             u.snapshot.reaction = Some(Reaction { from: me, name, what: what.into(), at });
             u.reaction = u.snapshot.reaction.clone();
             u.reaction_at = Some(s.clock);
@@ -1591,6 +1653,25 @@ fn pick_episode_source(v: &Value, media: &Media) -> Option<String> {
     let season = seasons.iter().find(|s| s["season"].as_i64() == Some(i64::from(season)))?;
     let ep = season["episodes"].as_array()?.iter().find(|e| e["episode"].as_i64() == Some(i64::from(episode)))?;
     ep["default"]["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
+}
+
+/// What a title sent here by another device plays: this device's best copy of it, where it was there. Without one, its
+/// page opens, which says where it can be had.
+pub(crate) fn play_title(s: &mut State, media: Media, at_ms: i64) {
+    let Some(tmdb) = tmdb_of(&media) else { return };
+    let path = if media.kind == "episode" { format!("/api/show-sources/{tmdb}") } else { format!("/api/sources/movie/{tmdb}") };
+    get_json(s, path, move |s, r| {
+        let key = r.ok().and_then(|v| if media.kind == "episode" { pick_episode_source(&v, &media) } else { pick_movie_source(&v) });
+        let handle = s.handle.clone();
+        match key {
+            Some(key) => { let mut item = room_item(&media, &key); item.start = Some(at_ms.max(0)); s.play(item, Vec::new()); }
+            None => {
+                let show = media.kind == "episode";
+                let card = crate::Card { key: format!("{}:{tmdb}", if show { "tv" } else { "movie" }), title: media.title.clone(), tmdb: Some(tmdb), show, ..Default::default() };
+                handle.update(move |s, tx| s.open_card(card, tx));
+            }
+        }
+    });
 }
 
 fn room_item(media: &Media, key: &str) -> Playing {
@@ -2177,9 +2258,9 @@ pub(crate) fn accept_link(s: &mut State, code: &str, tx: &mut Tx) {
     if clean.len() < 6 { return; }
     let in_room = ui(|u| u.snapshot.open && !u.made_up);
     if made_up(s) { reset(); }
-    open(s);
+    crate::ui::rooms::open_room(s, tx, "nav-devices");
     show_join(s, tx);
-    s.pair_code_edit = TextEdit::new(&clean);
+    s.room_code_edit = TextEdit::new(&clean);
     if in_room { fault(s, "Leave the room before joining another."); }
 }
 
@@ -2207,6 +2288,11 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
         Line { from: "h-sam".into(), name: "Sam".into(), text: "Ready when you are.".into(), at: 1 },
         Line { from: "g-ada".into(), name: "Ada".into(), text: "Paused it — snacks.".into(), at: 2 },
     ];
+    let feed = vec![
+        Event { name: "Sam".into(), what: "started Dune: Part Two".into(), reaction: false, after: i64::MIN },
+        Event { name: "Ada".into(), what: "paused".into(), reaction: false, after: 1 },
+        Event { name: "Sam".into(), what: react_emoji("laugh").into(), reaction: true, after: 2 },
+    ];
     match what {
         "room:join" => {
             ui(|u| {
@@ -2215,15 +2301,21 @@ pub(crate) fn sample(s: &mut State, what: &str) -> bool {
                 u.join_form = true;
                 u.snapshot = Snapshot::default();
             });
-            s.pair_code_edit = TextEdit::new("ABCD23");
+            s.room_code_edit = TextEdit::new("ABCD23");
         }
-        "room:player" => {
+        "room:player" | "room:host" | "room:alone" => {
+            let (hosting, alone) = (what != "room:player", what == "room:alone");
+            let mut shared = shared;
+            if alone { shared.members.truncate(1); }
+            let chat = if alone { vec![] } else { chat };
             ui(|u| {
+                u.feed = if alone { vec![] } else { feed };
+                u.settings = what == "room:host";
                 u.made_up = true;
                 u.open = false;
-                u.sample_own = Some(Own::OtherVersion("Different version: the room's is 8 min longer. Time is nudged to match.".into()));
+                u.sample_own = (!hosting).then(|| Own::OtherVersion("Different version: the room's is 8 min longer. Time is nudged to match.".into()));
                 u.snapshot = Snapshot {
-                    open: true, ended: false, role: "guest".into(), you: "g-ada".into(), code: "ABCD23".into(), state: "joined".into(),
+                    open: true, ended: false, role: if hosting { "host" } else { "guest" }.into(), you: if hosting { "h-sam" } else { "g-ada" }.into(), code: "ABCD23".into(), state: "joined".into(),
                     view: Some(shared), knocks: vec![], chat, reaction: Some(Reaction { from: "h-sam".into(), name: "Sam".into(), what: "heart".into(), at: 3 }),
                     sync: Some(Sync { playing: false, at_ms: 723_000 }), refusal: None, error: None, rev: 9, media: None, share: None,
                 };
@@ -2387,7 +2479,7 @@ mod tests {
         rt.update(|s, _| open(s));
         for _ in 0..60 { rt.frame(1.0 / 60.0); }
         assert!(sent_log().is_empty(), "the start/join sheet asks nothing until a button is pressed");
-        rt.update(|s, tx| { s.pair_code_edit = TextEdit::new("abcd2345"); join_room(s, tx); });
+        rt.update(|s, tx| { s.room_code_edit = TextEdit::new("abcd2345"); join_room(s, tx); });
         let log = sent_log();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].0, "/api/room/join");
@@ -2864,7 +2956,7 @@ mod tests {
         clear_sent();
         accept_link(&mut s, "ab-cd2345", &mut tx);
         assert!(is_open(&s) && join_form(&s), "the join form is shown");
-        assert_eq!(s.pair_code_edit.text, "ABCD2345");
+        assert_eq!(s.room_code_edit.text, "ABCD2345");
         assert!(sent_log().is_empty(), "opening the form asks core nothing");
     }
 

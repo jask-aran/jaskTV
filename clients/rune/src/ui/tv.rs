@@ -327,7 +327,7 @@ fn system_field(s: &State, hint: &str) -> El {
         "tmdb-key" => (&s.tmdb_key_edit, |s: &mut State| &mut s.tmdb_key_edit),
         "omdb-key" => (&s.omdb_key_edit, |s: &mut State| &mut s.omdb_key_edit),
         "pair-code" => (&s.pair_code_edit, |s: &mut State| &mut s.pair_code_edit),
-        "room-code-input" => (&s.pair_code_edit, |s: &mut State| &mut s.pair_code_edit),
+        "room-code-input" => (&s.room_code_edit, |s: &mut State| &mut s.room_code_edit),
         "approve-code" => (&s.approve_code_edit, |s: &mut State| &mut s.approve_code_edit),
         "server-addr" => (&s.server_addr_edit, |s: &mut State| &mut s.server_addr_edit),
         "server-secret" => (&s.server_secret_edit, |s: &mut State| &mut s.server_secret_edit),

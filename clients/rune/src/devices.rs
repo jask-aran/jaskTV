@@ -24,13 +24,17 @@ pub(crate) struct Choice {
     /// The sound and subtitles that are on here, by their place among those of the file. None: core chooses.
     sound: Option<usize>,
     words: Option<usize>,
+    /// What it is, for a device to find its own copy of where this one can't be handed on.
+    title_of: Option<crate::rooms::Media>,
 }
 
 impl Choice {
     pub fn new(key: &str, title: &str, at: i64, length: i64) -> Self {
-        Self { key: key.into(), title: title.into(), at, length, sound: None, words: None }
+        Self { key: key.into(), title: title.into(), at, length, sound: None, words: None, title_of: None }
     }
     pub fn item(&self) -> Option<CastItem> { CastItem::from_key(&self.key, &self.title, self.at, self.length) }
+    /// Whether that device can go on with it: with this very copy, or with one of its own.
+    fn goes_to(&self, x: &Value) -> bool { self.item().is_some() || self.title_of.is_some() && x["presence"]["titles"] == true }
     /// Live TV and replays can't go to a TV receiver yet.
     fn goes_to_a_tv(&self) -> bool { !self.key.starts_with("live|") && !self.key.starts_with("past|") }
 }
@@ -128,7 +132,7 @@ pub fn start(s: &mut State) {
                 #[cfg(windows)]
                 if crate::tray::asleep() {
                     // Something sent here to be played opens the window; the rest is about one.
-                    if command["type"] != "cast" { return; }
+                    if command["type"] != "cast" && command["type"] != "castTitle" { return; }
                     crate::tray::wake(s);
                 }
                 receive(s, tx, command)
@@ -141,8 +145,10 @@ pub fn start(s: &mut State) {
 
 fn current(s: &State) -> Option<Choice> {
     let p = s.play.as_ref()?;
+    let c = Choice::new(&p.item.media_key, &p.item.title, (p.time() * 1000.0) as i64, (p.duration * 1000.0) as i64);
     #[cfg_attr(not(engine), allow(unused_mut))]
-    let mut c = Choice::new(&p.item.media_key, &p.item.title, (p.time() * 1000.0) as i64, (p.duration * 1000.0) as i64);
+    let mut c = c;
+    if c.item().is_none() && p.item.tmdb.is_some() && !c.key.starts_with("own:") { c.title_of = Some(crate::rooms::media_of(&p.item, p.duration)).filter(|m| m.kind != "live"); }
     #[cfg(engine)]
     if let Some(v) = &p.video {
         let tracks = v.tracks();
@@ -276,6 +282,8 @@ pub(crate) fn say(s: &mut State) {
         }
     }
     presence["generation"] = json!(generation);
+    // It plays its own copy of a title that's sent here by name (`castTitle`).
+    presence["titles"] = json!(true);
     said.put_in(&mut presence);
     s.devices.said = Some(said);
     #[cfg(all(engine, test))]
@@ -370,6 +378,9 @@ pub(crate) fn sample(s: &mut State, cast: bool, player: bool, remote: Option<&st
 fn look_for_screens(s: &State) {
     net::get(&s.handle, "/api/screens", |s: &mut State, r: Result<Value, String>, _| if let Ok(v) = r { s.devices.screens = v; });
 }
+
+/// The number of the present play here.
+pub(crate) fn attempt(s: &State) -> u64 { s.devices.play_attempt }
 
 pub fn show(s: &mut State, choice: Option<Choice>) {
     close(s);
@@ -495,12 +506,17 @@ fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64, play_
 
 fn cast(s: &mut State, id: &str) {
     if s.devices.pending { return; }
-    let Some(item) = s.devices.choice.clone().or_else(|| current(s)).and_then(|c| c.item()) else { return };
+    let Some(choice) = s.devices.choice.clone().or_else(|| current(s)) else { return };
+    let command = match (choice.item(), &choice.title_of) {
+        (Some(item), _) => json!({ "type": "cast", "cast": item }),
+        (None, Some(media)) => json!({ "type": "castTitle", "media": media, "at": choice.at }),
+        _ => return,
+    };
     let playing_here = s.devices.choice.is_none();
     let attempt = s.devices.play_attempt;
     let generation = s.devices.generation;
     s.devices.pending = true;
-    send(s, id, json!({"type":"cast","cast":item}), move |s, tx, sent| {
+    send(s, id, command, move |s, tx, sent| {
         // Dismissing the sheet cannot unsend a cast. Only release the exact play that sent it.
         if sent && playing_here && s.devices.play_attempt == attempt { s.stop(tx); return; }
         if s.devices.generation != generation { return; }
@@ -565,6 +581,10 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
         "cast" => if let Ok(item) = serde_json::from_value(cmd["cast"].clone()) {
             close(s);
             take_over(s, item, None);
+        },
+        "castTitle" => if let Ok(media) = serde_json::from_value(cmd["media"].clone()) {
+            close(s);
+            crate::rooms::play_title(s, media, cmd["at"].as_i64().unwrap_or(0));
         },
         "stop" => {
             // Stop only ends playback here (and stopping closes this sheet via

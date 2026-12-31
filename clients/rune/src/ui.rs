@@ -1598,15 +1598,23 @@ fn view_inner(s: &State, cx: &mut Cx<State>) -> El {
         if s.small {
             // Nothing of Windows' over so small a picture: it has its own way back and out.
             cx.set_titlebar(rune::Titlebar::new(0.0).controls(false));
-            return small::player(s, p, w, h).children(recordings::clash_card(s, w, h)).children(rooms::room_layer(s, w, h));
+            return small::player(s, p, w, h).children(recordings::clash_card(s, w, h));
         }
+        // A room has a part of the window of its own, and everything of the player's goes by what is left.
+        let (whole, [w, h]) = ([w, h], rooms::picture_room(s, w, h).unwrap_or([w, h]));
+        #[cfg(engine)]
+        multiview::give_room(s, w / whole[0].max(1.0), h / whole[1].max(1.0));
         let root = player(s, p, w, h, safe, touch).children(if p.streams_open { live::sheet(s, w, h) } else { None }).children(live::banner(s, w))
             .children(recordings::clash_card(s, w, h))
-            .children(rooms::player_chrome(s, w, h, safe, p.playing(), p.is_live()));
+            .children(rooms::bubble(s, safe));
         #[cfg(linked)]
         let root = root.children(s.devices.open.then(|| crate::devices::sheet(s, h, w))).children(typing_popup(s, w));
-        // The TV keyboard sits over the room's panel, as it does over any sheet.
-        let root = root.children(rooms::room_layer(s, w, h));
+        // The TV keyboard sits over the room, as it does over any sheet.
+        let root = match rooms::side(s, whole[0], whole[1], safe) {
+            Some(side) => el().key("player-and-room").w_full().h_full().child(el().pin(Some(0.0), Some(0.0), None, None).size(w, h).clip_x().child(root)).child(side),
+            None => root,
+        };
+        let w = whole[0];
         return if s.tv_typing() && on_tv() { root.child(tv::tv_keyboard(s, w)) } else { root };
     }
     #[cfg(target_os = "android")]
@@ -9799,6 +9807,8 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         )
     } else { DesktopDensePlan::default() };
     if live { dense_plan.speed = false; }
+    let in_room = shown && crate::rooms::in_room(s);
+    dense_plan.room &= in_room;
     let seek_w = bar_w_early;
     // From the bottom edge to the top of the bottom chrome: the controls and the seek bar over them.
     let seek_bottom = if shown { pad_b + bar_bottom_pad + row_h + bar_gap + seek_h } else { 0.0 };
@@ -9827,7 +9837,7 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     let single_view = true;
     // Leaving Multiview hands every Android host its full frame back (the chosen pane may stay open on its lane).
     #[cfg(engine)]
-    if s.multiview.is_none() { multiview::leave_bounds(); }
+    if s.multiview.is_none() && !crate::rooms::beside(s) { multiview::leave_bounds(); }
     let mut root = el()
         .key("player")
         .w_full()
@@ -10522,10 +10532,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
     }
     if dense_plan.room {
         rooms::note_room_button();
-        let room = player_circle(&icons::DEVICES, crate::t!("Watch together"), btn).label(crate::t!("Watch together"))
+        // Only while a room is on; one begins in Devices. A computer's puts the sidebar away too, a remote goes into it.
+        let on = crate::rooms::beside(s);
+        let room = player_circle(&icons::CHAT, crate::t!("Watch together"), btn).label(crate::t!("Watch together"))
             .key("player-room").tv()
-            .on_press(|s: &mut State, tx: &mut Tx| rooms::open_room(s, tx, "player-room"));
-        let room = if crate::rooms::in_room(s) { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
+            .on_press(move |s: &mut State, tx: &mut Tx| if on && !on_tv() { crate::rooms::show_side(s, false) } else { rooms::open_room(s, tx, "player-room") });
+        let room = if on { room.fill(white(0.32)).border(1.0, white(0.3)) } else { room };
         buttons = buttons.child(room);
     }
     #[cfg(engine)]
@@ -11124,10 +11136,10 @@ fn player_more_sheet(s: &State, p: &Play, w: f32, h: f32, pad_t: f32, pad_b: f32
                 }),
         );
     }
-    {
+    if crate::rooms::in_room(s) {
         rooms::note_room_button();
-        let lit = crate::rooms::in_room(s);
-        let mut room = row_btn("more-room", &icons::DEVICES, crate::t!("Watch together"), None, crate::t!("Watch together"))
+        let lit = crate::rooms::beside(s);
+        let mut room = row_btn("more-room", &icons::CHAT, crate::t!("Watch together"), None, crate::t!("Watch together"))
             .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(p) = &mut s.play { p.close_panels(); p.shown_until = s.clock + 3.0; }
                 rooms::open_room(s, tx, "player-more");

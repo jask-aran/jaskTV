@@ -33,7 +33,8 @@ fn send_bounds(lane: u8, bounds: Option<[f32; 4]>) {
 #[cfg(any(target_os = "android", test))]
 fn fractional_bounds(rects: &[[f32; 4]], w: f32, h: f32) -> Vec<[f32; 4]> {
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 { return Vec::new(); }
-    rects.iter().map(|r| [r[0] / w, r[1] / h, r[2] / w, r[3] / h]).collect()
+    let [across, down] = GIVEN.with(|g| g.get());
+    rects.iter().map(|r| [r[0] / w * across, r[1] / h * down, r[2] / w * across, r[3] / h * down]).collect()
 }
 
 /// Updates the per-lane cache from `desired` and returns only the calls needed: changed bounds, plus a reset for
@@ -89,6 +90,27 @@ pub(crate) fn leave_bounds() {
 
 #[cfg(all(test, not(target_os = "android")))]
 fn take_bounds_calls() -> Vec<(u8, Option<[f32; 4]>)> { BOUNDS_CALLS.with(|v| std::mem::take(&mut *v.borrow_mut())) }
+
+thread_local! {
+    /// How much of the window's width and height the picture has: a room beside it has the rest.
+    static GIVEN: Cell<[f32; 2]> = const { Cell::new([1.0, 1.0]) };
+    /// The play whose one picture was last given its part, as each new one opens over the whole frame.
+    static GIVEN_TO: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Gives the picture its part of the window while a room has the rest. Rune's own pictures go by the layout; Android's lies
+/// under it and is told.
+pub(crate) fn give_room(s: &State, across: f32, down: f32) {
+    GIVEN.with(|g| g.set([across, down]));
+    let _ = (s, &GIVEN_TO);
+    #[cfg(any(target_os = "android", test))]
+    if s.multiview.is_none() {
+        if across >= 1.0 && down >= 1.0 { leave_bounds(); return; }
+        let turn = crate::devices::attempt(s);
+        if GIVEN_TO.with(|g| g.replace(turn)) != turn { BOUNDED_LANES.with(|held| *held.borrow_mut() = Default::default()); }
+        for (lane, bounds) in reconcile_bounds(&[(s.mv_play_lane, [0.0, 0.0, across, down])]) { send_bounds(lane, bounds); }
+    }
+}
 
 /// The pane the remote or pointer was last over; Swap, Full screen, Close pane and Sound act on it.
 fn focused_pane(s: &State) -> usize {

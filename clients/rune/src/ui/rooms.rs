@@ -1,26 +1,30 @@
-//! Watch together on the screen: the Watch together pill on a title page, the sheet and panel over the page and
-//! player, and the chat, reactions and badges beside the picture. One order of words and controls on a computer, a
-//! phone and a TV; the phone puts the sheet over the picture, a TV puts it at the side where the remote reaches it,
-//! and a computer keeps it beside the content. Core's room is in rooms.rs; this file only draws and presses.
+//! Watch together on the screen. It begins in the devices popover (`popover_part`: start a room, or join with a code).
+//! Once a room is on, the player gives it a part of its window (`side`), and the picture has the rest: beside it on a
+//! computer, a TV and a phone on its side, under it on a phone held upright. Put away, one bubble over the picture says what
+//! happens there. On a page the same column is a panel over it (`room_layer`). Core's room is in rooms.rs; this file only
+//! draws and presses.
 
 use super::*;
 use crate::rooms::{Snapshot, View};
 use crate::rooms::{self, Own, Stage};
-use rune::{Cx, ScrollSpec};
+use rune::ScrollSpec;
+#[cfg(test)]
+use rune::Cx;
 
 /// The words on the title page's Watch together pill, and whether a room is open: shared with the page's room estimate.
 pub(super) fn title_words(s: &State) -> (String, bool) {
+    let _ = s;
     rooms::with_snapshot(|snap| {
         let words = if snap.open && !snap.code.is_empty() { format!("Room · {}", snap.code) } else { "Watch together".into() };
         (words, snap.open)
     })
 }
 
-/// The title page's Watch together pill. It opens the sheet without asking core anything.
+/// The title page's Watch together pill. It opens the devices popover, or the room, without asking core anything.
 pub(crate) fn title_button(s: &State) -> El {
     let (words, open) = title_words(s);
     let est = 70.0 + words.chars().count() as f32 * 9.0;
-    let base = super::title_action(s, "watch-together", &words, &icons::DEVICES, open)
+    let base = super::title_action(s, "watch-together", &words, &icons::PEOPLE, open)
         .on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx, "watch-together"));
     super::title_growth_slot(s, "watch-together", est.min(if on_tv() { 230.0 } else { 260.0 }), base)
 }
@@ -30,170 +34,218 @@ const SHARE_GLYPH: &'static rune::Icon = &icons::SHARE;
 const SEND_GLYPH: &'static rune::Icon = &icons::SEND;
 const COPY_GLYPH: &'static rune::Icon = &icons::COPY;
 const RETRY_GLYPH: &'static rune::Icon = &icons::RETRY;
+const GOLD: u32 = 0xF5C518;
 
 /// Copy code has a tick only once it was copied.
 fn copy_glyph(copied: bool) -> &'static rune::Icon { if copied { &icons::CHECK } else { COPY_GLYPH } }
 
+/// To the room: its column where one is on, else to where one begins, in the devices popover.
 pub(crate) fn open_room(s: &mut State, tx: &mut Tx, from: &'static str) {
-    rooms::open(s);
-    rooms::opened_from(from);
-    if on_tv() || tx.focus_visible() { tx.focus_when_shown("room-close", true); }
+    if rooms::in_room(s) {
+        rooms::show_side(s, true);
+        // Beside a film it is simply there; a remote goes into it, and on a page it lies over that.
+        if s.play.is_none() || on_tv() {
+            rooms::open(s);
+            rooms::opened_from(from);
+        }
+        if on_tv() || tx.focus_visible() { tx.focus_when_shown("room-react-heart", true); }
+        return;
+    }
+    #[cfg(linked)]
+    {
+        if !s.devices.open { crate::devices::show(s, None); s.devices.over_button = s.play.is_some(); }
+        if on_tv() || tx.focus_visible() { tx.focus_when_shown("room-start", true); }
+    }
 }
 
-/// The sheet or side panel when it is open, over whatever page or player is beneath. None when closed.
-pub(crate) fn room_layer(s: &State, w: f32, h: f32) -> Option<El> {
-    if !rooms::is_open(s) { return None; }
-    let phone = phone_layout() && !on_tv();
-    let tv = on_tv();
-    let close = if tv { tv_metrics::DL_CLOSE } else if phone { TOUCH } else { 34.0 };
-    let mut body = col().key("room-body").w_full().min_h(0.0).shrink().gap(if tv { 8.0 } else { 10.0 })
-        .px(if phone { 16.0 } else if tv { 14.0 } else { 18.0 })
-        .py(if phone { 14.0 } else if tv { 14.0 } else { 16.0 })
-        .scroll(ScrollSpec::default()).scroll_edge_fade(12.0);
-    if phone {
-        body = body.child(el().w_full().h(4.0).py(4.0).center().child(el().w(44.0).h(4.0).radius(2.0).fill(white(0.35))));
-    }
-    body = body.child(row().w_full().items_center().gap(10.0)
-        .child(icon(&icons::DEVICES, if tv { 17.0 } else { 20.0 }).color(Color::WHITE))
-        .child(label("Watch together", if tv { tv_metrics::SETTINGS_TITLE } else { 16.0 }, 700.0, Color::WHITE).truncate().grow(1.0).shrink())
-        .child(el().key("room-close").size(close, close).radius(close / 2.0).center().fill(white(0.07)).hover_fill(white(0.16))
-            .label("Close Watch together").help("Close").cursor(Cursor::Pointer).focusable(true).press_on_return().tv().focus_fill(white(0.18))
-            .autofocus().on_press(|s: &mut State, tx: &mut Tx| rooms::close_sheet(s, tx)).child(icon(&icons::CLOSE, 15.0).color(Color::WHITE))));
-    body = body.children(room_body(s, tv));
-    let panel = col().key("room-panel").w(if phone { w } else if tv { (w * 0.44).clamp(380.0, 470.0) } else { 424.0 })
-        .fill(c(0x141312)).radius(if phone { 24.0 } else { 0.0 }).border(1.0, white(0.14));
-    let panel = if phone {
-        panel.max_h((h * 0.82).max(260.0)).pin(Some(0.0), None, Some(0.0), Some(0.0))
-    } else {
-        panel.h(h).pin(None, Some(0.0), Some(0.0), Some(0.0))
-    };
-    let panel = glass_sheet(panel, 36.0, 0.58).tv_scope().role("dialog").label("Watch together").modal(true, rooms::close)
-        .on_background_press(|_: &mut State| {}).directional_focus().child(body);
-    let mut root = el().key("room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
-    if phone {
-        root = root.child(el().key("room-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.38)).on_press(|s: &mut State| rooms::close(s)));
-    } else {
-        root = root.child(el().key("room-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.36)).on_press(|s: &mut State| rooms::close(s)));
-    }
-    Some(root.child(panel))
-}
+// ---- Where one begins: a part of the devices popover.
 
-fn room_body(s: &State, tv: bool) -> Vec<El> {
-    rooms::with_room(|u| room_body_of(s, u, tv))
-}
+fn small_text() -> f32 { if on_tv() { tv_metrics::BODY } else if phone_layout() { 14.0 } else { 13.0 } }
+fn faint_text() -> f32 { if on_tv() { tv_metrics::CAPTION } else if phone_layout() { 12.5 } else { 11.5 } }
+fn button_h() -> f32 { if on_tv() { tv_metrics::TITLE_PILL_H } else if phone_layout() { TOUCH } else { 34.0 } }
 
-fn room_body_of(s: &State, u: &rooms::Ui, tv: bool) -> Vec<El> {
-    let stage = rooms::stage_of(u);
-    let snap = &u.snapshot;
-    let copied = u.copied_at.is_some_and(|at| s.clock - at < 2.0);
-    let mut out = Vec::new();
-    if let Some(note) = &u.notice {
-        out.push(label(note.clone(), if tv { tv_metrics::BODY } else { 13.0 }, 500.0, c(0xFFB4A8)).wrap().w_full().key("room-notice"));
-    }
-    match stage {
-        Stage::Off => out.extend(off_body(s, tv)),
-        Stage::Join => out.extend(join_body(s, tv)),
-        Stage::Starting => out.push(label("Starting a room…", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, white(0.8)).key("room-state").wrap()),
-        Stage::Waiting => {
-            out.push(code_row(snap, copied, tv));
-            out.push(label("Waiting for the host to let you in.", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
+/// Watch together in the devices popover: begin or join a room, how that goes, or the way to the room that is on.
+pub(crate) fn popover_part(s: &State) -> El {
+    rooms::with_room(|u| {
+        let stage = rooms::stage_of(u);
+        let snap = &u.snapshot;
+        let mut out = col().key("devices-together").w_full().px(10.0).pt(2.0).pb(6.0).gap(9.0);
+        let head = row().w_full().items_center().gap(8.0).child(icon(&icons::PEOPLE, 16.0).color(white(0.9)))
+            .child(label(crate::t!("Watch together"), small_text(), 600.0, white(0.95)).grow(1.0).shrink().truncate());
+        if stage == Stage::InRoom {
+            let n = snap.view.as_ref().map_or(0, |v| v.members.iter().filter(|m| m.here).count());
+            return out.child(head.child(label(format!("{n} here"), faint_text(), 500.0, white(0.6)))
+                .child(small_button("devices-room", "Open", &icons::CHAT, false, |s, tx| {
+                    open_room(s, tx, "devices-room");
+                    #[cfg(linked)]
+                    crate::devices::close(s);
+                })));
         }
-        Stage::Connecting => {
-            out.push(code_row(snap, copied, tv));
-            out.push(label("Joining the room…", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
-        }
-        Stage::Reconnecting => {
-            out.push(code_row(snap, copied, tv));
-            let words = snap.error.clone().unwrap_or_else(|| "Reconnecting to the host…".into());
-            out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            out.push(pill("room-leave", "Leave room", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
-        }
-        Stage::Refused => {
-            let words = snap.error.clone().or_else(|| snap.refusal.clone()).unwrap_or_else(|| "The host didn't let you in.".into());
-            out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            out.push(pill("room-leave", "Close", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
-        }
-        Stage::Failed => {
-            let words = snap.error.clone().unwrap_or_else(|| "Couldn't join the room.".into());
-            let code = snap.code.clone();
-            out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            if !code.is_empty() {
-                out.push(pill("room-retry", "Try again", RETRY_GLYPH, true, move |s, tx| {
-                    s.pair_code_edit = rune::TextEdit::new(&code);
-                    rooms::join_room(s, tx);
-                }));
+        out = out.child(head);
+        if let Some(note) = &u.notice { out = out.child(label(note.clone(), faint_text(), 500.0, c(0xFFB4A8)).wrap().w_full().key("room-notice")); }
+        let state = |words: &str| label(words.to_string(), small_text(), 500.0, white(0.85)).key("room-state").wrap().w_full();
+        let leave = |words: &str| small_button("room-leave", words, &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx));
+        match stage {
+            Stage::Off | Stage::InRoom => out.child(row().w_full().gap(8.0)
+                .child(small_button("room-start", "Start a room", &icons::PLUS, false, |s, tx| rooms::start_room(s, tx)).grow(1.0))
+                .child(small_button("room-join-open", "Join with a code", JOIN_GLYPH, false, |s, tx| rooms::show_join(s, tx)).grow(1.0))),
+            Stage::Join => out.child(join_form(s)),
+            Stage::Starting => out.child(state("Starting a room…")),
+            Stage::Waiting => out.child(state("Waiting for the host to let you in.")).child(row().child(leave("Cancel"))),
+            Stage::Connecting => out.child(state("Joining the room…")).child(row().child(leave("Cancel"))),
+            Stage::Reconnecting => out.child(state(snap.error.as_deref().unwrap_or("Reconnecting to the host…"))).child(row().child(leave("Leave room"))),
+            Stage::Refused => out.child(state(snap.error.as_deref().or(snap.refusal.as_deref()).unwrap_or("The host didn't let you in."))).child(row().child(leave("OK"))),
+            Stage::Failed => {
+                let code = snap.code.clone();
+                let mut does = row().gap(8.0);
+                if !code.is_empty() {
+                    does = does.child(small_button("room-retry", "Try again", RETRY_GLYPH, false, move |s, tx| {
+                        s.room_code_edit = rune::TextEdit::new(&code);
+                        rooms::join_room(s, tx);
+                    }));
+                }
+                out.child(state(snap.error.as_deref().unwrap_or("Couldn't join the room."))).child(does.child(leave("OK")))
             }
-            out.push(pill("room-leave", "Close", &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
+            Stage::Ended => out.child(state(if snap.role == "host" { "You ended the room." } else { "Host ended the room." })).child(row().child(leave("OK"))),
         }
-        Stage::Ended => {
-            let words = if snap.role == "host" { "You ended the room." } else { "Host ended the room." };
-            out.push(label(words, if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state").wrap());
-            out.push(pill("room-leave", "Back", &icons::BACK, false, |s, tx| rooms::leave_room(s, tx)));
-        }
-        Stage::InRoom => out.extend(in_room_body(s, u, copied, tv)),
-    }
-    out
+    })
 }
 
-fn off_body(s: &State, tv: bool) -> Vec<El> {
-    let mut out = vec![
-        label("Everyone plays their own copy and stays in step.", if tv { tv_metrics::BODY } else { 14.0 }, 400.0, white(0.78)).wrap().w_full(),
-    ];
-    out.push(pill("room-start", "Start a room", &icons::PLUS, true, |s, tx| rooms::start_room(s, tx)));
-    out.push(el().w_full().h(1.0).fill(white(0.10)));
-    out.push(pill("room-join-open", "Join with a code", JOIN_GLYPH, false, |s: &mut State, tx: &mut Tx| rooms::show_join(s, tx)));
-    let _ = s;
-    out
-}
-
-fn join_body(s: &State, tv: bool) -> Vec<El> {
-    let mut out = Vec::new();
-    out.push(label("Join by code", if tv { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).key("room-join-label"));
+fn join_form(s: &State) -> El {
     // A remote can't type into an inline field: on a TV, OK opens the TV keyboard for the room code, as every other field does.
-    let code = s.pair_code_edit.text.as_str();
-    let field: El = if tv {
-        row().key("room-code-input").label("Room code").grow(1.0).shrink().min_w(0.0).h(44.0).items_center().cursor(Cursor::Pointer)
+    let code = s.room_code_edit.text.as_str();
+    let field: El = if on_tv() {
+        row().key("room-code-input").label("Room code").grow(1.0).shrink().min_w(0.0).h(button_h()).items_center().cursor(Cursor::Pointer)
             .help("Edit with the on-screen keyboard").tv()
             .on_press(|s: &mut State| s.open_tv_keyboard("room-code-input"))
             .child(label(if code.is_empty() { "ABCD23".to_string() } else { code.to_string() }, 15.0, 600.0,
-                if code.is_empty() { c(0x9A9693) } else { Color::WHITE }).truncate().grow(1.0).shrink())
+                if code.is_empty() { white(0.35) } else { Color::WHITE }).truncate().grow(1.0).shrink())
             .child(icon(&icons::PENCIL, 14.5).color(white(0.55)))
     } else {
-        text_input(&s.pair_code_edit, TextStyle::new(16.0, 600.0))
-            .key("room-code-input").label("Room code").placeholder("ABCD23", c(0x9A9693)).color(Color::WHITE)
-            .single_line().max_len(16).grow(1.0).shrink().min_w(0.0).on_edit(|s: &mut State| &mut s.pair_code_edit)
+        text_input(&s.room_code_edit, TextStyle::new(15.0, 600.0))
+            .key("room-code-input").label("Room code").placeholder("ABCD23", white(0.35)).color(Color::WHITE).autofocus()
+            .single_line().max_len(16).grow(1.0).shrink().min_w(0.0).on_edit(|s: &mut State| &mut s.room_code_edit)
             .on_submit(|s: &mut State, tx: &mut Tx| rooms::join_room(s, tx))
     };
-    out.push(glass_live_art(row().w_full().h(if tv { 44.0 } else { 48.0 }).px(14.0).radius(12.0).items_center(), 24.0)
-        .child(field));
-    out.push(row().w_full().gap(10.0).items_center().flex_wrap()
-        .child(pill("room-join", "Join", JOIN_GLYPH, true, |s, tx| rooms::join_room(s, tx)))
-        .child(pill("room-join-back", "Back", &icons::BACK, false, |s, tx| {
-            rooms::show_join_off(s, tx);
-        })));
-    out
+    row().w_full().gap(8.0).items_center()
+        .child(row().grow(1.0).shrink().min_w(0.0).h(button_h()).px(12.0).radius(10.0).items_center().fill(white(0.09)).child(field))
+        .child(small_button("room-join", "Join", JOIN_GLYPH, true, |s, tx| rooms::join_room(s, tx)))
+        .child(round("room-join-back", "Back", &icons::CLOSE, false, |s, tx| rooms::show_join_off(s, tx)))
 }
 
-fn code_row(snap: &Snapshot, copied: bool, tv: bool) -> El {
-    let code = if snap.code.is_empty() { "—".to_string() } else { snap.code.clone() };
-    let size = if tv { 18.0 } else if phone_layout() { 24.0 } else { 22.0 };
-    row().key("room-code-row").w_full().items_center().gap(10.0).flex_wrap()
-        .child(col().gap(2.0).child(label("Room code", if tv { tv_metrics::CAPTION } else { 11.5 }, 500.0, white(0.55)))
-            .child(label(code, size, 800.0, Color::WHITE).key("room-code").tv().tv_inner_ring().label("Room code")))
-        .child(el().grow(1.0))
-        .child(pill("room-copy", if copied { "Copied" } else { "Copy code" }, copy_glyph(copied), false,
-            |s, tx| copy_code(s, tx, false)))
-        .child(pill("room-share-code", "Share invite", SHARE_GLYPH, false,
-            |s, tx| copy_code(s, tx, true)))
+/// A button as tall as the popover's others.
+fn small_button(key: &str, words: &str, glyph: &'static rune::Icon, strong: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let h = button_h();
+    let (fill, over, ink) = if strong { (Color::WHITE, white(0.86), Color::BLACK) } else { (white(0.12), white(0.22), Color::WHITE) };
+    row().key(key.to_string()).h(h).px(12.0).gap(6.0).radius(h / 2.0).items_center().justify_center().fill(fill).hover_fill(over).cursor(Cursor::Pointer)
+        .focusable(true).press_on_return().tv().tv_inner_ring().label(words.to_string())
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+        .child(icon(glyph, small_text() + 2.0).color(ink)).child(label(words.to_string(), small_text(), 600.0, ink).truncate().shrink())
+}
+
+/// A small round button with a picture alone. `lit`: what it opens is open.
+fn round(key: &str, words: &str, glyph: &'static rune::Icon, lit: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let size = if on_tv() { 30.0 } else if phone_layout() { 40.0 } else { 32.0 };
+    el().key(key.to_string()).size(size, size).radius(size / 2.0).center().fill(white(if lit { 0.2 } else { 0.0 })).hover_fill(white(0.13)).cursor(Cursor::Pointer)
+        .label(words.to_string()).help(words.to_string()).focusable(true).press_on_return().tv().focus_fill(white(0.18))
+        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx)).child(icon(glyph, size * 0.5).color(white(if lit { 1.0 } else { 0.78 })))
+}
+
+// ---- The room itself: one column, beside the film or over a page.
+
+/// How much of the player's window the picture keeps while the room is beside it (or, on a phone held upright, over it).
+pub(crate) fn picture_room(s: &State, w: f32, h: f32) -> Option<[f32; 2]> {
+    if !rooms::beside(s) { return None; }
+    if upright(w, h) { return Some([w, (w * 9.0 / 16.0 + 70.0).min(h * 0.5).round()]); }
+    let side = if on_tv() { (w * 0.27).clamp(230.0, 270.0) } else if phone_layout() { (w * 0.34).clamp(230.0, 300.0) } else { (w * 0.24).clamp(300.0, 372.0) };
+    Some([(w - side).round(), h])
+}
+
+fn upright(w: f32, h: f32) -> bool { phone_layout() && !on_tv() && h > w }
+
+/// The room in the part of the player's window that the picture gave up.
+pub(crate) fn side(s: &State, w: f32, h: f32, safe: [f32; 4]) -> Option<El> {
+    let [pw, ph] = picture_room(s, w, h)?;
+    #[cfg(test)]
+    ROOM_LAYERS.with(|c| c.set(c.get() + 1));
+    let under = upright(w, h);
+    // The window's own buttons are at the top of it on a computer.
+    let top = if under { 4.0 } else if desktop_layout() && !WINDOW_FULL.load(std::sync::atomic::Ordering::Relaxed) { 38.0 } else { safe[0].max(8.0) };
+    let panel = el().key("room-panel").fill(c(0x111113)).role("region").label("Watch together").directional_focus();
+    let panel = if under { panel.pin(Some(0.0), Some(ph), None, None).size(w, h - ph) } else { panel.pin(Some(pw), Some(0.0), None, None).size(w - pw, h) };
+    let panel = if on_tv() && rooms::is_open(s) { panel.tv_scope() } else { panel };
+    Some(panel.child(column(s, top, if under { 0.0 } else { safe[1] }, safe[2])))
+}
+
+/// The room over a page, when it was asked for there. None when it wasn't, and beside a film.
+pub(crate) fn room_layer(s: &State, w: f32, h: f32) -> Option<El> {
+    if !rooms::is_open(s) || !rooms::in_room(s) || s.play.is_some() && !s.small { return None; }
+    let phone = phone_layout() && !on_tv();
+    let panel = col().key("room-panel").w(if phone { w } else if on_tv() { 340.0 } else { 372.0 }).fill(c(0x141312)).border(1.0, white(0.12));
+    let panel = if phone { panel.h((h * 0.8).max(260.0)).radius(24.0).pin(Some(0.0), None, Some(0.0), Some(0.0)) } else { panel.h(h).pin(None, Some(0.0), Some(0.0), Some(0.0)) };
+    let top = if desktop_layout() && !WINDOW_FULL.load(std::sync::atomic::Ordering::Relaxed) { 38.0 } else { 10.0 };
+    let panel = glass_sheet(panel, 36.0, 0.58).tv_scope().role("dialog").label("Watch together").modal(true, rooms::close)
+        .on_background_press(|_: &mut State| {}).directional_focus().child(column(s, top, 0.0, 0.0));
+    Some(el().key("room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full()
+        .child(el().key("room-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(0.36)).on_press(|s: &mut State| rooms::close(s)))
+        .child(panel))
+}
+
+/// Who is here, what they say, and the way to say something. The host's switches are folded away behind one button.
+fn column(s: &State, top: f32, right: f32, foot: f32) -> El {
+    rooms::with_room(|u| {
+        let snap = &u.snapshot;
+        let tv = on_tv();
+        let pad = if tv { 10.0 } else { 14.0 };
+        let mut out = col().key("room-body").w_full().h_full().min_h(0.0).pt(top).pr(right).pb(foot + if tv { 10.0 } else { 12.0 }).gap(if tv { 7.0 } else { 9.0 });
+        let Some(v) = &snap.view else { return out };
+        let copied = u.copied_at.is_some_and(|at| s.clock - at < 2.0);
+        let state = if v.playback.media.as_ref().is_some_and(|m| m.kind == "live") { format!("Shared live · {}", v.title) } else { rooms::actor_line(v) };
+        out = out.child(row().w_full().pl(pad).pr(pad - 6.0).items_center().gap(2.0)
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(1.0)
+                .child(label("Watch together", if tv { tv_metrics::CONTROL_LABEL } else { 15.0 }, 700.0, Color::WHITE).truncate())
+                .child(label(state, faint_text(), 400.0, white(0.55)).truncate().key("room-actor")))
+            .child(round("room-share-code", if copied { "Invite copied" } else { "Copy an invite" }, if copied { &icons::CHECK } else { SHARE_GLYPH }, false, |s, tx| copy_code(s, tx, true)))
+            .child(round("room-settings", if snap.role == "host" { "Host’s controls" } else { "The room" }, &icons::GEAR, u.settings, |_, _| rooms::fold_settings()))
+            .child(round("room-close", "Hide", &icons::CLOSE, false, |s, tx| {
+                if s.play.is_some() { rooms::show_side(s, false); }
+                rooms::close_sheet(s, tx);
+            })));
+        out = out.child(people(v, snap, pad));
+        if u.settings { out = out.child(settings(s, u, v, copied, pad)); }
+        let mut told = col().w_full().px(pad).gap(6.0);
+        let mut any = false;
+        let mut tell = |e: El| { let t = std::mem::replace(&mut told, col()); told = t.child(e); any = true; };
+        if let Some(note) = &u.notice { tell(label(note.clone(), small_text(), 500.0, c(0xFFB4A8)).wrap().w_full().key("room-notice")); }
+        if !rooms::may_control(snap) {
+            tell(row().key("room-locked").w_full().items_center().gap(6.0).child(icon(&icons::LOCK, 13.0).color(c(GOLD)))
+                .child(label(format!("Only {} can control", rooms::host_name(v)), faint_text(), 500.0, c(GOLD)).truncate().shrink()));
+        }
+        // This device's copy against the room's: another version nudged in time, missing, or the host's stream.
+        match rooms::situation_in(u, s) {
+            Own::OtherVersion(words) => tell(notice_row(&words, c(GOLD))),
+            // Only a room that says this device has no copy may call it missing; another open title is not a missing source.
+            Own::Missing if has_none(snap) => tell(notice_row("Not in your sources. Stay in the room?", c(GOLD))),
+            Own::HostStream => tell(notice_row("Watching the host's stream.", white(0.8))),
+            _ => {}
+        }
+        for k in &snap.knocks {
+            let (yes, no) = (k.ask.clone(), k.ask.clone());
+            let name = if k.from.name.is_empty() { "Someone" } else { k.from.name.as_str() };
+            tell(row().key(format!("room-knock-{}", k.ask)).w_full().items_center().gap(6.0).pl(10.0).pr(5.0).py(5.0).radius(12.0).fill(white(0.08))
+                .child(label(format!("{name} wants to join"), small_text(), 600.0, Color::WHITE).truncate().grow(1.0).shrink())
+                .child(round(&format!("room-deny-{}", k.ask), &format!("Don’t let {name} in"), &icons::CLOSE, false, move |s, tx| rooms::answer_knock(s, &no, false, tx)))
+                .child(small_button(&format!("room-allow-{}", k.ask), "Let in", &icons::CHECK, true, move |s, tx| rooms::answer_knock(s, &yes, true, tx))));
+        }
+        if any { out = out.child(told); }
+        out.child(chat(s, u, copied, pad)).child(say(s, pad))
+    })
 }
 
 fn copy_code(s: &mut State, tx: &mut Tx, invite: bool) {
-    let code = rooms::snapshot(s).code;
-    let text = if invite { rooms::invite_text(&code) } else { code };
-    tx.copy(text);
-    // The word Copied stays two seconds; rooms::poll clears it as the page's clock moves.
+    let code = rooms::with_snapshot(|snap| snap.code.clone());
+    tx.copy(if invite { rooms::invite_text(&code) } else { code });
+    // It says so for two seconds; rooms::poll clears it as the page's clock moves.
     rooms::mark_copied(s);
 }
 
@@ -202,229 +254,145 @@ fn has_none(snap: &Snapshot) -> bool {
     snap.view.as_ref().and_then(|v| v.members.iter().find(|m| m.id == snap.you)).is_some_and(|m| m.has.as_str() == "none")
 }
 
-fn own_has_none() -> bool { rooms::with_room(|u| has_none(&u.snapshot)) }
-
-fn in_room_body(s: &State, u: &rooms::Ui, copied: bool, tv: bool) -> Vec<El> {
-    let snap = &u.snapshot;
-    let Some(v) = &snap.view else {
-        return vec![label("No room is open.", if tv { tv_metrics::BODY } else { 14.0 }, 500.0, Color::WHITE).key("room-state")];
-    };
-    let host = snap.role == "host";
-    let mut out = Vec::new();
-    out.push(code_row(snap, copied, tv));
-    // Who paused and what the room is doing.
-    let title = if v.title.is_empty() { "Nothing playing yet" } else { v.title.as_str() };
-    let playback_words = if let Some(m) = &v.playback.media {
-        let live = m.kind == "live";
-        let state = if live { "Live" } else if v.playback.playing { "Playing" } else { "Paused" };
-        format!("{state} · {} · {title}", rooms::clock_text(v.playback.at_ms))
-    } else { title.to_string() };
-    out.push(col().w_full().gap(3.0)
-        .child(label(playback_words, if tv { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).wrap().key("room-playback"))
-        .child(label(rooms::actor_line(v), if tv { tv_metrics::CAPTION } else { 12.5 }, 500.0, white(0.72)).wrap().key("room-actor")));
-    if !rooms::may_control(snap) || v.host_only && !host {
-        out.push(row().key("room-locked").w_full().items_center().gap(7.0)
-            .child(icon(&icons::LOCK, 15.0).color(c(0xF5C518)))
-            .child(label(format!("Only {} can control", rooms::host_name(v)), if tv { tv_metrics::BODY } else { 13.0 }, 500.0, c(0xF5C518)).truncate().shrink()));
-    }
-    // This device's copy against the room's: own, another version nudged in time, missing, or the host's stream.
-    match rooms::situation_in(u, s) {
-        Own::OtherVersion(words) => out.push(notice_row("room-version", &words, c(0xF5C518), tv)),
-        // Only a room that says this device has no copy may call it missing; another open title is not a missing source.
-        Own::Missing if has_none(snap) => out.push(notice_row("room-version", "Not in your sources. Stay in the room?", c(0xF5C518), tv)),
-        Own::HostStream => out.push(notice_row("room-version", "Watching the host's stream.", white(0.82), tv)),
-        _ => {}
-    }
-    out.push(members_section(v, snap, tv));
-    if host && !snap.knocks.is_empty() {
-        out.push(label(format!("Wants to join ({})", snap.knocks.len()), if tv { tv_metrics::CONTROL_LABEL } else { 13.0 }, 600.0, Color::WHITE).key("room-knocks"));
-        for k in &snap.knocks {
-            let ask = k.ask.clone();
-            let ask_no = k.ask.clone();
-            out.push(row().key(format!("room-knock-{}", k.ask)).w_full().items_center().gap(8.0).flex_wrap()
-                .child(col().grow(1.0).shrink().min_w(0.0).child(label(if k.from.name.is_empty() { "Someone".into() } else { k.from.name.clone() },
-                    if tv { tv_metrics::BODY } else { 13.5 }, 600.0, Color::WHITE).truncate())
-                    .child(label(if k.device.is_empty() { "wants to join".into() } else { format!("{} · wants to join", k.device) },
-                        if tv { tv_metrics::CAPTION } else { 11.5 }, 400.0, white(0.6)).truncate()))
-                .child(pill_with(format!("room-allow-{}", k.ask), "Let in", &icons::CHECK, true, move |s, tx| rooms::answer_knock(s, &ask, true, tx)))
-                .child(pill_with(format!("room-deny-{}", k.ask), "No", &icons::CLOSE, false, move |s, tx| rooms::answer_knock(s, &ask_no, false, tx))));
-        }
-    }
-    if let Some(m) = &v.playback.media {
-        if m.kind == "live" {
-            out.push(col().w_full().key("room-live").gap(2.0)
-                .child(label("Shared live", if tv { tv_metrics::CAPTION } else { 11.5 }, 600.0, white(0.6)))
-                .child(label(m.title.clone(), if tv { tv_metrics::BODY } else { 14.0 }, 600.0, Color::WHITE).wrap()));
-        }
-    }
-    if host {
-        let live_now = s.play.as_ref().is_some_and(|p| p.is_live());
-        if live_now {
-            out.push(pill("room-live-share", "Send this live to the room", &icons::LIVE, false, |s, tx| rooms::share_live(s, tx)));
-        }
-        out.push(el().w_full().h(1.0).fill(white(0.10)));
-        out.push(host_section(s, snap, v, tv));
-    } else if v.sharing.on {
-        let has_own = matches!(rooms::situation_in(u, s), rooms::Own::Own | rooms::Own::OtherVersion(_));
-        if rooms::host_stream_playable() && has_own && snap.media.as_ref().is_some_and(|m| !m.url.is_empty()) {
-            out.push(pill("room-watch-host", "Watch the host's stream", &icons::LIVE, false, |s, _| rooms::watch_host_stream(s)));
-        }
-        if let Some(share) = &snap.share {
-            if !share.words.is_empty() {
-                out.push(label(share.words.clone(), if tv { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.62)).wrap().key("room-sharing"));
-            }
-        }
-    }
-    out.extend(chat_section(s, snap, tv));
-    let reaction = u.reaction.as_ref().filter(|_| u.reaction_at.is_some_and(|at| s.clock - at < 4.0));
-    out.extend(reactions_section(reaction, tv));
-    out.push(pill("room-leave", if host { "End room" } else { "Leave room" }, &icons::CLOSE, false, |s, tx| rooms::leave_room(s, tx)));
-    out
+fn notice_row(words: &str, ink: Color) -> El {
+    row().key("room-version").w_full().gap(6.0).child(icon(&icons::INFO, 13.0).color(ink))
+        .child(label(words.to_string(), faint_text(), 500.0, ink).wrap().grow(1.0).shrink())
 }
 
-fn notice_row(key: &str, words: &str, ink: Color, tv: bool) -> El {
-    row().key(key.to_string()).w_full().items_center().gap(7.0).px(10.0).py(7.0).radius(10.0).fill(white(0.07))
-        .child(icon(&icons::INFO, if tv { 14.0 } else { 15.0 }).color(ink))
-        .child(label(words, if tv { tv_metrics::BODY } else { 13.0 }, 500.0, ink).wrap().grow(1.0).shrink())
+/// Each of them keeps one colour, in the row at the top and over what they say.
+fn colour_of(name: &str) -> Color {
+    const HUES: [u32; 8] = [0x7CB7FF, 0xFF9E80, 0x8FD694, 0xD7A6FF, 0xFFD166, 0x6FD6D0, 0xFF8FB1, 0xB8C0FF];
+    c(HUES[name.bytes().fold(7usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize)) % HUES.len()])
 }
 
-fn members_section(v: &View, snap: &Snapshot, tv: bool) -> El {
-    let mut list = col().w_full().key("room-members").gap(if tv { 4.0 } else { 5.0 });
-    list = list.child(label(format!("In the room ({}/8)", v.members.len()), if tv { tv_metrics::CONTROL_LABEL } else { 13.0 }, 600.0, Color::WHITE));
+fn people(v: &View, snap: &Snapshot, pad: f32) -> El {
+    let mut list = row().key("room-members").w_full().px(pad).gap(5.0).flex_wrap();
     for m in &v.members {
-        let mut row0 = row().key(format!("room-member-{}", m.id)).w_full().items_center().gap(8.0)
-            .child(label(m.name.clone(), if tv { tv_metrics::BODY } else { 13.0 }, if m.host { 700.0 } else { 500.0 }, Color::WHITE).truncate().shrink());
-        if m.host { row0 = row0.child(label("Host", if tv { tv_metrics::CAPTION } else { 11.0 }, 700.0, c(F5_CARD_GOLD))); }
-        if m.id == snap.you { row0 = row0.child(label("You", if tv { tv_metrics::CAPTION } else { 11.0 }, 600.0, white(0.62))); }
-        if !m.here { row0 = row0.child(label("Reconnecting", if tv { tv_metrics::CAPTION } else { 11.0 }, 500.0, c(0xF5C518))); }
-        row0 = row0.child(el().grow(1.0)).child(label(rooms::has_word(&m.has), if tv { tv_metrics::CAPTION } else { 11.5 }, 400.0, white(0.64)).truncate());
-        list = list.child(row0);
+        let mut words = if m.id == snap.you { format!("{} (you)", m.name) } else { m.name.clone() };
+        let about = if !m.here { "Reconnecting" } else if m.has == "none" { rooms::has_word(&m.has) } else { "" };
+        if !about.is_empty() { words = format!("{words} · {about}"); }
+        let first: String = m.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+        let face = el().size(18.0, 18.0).radius(9.0).center().fill(colour_of(&m.name)).child(label(first, 10.0, 800.0, Color::BLACK));
+        list = list.child(row().key(format!("room-member-{}", m.id)).h(26.0).pl(4.0).pr(10.0).gap(6.0).radius(13.0).items_center().shrink()
+            .fill(white(0.07)).opacity(if m.here { 1.0 } else { 0.55 }).help(if m.host { format!("{}, the host", m.name) } else { m.name.clone() })
+            .child(face).child(label(words, faint_text(), 500.0, white(0.88)).truncate().shrink())
+            .children(m.host.then(|| label("Host", faint_text() - 1.5, 700.0, c(GOLD)))));
     }
     list
 }
 
-fn host_section(s: &State, snap: &Snapshot, v: &View, tv: bool) -> El {
-    let mut col0 = col().w_full().key("room-host").gap(8.0);
-    let host_only = v.host_only;
-    col0 = col0.child(setting_row("room-host-only", "Only I can control playback", if host_only { "On" } else { "Off" }, host_only,
-        move |s| rooms::set_host_only(s, !host_only)));
-    let sharing = v.sharing.on;
-    col0 = col0.child(setting_row("room-share", "Send my stream", if sharing { "On" } else { "Off" }, sharing,
-        move |s| rooms::set_sharing(s, !sharing)));
-    if let Some(share) = &snap.share {
-        if sharing || share.on {
-            let mut words = share.words.clone();
-            if share.watching > 0 {
-                words = format!("Sending to {} guest{} · {words}", share.watching, if share.watching == 1 { "" } else { "s" });
-            }
-            if !words.is_empty() {
-                col0 = col0.child(label(words, if tv { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.68)).wrap().key("room-share-words"));
-            }
+/// The code, the host's switches, and the way out.
+fn settings(s: &State, u: &rooms::Ui, v: &View, copied: bool, pad: f32) -> El {
+    let snap = &u.snapshot;
+    let host = snap.role == "host";
+    let mut card = col().key("room-host").w_full().py(4.0).radius(14.0).fill(white(0.06));
+    card = card.child(line("room-copy", "Room code", |s, tx| copy_code(s, tx, false))
+        .child(label(snap.code.clone(), small_text(), 700.0, Color::WHITE).key("room-code")).child(icon(copy_glyph(copied), 14.0).color(white(0.6))));
+    if host {
+        let (only, sharing) = (v.host_only, v.sharing.on);
+        card = card.child(line("room-host-only", "Only I can control playback", move |s, _| rooms::set_host_only(s, !only)).child(switch(only)))
+            .child(line("room-share", "Send my stream", move |s, _| rooms::set_sharing(s, !sharing)).child(switch(sharing)));
+        if let Some(share) = snap.share.as_ref().filter(|x| (sharing || x.on) && (x.watching > 0 || !x.words.is_empty())) {
+            let words = if share.watching > 0 { format!("Sending to {} guest{} · {}", share.watching, if share.watching == 1 { "" } else { "s" }, share.words) } else { share.words.clone() };
+            card = card.child(label(words, faint_text(), 400.0, white(0.6)).wrap().px(12.0).pb(6.0).key("room-share-words"));
         }
-    }
-    col0
-}
-
-fn unavailable_row(key: &str, name: &str, value: &str, tv: bool) -> El {
-    row().key(key.to_string()).w_full().h(if tv { tv_metrics::CTX_ROW_H } else { 44.0 }).px(12.0).gap(8.0)
-        .radius(if tv { 8.0 } else { 10.0 }).items_center().fill(white(0.04))
-        .help(format!("{name}: {value}"))
-        .child(label(name, if tv { tv_metrics::BODY } else { 13.5 }, 500.0, white(0.5)).truncate().grow(1.0).shrink())
-        .child(label(value, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, white(0.45)).shrink())
-}
-
-fn setting_row(key: &str, name: &str, value: &str, on: bool, press: impl Fn(&mut State) + 'static) -> El {
-    let tv = on_tv();
-    row().key(key.to_string()).w_full().h(if tv { tv_metrics::CTX_ROW_H } else { 44.0 }).px(if tv { 12.0 } else { 12.0 }).gap(8.0)
-        .radius(if tv { 8.0 } else { 10.0 }).items_center().cursor(Cursor::Pointer).fill(white(0.07)).hover_fill(white(0.14))
-        .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.16)).help(format!("{name}: {value}"))
-        .on_press(move |s: &mut State| press(s))
-        .child(label(name, if tv { tv_metrics::BODY } else { 13.5 }, 500.0, Color::WHITE).truncate().grow(1.0).shrink())
-        .child(label(value, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, if on { c(F5_CARD_GOLD) } else { white(0.64) }).shrink())
-}
-
-const F5_CARD_GOLD: u32 = 0xF5C518;
-
-fn chat_section(s: &State, snap: &Snapshot, tv: bool) -> Vec<El> {
-    let mut out = Vec::new();
-    out.push(el().w_full().h(1.0).fill(white(0.10)));
-    out.push(row().w_full().items_center().gap(8.0)
-        .child(label("Chat", if tv { tv_metrics::CONTROL_LABEL } else { 13.0 }, 600.0, Color::WHITE).grow(1.0))
-        .child(label("Kept only while the room is open", if tv { tv_metrics::CAPTION } else { 11.0 }, 400.0, white(0.5)).truncate().shrink()));
-    let lines: Vec<El> = snap.chat.iter().rev().take(40).rev().enumerate().map(|(i, l)| {
-        let name = if l.name.is_empty() { "Someone" } else { l.name.as_str() };
-        label(format!("{name}: {}", l.text), if tv { tv_metrics::CAPTION } else { 12.5 }, 400.0, white(0.84))
-            .wrap().w_full().key(format!("room-chat-{i}"))
-    }).collect();
-    if lines.is_empty() && snap.chat.is_empty() {
-        out.push(label("No messages yet.", if tv { tv_metrics::CAPTION } else { 12.0 }, 400.0, white(0.5)).key("room-chat-empty"));
-    } else {
-        out.push(col().key("room-chat-list").w_full().max_h(if tv { 150.0 } else { 180.0 }).gap(3.0).scroll(ScrollSpec::default()).children(lines));
-    }
-    if tv {
-        let mut quick = row().w_full().gap(6.0).items_center().flex_wrap();
-        for (i, words) in rooms::QUICK_LINES.iter().enumerate() {
-            let text = words.to_string();
-            quick = quick.child(pill_with(format!("room-quick-{i}"), words, &icons::LIVE, false, move |s, _| rooms::send_chat(s, &text)));
+        if s.play.as_ref().is_some_and(|p| p.is_live()) { card = card.child(line("room-live-share", "Send this live to the room", |s, tx| rooms::share_live(s, tx)).child(icon(&icons::LIVE, 15.0).color(white(0.6)))); }
+    } else if v.sharing.on {
+        let has_own = matches!(rooms::situation_in(u, s), Own::Own | Own::OtherVersion(_));
+        if rooms::host_stream_playable() && has_own && snap.media.as_ref().is_some_and(|m| !m.url.is_empty()) {
+            card = card.child(line("room-watch-host", "Watch the host's stream", |s, _| rooms::watch_host_stream(s)).child(icon(&icons::LIVE, 15.0).color(white(0.6))));
         }
-        out.push(quick);
-    } else {
-        let field = text_input(&s.approve_code_edit, TextStyle::new(13.5, 400.0)).key("room-chat-input")
-            .label("Message the room").placeholder("Message the room", c(0x8A8886)).color(Color::WHITE)
-            .single_line().max_len(500).grow(1.0).shrink().min_w(0.0)
-            .on_edit(|s: &mut State| &mut s.approve_code_edit).on_submit(|s: &mut State, _tx| rooms::send_chat_field(s));
-        out.push(row().w_full().gap(8.0).items_center()
-            .child(glass_live_art(row().h(if phone_layout() { TOUCH } else { 42.0 }).px(12.0).radius(12.0).items_center().grow(1.0).shrink().min_w(0.0), 24.0)
-                .child(field))
-            .child(pill("room-chat-send", "Send", SEND_GLYPH, true, |s, _| rooms::send_chat_field(s))));
+        if let Some(share) = snap.share.as_ref().filter(|x| !x.words.is_empty()) { card = card.child(label(share.words.clone(), faint_text(), 400.0, white(0.6)).wrap().px(12.0).pb(6.0).key("room-sharing")); }
     }
-    out
+    let words = if host { "End room for everyone" } else { "Leave room" };
+    card = card.child(row().key("room-leave").w_full().h(row_h()).px(12.0).items_center().radius(10.0).cursor(Cursor::Pointer).hover_fill(white(0.08))
+        .focusable(true).press_on_return().tv().tv_inner_ring().label(words).on_press(|s: &mut State, tx: &mut Tx| rooms::leave_room(s, tx))
+        .child(label(words, small_text(), 600.0, c(0xFF8A80)).truncate()));
+    el().w_full().px(pad).child(card)
 }
 
-fn reactions_section(reaction: Option<&crate::rooms::Reaction>, tv: bool) -> Vec<El> {
-    let mut out = Vec::new();
-    if let Some(r) = reaction {
-        let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
-        out.push(row().w_full().items_center().gap(7.0).px(10.0).py(6.0).radius(10.0).fill(white(0.07))
-            .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::BODY } else { 13.0 }, 600.0, Color::WHITE).key("room-reaction").truncate()));
-    }
-    out.push(label("Reactions", if tv { tv_metrics::CONTROL_LABEL } else { 13.0 }, 600.0, Color::WHITE));
-    let mut row0 = row().w_full().gap(if tv { 6.0 } else { 7.0 }).items_center().flex_wrap();
-    for what in rooms::REACTIONS {
-        let label_w = rooms::react_words(what);
-        let w = what.to_string();
-        row0 = row0.child(el().key(format!("room-react-{what}")).h(if tv { 38.0 } else { 38.0 }).px(if tv { 10.0 } else { 11.0 }).radius(19.0)
-            .center().fill(white(0.08)).hover_fill(white(0.18)).border(1.0, white(0.14)).cursor(Cursor::Pointer)
-            .focusable(true).press_on_return().tv().focus_fill(white(0.20)).label(label_w).help(label_w)
-            .on_press(move |s: &mut State| rooms::react(s, &w))
-            .child(label(label_w, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE)));
-    }
-    out.push(row0);
-    out
+fn row_h() -> f32 { if on_tv() { tv_metrics::CTX_ROW_H } else if phone_layout() { TOUCH } else { 36.0 } }
+
+fn line(key: &str, name: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    row().key(key.to_string()).w_full().h(row_h()).px(12.0).gap(8.0).radius(10.0).items_center().cursor(Cursor::Pointer).hover_fill(white(0.08))
+        .focusable(true).press_on_return().tv().tv_inner_ring().focus_fill(white(0.12)).label(name.to_string()).on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
+        .child(label(name.to_string(), small_text(), 500.0, white(0.9)).truncate().grow(1.0).shrink())
 }
 
-fn pill(key: &str, words: &str, glyph: &'static rune::Icon, primary: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let tv = on_tv();
-    let h = if tv { tv_metrics::TITLE_PILL_H } else { 42.0 };
-    let mut base = row().key(key.to_string()).h(h).px(if tv { 14.0 } else { 15.0 }).gap(if tv { 7.0 } else { 7.0 }).radius(h / 2.0)
-        .items_center().cursor(Cursor::Pointer).focusable(true).press_on_return().tv().tv_inner_ring()
-        .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-        .help(words.to_owned());
-    base = if primary {
-        base.fill(Color::WHITE).hover_fill(white(0.88)).focus_fill(black(0.12))
-            .child(icon(glyph, if tv { 15.0 } else { 17.0 }).color(Color::BLACK))
-            .child(label(words, if tv { tv_metrics::BODY } else { 13.5 }, 700.0, Color::BLACK).truncate())
-    } else {
-        let b = if tv { base.fill(white(0.10)).border(1.0, white(0.18)) } else { glass_live_art(base, 24.0) };
-        b.hover_fill(white(0.16)).focus_fill(white(0.18))
-            .child(icon(glyph, if tv { 15.0 } else { 17.0 }).color(Color::WHITE))
-            .child(label(words, if tv { tv_metrics::BODY } else { 13.5 }, 600.0, Color::WHITE).truncate())
+fn switch(on: bool) -> El {
+    row().size(30.0, 18.0).radius(9.0).px(2.0).items_center().fill(if on { c(GOLD) } else { white(0.2) }).label(if on { "On" } else { "Off" })
+        .children(on.then(|| el().grow(1.0))).child(el().size(14.0, 14.0).radius(7.0).fill(if on { Color::BLACK } else { Color::WHITE }))
+}
+
+/// Everything said, and between it who reacted, paused and jumped. It has all the room that is left, newest at the foot.
+fn chat(s: &State, u: &rooms::Ui, copied: bool, pad: f32) -> El {
+    let snap = &u.snapshot;
+    let _ = s;
+    let alone = snap.view.as_ref().is_some_and(|v| v.members.len() < 2);
+    if snap.chat.is_empty() && alone {
+        // Nobody to talk to yet: what brings them.
+        return col().key("room-alone").w_full().grow(1.0).min_h(0.0).shrink().center().gap(4.0).px(pad)
+            .child(label("Invite with this code", faint_text(), 500.0, white(0.55)))
+            .child(label(snap.code.clone(), if on_tv() { 24.0 } else { 30.0 }, 800.0, Color::WHITE))
+            .child(el().h(6.0)).child(small_button("room-invite", if copied { "Copied" } else { "Copy an invite" }, copy_glyph(copied), false, |s, tx| copy_code(s, tx, true)));
+    }
+    let mut list = col().key("room-chat-list").w_full().grow(1.0).min_h(0.0).shrink().px(pad).scroll(ScrollSpec::stick_bottom()).scroll_edge_fade(14.0)
+        .child(el().grow(1.0));
+    let lines = &snap.chat[snap.chat.len().saturating_sub(100)..];
+    let mut feed = u.feed.iter().peekable();
+    let mut last = "";
+    let event = |list: El, e: &rooms::Event, n: usize| -> El {
+        if e.reaction {
+            list.child(row().key(format!("room-event-{n}")).w_full().pt(8.0).gap(7.0).items_center()
+                .child(label(e.name.clone(), faint_text(), 600.0, colour_of(&e.name)).truncate().shrink()).child(label(e.what.clone(), if on_tv() { 18.0 } else { 22.0 }, 400.0, Color::WHITE)))
+        } else {
+            list.child(label(format!("{} {}", e.name, e.what), faint_text(), 400.0, white(0.42)).truncate().w_full().pt(8.0).key(format!("room-event-{n}")))
+        }
     };
-    base
+    let mut n = 0;
+    let first = lines.first().map_or(i64::MIN, |l| l.at);
+    while let Some(e) = feed.next_if(|e| e.after < first) { list = event(list, e, n); n += 1; }
+    for (i, l) in lines.iter().enumerate() {
+        let name = if l.name.is_empty() { "Someone" } else { l.name.as_str() };
+        if last != name { list = list.child(label(name.to_string(), faint_text(), 600.0, colour_of(name)).truncate().w_full().pt(9.0)); }
+        last = name;
+        list = list.child(label(l.text.clone(), if on_tv() { tv_metrics::BODY } else { 14.0 }, 400.0, white(0.94)).wrap().w_full().pt(2.0).key(format!("room-chat-{i}")));
+        while let Some(e) = feed.next_if(|e| e.after <= l.at) { list = event(list, e, n); n += 1; last = ""; }
+    }
+    for e in feed { list = event(list, e, n); n += 1; }
+    if lines.is_empty() && n == 0 { list = list.child(label("Say hello. Messages go when the room ends.", faint_text(), 400.0, white(0.42)).wrap().w_full().key("room-chat-empty")); }
+    list
 }
 
-fn pill_with(key: String, words: &str, glyph: &'static rune::Icon, primary: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    pill(&key, words, glyph, primary, press)
+/// The reactions, and the box to write in. A TV has a few ready words: its people write on a phone in the room.
+fn say(s: &State, pad: f32) -> El {
+    let tv = on_tv();
+    let size = if tv { 32.0 } else if phone_layout() { 40.0 } else { 36.0 };
+    let mut faces = row().key("room-reactions").w_full().justify_between();
+    for what in rooms::REACTIONS {
+        let words = rooms::react_words(what);
+        faces = faces.child(el().key(format!("room-react-{what}")).size(size, size).radius(size / 2.0).center().hover_fill(white(0.14)).cursor(Cursor::Pointer)
+            .focusable(true).press_on_return().tv().focus_fill(white(0.20)).label(words).help(words)
+            .on_press(move |s: &mut State| rooms::react(s, what)).child(label(rooms::react_emoji(what), size * 0.58, 400.0, Color::WHITE)));
+    }
+    let out = col().w_full().px(pad).gap(6.0).child(faces);
+    if tv {
+        let mut quick = row().w_full().gap(5.0).flex_wrap();
+        for (i, words) in rooms::QUICK_LINES.iter().enumerate() {
+            quick = quick.child(el().key(format!("room-quick-{i}")).h(28.0).px(9.0).radius(14.0).center().fill(white(0.10)).cursor(Cursor::Pointer).focusable(true).press_on_return().tv()
+                .focus_fill(white(0.20)).label(*words).on_press(move |s: &mut State| rooms::send_chat(s, words)).child(label(*words, 11.5, 500.0, Color::WHITE)));
+        }
+        return out.child(quick);
+    }
+    let h = if phone_layout() { TOUCH } else { 40.0 };
+    let ready = !s.room_chat_edit.text.trim().is_empty();
+    let field = text_input(&s.room_chat_edit, TextStyle::new(14.0, 400.0)).key("room-chat-input")
+        .label("Message the room").placeholder("Message", white(0.4)).color(Color::WHITE).single_line().max_len(500).grow(1.0).shrink().min_w(0.0)
+        .on_edit(|s: &mut State| &mut s.room_chat_edit).on_submit(|s: &mut State, _tx| rooms::send_chat_field(s));
+    out.child(row().w_full().h(h).pl(14.0).pr(4.0).gap(6.0).radius(h / 2.0).items_center().fill(white(0.09)).child(field)
+        .child(el().key("room-chat-send").size(h - 8.0, h - 8.0).radius(h / 2.0 - 4.0).center().fill(white(if ready { 1.0 } else { 0.10 })).cursor(Cursor::Pointer)
+            .focusable(true).press_on_return().label("Send").help("Send").on_press(|s: &mut State, _: &mut Tx| rooms::send_chat_field(s))
+            .child(icon(SEND_GLYPH, 16.0).color(if ready { Color::BLACK } else { white(0.5) }))))
 }
 
 #[cfg(test)]
@@ -433,166 +401,40 @@ thread_local! {
     static ROOM_LAYERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many times the player's Watch together button was built since the last call.
+/// How many times the player's room button was built since the last call.
 #[cfg(test)]
 pub(crate) fn take_room_buttons() -> usize { ROOM_BUTTONS.with(|c| c.replace(0)) }
 
-/// How many times the player's room layer was built since the last call.
+/// How many times the player's sidebar or bubble was built since the last call.
 #[cfg(test)]
 pub(crate) fn take_room_layers() -> usize { ROOM_LAYERS.with(|c| c.replace(0)) }
 
-/// Notes that the player's Watch together button was built, for the hidden-controls test.
+/// Notes that the player's room button was built, for the hidden-controls test.
 pub(crate) fn note_room_button() {
     #[cfg(test)]
     ROOM_BUTTONS.with(|c| c.set(c.get() + 1));
 }
 
-/// The room's overlays on the player: the chat and reactions beside (TV, computer) or over (phone) the picture, and
-/// the pause/seek toast and version nudge. None when none of those is there to draw; the room button itself lives
-/// among the player's own controls.
-pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: bool, live: bool) -> Option<El> {
-    let phone = phone_layout() && !on_tv();
-    let tv = on_tv();
-    let layer_open = rooms::is_open(s);
+/// With the sidebar away: the one bubble over the picture, for as long as what it says is news. Pressed, the sidebar is back.
+pub(crate) fn bubble(s: &State, safe: [f32; 4]) -> Option<El> {
+    if rooms::beside(s) { return None; }
     let out = rooms::with_chrome(s, |chrome| {
-        let in_room = chrome.in_room;
-        // No empty full-size layer over the picture: something must actually go in it.
-        if chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
-        let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
-        let top = (safe[0] + 12.0).max(16.0);
-        let right = (safe[1] + 14.0).max(16.0);
-        if let Some(text) = chrome.toast {
-            root = root.child(row().key("room-toast").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 48.0), None, None)
-                .h(if tv { 34.0 } else { 32.0 }).px(12.0).gap(6.0).radius(10.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
-                .child(icon(&icons::PAUSE, 14.0).color(Color::WHITE))
-                .child(label(text, if tv { tv_metrics::BODY } else { 12.5 }, 600.0, Color::WHITE).truncate()));
-        }
-        if in_room && !layer_open {
-            match chrome.situation {
-                Own::OtherVersion(words) => {
-                    let nudge = words;
-                    root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                        .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
-                        .child(label(nudge, if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
-                }
-                Own::Missing if own_has_none() => {
-                    root = root.child(row().key("room-nudge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                        .max_w((w * 0.5).clamp(220.0, 420.0)).px(11.0).py(6.0).radius(10.0).fill(black(0.62)).border(1.0, white(0.16))
-                        .child(label("Not in your sources. Stay in the room?", if tv { tv_metrics::CAPTION } else { 12.0 }, 500.0, c(0xF5C518)).wrap()));
-                }
-                _ => {}
-            }
-            if let Some(title) = chrome.live_title {
-                root = root.child(row().key("room-live-badge").pin(Some((safe[3] + 16.0).max(16.0)), Some(top + 90.0), None, None)
-                    .px(11.0).py(6.0).radius(10.0).gap(6.0).items_center().fill(black(0.62)).border(1.0, white(0.16))
-                    .child(icon(&icons::LIVE, 14.0).color(Color::WHITE))
-                    .child(label(format!("Shared live · {title}"), if tv { tv_metrics::CAPTION } else { 12.0 }, 600.0, Color::WHITE).truncate()));
-            }
-            if tv || !phone {
-                // At the side on a TV and a computer: a narrow column that keeps the picture whole.
-                let side_w = if tv { (w * 0.29).clamp(240.0, 300.0) } else { 288.0 };
-                let side = rooms::with_snapshot(|snap| side_chat(snap, side_w, h, tv));
-                root = root.child(side.pin(None, Some(top + 52.0), Some(right), Some(90.0)));
-            } else {
-                // Over the lower edge of a phone's picture, with a drag handle; the sheet opens for more.
-                let over = rooms::with_snapshot(|snap| bottom_chat(snap, w, h, safe));
-                root = root.child(over.pin(Some(12.0), None, Some(12.0), Some((safe[2] + 86.0).max(86.0))));
-            }
-            if let Some(r) = chrome.reaction {
-                let name = if r.name.is_empty() { "Someone" } else { r.name.as_str() };
-                // On a phone it pins to the left edge near the top; beside a TV or computer picture it pins to the right
-                // edge only, so its width is its own label and not a bar across the picture.
-                let bubble = row().key("room-reaction-bubble").pin(
-                    if phone { Some((safe[3] + 16.0).max(16.0)) } else { None },
-                    if phone { Some(top + 46.0) } else { None },
-                    if phone { None } else { Some(right + 8.0) },
-                    if phone { None } else { Some((h * 0.5).max(90.0)) })
-                    .px(10.0).py(6.0).radius(12.0).fill(black(0.62)).border(1.0, white(0.16))
-                    .child(label(format!("{name}: {}", rooms::react_words(&r.what)), if tv { tv_metrics::CAPTION } else { 12.5 }, 600.0, Color::WHITE));
-                root = root.child(bubble);
-            }
-        }
-        let _ = (playing, live);
-        Some(root)
+        let line = if let Some(l) = chrome.said {
+            (l.name.as_str(), l.text.as_str(), false)
+        } else if let Some(r) = chrome.reaction {
+            (r.name.as_str(), rooms::react_emoji(&r.what), true)
+        } else if let Some(t) = chrome.toast { ("", t, false) } else { return None };
+        let (name, words, big) = line;
+        let phone = phone_layout();
+        let bubble = player_panel(row().key("room-bubble")).max_w(340.0).h(if big { 44.0 } else { 38.0 }).px(15.0).gap(8.0).radius(22.0).items_center().cursor(Cursor::Pointer)
+            .label(format!("{name} {words}")).on_press(|s: &mut State, tx: &mut Tx| open_room(s, tx, "player-room"))
+            .children((!name.is_empty()).then(|| label(name.to_string(), small_text(), 600.0, colour_of(name)).truncate().shrink()))
+            .child(label(words.to_string(), if big { 22.0 } else { small_text() }, 500.0, Color::WHITE).truncate().shrink());
+        Some(bubble.pin(None, None, Some(safe[1] + if phone { 16.0 } else { 28.0 }), Some(safe[2] + if phone { 104.0 } else { 136.0 })))
     });
     #[cfg(test)]
     if out.is_some() { ROOM_LAYERS.with(|c| c.set(c.get() + 1)); }
     out
-}
-
-fn side_chat(snap: &Snapshot, width: f32, h: f32, tv: bool) -> El {
-    let mut c0 = col().key("room-side").w(width).max_h((h * 0.62).max(150.0)).gap(7.0).px(10.0).py(9.0).radius(14.0)
-        .fill(black(0.55)).border(1.0, white(0.14));
-    if let Some(v) = &snap.view {
-        let n = v.members.iter().filter(|m| m.here).count();
-        c0 = c0.child(row().w_full().items_center().gap(6.0)
-            .child(icon(&icons::DEVICES, 14.0).color(Color::WHITE))
-            .child(label(format!("{n} here · {}", v.code), if tv { tv_metrics::CAPTION } else { 12.0 }, 600.0, Color::WHITE).truncate().grow(1.0).shrink()));
-        c0 = c0.child(label(rooms::actor_line(v), if tv { tv_metrics::CAPTION } else { 11.5 }, 400.0, white(0.66)).truncate().key("room-side-actor"));
-    }
-    // Reactions the remote picks from.
-    let mut reactions = row().w_full().gap(5.0).items_center().flex_wrap();
-    for what in rooms::REACTIONS {
-        let w = what.to_string();
-        let words = rooms::react_words(what);
-        reactions = reactions.child(el().key(format!("room-react-{what}")).h(if tv { 34.0 } else { 30.0 }).px(9.0).radius(16.0)
-            .center().fill(white(0.10)).hover_fill(white(0.18)).border(1.0, white(0.14)).cursor(Cursor::Pointer)
-            .focusable(true).press_on_return().tv().focus_fill(white(0.22)).label(words).help(words)
-            .on_press(move |s: &mut State| rooms::react(s, &w))
-            .child(label(words, if tv { 12.0 } else { 11.5 }, 600.0, Color::WHITE)));
-    }
-    c0 = c0.child(reactions);
-    let recent: Vec<_> = snap.chat.iter().rev().take(6).collect();
-    if !recent.is_empty() {
-        let mut bubbles = col().w_full().gap(4.0).key("room-side-chat");
-        for (i, l) in recent.into_iter().rev().enumerate() {
-            let name = if l.name.is_empty() { "Someone" } else { l.name.as_str() };
-            bubbles = bubbles.child(label(format!("{name}: {}", l.text), if tv { tv_metrics::CAPTION } else { 11.5 }, 400.0, white(0.86))
-                .wrap().w_full().key(format!("room-side-chat-{i}")));
-        }
-        c0 = c0.child(bubbles);
-    }
-    if tv {
-        let mut quick = row().w_full().gap(5.0).items_center().flex_wrap();
-        for (i, words) in rooms::QUICK_LINES.iter().enumerate() {
-            let text = words.to_string();
-            quick = quick.child(el().key(format!("room-quick-{i}")).h(34.0).px(9.0).radius(17.0).center().fill(white(0.08))
-                .hover_fill(white(0.16)).border(1.0, white(0.12)).cursor(Cursor::Pointer).focusable(true).press_on_return().tv()
-                .focus_fill(white(0.20)).label(*words).help(*words).on_press(move |s: &mut State| rooms::send_chat(s, &text))
-                .child(label(*words, 12.0, 500.0, Color::WHITE)));
-        }
-        c0 = c0.child(quick);
-        c0 = c0.child(label("Type on a phone in the room", 11.0, 400.0, white(0.48)).truncate());
-    }
-    c0
-}
-
-fn bottom_chat(snap: &Snapshot, w: f32, h: f32, safe: [f32; 4]) -> El {
-    let mut c0 = col().key("room-over").w((w - 24.0).max(200.0)).max_h((h * 0.42).max(110.0)).gap(6.0).px(12.0).py(8.0)
-        .radius(16.0).fill(black(0.58)).border(1.0, white(0.16));
-    c0 = c0.child(row().w_full().center().child(el().w(36.0).h(4.0).radius(2.0).fill(white(0.40))));
-    if let Some(v) = &snap.view {
-        c0 = c0.child(row().w_full().items_center().gap(6.0)
-            .child(icon(&icons::DEVICES, 14.0).color(Color::WHITE))
-            .child(label(rooms::actor_line(v), 12.0, 500.0, white(0.84)).truncate().grow(1.0).shrink().key("room-over-actor")));
-    }
-    let mut reactions = row().w_full().gap(5.0).items_center().flex_wrap();
-    for what in rooms::REACTIONS {
-        let w2 = what.to_string();
-        let words = rooms::react_words(what);
-        reactions = reactions.child(el().key(format!("room-react-{what}")).h(34.0).px(10.0).radius(17.0).center()
-            .fill(white(0.10)).hover_fill(white(0.18)).border(1.0, white(0.14)).cursor(Cursor::Pointer)
-            .focusable(true).press_on_return().tv().focus_fill(white(0.22)).label(words).help(words)
-            .on_press(move |s: &mut State| rooms::react(s, &w2))
-            .child(label(words, 12.0, 600.0, Color::WHITE)));
-    }
-    c0 = c0.child(reactions);
-    if let Some(l) = snap.chat.last() {
-        let name = if l.name.is_empty() { "Someone" } else { l.name.as_str() };
-        c0 = c0.child(label(format!("{name}: {}", l.text), 12.0, 400.0, white(0.86)).truncate().w_full().key("room-over-last"));
-    }
-    let _ = safe;
-    c0
 }
 
 #[cfg(test)]
@@ -635,8 +477,10 @@ mod tests {
     fn harness(s: &State, cx: &mut Cx<State>) -> El {
         let (w, h) = cx.window_size();
         let base = el().key("harness").w_full().h_full().fill(Color::BLACK);
+        // The popover's part stands alone here, as it does inside the devices sheet.
+        if !rooms::in_room(s) { return base.child(popover_part(s)); }
         if let Some(layer) = room_layer(s, w, h) { return base.child(layer); }
-        base.children(player_chrome(s, w, h, [0.0; 4], false, false))
+        base.children(side(s, w, h, [0.0; 4])).children(bubble(s, [0.0; 4]))
     }
 
     fn size() -> (f32, f32) { if on_tv() { (960.0, 540.0) } else if forced_phone() || phone_layout() { (412.0, 900.0) } else { (1440.0, 900.0) } }
@@ -920,7 +764,7 @@ mod tests {
             press_key(&mut rt, "room-quick-0");
             assert_eq!(rooms::sent_log().first().map(|x| x.0.as_str()), Some("/api/room/chat"));
         } else {
-            rt.update(|s, _| s.approve_code_edit = rune::TextEdit::new("Hello all"));
+            rt.update(|s, _| s.room_chat_edit = rune::TextEdit::new("Hello all"));
             settle(&mut rt);
             rooms::clear_sent();
             press_key(&mut rt, "room-chat-send");
@@ -975,7 +819,7 @@ mod tests {
         press_key(&mut rt, "room-join-open");
         settle(&mut rt);
         assert!(rooms::sent_log().is_empty(), "open join form");
-        rt.update(|s, _| s.pair_code_edit = rune::TextEdit::new("ABCD2345"));
+        rt.update(|s, _| s.room_code_edit = rune::TextEdit::new("ABCD2345"));
         settle(&mut rt);
         press_key(&mut rt, "room-join");
         let log = rooms::sent_log();
@@ -1002,7 +846,7 @@ mod tests {
         press_key(&mut rt, "room-code-input");
         assert_eq!(rt.state.tv_field_key, "room-code-input");
         rt.update(|s, _| for ch in "abcd234".chars() { s.tv_keyboard_char(ch); });
-        assert_eq!(rt.state.pair_code_edit.text, "abcd234");
+        assert_eq!(rt.state.room_code_edit.text, "abcd234");
         rooms::clear_sent();
         rt.update(|s, tx| rooms::join_room(s, tx));
         let log = rooms::sent_log();
@@ -1105,7 +949,7 @@ mod tests {
         rt.update(|s, tx| s.accept_open_url("https://zedtv.jask-aran.com/r/AB-CD23?from=share", tx));
         settle(&mut rt);
         assert!(rooms::is_open(&rt.state) && rooms::join_form(&rt.state), "the link opened the join form");
-        assert_eq!(rt.state.pair_code_edit.text, "ABCD23");
+        assert_eq!(rt.state.room_code_edit.text, "ABCD23");
         assert!(has(&rt, "room-panel") && has(&rt, "room-code-input"));
         assert!(rooms::sent_log().is_empty(), "the link alone asks core nothing");
     }
