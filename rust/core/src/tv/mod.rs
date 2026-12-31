@@ -17,6 +17,7 @@ use castv2::{Said, CONNECTION, MEDIA, RECEIVER};
 use door::Door;
 use film::{Choice, Film};
 use serde_json::{json, Value};
+pub use bytes::Reader;
 pub use sound::Maker;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -337,6 +338,12 @@ impl Receivers {
 /// A film on its way to a TV receiver, as the app shows it outside its own window.
 pub struct Feeding<'a> { pub title: &'a str, pub tv: &'a str, pub playing: bool }
 
+type Find = Box<dyn Fn(&str) -> Option<Arc<dyn Reader>> + Send + Sync>;
+static READERS: OnceLock<Find> = OnceLock::new();
+
+/// `find` gives what the app's player still has open of the film with a media key, when it has just handed that over.
+pub fn on_film(find: impl Fn(&str) -> Option<Arc<dyn Reader>> + Send + Sync + 'static) { let _ = READERS.set(Box::new(find)); }
+
 type Tell = Box<dyn Fn(Option<Feeding<'_>>) + Send + Sync>;
 static TOLD: OnceLock<Tell> = OnceLock::new();
 /// The orders of the film that is on a TV receiver now.
@@ -591,7 +598,8 @@ fn open(core: &Core, key: &str, choice: &Choice, from: i64, handoff: Option<u64>
     for wait in [0, 2, 4] {
         std::thread::sleep(Duration::from_secs(wait));
         if active.strong_count() == 0 { return Err("The cast ended.".into()); }
-        let place = if url.starts_with("http") { Place::Web { url: url.clone(), agent: agent.clone() } } else { Place::File(url.clone().into()) };
+        let held = READERS.get().filter(|_| handoff.is_some()).and_then(|find| find(key));
+        let place = if let Some(film) = held { Place::Held(film) } else if url.starts_with("http") { Place::Web { url: url.clone(), agent: agent.clone() } } else { Place::File(url.clone().into()) };
         match Bytes::open(place).and_then(|b| Film::open(b, choice, maker.clone())).and_then(|f| f.warm(from).map(|_| f)) {
             Ok(film) => return Ok((film, slot)),
             Err(t) => trouble = t,

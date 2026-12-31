@@ -72,6 +72,10 @@ struct State {
     connections: u32,
     jumps_kept: u32,
     quit: bool,
+    /// How many read it: the player, or a TV that is given it from here.
+    users: u32,
+    /// It changes hands: its connection stays until then, though nobody reads it for a moment.
+    held_until: Option<Instant>,
 }
 
 struct Shared { file: Option<PathBuf>, state: Mutex<State>, moved: Condvar }
@@ -226,7 +230,12 @@ impl Shared {
         let until = Instant::now() + delay;
         while !st.quit && Instant::now() < until { st = self.wait(st, Duration::from_millis(50)); }
         loop {
-            if st.quit { return; }
+            if st.users == 0 && st.held_until.is_none_or(|until| Instant::now() > until) { st.quit = true; }
+            if st.quit {
+                drop(st);
+                lock(&OPEN).retain(|(_, o)| !std::ptr::eq(&**o, self));
+                return;
+            }
             // After a failure, only when the player needs what isn't there.
             let at = if st.failed.is_none() && !st.refused { st.next() } else { None };
             let Some(at) = at else { st = self.wait(st, Duration::from_millis(500)); continue; };
@@ -304,10 +313,22 @@ impl Film {
     fn open_in(dir: Option<PathBuf>, key: &str, url: &str, limit: u64, delay: Duration) -> Film { Film::open_at(dir, key, url, url, limit, delay) }
 
     fn open_at(dir: Option<PathBuf>, key: &str, url: &str, to: &str, limit: u64, delay: Duration) -> Film {
+        // It comes back from a TV, or one that changed hands is given up for another.
+        for (k, s) in lock(&OPEN).iter() {
+            let mut st = lock(&s.state);
+            if st.held_until.is_none() || st.quit { continue; }
+            if k == key && st.failed.is_none() && !st.refused {
+                (st.users, st.held_until, st.dry, st.limit) = (st.users + 1, None, None, limit.max(8 * BLOCK));
+                st.marks.clear();
+                drop(st);
+                return Film(s.clone());
+            }
+            if st.users == 0 { st.quit = true; s.moved.notify_all(); }
+        }
         let file = dir.map(|d| d.join(name(key)));
         let mut st = State { size: None, blocks: BTreeMap::new(), pins: BTreeSet::new(), want: 0, jumped: 0, marks: vec![], playing: false,
             position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, lost: None, dry: None, busy: None, said: None, refused: false,
-            network: 0, connections: 0, jumps_kept: 0, quit: false };
+            network: 0, connections: 0, jumps_kept: 0, quit: false, users: 1, held_until: None };
         let rest = file.as_deref().and_then(|f| load(f, &mut st));
         let shared = Arc::new(Shared { file, state: Mutex::new(st), moved: Condvar::new() });
         if let Some((from, blocks)) = rest {
@@ -404,12 +425,18 @@ impl Film {
 impl Drop for Film {
     /// Lets go of the connection at once, and keeps the film in the background.
     fn drop(&mut self) {
-        lock(&self.0.state).quit = true;
+        let gone = {
+            let mut st = lock(&self.0.state);
+            st.users = st.users.saturating_sub(1);
+            if st.users > 0 { return; }
+            st.quit |= st.held_until.is_none_or(|until| Instant::now() > until);
+            st.quit
+        };
         self.0.moved.notify_all();
         let s = self.0.clone();
         std::thread::Builder::new().name("film-keep".into()).spawn(move || {
             s.keep();
-            lock(&OPEN).retain(|(_, o)| !Arc::ptr_eq(o, &s));
+            if gone { lock(&OPEN).retain(|(_, o)| !Arc::ptr_eq(o, &s)); }
         }).ok();
     }
 }
@@ -450,6 +477,42 @@ pub fn busy_key(key: &str) -> Option<Duration> {
     let since = lock(&film.state).busy?;
     Some(since.elapsed())
 }
+
+/// The film `key` (as the app keeps it) is about to be read by someone else here: a TV it goes to, or the player it comes
+/// back to. Its connection stays for them, as a new one would be refused for as long as the provider counts this one.
+pub fn hand_over(key: &str) {
+    for (_, s) in lock(&OPEN).iter().filter(|(k, _)| crate::is_encoded(key, k)) { lock(&s.state).held_until = Some(Instant::now() + HANDS); }
+}
+const HANDS: Duration = Duration::from_secs(20);
+
+/// The film `key` for the TV it was handed to, while it is still open here.
+pub fn handed(key: &str) -> Option<Film> {
+    let film = lock(&OPEN).iter().rev().find(|(k, _)| crate::is_encoded(key, k)).map(|(_, s)| s.clone())?;
+    {
+        let mut st = lock(&film.state);
+        if st.quit || st.refused || st.size.is_none() || st.held_until.take().is_none() { return None; }
+        st.users += 1;
+        st.dry = None;
+    }
+    Some(Film(film))
+}
+
+impl jasktv_core::FilmReader for Film {
+    fn size(&self) -> Option<u64> { Film::size(self) }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Option<usize> {
+        let until = Instant::now() + Duration::from_secs(25);
+        loop {
+            match Film::read(self, at, buf) {
+                Ok(Got::Bytes(n)) => return Some(n),
+                Ok(Got::Waiting) if Instant::now() < until => {}
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Whether the film (as in an address) is open here and changes hands.
+pub fn between(key: &str) -> bool { lock(&OPEN).iter().any(|(k, s)| k == key && { let st = lock(&s.state); st.held_until.is_some() && !st.quit }) }
 
 /// Whether playing `key` can begin from disk, without knowing where the file is yet.
 pub fn kept(key: &str) -> bool { dir().is_some_and(|d| d.join(name(key)).is_file()) }
@@ -738,6 +801,37 @@ mod tests {
             match f.read(30 << 20, &mut [0; 10]) { Err(why) => break why, _ => dry |= f.line().is_some_and(|l| l.dry) }
         };
         assert!(dry && why == Fail::Status(404), "{why:?}");
+    }
+
+    /// Player to TV and back, at a provider that allows one connection and counts a closed one for a minute.
+    #[test]
+    fn a_film_changes_hands_on_the_connection_it_has() {
+        let p = serve(SIZE, Arc::new(|at, n| (at..at + n as u64).map(byte).collect()), true, Duration::from_secs(60), 60 << 20);
+        let url = format!("http://127.0.0.1:{}/real", p.port);
+        let (coded, key) = ("movie%7Ca%7Chands", "movie|a|hands");
+        let player = Film::open_in(None, coded, &url, 8 << 20, Duration::ZERO);
+        pull(&player, 0, 1 << 20);
+        assert!(handed(key).is_none(), "nobody handed it over");
+        hand_over(key);
+        drop(player);
+        let tv = handed(key).expect("still open");
+        let mut some = vec![0; 100_000];
+        for at in [20u64 << 20, 25 << 20] {
+            let mut n = 0;
+            while n < some.len() { n += jasktv_core::FilmReader::read(&tv, at + n as u64, &mut some[n..]).unwrap(); }
+            assert!(some.iter().enumerate().all(|(i, b)| *b == byte(at + i as u64)));
+        }
+        hand_over(key);
+        drop(tv);
+        assert!(between(coded));
+        let player = Film::open_in(None, coded, &url, 8 << 20, Duration::ZERO);
+        pull(&player, 26 << 20, 4 << 20);
+        assert_eq!((player.history().0, p.refused.load(SeqCst)), (1, 0), "one connection all the while");
+        assert!(!between(coded));
+        // Stopped for good, it lets go at once.
+        drop(player);
+        let t = Instant::now();
+        while lock(&OPEN).iter().any(|(k, _)| k == coded) { assert!(t.elapsed() < Duration::from_secs(3)); std::thread::sleep(Duration::from_millis(10)); }
     }
 
     #[test]

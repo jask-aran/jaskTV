@@ -461,6 +461,8 @@ fn finish_cast(s: &mut State, tx: &mut Tx) {
     let Some(play) = &s.play else { return };
     if !h.ready(&row["presence"], s.devices.play_attempt, &play.item.media_key) { return; }
     let Some(h) = s.devices.handoff.take() else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::film::hand_over(&h.key);
     s.stop(tx);
     say(s);
     show(s, None);
@@ -514,6 +516,8 @@ fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64, play_
     let generation = s.devices.generation;
     s.devices.pending = true;
     let command = json!({"type":"release", "key": key.clone(), "generation": play_generation});
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::film::hand_over(&key);
     send(s, id, command, move |s, tx, _| {
         if generation != s.devices.generation { return; }
         // It plays here also when the TV has let go of it already.

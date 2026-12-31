@@ -9,6 +9,16 @@ use std::time::Duration;
 pub(crate) enum Place {
     File(std::path::PathBuf),
     Web { url: String, agent: Option<String> },
+    /// What the player here had open: its memory and its connection.
+    Held(Arc<dyn Reader>),
+}
+
+/// A film the app's own player has been reading. A TV that is given it goes on with the same connection: a provider that
+/// allows one goes on counting a closed one for minutes, and refuses the next.
+pub trait Reader: Send + Sync {
+    fn size(&self) -> Option<u64>;
+    /// Some of what is at `at`, waited for. None: it can't be had.
+    fn read(&self, at: u64, buf: &mut [u8]) -> Option<usize>;
 }
 
 const BLOCK: u64 = 1 << 20;
@@ -33,6 +43,10 @@ struct State {
 impl Bytes {
     pub fn open(place: Place) -> Result<Bytes, Trouble> {
         let mut b = Bytes { place, size: 0, state: Mutex::default() };
+        if let Place::Held(film) = &b.place {
+            b.size = film.size().filter(|s| *s > 0).ok_or(Trouble::Away)?;
+            return Ok(b);
+        }
         let (size, from) = b.connect(0)?;
         if size == 0 {
             return Err(Trouble::Away);
@@ -45,6 +59,7 @@ impl Bytes {
     /// The size of the whole, and what comes from `at` on.
     fn connect(&self, at: u64) -> Result<(u64, Box<dyn Read + Send>), Trouble> {
         match &self.place {
+            Place::Held(_) => Err(Trouble::Away),
             Place::File(path) => {
                 let mut f = std::fs::File::open(path).map_err(|_| Trouble::Away)?;
                 let size = f.metadata().map_err(|_| Trouble::Away)?.len();
@@ -70,6 +85,14 @@ impl Bytes {
 
     pub fn read(&self, from: u64, to: u64) -> Result<Vec<u8>, Trouble> {
         let to = to.min(self.size);
+        if let Place::Held(film) = &self.place {
+            let mut out = vec![0; to.saturating_sub(from) as usize];
+            let mut n = 0;
+            while n < out.len() {
+                n += film.read(from + n as u64, &mut out[n..]).filter(|n| *n > 0).ok_or(Trouble::Away)?;
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(to.saturating_sub(from) as usize);
         let mut at = from;
         while at < to {

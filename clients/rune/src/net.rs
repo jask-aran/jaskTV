@@ -425,6 +425,11 @@ pub fn start() {
             #[cfg(target_os = "android")]
             { jasktv_core::set_sound_maker(crate::tv_sound::Codecs); jasktv_core::on_feeding(crate::android::feeding);
               crate::notices::listen(crate::prefs::Prefs::load().notify); }
+            // A browser can be given a film from a Mac and a Linux computer as well.
+            #[cfg(not(any(windows, target_os = "android")))]
+            jasktv_core::offer_screens();
+            // What the player hands to a TV or a browser is read on over the connection it has.
+            jasktv_core::on_film(|key| crate::film::handed(key).map(|f| std::sync::Arc::new(f) as std::sync::Arc<dyn jasktv_core::FilmReader>));
             #[cfg(not(target_os = "android"))]
             jasktv_core::share(shares(crate::prefs::Prefs::load().share));
             match jasktv_core::embedded(dir.clone()) {

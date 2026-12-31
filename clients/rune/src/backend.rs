@@ -139,7 +139,7 @@ pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Dura
 }
 
 /// Whether `url` can begin from what was kept of it, so where it is needn't be found out first.
-pub fn kept(url: &str) -> bool { media_key(url).is_some_and(|k| !k.starts_with("own%3A") && crate::film::kept(k)) }
+pub fn kept(url: &str) -> bool { media_key(url).is_some_and(|k| !k.starts_with("own%3A") && !crate::film::between(k) && crate::film::kept(k)) }
 
 /// A track in the file, for the track pickers. `kind` is 0 video, 1 audio, 2 subtitles; `index` is what
 /// `select_audio` and `select_subtitle` take.
