@@ -16541,11 +16541,12 @@ mod tests {
         crate::test_post_reply("/api/integrations/trakt/poll", Err("offline".into()));
         rt.update(|s, _| s.integration_action("trakt", "poll"));
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
-        assert!(rt.state.integration_pending.is_some(), "a failed poll keeps the code waiting");
+        assert_eq!(rt.state.integration_pending.as_ref().and_then(|p| p["code"].as_str()), Some("ABCD-1234"), "a failed poll keeps the code waiting");
         assert_eq!(rt.state.integration_poll_at, 15.0, "and waits its interval before asking again");
         assert_eq!(rt.state.integration_note.as_deref(), Some("offline"));
         crate::test_post_reply("/api/integrations/trakt/poll", Ok(serde_json::json!({ "error": "No Trakt sign-in is waiting." })));
-        rt.update(|s, _| s.integration_action("trakt", "poll"));
+        // This runtime has no app poll to advance the clock between replies.
+        rt.update(|s, _| { s.clock = 15.0; s.integration_action("trakt", "poll"); });
         for _ in 0..5 { rt.frame(1.0 / 60.0); }
         assert!(rt.state.integration_pending.is_none(), "a refused poll ends the wait");
         assert_eq!(rt.state.integration_poll_at, 20.0, "moving past the interval as the code clears");

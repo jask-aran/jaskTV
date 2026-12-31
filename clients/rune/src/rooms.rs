@@ -3403,28 +3403,36 @@ mod tests {
         let media = Media { kind: "movie".into(), ids: vec![("tmdb".into(), "1".into())], title: "Dune".into(), runtime_ms: 3_600_000, ..Default::default() };
         let mut s = state();
         s.account = None;
+        // A seek on the engine moves the video's clock, not the player's offset.
+        #[cfg(engine)]
+        {
+            crate::test_backend(Box::new(TimedVideo { surface: rune::NativeSurface::new(), at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(100.0f64.to_bits())) }));
+            crate::net::test_get("/api/logins/ask?k=movie%7Cada%7C1", Err("offline".into()));
+        }
+        #[cfg(not(engine))]
+        crate::net::test_get("/api/probe?k=movie%7Cada%7C1&play=1", Err("offline".into()));
         played(&mut s, crate::Playing { media_key: "movie|ada|1".into(), title: "Dune".into(), tmdb: Some(1), ..Default::default() });
         if let Some(p) = s.play.as_mut() {
-            #[cfg(engine)]
-            { p.video = None; }
             p.duration = 3_600.0;
             p.offset = 100.0;
         }
         let first = joined_guest(three_view(media, true, 100_000), "g-ada", true, 100_000, 1);
         s.clock = 10.0;
         adopt(&mut s, first.clone());
-        ui(|u| u.next_poll = 1e9);
         clear_sent();
         let mut tx = Tx::default();
         let _ = poll(&mut s, 10.0, &mut tx);
+        assert!(sent_log().iter().any(|(p, _)| p == "/api/room?since=1"), "the long poll is out: {:?}", sent_log());
         let mut next = first;
         next.rev += 1;
         next.sync = Some(Sync { playing: true, at_ms: 100_000 });
         answer_snap_at(&mut s, "/api/room?since=1", Ok(next), 40.0);
+        assert_eq!(ui(|u| (u.snapshot.rev, u.snap_at)), (2, 40.0), "the new snapshot is dated when it lands");
         s.clock = 40.0;
         ui(|u| u.next_poll = 1e9);
         let _ = poll(&mut s, 40.0, &mut tx);
-        assert_eq!(s.play.as_ref().unwrap().offset, 100.0, "the long poll's wait is not added to the room's place");
+        let p = s.play.as_ref().unwrap();
+        assert_eq!((p.offset, p.time()), (100.0, 100.0), "the long poll's wait is not added to the room's place");
     }
 
     /// A failed source ask waits five seconds from the frame its answer landed in, not from the previous poll.

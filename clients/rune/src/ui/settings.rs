@@ -1252,8 +1252,10 @@ mod tests {
         if !crate::ui::on_tv() { return; }
         let _ = crate::net::take_test_phone_posts();
         let mut rt = settings_at((960.0, 3000.0), Some(Page::Sources), |s| { s.playlists = Some(Vec::new()); });
+        // Rune still lists a closing form's keys while it leaves.
+        let land = |rt: &mut rune::Runtime<State>| { rt.settle_all(); rt.frame(1.0 / 60.0); };
         click(&mut rt, "open-jellyfin");
-        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        land(&mut rt);
         assert_eq!(rt.state.settings_form, Some("jellyfin"));
         assert!(!rt.state.adding_playlist);
         assert_eq!(rt.state.phone_form_name(), "jellyfin");
@@ -1264,7 +1266,7 @@ mod tests {
         assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/jellyfin"]);
 
         click(&mut rt, "add-playlist-open");
-        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        land(&mut rt);
         assert!(rt.state.settings_form.is_none() && rt.state.adding_playlist, "the playlist form replaces the server form");
         assert_eq!(rt.state.phone_form_name(), "xtream");
         let all = keys(&rt);
@@ -1274,7 +1276,7 @@ mod tests {
         assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/xtream"]);
 
         click(&mut rt, "open-jellyfin");
-        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        land(&mut rt);
         assert_eq!(rt.state.settings_form, Some("jellyfin"));
         assert!(!rt.state.adding_playlist);
         assert_eq!(rt.state.phone_form_name(), "jellyfin");

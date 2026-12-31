@@ -1312,14 +1312,26 @@ fn the_tv_keyboard_names_server_fields_as_their_form_does() {
 #[test]
 fn the_tv_keyboard_names_every_field_as_its_form_does() {
     fn check(field: &'static str, fill: impl FnOnce(&mut State), want: &str, old: &str) {
-        let mut rt = runtime(fill);
+        let mut rt = runtime(|s| {
+            fill(s);
+            // Rune hides even the label of a secure input. Use empty plain edits to read the form's words.
+            if !on_tv() {
+                match field {
+                    "omdb-key" => s.omdb_key_edit = TextEdit::new(""),
+                    "server-secret" => s.server_secret_edit = TextEdit::new(""),
+                    "pl-pass" => s.pl_pass = TextEdit::new(""),
+                    _ => {}
+                }
+            }
+        });
         // The open form may sit below the page's fold, where Rune leaves its rows unmounted until scrolled to.
         rt.update(|_, tx| { tx.instant(); tx.scroll_into_view(field); });
         frames(&mut rt, 10);
         let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<String>>();
         let shows = |rt: &Runtime<State>, word: &str| rt.elements().iter().any(|e| [e.text.as_deref(), e.label.as_deref(), e.accessible_name.as_deref()].into_iter().flatten().any(|t| t == word));
         let shown = texts(&rt);
-        assert!(shows(&rt, want), "{field}: the form says {want}: {shown:?}");
+        let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(field)).and_then(|e| e.label);
+        assert_eq!(label.as_deref(), Some(want), "{field}: the form says {want}: {shown:?}");
         assert!(!shows(&rt, old), "{field}: the form still says {old}: {shown:?}");
         if !on_tv() { return; }
         rt.update(|s, _| s.open_tv_keyboard(field));
