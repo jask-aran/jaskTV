@@ -1581,6 +1581,7 @@ fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query,
 /// At startup: only when the account has recording records does anything get registered or start.
 pub(crate) fn start(core: &Arc<Core>) {
     if !ON { return; }
+    crate::recordings::run::remember_core(core);
     let any = core.link.synced(|s| s.shared.keys().any(|(c, _)| c == "rec"));
     if !any {
         return;

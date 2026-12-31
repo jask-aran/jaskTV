@@ -2130,6 +2130,16 @@ static EVENTS: OnceLock<(Mutex<Vec<Input>>, Condvar)> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The link whose records the running coordinator reads; another link's write must not wake it.
 static RUNNER_LINK: Mutex<Option<Weak<crate::link::Link>>> = Mutex::new(None);
+static CORE: Mutex<Weak<crate::Core>> = Mutex::new(Weak::new());
+
+/// Remembers the core so a record arriving after startup can start its recorder.
+pub(crate) fn remember_core(core: &Arc<crate::Core>) {
+    *CORE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(core);
+}
+
+fn has_work(link: &crate::link::Link) -> bool {
+    link.synced(|s| s.shared.keys().any(|(c, k)| c == "rec" && (k.starts_with("rule|") || k.starts_with("job|"))))
+}
 
 #[cfg(test)]
 pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
@@ -2170,17 +2180,23 @@ pub(crate) fn feed(input: Input) {
     cv.notify_all();
 }
 
-/// Wakes the runner when its recording records changed: a local write, account sync or a sign-out.
+/// Wakes the runner when its recording records changed, starting it if this is the first rule or job.
 pub(crate) fn wake(link: &crate::link::Link) {
-    if !RUNNING.load(Ordering::SeqCst) {
+    if RUNNING.load(Ordering::SeqCst) {
+        let mine = {
+            let slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
+            slot.as_ref().and_then(Weak::upgrade).is_some_and(|runner| std::ptr::eq(Arc::as_ptr(&runner), link))
+        };
+        if mine {
+            feed(Input::Wake);
+        }
         return;
     }
-    let mine = {
-        let slot = RUNNER_LINK.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().and_then(Weak::upgrade).is_some_and(|runner| std::ptr::eq(Arc::as_ptr(&runner), link))
-    };
-    if mine {
-        feed(Input::Wake);
+    let core = CORE.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    if let Some(core) = core {
+        if std::ptr::eq(Arc::as_ptr(&core.link), link) && has_work(link) {
+            start(&core);
+        }
     }
 }
 
@@ -2208,10 +2224,8 @@ fn wait_events(timeout: Option<Duration>) {
 /// Starts the coordinator thread only if the account already has a recording rule or job. No thread exists before.
 pub(crate) fn start(core: &Arc<crate::Core>) -> bool {
     if !crate::recordings_routes::ON { return false; }
-    let has = core.link.synced(|s| {
-        s.shared.keys().any(|(c, k)| c == "rec" && (k.starts_with("rule|") || k.starts_with("job|")))
-    });
-    if !has {
+    remember_core(core);
+    if !has_work(&core.link) {
         return false;
     }
     {
@@ -3706,6 +3720,33 @@ mod tests {
             media: Some(Arc::new(crate::media::Media::new(&dir.join("media")))),
             api: crate::api::Api::new(dir.join("cache/api")),
         })
+    }
+
+    #[test]
+    fn the_first_rule_arriving_after_startup_starts_the_recorder() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-first-rule-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core_with(&dir, json!({ "shared": [] }));
+        crate::recordings_routes::start(&core);
+        assert!(!RUNNING.load(Ordering::SeqCst), "no rule or job started the recorder");
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        core.link.keep("rec", "rule|r1", Some(serde_json::to_value(&r).unwrap()));
+        let at = std::time::Instant::now();
+        while !RUNNING.load(Ordering::SeqCst) && at.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(RUNNING.load(Ordering::SeqCst), "the first incoming rule did not start the recorder");
+        core.link.keep("rec", "rule|r1", None);
+        let at = std::time::Instant::now();
+        while RUNNING.load(Ordering::SeqCst) && at.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!RUNNING.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
