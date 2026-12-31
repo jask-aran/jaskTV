@@ -904,8 +904,8 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.core().focused_key().as_deref(), Some("room-chat-input"));
         let muted = rt.state.play.as_ref().map(|p| p.muted);
-        for key in [Key::Char('m'), Key::Char('f'), Key::Char('n'), Key::Char(' ')] {
-            rt.key(rune::KeyEvent { key, mods: Default::default() });
+        for key in ["m", "f", "n", " "].map(|k| Key::Text(k.into())) {
+            rt.key(rune::KeyEvent { key: key.clone(), mods: Default::default() });
             rt.key_up(rune::KeyEvent { key, mods: Default::default() });
             settle(&mut rt);
         }
