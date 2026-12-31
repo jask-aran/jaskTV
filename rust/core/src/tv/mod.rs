@@ -679,6 +679,8 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::yield_now();
         }
+        let wrong = tv.command("cast:test", &json!({ "type": "release", "key": "movie|p|b", "generation": "new" })).unwrap();
+        assert_eq!(wrong.1["sent"], false, "a release for another film doesn't stop this TV's session");
         let release = |generation: &str| tv.command("cast:test", &json!({ "type": "released", "generation": generation, "key": key })).unwrap().1["sent"] == true;
         assert!(!release("old"));
         assert!(answer.try_recv().is_err());

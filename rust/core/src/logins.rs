@@ -1972,7 +1972,7 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         }
         return failed("A web player is using it. Close it in that browser.");
     }
-    let state_of = || {
+    let state_of = || -> Option<(String, bool, u64)> {
         let mut state = LOGINS.state.lock().unwrap();
         state.sweep(Instant::now());
         let row = state.play_on(&login, device, key)?;
@@ -1982,13 +1982,13 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
         return (200, json!({ "ok": true }));
     };
-    let still = || {
+    let still = || -> Option<(String, bool)> {
         let mut state = LOGINS.state.lock().unwrap();
         state.sweep(Instant::now());
         let row = state.play_on(&login, device, key).filter(|r| r.open.generation == generation)?;
         Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
     };
-    let newer = || {
+    let newer = || -> bool {
         let mut state = LOGINS.state.lock().unwrap();
         state.sweep(Instant::now());
         state.play_on(&login, device, key).is_some_and(|r| r.open.generation != generation)
