@@ -1570,8 +1570,8 @@ mod tests {
         let phone = Player::Away("phone".into());
         let tv = Player::Away("tv".into());
         let key = "movie|1";
-        assert!(g.play("a", key, phone.clone(), 2, false));
-        assert!(g.play("a", key, tv.clone(), 2, false));
+        assert_eq!(g.play_checked("a", key, phone.clone(), 2, false), Some(true), "the phone is admitted to look up its address");
+        assert_eq!(g.play_checked("a", key, tv.clone(), 2, false), Some(false), "the TV is admitted but another player already streams the key");
         assert_eq!(g.held().iter().filter(|h| h.key.as_deref() == Some(key)).count(), 2, "two players on one key are two rows");
         g.took_over("a", "phone", key);
         let held = g.held();
