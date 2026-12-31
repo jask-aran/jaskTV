@@ -344,16 +344,21 @@ fn keyboard(s: &State, field: &'static str) -> El {
     keys
 }
 
+/// The switch for credentials a preview holds back unless asked for; changing it discards the old preview.
+fn secrets_toggle(s: &State, name: &'static str) -> El {
+    row().w_full().items_center().gap(12.0)
+        .child(label(name, if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(INK)).wrap().grow(1.0).shrink())
+        .child(toggle("import-secrets", name, s.ext.import.include_secrets, |s, _| {
+            if s.ext.import.busy { return; }
+            s.ext.import.include_secrets = !s.ext.import.include_secrets;
+            (s.ext.import.preview, s.ext.import.report, s.ext.import.note, s.ext.import.file_name) = (None, None, None, None);
+        }).label(name))
+}
+
 fn file_source(s: &State, source: &'static str) -> Vec<El> {
     let mut out = Vec::new();
     if source == "nuvio" {
-        out.push(row().w_full().items_center().gap(12.0)
-            .child(label("Include passwords and keys from the backup", if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(INK)).wrap().grow(1.0).shrink())
-            .child(toggle("import-secrets", "Include passwords and keys from the backup", s.ext.import.include_secrets, |s, _| {
-                if s.ext.import.busy { return; }
-                s.ext.import.include_secrets = !s.ext.import.include_secrets;
-                (s.ext.import.preview, s.ext.import.report, s.ext.import.note, s.ext.import.file_name) = (None, None, None, None);
-            }).label("Include passwords and keys from the backup")));
+        out.push(secrets_toggle(s, "Include passwords and keys from the backup"));
     }
     if on_tv() {
         out.push(label(OPEN_TV, if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(INK)).wrap());
@@ -410,6 +415,7 @@ fn content(s: &State) -> El {
         body = body.child(block("Stremio sign-in", vec![
             label("Signed in once to read your add-ons, saved titles and progress. Your password isn’t kept.", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 400.0, c(DIM)).wrap(),
             fields(s, &["import-email", "import-password"]),
+            secrets_toggle(s, "Include add-ons whose addresses hold keys"),
         ]));
     } else if source == "iptv" {
         body = body.child(block("IPTV provider", vec![
@@ -718,6 +724,19 @@ mod tests {
         assert!(rt.state.ext.import.busy, "picking the file submits the preview");
         assert_eq!(rt.state.ext.import.file_name.as_deref(), Some("backup.json"));
         assert!(says(&rt, "Chosen file: backup.json"));
+    }
+
+    /// Core leaves keyed add-ons out of a Stremio import unless includeSecrets is set, on every layout.
+    #[test]
+    fn stremio_offers_the_include_secrets_switch_on_every_layout() {
+        let mut rt = opened();
+        click(&mut rt, "import-source-stremio");
+        assert!(says(&rt, "Include add-ons whose addresses hold keys"), "the switch names what it includes");
+        assert!(!rt.state.ext.import.include_secrets);
+        click(&mut rt, "toggle-import-secrets");
+        assert!(rt.state.ext.import.include_secrets, "the switch sets what Preview sends as includeSecrets");
+        click(&mut rt, "toggle-import-secrets");
+        assert!(!rt.state.ext.import.include_secrets);
     }
 
     #[test]

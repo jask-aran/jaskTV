@@ -27,7 +27,7 @@ pub struct ImportUi {
     pub url: TextEdit,
     pub username: TextEdit,
     pub mac: TextEdit,
-    /// Include credentials found in a Nuvio backup; off unless the person ticks it.
+    /// Include credentials found in a Nuvio backup or an add-on a Stremio address keys; off unless the person ticks it.
     pub include_secrets: bool,
     /// The profile id to import into; None means the active one.
     pub profile: Option<String>,
