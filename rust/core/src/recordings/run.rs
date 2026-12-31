@@ -1509,7 +1509,7 @@ impl Coordinator {
         }
         run.parts.retain(|p| p.state != PartState::Going || !p.file.is_empty());
         tidy_parts(&mut run.parts);
-        let complete = coverage_complete(&job, &run.parts, run.replay);
+        let complete = coverage_complete(&job, &run.parts, &self.me, run.replay);
         let state = if run.parts.is_empty() {
             JobState::Missed
         } else if ending == Ending::Done && complete {
@@ -1928,20 +1928,20 @@ fn natural_ending(end: capture::End) -> (Ending, Option<String>) {
     }
 }
 
-/// Whether the recorded parts cover the whole programme: wall-clock for a live capture, and for a replay how much
-/// of the archived programme was fetched, since a replay starts after the programme has aired.
-fn coverage_complete(job: &Job, parts: &[Part], replay: bool) -> bool {
+/// Only this device's clock can place a part against the local schedule. Other devices' results are kept as reported.
+fn coverage_complete(job: &Job, parts: &[Part], me: &str, replay: bool) -> bool {
     const GRACE: i64 = 30_000;
+    let mut epochs = BTreeSet::new();
     let mut spans: Vec<(i64, i64)> = parts
         .iter()
-        .filter(|p| p.bytes > 0 && !p.file.is_empty())
+        .filter(|p| p.device == me && p.bytes > 0 && !p.file.is_empty() && epochs.insert(p.epoch))
         .map(|p| (p.started, p.ended.max(p.started)))
         .collect();
     if spans.is_empty() {
         return false;
     }
     if replay {
-        let have: i64 = spans.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        let have = spans.iter().fold(0i64, |n, (a, b)| n.saturating_add(b.saturating_sub(*a)));
         return have >= job.end.saturating_sub(job.at).max(0).saturating_sub(GRACE);
     }
     spans.sort();
@@ -4535,5 +4535,41 @@ mod tests {
         assert_eq!(std::fs::read(&other).unwrap(), vec![0x48u8; 188]);
         assert!(core.link.shared("rec", "done|j1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_devices_clock_can_neither_fill_a_local_gap_nor_spoil_a_whole_capture() {
+        let j = job("j1", T0, "src", "one");
+        for (start, foreign_start, foreign_end, expected) in [
+            (T0 + 10 * MIN, T0 - MIN, T0 + 10 * MIN, JobState::Part),
+            (T0, T0 - HOUR, T0 - 30 * MIN, JobState::Whole),
+        ] {
+            let mut c = ready("main", vec![j.clone()], T0 - HOUR);
+            let epoch = has_start(&c.step(start, &[]), "j1").unwrap();
+            let foreign = Part { job: j.id.clone(), device: "phone".into(), epoch, file: "other.ts".into(), bytes: 188,
+                started: foreign_start, ended: foreign_end, state: PartState::Part, ..Default::default() };
+            c.step(start + 1000, &[Input::Part(foreign)]);
+            let acts = c.step(j.until, &[Input::Ended { job: j.id.clone(), device: "main".into(), epoch, root: String::new(),
+                ending: Ending::Done, files: vec![("local.ts".into(), 188)], bytes: 188, why: None }]);
+            let done = acts.iter().find_map(|a| match a { Act::Done(f) => Some(f), _ => None }).unwrap();
+            assert_eq!(done.state, expected);
+            assert_eq!(done.parts.len(), 2);
+            assert!(done.parts.iter().any(|p| p.device == "phone" && p.state == PartState::Part));
+        }
+    }
+
+    #[test]
+    fn two_files_from_one_short_replay_do_not_count_the_same_time_twice() {
+        let mut j = job("j1", T0, "src", "one");
+        j.archive = true;
+        let mut c = ready("main", vec![j.clone()], T0 - HOUR);
+        c.step(j.from - NOW, &[Input::Answer { job: j.id.clone(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+        let at = j.end + MIN;
+        let epoch = has_start(&c.step(at, &[]), "j1").unwrap();
+        let files = vec![("one.ts".into(), 188), ("two.ts".into(), 188)];
+        c.step(at + 32 * MIN, &[Input::Ended { job: j.id.clone(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files, bytes: 376, why: None }]);
+        let done = c.finished().get("j1").unwrap();
+        assert_eq!(done.parts.len(), 2);
+        assert_eq!((done.state, done.why.as_deref()), (JobState::Part, Some("incomplete")));
     }
 }
