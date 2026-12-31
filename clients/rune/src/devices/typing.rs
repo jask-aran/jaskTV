@@ -338,6 +338,8 @@ pub(super) fn testing() -> bool { false }
 pub(super) fn pretend() { TESTING.set(true); }
 #[cfg(test)]
 pub(super) fn note_sent(id: &str, command: &Value) { SENT.with_borrow_mut(|s| s.push((id.to_string(), command.clone()))); }
+#[cfg(test)]
+pub(super) fn take_sent() -> Vec<(String, Value)> { SENT.with_borrow_mut(std::mem::take) }
 
 #[cfg(test)]
 #[path = "typing_tests.rs"]

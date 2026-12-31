@@ -1639,7 +1639,7 @@ fn room_place(snap: &Snapshot, elapsed_ms: i64) -> i64 {
     snap.view.as_ref().map_or(0, |v| v.playback.at_ms.max(0))
 }
 
-fn tmdb_of(media: &Media) -> Option<i64> {
+pub(crate) fn tmdb_of(media: &Media) -> Option<i64> {
     media.ids.iter().find(|(k, _)| k.as_str() == "tmdb").and_then(|(_, v)| v.parse::<i64>().ok()).filter(|id| *id > 0)
 }
 
@@ -1661,22 +1661,55 @@ fn pick_episode_source(v: &Value, media: &Media) -> Option<String> {
     ep["default"]["key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
 }
 
-/// What a title sent here by another device plays: this device's best copy of it, where it was there. Without one, its
-/// page opens, which says where it can be had.
-pub(crate) fn play_title(s: &mut State, media: Media, at_ms: i64) {
-    let Some(tmdb) = tmdb_of(&media) else { return };
-    let path = if media.kind == "episode" { format!("/api/show-sources/{tmdb}") } else { format!("/api/sources/movie/{tmdb}") };
-    get_json(s, path, move |s, r| {
-        let key = r.ok().and_then(|v| if media.kind == "episode" { pick_episode_source(&v, &media) } else { pick_movie_source(&v) });
-        let handle = s.handle.clone();
-        match key {
-            Some(key) => { let mut item = room_item(&media, &key); item.start = Some(at_ms.max(0)); s.play(item, Vec::new()); }
-            None => {
-                let show = media.kind == "episode";
-                let card = crate::Card { key: format!("{}:{tmdb}", if show { "tv" } else { "movie" }), title: media.title.clone(), tmdb: Some(tmdb), show, ..Default::default() };
-                handle.update(move |s, tx| s.open_card(card, tx));
-            }
-        }
+/// What plays here as another device is told of it: with the title's number also where the copy is a file of one's own.
+pub(crate) fn sent_as(item: &Playing, duration: f64) -> Media {
+    let mut media = media_of(item, duration);
+    if tmdb_of(&media).is_none() { media.ids.extend(item.tmdb.map(|id| ("tmdb".to_string(), id.to_string()))); }
+    media
+}
+
+/// Says what a copy is of, so its episodes, its other sources and what follows are known.
+pub(crate) fn named(item: &mut Playing, media: &Media) {
+    let episode = media.kind == "episode";
+    (item.tmdb, item.show) = (item.tmdb.or(tmdb_of(media)), episode);
+    if episode { (item.season, item.episode) = (media.season.map(i64::from), media.episode.map(i64::from)); }
+}
+
+/// The copy of a title that plays on this device: `key` itself when it does, else the best there is here.
+pub(crate) fn copy_here(s: &mut State, key: Option<String>, media: Media, done: impl FnOnce(&mut State, Option<String>) + Send + 'static) {
+    let best = move |s: &mut State, ready: Option<String>| {
+        if ready.is_some() { return done(s, ready); }
+        let Some(tmdb) = tmdb_of(&media) else { return done(s, None) };
+        let path = if media.kind == "episode" { format!("/api/show-sources/{tmdb}") } else { format!("/api/sources/movie/{tmdb}") };
+        get_json(s, path, move |s, r| {
+            let key = r.ok().and_then(|v| if media.kind == "episode" { pick_episode_source(&v, &media) } else { pick_movie_source(&v) });
+            done(s, key);
+        });
+    };
+    let Some(key) = key.filter(|k| !k.is_empty()) else { return best(s, None) };
+    let body = json!({ "key": key }).to_string();
+    crate::net::post_then(&s.handle, "/api/devices/resolve", body, move |s, r, _| {
+        best(s, Some(key).filter(|_| r.is_ok_and(|v| v["ready"] == true)));
+    });
+}
+
+/// Plays a copy found by [`copy_here`], from `at_ms`, and lines up what follows it.
+pub(crate) fn play_copy(s: &mut State, media: &Media, key: &str, at_ms: i64) {
+    let mut item = room_item(media, key);
+    item.start = Some(at_ms.max(0));
+    s.play(item, Vec::new());
+    s.queue_what_follows();
+}
+
+/// What a title sent here by another device plays: the same copy, or this device's best of it, where it was there. Without
+/// one its page opens, which says where it can be had.
+pub(crate) fn play_title(s: &mut State, key: Option<String>, media: Media, at_ms: i64) {
+    copy_here(s, key, media.clone(), move |s, found| {
+        if let Some(key) = found { return play_copy(s, &media, &key, at_ms); }
+        let Some(tmdb) = tmdb_of(&media) else { return };
+        let show = media.kind == "episode";
+        let card = crate::Card { key: format!("{}:{tmdb}", if show { "tv" } else { "movie" }), title: media.title.clone(), tmdb: Some(tmdb), show, ..Default::default() };
+        s.handle.clone().update(move |s, tx| s.open_card(card, tx));
     });
 }
 

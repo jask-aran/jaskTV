@@ -124,6 +124,16 @@ mod tests {
     }
     const LONG: i64 = 1_000_000;
 
+    /// A copy that was set stays the one that plays, from where another was left; without one it's the copy watched last.
+    #[test]
+    fn a_set_copy_goes_on_from_where_another_was_left() {
+        let rows = |set: bool| vec![json!({ "season": 3, "episode": 4, "mediaKey": "ep|p|9/4", "set": set, "position": null }),
+            json!({ "season": 3, "episode": 4, "mediaKey": "own:a", "position": { "p": 400_000, "d": LONG, "t": 9, "own": true } })];
+        let got = merge_episodes(rows(true));
+        assert_eq!((got.len(), got[0]["mediaKey"].as_str(), got[0]["position"]["p"].as_i64()), (1, Some("ep|p|9/4"), Some(400_000)));
+        assert_eq!(merge_episodes(rows(false))[0]["mediaKey"], "own:a");
+    }
+
     #[test]
     fn a_film_is_marked_on_the_copy_watched_last_and_unmarked_on_all() {
         let film = copies(&[((0, 0), &["own:a", "movie|p|1", "movie|p|2"])]);

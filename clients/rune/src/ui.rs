@@ -5765,6 +5765,20 @@ fn episode_title(e: &Episode) -> String {
     }
 }
 
+/// The episodes after `at`, each in the copy core plays.
+pub(crate) fn queue_after(page: &TitlePage, card: &Card, at: (i64, i64), media_key: &str) -> Vec<Playing> {
+    page.merged().into_iter()
+        .skip_while(|(e, _)| (e.season, e.episode) != at).skip(1)
+        .map(|(e, _)| {
+            let mut next = playing(card, &e);
+            // Chosen from an add-on: the episodes after it are played the same way, if it was chosen for that.
+            if next.media_key.starts_with("add|") || next.media_key.starts_with("tor|") {
+                if let Some(key) = crate::model::follow_addon(media_key, e.season, e.episode) { next.media_key = key; }
+            }
+            next
+        }).collect()
+}
+
 /// A choice only replaces what plays now. Build the usual merged queue once, on the press.
 fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
     let Some(o) = s.open.last_mut() else { return };
@@ -5773,16 +5787,7 @@ fn play_title(s: &mut State, item: &Playing, episode: Option<(i64, i64)>) {
     stamp_identity(&mut item, &o.card.clone(), episode);
     let item = &item;
     let next = if !item.next.is_empty() { item.next.clone() } else { match (episode, &o.page) {
-        (Some(key), Some(page)) => page.merged().into_iter()
-            .skip_while(|(e, _)| (e.season, e.episode) != key).skip(1)
-            .map(|(e, _)| {
-                let mut next = playing(&o.card, &e);
-                // Chosen from an add-on: the episodes after it are played the same way, if it was chosen for that.
-                if next.media_key.starts_with("add|") || next.media_key.starts_with("tor|") {
-                    if let Some(key) = crate::model::follow_addon(&item.media_key, e.season, e.episode) { next.media_key = key; }
-                }
-                next
-            }).collect(),
+        (Some(key), Some(page)) => queue_after(page, &o.card, key, &item.media_key),
         _ => vec![],
     }};
     haptics::say(Feel::Press);
@@ -6176,8 +6181,11 @@ fn play_buttons(
     };
     #[cfg(linked)]
     // Marked as watched without ever being opened, it has a length of 1.
-    let cast = Some(crate::devices::Choice::new(&item.media_key, &item.title, item.start.unwrap_or(0), pos.map(|p| p.d).filter(|d| *d > 1).unwrap_or(0)))
-        .filter(|c| crate::devices::linked() && !item.media_key.is_empty() && (cfg!(engine) || c.item().is_some()));
+    let cast = {
+        let (mut named, length) = (item.clone(), pos.map(|p| p.d).filter(|d| *d > 1).unwrap_or(0));
+        stamp_identity(&mut named, card, episode);
+        Some(crate::devices::Choice::new(&item.media_key, &item.title, item.start.unwrap_or(0), length).of(&named, length as f64 / 1000.0))
+    }.filter(|c| crate::devices::linked() && !item.media_key.is_empty() && (cfg!(engine) || c.item().is_some()));
     let phone = compact();
     // On a phone Play and Sources share one row, so size them from `width` here (the row's 10pt gap
     // included) and apply `source_width` to the Sources pill below. A show's pill is wider (156pt)
@@ -7251,6 +7259,14 @@ fn sources_sheet(
                     reordered.extend(shown.iter().filter(|x| x.origin == anchor_src.origin && x.key != anchor_src.key).copied());
                     reordered.extend(shown.iter().filter(|x| x.origin != anchor_src.origin).copied());
                     ordered = reordered;
+                }
+            }
+            // While the provider refuses, what doesn't need its stream comes first.
+            if s.player_sources {
+                if let Some(p) = s.play.as_ref().filter(|p| p.waits.as_ref().is_some_and(|w| !w.same_playlist_may_work())) {
+                    let playlist = |key: &str| key.split('|').nth(1).filter(|_| key.starts_with("movie|") || key.starts_with("ep|")).map(str::to_owned);
+                    let taken = playlist(&p.item.media_key);
+                    if taken.is_some() { ordered.sort_by_key(|x| playlist(&x.key) == taken); }
                 }
             }
             if shown.is_empty() && !(asking && want == "all") {

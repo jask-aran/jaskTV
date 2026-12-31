@@ -25,16 +25,25 @@ pub(crate) struct Choice {
     sound: Option<usize>,
     words: Option<usize>,
     /// What it is, for a device to find its own copy of where this one can't be handed on.
-    title_of: Option<crate::rooms::Media>,
+    media: Option<crate::rooms::Media>,
 }
 
 impl Choice {
     pub fn new(key: &str, title: &str, at: i64, length: i64) -> Self {
-        Self { key: key.into(), title: title.into(), at, length, sound: None, words: None, title_of: None }
+        Self { key: key.into(), title: title.into(), at, length, sound: None, words: None, media: None }
+    }
+    /// What it is as well, so that the device it goes to knows the title and what follows, and can take a copy of its own.
+    pub fn of(mut self, item: &Playing, length: f64) -> Self {
+        self.media = Some(crate::rooms::sent_as(item, length)).filter(|m| m.kind != "live");
+        self
     }
     pub fn item(&self) -> Option<CastItem> { CastItem::from_key(&self.key, &self.title, self.at, self.length) }
-    /// Whether that device can go on with it: with this very copy, or with one of its own.
-    fn goes_to(&self, x: &Value) -> bool { self.item().is_some() || self.title_of.is_some() && x["presence"]["titles"] == true }
+    /// Whether that device can go on with it: with this very copy, or with one of its own. An older zedTV there only knows
+    /// a playlist's copies, or a title it can look up.
+    fn goes_to(&self, x: &Value) -> bool {
+        let p = &x["presence"];
+        self.item().is_some() || self.media.as_ref().is_some_and(|m| p["copies"] == true || p["titles"] == true && crate::rooms::tmdb_of(m).is_some())
+    }
     /// Live TV and replays can't go to a TV receiver yet.
     fn goes_to_a_tv(&self) -> bool { !self.key.starts_with("live|") && !self.key.starts_with("past|") }
 }
@@ -147,8 +156,7 @@ fn current(s: &State) -> Option<Choice> {
     let p = s.play.as_ref()?;
     let c = Choice::new(&p.item.media_key, &p.item.title, (p.time() * 1000.0) as i64, (p.duration * 1000.0) as i64);
     #[cfg_attr(not(engine), allow(unused_mut))]
-    let mut c = c;
-    if c.item().is_none() && p.item.tmdb.is_some() && !c.key.starts_with("own:") { c.title_of = Some(crate::rooms::media_of(&p.item, p.duration)).filter(|m| m.kind != "live"); }
+    let mut c = c.of(&p.item, p.duration);
     #[cfg(engine)]
     if let Some(v) = &p.video {
         let tracks = v.tracks();
@@ -253,8 +261,9 @@ pub(crate) fn say(s: &mut State) {
     let generation = s.devices.play_attempt;
     let art = playing_art(s);
     let mut presence = s.play.as_ref().map(|p| {
-        let item = current(s).and_then(|c| c.item());
-        json!({"art": art, "title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
+        let now_on = current(s);
+        let item = now_on.as_ref().and_then(|c| c.item());
+        json!({"key": p.item.media_key, "media": now_on.and_then(|c| c.media), "art": art, "title":p.item.title, "detail":p.item.subtitle, "kind":item.as_ref().map(|i| &i.kind),
             "item":item, "positionMs":(p.time()*1000.0) as i64, "durationMs":(p.duration*1000.0) as i64,
             "playing":p.playing(), "at":now()})
     }).unwrap_or_else(|| json!({}));
@@ -284,6 +293,8 @@ pub(crate) fn say(s: &mut State) {
     presence["generation"] = json!(generation);
     // It plays its own copy of a title that's sent here by name (`castTitle`).
     presence["titles"] = json!(true);
+    // And that very copy, a file of the home server's say, when it has it too.
+    presence["copies"] = json!(true);
     said.put_in(&mut presence);
     s.devices.said = Some(said);
     #[cfg(all(engine, test))]
@@ -507,9 +518,9 @@ fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64, play_
 fn cast(s: &mut State, id: &str) {
     if s.devices.pending { return; }
     let Some(choice) = s.devices.choice.clone().or_else(|| current(s)) else { return };
-    let command = match (choice.item(), &choice.title_of) {
-        (Some(item), _) => json!({ "type": "cast", "cast": item }),
-        (None, Some(media)) => json!({ "type": "castTitle", "media": media, "at": choice.at }),
+    let command = match (choice.item(), &choice.media) {
+        (Some(item), media) => json!({ "type": "cast", "cast": item, "media": media }),
+        (None, Some(media)) => json!({ "type": "castTitle", "media": media, "key": choice.key, "at": choice.at }),
         _ => return,
     };
     let playing_here = s.devices.choice.is_none();
@@ -530,7 +541,7 @@ fn category_allowed(s: &State, category: Option<&str>) -> bool {
 }
 
 // Watch here checks the local playlist before asking the other device to release the stream.
-fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64, u64)>) {
+fn take_over(s: &mut State, item: CastItem, media: Option<crate::rooms::Media>, from: Option<(String, i64, u64)>) {
     if s.devices.pending { return; }
     let Some(media_key) = item.media_key() else { return };
     let generation = s.devices.generation;
@@ -560,7 +571,10 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64, u64)>) {
             close(s);
             s.dismiss_sources();
             if let Some(key) = media_key.strip_prefix("live|") { return s.watch_key(&item.title, key); }
-            s.play(Playing { media_key, title:item.title, start:Some(pos), ..Default::default() }, vec![]);
+            let mut playing = Playing { media_key, title:item.title, start:Some(pos), ..Default::default() };
+            if let Some(m) = &media { crate::rooms::named(&mut playing, m); }
+            s.play(playing, vec![]);
+            s.queue_what_follows();
         };
         if let Some((id, at, play_generation)) = from {
             let command = json!({"type":"release", "key": release_key, "generation": play_generation});
@@ -573,6 +587,35 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64, u64)>) {
     });
 }
 
+/// The same for what isn't a playlist's: a file of the home server's, an add-on's copy. That very copy when it plays here
+/// too, else this device's own best of the title. The other device goes on until one is found.
+fn take_over_copy(s: &mut State, key: String, media: crate::rooms::Media, at: i64, from: (String, i64, u64)) {
+    if s.devices.pending { return; }
+    let generation = s.devices.generation;
+    s.devices.pending = true;
+    crate::rooms::copy_here(s, Some(key.clone()), media.clone(), move |s, found| {
+        if generation != s.devices.generation { return; }
+        let Some(here) = found else {
+            show(s, None);
+            tell(s, crate::t!("devices.noCopyHere").into());
+            return;
+        };
+        let (id, since, play_generation) = from;
+        let command = json!({ "type": "release", "key": key, "generation": play_generation });
+        send(s, &id, command, move |s, tx, sent| {
+            if generation != s.devices.generation { return; }
+            if !sent { return lost(s); }
+            let gone = if since > 0 { now().saturating_sub(since).clamp(0, 180_000) } else { 0 };
+            if s.play.is_some() { s.stop(tx); }
+            close(s);
+            s.dismiss_sources();
+            // For the player that opens it, where both use the playlist's stream.
+            s.devices.taking = Some(here.clone());
+            crate::rooms::play_copy(s, &media, &here, at.saturating_add(gone));
+        });
+    });
+}
+
 pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     if !s.signed_in() { return; }
     let ms = cmd["ms"].as_i64().unwrap_or(0);
@@ -580,11 +623,11 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     match kind {
         "cast" => if let Ok(item) = serde_json::from_value(cmd["cast"].clone()) {
             close(s);
-            take_over(s, item, None);
+            take_over(s, item, serde_json::from_value(cmd["media"].clone()).ok(), None);
         },
         "castTitle" => if let Ok(media) = serde_json::from_value(cmd["media"].clone()) {
             close(s);
-            crate::rooms::play_title(s, media, cmd["at"].as_i64().unwrap_or(0));
+            crate::rooms::play_title(s, cmd["key"].as_str().map(str::to_string), media, cmd["at"].as_i64().unwrap_or(0));
         },
         "stop" => {
             // Stop only ends playback here (and stopping closes this sheet via
@@ -760,5 +803,69 @@ mod tests {
         assert!(s.play.is_some() && s.taken.is_none(), "an older play of the same channel is not stopped");
         receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|1", "generation": 7 }));
         assert!(s.play.is_none() && s.taken.is_some(), "the exact play still lets go");
+    }
+
+    fn own_episode() -> State {
+        let mut s = playing("own:abc");
+        let p = s.play.as_mut().unwrap();
+        (p.item.tmdb, p.item.show, p.item.season, p.item.episode, p.duration) = (Some(93740), true, Some(3), Some(4), 2915.0);
+        s
+    }
+
+    /// 2026-12-31: a file of the home server's had no Play on the phone, and no Watch here on it.
+    #[test]
+    fn any_copy_goes_to_another_device_and_comes_from_one() {
+        let mut s = own_episode();
+        let c = current(&s).unwrap();
+        assert!(c.item().is_none(), "it is no playlist's copy");
+        let there = |p: Value| json!({ "presence": p });
+        assert!(c.goes_to(&there(json!({ "copies": true, "titles": true }))) && c.goes_to(&there(json!({ "titles": true }))));
+        assert!(!c.goes_to(&there(json!({}))), "an older zedTV can't be told of it");
+        cast(&mut s, "phone");
+        let (to, sent) = typing::take_sent().pop().expect("sent");
+        assert_eq!((to.as_str(), sent["type"].as_str(), sent["key"].as_str(), sent["media"]["season"].as_i64()), ("phone", Some("castTitle"), Some("own:abc"), Some(3)));
+        // The other way: what this one says of itself is enough to go on with it.
+        say(&mut s);
+        let p = last_presence().unwrap();
+        assert_eq!(p["key"], "own:abc");
+        let media: crate::rooms::Media = serde_json::from_value(p["media"].clone()).unwrap();
+        assert_eq!((crate::rooms::tmdb_of(&media), media.season, media.episode), (Some(93740), Some(3), Some(4)));
+    }
+
+    /// Without the copy that was sent, a device plays its own best one, and knows what it is.
+    #[test]
+    fn a_title_sent_here_plays_the_copy_there_is_here() {
+        let s = own_episode();
+        let media = current(&s).unwrap().media.unwrap();
+        let mut s = playing("movie|p|1");
+        crate::rooms::clear_sent();
+        crate::rooms::play_title(&mut s, None, media, 60_000);
+        crate::rooms::answer_room_get(&mut s, "/api/show-sources/93740", Ok(json!({ "seasons": [{ "season": 3, "episodes": [{ "episode": 4, "default": { "key": "ep|p|9/4" } }] }] })));
+        let p = &s.play.as_ref().unwrap().item;
+        assert_eq!((p.media_key.as_str(), p.start, p.tmdb, p.season, p.episode), ("ep|p|9/4", Some(60_000), Some(93740), Some(3), Some(4)));
+    }
+
+    /// The provider keeps refusing: Sources opens for a person to pick, and nothing is switched by itself.
+    #[test]
+    fn a_copy_that_keeps_being_refused_opens_sources_and_switches_nothing() {
+        let list = |keys: &[(&str, &str)]| crate::model::Sources { sources: keys.iter().map(|(k, o)| crate::model::Source { key: (*k).into(), origin: (*o).into(), ..Default::default() }).collect(), ..Default::default() };
+        let mut s = own_episode();
+        s.play.as_mut().unwrap().opened = true;
+        s.switch_source(Playing { media_key: "ep|p|9/4".into(), ..Default::default() });
+        let p = s.play.as_mut().unwrap();
+        assert!(p.back_to.as_deref() == Some("own:abc") && p.tried_sources.is_empty(), "the one that played well can be gone back to");
+        p.waits = Some(crate::in_use::Waiting::sample("ended", None, 0.0));
+        s.fallback_for = Some("ep|p|9/4".into());
+        s.fallback_pending = true;
+        // Only copies of the same playlist: there is nothing to pick, so it waits.
+        s.sources = Some(("x".into(), list(&[("ep|p|9/4", "playlist"), ("ep|p|8/4", "playlist")])));
+        s.play.as_mut().unwrap().tried_sources.clear();
+        s.try_fallback_switch(&mut rune::Tx::default());
+        assert!(!s.player_sources);
+        s.fallback_for = Some("ep|p|9/4".into());
+        s.sources = Some(("x".into(), list(&[("ep|p|9/4", "playlist"), ("own:abc", "server")])));
+        s.try_fallback_switch(&mut rune::Tx::default());
+        assert!(s.player_sources && s.source_note.is_some() && s.play.as_ref().unwrap().offered);
+        assert_eq!(s.play.as_ref().unwrap().item.media_key, "ep|p|9/4", "it is still the one asked for");
     }
 }

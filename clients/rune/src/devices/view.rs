@@ -81,6 +81,7 @@ fn device_row(s: &State, x: &Value, to_send: Option<&Choice>, serves: bool) -> O
     let Some(on) = On::of(&x["presence"]) else {
         let about = if let Some(why) = x["problem"].as_str() { why.to_string() }
             else if from_here { crate::tf!("devices.playingFrom", "device" => crate::ui::this_computer(false)) }
+            else if near && !receiver && sends.is_none() && to_send.is_some_and(|c| c.media.is_some()) { crate::t!("devices.updateThere").into() }
             else if serves && near { crate::t!("Your server").into() } else { idle_words(x) };
         let away = serves.then(|| crate::ui::downloads::away_el(s, Some(&id), 12.0).or_else(|| crate::ui::downloads::away_el(s, None, 12.0))).flatten();
         let one = line(format!("device-{key}")).child(device_mark(glyph_of(x), near, near.then_some(0x7BD88F))).child(words(name, about, near, away));
@@ -195,10 +196,13 @@ fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static>
         item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
         (item, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 }, p["generation"].as_u64().unwrap_or(0))
     });
-    (sent.is_some() || item.is_some()).then(|| move |s: &mut State| match (&sent, &item) {
+    let media = serde_json::from_value::<crate::rooms::Media>(p["media"].clone()).ok();
+    let copy = (device["near"] == true && device["receiver"] != true && item.is_none()).then(|| p["key"].as_str().map(str::to_string).zip(media.clone())).flatten()
+        .map(|(key, media)| (key, media, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 }, p["generation"].as_u64().unwrap_or(0)));
+    (sent.is_some() || item.is_some() || copy.is_some()).then(|| move |s: &mut State| match (&sent, &item) {
         (Some((key, title, generation)), _) => take_back(s, &target, key.clone(), title.clone(), at, generation.clone()),
-        (_, Some((item, since, generation))) => take_over(s, item.clone(), Some((target.clone(), *since, *generation))),
-        _ => {}
+        (_, Some((item, since, generation))) => take_over(s, item.clone(), media.clone(), Some((target.clone(), *since, *generation))),
+        _ => if let Some((key, media, since, generation)) = &copy { take_over_copy(s, key.clone(), media.clone(), at, (target.clone(), *since, *generation)) }
     })
 }
 

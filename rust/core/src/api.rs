@@ -1775,6 +1775,10 @@ impl Api {
             // Resolve the receiving device's own copy before releasing a single-stream provider.
             ["devices", "resolve"] if core.link.in_app() => {
                 let item = body.and_then(|b| serde_json::from_slice::<crate::CastItem>(b).ok());
+                // Any other copy by its key: a file of the home server's, an add-on's.
+                let other = || body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).and_then(|v| v["key"].as_str().filter(|k| !k.starts_with("live|")).map(str::to_string));
+                let known = item.is_none().then(other).flatten();
+                if let Some(key) = known { return Some((200, json!({ "ready": self.known_key(core, &key) }))); }
                 let key = item.and_then(|item| item.media_key());
                 let ready = key.as_ref().is_some_and(|key| {
                     if let Some((uid, _)) =
@@ -4751,9 +4755,12 @@ impl Api {
                 .max_by_key(|f| f["position"]["t"].as_i64().unwrap_or(0))
                 .filter(|f| !finished(&f["position"]))
             {
-                let play = json!({"url": f["url"], "title": out["card"]["title"], "mediaKey": f["mediaKey"],
-                    "intro": f["intro"], "credits": f["credits"]});
-                let mut row = json!({"key": f["mediaKey"], "card": out["card"], "name": out["card"]["title"], "play": play});
+                // It goes on from there, in the copy that was set when one was.
+                let set = pref_value(core, false, id, None);
+                let file = set.and_then(|p| own_files.iter().chain(copies.iter()).find(|c| pref_matches(&p, c["mediaKey"].as_str().unwrap_or("")))).unwrap_or(f);
+                let play = json!({"url": file["url"], "title": out["card"]["title"], "mediaKey": file["mediaKey"],
+                    "intro": file["intro"], "credits": file["credits"]});
+                let mut row = json!({"key": file["mediaKey"], "card": out["card"], "name": out["card"]["title"], "play": play});
                 set_progress(&mut row, &f["position"]);
                 out["continuation"] = row;
             }
@@ -4820,7 +4827,8 @@ impl Api {
                 }
             }
             drop(probes);
-            let combined: Vec<Value> = own_files.iter().chain(episodes.iter()).cloned().collect();
+            let mut combined: Vec<Value> = own_files.iter().chain(episodes.iter()).cloned().collect();
+            mark_set(core, id, &mut combined);
             let mut merged = source_policy::ordered_episodes(combined, policy);
             if let Some((bps, ids)) = measured_home(core) {
                 let seconds = away_seconds(own_files.iter().chain(episodes.iter()), runtime_seconds);
@@ -4844,6 +4852,13 @@ impl Api {
                 out["recommended"] = episode_choice(&out["card"], &merged, 0, false);
             }
             out["episodes"] = json!(episodes);
+            // Which copy of each episode Play takes, for the app's own list of them: decided here, once.
+            let chosen: HashSet<&str> = merged.iter().filter_map(|r| r["mediaKey"].as_str()).collect();
+            for list in ["own", "episodes"] {
+                for row in out[list].as_array_mut().into_iter().flatten() {
+                    if row["mediaKey"].as_str().is_some_and(|k| chosen.contains(k)) { row["chosen"] = json!(true); }
+                }
+            }
         }
         if !wait { out["coming"] = json!(coming); }
         out
@@ -5459,7 +5474,7 @@ impl Api {
                             episodes.push(f);
                         }
                     }
-                    if let Some(c) = Self::preferred_show(ix, id, policy) {
+                    if let Some(c) = Self::chosen_show(ix, id, pref_value(core, true, id, None).as_deref(), policy) {
                         episodes.extend(
                             self.provider_episodes_cached(ix, c.login, &c.series, &positions),
                         );
@@ -5477,6 +5492,7 @@ impl Api {
                     }
                 }
                 drop(probes);
+                if let Some(id) = card["tmdb"].as_i64() { mark_set(core, id, &mut episodes); }
                 let episodes = source_policy::ordered_episodes(episodes, policy);
                 if let Some(row) = continuation(card, &episodes) {
                     item = row;
@@ -5989,6 +6005,19 @@ fn pref_matches(pref: &str, key: &str) -> bool {
             .is_some_and(|(head, _)| key.starts_with(&format!("{head}/")))
 }
 
+/// Marks the copies the user set for a show's episodes, one episode's own choice before the show's: they come first
+/// (`SourcePolicy::rank_row`), whatever else there is and wherever it was last watched.
+fn mark_set(core: &Core, id: i64, episodes: &mut [Value]) {
+    core.link.synced(|s| {
+        let pref = |k: String| s.shared.get(&("srcpref".to_string(), k)).and_then(Value::as_str);
+        let whole = pref(format!("show|{id}"));
+        for e in episodes {
+            let one = pref(format!("show|{id}|{}|{}", e["season"].as_i64().unwrap_or(0), e["episode"].as_i64().unwrap_or(0)));
+            if one.or(whole).is_some_and(|p| pref_matches(p, e["mediaKey"].as_str().unwrap_or(""))) { e["set"] = json!(true); }
+        }
+    });
+}
+
 /// A show preference's series copy, as (playlist uid, series id).
 fn pref_series(pref: &str) -> Option<(String, String)> {
     let rest = pref.strip_prefix("ep|")?;
@@ -6028,7 +6057,8 @@ fn merge_episodes(episodes: Vec<Value>) -> Vec<Value> {
         };
         let old = merged.entry(key).or_insert_with(|| e.clone());
         if at(&e) > at(old) {
-            *old = e;
+            // A copy that was set stays the one, and goes on from where another was left.
+            if old["set"] == true && e["set"] != true { old["position"] = e["position"].clone(); } else { *old = e; }
         }
     }
     merged.into_values().collect()

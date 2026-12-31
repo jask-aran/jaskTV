@@ -605,6 +605,10 @@ pub struct Play {
     /// Source keys already tried (and left busy) this play, for auto-fallback; cleared only
     /// once this source is actually playing (a first picture during a recovery doesn't count).
     pub tried_sources: Vec<String>,
+    /// The copy that played before this one was picked, for when this one can't be had.
+    pub back_to: Option<String>,
+    /// Sources opened by itself, as the provider kept refusing: it closes again when the film starts after all.
+    pub offered: bool,
     /// A busy exhaustion asked poll to fetch sources for auto-fallback.
     pub fallback_requested: bool,
     /// An add-on's film: which of its copies is on, by its own key, where core said.
@@ -7333,7 +7337,8 @@ impl State {
         if self.play.is_some() || stage_static_client() { return; }
         // Once, when the whole page is there: its copies are read one after another.
         let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()).filter(|p| p.coming.is_empty()) else { return };
-        let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
+        // Not one whose name says what it is: a file read is a file counted, and the film would be refused for minutes.
+        let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.quality == 0 && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
         let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()).filter(|_| missed.len() < 3) else {
             if learned { self.choose_copy_again(); }
             return;
@@ -7448,6 +7453,9 @@ impl State {
             }
             // What each file is: the server probes them (a second or two each, kept), the first dozen not torrents.
             let keys: Vec<String> = list.sources.iter().filter(|x| !matches!(x.origin.as_str(), "torrent" | "addon") && x.probe.is_none())
+                // Never a playlist's: that takes its one stream, which counts as in use for minutes after, also when a press
+                // here cuts the reading off, and the copy that was pressed is refused.
+                .filter(|x| x.origin != "playlist")
                 .map(|x| x.key.clone()).take(12).collect();
             for key in keys {
                 if s.probes.contains_key(&key) { continue; }
@@ -7481,7 +7489,7 @@ impl State {
             if first_arrival && sheet_open && (ui::tv_layout() || tx.focus_visible()) {
                 tx.focus_when_shown(focus_key, true);
             }
-            if s.fallback_pending && (another || !ask) { s.try_fallback_switch(); }
+            if s.fallback_pending && (another || !ask) { s.try_fallback_switch(tx); }
         });
     }
 
@@ -7924,13 +7932,27 @@ haptics::answered(&r);
         self.fetch_sources(&path, true);
     }
 
+    /// An episode that came from another device came alone: the ones after it follow here too.
+    pub(crate) fn queue_what_follows(&mut self) {
+        let Some(p) = self.play.as_ref().filter(|p| p.item.show && p.queue.is_empty()) else { return };
+        let (Some(tmdb), Some(at)) = (p.item.tmdb, p.item.season.zip(p.item.episode)) else { return };
+        let key = p.item.media_key.clone();
+        net::get(&self.handle, &format!("/api/title/show/{tmdb}?{}", self.source_query()), move |s: &mut State, r: Result<model::TitlePage, String>, _| {
+            let (Ok(page), Some(p)) = (r, s.play.as_mut().filter(|p| p.item.media_key == key && p.queue.is_empty())) else { return };
+            p.queue = ui::queue_after(&page, &page.card, at, &key);
+            if p.item.subtitle.is_none() { p.item.subtitle = Some(page.card.title.clone()).filter(|t| !t.is_empty()); }
+        });
+    }
+
     /// Switches playback to another source of the same title, at the current checkpoint.
     pub fn switch_source(&mut self, mut item: Playing) {
         let Some(mut old) = self.play.take() else { return };
         update_checkpoint(&mut old);
         let at_ms = (old.checkpoint * 1000.0) as i64;
         let mut tried = std::mem::take(&mut old.tried_sources);
-        tried.push(old.item.media_key.clone());
+        // One that played well isn't barred: it's what there is to go back to when the new one can't be had.
+        let good = old.opened && old.error.is_none() && old.waits.is_none();
+        let back = if good { tried.retain(|k| *k != old.item.media_key); Some(old.item.media_key.clone()) } else { tried.push(old.item.media_key.clone()); old.back_to.take() };
         save_position(&self.handle, &mut old, true);
         #[cfg(engine)]
         flush_tap(&mut old);
@@ -7946,7 +7968,7 @@ haptics::answered(&r);
         if item.subtitle.is_none() { item.subtitle = old.item.subtitle.clone(); }
         item.next = queue.clone();
         self.play(item, queue);
-        if let Some(p) = &mut self.play { p.tried_sources = tried; }
+        if let Some(p) = &mut self.play { (p.tried_sources, p.back_to) = (tried, back); }
         // No open delay needed here: the new backend's open thread waits for the old backend's
         // jp_close (provider slot released) before connecting — see StreamLease in video.rs.
     }
@@ -7965,7 +7987,7 @@ haptics::answered(&r);
     /// After a busy exhaustion fetched the sources: switch to the best untried non-torrent copy.
     /// Only for the exact play that asked (its media key); the pending state is cleared on
     /// every path out, so a failed or stale fallback never lingers into the next play.
-    fn try_fallback_switch(&mut self) {
+    fn try_fallback_switch(&mut self, tx: &mut Tx) {
         let Some(p) = &self.play else { self.fallback_pending = false; self.fallback_for = None; return };
         if self.fallback_for.as_deref() != Some(p.item.media_key.as_str()) {
             self.fallback_pending = false;
@@ -7981,9 +8003,26 @@ haptics::answered(&r);
         let playlist = |key: &str| key.split_once('|').filter(|(kind, _)| matches!(*kind, "movie" | "ep")).and_then(|(_, rest)| rest.split('|').next()).map(str::to_owned);
         let taken = playlist(&current).filter(|_| p.waits.as_ref().is_some_and(|w| !w.same_playlist_may_work()));
         let tried: Vec<String> = p.tried_sources.clone();
-        let Some(src) = list.sources.iter().find(|x| x.key != current && x.origin != "torrent" && !tried.contains(&x.key) && (taken.is_none() || playlist(&x.key) != taken)
+        // The copy they came from first, then the best of the others.
+        let back = p.back_to.as_deref();
+        let other = |x: &&model::Source| x.key != current && x.origin != "torrent" && !tried.contains(&x.key) && (taken.is_none() || playlist(&x.key) != taken)
             // Core has been through the add-ons' copies already, and never has one fetched unasked.
-            && !(x.origin == "addon" && (current.starts_with("add|") || x.waiting || x.did.as_deref().is_some_and(|d| d != "played")))) else { return };
+            && !(x.origin == "addon" && (current.starts_with("add|") || x.waiting || x.did.as_deref().is_some_and(|d| d != "played")));
+        let Some(src) = list.sources.iter().find(|x| Some(x.key.as_str()) == back && other(x)).or_else(|| list.sources.iter().find(other)) else { return };
+        // The provider won't give its stream: which copy it is to be instead is for whoever watches to say. This one is
+        // asked for all the while.
+        if p.waits.is_some() {
+            let row = format!("play-{}", src.key);
+            if let Some(p) = &mut self.play { p.offered = true; }
+            self.source_note = Some(crate::t!("inuse.pick").into());
+            if !self.player_sources {
+                self.player_sources = true;
+                self.load_downloads();
+                if ui::tv_layout() || tx.focus_visible() { tx.focus_when_shown(row, true); }
+                if let Some(path) = self.sources_target.clone() { self.fetch_sources(&path, true); }
+            }
+            return;
+        }
         let item = Playing { media_key: src.key.clone(), title: p.item.title.clone(), subtitle: p.item.subtitle.clone(),
             tmdb: p.item.tmdb, show: p.item.show, season: p.item.season, episode: p.item.episode, ..Default::default() };
         eprintln!("jasktv: provider busy on {current}; falling back to {}", src.key);
@@ -8073,7 +8112,7 @@ haptics::answered(&r);
             video: Some(video),
             #[cfg(engine)]
             busy_tries: 0,
-            tried_sources: vec![], fallback_requested: false,
+            tried_sources: vec![], back_to: None, offered: false, fallback_requested: false,
             copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
             slow_seen: false, slow_line: None,
         }
@@ -8167,7 +8206,7 @@ haptics::answered(&r);
             video: Some(video),
             #[cfg(engine)]
             busy_tries: 0,
-            tried_sources: vec![], fallback_requested: false,
+            tried_sources: vec![], back_to: None, offered: false, fallback_requested: false,
             copy: None, note: None, finding: false, copy_tries: 0, copy_asked: false, copy_played: false,
             slow_seen: false, slow_line: None,
         });
@@ -11478,6 +11517,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // A backend that has just opened with a track (or is about to pick one, as Exo does) must have
         // the look and timing before this tick reads which line is up.
         if opened_now { s.prime_subtitles(); }
+        if opened_now && s.player_sources && s.play.as_mut().is_some_and(|p| std::mem::take(&mut p.offered)) { s.dismiss_sources(); }
         // A line comes and goes when it is to, not at the next of those.
         let later = s.play.as_ref().filter(|p| s.subtitles_on(p)).map_or(0, |p| s.subtitle_timing(p));
         #[cfg(not(engine))]

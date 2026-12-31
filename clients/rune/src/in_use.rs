@@ -217,7 +217,8 @@ impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
     pub fn words(&self, now: f64) -> (String, String) {
         if self.verdict == "others" { return (crate::t!("inuse.othersTitle").to_string(), crate::t!("inuse.othersBody").to_string()); }
-        if self.verdict == "free" { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
+        // It is refused, whatever the count says: that it's this copy's fault is only likely once that has lasted.
+        if self.verdict == "free" && now - self.since >= LOOK_ELSEWHERE { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
         let Some(e) = &self.ended else { return (crate::t!("inuse.noStreamTitle").to_string(), crate::t!("inuse.startsByItself").to_string()) };
         let device = if e.name.is_empty() { crate::t!("another device") } else { e.name.as_str() };
         let title = if e.read {

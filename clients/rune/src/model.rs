@@ -368,6 +368,8 @@ pub struct Episode {
     pub position: Option<Position>,
     pub intro: Option<[f64; 2]>,
     pub credits: Option<[f64; 2]>,
+    /// Of the episode's copies, the one core plays.
+    pub chosen: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -715,7 +717,7 @@ impl TitlePage {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.own.len(), self.episodes.len()).hash(&mut h);
         for e in self.own.iter().chain(&self.episodes) {
-            (e.season, e.episode).hash(&mut h);
+            (e.season, e.episode, e.chosen).hash(&mut h);
             e.position.as_ref().map(|p| (p.p, p.d, p.t)).hash(&mut h);
             for s in [Some(&e.label), e.name.as_ref(), e.overview.as_ref(), e.still.as_ref(), Some(&e.url), Some(&e.media_key)] {
                 s.hash(&mut h);
@@ -740,7 +742,16 @@ impl TitlePage {
             if o.still.is_none() { o.still = e.still.clone(); }
             if o.overview.is_none() { o.overview = e.overview.clone(); }
             let at = |e: &Episode| e.position.as_ref().filter(|p| p.meaningful()).map_or(0, |p| p.t);
-            if at(e) > at(o) { *o = e.clone(); }
+            // Core's choice is played, from where any copy was left. Without its word: the one watched last.
+            let later = if at(e) > at(o) { e.position.clone() } else { o.position.clone() };
+            if e.chosen && !o.chosen || at(e) > at(o) && !o.chosen {
+                let (name, still, overview) = (o.name.take(), o.still.take(), o.overview.take());
+                *o = e.clone();
+                if o.name.is_none() { o.name = name; }
+                if o.still.is_none() { o.still = still; }
+                if o.overview.is_none() { o.overview = overview; }
+            }
+            if o.chosen { o.position = later; }
         }
         out.into_values().collect()
     }
@@ -891,8 +902,8 @@ pub struct GuideEpisode { pub season: i64, pub episode: i64, pub name: Option<St
 
 
 impl TitlePage {
-    /// A show's episodes from every source, one per (season, episode): your own file where there is one, else the
-    /// playlist's. Each comes with how many sources have it. In season and episode order.
+    /// A show's episodes from every source, one per (season, episode): the copy core plays by itself, from
+    /// where any of them was left; without core's word, your own file, else the playlist's. Each comes with how many sources have it. In season and episode order.
     pub fn waits_for(&self, what: &str) -> bool { self.coming.iter().any(|c| c == what) }
 
     pub fn merged(&self) -> Vec<(Episode, usize)> { self.merged_rows() }
@@ -912,6 +923,23 @@ impl TitlePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-31: a show watched in 4K from the playlist went on with a 1080p file only because that one was the user's own.
+    #[test]
+    fn an_episode_plays_the_copy_core_chose_and_not_always_the_own_file() {
+        let row = |key: &str, chosen: bool, at: Option<(i64, i64)>| Episode { season: 3, episode: 4, media_key: key.into(), chosen,
+            position: at.map(|(p, t)| Position { p, d: 3_000_000, t, ..Default::default() }), ..Default::default() };
+        let page = |own: Episode, list: Episode| TitlePage { own: vec![own], episodes: vec![list], ..Default::default() }.merged();
+        let got = page(Episode { name: Some("Stress".into()), ..row("own:a", false, None) }, row("ep|p|1/4", true, None));
+        assert_eq!((got.len(), got[0].1, got[0].0.media_key.as_str(), got[0].0.name.as_deref()), (1, 2, "ep|p|1/4", Some("Stress")));
+        // It goes on from where the other copy was left, and stays the chosen one.
+        let got = page(row("own:a", false, Some((900_000, 50))), row("ep|p|1/4", true, None));
+        assert_eq!((got[0].0.media_key.as_str(), got[0].0.position.as_ref().map(|p| p.p)), ("ep|p|1/4", Some(900_000)));
+        let got = page(row("own:a", true, None), row("ep|p|1/4", false, Some((900_000, 50))));
+        assert_eq!((got[0].0.media_key.as_str(), got[0].0.position.as_ref().map(|p| p.p)), ("own:a", Some(900_000)));
+        // Without core's word, as it was.
+        assert_eq!(page(row("own:a", false, None), row("ep|p|1/4", false, None))[0].0.media_key, "own:a");
+    }
 
     #[test]
     fn merged_ref_rebuilds_when_an_episode_string_changes_in_place() {
