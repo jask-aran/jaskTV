@@ -657,7 +657,7 @@ impl Link {
         }
     }
 
-    fn save_synced(&self) {
+    fn save_synced(&self) -> bool {
         let _write = self.cache_write.lock().unwrap();
         let v = {
             let s = self.synced.lock().unwrap();
@@ -667,10 +667,14 @@ impl Link {
         };
         let text = v.to_string();
         if std::fs::read_to_string(self.synced_path()).is_ok_and(|old| old == text) {
-            return;
+            return true;
         }
-        if let Err(e) = write_kept(&self.synced_path(), &text) {
-            eprintln!("jasktv-core: can't write {}: {e}", self.synced_path().display());
+        match write_kept(&self.synced_path(), &text) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("jasktv-core: can't write {}: {e}", self.synced_path().display());
+                false
+            }
         }
     }
 
@@ -2306,13 +2310,19 @@ impl Link {
 
     /// Writes or removes a record here at once, internet or not, and then in the account, now or when it can be reached.
     pub fn keep(self: &Arc<Self>, coll: &str, key: &str, value: Option<serde_json::Value>) {
+        let _ = self.keep_ok(coll, key, value);
+    }
+
+    /// As [Self::keep], reporting whether the change reached the disk so a caller can keep its recovery marker until it does.
+    pub(crate) fn keep_ok(self: &Arc<Self>, coll: &str, key: &str, value: Option<serde_json::Value>) -> bool {
         self.hold(&mut self.synced.lock().unwrap(), coll, key, value);
-        self.save_synced();
+        let saved = self.save_synced();
         if coll == "rec" { crate::recordings::run::wake(self); }
         crate::notices::look();
-        if !self.has_account() { return; }
+        if !self.has_account() { return saved; }
         let me = self.clone();
         std::thread::spawn(move || me.send_waiting(false));
+        saved
     }
 
     /// Sends the account what it hasn't got, fifty at a time. One it refuses doesn't hold up the others; without the network

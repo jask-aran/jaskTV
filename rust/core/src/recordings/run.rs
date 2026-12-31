@@ -1410,12 +1410,13 @@ impl Coordinator {
             }
         }
         run.bytes = run.parts.iter().map(|p| p.bytes).sum::<u64>().max(bytes);
-        if is_mine && run.capture_epoch == Some(epoch) {
+        let local_ended = is_mine && run.capture_epoch == Some(epoch);
+        if local_ended {
             run.capture_epoch = None;
             run.stopped = false;
-            acts.push(Act::Unmark { job: job_id.to_string() });
             acts.push(Act::Free { job: job_id.to_string(), epoch });
             if run.pending_restart {
+                acts.push(Act::Unmark { job: job_id.to_string() });
                 run.pending_restart = false;
                 run.status = Status::Planned;
                 run.stopped = false;
@@ -1498,6 +1499,7 @@ impl Coordinator {
                 self.ignore_done.insert(job_id.to_string());
                 let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                 self.remove_asks(job_id, extra, acts);
+                if local_ended { acts.push(Act::Unmark { job: job_id.to_string() }); }
                 self.runs.insert(job_id.to_string(), run);
                 return;
             }
@@ -1509,6 +1511,7 @@ impl Coordinator {
                     acts.push(Act::Part(p.clone()));
                 }
             }
+            if local_ended { acts.push(Act::Unmark { job: job_id.to_string() }); }
             self.runs.insert(job_id.to_string(), run);
             return;
         }
@@ -1575,6 +1578,9 @@ impl Coordinator {
             for p in &self.finished.get(job_id).map(|f| f.parts.clone()).unwrap_or_default() {
                 acts.push(Act::Part(p.clone()));
             }
+        }
+        if local_ended {
+            acts.push(Act::Unmark { job: job_id.to_string() });
         }
     }
 
@@ -2277,6 +2283,8 @@ struct Machine {
     seen_acts: std::collections::BTreeSet<String>,
     seen_done: BTreeMap<String, Value>,
     followers: HashMap<String, Arc<AtomicBool>>,
+    /// Finished records whose write failed; their marker stays until one reaches the disk.
+    unsaved_done: BTreeMap<String, Finished>,
 }
 
 fn me_of(core: &crate::Core) -> String {
@@ -2499,7 +2507,7 @@ fn run_loop(core: Arc<crate::Core>) {
             recovered.push(Input::Recovered { job: e.job, device: me.clone(), lease: Some(e.lease), parts });
         }
     }
-    let mut machine = Machine { core, me, coord, captures: HashMap::new(), active_path, seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new() };
+    let mut machine = Machine { core, me, coord, captures: HashMap::new(), active_path, seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new() };
     let mut last_recs: Option<Vec<(String, Value)>> = None;
     let mut last_use = i64::MIN / 2;
     loop {
@@ -2541,11 +2549,16 @@ fn run_loop(core: Arc<crate::Core>) {
         for act in acts {
             machine.carry(act);
         }
-        if machine.captures.is_empty() && !machine.coord.has_work() {
+        machine.flush_unsaved();
+        if machine.captures.is_empty() && !machine.coord.has_work() && machine.unsaved_done.is_empty() {
             break;
         }
         // Timed work wakes at its point; with nothing timed the runner rests until an input or a changed record wakes it.
-        let wait = machine.coord.next_wake(now).map(|t| Duration::from_millis(t.saturating_sub(now).max(1) as u64));
+        let wait = if machine.unsaved_done.is_empty() {
+            machine.coord.next_wake(now).map(|t| Duration::from_millis(t.saturating_sub(now).max(1) as u64))
+        } else {
+            Some(Duration::from_millis(500))
+        };
         wait_events(wait);
     }
 }
@@ -2781,9 +2794,13 @@ impl Machine {
             }
             Act::Done(finished) => {
                 if let Ok(value) = serde_json::to_value(&finished) {
-                    self.core.link.keep("rec", &format!("done|{}", finished.job), Some(value));
-                    self.send_near(json!({ "type": "rec.done", "job": finished.job, "parts": finished.parts, "state": finished.state }));
-                    self.core.keep_downloads();
+                    if self.core.link.keep_ok("rec", &format!("done|{}", finished.job), Some(value)) {
+                        self.unsaved_done.remove(&finished.job);
+                        self.send_near(json!({ "type": "rec.done", "job": finished.job, "parts": finished.parts, "state": finished.state }));
+                        self.core.keep_downloads();
+                    } else {
+                        self.unsaved_done.insert(finished.job.clone(), finished);
+                    }
                 }
             }
             Act::Control { job, action, holder, by } => {
@@ -2792,6 +2809,10 @@ impl Machine {
                 }
             }
             Act::Unmark { job } => {
+                if self.unsaved_done.contains_key(&job) {
+                    // Keep the recovery marker until the finished record is actually on disk.
+                    return;
+                }
                 if let Some(flag) = self.followers.remove(&job) {
                     flag.store(false, Ordering::SeqCst);
                 }
@@ -2917,6 +2938,23 @@ impl Machine {
                 }
             }
         });
+    }
+
+    fn flush_unsaved(&mut self) {
+        let jobs: Vec<String> = self.unsaved_done.keys().cloned().collect();
+        for job in jobs {
+            let Some(finished) = self.unsaved_done.get(&job).cloned() else { continue };
+            let Ok(value) = serde_json::to_value(&finished) else { continue };
+            if self.core.link.keep_ok("rec", &format!("done|{job}"), Some(value)) {
+                self.unsaved_done.remove(&job);
+                self.send_near(json!({ "type": "rec.done", "job": finished.job, "parts": finished.parts, "state": finished.state }));
+                self.core.keep_downloads();
+                if let Some(flag) = self.followers.remove(&job) {
+                    flag.store(false, Ordering::SeqCst);
+                }
+                self.unmark(&job);
+            }
+        }
     }
 
     fn write_active(&mut self, entry: Option<ActiveEntry>) {
@@ -3750,6 +3788,42 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_record_is_saved_before_its_marker_goes_and_retries_when_the_disk_accepts_it() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-unsaved-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core_with(&dir, json!({ "shared": [] }));
+        let active_path = crate::recordings_routes::active_path(&core);
+        std::fs::create_dir_all(active_path.parent().unwrap()).unwrap();
+        let me = me_of(&core);
+        write_active_entries(&active_path, &[ActiveEntry {
+            job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: None },
+            folder: dir.join("library").to_string_lossy().to_string(), name: "Show".into(), started: T0, files: Some(vec![]),
+        }]);
+        let mut machine = Machine {
+            core: core.clone(), me,
+            coord: Coordinator::new("device-1"), captures: HashMap::new(), active_path: active_path.clone(),
+            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
+        };
+        let finished = Finished { job: "j1".into(), title: "Show".into(), at: T0, end: T0 + HOUR, device: "device-1".into(), state: JobState::Whole, ..Default::default() };
+        let synced = dir.join("synced.json");
+        std::fs::remove_file(&synced).unwrap();
+        std::fs::create_dir(&synced).unwrap();
+        machine.carry(Act::Done(finished));
+        machine.carry(Act::Unmark { job: "j1".into() });
+        assert!(active_path.exists(), "the recovery marker went before the record reached the disk");
+        assert!(machine.unsaved_done.contains_key("j1"));
+        std::fs::remove_dir(&synced).unwrap();
+        machine.flush_unsaved();
+        assert!(machine.unsaved_done.is_empty());
+        assert!(!active_path.exists(), "the marker stayed after the record was saved");
+        let saved = std::fs::read_to_string(&synced).unwrap();
+        assert!(saved.contains("done|j1"), "the retried write did not save the finished record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rule_with_nothing_timed_rests_until_its_records_change() {
         let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let _ = drain_events();
@@ -3798,7 +3872,7 @@ mod tests {
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me),
             captures: HashMap::new(), active_path: dir.join("active.json"),
-            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
         };
         let mut last = None;
         let before = crate::library::free_reads(&folder);
@@ -3891,7 +3965,7 @@ mod tests {
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me),
             captures: HashMap::new(), active_path: dir.join("active.json"),
-            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
         };
         let mut last = None;
         // Past the short read cache the disk now says there is less room than a phone or TV needs to take work.
@@ -3953,7 +4027,7 @@ mod tests {
         let _ = std::fs::create_dir_all(active_path.parent().unwrap());
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
-            active_path: active_path.clone(), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+            active_path: active_path.clone(), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
         };
         let in_list = |name: &str| core.media.as_ref().unwrap().list()["files"].as_array().is_some_and(|fs| fs.iter().any(|f| f["filename"].as_str() == Some(name)));
         std::fs::write(folder.join("Show.ts"), vec![0x47u8; 188]).unwrap();
@@ -4383,7 +4457,7 @@ mod tests {
         let _ = std::fs::create_dir_all(active_path.parent().unwrap());
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
-            active_path, seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+            active_path, seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
         };
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
@@ -4635,7 +4709,7 @@ mod tests {
         let me = me_of(&core);
         let mut machine = Machine {
             core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
-            active_path: crate::recordings_routes::active_path(&core), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+            active_path: crate::recordings_routes::active_path(&core), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(), unsaved_done: BTreeMap::new(),
         };
         let j = job("j1", T0, "src", "1");
         let start = machine.coord.step(T0, &[Input::Fleet(Fleet { main: me, ..Default::default() }), Input::Jobs(vec![j.clone()]), used("src", 1, vec![])]);
