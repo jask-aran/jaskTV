@@ -2770,7 +2770,7 @@ fn deliver_host(node: &Node, outs: Vec<(To, Down)>) {
 
 /// A failure for the local app: a status and a short plain reason, never an address or secret.
 #[derive(Debug)]
-struct Fail {
+pub(super) struct Fail {
     status: u16,
     message: String,
 }
