@@ -7,7 +7,7 @@
 # settings hold as well.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."; repo=$PWD; to=${NIGHTLY_DIR:-/srv/zedtv-nightly}; src=$to/src; key=$repo/.local/nightly.key
-[ -r /etc/set-environment ] && . /etc/set-environment
+set +u; [ -r /etc/set-environment ] && . /etc/set-environment; set -u
 [ -s "$key" ] || { (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$key"); }
 commit=$(git rev-parse main)
 [ "${1:-}" = --now ] || [ "$commit" != "$(cat "$to/www/built" 2>/dev/null || true)" ] || { echo "nothing new since ${commit:0:8}"; exit 0; }
