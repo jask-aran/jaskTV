@@ -759,7 +759,7 @@ fn episodes_open(count: i64, at: i64, keyboard: bool) -> Runtime<State> {
     rt
 }
 
-/// A long show's episodes are merged once for its page and the player's episode sheet, not rebuilt on every frame.
+/// A long show's episodes are merged once for its page, the player's episode sheet and an episode's Sources sheet, not rebuilt on every frame.
 #[test]
 fn a_long_shows_episodes_are_merged_once_across_frames() {
     let mut rt = runtime(|s| {
@@ -778,6 +778,20 @@ fn a_long_shows_episodes_are_merged_once_across_frames() {
     let _ = crate::model::take_merge_builds();
     frames(&mut rt, 10);
     assert_eq!(crate::model::take_merge_builds(), 0, "the player's episode sheet rebuilt the merged episodes on every frame");
+    let mut rt = runtime(|s| {
+        let mut open = library_title(true);
+        let page = open.page.as_mut().unwrap();
+        page.own = (1..=240).map(|e| Episode { season: 1, episode: e, media_key: format!("own:{e}"), label: format!("S1 E{e}"), overview: Some("They go somewhere, and it isn't what they thought. ".repeat(4)), ..Default::default() }).collect();
+        open.season = 1;
+        open.sources = Some(crate::SourcesSheet { episode: Some((1, 5)), expanded: false });
+        s.open.push(open);
+        // An answered sheet with no preferred copy reaches the merged episode's own key.
+        s.sources = Some(("show|p|7".into(), Sources::default()));
+    });
+    frames(&mut rt, 1);
+    let _ = crate::model::take_merge_builds();
+    frames(&mut rt, 10);
+    assert_eq!(crate::model::take_merge_builds(), 0, "the per-episode Sources sheet rebuilt the merged episodes on every frame");
 }
 
 /// What the player's episodes cost with 24 of them and 400. Run it as `title_page_cost`.
