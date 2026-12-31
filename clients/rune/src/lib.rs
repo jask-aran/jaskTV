@@ -7331,15 +7331,14 @@ impl State {
     }
 
     /// Reads what the open film's copies in the playlists are, one after another, so its Sources say so when they're
-    /// opened. Core keeps what it learns: a film is read once. It stops when the page is left or something plays, and once
-    /// three couldn't be read (`missed`): one can be gone, more means the playlist's one stream is in use.
+    /// opened. Core keeps what it learns: a film is read once. It stops when the page is left or something plays. Core
+    /// says what it knows at once, and keeps the others in mind for when no device is in use (`missed`).
     fn read_copies(&mut self, mut missed: Vec<String>, mut learned: bool) {
         if self.play.is_some() || stage_static_client() { return; }
         // Once, when the whole page is there: its copies are read one after another.
         let Some(page) = self.open.last().filter(|o| !o.card.show && o.person.is_none()).and_then(|o| o.page.as_ref()).filter(|p| p.coming.is_empty()) else { return };
-        // Not one whose name says what it is: a file read is a file counted, and the film would be refused for minutes.
-        let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.quality == 0 && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
-        let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()).filter(|_| missed.len() < 3) else {
+        let unread = |c: &&model::Copy| c.media_key.starts_with("movie|") && c.probe.is_none() && !self.probes.contains_key(&c.media_key) && !missed.contains(&c.media_key);
+        let Some(key) = page.copies.iter().take(12).find(unread).map(|c| c.media_key.clone()).filter(|_| missed.len() < 12) else {
             if learned { self.choose_copy_again(); }
             return;
         };
@@ -7451,11 +7450,9 @@ impl State {
                 }
                 return;
             }
-            // What each file is: the server probes them (a second or two each, kept), the first dozen not torrents.
+            // What each file is, the first dozen not torrents: core says it at once when it knows. A playlist's it reads
+            // later, when no device is in use, as that takes the one stream (core's `may_look`).
             let keys: Vec<String> = list.sources.iter().filter(|x| !matches!(x.origin.as_str(), "torrent" | "addon") && x.probe.is_none())
-                // Never a playlist's: that takes its one stream, which counts as in use for minutes after, also when a press
-                // here cuts the reading off, and the copy that was pressed is refused.
-                .filter(|x| x.origin != "playlist")
                 .map(|x| x.key.clone()).take(12).collect();
             for key in keys {
                 if s.probes.contains_key(&key) { continue; }

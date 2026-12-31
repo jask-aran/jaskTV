@@ -136,6 +136,8 @@ pub struct Api {
     model_partial: Mutex<HashMap<(String, bool), [f64; 2]>>,
     /// Episodes the idle pass couldn't open, and when.
     idle_dead: Mutex<HashMap<String, Instant>>,
+    /// Files a page would say more of, not read yet as a device was in use (`idle_files`).
+    wanted_files: Mutex<Vec<String>>,
     rankings: Mutex<HashMap<&'static str, (Instant, Arc<Vec<(&'static str, Vec<i64>)>>)>>,
     series: Mutex<HashMap<String, (Instant, Arc<Vec<series::Episode>>)>>,
     series_refreshes: Arc<Mutex<HashMap<String, Instant>>>,
@@ -1088,6 +1090,7 @@ impl Api {
             model_partial: Mutex::new(HashMap::new()),
             rankings: Mutex::new(HashMap::new()),
             idle_dead: Mutex::new(HashMap::new()),
+            wanted_files: Mutex::default(),
             series: Mutex::new(HashMap::new()),
             series_refreshes: Arc::new(Mutex::new(HashMap::new())),
             probes: Mutex::new(sources::KeptMap::default()),
@@ -2510,6 +2513,7 @@ impl Api {
             if served {
                 rest = Some(Duration::from_secs(60));
             }
+            if !served && api.idle_files(&core) { rest = None; }
             for show_id in if served { Vec::new() } else { api.idle_targets(&core) } {
                 match api.idle_show(&core, show_id) {
                     IdleShow::Nothing => continue,
@@ -2528,6 +2532,43 @@ impl Api {
             *api.skips_rest.lock().unwrap() = rest.map(|d| (Instant::now() + d, played));
             api.skips_busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Reads what files are, for the pages they'll be on: those a page has asked for, then every copy of the films on the
+    /// watchlist and of those being watched. (A playlist tells it of nearly all episodes by itself.) One after another in one
+    /// go, as the provider counts them together. Whether any was read.
+    fn idle_files(&self, core: &Core) -> bool {
+        let Some(ix) = self.index() else { return false };
+        let mut keys = std::mem::take(&mut *self.wanted_files.lock().unwrap());
+        let mut films: Vec<i64> = self.watchlisted(core, &ix).into_iter().filter(|&(show, _)| !show).map(|(_, id)| id).collect();
+        films.extend(self.positions(core).iter().filter(|(k, v)| k.starts_with("movie|") && meaningful(v) && !finished(v)).filter_map(|(k, _)| {
+            let mut parts = k.splitn(3, '|').skip(1);
+            let (uid, stream) = (parts.next()?, parts.next()?);
+            ix.film_of(ix.logins.iter().position(|l| l.uid == uid)?, stream)
+        }));
+        for id in films {
+            keys.extend(ix.films(id).into_iter().take(12).map(|c| format!("movie|{}|{}", ix.logins[c.login].uid, c.stream)));
+        }
+        let mut seen = HashSet::new();
+        keys.retain(|k| seen.insert(k.clone()));
+        let (mut read, mut missed) = (0, 0);
+        for key in &keys {
+            if crate::skips::idle_rests() || missed >= 3 || read >= 60 { break; }
+            if self.file_known(key).is_some() || self.idle_dead.lock().unwrap().contains_key(key) { continue; }
+            if self.probe_here(core, &ix, key, Duration::ZERO).is_some() {
+                read += 1;
+            } else {
+                missed += 1;
+                // Refused as someone came back is no fault of the file's.
+                if !crate::skips::idle_rests() { self.idle_dead.lock().unwrap().insert(key.clone(), Instant::now()); }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        // What a page asked for and wasn't reached is still wanted.
+        let left: Vec<String> = keys.into_iter().filter(|k| self.file_known(k).is_none()).take(300).collect();
+        *self.wanted_files.lock().unwrap() = left;
+        if read > 0 { eprintln!("api: read what {read} files are, with nobody about"); }
+        read > 0
     }
 
     /// The shows on the watchlist, every one, and no others.
@@ -3912,7 +3953,13 @@ impl Api {
                 self.file_learned(key, v);
                 return known();
             }
-            self.probe_here(core, ix, key, wait.saturating_sub(started.elapsed()))
+            let found = self.probe_here(core, ix, key, wait.saturating_sub(started.elapsed()));
+            // Someone wanted to know: it's read when nobody is about (`idle_files`).
+            if found.is_none() && login_of(core, key).is_some() {
+                let mut wanted = self.wanted_files.lock().unwrap();
+                if wanted.len() < 300 && !wanted.iter().any(|k| k == key) { wanted.push(key.to_string()); }
+            }
+            found
         })
     }
 
@@ -5793,9 +5840,15 @@ fn login_of(core: &Core, key: &str) -> Option<String> {
     })
 }
 
+/// Whether core may open something of a playlist's only to see what it is: its picture, its size, whether a channel is on.
+/// The provider counts what was read as a stream for minutes, also when a press cuts it off, and refuses what was pressed.
+/// So with one stream to an account that waits, as finding intros does, until no device has been in use for a while.
+pub(crate) fn may_look(allowed: usize, in_use: bool) -> bool { allowed > 1 || !in_use }
+
 /// A playlist login for background work, once no device of the account is on it (logins.rs) and the account reports no
 /// stream open (gate.rs).
 fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Lease<'static>> {
+    if kind == Kind::Look && !may_look(core.provider.streams_allowed(login), crate::skips::idle_rests()) { return None; }
     GATE.background(login, kind, wait, |free| {
         if core.link.in_app() {
             // The home server knows of every device, and asks the provider itself.

@@ -124,6 +124,14 @@ mod tests {
     }
     const LONG: i64 = 1_000_000;
 
+    /// 2026-12-31: a press was refused for minutes as core had just been reading how large the copies are.
+    #[test]
+    fn with_one_stream_nothing_is_read_while_a_device_is_in_use() {
+        assert!(!super::super::may_look(1, true) && !super::super::may_look(0, true));
+        assert!(super::super::may_look(1, false), "once nobody is about");
+        assert!(super::super::may_look(2, true), "an account with a stream to spare can");
+    }
+
     /// A copy that was set stays the one that plays, from where another was left; without one it's the copy watched last.
     #[test]
     fn a_set_copy_goes_on_from_where_another_was_left() {

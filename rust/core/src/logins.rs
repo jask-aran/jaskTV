@@ -1026,6 +1026,10 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         Use::Save => Kind::Save,
         _ => Kind::Idle,
     };
+    // An app with an older core asks while it is in use itself.
+    if kind == Kind::Look && !crate::api::may_look(core.provider.streams_allowed(&login), crate::skips::idle_rests()) {
+        return (200, json!({ "leave": false }));
+    }
     let just_ended = {
         let mut state = LOGINS.state.lock().unwrap();
         let now = Instant::now();
