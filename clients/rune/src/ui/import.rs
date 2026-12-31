@@ -357,12 +357,13 @@ fn secrets_toggle(s: &State, name: &'static str) -> El {
 
 fn file_source(s: &State, source: &'static str) -> Vec<El> {
     let mut out = Vec::new();
-    if source == "nuvio" {
-        out.push(secrets_toggle(s, "Include passwords and keys from the backup"));
-    }
     if on_tv() {
+        // No file can be chosen here, so a switch for what the file holds would do nothing.
         out.push(label(OPEN_TV, if on_tv() { tv_metrics::BODY } else { 14.0 }, 500.0, c(INK)).wrap());
         return out;
+    }
+    if source == "nuvio" {
+        out.push(secrets_toggle(s, "Include passwords and keys from the backup"));
     }
     if let Some(name) = &s.ext.import.file_name {
         out.push(label(format!("Chosen file: {name}"), if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 500.0, c(0xDADADA)).wrap());
@@ -706,6 +707,7 @@ mod tests {
         if on_tv() {
             assert!(says(&rt, OPEN_TV), "the TV is shown where to open the file");
             assert!(rt.presented("import-pick-file").is_none(), "a TV has no file picker");
+            assert!(rt.presented("toggle-import-secrets").is_none(), "a TV can't choose the backup, so the secrets switch would do nothing");
             click(&mut rt, "import-source-tivimate");
             assert!(says(&rt, OPEN_TV), "the same for TiviMate");
             assert!(rt.presented("import-pick-file").is_none());
