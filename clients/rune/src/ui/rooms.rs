@@ -454,10 +454,10 @@ pub(crate) fn player_chrome(s: &State, w: f32, h: f32, safe: [f32; 4], playing: 
     let phone = phone_layout() && !on_tv();
     let tv = on_tv();
     let layer_open = rooms::is_open(s);
-    let shown = s.play.as_ref().is_some_and(|p| p.controls_shown(s.clock, playing));
     let out = rooms::with_chrome(s, |chrome| {
         let in_room = chrome.in_room;
-        if !shown && chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
+        // No empty full-size layer over the picture: something must actually go in it.
+        if chrome.toast.is_none() && !(in_room && !layer_open) { return None; }
         let mut root = el().key("player-room-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full();
         let top = (safe[0] + 12.0).max(16.0);
         let right = (safe[1] + 14.0).max(16.0);
@@ -1232,9 +1232,9 @@ mod tests {
         }
     }
 
-    /// With no room and the controls hidden, the player builds no empty room layer; showing the controls brings it back.
+    /// With no room, toast or controls, a player builds no empty room layer, shown or hidden; a room brings it back.
     #[test]
-    fn a_hidden_player_with_no_room_builds_no_empty_room_layer() {
+    fn a_player_with_no_room_builds_no_empty_room_layer() {
         let mut rt = full_runtime_at(layout_size(), |s| {
             s.play(crate::Playing { title: "Dune: Part Two".into(), media_key: "movie|1|1".into(), ..Default::default() }, vec![]);
         }, false);
@@ -1246,14 +1246,36 @@ mod tests {
         assert!(!has(&rt, "player-room-layer"), "no empty room layer is mounted");
         rt.update(|s, _| { if let Some(p) = &mut s.play { p.tv_controls_hidden = false; p.controls_pinned = true; } });
         for _ in 0..3 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
-        assert!(take_room_layers() > 0, "a shown player still builds its room layer");
-        assert!(has(&rt, "player-room-layer"));
+        assert_eq!(take_room_layers(), 0, "the shown player built its empty room layer every frame");
+        assert!(!has(&rt, "player-room-layer"), "no empty room layer is mounted with nothing in it");
         if has(&rt, "player-room") { assert!(has(&rt, "player-room")); }
         else {
             assert!(has(&rt, "player-more"), "a full row carries Watch together behind More");
             press_key(&mut rt, "player-more");
             assert!(has(&rt, "more-room"));
         }
+        rt.update(|s, _| { let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false)); });
+        for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert!(take_room_layers() > 0, "a room brings the overlay layer back");
+        assert!(has(&rt, "player-room-layer") && (has(&rt, "room-side") || has(&rt, "room-over")));
+    }
+
+    /// On Home with nothing going on, none of the over-page room, clash or Multiview layers is in the tree.
+    #[test]
+    fn home_carries_no_empty_room_clash_or_multiview_layer() {
+        let mut rt = full_runtime(|_| {}, false);
+        let _ = take_room_layers();
+        for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
+        assert_eq!(take_room_layers(), 0);
+        for key in ["player-room-layer", "room-layer", "rec-clash", "mv-chooser", "live-banner", "taken-scrim"] {
+            assert!(!has(&rt, key), "Home mounts no empty {key}");
+        }
+        rt.update(|s, _| rooms::open(s));
+        settle(&mut rt);
+        assert!(has(&rt, "room-layer"), "an open room sheet is drawn on Home");
+        rt.update(|s, _| rooms::close(s));
+        settle(&mut rt);
+        assert!(!has(&rt, "room-layer"), "closing the room removes its layer");
     }
 
     /// The reaction bubble pins to the right only on TV and computer, and the Watch together button shows only
