@@ -2578,12 +2578,12 @@ fn recover_files(core: &crate::Core, me: &str, e: &ActiveEntry, now: i64) -> Vec
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(now)
-            .clamp(e.started, now);
+            .clamp(e.started.min(now), now);
         let _ = capture::mend(&path);
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         parts.push(Part {
             job: e.job.clone(), index: 0, device: me.to_string(), epoch: e.lease.epoch, root: root.clone(),
-            file: file.clone(), bytes: len, started: e.started, ended, state: PartState::Part, why: Some("restart".into()),
+            file: file.clone(), bytes: len, started: e.started.min(now), ended, state: PartState::Part, why: Some("restart".into()),
         });
     }
     parts
@@ -3650,6 +3650,11 @@ mod tests {
     }
 
     fn recording_core(dir: &std::path::Path, r: &Rule) -> Arc<crate::Core> {
+        let synced = json!({ "profiles": true, "reminders": true, "shared": [["rec", format!("rule|{}", r.id), serde_json::to_value(r).unwrap()]] });
+        recording_core_with(dir, synced)
+    }
+
+    fn recording_core_with(dir: &Path, synced: Value) -> Arc<crate::Core> {
         std::fs::create_dir_all(dir).unwrap();
         let account = "https://account.example.invalid";
         let saved = json!({
@@ -3663,7 +3668,6 @@ mod tests {
             "tag": "tagtag12"
         });
         std::fs::write(dir.join("state.json"), saved.to_string()).unwrap();
-        let synced = json!({ "profiles": true, "reminders": true, "shared": [["rec", format!("rule|{}", r.id), serde_json::to_value(r).unwrap()]] });
         std::fs::write(dir.join("synced.json"), synced.to_string()).unwrap();
         let link = crate::link::Link::load(dir.join("state.json"), account, 7000, "full", vec![]);
         let provider = crate::provider::Provider::new(dir.join("cache/provider"), link.clone(), false);
@@ -4205,30 +4209,36 @@ mod tests {
     }
     #[test]
     fn recovery_repairs_and_adopts_only_the_exact_files_the_capture_recorded() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
         let dir = std::env::temp_dir().join(format!("jasktv-run-recover-{}-{}", std::process::id(), crate::link::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
-        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
-            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
-            by: who("device-1", "Sam"), ..Default::default() };
-        let core = recording_core(&dir, &r);
+        // With no jobs left the runner finishes the recovered part and rests after one round.
+        let core = recording_core_with(&dir, json!({ "shared": [] }));
         let folder = folder_of(&core);
         std::fs::create_dir_all(&folder).unwrap();
         let good = folder.join("Show.ts");
         let other = folder.join("Show-other.ts");
-        std::fs::write(&good, vec![0x47u8; 376]).unwrap();
+        std::fs::write(&good, vec![0x47u8; 381]).unwrap();
         std::fs::write(&other, vec![0x47u8; 5]).unwrap();
         let me = me_of(&core);
         let e = ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: None },
             folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: Some(vec!["Show.ts".into()]),
         };
-        let parts = recover_files(&core, &me, &e, T0 + 1000);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].file, "Show.ts");
+        let legacy = ActiveEntry { job: "j2".into(), lease: Lease { job: "j2".into(), ..e.lease.clone() }, files: None, ..e.clone() };
+        let marker = crate::recordings_routes::active_path(&core);
+        write_active_entries(&marker, &[e, legacy]);
+        assert!(marker.exists());
+        run_loop(core.clone());
+        assert!(!marker.exists());
+        let done: Finished = serde_json::from_value(core.link.shared("rec", "done|j1").unwrap()).unwrap();
+        assert_eq!(done.parts.len(), 1);
+        assert_eq!(done.parts[0].file, "Show.ts");
+        assert_eq!(done.parts[0].bytes, 376);
+        assert_eq!(std::fs::metadata(&good).unwrap().len(), 376);
+        assert!(core.link.shared("rec", "done|j2").is_none(), "a marker without an exact file list adopted a file");
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 5, "an unrelated file sharing the name prefix was repaired");
-        let legacy = ActiveEntry { files: None, ..e };
-        assert!(recover_files(&core, &me, &legacy, T0 + 1000).is_empty(), "a marker without an exact file list adopted a file");
-        assert_eq!(std::fs::metadata(&other).unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4469,4 +4479,61 @@ mod tests {
         assert!(denied.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")));
     }
 
+    #[test]
+    fn a_capture_keeps_its_own_folder_when_the_library_moves_before_removal() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-root-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = tiny_http::Server::http((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let playlist = json!({ "kind": "XTREAM", "url": base, "username": "", "password": "", "enabled": true });
+        let core = recording_core_with(&dir, json!({ "pl": { "src": playlist }, "shared": [] }));
+        let serving = std::thread::spawn(move || {
+            let list = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(list.url().ends_with(".m3u8"));
+            let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\npart.ts\n#EXT-X-ENDLIST\n";
+            list.respond(tiny_http::Response::from_string(text)).unwrap();
+            let part = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(part.url().ends_with("part.ts"));
+            part.respond(tiny_http::Response::from_data(vec![0x47u8; 188])).unwrap();
+        });
+        let me = me_of(&core);
+        let mut machine = Machine {
+            core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
+            active_path: crate::recordings_routes::active_path(&core), seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+        };
+        let j = job("j1", T0, "src", "1");
+        let start = machine.coord.step(T0, &[Input::Fleet(Fleet { main: me, ..Default::default() }), Input::Jobs(vec![j.clone()]), used("src", 1, vec![])]);
+        let epoch = has_start(&start, "j1").unwrap();
+        let old = folder_of(&core);
+        machine.start_capture(j, epoch, false);
+        let limit = Instant::now() + Duration::from_secs(12);
+        let ended = loop {
+            if let Some(event) = drain_events().into_iter().find(|i| matches!(i, Input::Ended { job, .. } if job == "j1")) { break event; }
+            assert!(Instant::now() < limit, "the capture did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        serving.join().unwrap();
+        for act in machine.coord.step(T0 + 1000, &[ended]) {
+            machine.carry(act);
+        }
+        let done: Finished = serde_json::from_value(core.link.shared("rec", "done|j1").unwrap()).unwrap();
+        assert_eq!(done.parts.len(), 1);
+        let part = &done.parts[0];
+        assert_eq!(part.root, crate::recordings_routes::root_id(&old));
+        let recorded = old.join(&part.file);
+        assert_eq!(std::fs::read(&recorded).unwrap(), vec![0x47u8; 188]);
+        let new = dir.join("new-library");
+        std::fs::create_dir_all(&new).unwrap();
+        core.library.as_ref().unwrap().choose(|c| c.dir = new.to_string_lossy().into_owned());
+        let other = new.join(&part.file);
+        std::fs::write(&other, vec![0x48u8; 188]).unwrap();
+        let (code, reply) = crate::recordings_routes::answer(&core, &["j1", "remove"], &Default::default(), Some(b"{}"));
+        assert_eq!(code, 200, "{reply}");
+        assert!(!recorded.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), vec![0x48u8; 188]);
+        assert!(core.link.shared("rec", "done|j1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
