@@ -9994,6 +9994,12 @@ fn player(s: &State, p: &Play, w: f32, h: f32, safe: [f32; 4], touch: bool) -> E
         if p.loading() { root = root.children(live::opening(s, p, ring, if tv { 0.85 } else { 1.0 })); }
     }
     if single_view {
+        if let Some(busy) = p.in_use.mending.filter(|_| p.waits.is_none()) {
+            // Clear of the title and the clock, which the controls have at the top.
+            root = root.child(row().key("mending").pin(None, Some(if phone { 76.0 } else { 100.0 }), Some(if phone { 16.0 } else { 24.0 }), None).inert().h(34.0).px(14.0).gap(8.0).items_center().radius(17.0).fill(black(0.72))
+                .role("status").label(crate::t!("inuse.mending"))
+                .child(icon(&icons::NO_SIGNAL, 17.0).color(c(0xFFC861))).child(label(if busy { crate::t!("inuse.mendingBusy") } else { crate::t!("inuse.mending") }, if tv { 16.0 } else { 13.5 }, 600.0, Color::WHITE)));
+        }
         if let Some((note, _)) = &p.note {
             // Under the title, which the controls have at the top.
             root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), None).pt(if phone { 76.0 } else { 92.0 }).px(20.0).items_center().inert()

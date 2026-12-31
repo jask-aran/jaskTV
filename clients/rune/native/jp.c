@@ -187,6 +187,8 @@ typedef struct Jp {
     int live;
     double seek_to;
     int vserial, aserial, failed;
+    // `failed` is only that reading stopped, which a later read may undo.
+    int read_failed;
     int black_watch, black_seen, black_missed; ULONGLONG black_at; volatile LONG black;
     double start;
     // The picture decoder. vpar/vtb rebuild it in software. Until it gives its first picture (`decided`), the
@@ -1416,7 +1418,7 @@ static DWORD WINAPI demux(void *arg) {
             ReleaseSRWLockExclusive(&j->lock);
             int r = seek_keyframe(j, t, forward);
             AcquireSRWLockExclusive(&j->lock);
-            if (serial == j->serial) j->failed = r < 0;
+            if (serial == j->serial) { j->failed = r < 0; j->read_failed = 0; }
             WakeAllConditionVariable(&j->moved);
             ReleaseSRWLockExclusive(&j->lock);
             continue;
@@ -1455,6 +1457,7 @@ static DWORD WINAPI demux(void *arg) {
                     char error[AV_ERROR_MAX_STRING_SIZE];
                     av_strerror(r, error, sizeof error);
                     fprintf(stderr, "jasktv: demux read failed (%s)\n", error);
+                    j->read_failed = 1;
                 }
                 j->failed = 1;
             }
@@ -1462,6 +1465,8 @@ static DWORD WINAPI demux(void *arg) {
             ReleaseSRWLockExclusive(&j->lock);
             continue;
         }
+        // It comes again: what couldn't be read a moment ago was only the connection.
+        if (j->read_failed) j->failed = j->read_failed = 0;
         InterlockedAdd64(&j->bytes_read, pkt->size);
         if (pkt->stream_index == j->vi) {
             int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
@@ -1807,14 +1812,16 @@ __declspec(dllexport) void jp_watch_black(Jp *j) { j->black_watch = 1; }
 // 0: not settled, 1: there's a picture (or no telling), 2: black.
 __declspec(dllexport) int jp_black(Jp *j) { return (int)j->black; }
 
-// The next picture: 1 (fills *out), 0 (none yet), -1 (the end), -2 (decoder error).
+// Whether pictures ended because nothing more could be read.
+__declspec(dllexport) int jp_read_failed(Jp *j) { return j->read_failed; }
+
+// The next picture: 1 (fills *out), 0 (none yet), -1 (the end), -2 (decoder error, or jp_read_failed).
 __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
     for (int spins = 0; spins < 64; spins++) {
         AcquireSRWLockShared(&j->lock);
         int serial = j->serial, failed = j->failed;
         ReleaseSRWLockShared(&j->lock);
         out->serial = serial;
-        if (failed) return -2;
         if (serial != j->vserial) {
             avcodec_flush_buffers(j->vdec); j->vserial = serial;
             q_clear(&j->replay); q_clear(&j->redo);
@@ -1877,7 +1884,8 @@ __declspec(dllexport) int jp_next_video(Jp *j, JpVideo *out, int ms) {
         // Packets the old decoder saw first, after a switch to software.
         AVPacket *p = NULL;
         if (j->redo.head) p = q_take(&j->redo);
-        else if (!take(j, &j->vq, ms, &p, serial)) return 0;
+        // Reading has stopped: only when all that was read has been shown.
+        else if (!take(j, &j->vq, failed ? 0 : ms, &p, serial)) return failed ? -2 : 0;
         int behind = (int)j->behind;
         if (behind != j->skipping) {
             j->vdec->skip_frame = behind ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;

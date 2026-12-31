@@ -195,7 +195,7 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     // What stands over the ring, near enough: what is on, a line of words and the box to type in. A TV that is away says of a
     // box only when it takes text from away.
     let typed = p["textEntry"].is_object();
-    let about_h = if on.is_some() { 90.0 } else { 0.0 } + if word.is_some() { 46.0 } else { 0.0 } + if typed { 92.0 } else { 0.0 };
+    let about_h = if on.is_some() { 136.0 } else { 0.0 } + if word.is_some() { 46.0 } else { 0.0 } + if typed { 92.0 } else { 0.0 };
     let side = if phone { 44.0 } else { 34.0 };
     let high = if receiver { 1.0 + UNDER_RING + ROUND } else { HIGH };
     let keys_high = if receiver { 1.0 } else { HIGH - 1.0 - UNDER_RING };
@@ -223,6 +223,8 @@ pub(super) fn remote(s: &State, device: &Value, w: f32, h: f32) -> El {
     // Straight under the name, clear of a phone's keyboard.
     let box_ = super::typing::remote_box(s, p).map(|b| col().w(wide).child(b));
     let about = (on.is_some() || word.is_some()).then(|| col().w(wide).gap(12.0).items_center().children(on.as_ref().map(|on| playing_there(s, device, on, if phone && !beside { wide.min(d.max(300.0)) } else { wide })))
+        // Someone else's is taken from the list, which asks first.
+        .children(on.as_ref().filter(|on| on.mine || receiver).and_then(|_| super::watch_here(id, device)).map(|take| super::act("remote-watch-here".into(), &icons::PLAY, crate::t!("Watch here"), true, Some(Box::new(move |s, _| take(s))))))
         .children(word.map(|t| label(t, 13.0, 400.0, white(0.68)).wrap().align(rune::Align::Center).max_w(wide))));
 
     if phone && beside {

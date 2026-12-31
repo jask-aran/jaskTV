@@ -89,3 +89,4 @@ icon!(GEAR, r#"<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width=
 // A ring, and a third of it from the top.
 icon!(RING, r#"<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" fill="none"/>"#);
 icon!(RING_PART, r#"<path d="M12 3A9 9 0 0 1 19.79 16.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" fill="none"/>"#);
+icon!(NO_SIGNAL, r#"<path d="M5 12.500a10 10 0 0 1 4-2.300M15.500 10.400a10 10 0 0 1 3.500 2.100M2 8.800a15 15 0 0 1 5.300-3M11 4.900a15 15 0 0 1 11 3.900M8.500 16.100a5 5 0 0 1 7 0M3 3l18 18" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="19.500" r="1.300" fill="currentColor"/>"#);

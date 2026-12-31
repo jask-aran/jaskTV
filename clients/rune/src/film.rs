@@ -5,8 +5,12 @@
 //!
 //! Stopping writes what surrounds the position to disk, with the parts a player opens a file by. Playing it again
 //! starts from that at once, while the connection is made behind it.
+//!
+//! A film that plays doesn't end with its connection. What there is goes on being played while it is asked for again, the
+//! player says so (`Line`), and only one with nothing left to play stands still.
 #![cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
 
+use crate::in_use::Line;
 use crate::remote::{Fail, Got, Remote};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +30,10 @@ const LEAD: f64 = 10.0;
 const MAGIC: &[u8; 8] = b"JTVFILM1";
 /// What one kept film may take on disk, and how many are kept.
 const SAVED: (u64, usize) = if cfg!(target_os = "android") { (96 << 20, 4) } else { (128 << 20, 10) };
+
+/// How long an answer that can't be this film is taken for a passing one while it plays: a provider whose stream is taken
+/// may send a clip that says so, or nothing it means.
+const PASSING: Duration = if cfg!(test) { Duration::from_millis(800) } else { Duration::from_secs(20) };
 
 type Block = Arc<Vec<u8>>;
 
@@ -50,6 +58,10 @@ struct State {
     coming: Range<u64>,
     from_disk: bool,
     failed: Option<Fail>,
+    /// Since when it can't be read on, though it plays.
+    lost: Option<Instant>,
+    /// Since when the player has waited for what isn't there.
+    dry: Option<Instant>,
     /// Since when the provider has said it is busy.
     busy: Option<Instant>,
     /// The status of the last answer that wasn't the film; none since anything of it came.
@@ -97,7 +109,16 @@ impl State {
         if block >= here { block - here } else { (here - block) * 2 }
     }
 
+    fn line(&self) -> Option<Line> {
+        let (since, busy) = self.lost.map(|at| (at, false)).or(self.busy.map(|at| (at, true)))?;
+        let at = self.busy.map_or(since, |b| b.min(since));
+        Some(Line { since: at.elapsed(), busy: busy || self.busy.is_some(), dry: self.dry.is_some_and(|d| d.elapsed() > Duration::from_millis(400)) })
+    }
+
     /// The first byte worth fetching, having made room for it.
+    /// It plays, or is about to from what was kept of it.
+    fn under_way(&self) -> bool { self.playing || self.from_disk }
+
     fn next(&mut self) -> Option<u64> {
         let end = match self.rate() {
             Some(rate) => self.want.saturating_add((rate * self.ahead) as u64),
@@ -189,15 +210,17 @@ impl Shared {
 
     /// `one`: of a playlist that has one stream.
     fn fill(&self, url: String, to: String, delay: Duration, one: bool) {
-        let Some(mut remote) = Remote::new(&url, crate::remote::USER_AGENT) else {
+        // A playlist's one stream can stay taken for minutes after a film elsewhere has stopped (the player says so
+        // meanwhile). An add-on's copy that is busy has others to go to.
+        let anew = || Remote::new(&url, crate::remote::USER_AGENT).map(|mut r| { if one { r.patience = Duration::from_secs(3600); } r });
+        let Some(mut remote) = anew() else {
             lock(&self.state).refused = true;
             self.moved.notify_all();
             return;
         };
         remote.leads_to(&to);
-        // A playlist's one stream can stay taken for minutes after a film elsewhere has stopped (the player says so
-        // meanwhile). An add-on's copy that is busy has others to go to.
-        if one { remote.patience = Duration::from_secs(3600); }
+        // Connections of those before, and how often it was asked for again.
+        let (mut before, mut tries) = ((0, 0), 0u64);
         let mut buf = vec![0u8; 64 * 1024];
         let mut st = lock(&self.state);
         let until = Instant::now() + delay;
@@ -211,7 +234,33 @@ impl Shared {
             let room = (BLOCK - at % BLOCK).min(buf.len() as u64) as usize;
             let got = remote.read(at, &mut buf[..room]);
             st = lock(&self.state);
-            (st.connections, st.jumps_kept, st.busy) = (remote.connections, remote.jumps_kept, remote.busy_since);
+            (st.connections, st.jumps_kept, st.busy) = (before.0 + remote.connections, before.1 + remote.jumps_kept, remote.busy_since);
+            let passing = st.under_way() && st.lost.is_none_or(|at| at.elapsed() < PASSING || (st.playing && st.dry.is_none()));
+            // A clip instead of the film, which says that the stream is taken. One of its own size is a newer copy: that is
+            // taken as it is, as a second connection would be refused for as long as this one is counted.
+            let other = remote.size().is_some_and(|size| st.size.is_some_and(|s| size < s / 4));
+            // A film is only given up for good for what a later answer won't change, and 409 is core's: another device has it.
+            let lost = match got {
+                _ if other => passing,
+                Ok(Got::End) | Err(Fail::Network) => st.under_way(),
+                Err(Fail::Status(409)) => false,
+                Err(Fail::Unsupported | Fail::Status(401 | 404 | 410)) => passing,
+                Err(Fail::Status(_)) => st.under_way(),
+                Ok(_) => false,
+            };
+            if lost {
+                if let Err(Fail::Status(code)) = got { st.said = Some(code); }
+                if st.lost.is_none() { eprintln!("jasktv: the film's connection is lost ({}); what there is plays on", if other { "a clip came instead".into() } else { format!("{got:?}") }); }
+                st.lost.get_or_insert_with(Instant::now);
+                before = (st.connections, st.jumps_kept);
+                // Its address may have run out: from the start, to where that leads now.
+                if let Some(r) = anew() { remote = r; }
+                self.moved.notify_all();
+                tries += 1;
+                let until = Instant::now() + if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(tries.min(5)) };
+                while !st.quit && Instant::now() < until { st = self.wait(st, until.saturating_duration_since(Instant::now())); }
+                continue;
+            }
             if let Some(size) = remote.size() && st.size != Some(size) {
                 let another = st.size.replace(size).is_some();
                 self.moved.notify_all();
@@ -222,13 +271,17 @@ impl Shared {
                     st.blocks.clear();
                     st.pins.clear();
                     st.coming = 0..0;
-                    (st.from_disk, st.playing, st.want) = (false, false, 0);
+                    (st.from_disk, st.playing, st.want, st.lost) = (false, false, 0, None);
                     st.failed = Some(Fail::Network);
                     continue;
                 }
             }
             match got {
-                Ok(Got::Bytes(n)) => { st.said = None; st.add(at, &buf[..n]); st.network += n as u64; self.moved.notify_all(); }
+                Ok(Got::Bytes(n)) => {
+                    if let Some(at) = st.lost.take() { eprintln!("jasktv: the film comes again, after {:.0} s", at.elapsed().as_secs_f64()); }
+                    (st.said, tries) = (None, 0);
+                    st.add(at, &buf[..n]); st.network += n as u64; self.moved.notify_all();
+                }
                 Ok(Got::Waiting) => {}
                 Ok(Got::End) => { st.failed = Some(Fail::Network); self.moved.notify_all(); }
                 Err(Fail::Unsupported) => { st.refused = true; self.moved.notify_all(); }
@@ -253,7 +306,7 @@ impl Film {
     fn open_at(dir: Option<PathBuf>, key: &str, url: &str, to: &str, limit: u64, delay: Duration) -> Film {
         let file = dir.map(|d| d.join(name(key)));
         let mut st = State { size: None, blocks: BTreeMap::new(), pins: BTreeSet::new(), want: 0, jumped: 0, marks: vec![], playing: false,
-            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, busy: None, said: None, refused: false,
+            position: 0.0, duration: 0.0, limit: limit.max(8 * BLOCK), ahead: 300.0, coming: 0..0, from_disk: false, failed: None, lost: None, dry: None, busy: None, said: None, refused: false,
             network: 0, connections: 0, jumps_kept: 0, quit: false };
         let rest = file.as_deref().and_then(|f| load(f, &mut st));
         let shared = Arc::new(Shared { file, state: Mutex::new(st), moved: Condvar::new() });
@@ -298,6 +351,7 @@ impl Film {
             if at.abs_diff(st.want) > 1 << 20 { st.pin_index(); st.jumped = at; st.marks.clear(); }
             st.want = at + n as u64;
             if n > 0 {
+                st.dry = None;
                 // The header and the index: all it reads before there is a film to play.
                 if !st.playing && st.pins.len() < PINNED { st.pins.insert(block); }
                 self.0.moved.notify_all();
@@ -306,10 +360,13 @@ impl Film {
             self.0.moved.notify_all();
             if let Some(why) = trouble(&mut st) { return Err(why); }
             let now = Instant::now();
-            if now >= until { return Ok(Got::Waiting); }
+            if now >= until { st.dry.get_or_insert(now); return Ok(Got::Waiting); }
             st = self.0.wait(st, until - now);
         }
     }
+
+    /// What is wrong with its connection, while it plays or is to.
+    pub fn line(&self) -> Option<Line> { lock(&self.0.state).line() }
 
     /// Where playback is, and up to where the player has read the film (seconds).
     pub fn mark(&self, position: f64, read_to: f64, duration: f64) {
@@ -377,6 +434,13 @@ pub fn busy(key: &str) -> Option<Duration> {
     let film = lock(&OPEN).iter().rev().find(|(k, _)| k == key).map(|(_, s)| s.clone())?;
     let since = lock(&film.state).busy?;
     Some(since.elapsed())
+}
+
+/// What is wrong with the connection of the film `key` (as the app keeps it), which is being played.
+pub fn line_key(key: &str) -> Option<Line> {
+    let film = lock(&OPEN).iter().rev().find(|(k, _)| crate::is_encoded(key, k)).map(|(_, s)| s.clone())?;
+    let line = lock(&film.state).line();
+    line
 }
 
 /// As [`busy`] for a media key as the app keeps it (`Playing::media_key`), before percent-encoding:
@@ -591,6 +655,89 @@ mod tests {
         drop(first);
         pull(&f, 0, 100_000);
         assert_eq!(busy(key), None);
+    }
+
+    /// A provider that can be told to be out of order: 1 closes every connection, 2 sends a clip instead, 3 says there is none.
+    fn moody(size: u64) -> (u16, Arc<std::sync::atomic::AtomicU32>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, mood) = (listener.local_addr().unwrap().port(), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        let m = mood.clone();
+        std::thread::spawn(move || for tcp in listener.incoming() {
+            let (mut tcp, m) = (tcp.unwrap(), m.clone());
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(tcp.try_clone().unwrap());
+                loop {
+                    let (mut from, mut to, mut line) = (0u64, size - 1, String::new());
+                    loop {
+                        line.clear();
+                        if lines.read_line(&mut line).unwrap_or(0) == 0 { return; }
+                        if let Some((a, b)) = line.strip_prefix("Range: bytes=").and_then(|v| v.trim().split_once('-')) { from = a.parse().unwrap(); if let Ok(b) = b.parse::<u64>() { to = b.min(size - 1); } }
+                        if line == "\r\n" { break; }
+                    }
+                    let whole = match m.load(SeqCst) {
+                        1 => return,
+                        2 => size / 8,
+                        3 => { let _ = tcp.write_all(b"HTTP/1.1 404 Gone\r\nContent-Length: 0\r\n\r\n"); continue; }
+                        _ => size,
+                    };
+                    let _ = tcp.write_all(format!("HTTP/1.1 206 Partial\r\nContent-Range: bytes {from}-{to}/{whole}\r\nContent-Length: {}\r\n\r\n", to - from + 1).as_bytes());
+                    let mut at = from;
+                    while at <= to {
+                        if m.load(SeqCst) != 0 { return; }
+                        let n = (to - at + 1).min(64 << 10);
+                        if tcp.write_all(&(at..at + n).map(byte).collect::<Vec<_>>()).is_err() { return; }
+                        at += n;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+        });
+        (port, mood)
+    }
+
+    /// 2026-12-31: a film handed back from a browser stopped with "the picture couldn't be decoded" while seconds of it were
+    /// still in memory, because the provider's first answers weren't the film.
+    #[test]
+    fn a_film_plays_on_from_memory_while_its_connection_is_mended() {
+        for wrong in [1, 2, 3] {
+            let (port, mood) = moody(SIZE);
+            let f = Film::open_in(None, "movie%7Ca%7Cmoody", &format!("http://127.0.0.1:{port}/real"), 6 << 20, Duration::ZERO);
+            pull(&f, 0, 1 << 20);
+            f.mark(1.0, 3.0, 400.0);
+            settle(&f);
+            assert_eq!(f.line(), None);
+            mood.store(wrong, SeqCst);
+            // What is in memory is read as if nothing had happened.
+            let held = (f.stats().ahead * SIZE as f64 / 400.0) as u64 / BLOCK * BLOCK;
+            assert!(held > 1 << 20, "{held}");
+            pull(&f, 1 << 20, held - BLOCK);
+            let t = Instant::now();
+            while f.line().is_none() { assert!(t.elapsed() < Duration::from_secs(12), "mood {wrong}: said"); let _ = f.read((1 << 20) + held + (2 << 20), &mut [0; 10]); }
+            let line = f.line().unwrap();
+            assert!(!line.busy, "{line:?}");
+            // And the rest as soon as it is there again.
+            mood.store(0, SeqCst);
+            pull(&f, (1 << 20) + held - BLOCK, 2 << 20);
+            assert_eq!(f.line(), None, "mood {wrong}");
+        }
+    }
+
+    /// One that is really gone is said to be, once nothing of it is left to play.
+    #[test]
+    fn a_film_that_is_gone_ends_when_nothing_is_left() {
+        let (port, mood) = moody(SIZE);
+        let f = Film::open_in(None, "movie%7Ca%7Cgone", &format!("http://127.0.0.1:{port}/real"), 4 << 20, Duration::ZERO);
+        pull(&f, 0, 1 << 20);
+        f.mark(1.0, 3.0, 400.0);
+        settle(&f);
+        mood.store(3, SeqCst);
+        let (t, mut dry) = (Instant::now(), false);
+        let why = loop {
+            assert!(t.elapsed() < Duration::from_secs(12));
+            match f.read(30 << 20, &mut [0; 10]) { Err(why) => break why, _ => dry |= f.line().is_some_and(|l| l.dry) }
+        };
+        assert!(dry && why == Fail::Status(404), "{why:?}");
     }
 
     #[test]

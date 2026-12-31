@@ -1182,8 +1182,11 @@ mod tests {
 
         let (port, _) = provider(Does::LosesTheMiddle);
         let v = play(port, "movie%7C2", 12.0);
-        until(&v, "the connection is lost: it says so", || v.failed().is_some() || v.ended());
-        assert!(!v.ended(), "a film cut short hasn't ended: at {:.1} of {:.1}", v.time(), v.duration());
+        // All that came is played, and then it stands on the last picture while the rest is asked for again.
+        until(&v, "the connection is lost: it says so", || v.stalled() || v.failed().is_some() || v.ended());
+        assert!(!v.ended() && v.failed().is_none(), "a film cut short has neither ended nor failed: at {:.1} of {:.1}, {:?}", v.time(), v.duration(), v.failed());
+        assert!(v.time() > 17.0, "what there was has been shown: at {:.1}", v.time());
+        until(&v, "and it is known why", || crate::film::line_key("movie|2").is_some_and(|l| !l.busy && l.dry));
         drop(v);
 
         let (port, _) = provider(Does::Refuses(u64::MAX));

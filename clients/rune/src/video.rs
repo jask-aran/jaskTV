@@ -134,6 +134,7 @@ engine! {
     jp_set_live(j: *mut c_void);
     jp_held(j: *mut c_void, from: *mut f64, to: *mut f64) -> c_int;
     jp_black(j: *mut c_void) -> c_int;
+    jp_read_failed(j: *mut c_void) -> c_int;
     jp_cache_stats(j: *mut c_void, network: *mut i64, cached: *mut i64, size: *mut i64);
     jp_next_video(j: *mut c_void, out: *mut JpVideo, ms: c_int) -> c_int;
     jp_release_video(frame: *mut c_void);
@@ -1040,7 +1041,8 @@ fn present(s: &Shared, ahead: &Ahead, planes: &Arc<Planes>, mut bridge: D3d11Fra
                 }
                 Some(Item::Error(serial)) => {
                     if serial != s.clock.lock().unwrap().serial { continue; }
-                    s.fail(crate::t!("the picture couldn't be decoded"));
+                    // SAFETY: a plain read of a live player's flag.
+                    s.fail(if unsafe { jp_read_failed(s.j) } != 0 { crate::t!("the connection was lost") } else { crate::t!("the picture couldn't be decoded") });
                     break;
                 }
             }
@@ -1286,7 +1288,16 @@ impl Backend for Video {
         (unsafe { jp_held(s.j, &mut from, &mut to) } != 0).then_some((from, to))
     }
     fn stalled(&self) -> bool {
-        self.get().is_some_and(|s| s.clock.lock().unwrap().waiting.is_some_and(|at| at.elapsed() > Duration::from_millis(400)))
+        let Some(s) = self.get() else { return false };
+        // A film stands still by itself on the last picture there was.
+        if s.film.as_ref().and_then(|f| f.line()).is_some_and(|l| l.dry) {
+            let (mut bytes, mut read_to, mut fps, mut disk, mut ram) = (0i64, 0.0, 0.0, 0.0, 0i64);
+            // SAFETY: the player outlives this call; the out-parameters are plain numbers.
+            unsafe { jp_stats(s.j, &mut bytes, &mut read_to, &mut fps, &mut disk, &mut ram) };
+            return read_to - s.time() < 0.5;
+        }
+        let waiting = s.clock.lock().unwrap().waiting;
+        waiting.is_some_and(|at| at.elapsed() > Duration::from_millis(400))
     }
     fn ended(&self) -> bool { Video::ended(self) }
     // SAFETY: a plain read of a live player's flag.

@@ -159,6 +159,8 @@ impl Taken {
 
 #[derive(Default)]
 pub struct InUse {
+    /// It plays from memory while its connection is made again. True: because the provider says its stream is taken.
+    pub mending: Option<bool>,
     pub holder: Option<Holder>,
     /// Being stopped there.
     pub stopping: bool,
@@ -179,6 +181,16 @@ const AGAIN: f64 = 5.0;
 
 #[derive(serde::Deserialize)]
 struct Asked { #[serde(default)] holder: Option<Holder>, #[serde(default)] verdict: Option<Slot>, #[serde(default)] ended: Option<Ended> }
+
+/// What is wrong with the film's connection while it is played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub since: std::time::Duration,
+    /// The provider says that its stream is taken.
+    pub busy: bool,
+    /// The player has nothing left to play, and stands still.
+    pub dry: bool,
+}
 
 /// What core knows of the playlist's stream (`Slot` in its logins.rs).
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,10 +238,14 @@ pub struct Waiting {
     again_at: f64,
     /// When it was last refused.
     refused_at: f64,
+    /// It isn't refused: the connection to it is lost.
+    pub lost: bool,
     /// Other copies have been looked for.
     looked: bool,
 }
 
+/// How long a film's connection is gone before the player says so while it plays on.
+const MENDING_FOR: f64 = 2.0;
 /// Said only once it has lasted this long: a skip is often refused for a moment.
 const REFUSED_FOR: f64 = 3.0;
 /// After this long another copy is looked for; sooner when core knows that the provider will take minutes yet.
@@ -239,6 +255,7 @@ const LOOK_SOONER: f64 = 8.0;
 impl Waiting {
     /// What it waits for, and what to expect. A line each, or they reach the seek bar on a phone.
     pub fn words(&self, now: f64) -> (String, String) {
+        if self.lost { return (crate::t!("inuse.lostTitle").to_string(), crate::t!("inuse.lostBody").to_string()); }
         if self.verdict == Some(Slot::Elsewhere) { return (crate::t!("inuse.othersTitle").to_string(), crate::t!("inuse.othersBody").to_string()); }
         // It is refused, whatever the count says: that it's this copy's fault is only likely once that has lasted.
         if self.verdict == Some(Slot::Free) && now - self.since >= LOOK_ELSEWHERE { return (crate::t!("inuse.copyTitle").to_string(), crate::t!("inuse.copyBody").to_string()); }
@@ -283,7 +300,7 @@ impl Waiting {
 
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub fn sample(verdict: Slot, ended: Option<Ended>, now: f64) -> Waiting {
-        Waiting { since: now, verdict: Some(verdict), ended, heard_at: now, again_at: f64::MAX, refused_at: now, looked: true }
+        Waiting { since: now, verdict: Some(verdict), ended, heard_at: now, again_at: f64::MAX, refused_at: now, lost: false, looked: true }
     }
 }
 
@@ -297,6 +314,12 @@ impl Play {
     pub fn address(&self) -> String { self.item.room_media.clone().unwrap_or_else(|| address(&self.item.media_key, self.in_use.take, false)) }
     /// A failure isn't one yet: it may be that another device has the stream.
     pub fn asking(&self) -> bool { self.in_use.asking }
+    /// What is wrong with the connection of the film that plays.
+    pub fn line(&self) -> Option<Line> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.item.media_key.starts_with("live|") { return crate::film::line_key(&self.item.media_key); }
+        None
+    }
     /// For how long the provider has refused it because its stream is taken.
     pub fn refused(&self) -> Option<f64> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -322,6 +345,9 @@ impl InUse {
 
     /// `take`: the device that had the stream was just told to stop, so nobody is asked.
     pub fn new(take: bool) -> InUse { InUse { take, ..Default::default() } }
+
+    /// Made up, for looking at the sign.
+    pub fn sample_mending(&mut self, busy: bool) { (self.mending, self.again_at) = (Some(busy), f64::MAX); }
 
     /// Someone made up, for looking at the card: nobody is asked about them.
     pub fn sample(&mut self, h: Holder) { (self.holder, self.again_at, self.asking) = (Some(h), f64::MAX, false); }
@@ -384,6 +410,12 @@ impl State {
     pub fn poll_waiting(&mut self, now: f64) -> bool {
         let Some(p) = &mut self.play else { return false };
         if p.waits.as_ref().is_some_and(|w| w.again_at == f64::MAX) { return false; }
+        if p.in_use.mending.is_some() && p.in_use.again_at == f64::MAX { return false; }
+        let line = p.line();
+        // It plays on from memory meanwhile: a sign in the corner says so, and only what stands still is covered.
+        let mending = line.filter(|l| p.opened && p.error.is_none() && !p.stalled() && l.since.as_secs_f64() >= MENDING_FOR).map(|l| l.busy);
+        let signed = std::mem::replace(&mut p.in_use.mending, mending) != mending;
+        let lost = line.is_some_and(|l| !l.busy && l.dry);
         let refused = p.refused();
         if refused.is_some() { p.refused_at = now; }
         // A live channel is opened anew each time, and between two refusals there's a moment without one.
@@ -391,12 +423,13 @@ impl State {
         let tried = p.busy_tries > 1;
         #[cfg(not(engine))]
         let tried = false;
-        let refused = refused.is_some_and(|t| t >= REFUSED_FOR) || p.retry_at > 0.0 || tried;
+        let refused = refused.is_some_and(|t| t >= REFUSED_FOR) || lost || p.retry_at > 0.0 || tried;
         let lately = refused || p.waits.as_ref().is_some_and(|w| now - w.refused_at < 8.0);
-        if p.in_use.holder.is_some() || p.gave_up() || !lately || !(p.loading() || p.stalled() || p.retry_at > 0.0) { return p.waits.take().is_some(); }
+        if p.in_use.holder.is_some() || p.gave_up() || !lately || !(p.loading() || p.stalled() || p.retry_at > 0.0) { return p.waits.take().is_some() || signed; }
         let new = p.waits.is_none();
         let w = p.waits.get_or_insert_with(|| Waiting { since: now, ..Default::default() });
         if refused { w.refused_at = now; }
+        w.lost = lost;
         if w.look_elsewhere(now) {
             w.looked = true;
             p.fallback_requested = p.item.tmdb.is_some();
@@ -405,7 +438,7 @@ impl State {
             w.again_at = now + 2.0 * AGAIN;
             self.ask_who_plays();
         }
-        new
+        new || signed
     }
 
     /// Core heard that what plays elsewhere changed: whoever waits here for that asks now, not at the next turn.
