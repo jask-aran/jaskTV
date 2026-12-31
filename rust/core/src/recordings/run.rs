@@ -202,6 +202,8 @@ pub struct Viewer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
     Done,
+    /// A clean end with the duration of the HLS parts written, in milliseconds.
+    DoneWithDuration(i64),
     Asked,
     Incomplete,
     Full,
@@ -1373,10 +1375,8 @@ impl Coordinator {
             .map(|p| p.started)
             .unwrap_or(now);
         run.parts.retain(|p| !(p.device == device && p.epoch == epoch && p.state == PartState::Going));
-        let part_state = match ending {
-            Ending::Done => PartState::Whole,
-            _ => PartState::Part,
-        };
+        let clean = matches!(ending, Ending::Done | Ending::DoneWithDuration(_));
+        let part_state = if clean { PartState::Whole } else { PartState::Part };
         let part_why = ending_why(ending, why);
         let reason = part_why.clone().or_else(|| run.why.clone());
         if files.is_empty() {
@@ -1509,15 +1509,15 @@ impl Coordinator {
         }
         run.parts.retain(|p| p.state != PartState::Going || !p.file.is_empty());
         tidy_parts(&mut run.parts);
-        let complete = coverage_complete(&job, &run.parts, &self.me, run.replay);
+        let complete = coverage_complete(&job, &run.parts, &self.me, run.replay, ending);
         let state = if run.parts.is_empty() {
             JobState::Missed
-        } else if ending == Ending::Done && complete {
+        } else if clean && complete {
             if run.replay { JobState::Replay } else { JobState::Whole }
         } else {
             JobState::Part
         };
-        let reason = if ending == Ending::Done && !complete { reason.or_else(|| Some("incomplete".into())) } else { reason };
+        let reason = if clean && !complete { reason.or_else(|| Some("incomplete".into())) } else { reason };
         run.status = Status::Done;
         run.stopped = false;
         run.replay = false;
@@ -1929,7 +1929,7 @@ fn natural_ending(end: capture::End) -> (Ending, Option<String>) {
 }
 
 /// Only this device's clock can place a part against the local schedule. Other devices' results are kept as reported.
-fn coverage_complete(job: &Job, parts: &[Part], me: &str, replay: bool) -> bool {
+fn coverage_complete(job: &Job, parts: &[Part], me: &str, replay: bool, ending: Ending) -> bool {
     const GRACE: i64 = 30_000;
     let mut epochs = BTreeSet::new();
     let mut spans: Vec<(i64, i64)> = parts
@@ -1941,8 +1941,12 @@ fn coverage_complete(job: &Job, parts: &[Part], me: &str, replay: bool) -> bool 
         return false;
     }
     if replay {
-        let have = spans.iter().fold(0i64, |n, (a, b)| n.saturating_add(b.saturating_sub(*a)));
-        return have >= job.end.saturating_sub(job.at).max(0).saturating_sub(GRACE);
+        // A playlist may arrive faster than it plays, or stall until the window closes. Raw TS has no such lengths.
+        let have = match ending {
+            Ending::DoneWithDuration(ms) => ms,
+            _ => spans.iter().fold(0i64, |n, (a, b)| n.saturating_add(b.saturating_sub(*a))),
+        };
+        return have > 0 && have >= job.end.saturating_sub(job.at).max(0).saturating_sub(GRACE);
     }
     spans.sort();
     let mut reach = spans[0].1;
@@ -1983,7 +1987,7 @@ fn ending_why(ending: Ending, why: Option<&str>) -> Option<String> {
         return Some(why.to_string());
     }
     match ending {
-        Ending::Done | Ending::Asked => None,
+        Ending::Done | Ending::DoneWithDuration(_) | Ending::Asked => None,
         Ending::Incomplete | Ending::Lost => Some("network".into()),
         Ending::Full => Some("disk".into()),
         Ending::Refused => Some("stream".into()),
@@ -2918,11 +2922,15 @@ impl Machine {
 /// Delivers a capture's terminal result to the coordinator as soon as the worker exits, with or without a stop request.
 fn watch_capture(capture: Capture, why: Arc<Mutex<Option<StopWhy>>>, finished: Arc<AtomicBool>, job: String, me: String, epoch: u64, root: String, folder: PathBuf) {
     let _ = std::thread::Builder::new().name("jasktv-capture-watch".into()).spawn(move || {
-        let (end, paths, bytes) = capture.wait();
+        let (end, paths, bytes) = capture.clone().wait();
         let reason_why = *why.lock().unwrap_or_else(|e| e.into_inner());
         let (ending, reason) = match reason_why {
             Some(w) => stop_ending(end, w),
             None => natural_ending(end),
+        };
+        let ending = match (ending, capture.duration_ms()) {
+            (Ending::Done, Some(ms)) => Ending::DoneWithDuration(ms),
+            _ => ending,
         };
         let files: Vec<(String, u64)> = paths
             .iter()
@@ -4571,5 +4579,54 @@ mod tests {
         let done = c.finished().get("j1").unwrap();
         assert_eq!(done.parts.len(), 2);
         assert_eq!((done.state, done.why.as_deref()), (JobState::Part, Some("incomplete")));
+    }
+
+    #[test]
+    fn replay_uses_the_written_playlist_duration_for_a_fast_finish_and_a_window_stop() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-duration-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (seconds, stop, elapsed, expected) in [(3600, false, MIN, JobState::Replay), (1800, true, HOUR, JobState::Part)] {
+            let mut j = job("j1", T0, "src", "one");
+            j.archive = true;
+            let mut c = ready("main", vec![j.clone()], T0 - HOUR);
+            c.step(j.from - NOW, &[Input::Answer { job: j.id.clone(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+            let at = j.end + MIN;
+            let epoch = has_start(&c.step(at, &[]), "j1").unwrap();
+            let server = tiny_http::Server::http((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let url = format!("http://{}/clip.m3u8", server.server_addr().to_ip().unwrap());
+            let serving = std::thread::spawn(move || {
+                let list = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                let end = if stop { "" } else { "#EXT-X-ENDLIST\n" };
+                let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:{seconds}\n#EXTINF:{seconds},\npart.ts\n{end}");
+                list.respond(tiny_http::Response::from_string(text)).unwrap();
+                let part = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                part.respond(tiny_http::Response::from_data(vec![0x47u8; 188])).unwrap();
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cap = capture::start(&url, &[], &dir, "clip", || false, move |p| {
+                if p.bytes > 0 { let _ = tx.send(()); }
+            });
+            let why = Arc::new(Mutex::new(None));
+            watch_capture(cap.clone(), why.clone(), Arc::new(AtomicBool::new(false)), j.id.clone(), "main".into(), epoch, String::new(), dir.clone());
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if stop {
+                *why.lock().unwrap() = Some(StopWhy::Window);
+                cap.stop();
+            }
+            serving.join().unwrap();
+            let limit = Instant::now() + Duration::from_secs(5);
+            let ended = loop {
+                if let Some(event) = drain_events().into_iter().find(|i| matches!(i, Input::Ended { job, .. } if job == "j1")) { break event; }
+                assert!(Instant::now() < limit, "the capture did not end");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            c.step(at + elapsed, &[ended]);
+            let done = c.finished().get("j1").unwrap();
+            assert_eq!(done.state, expected);
+            assert_eq!(done.why.as_deref(), stop.then_some("incomplete"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

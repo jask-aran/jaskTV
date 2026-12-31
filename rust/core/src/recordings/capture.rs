@@ -83,6 +83,8 @@ struct View {
     closed: bool,
     /// While a part is on its way to the disk: the file length and total that are whole without it.
     safe: Option<(u64, u64)>,
+    /// Duration of committed HLS parts, absent for a raw stream.
+    duration_ms: Option<i64>,
 }
 
 impl View {
@@ -132,7 +134,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             wait: Mutex::new(()),
             wake: Condvar::new(),
-            state: Mutex::new(View { paths: vec![path], bytes: 0, store: None, dirty: false, synced: Instant::now(), closed: false, safe: None }),
+            state: Mutex::new(View { paths: vec![path], bytes: 0, store: None, dirty: false, synced: Instant::now(), closed: false, safe: None, duration_ms: None }),
             sync_cv: Condvar::new(),
             done: Mutex::new(None),
             done_cv: Condvar::new(),
@@ -171,6 +173,11 @@ impl Capture {
     pub fn stop(&self) {
         stop_wait(&self.shared);
         self.shared.done_cv.notify_all();
+    }
+
+    /// Read after wait: a sealed file cannot acquire another part.
+    pub(super) fn duration_ms(&self) -> Option<i64> {
+        lock(&self.shared.state).duration_ms
     }
 
     /// Wait for the recording: how it ended, every file it made and how many whole bytes they hold. After stop() it
@@ -361,8 +368,12 @@ impl Out {
         self.mark_media = self.media;
     }
 
-    fn commit(&mut self) {
-        lock(&self.shared.state).safe = None;
+    fn commit(&mut self, duration_ms: i64) {
+        let mut view = lock(&self.shared.state);
+        // A stop may already have cut this part off the file.
+        if view.safe.take().is_some() {
+            view.duration_ms = Some(view.duration_ms.unwrap_or(0).saturating_add(duration_ms));
+        }
     }
 
     /// A part failed: cut the file back to where it was whole.
@@ -1074,7 +1085,7 @@ impl Recorder {
                 init = Some(self.init_bytes(m)?);
             }
         }
-        match self.stream_part(&seg.at, map.is_none(), init.as_deref(), rotate) {
+        match self.stream_part(seg, map.is_none(), init.as_deref(), rotate) {
             Ok(()) => {
                 if map.is_some() {
                     self.pl.init = map.cloned();
@@ -1176,7 +1187,8 @@ impl Recorder {
     /// Stream one part to the disk, never holding it whole: TS must be whole packets that begin with 0x47 (an odd
     /// tail is cut off), fMP4 must be whole boxes that begin with a known one. Anything else (a page, a cut body) is
     /// taken back off the disk and counts as a failure.
-    fn stream_part(&mut self, at: &Ref, ts: bool, init: Option<&[u8]>, rotate: bool) -> Result<(), PartErr> {
+    fn stream_part(&mut self, seg: &Part, ts: bool, init: Option<&[u8]>, rotate: bool) -> Result<(), PartErr> {
+        let at = &seg.at;
         if self.asked() {
             return Err(PartErr::Stop(End::Asked));
         }
@@ -1238,7 +1250,7 @@ impl Recorder {
         if wrote == 0 || expect.is_some_and(|l| total < l) || (!ts && !boxes.whole()) {
             return Err(self.undo(PartErr::Again));
         }
-        self.out.commit();
+        self.out.commit(seg.duration_ms);
         self.wrote();
         Ok(())
     }
@@ -1513,6 +1525,7 @@ fn best_variant(text: &str, at: &str) -> Option<String> {
 
 struct Part {
     at: Ref,
+    duration_ms: i64,
     map: Option<Ref>,
     cut: bool,
 }
@@ -1546,6 +1559,7 @@ fn parse_media(text: &str, at: &str) -> Media {
     let mut media = Media { seq: None, target: None, segments: Vec::new(), last_map: None, ended: false, protected: false };
     let mut map: Option<Ref> = None;
     let mut cut = false;
+    let mut duration_ms = 0;
     // A range with no offset goes on where the last one of the same resource ended.
     let mut range: Option<(u64, Option<u64>)> = None;
     let mut ended_at: Option<(String, u64)> = None;
@@ -1565,6 +1579,10 @@ fn parse_media(text: &str, at: &str) -> Media {
             if let Ok(n) = rest.trim().parse::<f64>() {
                 media.target = Some(n);
             }
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            // Only the next part gets this duration. An absent or bad length proves no coverage.
+            duration_ms = rest.split(',').next().and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&s| s > 0.0 && s <= 86_400.0).map_or(0, |s| (s * 1000.0).round() as i64);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             range = byte_range(rest);
         } else if line.starts_with("#EXT-X-MAP:") {
@@ -1585,7 +1603,8 @@ fn parse_media(text: &str, at: &str) -> Media {
                 ended_at = Some((uri.clone(), from + len));
                 (from, len)
             });
-            media.segments.push(Part { at: Ref { uri, range: span }, map: map.clone(), cut });
+            media.segments.push(Part { at: Ref { uri, range: span }, map: map.clone(), cut, duration_ms });
+            duration_ms = 0;
             cut = false;
         }
     }
@@ -3485,6 +3504,30 @@ mod tests {
         setter.join().unwrap();
         assert!(ended, "until became true but the rest ended without waking");
         assert!(took < Duration::from_secs(1), "a 5 s rest took {took:?} to notice until");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_whole_new_playlist_parts_add_their_duration_to_the_recording() {
+        let base = server(|path, n, stream| {
+            if path.ends_with(".m3u8") {
+                let end = if n == 0 { "" } else { "#EXT-X-ENDLIST\n" };
+                let text = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.25,\na.ts\n#EXTINF:2.5,\nb.ts\n{end}");
+                reply(stream, 200, "application/vnd.apple.mpegurl", text.as_bytes());
+            } else if path.ends_with("b.ts") && n == 2 {
+                // One valid packet followed by a bad one makes the recorder roll the part back.
+                reply(stream, 200, "video/mp2t", &[packet(1, 0), vec![0; 188]].concat());
+            } else {
+                reply(stream, 200, "video/mp2t", &packet(1, n));
+            }
+        });
+        let dir = temp("duration");
+        let limit = Instant::now() + Duration::from_secs(15);
+        let cap = start(&format!("{base}/clip.m3u8"), &[], &dir, "clip", move || Instant::now() >= limit, |_| {});
+        let (end, _, bytes) = cap.clone().wait();
+        assert_eq!(end, End::Done);
+        assert_eq!(bytes, 376);
+        assert_eq!(cap.duration_ms(), Some(3750));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
