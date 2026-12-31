@@ -718,7 +718,7 @@ impl TitlePage {
             (e.season, e.episode).hash(&mut h);
             e.position.as_ref().map(|p| (p.p, p.d, p.t)).hash(&mut h);
             for s in [Some(&e.label), e.name.as_ref(), e.overview.as_ref(), e.still.as_ref(), Some(&e.url), Some(&e.media_key)] {
-                s.map(|s| (s.as_ptr() as usize, s.len())).hash(&mut h);
+                s.hash(&mut h);
             }
             e.intro.map(|v| [v[0].to_bits(), v[1].to_bits()]).hash(&mut h);
             e.credits.map(|v| [v[0].to_bits(), v[1].to_bits()]).hash(&mut h);
@@ -905,13 +905,31 @@ impl TitlePage {
             cache.rows = self.merged_rows();
             cache.key = Some(key);
         }
-        std::cell::RefMut::map(cache, |c| &c.rows)
+        std::cell::RefMut::map(cache, |c| &mut c.rows)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_ref_rebuilds_when_an_episode_string_changes_in_place() {
+        let mut page = TitlePage {
+            own: vec![Episode { season: 1, episode: 1, label: "Old".into(), media_key: "own:old".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        {
+            let rows = page.merged_ref();
+            assert_eq!(rows[0].0.label, "Old");
+        }
+        // Same allocation and length: a cache keyed by the string's address and size would miss these edits.
+        page.own[0].label.replace_range(0..3, "New");
+        page.own[0].media_key.replace_range(4..7, "new");
+        let rows = page.merged_ref();
+        assert_eq!(rows[0].0.label, "New", "the cached rows kept the old label");
+        assert_eq!(rows[0].0.media_key, "own:new", "the cached rows kept the old media key");
+    }
 
     #[test]
     fn the_next_episode_stays_with_its_addon() {

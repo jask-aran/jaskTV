@@ -66,14 +66,15 @@ pub(super) fn record_pill(s: &State, key: &str, what: RuleWhat) -> El {
             .child(icon(&icons::CHECK, if on_tv() { 14.0 } else { 16.0 }).color(c(0x7BD88F)))
             .child(label("Recording set", if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
     } else {
+        let text = what.label();
         row().key(key.to_string()).h(if on_tv() { tv_metrics::TITLE_PILL_H } else { 40.0 }).px(if on_tv() { 12.0 } else { 14.0 }).gap(6.0)
             .radius(if on_tv() { tv_metrics::TITLE_PILL_RADIUS } else { 20.0 }).items_center().cursor(Cursor::Pointer)
             .fill(white(0.12)).hover_fill(white(0.22))
             .focusable(true).press_on_return().tv().focus_fill(white(0.18))
-            .help(format!("{} · {}", what.label(), pad_text(sport)))
+            .help(format!("{text} · {}", pad_text(sport)))
             .on_press(move |s: &mut State, _: &mut Tx| s.record_rule(what.clone()))
             .child(icon(&icons::CALENDAR, if on_tv() { 14.0 } else { 16.0 }).color(Color::WHITE))
-            .child(label(what.label(), if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
+            .child(label(text, if on_tv() { tv_metrics::CAPTION } else { 13.0 }, 600.0, Color::WHITE).truncate())
     };
     col().gap(3.0).items_center().child(pill).child(label(pad_text(sport), if on_tv() { 10.5 } else { 11.5 }, 400.0, white(0.55)).truncate())
 }
@@ -729,6 +730,7 @@ mod tests {
             .child(programme_button(s, "rec-prog", "News", "p", "s", "BBC One", 100, 200))
             .child(team_button(s, "rec-team", "arsenal", "Arsenal", "", ""))
             .child(game_button(s, "rec-game", "Arsenal v Chelsea", "p", "s", "Sky", 100, 200))
+            .child(record_icon(s, "rec-icon", RuleWhat::Programme { title: "Late Show".into(), source: "p".into(), stream: "s".into(), channel: "BBC One".into(), at: 300, end: 400 }))
     }
 
     /// Drawing record buttons moves their rule into the press callback without copying its words every frame.
@@ -747,7 +749,13 @@ mod tests {
         assert!(text(&mut rt, "Recording set"), "the pressed button becomes its set badge");
         crate::recordings::clear_rule_clones();
         frames(&mut rt, 6);
-        assert_eq!(crate::recordings::rule_clones(), 0, "drawing a set record button copied its rule");
+        assert_eq!(crate::recordings::rule_clones(), 0, "drawing a set record button or an unset guide icon copied its rule");
+        press(&mut rt, "rec-icon");
+        frames(&mut rt, 6);
+        assert!(rt.state.rec.rules.contains("programme|p|s|300"));
+        crate::recordings::clear_rule_clones();
+        frames(&mut rt, 6);
+        assert_eq!(crate::recordings::rule_clones(), 0, "drawing a set guide icon copied its rule");
     }
 
     /// Drawing a record button checks its rule against the rules set without formatting a mark on every frame.
