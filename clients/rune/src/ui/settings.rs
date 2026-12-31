@@ -164,6 +164,7 @@ fn now_line(s: &State, p: Page) -> Option<String> {
         },
         Page::Library => return manage::now_line(s),
         Page::Recordings => if !s.rec.now.is_empty() { crate::tp!("settings.recordings", s.rec.now.len() as u64) } else if !s.rec.upcoming.is_empty() { crate::tp!("settings.scheduled", s.rec.upcoming.len() as u64) } else { crate::t!("Nothing scheduled").into() },
+        Page::Playback if website() => return None,
         Page::Playback => match s.prefs.subtitles.min(2) {
             0 => crate::t!("Subtitles off").into(),
             1 => crate::t!("Subtitles in English").into(),
@@ -1307,6 +1308,14 @@ mod tests {
         let posts = crate::net::take_test_phone_posts();
         assert_eq!(posts.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/api/phone-form/close"]);
         let _ = crate::net::take_test_phone_posts();
+    }
+
+    /// The website's Playback has no subtitle settings, so its phone list does not name a subtitle state either.
+    #[test]
+    fn the_websites_playback_summary_does_not_name_subtitles_it_cannot_set() {
+        let rt = settings_rt(Page::Playback, |_| {});
+        assert!(now_line(&rt.state, Page::Playback).is_some(), "a native Playback list says the subtitle state");
+        as_website(|| assert_eq!(now_line(&rt.state, Page::Playback), None, "the website's Playback has no subtitle state to say"));
     }
 
     /// The IntroDB switch is saved for this device.
