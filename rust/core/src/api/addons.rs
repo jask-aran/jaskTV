@@ -525,17 +525,48 @@ fn origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host}:{port}"))
 }
 
-/// A URL's authority as (host, port), for matching the add-on's own local host.
-pub(super) fn authority_of(url: &str) -> Option<(String, u16)> {
+/// A URL's authority as (host, port), for steering requests and recognising core's own address.
+pub(crate) fn authority_of(url: &str) -> Option<(String, u16)> {
     let req = ureq::get(url.trim()).request_url().ok()?;
     let parsed = req.as_url();
     let host = parsed.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
     Some((host, parsed.port_or_known_default()?))
 }
 
-fn netloc_matches(netloc: &str, own: &(String, u16)) -> bool {
-    let Some((host, port)) = netloc.rsplit_once(':') else { return false };
-    port.parse::<u16>().ok() == Some(own.1) && host.trim_matches(['[', ']']).eq_ignore_ascii_case(&own.0)
+fn host_of(url: &str) -> Option<String> {
+    authority_of(url).map(|(host, _)| host)
+}
+
+/// Ports this core listens on itself: the add-on's own local host may use any other port, never these.
+fn core_ports() -> &'static Mutex<Vec<u16>> {
+    static PORTS: std::sync::OnceLock<Mutex<Vec<u16>>> = std::sync::OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn hold_core_port(port: u16) {
+    if port == 0 { return; }
+    let mut ports = core_ports().lock().unwrap_or_else(|e| e.into_inner());
+    if !ports.contains(&port) { ports.push(port); }
+}
+
+#[cfg(test)]
+pub(crate) fn release_core_port(port: u16) {
+    core_ports().lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != port);
+}
+
+fn is_core_port(port: u16) -> bool {
+    core_ports().lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
+}
+
+/// Whether a URL points at this core's own listening port on a local host.
+pub(crate) fn is_core_address(url: &str) -> bool {
+    let Some((host, port)) = authority_of(url) else { return false };
+    is_core_port(port) && (host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| !public_address(ip)))
+}
+
+fn netloc_host_port(netloc: &str) -> Option<(&str, u16)> {
+    let (host, port) = netloc.rsplit_once(':')?;
+    Some((host.trim_matches(['[', ']']), port.parse::<u16>().ok()?))
 }
 
 /// Addresses of this machine's own interfaces, found without sending anything, so core's own public address is refused.
@@ -587,15 +618,23 @@ fn public_address(ip: std::net::IpAddr) -> bool {
 }
 
 /// An agent whose resolver refuses local, private, link-local and core-owned connection addresses, except the
-/// add-on's own authority. Checking here covers the address actually connected to, after DNS and at every hop.
-pub(super) fn gated(builder: ureq::AgentBuilder, allow: Option<(String, u16)>) -> ureq::Agent {
+/// add-on's own local host (on any port but core's own). Checking here covers the address actually connected to.
+pub(crate) fn gated(builder: ureq::AgentBuilder, allow: Option<String>) -> ureq::Agent {
+    gated_with(builder, allow, false)
+}
+
+/// The same gate, with core's own port allowed too for the one initial address core handed the library.
+pub(crate) fn gated_with(builder: ureq::AgentBuilder, allow: Option<String>, through_core: bool) -> ureq::Agent {
     builder.resolver(move |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
         use std::net::ToSocketAddrs;
         let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
         if addrs.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no address"));
         }
-        if !allow.as_ref().is_some_and(|own| netloc_matches(netloc, own)) && addrs.iter().any(|a| !public_address(a.ip())) {
+        let own = netloc_host_port(netloc).is_some_and(|(host, port)| {
+            allow.as_deref().is_some_and(|h| host.eq_ignore_ascii_case(h)) && (through_core || !is_core_port(port))
+        });
+        if !own && addrs.iter().any(|a| !public_address(a.ip())) {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "destination is not public"));
         }
         Ok(addrs)
@@ -604,9 +643,7 @@ pub(super) fn gated(builder: ureq::AgentBuilder, allow: Option<(String, u16)>) -
 
 /// Whether a host names this machine or its local network, so a local add-on may keep talking to its own origin.
 fn local_host(url: &str) -> bool {
-    let Some(host) = origin_of(url).and_then(|o| o.split_once("://").map(|(_, r)| r.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(r))) else {
-        return false;
-    };
+    let Some(host) = host_of(url) else { return false };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return !public_address(ip);
     }
@@ -614,9 +651,9 @@ fn local_host(url: &str) -> bool {
         || [".localhost", ".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".ts.net"].iter().any(|s| host.ends_with(s))
 }
 
-/// The add-on's own authority when its configured address is on a local host; a public address never gets a local pass.
-pub(super) fn local_authority(url: &str) -> Option<(String, u16)> {
-    if local_host(url) { authority_of(url) } else { None }
+/// The add-on's own local host when its configured address is on a local host; a public address gets no local pass.
+pub(crate) fn local_authority(url: &str) -> Option<String> {
+    if local_host(url) { host_of(url) } else { None }
 }
 
 /// A request header that carries a credential or login and must stay on its original origin.
@@ -640,8 +677,8 @@ impl Addon {
     fn host(&self) -> &str {
         self.base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("")
     }
-    /// The add-on's own authority when local, and configured manifest address, for destination and key checks.
-    pub(super) fn origin(&self) -> Option<(String, u16)> {
+    /// The add-on's own local host when local, and configured manifest address, for destination and key checks.
+    pub(super) fn origin(&self) -> Option<String> {
         local_authority(&self.manifest)
     }
     pub(super) fn manifest_url(&self) -> &str {

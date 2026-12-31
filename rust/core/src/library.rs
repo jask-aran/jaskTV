@@ -274,6 +274,16 @@ fn saving(items: &[Item]) -> Saving {
     queued.first().map_or(Saving::Nothing, |i| Saving::Waiting { title: called(i), more: queued.len() - 1 })
 }
 
+/// The destination policy for one library fetch: the initial host may be local (a home add-on or provider), on any
+/// port except core's own; a public source gets no local allowance at all.
+struct Gate { allow: Option<String>, through_core: bool }
+
+impl Gate {
+    fn for_url(url: &str) -> Gate {
+        Gate { allow: crate::api::addons::local_authority(url), through_core: crate::api::addons::is_core_address(url) }
+    }
+}
+
 impl Library {
     /// Tells the app how things stand, if that isn't what it was last told.
     fn say(&self, ended: Option<Saved>) {
@@ -807,23 +817,48 @@ impl Library {
         None
     }
 
+    /// One request with every redirect resolved and checked against the same destination policy, one hop at a time.
+    fn get_url(&self, url: &str, agent: Option<&str>, range: Option<&str>, gate: &Gate) -> Result<ureq::Response, ureq::Error> {
+        let mut at = url.to_string();
+        for hop in 0..8 {
+            let builder = ureq::AgentBuilder::new().redirects(0)
+                .timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(120));
+            let http = crate::api::addons::gated_with(builder, gate.allow.clone(), gate.through_core);
+            let mut request = http.get(&at);
+            if let Some(token) = self.own_token.lock().unwrap().as_ref().and_then(|t| t(&at)) {
+                request = request.set("Authorization", &format!("Bearer {token}"));
+            }
+            if let Some(agent) = agent { request = request.set("User-Agent", agent); }
+            if let Some(range) = range { request = request.set("Range", range); }
+            let response = match request.call() {
+                Ok(r) => r,
+                Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r,
+                Err(e) => return Err(e),
+            };
+            if !(300..400).contains(&response.status()) {
+                return Ok(response);
+            }
+            let Some(location) = response.header("Location").map(|l| l.trim().to_string()) else {
+                return Err(ureq::Error::Status(502, response));
+            };
+            let current = match self.http.get(&at).request_url() { Ok(u) => u, Err(_) => return Err(ureq::Error::Status(502, response)) };
+            let next = match current.as_url().join(&location) { Ok(u) => u, Err(_) => return Err(ureq::Error::Status(502, response)) };
+            if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() || !next.username().is_empty() || next.password().is_some() {
+                return Err(ureq::Error::Status(502, response));
+            }
+            if hop == 7 { return Err(ureq::Error::Status(502, response)); }
+            at = next.as_str().to_string();
+        }
+        unreachable!("the eighth redirect returns")
+    }
+
     fn fetch(&self, item: &mut Item, address: &str, agent: Option<&str>, permit: Option<&Permit>) -> Result<End, String> {
         let part = |i: &Item| filing::part_of(&self.place(i));
         // Of one that comes in pieces, what is whole is known by their number.
         let have = if item.file.is_empty() || item.pieces.is_some() { 0 } else { std::fs::metadata(part(item)).map(|m| m.len()).unwrap_or(0) };
-        let ask = |url: &str| {
-            let mut request = self.http.get(url);
-            if let Some(token) = self.own_token.lock().unwrap().as_ref().and_then(|t| t(url)) {
-                request = request.set("Authorization", &format!("Bearer {token}"));
-            }
-            if let Some(agent) = agent { request = request.set("User-Agent", agent); }
-            request
-        };
-        let mut request = ask(address);
-        if have > 0 {
-            request = request.set("Range", &format!("bytes={have}-"));
-        }
-        let response = match request.call() {
+        let gate = Gate::for_url(address);
+        let range = (have > 0).then(|| format!("bytes={have}-"));
+        let response = match self.get_url(address, agent, range.as_deref(), &gate) {
             Ok(r) => r,
             Err(ureq::Error::Status(416, _)) if have > 0 => {
                 // Nothing after what is here: the file on the other side changed. From the start next time.
@@ -840,7 +875,7 @@ impl Library {
         }
         let named = |url: &str, ext: &str| url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(ext);
         if kind.contains("dash+xml") || named(response.get_url(), ".mpd") { return Err("This kind of stream can’t be downloaded.".into()); }
-        if kind.contains("mpegurl") || named(response.get_url(), ".m3u8") { return self.fetch_pieces(item, response, ask, permit); }
+        if kind.contains("mpegurl") || named(response.get_url(), ".m3u8") { return self.fetch_pieces(item, response, agent, &gate, permit); }
         let length: u64 = response.header("Content-Length").and_then(|l| l.parse().ok()).unwrap_or(0);
         // The rest has to be of the same file, from where this one ends.
         let resumed = have > 0 && response.status() == 206;
@@ -923,7 +958,8 @@ impl Library {
     }
 
     /// One that comes in pieces (pieces.rs): one after the other into the part. It goes on after the last whole one.
-    fn fetch_pieces(&self, item: &mut Item, list: ureq::Response, ask: impl Fn(&str) -> ureq::Request, permit: Option<&Permit>) -> Result<End, String> {
+    /// Every list and segment request goes through the same destination gate as the first request.
+    fn fetch_pieces(&self, item: &mut Item, list: ureq::Response, agent: Option<&str>, gate: &Gate, permit: Option<&Permit>) -> Result<End, String> {
         let text = |r: ureq::Response| {
             let (at, mut text) = (r.get_url().to_string(), String::new());
             r.into_reader().take(8 << 20).read_to_string(&mut text).map_err(|e| broke(&e, permit.is_some()))?;
@@ -936,7 +972,7 @@ impl Library {
                 pieces::List::Pieces { all, ext } => break (all, ext),
                 pieces::List::Best(to) if deeper < 3 => {
                     deeper += 1;
-                    let r = match ask(&to).call() { Ok(r) => r, Err(e) => return not_given(e, permit.is_some()) };
+                    let r = match self.get_url(&to, agent, None, gate) { Ok(r) => r, Err(e) => return not_given(e, permit.is_some()) };
                     (at, list) = match text(r) { Ok(l) => l, Err(end) => return Ok(end) };
                 }
                 pieces::List::Best(_) => return Err("The source answered with something else than a stream.".into()),
@@ -956,7 +992,10 @@ impl Library {
         self.set(&item.id, |i| (i.pieces, i.got) = (Some((done, of)), got));
         self.save(&self.items.lock().unwrap());
         for url in &all[done as usize..] {
-            let mut reader = match ask(url).call() { Ok(r) => r.into_reader(), Err(e) => { self.set(&item.id, |i| i.got = got); return not_given(e, permit.is_some()) } };
+            let mut reader = match self.get_url(url, agent, None, gate) {
+                Ok(r) => r.into_reader(),
+                Err(e) => { self.set(&item.id, |i| i.got = got); return not_given(e, permit.is_some()); }
+            };
             let mut now = got;
             loop {
                 let ended = if permit.is_some_and(|p| (p.stopped)()) { Some(End::Paused) } else { self.tick(&item.id, &mut meter, now) };
@@ -1556,6 +1595,57 @@ mod tests {
     fn free_bytes_returns_none_for_missing_directory() {
         let dir = temp_dir("missing");
         assert_eq!(free_bytes(&dir), None);
+    }
+
+    #[test]
+    fn an_addon_save_follows_no_redirect_to_core_and_no_local_playlist_segment() {
+        use std::sync::{Arc, Mutex};
+        let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let target_port = target.server_addr().to_ip().unwrap().port();
+        let hits = Arc::new(Mutex::new(0usize));
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for r in target.incoming_requests() {
+                *seen.lock().unwrap() += 1;
+                let _ = r.respond(tiny_http::Response::from_string("film").with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "video/mp4").unwrap()));
+            }
+        });
+        let red = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let red_base = format!("http://{}", red.server_addr());
+        let to = format!("http://127.0.0.1:{target_port}/film.mkv");
+        std::thread::spawn(move || {
+            for r in red.incoming_requests() {
+                let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+                let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+            }
+        });
+        let list = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let list_base = format!("http://{}", list.server_addr());
+        let body_text = format!("#EXTM3U\n#EXTINF:4,\nhttp://localhost:{target_port}/seg.ts\n#EXT-X-ENDLIST\n");
+        std::thread::spawn(move || {
+            for r in list.incoming_requests() {
+                let _ = r.respond(tiny_http::Response::from_string(body_text.clone()).with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl").unwrap()));
+            }
+        });
+        let dir = temp_dir("addon-gate");
+        let lib = Library::new(dir.clone());
+        crate::api::addons::hold_core_port(target_port);
+        let at = format!("{red_base}/film.mkv");
+        let id = lib.add(&json!({ "title": "Film", "url": at.clone(), "key": "add|a|movie:1|4.g.f", "kind": "movie" })).unwrap();
+        let mut item = lib.items.lock().unwrap().iter().find(|i| i.id == id).cloned().unwrap();
+        let redirected = lib.fetch(&mut item, &at, None, None);
+        let at = format!("{list_base}/list.m3u8");
+        let id = lib.add(&json!({ "title": "Show", "url": at.clone(), "key": "add|a|show:1:1:1|4.g.f", "kind": "movie" })).unwrap();
+        let mut item = lib.items.lock().unwrap().iter().find(|i| i.id == id).cloned().unwrap();
+        let listed = lib.fetch(&mut item, &at, None, None);
+        crate::api::addons::release_core_port(target_port);
+        let hits = *hits.lock().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!matches!(redirected, Ok(End::Done)), "an add-on save followed a redirect to core");
+        assert!(!matches!(listed, Ok(End::Done)), "an add-on playlist fetched a local segment");
+        assert_eq!(hits, 0, "the local target was asked");
     }
 }
 

@@ -385,7 +385,7 @@ impl Addons {
         ask: impl Fn(&T, &str, &str, &str, &[(&str, &str)]) -> Result<Value, String> + Send + Sync + 'static,
     ) -> Vec<Value> {
         let kind = kind_word(show);
-        let mut jobs: Vec<(&T, &str, &str, &str, &str, &str)> = Vec::new();
+        let mut jobs: Vec<(&T, String, String, String, String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for (item, addon_id, addon_name, manifest) in &all {
             for c in &manifest.catalogs {
@@ -399,7 +399,7 @@ impl Addons {
                 if !seen.insert(format!("{addon_id}:{kind}:{public}")) {
                     continue;
                 }
-                jobs.push((item, addon_id.as_str(), addon_name.as_str(), c.id.as_str(), public.as_str(), c.name.as_str()));
+                jobs.push((item, addon_id.clone(), addon_name.clone(), c.id.clone(), public, c.name.clone()));
             }
             if jobs.len() >= MOST_ROWS {
                 break;
@@ -411,16 +411,16 @@ impl Addons {
         let mut answers: Vec<Option<Result<Value, String>>> = jobs.iter().map(|_| None).collect();
         let mut waiting: Vec<usize> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
-            let (item, _, _, original, _, _) = *job;
-            match ready(item, "catalog", kind, original, &[]) {
+            let (item, _, _, original, _, _) = job;
+            match ready(*item, "catalog", kind, original, &[]) {
                 Some(got) => answers[i] = Some(got),
                 None => waiting.push(i),
             }
         }
         if !waiting.is_empty() {
             let work: Vec<(T, String)> = waiting.iter().map(|&i| {
-                let (item, _, _, original, _, _) = jobs[i];
-                (item.clone(), original.to_string())
+                let (item, _, _, original, _, _) = &jobs[i];
+                ((*item).clone(), original.clone())
             }).collect();
             let got = all_in_parallel(&work, move |job: &(T, String)| ask(&job.0, "catalog", kind, &job.1, &[]));
             for (i, got) in waiting.into_iter().zip(got) {
@@ -463,10 +463,7 @@ impl Addons {
             if drafts.is_empty() {
                 continue;
             }
-            rows.push(Row {
-                addon_id: addon_id.to_string(), addon_name: addon_name.to_string(),
-                catalog_id: catalog_id.to_string(), catalog_name: catalog_name.to_string(), drafts,
-            });
+            rows.push(Row { addon_id, addon_name, catalog_id, catalog_name, drafts });
         }
         let results = titles.put_previews(batch);
         let mut out = Vec::new();

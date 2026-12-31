@@ -34,7 +34,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod gate;
-mod addons;
+pub(crate) mod addons;
 mod catalogue;
 pub(crate) mod coming;
 pub(crate) mod downloads;
@@ -3580,6 +3580,10 @@ impl Api {
     /// Records this core for whoever reaches it without an `Arc`, before the server takes requests.
     pub(crate) fn hold(&self, core: &Arc<Core>) {
         let _ = self.core.set(Arc::downgrade(core));
+        if let Some(port) = core.listen.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) {
+            addons::hold_core_port(port);
+        }
+        addons::hold_core_port(core.link.share_port());
         core.lan.hold(core);
     }
 

@@ -944,6 +944,7 @@ pub fn cli() {
 /// Starts core's work and answers requests on `server`. The home server waits here for ever; an embedded core
 /// (`launch_token`: the token its app uses) returns once its workers are running.
 fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<String>) {
+    api::addons::hold_core_port(port);
     let embedded = launch_token.is_some();
     let link = Link::load(
         base_dir().join("jasktv-core-state.json"),
@@ -1030,6 +1031,7 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
     let on_network = if embedded && share::wanted() { share::open() } else { None };
     if let Some((_, port)) = &on_network {
         link.set_share_port(*port);
+        api::addons::hold_core_port(*port);
     }
     let http_base = if cfg.listen.starts_with("0.0.0.0:") {
         cfg.listen

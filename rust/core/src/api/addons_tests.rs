@@ -1301,7 +1301,7 @@ fn slow_stream_lookups_do_not_hold_up_quick_addon_lookups() {
 #[test]
 fn an_addon_redirect_to_another_local_host_is_never_asked() {
     let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let target_base = format!("http://{}", target.server_addr());
+    let target_base = format!("http://localhost:{}", target.server_addr().to_ip().unwrap().port());
     let hits = Arc::new(Mutex::new(0usize));
     let seen = hits.clone();
     std::thread::spawn(move || {
@@ -1379,4 +1379,104 @@ fn a_huge_stream_answer_is_capped_cut_and_cancelled() {
     assert_eq!(cut.len(), 1);
     assert!(cut[0].file.chars().count() <= ABOUT_FIELD && cut[0].version.chars().count() <= FIELD, "long display fields were not cut");
     assert!(read_streams_for(&big, "", Some(Instant::now())).is_empty(), "parsing continued past its deadline");
+}
+
+#[test]
+fn a_home_addons_own_host_works_on_another_port_but_not_cores() {
+    let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_port = target.server_addr().to_ip().unwrap().port();
+    let hits = Arc::new(Mutex::new(0usize));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for r in target.incoming_requests() {
+            *seen.lock().unwrap() += 1;
+            let _ = r.respond(tiny_http::Response::from_string(json!({ "metas": [] }).to_string()));
+        }
+    });
+    let first = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let first_base = format!("http://{}", first.server_addr());
+    let to = format!("http://127.0.0.1:{target_port}/catalog/movie/other.json");
+    std::thread::spawn(move || {
+        for r in first.incoming_requests() {
+            let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+            let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+        }
+    });
+    let a = Addon::new(&format!("{first_base}/a/manifest.json"), "A").unwrap();
+    let addons = Addons::default();
+    assert_eq!(addons.resource_at(&a, "catalog", "movie", "top", &[]), Ok(json!({ "metas": [] })), "another port on the add-on's own host was refused");
+    assert_eq!(*hits.lock().unwrap(), 1);
+    crate::api::addons::hold_core_port(target_port);
+    let blocked = addons.resource_at(&a, "catalog", "movie", "top2", &[]);
+    crate::api::addons::release_core_port(target_port);
+    assert!(blocked.is_err(), "a redirect to core's own port was followed");
+    assert_eq!(*hits.lock().unwrap(), 1, "core's own port was asked");
+}
+
+#[test]
+fn the_real_probe_and_server_drop_sensitive_headers_on_a_redirect() {
+    fn film() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+        tiny_http::Response::from_string("x").with_status_code(206)
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "video/mp4").unwrap())
+            .with_header(tiny_http::Header::from_bytes("Content-Range", "bytes 0-0/5000000000").unwrap())
+    }
+    fn headers_of(r: &tiny_http::Request) -> Vec<(String, String)> {
+        r.headers().iter().map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string())).collect()
+    }
+    let sensitive = |hs: &[(String, String)]| hs.iter().any(|(k, _)| k == "authorization" || k == "cookie");
+
+    // The real look().
+    let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_base = format!("http://{}", target.server_addr());
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for r in target.incoming_requests() {
+            *log.lock().unwrap() = headers_of(&r);
+            let _ = r.respond(film());
+        }
+    });
+    let start = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let start_base = format!("http://{}", start.server_addr());
+    let to = format!("{target_base}/film");
+    std::thread::spawn(move || {
+        for r in start.incoming_requests() {
+            let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+            let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+        }
+    });
+    let mut stream = read_streams(&json!({ "streams": [{ "name": "A 1080p", "title": "F.1080p.mkv", "url": format!("{start_base}/start") }] }))[0].clone();
+    stream.source = start_base.clone();
+    stream.headers = vec![("Authorization".into(), "Bearer secret".into()), ("Cookie".into(), "sid=1".into()), ("Referer".into(), "https://start.example".into())];
+    assert!(matches!(look(&stream, Duration::from_secs(5)), Look::Film(_)));
+    let got = seen.lock().unwrap().clone();
+    assert!(!got.is_empty() && !sensitive(&got), "look() sent credentials to another origin: {got:?}");
+
+    // The real serve().
+    let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_base = format!("http://{}", target.server_addr());
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for r in target.incoming_requests() {
+            *log.lock().unwrap() = headers_of(&r);
+            let _ = r.respond(film());
+        }
+    });
+    let start = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let start_base = format!("http://{}", start.server_addr());
+    let to = format!("{target_base}/film");
+    std::thread::spawn(move || {
+        for r in start.incoming_requests() {
+            let location = tiny_http::Header::from_bytes("Location", to.as_str()).unwrap();
+            let _ = r.respond(tiny_http::Response::from_string("").with_status_code(302).with_header(location));
+        }
+    });
+    let request = tiny_http::Request::from(tiny_http::TestRequest::new().with_path("/"));
+    let headers = vec![("Authorization".into(), "Bearer secret".into()), ("Cookie".into(), "sid=1".into()), ("Referer".into(), "https://start.example".into())];
+    Addons::default().serve(request, &format!("{start_base}/start"), &headers);
+    let until = Instant::now() + Duration::from_secs(3);
+    while seen.lock().unwrap().is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    let got = seen.lock().unwrap().clone();
+    assert!(!got.is_empty() && !sensitive(&got), "serve() sent credentials to another origin: {got:?}");
 }

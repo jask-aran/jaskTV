@@ -7,7 +7,7 @@
 //! 4 MiB, and the text is read by the same reader as OpenSubtitles' files (subtitles/read.rs).
 
 use super::*;
-use super::addons::{authority_of, clean_text, gated, Addons, Manifest, ManifestResource};
+use super::addons::{clean_text, gated, local_authority, Addons, Manifest, ManifestResource};
 use std::io::Read;
 
 // Included here rather than reached through api::subtitles, whose `mod read` is private to that module.
@@ -34,8 +34,8 @@ pub(super) struct Offer {
     pub addon: String,
     addon_id: String,
     url: String,
-    /// The add-on's own authority, the only local destination this offer may reach.
-    owner: Option<(String, u16)>,
+    /// The add-on's own local host, the only local destination this offer may reach.
+    owner: Option<String>,
     pub language: String,
     pub name: String,
 }
@@ -92,7 +92,7 @@ impl SubtitleAddons {
     /// add-on is contacted for subtitles, and only add-ons whose manifest declares the resource are asked.
     pub(super) fn offers(&self, core: &Core, addons: &Addons, show: bool, video: &str, hash: Option<&str>, size: Option<u64>) -> (Vec<Offer>, Vec<String>) {
         let all: Vec<_> = addons.manifests(core).into_iter().map(|(a, m)| (a.id.clone(), a.name.clone(), a, m)).collect();
-        let owners: HashMap<String, (Option<(String, u16)>, String)> = all.iter()
+        let owners: HashMap<String, (Option<String>, String)> = all.iter()
             .map(|(id, _, a, _)| (id.clone(), (a.origin(), a.manifest_url().to_string()))).collect();
         let (mut offers, silent) = self.offer_list(all, |a, res, kind, id, extra| addons.resource_json(core, a, res, kind, id, extra), show, video, hash, size);
         let clean = |o: &mut Offer| {
@@ -232,7 +232,7 @@ impl SubtitleAddons {
 
     /// The file behind a link from an add-on: plain HTTP(S) only, every redirect resolved and checked again, no
     /// cookies or keys, one deadline for the whole fetch. Only the add-on's own authority may be local.
-    fn download(&self, url: &str, owner: Option<(String, u16)>) -> Result<Vec<u8>, String> {
+    fn download(&self, url: &str, owner: Option<String>) -> Result<Vec<u8>, String> {
         let bad = || "That subtitle address can’t be used.".to_string();
         let away = || "Couldn’t fetch that subtitle. Try again.".to_string();
         let too_big = || "That subtitle file is too large.".to_string();
@@ -273,7 +273,7 @@ impl SubtitleAddons {
 
     #[cfg(test)]
     fn allow_local(&self, base: &str) {
-        let owner = authority_of(base);
+        let owner = local_authority(base);
         let mut st = self.state.lock().unwrap();
         for h in &mut st.held {
             for o in &mut h.offers { o.owner = owner.clone(); }
@@ -784,7 +784,7 @@ mod tests {
     fn a_redirect_to_another_local_host_is_refused_before_connecting() {
         // The second server is another local authority; asking it at all is the fault.
         let other = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let other_base = format!("http://{}", other.server_addr());
+        let other_base = format!("http://localhost:{}", other.server_addr().to_ip().unwrap().port());
         let hit = Arc::new(Mutex::new(false));
         let seen = hit.clone();
         std::thread::spawn(move || {
