@@ -1139,15 +1139,21 @@ mod tests {
         snap.done = (0..70).map(|i| DoneRow { id: format!("d{i:02}"), job: format!("d{i:02}"), title: format!("Show {i}"), at: i * 1000, ..Default::default() }).collect();
         snap.done[69].at = 10_000_000;
         snap.done[68].at = 9_000_000;
+        snap.done.swap(0, 1); // d01 arrives before d00, so only the tie-breaker puts d00 first
         snap.done[0].at = 8_000_000;
+        snap.done[1].at = 8_000_000;
         clear_done_sorts();
-        rec.came(snap, 1.0);
+        assert!(rec.came(snap.clone(), 1.0));
         assert!(done_sorts() > 0, "sorting the snapshot's done rows is the work");
-        let order: Vec<&str> = rec.done.iter().take(3).map(|d| d.id.as_str()).collect();
-        assert_eq!(order, ["d69", "d68", "d00"], "newest first, ties by id");
+        let order: Vec<&str> = rec.done.iter().take(4).map(|d| d.id.as_str()).collect();
+        assert_eq!(order, ["d69", "d68", "d00", "d01"], "newest first, ties by id");
         clear_done_sorts();
         let _: Vec<&str> = rec.done.iter().take(60).map(|d| d.id.as_str()).collect();
         assert_eq!(done_sorts(), 0, "reading the done rows does not sort them again");
+        assert!(!rec.came(snap, 2.0), "an unchanged multi-row snapshot redraws nothing");
+        assert_eq!(done_sorts(), 0, "an unchanged snapshot is not sorted again");
+        let order: Vec<&str> = rec.done.iter().take(4).map(|d| d.id.as_str()).collect();
+        assert_eq!(order, ["d69", "d68", "d00", "d01"], "done stays newest first");
     }
 
     #[test]
