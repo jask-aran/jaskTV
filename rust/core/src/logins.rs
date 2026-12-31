@@ -2385,20 +2385,20 @@ mod tests {
 
     #[test]
     fn what_the_providers_count_means() {
-        assert_eq!(verdict(0, 0, Some(0), false), "free");
-        assert_eq!(verdict(0, 1, Some(0), false), "free", "already counted out");
-        assert_eq!(verdict(1, 0, Some(0), false), "ours", "paused, or not counted yet");
-        assert_eq!(verdict(1, 0, Some(1), false), "ours");
-        assert_eq!(verdict(0, 1, Some(1), false), "ended");
-        assert_eq!(verdict(0, 0, Some(1), false), "others");
-        assert_eq!(verdict(1, 0, Some(2), false), "others", "ours and one more");
-        assert_eq!(verdict(1, 1, Some(2), false), "ours");
-        assert_eq!(verdict(0, 2, Some(2), false), "ended");
-        assert_eq!(verdict(0, 0, None, false), "unknown");
-        assert_eq!(verdict(1, 0, None, false), "ours");
-        assert_eq!(verdict(0, 0, Some(1), true), "unknown", "just started: nobody has told it yet");
-        assert_eq!(verdict(1, 0, Some(2), true), "ours");
-        assert_eq!(verdict(0, 0, Some(0), true), "free");
+        assert_eq!(Slot::of(0, 0, 0, Some(0), false), Slot::Free);
+        assert_eq!(Slot::of(0, 1, 1, Some(0), false), Slot::Free, "already counted out");
+        assert_eq!(Slot::of(1, 0, 0, Some(0), false), Slot::Ours, "paused, or not counted yet");
+        assert_eq!(Slot::of(1, 0, 0, Some(1), false), Slot::Ours);
+        assert_eq!(Slot::of(0, 1, 1, Some(1), false), Slot::Counted);
+        assert_eq!(Slot::of(0, 0, 0, Some(1), false), Slot::Elsewhere);
+        assert_eq!(Slot::of(1, 0, 0, Some(2), false), Slot::Elsewhere, "ours and one more");
+        assert_eq!(Slot::of(1, 1, 1, Some(2), false), Slot::Ours);
+        assert_eq!(Slot::of(0, 2, 2, Some(2), false), Slot::Counted);
+        assert_eq!(Slot::of(0, 0, 0, None, false), Slot::Unknown);
+        assert_eq!(Slot::of(1, 0, 0, None, false), Slot::Ours);
+        assert_eq!(Slot::of(0, 0, 0, Some(1), true), Slot::Unknown, "just started: nobody has told it yet");
+        assert_eq!(Slot::of(1, 0, 0, Some(2), true), Slot::Ours);
+        assert_eq!(Slot::of(0, 0, 0, Some(0), true), Slot::Free);
     }
 
     #[test]
