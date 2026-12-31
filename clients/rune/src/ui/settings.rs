@@ -534,9 +534,7 @@ fn server_form(s: &State, kind: crate::model::ServerKind) -> Vec<El> {
 
 /// Trakt and Simkl for the profile this device is on: connect, wait for a code, sync or disconnect.
 fn watch_history(s: &State) -> Vec<El> {
-    let active = s.integrations.as_ref().and_then(|v| v["profile"].as_str()).unwrap_or("");
-    let who = s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()).map(str::to_string)
-        .or_else(|| (!active.is_empty()).then(|| active.to_string()));
+    let who = s.profile().map(|p| p.name.trim()).filter(|n| !n.is_empty()).map(str::to_string);
     let who = who.as_deref().unwrap_or(crate::t!("this profile"));
     let services = s.integrations.as_ref().and_then(|v| v["services"].as_array()).cloned().unwrap_or_default();
     let mut rows = Vec::new();
@@ -1286,6 +1284,75 @@ mod tests {
         // A later good answer clears the old note, so it isn't shown beside a list that now works.
         s.mdblist_reply(Ok(serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [], "rows": [], "error": null })));
         assert_eq!(s.mdblist_note, None);
+    }
+
+    /// A 200 after a list switch keeps the saved state and shows core's standing fetch note while Home reloads.
+    #[test]
+    fn a_saved_list_stays_on_with_a_fetch_note() {
+        let _offline = Offline::new();
+        let mut rt = settings_rt(Page::Sources, |s| {
+            s.mdblist_hint = Some("••••1234".into());
+            s.mdblist = Some(serde_json::json!({ "key": { "set": true, "last4": "1234" }, "lists": [{ "id": 5, "name": "Favourites", "items": 3, "on": false }], "rows": [], "error": null }));
+        });
+        let before = rt.state.home_requests;
+        let saved = serde_json::json!({ "key": { "set": true, "last4": "1234" },
+            "lists": [{ "id": 5, "name": "Favourites", "items": 3, "on": true }],
+            "rows": [{ "id": "mdblist-5", "title": "Favourites", "style": "posters", "items": [] }],
+            "error": "MDBList is busy; try later" });
+        rt.update(|s, _| s.mdblist_reply(Ok(saved)));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.mdblist.as_ref().unwrap()["lists"][0]["on"], true, "the saved switch stays on");
+        assert_eq!(rt.state.home_requests, [before[0] + 1, before[1] + 1], "both Homes are asked again");
+        assert!(texts(&rt).iter().any(|t| t == "MDBList is busy; try later"), "core's standing fetch note is shown");
+    }
+
+    /// A refused list switch shows core's own words, not a fixed line.
+    #[test]
+    fn a_refused_mdblist_toggle_shows_cores_words() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.mdblist_reply(Ok(serde_json::json!({ "error": "Add an MDBList key first." })));
+        assert_eq!(s.mdblist_note.as_deref(), Some("Add an MDBList key first."));
+    }
+
+    /// An unnamed profile is called this profile in watch history, never its id.
+    #[test]
+    fn an_unnamed_profile_is_called_this_profile_in_watch_history() {
+        let rt = settings_rt(Page::Sources, |s| {
+            s.integrations = Some(serde_json::json!({ "profile": "main", "services": [] }));
+            s.profiles = vec![crate::model::Profile { id: "main".into(), name: String::new(), active: true, ..Default::default() }];
+        });
+        let expected = crate::tf!("settings.serviceWho", "service" => "Trakt", "who" => crate::t!("this profile"));
+        let words = texts(&rt);
+        assert!(words.iter().any(|t| t == &expected), "the row uses plain words, not the id: {words:?}");
+        assert!(!words.iter().any(|t| t.contains("Trakt · main")), "the profile id is never shown: {words:?}");
+    }
+
+    /// Switching profiles in Settings clears the last one's watch history and asks for the new one's.
+    #[test]
+    fn switching_profiles_reloads_watch_history_in_settings() {
+        let _offline = Offline::new();
+        let size = if crate::ui::on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 1400.0) } else { (1440.0, 900.0) };
+        let app = rune::App::new(rune::AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.library = Some(Default::default());
+        s.dest = Dest::Settings;
+        s.settings_page = Some(Page::Sources);
+        s.profiles = vec![crate::model::Profile { id: "main".into(), name: "Jask".into(), active: true, ..Default::default() }];
+        s.integrations = Some(serde_json::json!({ "profile": "main", "services": [{ "name": "trakt", "connected": true, "user": "sam" }] }));
+        s.integration_pending = Some(serde_json::json!({ "service": "trakt", "code": "ABCD-1234", "interval": 5 }));
+        s.integration_note = Some("Connected Trakt".into());
+        let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
+        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+        crate::net::test_get("/api/integrations", Ok(serde_json::json!({ "profile": "sam", "services": [] }).to_string()));
+        rt.update(|s, tx| s.take_profiles(serde_json::json!({ "profiles": [
+            { "id": "main", "name": "Jask", "active": false },
+            { "id": "sam", "name": "Sam", "active": true }
+        ] }), tx));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.integration_pending.is_none(), "the old profile's pending code goes");
+        assert!(rt.state.integration_note.is_none(), "and its note");
+        assert_eq!(rt.state.integrations.as_ref().and_then(|v| v["profile"].as_str()), Some("sam"), "Settings asks for the new profile's services");
     }
 
     /// A Silo Quick Connect code on a TV shows a QR code for its address, built once while it stays up.

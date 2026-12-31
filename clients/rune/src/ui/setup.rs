@@ -579,6 +579,29 @@ mod tests {
         }
     }
 
+    /// Quick Connect on the setup step wakes for its next check by itself, not only from Settings.
+    #[test]
+    fn quick_connect_on_the_setup_step_schedules_its_next_check() {
+        use crate::model::ServerKind;
+        let size = if on_tv() { (960.0, 540.0) } else if phone_layout() { (412.0, 1400.0) } else { (1440.0, 900.0) };
+        let app = App::new(AppSpec::without_init("t", size, crate::ui::view));
+        let mut s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.dest = Dest::Home;
+        s.setup = Some(Step::Server(ServerKind::Silo));
+        s.server_kind = ServerKind::Silo;
+        s.server_pending = Some((ServerKind::Silo, serde_json::json!({ "code": "482913", "instructions": "Open https://silo.test/activate" })));
+        s.server_check_at = f64::MAX;
+        s.account = Some(crate::Account { account: "standalone".into(), ..Default::default() });
+        s.account_at = 1e9;
+        s.syncing_at = 1e9;
+        s.asked.at = 1e9;
+        s.server_due = 1e9;
+        let _ = crate::net::take_test_phone_posts();
+        let mut tx = rune::Tx::default();
+        crate::poll(&mut s, 10.0, &mut tx);
+        assert!(tx.wakes.contains(&std::time::Duration::from_secs(4)), "the setup step wakes for the next Quick Connect check: {:?}", tx.wakes);
+    }
+
     /// Silo's Quick Connect shows its six-digit code and where to enter it, and Cancel ends the wait.
     #[test]
     fn a_silo_quick_connect_code_is_shown_where_it_is_entered() {

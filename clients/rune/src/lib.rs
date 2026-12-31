@@ -1510,6 +1510,8 @@ pub struct State {
     pub integration_note: Option<String>,
     pub integration_busy: bool,
     integration_poll_at: f64,
+    /// Bumped when the profile changes, so a reply for the old one is dropped.
+    integration_gen: u64,
     /// MDBList's key hint, chosen lists and Home shelves (/api/mdblist).
     pub mdblist: Option<serde_json::Value>,
     pub mdblist_key_edit: TextEdit,
@@ -3805,6 +3807,81 @@ pub(crate) fn service_name(service: &str) -> &'static str {
     match service { "trakt" => "Trakt", "simkl" => "Simkl", _ => crate::t!("Watch history") }
 }
 
+/// How long to wait before asking a watch-history sign-in again, from core's interval.
+fn integration_interval(pending: Option<&serde_json::Value>) -> f64 {
+    pending.and_then(|p| p["interval"].as_f64()).filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(5.0).clamp(1.0, 60.0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_REPLY: std::cell::RefCell<Option<(String, Result<serde_json::Value, String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Stands in for one `post_keeping_error` answer on this test thread.
+#[cfg(test)]
+pub(crate) fn test_post_reply(path: &str, result: Result<serde_json::Value, String>) {
+    TEST_POST_REPLY.with(|g| *g.borrow_mut() = Some((path.to_string(), result)));
+}
+
+/// Core's POST answer parsed as JSON whatever its HTTP status, so a 400's `{"error":…}` reaches the page.
+#[cfg(not(target_arch = "wasm32"))]
+fn send_reply(target: &str, body: &str) -> Result<serde_json::Value, String> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).http_status_as_error(false).build().into()
+    });
+    let mut response = agent.post(target).header("Content-Type", "text/plain").send(body.as_bytes()).map_err(|e| e.to_string())?;
+    let bytes = response.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// A POST whose refusal body is kept, for the routes whose core says yes or no with 400 and `{"error":…}`.
+fn post_keeping_error(handle: &AppHandle<State>, path: &str, body: String, unreachable: String,
+    apply: impl FnOnce(&mut State, Result<serde_json::Value, String>, &mut Tx) + Send + 'static) {
+    #[cfg(test)]
+    {
+        let fake = TEST_POST_REPLY.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.as_ref().is_some_and(|(p, _)| p == path) { g.take().map(|(_, r)| r) } else { None }
+        });
+        if let Some(result) = fake {
+            handle.update(move |s, tx| { s.enter(); apply(s, result, tx); });
+            return;
+        }
+    }
+    let handle = handle.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target = net::url(path);
+        let spawned = std::thread::Builder::new().name("jasktv-reply".into()).spawn(move || {
+            let result = send_reply(&target, &body).map_err(|_| unreachable);
+            handle.update(move |s, tx| { s.enter(); apply(s, result, tx); });
+        });
+        if spawned.is_err() { /* the worker could not start; nothing to answer */ }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let target = net::url(path);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result: Result<serde_json::Value, String> = async {
+                use wasm_bindgen::JsCast;
+                use wasm_bindgen_futures::JsFuture;
+                let window = web_sys::window().ok_or_else(|| unreachable.clone())?;
+                let init = web_sys::RequestInit::new();
+                init.set_method("POST");
+                init.set_body(&wasm_bindgen::JsValue::from_str(&body));
+                let resp: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(&target, &init)).await
+                    .map_err(|_| unreachable.clone())?.dyn_into().map_err(|_| unreachable.clone())?;
+                let buf = JsFuture::from(resp.array_buffer().map_err(|_| unreachable.clone())?).await
+                    .map_err(|_| unreachable.clone())?;
+                serde_json::from_slice(&js_sys::Uint8Array::new(&buf).to_vec()).map_err(|_| unreachable.clone())
+            }.await;
+            handle.update(move |s, tx| { s.enter(); apply(s, result, tx); });
+        });
+    }
+}
+
 impl State {
     /// Says whose turn it is, where the app is on a page several times over (the website's scenes, demo.rs), each with a
     /// device's layout of its own. Called wherever something reaches the app: drawing, polling, keys and answers.
@@ -4065,6 +4142,9 @@ impl State {
         (self.library, self.playlists, self.addons, self.servers, self.integrations, self.mdblist) = (None, None, None, None, None, None);
         self.server_pending = None;
         self.integration_pending = None;
+        self.integration_busy = false;
+        self.integration_poll_at = 0.0;
+        self.integration_gen = self.integration_gen.wrapping_add(1);
         (self.server_note, self.integration_note, self.mdblist_note) = (None, None, None);
         self.server_password = TextEdit::new("").secure();
         self.server_token = TextEdit::new("").secure();
@@ -4172,8 +4252,15 @@ impl State {
         self.live = Default::default();
         self.forget_reminders();
         self.someone_left();
+        self.integrations = None;
+        self.integration_pending = None;
+        self.integration_note = None;
+        self.integration_busy = false;
+        self.integration_poll_at = 0.0;
+        self.integration_gen = self.integration_gen.wrapping_add(1);
         self.refresh_title_lookups();
         self.bump_listing_rev();
+        if self.dest == Dest::Settings { self.load_integrations(); }
         self.load_home(0, tx.clock());
         self.load_home(1, tx.clock());
         self.load_library();
@@ -4308,8 +4395,11 @@ impl State {
     }
 
     pub fn load_integrations(&mut self) {
-        net::get(&self.handle, "/api/integrations", |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            if let Ok(v) = r { s.integrations = Some(v); }
+        let gen = self.integration_gen;
+        net::get(&self.handle, "/api/integrations", move |s: &mut State, r: Result<serde_json::Value, String>, _| {
+            if s.integration_gen == gen {
+                if let Ok(v) = r { s.integrations = Some(v); }
+            }
         });
     }
 
@@ -4317,41 +4407,56 @@ impl State {
     pub fn integration_action(&mut self, service: &'static str, action: &'static str) {
         if self.integration_busy { return; }
         self.integration_busy = true;
-        net::post_then(&self.handle, &format!("/api/integrations/{service}/{action}"), "{}".into(), move |s: &mut State, r, _| {
+        let gen = self.integration_gen;
+        let unreachable = crate::t!("Couldn’t reach watch history. Try again.").to_string();
+        post_keeping_error(&self.handle, &format!("/api/integrations/{service}/{action}"), "{}".into(), unreachable, move |s: &mut State, r, _| {
+            if s.integration_gen != gen { return; }
             s.integration_busy = false;
-            match r {
-                Ok(v) if v["error"].is_null() => match action {
-                    "start" => {
-                        let interval = v["interval"].as_f64().filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(5.0).clamp(1.0, 60.0);
-                        s.integration_poll_at = s.clock + interval;
-                        let mut held = v.clone();
-                        held["service"] = serde_json::json!(service);
-                        s.integration_pending = Some(held);
-                        s.integration_note = None;
-                    }
-                    "poll" if v["state"] == "connected" => {
-                        s.integration_pending = None;
-                        s.integration_note = Some(crate::tf!("app.connected", "name" => service_name(service)));
-                        s.load_integrations();
-                    }
-                    "poll" => {
-                        if let (Some(held), Some(code)) = (s.integration_pending.as_mut(), v["code"].as_str()) { held["code"] = serde_json::json!(code); }
-                        let interval = s.integration_pending.as_ref().and_then(|p| p["interval"].as_f64()).unwrap_or(5.0).clamp(1.0, 60.0);
-                        s.integration_poll_at = s.clock + interval;
-                    }
-                    "cancel" => { s.integration_pending = None; s.integration_note = None; }
-                    "disconnect" => {
-                        if s.integration_pending.as_ref().and_then(|p| p["service"].as_str()) == Some(service) { s.integration_pending = None; }
-                        s.integration_note = Some(crate::tf!("app.disconnected", "name" => service_name(service)));
-                        s.load_integrations();
-                    }
-                    "sync" => { s.integration_note = Some(crate::t!("Syncing watch history…").into()); s.load_integrations(); }
-                    _ => {}
-                },
-                Ok(v) => s.integration_note = Some(v["error"].as_str().unwrap_or(crate::t!("That didn’t work. Try again.")).to_string()),
-                Err(_) => s.integration_note = Some(crate::t!("Couldn’t reach watch history. Try again.").into()),
-            }
+            s.integration_reply(service, action, r);
         });
+    }
+
+    /// The answer to one Trakt or Simkl action; a refused poll ends its wait and a failed one waits an interval before asking again.
+    pub(crate) fn integration_reply(&mut self, service: &'static str, action: &'static str, r: Result<serde_json::Value, String>) {
+        match r {
+            Ok(v) if v["error"].is_null() => match action {
+                "start" => {
+                    self.integration_poll_at = self.clock + integration_interval(Some(&v));
+                    let mut held = v.clone();
+                    held["service"] = serde_json::json!(service);
+                    self.integration_pending = Some(held);
+                    self.integration_note = None;
+                }
+                "poll" if v["state"] == "connected" => {
+                    self.integration_pending = None;
+                    self.integration_note = Some(crate::tf!("app.connected", "name" => service_name(service)));
+                    self.load_integrations();
+                }
+                "poll" => {
+                    if let (Some(held), Some(code)) = (self.integration_pending.as_mut(), v["code"].as_str()) { held["code"] = serde_json::json!(code); }
+                    self.integration_poll_at = self.clock + integration_interval(self.integration_pending.as_ref());
+                }
+                "cancel" => { self.integration_pending = None; self.integration_note = None; }
+                "disconnect" => {
+                    if self.integration_pending.as_ref().and_then(|p| p["service"].as_str()) == Some(service) { self.integration_pending = None; }
+                    self.integration_note = Some(crate::tf!("app.disconnected", "name" => service_name(service)));
+                    self.load_integrations();
+                }
+                "sync" => { self.integration_note = Some(crate::t!("Syncing watch history…").into()); self.load_integrations(); }
+                _ => {}
+            },
+            Ok(v) => {
+                self.integration_note = Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or(crate::t!("That didn’t work. Try again.")).to_string());
+                if action == "poll" {
+                    self.integration_poll_at = self.clock + integration_interval(self.integration_pending.as_ref());
+                    self.integration_pending = None;
+                }
+            }
+            Err(e) => {
+                self.integration_note = Some(e);
+                if action == "poll" { self.integration_poll_at = self.clock + integration_interval(self.integration_pending.as_ref()); }
+            }
+        }
     }
 
     pub fn load_mdblist(&mut self) {
@@ -4365,7 +4470,8 @@ impl State {
         if self.mdblist_busy { return; }
         self.mdblist_busy = true;
         self.mdblist_note = None;
-        net::post_then(&self.handle, "/api/mdblist/lists", serde_json::json!({"id": id, "on": on}).to_string(), |s, r, _| {
+        let unreachable = crate::t!("MDBList didn’t accept that. Try again.").to_string();
+        post_keeping_error(&self.handle, "/api/mdblist/lists", serde_json::json!({"id": id, "on": on}).to_string(), unreachable, |s, r, _| {
             s.mdblist_busy = false;
             s.mdblist_reply(r);
         });
@@ -4373,14 +4479,15 @@ impl State {
 
     pub fn mdblist_reply(&mut self, r: Result<serde_json::Value, String>) {
         match r {
-            Ok(v) if v["error"].is_null() => {
+            Ok(v) if v.get("key").is_some() && v.get("lists").is_some() => {
+                // A 200 with key and lists has saved the switch; `error` is core's standing fetch note, shown from the state below it.
                 self.mdblist = Some(v);
                 self.mdblist_note = None;
                 self.load_home(0, self.clock);
                 self.load_home(1, self.clock);
             }
-            Ok(v) => self.mdblist_note = Some(v["error"].as_str().unwrap_or(crate::t!("MDBList didn’t accept that.")).to_string()),
-            Err(_) => self.mdblist_note = Some(crate::t!("MDBList didn’t accept that. Try again.").into()),
+            Ok(v) => self.mdblist_note = Some(v["error"].as_str().filter(|e| !e.trim().is_empty()).unwrap_or(crate::t!("MDBList didn’t accept that.")).to_string()),
+            Err(e) => self.mdblist_note = Some(if e.trim().is_empty() { crate::t!("MDBList didn’t accept that. Try again.").to_string() } else { e }),
         }
     }
 
@@ -10402,9 +10509,7 @@ fn poll_inner(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !s.server_busy && now >= s.server_check_at {
         if let Some(kind) = quick { s.server_action_for(kind, "quick-check", None); }
     }
-    if s.dest == Dest::Settings && s.server_pending.as_ref().is_some_and(|(_, v)| v["code"].is_string()) {
-        tx.wake_after(std::time::Duration::from_secs(4));
-    }
+    if quick.is_some() { tx.wake_after(std::time::Duration::from_secs(4)); }
     let pending_service = s.dest == Dest::Settings && !s.integration_busy && s.integration_pending.as_ref().is_some_and(|p| p["code"].is_string());
     if pending_service {
         if now >= s.integration_poll_at {
@@ -12611,7 +12716,7 @@ fn first_state(handle: AppHandle<State>, prefs: prefs::Prefs, prefs_note: Option
         servers: None, server_kind: model::ServerKind::Jellyfin, server_address: TextEdit::new(""), server_user: TextEdit::new(""),
         server_password: TextEdit::new("").secure(), server_token: TextEdit::new("").secure(), server_pending: None,
         server_found: Vec::new(), server_note: None, server_busy: false, server_check_at: 0.0,
-        integrations: None, integration_pending: None, integration_note: None, integration_busy: false, integration_poll_at: 0.0,
+        integrations: None, integration_pending: None, integration_note: None, integration_busy: false, integration_poll_at: 0.0, integration_gen: 0,
         mdblist: None, mdblist_key_edit: TextEdit::new("").secure(), mdblist_hint: None, mdblist_busy: false, mdblist_note: None,
         account_note: None, found_service: found_subs::Service::new(), manage: Default::default(), settings_page: None, settings_form: None, settings_remove: None, settings_in_list: false, account_devices: None, account_devices_asked: 0, enrolled_cache: None, enrolled_dirty: BTreeSet::new(), subtitle_style_sent: None, enrolled_request: 0, enrolled_scope: 0, enrolled_inflight: false, enrolled_seed: true, prefs_note,
         searched: String::new(),
@@ -16394,5 +16499,53 @@ mod tests {
         assert_eq!(crate::tf!("app.episodeNamed", "season" => 2, "episode" => 5, "name" => "Nombre"), "T2 E5 · Nombre");
         assert_eq!(crate::tf!("app.markEpisodeWatched", "season" => 2, "episode" => 5), "Marcar T2 E5 como visto");
         assert_eq!(crate::tf!("app.markEpisodeUnwatched", "season" => 2, "episode" => 5), "Marcar T2 E5 como no visto");
+    }
+
+    /// A 400 answer from core still carries its JSON `error` words instead of ureq's status text.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_post_keeps_cores_error_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"error":"Trakt isn't set up in this build."}"#;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let got = send_reply(&format!("http://{addr}/api/integrations/trakt/start"), "{}");
+        server.join().unwrap();
+        assert_eq!(got.unwrap()["error"], "Trakt isn't set up in this build.", "the refusal's error words are kept");
+    }
+
+    /// A failed poll waits another interval and keeps its code; a refusal ends the wait and its words show.
+    #[test]
+    fn a_failed_poll_waits_and_a_refusal_ends_the_wait() {
+        let app = rune::App::new(rune::AppSpec::without_init("t", (900.0, 700.0), ui::view));
+        let mut s = first_state(app.handle(), prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        s.clock = 10.0;
+        s.dest = Dest::Settings;
+        s.integration_pending = Some(serde_json::json!({ "service": "trakt", "code": "ABCD-1234", "interval": 5 }));
+        s.integration_poll_at = 10.0;
+        let mut rt = app.with_state(s).headless_runtime((900.0, 700.0), rune::Env::new(true, 1.0));
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        crate::test_post_reply("/api/integrations/trakt/poll", Err("offline".into()));
+        rt.update(|s, _| s.integration_action("trakt", "poll"));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.integration_pending.is_some(), "a failed poll keeps the code waiting");
+        assert_eq!(rt.state.integration_poll_at, 15.0, "and waits its interval before asking again");
+        assert_eq!(rt.state.integration_note.as_deref(), Some("offline"));
+        crate::test_post_reply("/api/integrations/trakt/poll", Ok(serde_json::json!({ "error": "No Trakt sign-in is waiting." })));
+        rt.update(|s, _| s.integration_action("trakt", "poll"));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert!(rt.state.integration_pending.is_none(), "a refused poll ends the wait");
+        assert_eq!(rt.state.integration_poll_at, 20.0, "moving past the interval as the code clears");
+        assert_eq!(rt.state.integration_note.as_deref(), Some("No Trakt sign-in is waiting."), "core's own refusal is shown");
+        crate::test_post_reply("/api/integrations/trakt/start", Ok(serde_json::json!({ "error": "Trakt isn't set up in this build." })));
+        rt.update(|s, _| s.integration_action("trakt", "start"));
+        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        assert_eq!(rt.state.integration_note.as_deref(), Some("Trakt isn't set up in this build."), "a refused start says why in core's words");
     }
 }
