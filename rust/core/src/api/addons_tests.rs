@@ -1431,6 +1431,35 @@ fn a_home_addons_own_host_works_on_another_port_but_not_cores() {
 }
 
 #[test]
+fn proxied_ranges_reuse_one_gated_agent() {
+    let target = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let target_base = format!("http://{}", target.server_addr());
+    let seen = Arc::new(Mutex::new(0usize));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for r in target.incoming_requests() {
+            *log.lock().unwrap() += 1;
+            let _ = r.respond(tiny_http::Response::from_string("x").with_status_code(206)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "video/mp4").unwrap())
+                .with_header(tiny_http::Header::from_bytes("Content-Range", "bytes 0-0/5000000000").unwrap()));
+        }
+    });
+    let url = format!("{target_base}/film");
+    let wait_seen = |want: usize| {
+        let until = Instant::now() + Duration::from_secs(3);
+        while *seen.lock().unwrap() < want && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+        assert!(*seen.lock().unwrap() >= want, "upstream was not asked");
+    };
+    let addons = Addons::default();
+    addons.serve(tiny_http::Request::from(tiny_http::TestRequest::new().with_path("/")), &url, &[]);
+    wait_seen(1);
+    agent_builds(true);
+    addons.serve(tiny_http::Request::from(tiny_http::TestRequest::new().with_path("/")), &url, &[]);
+    wait_seen(2);
+    assert_eq!(agent_builds(false), 0, "a second proxied range built a new gated agent and connection");
+}
+
+#[test]
 fn the_real_probe_and_server_drop_sensitive_headers_on_a_redirect() {
     fn film() -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
         tiny_http::Response::from_string("x").with_status_code(206)

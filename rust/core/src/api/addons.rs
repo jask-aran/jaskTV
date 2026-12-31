@@ -675,6 +675,33 @@ pub(crate) fn gated_with(builder: ureq::AgentBuilder, allow: Option<String>, thr
     }).build()
 }
 
+#[cfg(test)]
+thread_local! {
+    static AGENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn agent_builds(reset: bool) -> usize {
+    AGENT_BUILDS.with(|c| {
+        let n = c.get();
+        if reset { c.set(0); }
+        n
+    })
+}
+
+/// One gated agent per policy and timeout shape, so probes and proxied range requests reuse connections and TLS
+/// sessions instead of building a fresh agent and handshake for each one. The resolver still checks every connection.
+fn cached_gated(kind: u8, allow: Option<String>, builder: impl FnOnce() -> ureq::AgentBuilder) -> Arc<ureq::Agent> {
+    #[cfg(test)]
+    AGENT_BUILDS.with(|c| c.set(c.get() + 1));
+    static AGENTS: std::sync::OnceLock<Mutex<HashMap<(u8, Option<String>), Arc<ureq::Agent>>>> = std::sync::OnceLock::new();
+    let mut all = AGENTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() > 64 {
+        all.clear();
+    }
+    all.entry((kind, allow.clone())).or_insert_with(|| Arc::new(gated(builder(), allow))).clone()
+}
+
 /// Whether a host names this machine or its local network, so a local add-on may keep talking to its own origin.
 fn local_host(url: &str) -> bool {
     let Some(host) = host_of(url) else { return false };
@@ -1418,7 +1445,7 @@ fn look(s: &Stream, time: Duration) -> Look {
     let Some(original) = s.url.clone() else { return Look::Not(Did::Broken) };
     let mut at = original.clone();
     let allow = local_authority(&s.source);
-    let agent = gated(ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV"), allow);
+    let agent = cached_gated(1, allow, || ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(5)).user_agent("jaskTV"));
     for _ in 0..6 {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -2238,6 +2265,8 @@ impl Addons {
         let method = request.method().as_str().to_string();
         let original = url.to_string();
         let allow = local_authority(url);
+        let agent = cached_gated(2, allow, || ureq::AgentBuilder::new().redirects(0)
+            .timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)));
         let mut at = original.clone();
         let reply = 'hops: loop {
             for _ in 0..8 {
@@ -2245,8 +2274,6 @@ impl Addons {
                     let _ = request.respond(tiny_http::Response::empty(502));
                     return;
                 }
-                let agent = gated(ureq::AgentBuilder::new().redirects(0)
-                    .timeout_connect(Duration::from_secs(6)).timeout_read(Duration::from_secs(30)), allow.clone());
                 let mut ask = agent.request(&method, &at).set("Accept-Encoding", "identity");
                 for (name, value) in headers_for(&at, &original, headers) {
                     ask = ask.set(&name, &value);
