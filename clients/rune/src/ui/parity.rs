@@ -393,6 +393,24 @@ fn the_website_leaves_out_android_and_tv_settings_it_cannot_do() {
     assert_eq!(settings::nav_sounds_shown(false), on_tv());
 }
 
+/// The website has no player engine to draw subtitles over, so Playback leaves out the controls for them.
+#[test]
+fn the_website_leaves_out_subtitle_settings_it_cannot_apply() {
+    let mut rt = runtime(|_| {});
+    rt.update(|s, tx| {
+        s.found_service.status = Some(crate::found_subs::Status { available: true, ..Default::default() });
+        s.open_settings(settings::Page::Playback, tx);
+    });
+    frames(&mut rt, 20);
+    let shown = |rt: &Runtime<State>, key: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+    assert!(shown(&rt, "subtitle-sample") && shown(&rt, "seg-subtitle-size") && shown(&rt, "toggle-found-subtitles"), "native Playback has the subtitle controls");
+    settings::as_website(|| {
+        rt.update(|s, tx| s.open_settings(settings::Page::Playback, tx));
+        frames(&mut rt, 20);
+    });
+    assert!(!shown(&rt, "subtitle-sample") && !shown(&rt, "seg-subtitle-size") && !shown(&rt, "toggle-found-subtitles"), "website Playback has no subtitle controls");
+}
+
 /// About says how this kind of device is used, each its own way.
 #[test]
 fn about_says_how_it_is_used() {

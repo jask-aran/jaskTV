@@ -680,9 +680,12 @@ fn playback(s: &State) -> Vec<El> {
         watching.push(setting_choice(crate::t!("When you leave the app"), Some(hint),
             segmented("leaving", choice_words("leaving", &["Picture in picture", "Sound only", "Pause"]), p.leaving as usize, |s, i, tx| s.set_prefs(|p| p.leaving = i as u8, tx))));
     }
-    #[allow(unused_mut)]
-    let mut out = vec![card(watching), super::subs::settings(s)];
-    out.extend(super::find_subs::settings(s));
+    let mut out = vec![card(watching)];
+    // Subtitles are drawn over a player engine's picture; the browser's player has none.
+    if !website() {
+        out.push(super::subs::settings(s));
+        out.extend(super::find_subs::settings(s));
+    }
     #[cfg(engine)]
     {
         out.insert(1, section(crate::t!("Languages"), vec![
