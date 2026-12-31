@@ -1946,7 +1946,8 @@ mod tests {
         let p = stremio_preview("main".into(), Ok(raw()), true).unwrap();
         assert_eq!((p.summary["addons"].as_u64(), p.summary["secrets"].as_u64(), p.summary["skipped"].as_u64()), (Some(1), Some(1), Some(2)));
         let text = serde_json::to_string(&p).unwrap();
-        assert!(!text.contains("secret-path-token") && !text.contains("good.example"), "{text}");
+        // The person chose to bring it: its host is named, its key never.
+        assert!(!text.contains("secret-path-token"), "{text}");
         assert!(p.samples.iter().any(|s| s["what"] == "addon" && s["name"] == "good.example"));
         cancel(p.plan.as_str());
     }
