@@ -1070,9 +1070,8 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         rows.push(Row { device: device.clone(), name: clip(&c.name, 60), open, since: now, heard: now, paused: None, released: false, far: false });
         its_own || state.only_reads(&login, now)
     };
-    let free = || match core.provider.count(&login, ASK) {
-        // A count alone doesn't stop what a person asked for: the provider says so if it won't have it.
-        _ if kind == Kind::Save => true,
+    // A count alone doesn't stop what a person asked for: the provider says so if it won't have it.
+    let free = || kind == Kind::Save || match count_within(core, &login, Duration::from_secs(3)) {
         Some(0) => true,
         // What is counted is the stream that ended last: a page's next file doesn't wait for that.
         Some(1) => just_ended && kind == Kind::Look,
@@ -1085,6 +1084,14 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         }
     }
     (200, json!({ "leave": leave }))
+}
+
+/// The provider's count, waited for no longer than whoever asks does: a slow one answers for the next to ask.
+fn count_within(core: &Core, login: &str, within: Duration) -> Option<usize> {
+    let (provider, login) = (core.provider.clone(), login.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(provider.count(&login, ASK)));
+    rx.recv_timeout(within).ok().flatten()
 }
 
 /// An app's core, before background work on `login`: does the home server let it? None: there is none to ask.

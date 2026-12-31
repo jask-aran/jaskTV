@@ -62,4 +62,15 @@ export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 LDAI_OUTPUT=$out/zedTV-linux.AppIm
 for l in "$app"/usr/own/*/*; do [ ! -e "$app/usr/lib/${l##*/}" ] || { echo "${l##*/} was packed as ours" >&2; exit 1; }; done
 missing=$(find "$app/usr" -type f \( -name '*.so*' -o -name zedTV \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)
 [ -z "$missing" ] || { echo "it needs what isn't there:"; echo "$missing"; exit 1; } >&2
-echo "Built $out/zedTV-linux.AppImage ($(du -h "$out/zedTV-linux.AppImage" | cut -f1)), for glibc $(ldd --version | sed -n '1s/.* //p') or newer."
+# The same app as a package that Ubuntu, Debian and Mint install with a double click. An installed one updates itself from it.
+pkg=$out/deb; rm -rf "$pkg" "$out/zedTV-linux.deb"; mkdir -p "$pkg/DEBIAN" "$pkg/opt" "$pkg/usr/bin" "$pkg/usr/share/applications" "$pkg/usr/share/icons/hicolor/256x256/apps"
+cp -a "$app" "$pkg/opt/zedTV"
+printf '#!/bin/sh\nexec /opt/zedTV/AppRun "$@"\n' > "$pkg/usr/bin/zedtv"; chmod 755 "$pkg/usr/bin/zedtv"
+sed 's/^Exec=.*/Exec=zedtv %u/' "$out/app.jasktv.desktop" > "$pkg/usr/share/applications/app.jasktv.desktop"
+cp "$out/app.jasktv.png" "$pkg/usr/share/icons/hicolor/256x256/apps/"
+v=$(sed -n 's/^version = "\(.*\)"/\1/p' clients/rune/Cargo.toml | head -1)
+# A dev version comes before its own: "~" sorts that way in a package.
+printf 'Package: zedtv\nVersion: %s\nArchitecture: amd64\nMaintainer: zedTV <https://zedtv.jask-aran.com>\nInstalled-Size: %s\nDepends: libc6 (>= 2.35)\nSection: video\nPriority: optional\nHomepage: https://zedtv.jask-aran.com\nDescription: Movies, shows and live TV\n' "${v/-/\~}" "$(du -sk "$pkg/opt" | cut -f1)" > "$pkg/DEBIAN/control"
+chmod -R u+rwX,go+rX,go-w "$pkg"
+dpkg-deb --root-owner-group -Zxz --build "$pkg" "$out/zedTV-linux.deb" >/dev/null
+echo "Built $out/zedTV-linux.AppImage and zedTV-linux.deb ($(du -h "$out/zedTV-linux.AppImage" | cut -f1)), for glibc $(ldd --version | sed -n '1s/.* //p') or newer."

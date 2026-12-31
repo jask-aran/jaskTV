@@ -21,10 +21,10 @@ jobs:
         include:
           - { app: android32, target: armv7-linux-androideabi, run: tools/rune-android.sh --abi armeabi-v7a, made: .local/android/jasktv-rune-armeabi-v7a.apk, as: zedTV-android-32bit.apk, rune: rune-android-6e57ad7 }
           - { app: android64, target: aarch64-linux-android, run: tools/rune-android.sh --abi arm64-v8a, made: .local/android/jasktv-rune-arm64-v8a.apk, as: zedTV-android-64bit.apk, rune: rune-android-6e57ad7 }
-          - { app: windows, target: x86_64-pc-windows-gnu, run: tools/rune-win-linux.sh, made: .local/windows/zedTV-windows.zip, as: zedTV-windows.zip, rune: rune-win-6e57ad7 }
+          - { app: windows, target: x86_64-pc-windows-gnu, run: tools/rune-win-linux.sh, made: .local/windows/zedTV-windows.zip, as: zedTV-windows.zip, also: .local/windows/zedTV-Setup.exe, rune: rune-win-6e57ad7 }
           - { app: mac, target: aarch64-apple-darwin, run: tools/rune-mac-linux.sh, made: .local/mac-linux/zedTV-mac.zip, as: zedTV-mac.zip, rune: rune-mac-linux }
           # On an older system than the others: it runs on ones as new as this, or newer.
-          - { app: linux, target: x86_64-unknown-linux-gnu, run: tools/rune-linux.sh, made: .local/linux/zedTV-linux.AppImage, as: zedTV-linux.AppImage, os: ubuntu-22.04 }
+          - { app: linux, target: x86_64-unknown-linux-gnu, run: tools/rune-linux.sh, made: .local/linux/zedTV-linux.AppImage, as: zedTV-linux.AppImage, also: .local/linux/zedTV-linux.deb, os: ubuntu-22.04 }
     name: ${{ matrix.app }}
     runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 60
@@ -68,18 +68,62 @@ jobs:
       - name: Build
         run: ${{ matrix.run }}
       - if: matrix.app == 'windows'
-        name: The app with its libraries
+        name: The installer
+        run: nix shell nixpkgs#nsis -c tools/win-setup.sh
+      - if: matrix.app == 'linux'
+        name: The package installs
         run: |
-          mkdir -p .local/windows/zedTV && cd .local/windows
-          cp jasktv-rune.exe zedTV/zedTV.exe; cp jasktv-rune.dll zedTV/zedTV.dll
-          for d in avformat-62 avcodec-62 avutil-60 swresample-6 avfilter-11 swscale-9; do cp "../ffmpeg-win/bin/$d.dll" zedTV/; done
-          zip -qr zedTV-windows.zip zedTV
-      - run: mkdir -p give && cp "${{ matrix.made }}" "give/${{ matrix.as }}"
+          sudo apt-get install -qy ./.local/linux/zedTV-linux.deb
+          test -x /usr/bin/zedtv && test -x /opt/zedTV/AppRun && test -f /usr/share/applications/app.jasktv.desktop
+          sudo apt-get remove -qy zedtv && test ! -e /opt/zedTV/AppRun
+      - run: mkdir -p give && cp "${{ matrix.made }}" "give/${{ matrix.as }}" && for f in ${{ matrix.also }}; do cp "$f" give/; done
       - uses: actions/upload-artifact@v4
         with: { name: "${{ matrix.app }}", path: give/, compression-level: 0, retention-days: 14 }
+  # Only a Mac makes a disk image as a Mac wants it, and only Windows knows whether its installer works.
+  mac-image:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: mac }
+      - run: |
+          mkdir image && ditto -x -k zedTV-mac.zip image && ln -s /Applications image/Applications
+          hdiutil create -volname zedTV -srcfolder image -format UDZO -ov zedTV-mac.dmg
+          at=$(hdiutil attach -nobrowse -readonly zedTV-mac.dmg | sed -n 's|.*\(/Volumes/.*\)|\1|p')
+          codesign --verify --deep --strict "$at/zedTV.app"
+          test -x "$at/zedTV.app/Contents/MacOS/zedTV" && test -L "$at/Applications"
+          hdiutil detach "$at"
+      - uses: actions/upload-artifact@v4
+        with: { name: mac-image, path: zedTV-mac.dmg, compression-level: 0, retention-days: 14 }
+  windows-installs:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: windows }
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:LOCALAPPDATA\Programs\zedTV"; $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\zedTV.lnk"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.jasktv.desktop'
+          function Must($what, $ok) { if (-not $ok) { throw "no: $what" }; "yes: $what" }
+          function Run($exe, $with) { $p = Start-Process $exe $with -PassThru -Wait; Must "$exe ended well" ($p.ExitCode -eq 0) }
+          Run .\zedTV-Setup.exe '/S'
+          Must 'every file is there' (@('zedTV.exe','zedTV.dll','avcodec-62.dll','avformat-62.dll','avutil-60.dll','avfilter-11.dll','swresample-6.dll','swscale-9.dll','uninstall.exe' | Where-Object { -not (Test-Path "$dir\$_") }).Count -eq 0)
+          Must 'it is in the Start menu' (Test-Path $menu)
+          Must 'Windows lists it' ((Get-ItemProperty $key).DisplayName -eq 'zedTV')
+          # Once more, over one that runs.
+          $app = Start-Process "$dir\zedTV.exe" '--tray' -PassThru; Start-Sleep 8
+          "it runs: $(-not $app.HasExited)"
+          Run .\zedTV-Setup.exe '/S'
+          Must 'the one that ran was closed' $app.HasExited
+          Copy-Item "$dir\uninstall.exe" .\un.exe
+          Start-Process .\un.exe "/S _?=$dir" -Wait
+          Must 'it is gone from the folder' (-not (Test-Path "$dir\zedTV.exe"))
+          Must 'it is gone from the menu and the list' (-not (Test-Path $menu) -and -not (Test-Path $key))
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, mac-image, windows-installs]
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:

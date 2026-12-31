@@ -1262,7 +1262,12 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
                         break;
                     };
                     let started = std::time::Instant::now();
+                    let what = (name == "control").then(|| plain_path(request.url()));
                     core.handle(request, shared);
+                    // Nothing in this lane may take long: who has the stream is answered in it.
+                    if let Some(what) = what.filter(|_| queued.elapsed() > Duration::from_secs(2)) {
+                        eprintln!("core: {what} waited {} ms and took {} ms", started.duration_since(queued).as_millis(), started.elapsed().as_millis());
+                    }
                     if timing {
                         eprintln!(
                             "core request {name}: queued {} ms, handled {} ms",
@@ -1296,6 +1301,13 @@ fn serve(cfg: Config, server: Arc<Server>, port: u16, launch_token: Option<Strin
     let _ = listener.join();
 }
 
+/// The first three parts of what is asked for, for the log: no secret, no question and no key.
+fn plain_path(url: &str) -> String {
+    let path = url.split('?').next().unwrap_or("");
+    let path = path.strip_prefix("/s/").and_then(|p| p.split_once('/').map(|(_, rest)| rest)).unwrap_or(path.trim_start_matches('/'));
+    path.split('/').take(3).map(|p| if p.len() > 12 { "…" } else { p }).collect::<Vec<_>>().join("/")
+}
+
 /// Routing hints only: authentication remains in Core::handle.
 fn request_class(url: &str) -> usize {
     let path = decode(url.split('?').next().unwrap_or(""));
@@ -1308,8 +1320,8 @@ fn request_class(url: &str) -> usize {
         ["img", ..] => 2,
         ["api", "direct" | "stream"] | ["media", _, _] | ["pass", _, _] | ["torrent", _] => 3,
         ["library", _, name] if *name != "remove" => 3,
-        // It waits for another device.
-        ["api", "logins", "stop"] => 1,
+        // These wait: for another device, for the provider's count, for the catalogue.
+        ["api", "logins", "stop" | "claim"] | ["api", "devices", "resolve"] => 1,
         ["api", "position" | "devices" | "logins" | "watchlist", ..] | ["api", "skips"] | ["health"] => 0,
         _ => 1,
     }

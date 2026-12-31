@@ -12397,7 +12397,11 @@ fn setup_diagnostic(s: &mut State, waker: Waker, st: char) {
 /// The door `main.rs` opens on Windows, where the app is a library beside a small exe.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub extern "C" fn jasktv_start() { start(); }
+pub extern "C" fn jasktv_start() {
+    // A crash says in the log where it was. Before any other thread is there to read it.
+    if std::env::var_os("RUST_BACKTRACE").is_none() { unsafe { std::env::set_var("RUST_BACKTRACE", "1"); } }
+    start();
+}
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {

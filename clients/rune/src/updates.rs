@@ -14,6 +14,17 @@ const FILE: Option<&str> = if cfg!(all(target_os = "android", target_arch = "aar
     else if cfg!(all(target_os = "android", target_arch = "arm")) { Some("zedTV-android-32bit.apk") }
     else if cfg!(windows) { Some("zedTV-windows.zip") } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Some("zedTV-mac.zip") }
     else if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "mpv")) { Some("zedTV-linux.AppImage") } else { None };
+
+/// The file for this copy of the app: on Linux the one it was installed from.
+fn file() -> Option<&'static str> { if packaged() { Some("zedTV-linux.deb") } else { FILE } }
+
+/// Whether Linux installed it from a package (tools/rune-linux.sh), and puts the next one in place as well.
+pub(crate) fn packaged() -> bool {
+    #[cfg(all(target_os = "linux", feature = "mpv"))]
+    { std::env::current_exe().is_ok_and(|e| e.starts_with("/opt/zedTV")) }
+    #[cfg(not(all(target_os = "linux", feature = "mpv")))]
+    { false }
+}
 pub const HERE: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,7 +95,7 @@ mod native {
     }
 
     pub(super) fn ask(dev: bool) -> Result<Option<Newer>, String> {
-        Ok(pick(&releases()?, FILE.unwrap_or_default(), HERE, dev))
+        Ok(pick(&releases()?, file().unwrap_or_default(), HERE, dev))
     }
 
     pub(super) fn releases() -> Result<serde_json::Value, String> {
@@ -194,6 +205,10 @@ mod native {
     #[cfg(all(target_os = "linux", feature = "mpv"))]
     pub(super) fn place(new: &Path) -> Result<bool, String> {
         use std::os::unix::fs::PermissionsExt;
+        if super::packaged() {
+            // The system's own installer opens it, and asks for the password.
+            return std::process::Command::new("xdg-open").arg(new).spawn().map(|_| false).map_err(|e| crate::tf!("updates.replaceFailed", "error" => e));
+        }
         let app = crate::linux::file().ok_or(crate::t!("zedTV isn’t running from its AppImage here."))?;
         let home = app.parent().ok_or(crate::t!("zedTV’s folder can’t be found."))?;
         let cant = |e: std::io::Error| crate::tf!("updates.folderChangeFailed", "error" => e);
@@ -214,9 +229,15 @@ mod native {
     pub(super) fn tidy() {
         #[cfg(windows)]
         if let Some(home) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())) {
-            for f in std::fs::read_dir(home).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(&home).into_iter().flatten().flatten() {
                 let n = f.file_name().to_string_lossy().to_lowercase();
                 if n.ends_with(".dll.old") || n.ends_with(".exe.old") { let _ = std::fs::remove_file(f.path()); }
+            }
+            // Windows' list of apps has the version the installer wrote.
+            if home.join("uninstall.exe").is_file() {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("reg.exe").args(["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\app.jasktv.desktop", "/v", "DisplayVersion", "/d", super::HERE, "/f"])
+                    .creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             }
         }
         #[cfg(target_os = "macos")]

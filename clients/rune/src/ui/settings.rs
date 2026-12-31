@@ -750,7 +750,7 @@ fn playback(s: &State) -> Vec<El> {
 // ---- Notifications (a phone and a Windows PC) -------------------------------------------------------------------------------------
 
 /// What lets the app show them, or doesn't.
-fn system() -> &'static str { if crate::notices::phone() { "Android" } else { "Windows" } }
+fn system() -> &'static str { if crate::notices::phone() { "Android" } else if cfg!(target_os = "linux") && !cfg!(test) { "Linux" } else { "Windows" } }
 
 /// Whose they are: the profile this device is on.
 fn for_whom(s: &State) -> String {
@@ -977,7 +977,7 @@ fn version(s: &State) -> El {
             crate::tf!("settings.versionFound", "here" => &here, "version" => n.version)
         }, now(crate::t!("Update"))),
         Step::Getting(n, p) => (crate::tf!("settings.versionDownloading", "version" => n.version, "percent" => p), el()),
-        Step::Placing(n) if cfg!(target_os = "android") => (crate::tf!("settings.versionAsks", "system" => system(), "version" => n.version), now(crate::t!("Update"))),
+        Step::Placing(n) if cfg!(target_os = "android") || crate::updates::packaged() => (crate::tf!("settings.versionAsks", "system" => system(), "version" => n.version), now(crate::t!("Update"))),
         Step::Placing(n) => (crate::tf!("settings.versionPlacing", "version" => n.version), el()),
         Step::Failed(n, why) => (crate::tf!("settings.versionFailed", "version" => n.version, "why" => why), now(crate::t!("Try again"))),
     };
