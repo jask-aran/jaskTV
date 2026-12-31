@@ -3242,7 +3242,7 @@ mod tests {
         // Rename the first channel so the counted window is known to rebuild the guide cells, not keep the old frame.
         rt.update(|s, _| { s.live.data.channels[0].name = "Renamed One".into(); s.live.version += 1; });
         for _ in 0..6 { rt.frame(1.0 / 60.0); }
-        assert!(text(&rt, "Renamed One"), "the guide was rebuilt during the counted frames");
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Renamed One"))), "the guide was rebuilt during the counted frames");
         assert_eq!(help_of(&rt, &unset_key).as_deref(), Some("Record · Starts 2 min early · Ends 5 min late"), "the rebuilt guide keeps its unset icon");
         assert_eq!(help_of(&rt, &set_key).as_deref(), Some("Recording set"), "the rebuilt guide keeps its set icon");
         assert_eq!(crate::recordings::mark_calls(), 0, "drawing guide record icons formatted marks");
