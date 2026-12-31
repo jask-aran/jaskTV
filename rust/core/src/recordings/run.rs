@@ -4346,7 +4346,7 @@ mod tests {
     #[test]
     fn a_failed_or_unconfirmed_release_keeps_blocking_and_a_fresh_use_starts_after_confirmation() {
         let j = job("j1", T0, "src", "one");
-        let mut c = ready("main", vec![j], T0 - HOUR);
+        let mut c = ready("main", vec![j.clone()], T0 - HOUR);
         let v = vec![watcher("tv", "src", "other")];
         c.step(j.from - SOON, &[used("src", 1, v.clone())]);
         let deadline = c.step(T0, &[]);
