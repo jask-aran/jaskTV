@@ -153,6 +153,18 @@ struct MediaAsk {
     range: Option<MediaRange>,
 }
 
+impl MediaAsk {
+    /// A player may ask for the old address long after a switch. Bind it to this grant without putting the ticket in the URL.
+    fn query(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.generation.to_be_bytes());
+        hash.update((self.ticket.len() as u64).to_be_bytes());
+        hash.update(self.ticket.as_bytes());
+        hash.update(self.item.as_bytes());
+        format!("stream={:x}", hash.finalize())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 struct MediaRange {
@@ -180,6 +192,18 @@ struct MediaHead {
 impl MediaHead {
     fn refused(status: u16, why: &str) -> Self {
         MediaHead { status, error: Some(why.to_string()), ..MediaHead::default() }
+    }
+
+    /// Whether this answers `range` for the asked whole length; a retry must not take another file's bytes for it.
+    fn answers(&self, range: Option<MediaRange>) -> bool {
+        match (self.status, self.length, range) {
+            (200, None, None) => self.from == 0 && self.to == 0,
+            (200, Some(len), None) => self.from == 0 && self.to == len.saturating_sub(1),
+            (206, Some(len), Some(r)) if r.from < len => {
+                self.from == r.from && self.to == r.to.unwrap_or(len - 1).min(len - 1) && self.to >= self.from && self.to < len
+            }
+            _ => false,
+        }
     }
 }
 
@@ -664,16 +688,23 @@ struct Shared {
     rev: u64,
 }
 
-/// The guest's one local address for the host's stream while sharing is on, with ranges only for a film.
-fn guest_media(g: &GuestState) -> Option<Value> {
+/// Take the ticket and the item from one view. A playback update can arrive before the sharing switch.
+fn guest_grant(g: &GuestState) -> Option<MediaAsk> {
     if g.status != GuestStatus::Joined { return None; }
     let v = g.view.as_ref()?;
     if !v.sharing.on { return None; }
-    let media = v.playback.media.as_ref()?;
-    if v.sharing.ticket.is_none() || v.sharing.item.is_none() { return None; }
+    let item = v.sharing.item.as_ref()?;
+    if v.playback.media.as_ref()?.identity() != item.as_str() { return None; }
+    Some(MediaAsk { ticket: v.sharing.ticket.clone()?, item: item.clone(), generation: v.sharing.generation, range: None })
+}
+
+/// The guest's one local address for the host's stream while sharing is on, with ranges only for a film.
+fn guest_media(g: &GuestState) -> Option<Value> {
+    let grant = guest_grant(g)?;
+    let media = g.view.as_ref()?.playback.media.as_ref()?;
     let core = crate::share::core()?;
-    let url = format!("{}{}", core.link.local_url(), "/api/room/media");
-    Some(json!({ "url": url, "item": v.sharing.item.clone(), "generation": v.sharing.generation, "live": media.kind == super::state::Kind::Live, "ranges": media.kind != super::state::Kind::Live }))
+    let url = format!("{}/api/room/media?{}", core.link.local_url(), grant.query());
+    Some(json!({ "url": url, "item": grant.item, "generation": grant.generation, "live": media.kind == super::state::Kind::Live, "ranges": media.kind != super::state::Kind::Live }))
 }
 
 /// One open room on this device: its endpoint, its role, and the state the local app reads.
@@ -2490,34 +2521,40 @@ fn media_type(said: &str) -> &str {
     if plain && known { said } else { "application/octet-stream" }
 }
 
-/// The guest's current room connection and the ask for `range`, or a short reason it can't be made.
-fn guest_ask_now(node: &Node, range: Option<MediaRange>) -> Result<(Connection, MediaAsk), (String, u16)> {
+/// The address and the ask must still belong to the same grant when the player opens it.
+fn guest_ask_now(node: &Node, query: &str, range: Option<MediaRange>) -> Result<(Connection, MediaAsk), (String, u16)> {
     let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-    match &s.me {
-        Me::Guest(g) => match (&g.status, g.conn.clone()) {
-            (GuestStatus::Joined, Some(conn)) => match g.view.as_ref() {
-                Some(v) => match v.playback.media.as_ref() {
-                    Some(media) => {
-                        let ticket = v.sharing.ticket.clone().filter(|_| v.sharing.on);
-                        let item = v.sharing.item.clone().filter(|_| v.sharing.on);
-                        match (ticket, item) {
-                            (Some(ticket), Some(item)) if media.identity() == item => Ok((conn, MediaAsk { ticket, item, generation: v.sharing.generation, range })),
-                            (Some(_), Some(_)) => Err(("That title has changed.".to_string(), 409)),
-                            _ => Err(("The host isn't sending their stream.".to_string(), 404)),
-                        }
-                    }
-                    None => Err(("Nothing is playing.".to_string(), 404)),
-                },
-                None => Err(("No room view.".to_string(), 503)),
-            },
-            _ => Err(("Not connected to the room yet.".to_string(), 503)),
-        },
-        Me::Host(_) => Err(("Only a guest streams the host's room media.".to_string(), 403)),
+    let Me::Guest(g) = &s.me else { return Err(("Only a guest streams the host's room media.".into(), 403)); };
+    let (GuestStatus::Joined, Some(conn)) = (&g.status, g.conn.clone()) else {
+        return Err(("Not connected to the room yet.".to_string(), 503));
+    };
+    let Some(v) = g.view.as_ref() else { return Err(("No room view.".to_string(), 503)); };
+    let Some(media) = v.playback.media.as_ref() else { return Err(("Nothing is playing.".to_string(), 404)); };
+    let ticket = v.sharing.ticket.clone().filter(|_| v.sharing.on);
+    let item = v.sharing.item.clone().filter(|_| v.sharing.on);
+    let (Some(ticket), Some(item)) = (ticket, item) else { return Err(("The host isn't sending their stream.".to_string(), 404)); };
+    if media.identity() != item { return Err(("That title has changed.".to_string(), 409)); }
+    let mut ask = MediaAsk { ticket, item, generation: v.sharing.generation, range: None };
+    if !same(query, &ask.query()) { return Err(("That stream has changed.".to_string(), 409)); }
+    ask.range = range;
+    Ok((conn, ask))
+}
+
+/// A reconnect may replace the connection, never the grant behind an HTTP response.
+fn guest_connection(node: &Node, ask: &MediaAsk) -> Option<Connection> {
+    let s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Me::Guest(g) = &s.me else { return None; };
+    let v = g.view.as_ref()?;
+    let share = &v.sharing;
+    if g.status != GuestStatus::Joined || !share.on || share.generation != ask.generation || share.item.as_deref() != Some(ask.item.as_str())
+        || share.ticket.as_deref() != Some(ask.ticket.as_str()) || v.playback.media.as_ref()?.identity() != ask.item.as_str() {
+        return None;
     }
+    g.conn.clone()
 }
 
 /// Feeds one guest HTTP response body from the host's stream, asking again from the byte it had a few times after a break.
-async fn feed_guest_media(node: Arc<Node>, head: MediaHead, mut recv: RecvStream, tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>) {
+async fn feed_guest_media(node: Arc<Node>, mut ask: MediaAsk, head: MediaHead, mut recv: RecvStream, tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>) {
     let retry = (head.status == 200 || head.status == 206) && head.length.is_some();
     let (start, end) = (head.from, head.to);
     let expected = match (head.status, head.length) {
@@ -2531,7 +2568,9 @@ async fn feed_guest_media(node: Arc<Node>, head: MediaHead, mut recv: RecvStream
     let fail = loop {
         let want = if retry { usize::try_from(expected.saturating_sub(sent)).unwrap_or(usize::MAX).min(buf.len()) } else { buf.len() };
         if retry && want == 0 { break None; }
-        match recv.read(&mut buf[..want]).await {
+        let got = recv.read(&mut buf[..want]).await;
+        let Some(conn) = guest_connection(&node, &ask) else { break Some(io::Error::new(io::ErrorKind::Other, "the room stream changed")); };
+        match got {
             Ok(Some(n)) => {
                 sent = sent.saturating_add(n as u64);
                 if tx.send(Ok(buf[..n].to_vec())).await.is_err() { return; }
@@ -2541,26 +2580,18 @@ async fn feed_guest_media(node: Arc<Node>, head: MediaHead, mut recv: RecvStream
                 if !retry || sent >= expected { break None; }
                 if tries >= MEDIA_RETRIES { break Some(io::Error::new(io::ErrorKind::UnexpectedEof, "the host's stream ended early")); }
             }
-            Err(e) => {
-                if !retry || sent >= expected { break Some(io::Error::new(io::ErrorKind::Other, e.to_string())); }
-                if tries >= MEDIA_RETRIES { break Some(io::Error::new(io::ErrorKind::Other, e.to_string())); }
+            Err(_) => {
+                if !retry || tries >= MEDIA_RETRIES { break Some(io::Error::new(io::ErrorKind::Other, "the host's stream broke")); }
             }
         }
         tries += 1;
         let from = start.saturating_add(sent);
-        let retry_err = match guest_ask_now(&node, Some(MediaRange { from, to: Some(end) })) {
-            Ok((conn, ask)) => match open_guest_media(conn, &ask).await {
-                Ok((rhead, rrecv)) if (rhead.status == 206 || (rhead.status == 200 && from == 0)) && rhead.from == from && rhead.to == end => {
-                    recv = rrecv;
-                    None
-                }
-                Ok(_) => Some(io::Error::new(io::ErrorKind::Other, "the host refused the resumed range")),
-                Err(e) => Some(io::Error::new(io::ErrorKind::Other, e)),
-            },
-            Err((why, _)) => Some(io::Error::new(io::ErrorKind::Other, why)),
-        };
-        if let Some(e) = retry_err {
-            if tries >= MEDIA_RETRIES { break Some(e); }
+        ask.range = Some(MediaRange { from, to: Some(end) });
+        match open_guest_media(conn, &ask).await {
+            Ok((rhead, rrecv)) if rhead.length == head.length && rhead.answers(ask.range) => recv = rrecv,
+            Ok(_) => break Some(io::Error::new(io::ErrorKind::Other, "the host refused the resumed range")),
+            Err(_) if tries >= MEDIA_RETRIES => break Some(io::Error::new(io::ErrorKind::Other, "the host could not resume the stream")),
+            Err(_) => {}
         }
     };
     if let Some(e) = fail { let _ = tx.send(Err(e)).await; }
@@ -2572,7 +2603,8 @@ pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix
     let Some(node) = current_node() else { let _ = request.respond(tiny_http::Response::from_string("no room").with_status_code(404)); return; };
     let range = range_header(request.headers().iter().find(|h| h.field.equiv("Range")).map(|h| h.value.as_str()));
     let _ = prefix;
-    let (conn, ask) = match guest_ask_now(&node, range) {
+    let query = request.url().split_once('?').map_or("", |(_, q)| q);
+    let (conn, ask) = match guest_ask_now(&node, query, range) {
         Ok(v) => v,
         Err((why, status)) => { let _ = request.respond(tiny_http::Response::from_string(why).with_status_code(status)); return; }
     };
@@ -2588,10 +2620,15 @@ pub(crate) fn serve_guest_media(core: &Core, request: tiny_http::Request, prefix
             let _ = request.respond(tiny_http::Response::from_string(head.error.unwrap_or_else(|| "can't open that".into())).with_status_code(code));
             return;
         }
+        if !head.answers(ask.range) || guest_connection(&node, &ask).is_none() {
+            let _ = request.respond(tiny_http::Response::from_string("the room stream changed").with_status_code(409));
+            return;
+        }
         let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(4);
         let feed_node = node.clone();
         let feed_head = head.clone();
-        node.net.handle.spawn(async move { feed_guest_media(feed_node, feed_head, recv, tx).await; });
+        let feed_ask = ask.clone();
+        node.net.handle.spawn(async move { feed_guest_media(feed_node, feed_ask, feed_head, recv, tx).await; });
         let mut headers = vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], media_type(&head.content_type).as_bytes()).unwrap()];
         let body_len = match head.status {
             206 => {
@@ -5046,7 +5083,7 @@ mod tests {
         let (head, got, broke) = g.net.run(async move {
             let Ok((head, recv)) = open_guest_media(conn, &ask).await else { return (MediaHead::default(), Vec::new(), true); };
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-            let feed = tokio::spawn(feed_guest_media(g2, head.clone(), recv, tx));
+            let feed = tokio::spawn(feed_guest_media(g2, ask, head.clone(), recv, tx));
             let mut out = Vec::new();
             let mut broke = false;
             while let Some(item) = rx.recv().await {
@@ -5286,4 +5323,79 @@ mod tests {
         g.shutdown_for_test();
         h.shutdown_for_test();
     }
+
+    /// Read the first part before changing the host, leaving the break for the HTTP pump to handle.
+    fn broken_film(h: &Arc<Node>, g: &Arc<Node>, path: &Path) -> (MediaAsk, MediaHead, RecvStream) {
+        h.fail_read_after(path, 64 << 10);
+        let query = guest_ask(g, None).unwrap().query();
+        let (conn, ask) = guest_ask_now(g, &query, None).unwrap();
+        g.net.run(async move {
+            let (head, mut recv) = open_guest_media(conn, &ask).await.unwrap();
+            assert_eq!(head.status, 200);
+            let mut prefix = vec![0; 64 << 10];
+            let mut at = 0;
+            while at < prefix.len() {
+                let n = recv.read(&mut prefix[at..]).await.unwrap().unwrap();
+                assert!(n > 0);
+                at += n;
+            }
+            assert!(prefix.iter().all(|b| *b == 1));
+            (ask, head, recv)
+        })
+    }
+
+    fn no_more_bytes(g: &Arc<Node>, broken: (MediaAsk, MediaHead, RecvStream)) {
+        let (ask, head, recv) = broken;
+        let node = g.clone();
+        g.net.run(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let pump = tokio::spawn(feed_guest_media(node, ask, head, recv, tx));
+            assert!(matches!(rx.recv().await, Some(Err(_))), "the old response must end with an error before any more bytes");
+            pump.await.unwrap();
+            assert!(rx.recv().await.is_none());
+        });
+    }
+
+    #[test]
+    fn a_broken_film_cannot_take_the_next_films_ticket_or_open_its_address() {
+        let h = host();
+        let g = guest("g-switch-film", "Ada");
+        joined(&h, &g, "ask-switch-film", "Ada");
+        let first = temp_media("first.mkv", &vec![1; 128 << 10]);
+        let next = temp_media("next.mkv", &vec![2; 256 << 10]);
+        h.play(&json!({ "media": own_media("first"), "playing": true, "atMs": 0 })).unwrap();
+        sharing_on_file(&h, &g, &first);
+        let broken = broken_film(&h, &g, &first);
+        let old = broken.0.query();
+        h.play(&json!({ "media": own_media("next"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "the old grant ends", |s| s["view"]["sharing"]["on"] == false);
+        sharing_on_file(&h, &g, &next);
+        let new = guest_ask(&g, None).unwrap().query();
+        assert_ne!(old, new);
+        assert!(matches!(guest_ask_now(&g, &old, None), Err((_, 409))));
+        assert!(guest_ask_now(&g, &new, None).is_ok());
+        no_more_bytes(&g, broken);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(next);
+    }
+
+    #[test]
+    fn a_resumed_range_must_have_the_original_whole_length() {
+        let h = host();
+        let g = guest("g-longer-film", "Ada");
+        joined(&h, &g, "ask-longer-film", "Ada");
+        let path = temp_media("film.mkv", &vec![1; 128 << 10]);
+        h.play(&json!({ "media": own_media("film"), "playing": true, "atMs": 0 })).unwrap();
+        sharing_on_file(&h, &g, &path);
+        let broken = broken_film(&h, &g, &path);
+        assert_eq!(broken.1.length, Some(128 << 10));
+        std::fs::write(&path, vec![2; 256 << 10]).unwrap();
+        no_more_bytes(&g, broken);
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+        let _ = std::fs::remove_file(path);
+    }
+
 }

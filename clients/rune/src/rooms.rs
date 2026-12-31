@@ -1868,7 +1868,7 @@ pub(crate) fn watch_host_stream(s: &mut State) {
     if !host_stream_playable() || ui(|u| u.made_up) { return; }
     let item = ui(|u| {
         let snap = &u.snapshot;
-        if snap.role != "guest" { return None; }
+        if !snap.open || snap.role != "guest" || snap.state != "joined" { return None; }
         let v = snap.view.as_ref()?;
         let room = v.playback.media.as_ref()?;
         let stream = current_stream(snap)?;
@@ -1877,6 +1877,12 @@ pub(crate) fn watch_host_stream(s: &mut State) {
         Some((host_stream_item(room, stream, place), live))
     });
     if let Some((item, live)) = item {
+        // An answer about an own copy mustn't replace the stream the guest chose meanwhile.
+        ui(|u| {
+            u.source_gen = u.source_gen.wrapping_add(1);
+            u.lookup_for = None;
+            u.guest_hold = None;
+        });
         let place = item.start.unwrap_or(0);
         s.play(item, Vec::new());
         if !live && place > 0 && place <= 5_000 {
@@ -1980,7 +1986,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if made_up_now { return changed; }
     if open {
         if room_stream_ended(s) {
-            s.stop_playing(tx);
+            // A new grant needs a new player, even for the same film. Only replace a player on the host's stream.
+            watch_host_stream(s);
+            if room_stream_ended(s) { s.stop_playing(tx); }
             changed = true;
         }
         changed |= follow_host(s, now);
@@ -3779,5 +3787,34 @@ mod tests {
         assert_eq!(p.item.start, None);
         assert!(follow_guest(&mut s));
         assert!(!s.play.as_ref().unwrap().playing());
+    }
+
+    #[cfg(engine)]
+    #[test]
+    fn a_new_sharing_generation_starts_a_fresh_player_for_the_same_film() {
+        let mut s = state();
+        s.account = None;
+        let (mut snap, _) = host_stream_snapshot();
+        adopt(&mut s, snap.clone());
+        crate::test_backend(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(true) }));
+        watch_host_stream(&mut s);
+        let old = s.play.as_mut().unwrap();
+        old.opened = true;
+        let key = old.item.media_key.clone();
+        snap.rev += 1;
+        snap.view.as_mut().unwrap().sharing.generation += 1;
+        let stream = snap.media.as_mut().unwrap();
+        stream.generation += 1;
+        stream.url.push_str("?stream=next");
+        let url = stream.url.clone();
+        adopt(&mut s, snap);
+        ui(|u| u.next_poll = 100.0);
+        crate::test_backend(Box::new(FakeVideo { surface: rune::NativeSurface::new(), playing: std::sync::atomic::AtomicBool::new(false) }));
+        assert!(poll(&mut s, 1.0, &mut Tx::default()));
+        let new = s.play.as_ref().unwrap();
+        assert_ne!(new.item.media_key, key);
+        assert_eq!(new.item.room_media.as_deref(), Some(url.as_str()));
+        assert!(!new.opened);
+        assert!(!room_stream_ended(&s));
     }
 }
