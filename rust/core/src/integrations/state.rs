@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 const LEASE_MS: i64 = 5 * 60_000;
 static MUTATE: Mutex<()> = Mutex::new(());
-static RUNNING: Mutex<(BTreeSet<(Service, String)>, BTreeSet<(Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
+static RUNNING: Mutex<(BTreeSet<(usize, Service, String)>, BTreeSet<(usize, Service, String)>)> = Mutex::new((BTreeSet::new(), BTreeSet::new()));
 static EPOCHS: Mutex<BTreeMap<(usize, Service, String), u64>> = Mutex::new(BTreeMap::new());
 static WRITE_LOCKS: Mutex<BTreeMap<(Service, String), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
@@ -21,11 +21,14 @@ fn write_lock(service: Service, profile: &str) -> Arc<Mutex<()>> {
     all.entry((service, profile.to_string())).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
 }
 
-/// A store's own epoch and the process-wide invalidation epoch, so one store's disconnect never stops another's worker.
-fn epoch(store: &dyn Store, service: Service, profile: &str) -> (u64, u64) {
-    let all = EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
-    let of = |scope: usize| all.get(&(scope, service, profile.to_string())).copied().unwrap_or(0);
-    (of(store.scope()), of(0))
+/// The scope of a link's account store, matching [LinkStore::scope] for callers holding the link itself.
+fn link_scope(link: &Link) -> usize {
+    link as *const Link as usize
+}
+
+/// One store's connection and worker generation, so another store's disconnect or sign-in never stops its worker.
+fn epoch(store: &dyn Store, service: Service, profile: &str) -> u64 {
+    EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).get(&(store.scope(), service, profile.to_string())).copied().unwrap_or(0)
 }
 
 fn bump_scope(scope: usize, service: Service, profile: &str) {
@@ -38,14 +41,14 @@ fn bump_epoch(store: &dyn Store, service: Service, profile: &str) {
     bump_scope(store.scope(), service, profile);
 }
 
-/// Stop workers already running for this profile and service; the next one starts from the new connection.
-pub(crate) fn invalidate(service: Service, profile: &str) {
+/// Stop workers already running for this link, profile and service; the next one starts from the new connection.
+pub(crate) fn invalidate(link: &Link, service: Service, profile: &str) {
     let lock = write_lock(service, profile);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    bump_scope(0, service, profile);
+    bump_scope(link_scope(link), service, profile);
 }
 
-fn alive(store: &dyn Store, service: Service, profile: &str, seen: (u64, u64)) -> bool {
+fn alive(store: &dyn Store, service: Service, profile: &str, seen: u64) -> bool {
     epoch(store, service, profile) == seen && read_connection(store, service, profile).is_some()
 }
 
@@ -220,7 +223,7 @@ fn setting_keys_read() -> usize { SETTING_KEYS_READ.with(|c| c.get()) }
 
 impl Store for LinkStore {
     fn scope(&self) -> usize {
-        Arc::as_ptr(&self.link) as usize
+        link_scope(&self.link)
     }
 
     fn setting(&self, key: &str) -> Option<Value> {
@@ -863,7 +866,7 @@ fn error_text(error: &str) -> String {
     out.chars().take(200).collect()
 }
 
-fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str, seen: (u64, u64)) {
+fn note_error(store: &dyn Store, service: Service, profile: &str, error: &str, seen: u64) {
     let text = error_text(error);
     let result = update_state(store, service, profile, Some(seen), |state| state.last_error = Some(text.clone()), |_| true);
     if let Err(e) = result {
@@ -1023,7 +1026,7 @@ fn update_state(
     store: &dyn Store,
     service: Service,
     profile: &str,
-    expected: Option<(u64, u64)>,
+    expected: Option<u64>,
     mutate: impl Fn(&mut State),
     check: impl Fn(&State) -> bool,
 ) -> Result<bool, String> {
@@ -1075,7 +1078,7 @@ fn commit(
     removed: &[Play],
     cursor: Option<Value>,
     rejected: &[Play],
-    seen: Option<(u64, u64)>,
+    seen: Option<u64>,
 ) -> Result<(), String> {
     let done_c = done.clone();
     let removed_c = removed.to_vec();
@@ -1376,9 +1379,10 @@ pub(crate) fn trigger_on(
     if jobs.is_empty() {
         return false;
     }
+    let scope = store.scope();
     let mut spawned = false;
     for (service, profile) in jobs {
-        let key = (service, profile.clone());
+        let key = (scope, service, profile.clone());
         let start = {
             let mut run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
             if run.0.contains(&key) {
@@ -1394,7 +1398,7 @@ pub(crate) fn trigger_on(
         }
         let (s, o, k) = (store.clone(), open.clone(), key.clone());
         let made = std::thread::Builder::new().name(format!("sync-{}", service.name())).spawn(move || {
-            let (service, profile) = k;
+            let (scope, service, profile) = k;
             loop {
                 if let Some(svc) = o(service, &profile) {
                     if let Err(e) = sync_job(s.as_ref(), service, &profile, svc.as_ref()) {
@@ -1403,10 +1407,10 @@ pub(crate) fn trigger_on(
                 }
                 let again = {
                     let mut run = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-                    if run.1.remove(&(service, profile.clone())) {
+                    if run.1.remove(&(scope, service, profile.clone())) {
                         true
                     } else {
-                        run.0.remove(&(service, profile.clone()));
+                        run.0.remove(&(scope, service, profile.clone()));
                         false
                     }
                 };
@@ -1830,6 +1834,7 @@ mod tests {
         remote: Mutex<Vec<Play>>,
         offline: Mutex<bool>,
         on_pull: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_push: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         on_remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -1843,6 +1848,7 @@ mod tests {
                 remote: Mutex::new(Vec::new()),
                 offline: Mutex::new(false),
                 on_pull: Mutex::new(None),
+                on_push: Mutex::new(None),
                 on_remove: Mutex::new(None),
             }
         }
@@ -1878,6 +1884,9 @@ mod tests {
             let bad: Vec<Play> = plays.iter().filter(|p| rejected.iter().any(|r| r.key() == p.key())).cloned().collect();
             self.pushes.lock().unwrap().push(keep.clone());
             self.remote.lock().unwrap().extend_from_slice(&keep);
+            if let Some(hook) = self.on_push.lock().unwrap().take() {
+                hook();
+            }
             Ok(Ack { cursor: None, rejected: bad })
         }
 
@@ -1891,6 +1900,22 @@ mod tests {
                 hook();
             }
             Ok(Ack::default())
+        }
+    }
+
+    struct SharedTest(Arc<TestService>);
+
+    impl HistoryService for SharedTest {
+        fn pull(&self, profile: &str, cursor: Option<&Value>) -> Result<Pull, String> {
+            HistoryService::pull(&*self.0, profile, cursor)
+        }
+
+        fn push(&self, profile: &str, plays: &[Play]) -> Result<Ack, String> {
+            HistoryService::push(&*self.0, profile, plays)
+        }
+
+        fn remove(&self, profile: &str, plays: &[Play]) -> Result<Ack, String> {
+            HistoryService::remove(&*self.0, profile, plays)
         }
     }
 
@@ -2856,5 +2881,72 @@ mod tests {
         sync_job(&a, Service::Trakt, "main", &svc).unwrap();
         assert_eq!(svc.push_count(), 1, "another store's disconnect must not stop this worker");
         assert!(a.state(Service::Trakt, "main").pending.is_empty());
+    }
+
+    #[test]
+    fn another_links_sign_in_does_not_stop_a_sync_job() {
+        let root = std::env::temp_dir().join(format!("jasktv-state-invalidate-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let a = Link::load(root.join("a.json"), "", 0, "full", Vec::new());
+        let b = Link::load(root.join("b.json"), "", 0, "full", Vec::new());
+        let store = LinkStore::from_link(a);
+        let conn = json!({ "token": "secret", "refresh": "refresh", "expiresAt": 0, "user": "sam" });
+        store.put_setting(&Service::Trakt.connection_key("main"), conn).unwrap();
+        queue(&store, Service::Trakt, "main", &film(12, 1200), false, false).unwrap();
+        let svc = TestService::new();
+        let b_ = b.clone();
+        *svc.on_pull.lock().unwrap() = Some(Box::new(move || {
+            invalidate(b_.as_ref(), Service::Trakt, "main");
+        }));
+        sync_job(&store, Service::Trakt, "main", &svc).unwrap();
+        assert_eq!(svc.push_count(), 1, "another link's sign-in must not stop this worker");
+        assert!(store.setting(&Service::Trakt.connection_key("main")).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_store_gets_its_own_trigger_worker() {
+        let a = Memory::new(false);
+        a.connect(Service::Trakt, "main", "secret");
+        queue(&a, Service::Trakt, "main", &film(21, 2100), false, false).unwrap();
+        let b = Memory::new(false);
+        b.connect(Service::Trakt, "main", "secret");
+        queue(&b, Service::Trakt, "main", &film(22, 2200), false, false).unwrap();
+        let svc_a = Arc::new(TestService::new());
+        let svc_b = Arc::new(TestService::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *svc_a.on_pull.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(3));
+        }));
+        let (a_pushed_tx, a_pushed_rx) = std::sync::mpsc::channel();
+        *svc_a.on_push.lock().unwrap() = Some(Box::new(move || {
+            let _ = a_pushed_tx.send(());
+        }));
+        let (b_pushed_tx, b_pushed_rx) = std::sync::mpsc::channel();
+        *svc_b.on_push.lock().unwrap() = Some(Box::new(move || {
+            let _ = b_pushed_tx.send(());
+        }));
+        let calls = Arc::new(Mutex::new(0usize));
+        let open: Arc<dyn Fn(Service, &str) -> Option<Box<dyn HistoryService>> + Send + Sync> = {
+            let (a_svc, b_svc, calls) = (svc_a.clone(), svc_b.clone(), calls.clone());
+            Arc::new(move |_, _| {
+                let mut n = calls.lock().unwrap();
+                *n += 1;
+                let svc = if *n == 1 { a_svc.clone() } else { b_svc.clone() };
+                Some(Box::new(SharedTest(svc)))
+            })
+        };
+        assert!(trigger_on(Arc::new(a), open.clone(), "test"));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(3)).expect("store A's worker is pulling");
+        let b_started = trigger_on(Arc::new(b), open, "test");
+        let _ = release_tx.send(());
+        assert!(b_started, "store B's trigger must start its own worker");
+        let a_done = a_pushed_rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+        let b_done = b_pushed_rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+        assert!(a_done && b_done, "both stores' pending plays must be pushed");
+        assert_eq!((svc_a.push_count(), svc_b.push_count()), (1, 1));
     }
 }

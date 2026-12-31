@@ -583,7 +583,7 @@ impl Trakt {
                     poll_finished(profile, &pending.device_code);
                     return Err(e);
                 }
-                super::state::invalidate(Service::Trakt, profile);
+                super::state::invalidate(self.link.as_ref(), Service::Trakt, profile);
                 let mut map = devices().lock().unwrap_or_else(|e| e.into_inner());
                 if same_pending(&map) {
                     map.remove(profile);

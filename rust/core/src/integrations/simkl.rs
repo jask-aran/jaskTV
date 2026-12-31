@@ -610,7 +610,7 @@ pub(crate) fn connect(link: &Link, profile: &str, tokens: &Tokens, client_id: &s
         user,
     };
     save_connection(link, profile, &conn)?;
-    super::state::invalidate(Service::Simkl, profile);
+    super::state::invalidate(link, Service::Simkl, profile);
     Ok(conn)
 }
 
