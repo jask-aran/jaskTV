@@ -6,7 +6,7 @@
 //! A live channel is pulled from the provider once and split among the guests watching it, so a second guest never
 //! opens a second connection to the provider.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,6 +190,8 @@ pub(crate) struct Share {
     tickets: Vec<Ticket>,
     /// Guests with a stream open now, and how many streams each holds.
     active: HashMap<String, u8>,
+    /// Guests already let in during this sharing switch; a retry after a break keeps their place.
+    known: HashSet<String>,
     pace: Pace,
     source: Option<Source>,
     streams: HashMap<u64, (String, Stop)>,
@@ -198,7 +200,10 @@ pub(crate) struct Share {
 
 impl Share {
     pub fn new(room: &str) -> Self {
-        Share { room: room.into(), on: false, item: None, generation: 0, tickets: Vec::new(), active: HashMap::new(), pace: Pace::default(), source: None, streams: HashMap::new(), next_stream: 1 }
+        Share {
+            room: room.into(), on: false, item: None, generation: 0, tickets: Vec::new(), active: HashMap::new(),
+            known: HashSet::new(), pace: Pace::default(), source: None, streams: HashMap::new(), next_stream: 1,
+        }
     }
 
     pub fn on(&self) -> bool {
@@ -233,6 +238,7 @@ impl Share {
         self.cancel_streams();
         self.tickets.clear();
         self.active.clear();
+        self.known.clear();
         self.on = true;
         self.item = Some(item.to_string());
         self.generation = generation;
@@ -255,6 +261,7 @@ impl Share {
         self.source = None;
         self.tickets.clear();
         self.active.clear();
+        self.known.clear();
         self.cancel_streams();
     }
 
@@ -325,10 +332,11 @@ impl Share {
         if held >= PER_GUEST {
             return Err(Refused::Busy);
         }
-        if held == 0 && !self.pace.admits(count, now) {
+        if held == 0 && !self.known.contains(guest) && !self.pace.admits(count, now) {
             return Err(Refused::Full);
         }
         self.active.insert(guest.to_string(), held.saturating_add(1));
+        self.known.insert(guest.to_string());
         Ok(())
     }
 
@@ -352,9 +360,10 @@ impl Share {
         }
     }
 
-    /// A guest left or dropped: no stream of theirs is kept.
+    /// A guest left or dropped: no stream of theirs is kept and they are a new guest again.
     pub fn left(&mut self, guest: &str) {
         self.active.remove(guest);
+        self.known.remove(guest);
         let gone: Vec<u64> = self.streams.iter().filter(|(_, (g, _))| g == guest).map(|(id, _)| *id).collect();
         for id in gone {
             if let Some((_, stop)) = self.streams.remove(&id) { stop.cancel(); }
@@ -545,7 +554,7 @@ impl Taps {
         let (up, lease, rx) = match opened {
             Ok(v) => v,
             Err(e) => {
-                close_pass(&reserved, &e);
+                close_pass(&reserved, Some(&e));
                 release(&self.inner, &reserved);
                 return Err(e);
             }
@@ -558,7 +567,7 @@ impl Taps {
         {
             drop(up);
             drop(lease);
-            close_pass(&reserved, &e);
+            close_pass(&reserved, Some(&e));
             release(&self.inner, &reserved);
             return Err(e);
         }
@@ -569,7 +578,7 @@ impl Taps {
             .name("room-live".into())
             .spawn(move || pump(pull, pump_pass, pump_taps))
         {
-            close_pass(&reserved, &e);
+            close_pass(&reserved, Some(&e));
             release(&self.inner, &reserved);
             return Err(e);
         }
@@ -679,8 +688,8 @@ fn watch_reads(pass: Arc<Pass>, cancel: Cancel) {
     }
 }
 
-/// Marks the pass finished, closes its guest channels with the terminal error, and ends the watchdog.
-fn close_pass(pass: &Arc<Pass>, err: &io::Error) {
+/// Marks the pass finished, closes its guest channels with a clean end or the terminal error, and ends the watchdog.
+fn close_pass(pass: &Arc<Pass>, err: Option<&io::Error>) {
     let guests = {
         let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.finished = true;
@@ -695,7 +704,10 @@ fn close_pass(pass: &Arc<Pass>, err: &io::Error) {
         pass.wake.notify_all();
     }
     for (_, tx) in guests {
-        let _ = tx.try_send(Err(io::Error::new(err.kind(), err.to_string())));
+        let _ = match err {
+            None => tx.try_send(Ok(Arc::from(&[][..]))),
+            Some(e) => tx.try_send(Err(io::Error::new(e.kind(), e.to_string()))),
+        };
     }
 }
 
@@ -715,9 +727,9 @@ fn release(taps: &Arc<TapsInner>, pass: &Arc<Pass>) {
 /// closes the upstream before giving the provider gate back, and only then frees the channel for a replacement.
 fn pump(mut pull: Pull, pass: Arc<Pass>, taps: Arc<TapsInner>) {
     let mut buf = vec![0u8; 64 << 10];
-    let err = loop {
+    let err: Result<(), io::Error> = loop {
         if pass.stopping.load(Ordering::Acquire) {
-            break io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped");
+            break Err(io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped"));
         }
         {
             let mut w = pass.watching.lock().unwrap_or_else(|e| e.into_inner());
@@ -731,18 +743,18 @@ fn pump(mut pull: Pull, pass: Arc<Pass>, taps: Arc<TapsInner>) {
             pass.wake.notify_all();
         }
         if pass.stopping.load(Ordering::Acquire) {
-            break io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped");
+            break Err(io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped"));
         }
         if pass.deadline_hit.load(Ordering::Acquire) {
-            break io::Error::new(io::ErrorKind::TimedOut, "the upstream stopped sending");
+            break Err(io::Error::new(io::ErrorKind::TimedOut, "the upstream stopped sending"));
         }
         match got {
-            Ok(0) => break io::Error::new(io::ErrorKind::UnexpectedEof, "the stream ended"),
+            Ok(0) => break Ok(()),
             Ok(n) => {
                 let chunk: Chunk = Arc::from(&buf[..n]);
                 let mut inner = pass.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.finished {
-                    break io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped");
+                    break Err(io::Error::new(io::ErrorKind::Interrupted, "the stream was stopped"));
                 }
                 if inner.history.len() >= HISTORY {
                     inner.history.remove(0);
@@ -750,14 +762,14 @@ fn pump(mut pull: Pull, pass: Arc<Pass>, taps: Arc<TapsInner>) {
                 inner.history.push(chunk.clone());
                 inner.guests.retain(|_, tx| tx.try_send(Ok(chunk.clone())).is_ok());
                 if inner.guests.is_empty() {
-                    break io::Error::new(io::ErrorKind::Interrupted, "no guests are watching");
+                    break Err(io::Error::new(io::ErrorKind::Interrupted, "no guests are watching"));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => break e,
+            Err(e) => break Err(e),
         }
     };
-    close_pass(&pass, &err);
+    close_pass(&pass, err.as_ref());
     drop(pull.reader);
     drop(pull.cancel);
     drop(pull.lease);
@@ -1080,8 +1092,8 @@ mod tests {
             move || Ok(open_fake(&shared))
         }).unwrap();
         assert_eq!(&*rx.recv_timeout(Duration::from_secs(4)).unwrap().unwrap(), &b"old"[..]);
-        let end = rx.recv_timeout(Duration::from_secs(4)).expect("the terminal error is sent");
-        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let end = rx.recv_timeout(Duration::from_secs(4)).expect("the clean end is sent");
+        assert!(end.is_ok_and(|chunk| chunk.is_empty()), "upstream EOF is a clean end, not an error");
         wait_until("the ended pull to leave the registry", || !taps.pulling("live|eof"));
         assert!(matches!(rx.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Disconnected)), "the guest channel is closed");
 
@@ -1222,5 +1234,28 @@ mod tests {
         sh.finish("g1", id);
         assert!(stop.stopped(), "its own finish stops it");
         assert_eq!(sh.watching(), 0);
+    }
+
+    /// A guest already let in keeps its place across a break retry even when the measured line has since dropped
+    /// below what one stream needs; a new guest is still refused, and after leaving the old guest is new again.
+    #[test]
+    fn a_guest_already_let_in_keeps_its_place_across_a_retry_after_a_slow_measurement() {
+        let mut sh = Share::new("r1");
+        let token = sh.enable("movie|u|1", "video", 1);
+        let at = now();
+        sh.sent(WANT_BPS / 8, Duration::from_secs(1), at);
+        let (id, stop) = sh.begin("g1", &token, "movie|u|1", "video", 1, at).unwrap();
+        let later = at + FRESH + Duration::from_secs(1);
+        sh.sent(3_500_000 / 8, Duration::from_secs(1), later);
+        assert_eq!(sh.pace().carries(later), 0, "3.5 Mbit/s carries nobody now");
+        sh.finish("g1", id);
+        assert!(stop.stopped());
+        let (id2, stop2) = sh.begin("g1", &token, "movie|u|1", "video", 1, later).expect("the guest's retry keeps its place");
+        assert!(!stop2.stopped());
+        assert_eq!(sh.begin("g2", &token, "movie|u|1", "video", 1, later), Err(Refused::Full), "a new guest is still refused");
+        sh.left("g1");
+        assert!(stop2.stopped());
+        let _ = id2;
+        assert_eq!(sh.begin("g1", &token, "movie|u|1", "video", 1, later), Err(Refused::Full), "after leaving the old guest is new again");
     }
 }

@@ -75,6 +75,14 @@ fn clock() -> i64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as i64
 }
 
+/// Whether any outstanding ping has waited [limit] of running time, not counting our own late wakes since it was sent.
+fn ping_overdue(pings: &HashMap<u64, i64>, sent_credit: &HashMap<u64, i64>, credit: i64, now: i64, limit: i64) -> bool {
+    pings.iter().any(|(id, sent)| {
+        let base = sent_credit.get(id).copied().unwrap_or(credit);
+        now.saturating_sub(*sent).saturating_sub(credit.saturating_sub(base)) >= limit
+    })
+}
+
 fn clean(s: &str, most: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(most).collect::<String>().trim().to_string()
 }
@@ -1755,22 +1763,24 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
         let mut n = 0u64;
         let mut due = clock();
         let mut credit = 0i64;
+        let mut sent_credit: HashMap<u64, i64> = HashMap::new();
         loop {
             let now = clock();
             // Lateness of our own wake-up is not the host being silent.
             credit = credit.saturating_add(now.saturating_sub(due).max(0));
             let limit = HEARTBEAT.as_millis() as i64;
-            let overdue = {
+            let (overdue, live_ids) = {
                 let p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
-                p.values().any(|t| now.saturating_sub(*t).saturating_sub(credit) >= limit)
+                (ping_overdue(&p, &sent_credit, credit, now, limit), p.keys().copied().collect::<Vec<_>>())
             };
+            sent_credit.retain(|id, _| live_ids.contains(id));
             if overdue {
                 // Pongs may already be waiting behind a late wake-up; let the reader take them before closing.
                 tokio::time::sleep(PING_EVERY / 2).await;
                 let again = clock();
                 let still = {
                     let p = ping_pings.lock().unwrap_or_else(|e| e.into_inner());
-                    p.values().any(|t| again.saturating_sub(*t).saturating_sub(credit) >= limit)
+                    ping_overdue(&p, &sent_credit, credit, again, limit)
                 };
                 if still {
                     let _ = ping_conn.close(1u8.into(), b"silent");
@@ -1782,6 +1792,7 @@ async fn guest_dial_with(node: Arc<Node>, addr: EndpointAddr, guest_secret: Stri
                 if p.len() < PING_KEEP {
                     n += 1;
                     p.insert(n, clock());
+                    sent_credit.insert(n, credit);
                     true
                 } else {
                     false
@@ -2226,7 +2237,7 @@ async fn host_media(node: Arc<Node>, guest: String, mut send: SendStream, mut re
         let feeder = match feeder {
             Ok(feeder) => feeder,
             Err(_) => {
-                let _ = send.reset(1u8.into());
+                let _ = finish_stream(&mut send, LAST_WAIT).await;
                 finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
                 return;
             }
@@ -2240,16 +2251,10 @@ async fn host_media(node: Arc<Node>, guest: String, mut send: SendStream, mut re
         Pumped::Done
     };
     match last {
-        Pumped::Done => { let _ = finish_stream(&mut send, LAST_WAIT).await; }
-        Pumped::Stopped | Pumped::Broken => reset_after_written(&mut send).await,
+        Pumped::Done | Pumped::Broken => { let _ = finish_stream(&mut send, LAST_WAIT).await; }
+        Pumped::Stopped => { let _ = send.finish(); }
     }
     finish_host_stream(&node, &taps, &guest, stream_id, live_sub, sent_bytes, transferred);
-}
-
-/// Gives the connection a turn to send what was already written before resetting, so the break follows the bytes owed.
-async fn reset_after_written(send: &mut SendStream) {
-    for _ in 0..8 { tokio::task::yield_now().await; }
-    let _ = send.reset(1u8.into());
 }
 
 #[cfg(test)]
@@ -2332,7 +2337,7 @@ async fn pump_host_media(
             Some(Err(_)) => return if stop.stopped() { Pumped::Stopped } else { Pumped::Broken },
             None => {
                 if stop.stopped() { return Pumped::Stopped; }
-                return if expected.is_some_and(|n| *sent >= n) { Pumped::Done } else { Pumped::Broken };
+                return if expected.is_some_and(|n| *sent < n) { Pumped::Broken } else { Pumped::Done };
             }
         };
         if stop.stopped() { return Pumped::Stopped; }
@@ -2380,6 +2385,10 @@ impl ChannelRead {
         std::thread::Builder::new().name("room-live-read".into()).spawn(move || {
             for got in rx {
                 let item = match got {
+                    Ok(chunk) if chunk.is_empty() => {
+                        let _ = tx.blocking_send(Ok(Vec::new()));
+                        break;
+                    }
                     Ok(chunk) => Ok(chunk.to_vec()),
                     Err(e) => Err(e),
                 };
@@ -2400,6 +2409,7 @@ impl Read for ChannelRead {
         while self.at >= self.rest.len() {
             match self.rx.blocking_recv() {
                 None => return Ok(0),
+                Some(Ok(chunk)) if chunk.is_empty() => return Ok(0),
                 Some(Ok(chunk)) => { self.rest = chunk; self.at = 0; }
                 Some(Err(e)) => return Err(e),
             }
@@ -2491,14 +2501,19 @@ async fn feed_guest_media(node: Arc<Node>, head: MediaHead, mut recv: RecvStream
         }
         tries += 1;
         let from = start.saturating_add(sent);
-        let (conn, ask) = match guest_ask_now(&node, Some(MediaRange { from, to: Some(end) })) {
-            Ok(v) => v,
-            Err((why, _)) => break Some(io::Error::new(io::ErrorKind::Other, why)),
+        let retry_err = match guest_ask_now(&node, Some(MediaRange { from, to: Some(end) })) {
+            Ok((conn, ask)) => match open_guest_media(conn, &ask).await {
+                Ok((rhead, rrecv)) if (rhead.status == 206 || (rhead.status == 200 && from == 0)) && rhead.from == from && rhead.to == end => {
+                    recv = rrecv;
+                    None
+                }
+                Ok(_) => Some(io::Error::new(io::ErrorKind::Other, "the host refused the resumed range")),
+                Err(e) => Some(io::Error::new(io::ErrorKind::Other, e)),
+            },
+            Err((why, _)) => Some(io::Error::new(io::ErrorKind::Other, why)),
         };
-        match open_guest_media(conn, &ask).await {
-            Ok((rhead, rrecv)) if (rhead.status == 206 || (rhead.status == 200 && from == 0)) && rhead.from == from && rhead.to == end => recv = rrecv,
-            Ok(_) => break Some(io::Error::new(io::ErrorKind::Other, "the host sent a different range")),
-            Err(e) => break Some(io::Error::new(io::ErrorKind::Other, e)),
+        if let Some(e) = retry_err {
+            if tries >= MEDIA_RETRIES { break Some(e); }
         }
     };
     if let Some(e) = fail { let _ = tx.send(Err(e)).await; }
@@ -3968,7 +3983,9 @@ mod tests {
                                 Ok(Ok(Some(b))) => {
                                     if matches!(serde_json::from_slice::<Up>(&b), Ok(Up::Ping { .. })) { count.fetch_add(1, Ordering::SeqCst); }
                                 }
-                                _ => break,
+                                Ok(_) => break,
+                                // Keep the connection open after pings stop; only the guest's deadline may close it.
+                                Err(_) => continue,
                             }
                         }
                     }
@@ -3978,8 +3995,10 @@ mod tests {
         let g = guest("g0000102", "Ada");
         let g2 = g.clone();
         let addr2 = addr.clone();
+        let started = Instant::now();
         g.net.handle.spawn(async move { guest_dial(g2, addr2, "x".repeat(16), "y".repeat(16)).await; });
         wait_for(&g, "the guest notices the silent host", |s| s["state"] == "reconnecting");
+        assert!(started.elapsed() >= HEARTBEAT, "the guest left because of its deadline, not the host closing: {:?}", started.elapsed());
         assert!(pings.load(Ordering::SeqCst) <= PING_KEEP + 2, "only a bounded set of pings was sent: {}", pings.load(Ordering::SeqCst));
         g.leave_guest();
         g.shutdown_for_test();
@@ -4727,11 +4746,16 @@ mod tests {
         g.net.run(async move {
             match open_guest_media(conn, &ask).await {
                 Ok((head, mut recv)) => {
+                    let expected = match (head.status, head.length) {
+                        (200, Some(len)) => len,
+                        (206, Some(_)) => head.to.saturating_sub(head.from).saturating_add(1),
+                        _ => 0,
+                    };
                     let mut out = Vec::new();
                     let mut buf = vec![0u8; 64 << 10];
                     loop {
                         match recv.read(&mut buf).await {
-                            Ok(None | Some(0)) => return (head, out, false),
+                            Ok(None | Some(0)) => return (head, out, head.length.is_some() && out.len() as u64 != expected),
                             Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
                             Err(_) => return (head, out, true),
                         }
@@ -4768,50 +4792,69 @@ mod tests {
     /// Turning sharing on again for the same item and source is not turning it off: a stream under way goes on.
     #[test]
     fn saying_sharing_is_on_again_keeps_a_running_stream() {
-        let data: Vec<u8> = (0..(2 << 20)).map(|i| (i * 37 % 251) as u8).collect();
-        let path = temp_media("film.mkv", &data);
+        let feed = Arc::new((Mutex::new(LiveFeed { chunks: Default::default(), eof: false }), Condvar::new()));
         let h = host();
+        {
+            let feed = feed.clone();
+            *h.live_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                Ok(crate::rooms::share::Upstream::new(LiveReader { shared: feed.clone() }, crate::rooms::share::Cancel::new(|| {})))
+            }));
+        }
         let g = guest("g-media-again", "Ada");
         joined(&h, &g, "ask-again", "Ada");
-        h.play(&json!({ "media": own_media("f-again"), "playing": true, "atMs": 0 })).unwrap();
-        wait_for(&g, "guest sees the film", |s| s["view"]["playback"]["media"]["title"] == "Film");
-        sharing_on_file(&h, &g, &path);
+        h.play(&json!({ "media": live_media("live|u|222"), "playing": true, "atMs": 0 })).unwrap();
+        wait_for(&g, "guest sees live", |s| s["view"]["playback"]["media"]["kind"] == "live");
+        h.set_sharing(true, 8_000_000, true).unwrap();
+        wait_for(&g, "guest sees the live ticket", |s| s["view"]["sharing"]["on"] == true && s["view"]["sharing"]["ticket"].is_string());
         let conn = guest_conn(&g);
         let ask = guest_ask(&g, None).unwrap();
-        let (head_tx, head_rx) = std::sync::mpsc::channel();
-        let (release, waited) = tokio::sync::oneshot::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(u16, Vec<u8>)>();
         let g2 = g.clone();
         let reader = std::thread::spawn(move || {
-            g2.net.run(async move {
-                let Ok((head, mut recv)) = open_guest_media(conn, &ask).await else { return (MediaHead::default(), Vec::new()); };
-                let _ = head_tx.send(head.clone());
-                let _ = waited.await;
-                let mut out = Vec::new();
-                let mut buf = vec![0u8; 64 << 10];
-                loop {
-                    match recv.read(&mut buf).await {
-                        Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
-                        _ => break,
+            let got = g2.net.run(async move {
+                match open_guest_media(conn, &ask).await {
+                    Ok((head, mut recv)) => {
+                        let mut out = Vec::new();
+                        while let Ok(Some(c)) = recv.read_chunk(64 << 10).await {
+                            let bytes = c.to_vec();
+                            let _ = seen_tx.send(bytes.clone());
+                            out.extend_from_slice(&bytes);
+                        }
+                        (head.status, out)
                     }
+                    Err(_) => (0, Vec::new()),
                 }
-                (head, out)
-            })
+            });
+            let _ = done_tx.send(got);
         });
-        let head = head_rx.recv_timeout(Duration::from_secs(4)).expect("the stream started");
-        assert_eq!((head.status, head.length), (200, Some(data.len() as u64)));
-        wait_for(&h, "host counts the guest watching", |s| s["share"]["watching"].as_u64() == Some(1));
-        h.set_sharing_source("video", crate::rooms::share::Source::File(path.clone())).unwrap();
-        h.set_sharing_source("video", crate::rooms::share::Source::File(path.clone())).unwrap();
-        let _ = release.send(());
-        let (_, got) = reader.join().unwrap();
-        assert!(got == data, "the running stream still arrives whole: got {} of {}", got.len(), data.len());
+        {
+            let (lock, cv) = &*feed;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.chunks.push_back(b"first".to_vec());
+            cv.notify_all();
+        }
+        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(4)).expect("first chunk arrived"), b"first");
+        // The production sharing switch said on again keeps the running pull and ticket.
+        h.set_sharing(true, 8_000_000, true).unwrap();
+        {
+            let (lock, cv) = &*feed;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.chunks.push_back(b"second".to_vec());
+            st.eof = true;
+            cv.notify_all();
+        }
+        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(4)).expect("second chunk arrived after sharing was said on again"), b"second");
+        let (status, got) = done_rx.recv_timeout(Duration::from_secs(5)).expect("stream finished");
+        assert_eq!(status, 200);
+        assert_eq!(got, b"firstsecond");
+        let _ = reader.join();
         g.shutdown_for_test();
         h.shutdown_for_test();
-        let _ = std::fs::remove_file(&path);
     }
 
-    /// A host read that fails in the middle resets the stream instead of ending it cleanly, and the guest can ask
-    /// again from the byte it already had and receive the rest.
+    /// A host read that fails in the middle ends the stream short of its declared length instead of delivering it as
+    /// a proper whole, and the guest can ask again from the byte it already had and receive the rest.
     #[test]
     fn a_reader_that_fails_in_the_middle_breaks_the_stream_and_a_later_ask_gets_the_rest() {
         let data: Vec<u8> = (0..(3 << 20)).map(|i| (i * 29 % 251) as u8).collect();
@@ -4826,7 +4869,7 @@ mod tests {
         let ask = guest_ask(&g, None).unwrap();
         let (head, first, broke) = fetch_until(&g, ask.clone());
         assert_eq!((head.status, head.length), (200, Some(data.len() as u64)));
-        assert!(broke, "a read failure breaks the stream, not a clean end; got {} bytes", first.len());
+        assert!(broke, "a read failure ends the stream short of its declared length; got {} bytes", first.len());
         assert!(first.len() <= (1 << 20) && first.len() < data.len(), "at most the bytes before the failure arrived: {}", first.len());
         assert_eq!(first[..], data[..first.len()]);
         let rest_ask = MediaAsk { range: Some(MediaRange { from: first.len() as u64, to: None }), ..ask };
@@ -4876,5 +4919,130 @@ mod tests {
         g.shutdown_for_test();
         h.shutdown_for_test();
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Credit for a guest's own late wakes must only apply to pings sent before that lateness, never shrink the
+    /// heartbeat of pings sent later in a long film.
+    #[test]
+    fn a_late_wake_does_not_let_a_new_ping_outlive_the_heartbeat() {
+        let pings = HashMap::from([(9u64, 200_000i64)]);
+        let sent_credit = HashMap::from([(9u64, 150_000i64)]);
+        let credit = 150_000i64;
+        assert!(ping_overdue(&pings, &sent_credit, credit, 204_000, 4_000), "4 s of running time since this ping is overdue");
+        assert!(!ping_overdue(&pings, &sent_credit, credit, 203_999, 4_000), "just under 4 s is not overdue");
+    }
+
+    /// A guest stalled longer than the heartbeat must not treat its own late wake and delayed pongs as a silent host,
+    /// but after running normally again it must still notice a host that stays silent.
+    #[test]
+    fn a_guest_stalled_past_the_heartbeat_does_not_close_an_alive_connection() {
+        let pings = HashMap::from([(1u64, 1_000i64)]);
+        let sent_credit = HashMap::from([(1u64, 0i64)]);
+        assert!(!ping_overdue(&pings, &sent_credit, 5_000, 6_000, 4_000), "a 5 s wake-up delay is not host silence");
+        assert!(!ping_overdue(&pings, &sent_credit, 5_000, 9_000, 4_000), "3 s of running time is still within the deadline");
+        assert!(ping_overdue(&pings, &sent_credit, 5_000, 10_001, 4_000), "4 s of running time since the ping is silence");
+    }
+
+    /// A guest whose own runtime stalls longer than the heartbeat keeps an alive connection: the host answers the
+    /// old pings after the stall, and only a host that stays silent afterwards should trip the deadline.
+    #[test]
+    fn a_guest_stalled_past_the_heartbeat_keeps_an_alive_connection() {
+        let fake = Net::start(RelayMode::Disabled, false).unwrap();
+        let addr = fake.end.addr();
+        let (ping_tx, ping_rx) = std::sync::mpsc::channel::<()>();
+        let flags = Arc::new(Mutex::new((false, false)));
+        let pending = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let flags2 = flags.clone();
+        let pending2 = pending.clone();
+        let fake_end = fake.end.clone();
+        fake.handle.spawn(async move {
+            if let Some(incoming) = fake_end.accept().await {
+                if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(2), async { incoming.await }).await {
+                    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let _ = read_frame(&mut recv, HELLO_MOST).await;
+                        let yes = frame_bytes(&Ack { ok: true, seat: "g-stalled".into(), resume: "r-stalled".into() });
+                        if write_frame(&mut send, &yes).await.is_err() { return; }
+                        let _ = read_frame(&mut recv, MOST).await;
+                        let view = frame_bytes(&Down::View(view_with_playback()));
+                        if write_frame(&mut send, &view).await.is_err() { return; }
+                        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                        let flags_w = flags2.clone();
+                        let pending_w = pending2.clone();
+                        let writer = tokio::spawn(async move {
+                            let mut chat_sent = false;
+                            loop {
+                                let (send_chat, reply) = { let f = flags_w.lock().unwrap_or_else(|e| e.into_inner()); *f };
+                                if send_chat && !chat_sent {
+                                    chat_sent = true;
+                                    let chat = frame_bytes(&Down::Chat { from: "host".into(), name: "Host".into(), text: "hold".into(), at: 0 });
+                                    if write_frame(&mut send, &chat).await.is_err() { break; }
+                                }
+                                let pongs: Vec<u64> = if reply {
+                                    pending_w.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut gone = false;
+                                for n in pongs {
+                                    let pong = frame_bytes(&Down::Pong { n, host_ms: 0 });
+                                    if write_frame(&mut send, &pong).await.is_err() { gone = true; break; }
+                                }
+                                if gone { break; }
+                                tokio::select! {
+                                    cmd = cmd_rx.recv() => match cmd {
+                                        Some(bytes) => { if write_frame(&mut send, &bytes).await.is_err() { break; } }
+                                        None => break,
+                                    },
+                                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                                }
+                            }
+                        });
+                        loop {
+                            match read_frame(&mut recv, MOST).await {
+                                Ok(Some(b)) => {
+                                    if let Ok(Up::Ping { n }) = serde_json::from_slice::<Up>(&b) {
+                                        let _ = ping_tx.send(());
+                                        let reply = { flags2.lock().unwrap_or_else(|e| e.into_inner()).1 };
+                                        if reply {
+                                            let pong = frame_bytes(&Down::Pong { n, host_ms: 0 });
+                                            if cmd_tx.send(pong).await.is_err() { break; }
+                                        } else {
+                                            pending2.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        drop(cmd_tx);
+                        let _ = writer.await;
+                    }
+                }
+            }
+        });
+        let g = guest("g-test-stalled", "Ada");
+        let g2 = g.clone();
+        let addr2 = addr.clone();
+        g.net.handle.spawn(async move { guest_dial(g2, addr2, "x".repeat(16), "y".repeat(16)).await; });
+        wait_for(&g, "guest joined the fake host", |s| s["state"] == "joined");
+        ping_rx.recv_timeout(Duration::from_secs(4)).expect("first ping reached the host");
+        let held = g.shared.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut f = flags.lock().unwrap_or_else(|e| e.into_inner());
+            f.0 = true;
+        }
+        // Hold the guest's runtime for longer than the heartbeat while the host leaves the pings unanswered.
+        std::thread::sleep(Duration::from_millis(4500));
+        drop(held);
+        std::thread::sleep(Duration::from_millis(300));
+        {
+            let mut f = flags.lock().unwrap_or_else(|e| e.into_inner());
+            f.1 = true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(g.snapshot()["state"], "joined", "the guest's own late wake was not treated as host silence");
+        g.leave_guest();
+        g.shutdown_for_test();
+        fake.stop_join();
     }
 }
