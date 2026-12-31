@@ -358,7 +358,7 @@ impl Store for LinkStore {
         let batch: Vec<(String, Value)> = plays.iter().filter_map(|play| {
             let full = format!("{profile}|{}", wp_key(play));
             let held = self.link.synced(|s| s.positions.get(&full).cloned())?;
-            if held["t"].as_i64().unwrap_or(0) > play.at_ms {
+            if held["t"].as_i64() != Some(play.at_ms) || !finished(&held) {
                 return None;
             }
             let d = held["d"].as_i64().filter(|d| *d > 0).unwrap_or(1);
@@ -459,11 +459,7 @@ fn wp_play(key: &str, value: &Value, resolve: &dyn Fn(&str) -> Option<Target>) -
 fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, BTreeMap<String, BTreeSet<String>>) {
     let marks = super::Marks::of(state.sent.keys());
     let mut out: Vec<Play> = state.pending.iter().filter(|p| !p.remove).map(Pending::play).collect();
-    let mut removed: BTreeMap<&str, i64> = BTreeMap::new();
-    for p in state.pending.iter().filter(|p| p.remove) {
-        let entry = removed.entry(p.id.as_str()).or_insert(p.at_ms);
-        if p.at_ms > *entry { *entry = p.at_ms; }
-    }
+    let removed: BTreeSet<String> = state.pending.iter().filter(|p| p.remove).map(Pending::key).collect();
     let positions = store.wp_for(profile);
     // Resolve each position that needs the catalogue once per sync pass; marks from a previous pass skip the rest.
     let needs: Vec<String> = positions.iter().filter_map(|(key, value)| {
@@ -479,16 +475,11 @@ fn local_plays(store: &dyn Store, profile: &str, state: &State) -> (Vec<Play>, B
         if resolved.contains_key(&key) {
             fresh.entry(play.key()).or_default().insert(position_mark(&key, play.at_ms));
         }
-        let hidden = removed.get(play.identity().as_str()).is_some_and(|t| play.at_ms <= *t)
-            || marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t);
-        if !hidden {
-            out.push(play);
-        }
+        out.push(play);
     }
-    // Pending plays at or before a pending or confirmed removal are stale too, but a later watch stays.
+    // A pending request only hides its own watch. Only an acknowledged removal leaves a tombstone.
     out.retain(|play| {
-        !removed.get(play.identity().as_str()).is_some_and(|t| play.at_ms <= *t)
-            && !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t)
+        !removed.contains(&play.key()) && !marks.tombstone(&play.identity()).is_some_and(|t| play.at_ms <= t)
     });
     (out, fresh)
 }
@@ -1176,26 +1167,20 @@ fn commit(
     Ok(())
 }
 
-fn latest_times(plays: &[Play]) -> BTreeMap<String, i64> {
-    let mut out = BTreeMap::new();
-    for play in plays {
-        if play.tmdb <= 0 || play.at_ms < 0 {
-            continue;
-        }
-        let entry = out.entry(play.identity()).or_insert(play.at_ms);
-        if play.at_ms > *entry {
-            *entry = play.at_ms;
-        }
-    }
-    out
+fn confirmations(state: &State) -> BTreeSet<String> {
+    state.pending.iter().filter(|p| p.remove && p.confirm && p.play().valid() && p.id == p.play().identity()).map(Pending::key).collect()
 }
 
-/// Whether a confirmed removal still applies: no watch of the same title or episode is newer here, already sent or at
-/// the service. A later watch is a new watch, not something the old confirmation may delete.
-fn removal_applies(p: &Pending, local: &BTreeMap<String, i64>, remote: &BTreeMap<String, i64>, marks: &super::Marks) -> bool {
-    !local.get(&p.id).is_some_and(|t| *t > p.at_ms)
-        && !remote.get(&p.id).is_some_and(|t| *t > p.at_ms)
-        && !marks.watermark(&p.id).is_some_and(|t| t > p.at_ms)
+/// A different or missing watch needs a fresh confirmation. Forget just this request before any further
+/// network call can fail, without claiming the service removed anything or clearing a local position.
+fn expire(store: &dyn Store, service: Service, profile: &str, seen: u64, confirmed: &BTreeSet<String>, remove: &[Play]) -> Result<(), String> {
+    let mut expired = confirmed.clone();
+    for play in remove { expired.remove(&play.key()); }
+    if expired.is_empty() { return Ok(()); }
+    update_state(store, service, profile, Some(seen), |state| {
+        state.pending.retain(|p| !p.remove || !p.confirm || !expired.contains(&p.key()));
+    }, |state| confirmations(state).is_disjoint(&expired))?;
+    Ok(())
 }
 
 /// Pull, reconcile, write the union to this profile's positions, then push new local plays and confirmed removals.
@@ -1214,7 +1199,10 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         read_state(store, service, profile)
     };
-    let pulled = match svc.pull(profile, before.cursor.as_ref()) {
+    // An unchanged delta can omit the whole title. Ask for the full history before considering a removal.
+    let mut confirmed = confirmations(&before);
+    let since = if confirmed.is_empty() { before.cursor.as_ref() } else { None };
+    let pulled = match svc.pull(profile, since) {
         Ok(p) => p,
         Err(e) => {
             note_error(store, service, profile, &e, seen);
@@ -1234,35 +1222,12 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
     };
     let (local, position_marks) = local_plays(store, profile, &state);
     let sent: BTreeSet<String> = state.sent.keys().cloned().collect();
-    let marks = super::Marks::of(&sent);
-    let local_latest = latest_times(&local);
-    let remote_latest = latest_times(&pulled.plays);
-    let mut confirmed: BTreeSet<String> = BTreeSet::new();
-    for p in &state.pending {
-        if p.remove && p.confirm && removal_applies(p, &local_latest, &remote_latest, &marks) {
-            confirmed.insert(p.id.clone());
-        }
-    }
+    // A request arriving during the pull needs its own check on the next pass.
+    let current = confirmations(&state);
+    confirmed.retain(|key| current.contains(key));
     let plan = reconcile(&local, &pulled, &sent, &confirmed);
+    expire(store, service, profile, seen, &confirmed, &plan.remove)?;
     let mut remove = plan.remove.clone();
-    for p in &state.pending {
-        if p.remove && p.confirm && removal_applies(p, &local_latest, &remote_latest, &marks) {
-            let play = p.play();
-            let covered = marks.tombstone(&p.id).is_some_and(|t| t >= play.at_ms);
-            if !covered && !remove.iter().any(|r| r.identity() == p.id) {
-                remove.push(play);
-            }
-        }
-    }
-    let mut commit_removed = remove.clone();
-    for p in &state.pending {
-        if p.remove && p.confirm {
-            let play = p.play();
-            if !commit_removed.iter().any(|r| r.identity() == p.id && r.at_ms == play.at_ms) {
-                commit_removed.push(play);
-            }
-        }
-    }
     if !plan.union.is_empty() {
         if !alive(store, service, profile, seen) {
             return Ok(());
@@ -1290,6 +1255,21 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
                 note_error(store, service, profile, &e, seen);
                 return Err(e);
             }
+        }
+    }
+    // A slow push can straddle a rewatch. Recheck the titles against a fresh snapshot before deleting.
+    if !remove.is_empty() && !plan.push.is_empty() {
+        if !alive(store, service, profile, seen) { return Ok(()); }
+        let fresh = svc.pull(profile, None).map_err(|e| {
+            note_error(store, service, profile, &e, seen);
+            e
+        })?;
+        let keys: BTreeSet<String> = remove.iter().map(Play::key).collect();
+        let checked = reconcile(&local, &fresh, &sent, &keys);
+        expire(store, service, profile, seen, &keys, &checked.remove)?;
+        remove = checked.remove;
+        if remove.len() != keys.len() && alive(store, service, profile, seen) {
+            store.put_watched(profile, &checked.union)?;
         }
     }
     if !remove.is_empty() {
@@ -1333,8 +1313,8 @@ pub(crate) fn sync_job(store: &dyn Store, service: Service, profile: &str, svc: 
             done.extend(marks.iter().cloned());
         }
     }
-    commit_removed.retain(|p| !rejected_removals.iter().any(|r| r.key() == p.key()));
-    commit(store, service, profile, &done, &commit_removed, cursor, &rejected, Some(seen))
+    remove.retain(|p| !rejected_removals.iter().any(|r| r.key() == p.key()));
+    commit(store, service, profile, &done, &remove, cursor, &rejected, Some(seen))
 }
 
 /// Queue a local play (or a removal, confirmed only after the person said yes) without any network call except the
@@ -1982,6 +1962,7 @@ mod tests {
     struct Fake {
         memory: Memory,
         remote: Mutex<Vec<Play>>,
+        empty_delta: bool,
         pushes: Mutex<Vec<Vec<Play>>>,
         removes: Mutex<Vec<Vec<Play>>>,
         offline: Mutex<bool>,
@@ -1993,6 +1974,7 @@ mod tests {
             Fake {
                 memory,
                 remote: Mutex::new(Vec::new()),
+                empty_delta: false,
                 pushes: Mutex::new(Vec::new()),
                 removes: Mutex::new(Vec::new()),
                 offline: Mutex::new(false),
@@ -2006,7 +1988,7 @@ mod tests {
     }
 
     impl HistoryService for Fake {
-        fn pull(&self, _profile: &str, _cursor: Option<&Value>) -> Result<Pull, String> {
+        fn pull(&self, _profile: &str, cursor: Option<&Value>) -> Result<Pull, String> {
             if *self.offline.lock().unwrap() {
                 return Err("offline".into());
             }
@@ -2017,7 +1999,8 @@ mod tests {
                 let until = d.now + LEASE_MS;
                 d.shared.insert(("lease".into(), key), json!({ "holder": "device-b", "rank": 3, "until": until }));
             }
-            Ok(Pull { plays: self.remote.lock().unwrap().clone(), cursor: Some(json!("c2")) })
+            let plays = if self.empty_delta && cursor.is_some() { Vec::new() } else { self.remote.lock().unwrap().clone() };
+            Ok(Pull { plays, cursor: Some(json!("c2")) })
         }
 
         fn push(&self, _profile: &str, plays: &[Play]) -> Result<Ack, String> {
@@ -2167,8 +2150,10 @@ mod tests {
     fn a_confirmed_removal_is_sent_even_when_the_delta_pull_no_longer_has_it() {
         let memory = Memory::new(false);
         memory.connect(Service::Trakt, "main", "secret");
-        let fake = Fake::new(memory.clone());
+        let fake = Fake { empty_delta: true, ..Fake::new(memory.clone()) };
+        *fake.remote.lock().unwrap() = vec![film(4, 400)];
         sync_job(&memory, Service::Trakt, "main", &fake).unwrap(); // saves a cursor
+        assert!(fake.pull("main", memory.state(Service::Trakt, "main").cursor.as_ref()).unwrap().plays.is_empty());
         queue(&memory, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
         sync_job(&memory, Service::Trakt, "main", &fake).unwrap();
         assert_eq!(fake.removes.lock().unwrap().len(), 1);
@@ -2803,6 +2788,7 @@ mod tests {
         a.0.local_positions.lock().unwrap().insert("main|movie|tmdb|4".into(), json!({ "p": 1, "d": 1, "t": 400 }));
         queue(&a, Service::Trakt, "main", &film(4, 400), true, true).unwrap();
         let svc = TestService::new();
+        *svc.remote.lock().unwrap() = vec![film(4, 400)];
         let b_ = b.clone();
         *svc.on_remove.lock().unwrap() = Some(Box::new(move || {
             queue(&b_, Service::Trakt, "main", &film(4, 700), true, true).unwrap();
@@ -3079,5 +3065,71 @@ mod tests {
         let b_done = b_pushed_rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
         assert!(a_done && b_done, "both stores' pending plays must be pushed");
         assert_eq!((svc_a.push_count(), svc_b.push_count()), (1, 1));
+    }
+
+    #[test]
+    fn an_empty_delta_cannot_hide_a_rewatch_while_a_removal_waits_offline() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        let fake = Fake { empty_delta: true, ..Fake::new(memory.clone()) };
+        *fake.remote.lock().unwrap() = vec![film(4, 400)];
+        sync_job(&memory, service, "main", &fake).unwrap();
+        queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+        *fake.offline.lock().unwrap() = true;
+        assert!(sync_job(&memory, service, "main", &fake).is_err());
+        *fake.remote.lock().unwrap() = vec![film(4, 900)];
+        *fake.offline.lock().unwrap() = false;
+        for _ in 0..2 { sync_job(&memory, service, "main", &fake).unwrap(); }
+        assert!(fake.removes.lock().unwrap().is_empty());
+        assert_eq!(*fake.remote.lock().unwrap(), vec![film(4, 900)]);
+        assert_eq!(memory.wp_for("main")[0].1["t"], json!(900));
+        let state = memory.state(service, "main");
+        assert!(state.pending.is_empty());
+        assert_eq!(state.sent.keys().cloned().collect::<Vec<_>>(), vec![film(4, 900).key()]);
+        queue(&memory, service, "main", &film(4, 900), true, true).unwrap();
+        sync_job(&memory, service, "main", &fake).unwrap();
+        assert_eq!(*fake.removes.lock().unwrap(), vec![vec![film(4, 900)]]);
+    }
+
+    #[test]
+    fn a_missing_or_differently_dated_watch_is_neither_removed_nor_marked_removed() {
+        for plays in [vec![], vec![film(4, 399)]] {
+            let memory = Memory::new(false);
+            let service = Service::Simkl;
+            memory.connect(service, "main", "test");
+            let svc = TestService::new();
+            *svc.remote.lock().unwrap() = plays.clone();
+            memory.put_watched("main", &[film(4, 400)]).unwrap();
+            queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+            sync_job(&memory, service, "main", &svc).unwrap();
+            assert!(svc.removes.lock().unwrap().is_empty());
+            assert_eq!(*svc.remote.lock().unwrap(), plays);
+            assert_eq!(memory.wp_for("main")[0].1["p"], json!(1));
+            let state = memory.state(service, "main");
+            assert!(state.pending.is_empty());
+            assert!(!state.sent.keys().any(|k| k.ends_with("|remove")));
+        }
+    }
+
+    #[test]
+    fn a_rewatch_during_an_unrelated_push_stops_a_title_removal() {
+        let memory = Memory::new(false);
+        let service = Service::Trakt;
+        memory.connect(service, "main", "test");
+        let svc = Arc::new(TestService::new());
+        *svc.remote.lock().unwrap() = vec![film(4, 400)];
+        queue(&memory, service, "main", &film(4, 400), true, true).unwrap();
+        queue(&memory, service, "main", &film(5, 500), false, false).unwrap();
+        let other = svc.clone();
+        *svc.on_push.lock().unwrap() = Some(Box::new(move || {
+            other.remote.lock().unwrap().push(film(4, 900));
+        }));
+        sync_job(&memory, service, "main", &*svc).unwrap();
+        assert_eq!(svc.push_count(), 1);
+        assert!(svc.removes.lock().unwrap().is_empty());
+        assert!(svc.remote.lock().unwrap().contains(&film(4, 900)));
+        assert!(memory.state(service, "main").pending.is_empty());
+        assert!(memory.wp_for("main").iter().any(|(_, p)| p["t"] == json!(900)));
     }
 }

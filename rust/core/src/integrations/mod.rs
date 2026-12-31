@@ -231,15 +231,19 @@ pub(crate) fn tombstone_at(sent: &BTreeSet<String>, id: &str) -> Option<i64> {
     Marks::of(sent).tombstone(id)
 }
 
-/// Union local and remote watched state, without deleting local watched because a service lacks it. Remote plays are
-/// queued for pushing only when their token is not in `sent` and they are newer than the service's last watch of that
-/// identity. Absence from local is never a removal unless its identity is in `confirmed`.
+/// Only a confirmed play key can be removed. A service may delete the whole title, so even an exact match
+/// is unsafe if it also returned another watch of that title.
 pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, confirmed: &BTreeSet<String>) -> Reconcile {
     let local: Vec<Play> = local.iter().filter(|p| p.valid()).cloned().collect();
     let remote_plays: Vec<Play> = remote.plays.iter().filter(|p| p.valid()).cloned().collect();
     let local_ids: BTreeSet<String> = local.iter().map(Play::identity).collect();
     let mut remote_latest: BTreeMap<String, Play> = BTreeMap::new();
+    let mut rewatches = BTreeSet::new();
     for p in &remote_plays {
+        let id = p.identity();
+        if remote_latest.get(&id).is_some_and(|old| old.at_ms != p.at_ms) {
+            rewatches.insert(id);
+        }
         keep_newest(&mut remote_latest, p.clone());
     }
     let marks = Marks::of(sent);
@@ -252,7 +256,7 @@ pub(crate) fn reconcile(local: &[Play], remote: &Pull, sent: &BTreeSet<String>, 
     }
     let mut remove: BTreeMap<String, Play> = BTreeMap::new();
     for (id, p) in &remote_latest {
-        if confirmed.contains(id) && !local_ids.contains(id) {
+        if confirmed.contains(&p.key()) && !local_ids.contains(id) && !rewatches.contains(id) && marks.watermark(id).is_none_or(|t| t <= p.at_ms) {
             if marks.tombstone(id).is_none_or(|t| t < p.at_ms) {
                 remove.insert(id.clone(), p.clone());
             }
@@ -324,7 +328,7 @@ mod tests {
         assert_eq!(got.union, vec![film(1, 200)]);
         assert!(got.push.is_empty() && got.remove.is_empty());
 
-        let confirmed: BTreeSet<String> = [film(1, 200).identity()].into();
+        let confirmed: BTreeSet<String> = [film(1, 200).key()].into();
         let got = reconcile(&[], &remote, &BTreeSet::new(), &confirmed);
         assert!(got.union.is_empty());
         assert_eq!(got.remove, vec![film(1, 200)]);
@@ -362,5 +366,16 @@ mod tests {
         let tomb: BTreeSet<String> = [format!("{}|remove", film(4, 400).key())].into();
         let removed = reconcile(&[film(4, 400)], &Pull::default(), &tomb, &BTreeSet::new());
         assert!(removed.union.is_empty() && removed.push.is_empty(), "a tombstone hides the old local watch too");
+    }
+
+    #[test]
+    fn a_confirmation_covers_only_the_named_watch_even_when_the_service_returns_both() {
+        let confirmed = [film(4, 400).key()].into();
+        for plays in [vec![film(4, 900)], vec![film(4, 900), film(4, 400)], vec![film(4, 400), film(4, 100)]] {
+            let latest = plays[0].clone();
+            let got = reconcile(&[], &Pull { plays, cursor: None }, &BTreeSet::new(), &confirmed);
+            assert!(got.remove.is_empty());
+            assert_eq!(got.union, vec![latest]);
+        }
     }
 }
