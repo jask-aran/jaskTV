@@ -1696,6 +1696,8 @@ impl Coordinator {
                         run.seen = now;
                         run.replay_at = 0;
                         run.replay_tries = 0;
+                        // The reason for queuing the replay is no longer the result of this attempt.
+                        run.why = None;
                         run.stop_at = now.saturating_add(job.end.saturating_sub(job.at).max(MIN));
                         run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, root: String::new(), file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
                         let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
@@ -3482,12 +3484,15 @@ mod tests {
         let j = job("j1", T0, "src", "one");
         let mut main = ready("main", vec![j.clone()], T0 - HOUR);
         let mut phone = ready("phone", vec![j.clone()], T0 - HOUR);
-        let p = phone.step(T0, &[]);
+        // Main never claimed. Phone is second in the roster and must wait two turns.
+        let at = j.from + 2 * STALE + 1000;
+        assert!(has_start(&phone.step(T0, &[]), "j1").is_none());
+        let p = phone.step(at, &[]);
         let e1 = has_start(&p, "j1").expect("phone starts");
         let lease = phone.leases.get("j1").cloned().unwrap();
-        main.step(T0, &[Input::Heartbeat { lease: lease.clone(), at: T0, parts: vec![], bytes: 0 }]);
-        assert!(has_start(&main.step(T0 + 30_000, &[]), "j1").is_none());
-        let take = main.step(T0 + 91_000, &[]);
+        main.step(at, &[Input::Heartbeat { lease, at, parts: vec![], bytes: 0 }]);
+        assert!(has_start(&main.step(at + 30_000, &[]), "j1").is_none());
+        let take = main.step(at + STALE + 1000, &[]);
         let e2 = has_start(&take, "j1").expect("main takes over earlier device");
         assert!(e2 > e1);
     }
@@ -4255,6 +4260,12 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_login_is_permanent_even_if_the_window_closes_at_the_same_time() {
+        assert_eq!(natural_ending(capture::End::Refused(403)), (Ending::Denied, None));
+        assert_eq!(stop_ending(capture::End::Refused(403), StopWhy::Window), (Ending::Denied, None));
+    }
+
+    #[test]
     fn a_capture_that_ends_early_reports_ended_without_a_stop_request() {
         let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let _ = drain_events();
@@ -4276,7 +4287,7 @@ mod tests {
         let port = server.server_addr().to_ip().unwrap().port();
         let serving = std::thread::spawn(move || {
             if let Ok(req) = server.recv() {
-                let _ = req.respond(tiny_http::Response::empty(403));
+                let _ = req.respond(tiny_http::Response::empty(429));
             }
         });
         let j = job("j1", T0, "src", "one");
