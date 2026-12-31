@@ -201,8 +201,8 @@ fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static>
         .map(|(key, media)| (key, media, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 }, p["generation"].as_u64().unwrap_or(0)));
     (sent.is_some() || item.is_some() || copy.is_some()).then(|| move |s: &mut State| match (&sent, &item) {
         (Some((key, title, generation)), _) => take_back(s, &target, key.clone(), title.clone(), at, generation.clone()),
-        (_, Some((item, since, generation))) => take_over(s, item.clone(), media.clone(), Some((target.clone(), *since, *generation))),
-        _ => if let Some((key, media, since, generation)) = &copy { take_over_copy(s, key.clone(), media.clone(), at, (target.clone(), *since, *generation)) }
+        (_, Some((item, since, generation))) => take_over(s, item.clone(), media.clone(), Some((target.clone(), *since, *generation)), None),
+        _ => if let Some((key, media, since, generation)) = &copy { take_over_copy(s, key.clone(), media.clone(), at, (target.clone(), *since, *generation), None) }
     })
 }
 

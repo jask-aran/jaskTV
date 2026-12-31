@@ -307,5 +307,10 @@
   "settings.languageSelected": "{{name}}, selected",
   "settings.betaName": "{{name}} ({{beta}})",
   "settings.deviceLanguageNow": "Now {{language}}",
-  "settings.deviceLanguageNamed": "{{name}}: {{language}}"
+  "settings.deviceLanguageNamed": "{{name}}: {{language}}",
+  "settings.reads.title": "Read file details and find intros by itself",
+  "settings.reads.hint": "Your provider counts this as watching, so it only happens in these hours, when no device is in use",
+  "settings.reads.between": "Between",
+  "settings.reads.earlier": "Earlier",
+  "settings.reads.later": "Later"
 }

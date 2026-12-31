@@ -8352,7 +8352,7 @@ fn source_line(s: &State, card: &Card, src: &Source, is_default: bool, episode: 
                 else if hay.contains("ac3") { Some("DD") } else { None };
             if let Some(a) = audio { if !bits.iter().any(|b| b.as_str() == a) { bits.push(a.into()); } }
             if s.probes.get(&src.key).is_some_and(|p| p.is_none()) { bits.push("reading the file…".into()); }
-            else if probe.is_none() && src.origin == "playlist" { bits.push("details load when zedTV isn’t in use".into()); }
+            else if probe.is_none() && src.origin == "playlist" { bits.push("details not read yet".into()); }
         }
     }
     if let Some(size) = source_size_text(src, probe.as_ref()) { bits.push(size); }

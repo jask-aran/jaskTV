@@ -307,5 +307,10 @@
   "settings.languageSelected": "{{name}}, seleccionado",
   "settings.betaName": "{{name}} ({{beta}})",
   "settings.deviceLanguageNow": "Ahora: {{language}}",
-  "settings.deviceLanguageNamed": "{{name}}: {{language}}"
+  "settings.deviceLanguageNamed": "{{name}}: {{language}}",
+  "settings.reads.title": "Leer detalles de archivos y buscar intros solo",
+  "settings.reads.hint": "Tu proveedor lo cuenta como ver algo, así que solo ocurre en estas horas, cuando no se usa ningún dispositivo",
+  "settings.reads.between": "Entre",
+  "settings.reads.earlier": "Antes",
+  "settings.reads.later": "Después"
 }

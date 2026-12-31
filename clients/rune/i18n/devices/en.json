@@ -117,5 +117,7 @@
   "Open the log": "Open the log",
   "Open zedTV’s folder": "Open zedTV’s folder",
   "Quit": "Quit",
-  "Continue watching": "Continue watching"
+  "Continue watching": "Continue watching",
+  "devices.noAnswerThere": "It didn’t answer, so this goes on here.",
+  "devices.noCopyThere": "There’s no copy of this that plays there. It goes on here."
 }

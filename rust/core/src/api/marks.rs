@@ -127,9 +127,13 @@ mod tests {
     /// 2026-12-31: a press was refused for minutes as core had just been reading how large the copies are.
     #[test]
     fn with_one_stream_nothing_is_read_while_a_device_is_in_use() {
-        assert!(!super::super::may_look(1, true) && !super::super::may_look(0, true));
-        assert!(super::super::may_look(1, false), "once nobody is about");
-        assert!(super::super::may_look(2, true), "an account with a stream to spare can");
+        assert!(!super::super::may_look(1, false) && !super::super::may_look(0, false));
+        assert!(super::super::may_look(1, true), "in the hours set for it, once nobody is about");
+        assert!(super::super::may_look(2, false), "an account with a stream to spare can");
+        let at = |set: Option<&str>, h: u32| super::super::within_hours(set, h * 60 + 59);
+        assert_eq!([2, 3, 5, 6].map(|h| at(None, h)), [false, true, true, false], "3 to 6 without a word");
+        assert_eq!([21, 22, 0, 1, 2].map(|h| at(Some("22-2"), h)), [false, true, true, true, false], "past midnight");
+        assert!(!at(Some("off"), 4) && at(Some("nonsense"), 4));
     }
 
     /// A copy that was set stays the one that plays, from where another was left; without one it's the copy watched last.

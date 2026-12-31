@@ -48,6 +48,8 @@ pub struct Prefs {
     pub audio_language: u8,
     /// 0 match display, 1 highest, otherwise a preferred maximum resolution in lines.
     pub source_height: u32,
+    /// Shared by the account's devices: one of them does it for all.
+    pub read_hours: ReadHours,
     /// Off, English, English for non-English audio.
     pub subtitles: u8,
     /// Subtitles on this screen: how large (`subs::SIZES`) and how high (`subs::HEIGHTS`) they are.
@@ -195,16 +197,30 @@ pub fn pin_hash(pin: &str) -> String {
 /// The preference keys shared through core's `/api/settings` (`st` records). Glass, Interface size and Picture quality
 /// aren't among them: they suit one screen and its connection, so they live in this device's file only. An account may
 /// still hold the last two ("desktop.uiScale", "desktop.sourceHeight"): older apps read them, this one leaves them alone.
-pub const ENROLLED_KEYS: [&str; 4] = [
+pub const ENROLLED_KEYS: [&str; 5] = [
+    "readHours",
     "desktop.subtitles",
     "desktop.audioLanguage",
     "pinHash",
     "hiddenCategories",
 ];
 
+/// When core opens playlist files by itself, from and to an hour of the day. None: never.
+pub type ReadHours = Option<(u8, u8)>;
+pub const READ_HOURS: ReadHours = Some((3, 6));
+
+/// As core has them: "3-6", or "off".
+fn hours_said(h: ReadHours) -> String { h.map_or_else(|| "off".into(), |(a, b)| format!("{a}-{b}")) }
+fn hours_read(t: &str) -> ReadHours {
+    if t == "off" { return None; }
+    let hour = |x: &str| x.parse::<u8>().ok().filter(|h| *h < 24);
+    t.split_once('-').and_then(|(a, b)| hour(a).zip(hour(b))).or(READ_HOURS)
+}
+
 /// This device's enrolled settings, in the canonical shared vocabulary.
 pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
     let mut m = JsonMap::new();
+    m.insert("readHours".into(), serde_json::json!(hours_said(p.read_hours)));
     m.insert("desktop.subtitles".into(), serde_json::json!(p.subtitles));
     m.insert("desktop.audioLanguage".into(), serde_json::json!(p.audio_language));
     m.insert("pinHash".into(), if p.pin.is_empty() { JsonValue::Null } else { JsonValue::String(p.pin.clone()) });
@@ -216,6 +232,7 @@ pub fn enrolled_map(p: &Prefs) -> JsonMap<String, JsonValue> {
 /// unnecessary writes and to recognize when core has caught up with a local change.
 pub fn enrolled_value_matches(key: &str, p: &Prefs, remote: &JsonValue) -> bool {
     match key {
+        "readHours" => remote.as_str().map(hours_read) == Some(p.read_hours),
         "desktop.subtitles" => remote.as_u64() == Some(p.subtitles as u64),
         "desktop.audioLanguage" => remote.as_u64() == Some(p.audio_language as u64),
         "pinHash" => match remote {
@@ -240,6 +257,10 @@ pub fn enrolled_matches_default(key: &str, p: &Prefs) -> bool {
 
 fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
     match key {
+        "readHours" => {
+            let Some(h) = remote.as_str().map(hours_read) else { return false };
+            if h != p.read_hours { p.read_hours = h; true } else { false }
+        }
         "desktop.subtitles" => {
             let Some(n) = remote.as_u64() else { return false };
             let n = n.min(2) as u8;
@@ -270,6 +291,7 @@ fn apply_enrolled_value(p: &mut Prefs, key: &str, remote: &JsonValue) -> bool {
 /// Applies a core deletion/removal (an omitted or null shared key) to its default/unset value.
 fn apply_enrolled_default(p: &mut Prefs, key: &str) -> bool {
     match key {
+        "readHours" => if p.read_hours != READ_HOURS { p.read_hours = READ_HOURS; true } else { false },
         "desktop.subtitles" => if p.subtitles != 0 { p.subtitles = 0; true } else { false },
         "desktop.audioLanguage" => if p.audio_language != 0 { p.audio_language = 0; true } else { false },
         "pinHash" => if !p.pin.is_empty() { p.pin.clear(); true } else { false },
@@ -629,7 +651,7 @@ fn temp_path(dir: &Path) -> PathBuf {
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, introdb: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), language: "auto".into(), profile_languages: BTreeMap::new(), active_profile: "main".into(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
+    fn default() -> Self { Prefs { read_hours: READ_HOURS, size: 0, glass: 1, background: 0, background_chosen: false, reduce_motion: false, show_card_titles: None, card_grow: None, nav_sounds: true, taskbar_titles: true , haptics: crate::haptics::FULL, rotate_carousels: false, autoplay: true, introdb: true, audio_language: 0, source_height: 0, subtitles: 0, subtitle_size: 1, subtitle_height: 1, subtitle_style: crate::subs::Style::default(), subtitle_timing: Vec::new(), language: "auto".into(), profile_languages: BTreeMap::new(), active_profile: "main".into(), match_frame_rate: true, leaving: 0, fill: false, fill_chosen: false, memory: 0, memory_mobile: 0, memory_split: None, disk_cache: false, volume: 1.0, tmdb_key: String::new(), omdb_key: String::new(), genre_match_all: false, anime_default: true, nsfw_default: false, continue_pair: false, pin: String::new(), hidden: Vec::new(), hidden_unlocked: false, reminders: Vec::new(), remind_teams: Vec::new(), game_detail: false, hide_scores: false, welcomed: false, stay: true, with_windows: true, dev_channel: None, share: true, premium: false, server_base: String::new(), server_secret: String::new(), notify: Notify::default(), #[cfg(test)] clone_watch: CloneWatch::default() } }
 }
 
 #[cfg(test)]

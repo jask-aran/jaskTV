@@ -117,5 +117,7 @@
   "Open the log": "Protokoll öffnen",
   "Open zedTV’s folder": "zedTV-Ordner öffnen",
   "Quit": "Beenden",
-  "Continue watching": "Weiterschauen"
+  "Continue watching": "Weiterschauen",
+  "devices.noAnswerThere": "Keine Antwort, daher läuft es hier weiter.",
+  "devices.noCopyThere": "Davon gibt es dort keine Kopie, die läuft. Es geht hier weiter."
 }

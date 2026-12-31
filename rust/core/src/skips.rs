@@ -137,6 +137,36 @@ pub fn idle_rests() -> bool {
         || AWAY_AT.lock().unwrap().is_some_and(|at| at.elapsed() < QUIET_AWAY)
 }
 
+/// The minute of the day where this device is.
+pub(crate) fn local_minute() -> u32 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, ms: u16 }
+        #[link(name = "kernel32")]
+        extern "system" { fn GetLocalTime(t: *mut SystemTime); }
+        let mut t = SystemTime::default();
+        // SAFETY: it fills in the struct it is given.
+        unsafe { GetLocalTime(&mut t) };
+        return u32::from(t.hour) * 60 + u32::from(t.minute);
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::{c_char, c_int, c_long};
+        #[repr(C)]
+        struct Tm { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: *const c_char }
+        extern "C" { fn localtime_r(t: *const c_long, out: *mut Tm) -> *mut Tm; }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as c_long;
+        // SAFETY: all of it may be zero, and both pointers are valid for the call.
+        let mut tm: Tm = unsafe { std::mem::zeroed() };
+        if unsafe { localtime_r(&now, &mut tm) }.is_null() { return (now.rem_euclid(86_400) / 60) as u32; }
+        return (tm.hour * 60 + tm.min) as u32;
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
 /// Bumped when detection improves, so every file is looked at again.
 pub const VERSION: u32 = 4;
 /// Bumped only when the fingerprints themselves change (cached ones are thrown away: hours of decoding).

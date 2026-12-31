@@ -553,9 +553,29 @@ fn remove_playlist(core: &Core, uid: &str) -> (u16, Value) {
     }
 }
 
+/// When core may open playlist files by itself, for what they are and for finding intros: "3-6", in the hours of the device
+/// that does it, or "off". Without one, 3 to 6 in the morning.
+const READ_HOURS: &str = "readHours";
+
+/// Whether `minute` of the day is within the hours that were set.
+fn within_hours(set: Option<&str>, minute: u32) -> bool {
+    let hours = |t: &str| { let (a, b) = t.split_once('-')?; Some((a.parse::<u32>().ok()? % 24, b.parse::<u32>().ok()? % 24)) };
+    if set == Some("off") { return false; }
+    let (from, to) = set.and_then(hours).unwrap_or((3, 6));
+    let at = minute / 60;
+    if from < to { from <= at && at < to } else { at >= from || at < to }
+}
+
+/// Whether it's the time for that now, and nobody is about.
+pub(crate) fn reading_time(core: &Core) -> bool {
+    let open = core.link.synced(|s| within_hours(s.settings.get(READ_HOURS).and_then(Value::as_str), crate::skips::local_minute()));
+    open && !crate::skips::idle_rests()
+}
+
 /// Settings a client enrols into sync: one record per key, so devices changing different
 /// settings never collide (the app's st collection, written through core).
-const ENROLLED_KEYS: [&str; 9] = [
+const ENROLLED_KEYS: [&str; 10] = [
+    READ_HOURS,
     "desktop.uiScale",
     "desktop.subtitles",
     "desktop.sourceHeight",
@@ -2492,7 +2512,7 @@ impl Api {
     /// One episode at a time, only when the provider reports no stream open (its one connection is
     /// never contended), and prints are cached so each episode costs this once.
     fn idle_skips(self: &Arc<Self>, core: &Arc<Core>) {
-        if crate::skips::idle_rests() {
+        if !reading_time(core) {
             return;
         }
         // Looking costs too: it reads the saved prints of every episode of those shows and asks the provider whether
@@ -2553,14 +2573,14 @@ impl Api {
         keys.retain(|k| seen.insert(k.clone()));
         let (mut read, mut missed) = (0, 0);
         for key in &keys {
-            if crate::skips::idle_rests() || missed >= 3 || read >= 60 { break; }
+            if !reading_time(core) || missed >= 3 || read >= 60 { break; }
             if self.file_known(key).is_some() || self.idle_dead.lock().unwrap().contains_key(key) { continue; }
             if self.probe_here(core, &ix, key, Duration::ZERO).is_some() {
                 read += 1;
             } else {
                 missed += 1;
                 // Refused as someone came back is no fault of the file's.
-                if !crate::skips::idle_rests() { self.idle_dead.lock().unwrap().insert(key.clone(), Instant::now()); }
+                if reading_time(core) { self.idle_dead.lock().unwrap().insert(key.clone(), Instant::now()); }
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -2883,7 +2903,7 @@ impl Api {
             return dead();
         };
         let Some(probe) = self.probe(core, ix, key, Ask::Idle, Player::Near(None)) else {
-            return if crate::skips::idle_rests() { None } else { dead() };
+            return if reading_time(core) { dead() } else { None };
         };
         let duration = probe["duration"].as_f64().unwrap_or(0.0);
         if duration <= 0.0 {
@@ -4880,6 +4900,8 @@ impl Api {
             if let Some((bps, ids)) = measured_home(core) {
                 let seconds = away_seconds(own_files.iter().chain(episodes.iter()), runtime_seconds);
                 for row in merged.iter_mut() {
+                    // What a person set isn't changed for them.
+                    if row["set"] == true { continue; }
                     let (Some(season), Some(episode)) = (row["season"].as_i64(), row["episode"].as_i64()) else { continue };
                     let mut home: Vec<&Value> = own_files
                         .iter()
@@ -5842,13 +5864,13 @@ fn login_of(core: &Core, key: &str) -> Option<String> {
 
 /// Whether core may open something of a playlist's only to see what it is: its picture, its size, whether a channel is on.
 /// The provider counts what was read as a stream for minutes, also when a press cuts it off, and refuses what was pressed.
-/// So with one stream to an account that waits, as finding intros does, until no device has been in use for a while.
-pub(crate) fn may_look(allowed: usize, in_use: bool) -> bool { allowed > 1 || !in_use }
+/// So with one stream to an account that waits, as finding intros does, for the hours set for it (`reading_time`).
+pub(crate) fn may_look(allowed: usize, reading_time: bool) -> bool { allowed > 1 || reading_time }
 
 /// A playlist login for background work, once no device of the account is on it (logins.rs) and the account reports no
 /// stream open (gate.rs).
 fn background(core: &Core, login: &str, kind: Kind, wait: Duration) -> Option<Lease<'static>> {
-    if kind == Kind::Look && !may_look(core.provider.streams_allowed(login), crate::skips::idle_rests()) { return None; }
+    if kind != Kind::Save && !may_look(core.provider.streams_allowed(login), reading_time(core)) { return None; }
     GATE.background(login, kind, wait, |free| {
         if core.link.in_app() {
             // The home server knows of every device, and asks the provider itself.

@@ -117,5 +117,7 @@
   "Open the log": "Ouvrir le journal",
   "Open zedTV’s folder": "Ouvrir le dossier de zedTV",
   "Quit": "Quitter",
-  "Continue watching": "Reprendre la lecture"
+  "Continue watching": "Reprendre la lecture",
+  "devices.noAnswerThere": "Pas de réponse, la lecture continue ici.",
+  "devices.noCopyThere": "Aucune copie ne peut être lue là-bas. La lecture continue ici."
 }

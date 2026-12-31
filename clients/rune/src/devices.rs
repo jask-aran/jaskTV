@@ -67,6 +67,8 @@ pub(crate) struct Devices {
     generation: u64,
     play_attempt: u64,
     handoff: Option<Handoff>,
+    /// Another zedTV was given what plays here, and hasn't taken it yet: until when it has to.
+    offered: Option<f64>,
     presence_at: f64,
     playing: Option<bool>,
     /// Send the next presence even if its playing/typing state did not change (Multiview panes moved).
@@ -209,6 +211,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) {
         s.devices.handoff = None;
         lost(s);
     }
+    if let Some(until) = s.devices.offered {
+        if s.play.is_none() { s.devices.offered = None; }
+        else if s.clock >= until { not_taken(s, crate::t!("devices.noAnswerThere").into()); }
+        else { tx.wake_at_key(WakeKey::new(73), until); }
+    }
     if open { typing::look_for_box(s, tx); }
     // While a TV keyboard is open, look for the devices that can type for this one, so the
     // keyboard can offer them. Any transition of the
@@ -295,6 +302,8 @@ pub(crate) fn say(s: &mut State) {
     presence["titles"] = json!(true);
     // And that very copy, a file of the home server's say, when it has it too.
     presence["copies"] = json!(true);
+    // What is sent here is fetched as by Watch here: the sender plays on until this one has it.
+    presence["fetches"] = json!(true);
     said.put_in(&mut presence);
     s.devices.said = Some(said);
     #[cfg(all(engine, test))]
@@ -515,19 +524,40 @@ fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64, play_
     });
 }
 
+/// It stays here after all.
+fn not_taken(s: &mut State, words: String) {
+    s.devices.offered = None;
+    s.devices.pending = false;
+    tell(s, words);
+}
+
+/// How long a device has to find its copy and ask for what it was given.
+const TAKES_WITHIN: f64 = 12.0;
+
 fn cast(s: &mut State, id: &str) {
     if s.devices.pending { return; }
     let Some(choice) = s.devices.choice.clone().or_else(|| current(s)) else { return };
-    let command = match (choice.item(), &choice.media) {
+    let playing_here = s.devices.choice.is_none();
+    let mut command = match (choice.item(), &choice.media) {
         (Some(item), media) => json!({ "type": "cast", "cast": item, "media": media }),
         (None, Some(media)) => json!({ "type": "castTitle", "media": media, "key": choice.key, "at": choice.at }),
         _ => return,
     };
-    let playing_here = s.devices.choice.is_none();
+    // It says when it can't play it.
+    command["tells"] = json!(true);
+    let fetches = playing_here && s.devices.rows.iter().flatten().any(|x| x["id"] == id && x["presence"]["fetches"] == true);
+    if fetches {
+        command["fetch"] = json!({ "key": choice.key, "generation": s.devices.play_attempt, "playing": s.play.as_ref().is_some_and(|p| p.playing()) });
+    }
     let attempt = s.devices.play_attempt;
     let generation = s.devices.generation;
     s.devices.pending = true;
     send(s, id, command, move |s, tx, sent| {
+        if fetches {
+            // It lets go here when that one asks for it (`release`), which then says where it went.
+            if !sent { if s.devices.generation == generation { lost(s); } } else if s.play.is_some() && s.devices.play_attempt == attempt { s.devices.offered = Some(s.clock + TAKES_WITHIN); }
+            return;
+        }
         // Dismissing the sheet cannot unsend a cast. Only release the exact play that sent it.
         if sent && playing_here && s.devices.play_attempt == attempt { s.stop(tx); return; }
         if s.devices.generation != generation { return; }
@@ -541,7 +571,13 @@ fn category_allowed(s: &State, category: Option<&str>) -> bool {
 }
 
 // Watch here checks the local playlist before asking the other device to release the stream.
-fn take_over(s: &mut State, item: CastItem, media: Option<crate::rooms::Media>, from: Option<(String, i64, u64)>) {
+/// Tells the device that sent something here that it can't be played, so it goes on there.
+fn say_no(s: &State, to: &Option<String>, why: &str) {
+    if let Some(id) = to { send(s, id, json!({ "type": "notTaken", "why": why }), |_, _, _| {}); }
+}
+
+/// `sender`: who sent it here and wants to know if that fails.
+fn take_over(s: &mut State, item: CastItem, media: Option<crate::rooms::Media>, from: Option<(String, i64, u64)>, sender: Option<String>) {
     if s.devices.pending { return; }
     let Some(media_key) = item.media_key() else { return };
     let generation = s.devices.generation;
@@ -552,12 +588,14 @@ fn take_over(s: &mut State, item: CastItem, media: Option<crate::rooms::Media>, 
     net::post_then(&s.handle, resolve, json!(item).to_string(), move |s, result, tx| {
         if generation != s.devices.generation { return; }
         if !result.as_ref().is_ok_and(|v| v["ready"] == true) {
+            say_no(s, &sender, "none");
             show(s, None);
             tell(s, crate::t!("This title isn’t available in your playlists here.").into());
             return;
         }
         let category = result.ok().and_then(|v| v["category"].as_str().map(str::to_owned));
         if live && !category_allowed(s, category.as_deref()) {
+            say_no(s, &sender, "none");
             show(s, None);
             tell(s, crate::t!("This channel is hidden or its category is unavailable.").into());
             return;
@@ -589,13 +627,14 @@ fn take_over(s: &mut State, item: CastItem, media: Option<crate::rooms::Media>, 
 
 /// The same for what isn't a playlist's: a file of the home server's, an add-on's copy. That very copy when it plays here
 /// too, else this device's own best of the title. The other device goes on until one is found.
-fn take_over_copy(s: &mut State, key: String, media: crate::rooms::Media, at: i64, from: (String, i64, u64)) {
+fn take_over_copy(s: &mut State, key: String, media: crate::rooms::Media, at: i64, from: (String, i64, u64), sender: Option<String>) {
     if s.devices.pending { return; }
     let generation = s.devices.generation;
     s.devices.pending = true;
     crate::rooms::copy_here(s, Some(key.clone()), media.clone(), move |s, found| {
         if generation != s.devices.generation { return; }
         let Some(here) = found else {
+            say_no(s, &sender, "none");
             show(s, None);
             tell(s, crate::t!("devices.noCopyHere").into());
             return;
@@ -616,6 +655,16 @@ fn take_over_copy(s: &mut State, key: String, media: crate::rooms::Media, at: i6
     });
 }
 
+/// Who sent something here and wants to know if it can't be played. (lanpeer names the sender on every command.)
+fn sender(cmd: &Value) -> Option<String> { cmd["from"].as_str().filter(|_| cmd["tells"] == true).map(str::to_string) }
+
+/// Where to fetch what was sent here from: that device goes on with it until it's asked to let go. The time it moves on
+/// meanwhile is counted by this device's own clock.
+fn fetched(cmd: &Value) -> Option<(String, i64, u64)> {
+    let f = &cmd["fetch"];
+    Some((cmd["from"].as_str()?.to_string(), if f["playing"] == true { now() } else { 0 }, f["generation"].as_u64()?))
+}
+
 pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     if !s.signed_in() { return; }
     let ms = cmd["ms"].as_i64().unwrap_or(0);
@@ -623,12 +672,16 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     match kind {
         "cast" => if let Ok(item) = serde_json::from_value(cmd["cast"].clone()) {
             close(s);
-            take_over(s, item, serde_json::from_value(cmd["media"].clone()).ok(), None);
+            take_over(s, item, serde_json::from_value(cmd["media"].clone()).ok(), fetched(&cmd), sender(&cmd));
         },
         "castTitle" => if let Ok(media) = serde_json::from_value(cmd["media"].clone()) {
             close(s);
+            if let (Some(from), Some(key)) = (fetched(&cmd), cmd["key"].as_str()) {
+                return take_over_copy(s, key.to_string(), media, cmd["at"].as_i64().unwrap_or(0), from, sender(&cmd));
+            }
             crate::rooms::play_title(s, cmd["key"].as_str().map(str::to_string), media, cmd["at"].as_i64().unwrap_or(0));
         },
+        "notTaken" => if s.devices.offered.is_some() || s.devices.open { not_taken(s, crate::t!("devices.noCopyThere").into()); },
         "stop" => {
             // Stop only ends playback here (and stopping closes this sheet via
             // playback_changed); with nothing playing it leaves an unrelated sheet open.
@@ -641,6 +694,7 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
                     && cmd["generation"].as_u64() == Some(s.devices.play_attempt)
             });
             if !matches { return; }
+            s.devices.offered = None;
             close(s);
             if s.play.is_some() {
                 let mut taken = crate::in_use::Taken::new(&cmd["by"], s.profile().map(|p| p.id.as_str()), s.clock);
@@ -867,5 +921,39 @@ mod tests {
         s.try_fallback_switch(&mut rune::Tx::default());
         assert!(s.player_sources && s.source_note.is_some() && s.play.as_ref().unwrap().offered);
         assert_eq!(s.play.as_ref().unwrap().item.media_key, "ep|p|9/4", "it is still the one asked for");
+    }
+
+    /// 2026-12-31: what was sent stopped here at once, also where the other device then had no copy to play.
+    #[test]
+    fn what_is_sent_goes_on_here_until_the_other_device_asks_for_it() {
+        let mut s = own_episode();
+        let mut tx = rune::Tx::default();
+        s.devices.rows = Some(vec![json!({ "id": "phone", "near": true, "presence": { "fetches": true, "copies": true } })]);
+        typing::take_sent();
+        cast(&mut s, "phone");
+        let (_, sent) = typing::take_sent().pop().unwrap();
+        assert_eq!((sent["fetch"]["key"].as_str(), sent["fetch"]["generation"].as_u64(), sent["tells"].as_bool()), (Some("own:abc"), Some(7), Some(true)));
+        s.devices.offered = Some(s.clock + TAKES_WITHIN);
+        // It has no copy: nothing changes here but a word.
+        receive(&mut s, &mut tx, json!({ "type": "notTaken", "why": "none", "from": "phone" }));
+        assert!(s.play.is_some() && s.devices.offered.is_none() && !s.devices.pending && s.devices.note.is_some());
+        // It has one, and asks for it.
+        s.devices.offered = Some(s.clock + TAKES_WITHIN);
+        receive(&mut s, &mut tx, json!({ "type": "release", "key": "own:abc", "generation": 7, "from": "phone" }));
+        assert!(s.play.is_none() && s.devices.offered.is_none() && s.taken.is_some());
+        // An older zedTV there only knows to be sent it, and is told nothing it would trip over.
+        let mut s = own_episode();
+        s.devices.rows = Some(vec![json!({ "id": "phone", "near": true, "presence": { "titles": true } })]);
+        cast(&mut s, "phone");
+        assert!(typing::take_sent().pop().unwrap().1["fetch"].is_null());
+    }
+
+    /// The device something is sent to asks the sender to let go, and nobody where nothing plays there.
+    #[test]
+    fn what_was_sent_is_fetched_from_its_sender() {
+        let cmd = json!({ "type": "cast", "from": "pc", "tells": true, "fetch": { "key": "movie|p|1", "generation": 7, "playing": false } });
+        assert_eq!((fetched(&cmd), sender(&cmd)), (Some(("pc".into(), 0, 7)), Some("pc".into())));
+        assert!(fetched(&json!({ "type": "cast", "from": "pc", "fetch": { "playing": true, "generation": 1 } })).unwrap().1 > 0);
+        assert_eq!((fetched(&json!({ "from": "pc" })), sender(&json!({ "from": "pc" }))), (None, None));
     }
 }

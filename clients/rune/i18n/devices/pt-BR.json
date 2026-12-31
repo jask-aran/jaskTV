@@ -117,5 +117,7 @@
   "Open the log": "Abrir o registro",
   "Open zedTV’s folder": "Abrir a pasta do zedTV",
   "Quit": "Sair",
-  "Continue watching": "Continuar assistindo"
+  "Continue watching": "Continuar assistindo",
+  "devices.noAnswerThere": "Não respondeu, então continua aqui.",
+  "devices.noCopyThere": "Não há uma cópia que toque lá. Continua aqui."
 }

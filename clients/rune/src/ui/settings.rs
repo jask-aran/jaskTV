@@ -671,6 +671,24 @@ pub(crate) fn nav_sounds_shown(wasm: bool) -> bool { nav_sounds_here(wasm, on_tv
 /// have none, while the tests' stand-in engine counts.
 fn subtitle_settings_shown(engine: bool, test: bool, website: bool) -> bool { (engine || test) && !website }
 
+/// The hour after or before `h`, never the one at the other end.
+fn next_hour(h: u8, other: u8, up: bool) -> u8 {
+    let step = |h: u8| (h + if up { 1 } else { 23 }) % 24;
+    let n = step(h);
+    if n == other { step(n) } else { n }
+}
+
+/// An hour of the day with a button to either side.
+fn hour_step(key: &'static str, hour: u8, set: fn(&mut crate::prefs::Prefs, bool)) -> El {
+    let text = if crate::i18n::tag().starts_with("en") { format!("{} {}", (hour + 11) % 12 + 1, if hour < 12 { "AM" } else { "PM" }) } else { format!("{hour:02}:00") };
+    let side = if on_tv() { tv_metrics::SEG_CHIP_H } else if compact() { TOUCH } else { 26.0 };
+    let button = move |up: bool| el().key(format!("{key}-{}", if up { "more" } else { "less" })).size(side, side).radius(side / 2.0).center().cursor(Cursor::Pointer)
+        .fill(white(0.10)).hover_fill(white(0.18)).tv().focus_fill(white(0.16)).label(if up { crate::t!("settings.reads.later") } else { crate::t!("settings.reads.earlier") })
+        .focusable(true).press_on_return().on_press(move |s: &mut State, tx: &mut Tx| s.set_prefs(|p| set(p, up), tx))
+        .child(label(if up { "+" } else { "−" }, 15.0, 600.0, Color::WHITE));
+    row().key(key).gap(4.0).items_center().child(button(false)).child(el().w(if on_tv() { 60.0 } else { 54.0 }).center().child(label(text, if on_tv() { tv_metrics::SEG_LABEL } else { 13.0 }, 600.0, Color::WHITE))).child(button(true))
+}
+
 fn playback(s: &State) -> Vec<El> {
     let p = &s.prefs;
     #[allow(unused_mut)]
@@ -683,6 +701,14 @@ fn playback(s: &State) -> Vec<El> {
         setting(crate::t!("Look up missing intros on IntroDB"), Some(crate::t!("When a title has no intro marker of its own, check IntroDB. This device only")),
             toggle("introdb", crate::t!("Look up missing intros on IntroDB"), p.introdb, |s, tx| s.set_prefs(|p| p.introdb = !p.introdb, tx))),
     ];
+    watching.push(setting(crate::t!("settings.reads.title"), Some(crate::t!("settings.reads.hint")),
+        toggle("read-hours", crate::t!("settings.reads.title"), p.read_hours.is_some(), |s, tx| s.set_prefs(|p| p.read_hours = if p.read_hours.is_some() { None } else { crate::prefs::READ_HOURS }, tx))));
+    if let Some((from, to)) = p.read_hours {
+        watching.push(setting(crate::t!("settings.reads.between"), None, row().gap(if on_tv() { 8.0 } else { 6.0 }).items_center().flex_wrap()
+            .child(hour_step("read-from", from, |p, up| if let Some((a, b)) = &mut p.read_hours { *a = next_hour(*a, *b, up); }))
+            .child(label("–", 14.0, 500.0, white(0.6)))
+            .child(hour_step("read-to", to, |p, up| if let Some((a, b)) = &mut p.read_hours { *b = next_hour(*b, *a, up); }))));
+    }
     #[cfg(target_os = "android")]
     if on_tv() {
         watching.push(setting(crate::t!("Match frame rate"), Some(crate::t!("The screen changes its refresh rate to suit what’s playing")), toggle("match-fps", crate::t!("Match frame rate"), p.match_frame_rate, |s, tx| s.set_prefs(|p| p.match_frame_rate = !p.match_frame_rate, tx))));
@@ -1321,6 +1347,19 @@ mod tests {
     }
 
     /// The IntroDB switch is saved for this device.
+    #[test]
+    fn the_hours_for_reading_files_are_set_an_hour_at_a_time() {
+        assert_eq!([next_hour(3, 6, true), next_hour(5, 6, true), next_hour(0, 6, false), next_hour(6, 5, false)], [4, 7, 23, 4], "never the hour at the other end");
+        let mut rt = settings_rt(Page::Playback, |_| {});
+        assert_eq!(rt.state.prefs.read_hours, Some((3, 6)));
+        click(&mut rt, "read-to-more");
+        assert_eq!(rt.state.prefs.read_hours, Some((3, 7)));
+        assert_eq!(crate::prefs::enrolled_map(&rt.state.prefs)["readHours"], "3-7");
+        click(&mut rt, "toggle-read-hours");
+        assert!(rt.state.prefs.read_hours.is_none() && rt.presented("read-to-more").is_none());
+        assert_eq!(crate::prefs::enrolled_map(&rt.state.prefs)["readHours"], "off");
+    }
+
     #[test]
     fn the_introdb_switch_is_saved_for_this_device() {
         let mut rt = settings_rt(Page::Playback, |_| {});

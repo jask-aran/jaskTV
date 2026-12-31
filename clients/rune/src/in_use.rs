@@ -60,6 +60,8 @@ impl On {
 pub struct Holder {
     pub device: String,
     pub name: String,
+    /// What it plays, by which it is told to stop: seldom what is wanted here. Empty from an older server.
+    pub key: String,
     pub title: String,
     pub detail: String,
     pub paused: bool,
@@ -80,6 +82,9 @@ fn capitalised(text: &str) -> String {
 }
 
 impl Holder {
+    /// The key to stop it by, for `wanted` to play.
+    pub fn plays<'a>(&'a self, wanted: &'a str) -> &'a str { if self.key.is_empty() { wanted } else { &self.key } }
+
     fn device(&self) -> String { if self.name.is_empty() { crate::t!("another device").to_string() } else { self.name.clone() } }
 
     /// The profile's name, when it has one.
@@ -399,7 +404,7 @@ impl State {
         let Some(h) = p.in_use.holder.clone().filter(|_| !p.in_use.stopping) else { return };
         (p.in_use.stopping, p.in_use.failed) = (true, None);
         let key = p.item.media_key.clone();
-        let body = serde_json::json!({ "k": key, "device": h.device, "mine": h.mine }).to_string();
+        let body = serde_json::json!({ "k": h.plays(&key), "device": h.device, "mine": h.mine }).to_string();
         net::post_then(&self.handle, "/api/logins/stop", body, move |s, r, tx| {
             let now = s.clock;
             let Some(p) = s.play.as_mut().filter(|p| p.item.media_key == key && p.in_use.stopping) else { return };
@@ -439,6 +444,9 @@ mod tests {
         let me = asked(r#"{"id":"main","name":"","colour":0}"#, r#","mine":true"#);
         assert_eq!((me.words().as_str(), me.first()), ("You’re watching Dune", "in-use-take"));
         assert_eq!(Holder { can_stop: false, ..me }.first(), "in-use-leave");
+        // It is told to stop what it plays, not what is wanted here.
+        assert_eq!(Holder { key: "movie|p|9".into(), ..Default::default() }.plays("movie|p|1"), "movie|p|9");
+        assert_eq!(Holder::default().plays("movie|p|1"), "movie|p|1", "an older server doesn't say");
         assert!(serde_json::from_str::<Asked>(r#"{"holder":null}"#).unwrap().holder.is_none());
         let mut u = InUse::default();
         assert!(!u.refused("5XX: 503") && u.refused("Playback failed (HTTP 409)") && !u.refused("409"), "asked about once");

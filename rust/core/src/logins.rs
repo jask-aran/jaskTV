@@ -1027,7 +1027,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         _ => Kind::Idle,
     };
     // An app with an older core asks while it is in use itself.
-    if kind == Kind::Look && !crate::api::may_look(core.provider.streams_allowed(&login), crate::skips::idle_rests()) {
+    if kind != Kind::Save && !crate::api::may_look(core.provider.streams_allowed(&login), crate::api::reading_time(core)) {
         return (200, json!({ "leave": false }));
     }
     let just_ended = {

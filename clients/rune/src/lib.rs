@@ -8953,7 +8953,7 @@ impl State {
             if self.mv_holder_stopping { return; }
             let Some(session) = self.multiview.as_ref().map(|m| m.session.clone()) else { return };
             self.mv_holder_stopping = true;
-            let body = serde_json::json!({ "k": key.clone(), "device": h.device, "mine": h.mine }).to_string();
+            let body = serde_json::json!({ "k": h.plays(&key), "device": h.device, "mine": h.mine }).to_string();
             #[cfg(test)]
             if let Some(reply) = TEST_LOGIN_STOP.with(|c| c.borrow_mut().take()) {
                 TEST_STOPPED.with(|v| v.borrow_mut().push(body.clone()));

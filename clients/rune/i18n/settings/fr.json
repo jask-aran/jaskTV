@@ -307,5 +307,10 @@
   "settings.languageSelected": "{{name}}, sélectionné",
   "settings.betaName": "{{name}} ({{beta}})",
   "settings.deviceLanguageNow": "Actuellement : {{language}}",
-  "settings.deviceLanguageNamed": "{{name}} : {{language}}"
+  "settings.deviceLanguageNamed": "{{name}} : {{language}}",
+  "settings.reads.title": "Lire les détails des fichiers et chercher les génériques",
+  "settings.reads.hint": "Votre fournisseur le compte comme un visionnage : cela n’a lieu qu’à ces heures, quand aucun appareil ne sert",
+  "settings.reads.between": "Entre",
+  "settings.reads.earlier": "Plus tôt",
+  "settings.reads.later": "Plus tard"
 }
