@@ -1175,9 +1175,9 @@ impl Coordinator {
         // record changed must not keep a dead recorder looking alive.
         let fresh = match extra {
             Some((at, _, bytes)) => {
-                let key = (lease.holder.clone(), lease.epoch, *at, *bytes);
+                let key = (lease.holder.clone(), lease.epoch, *at, bytes);
                 let new = self.beats.get(&lease.job) != Some(&key)
-                    && self.beats.get(&lease.job).is_none_or(|(h, e, a, b)| h != &lease.holder || *e != lease.epoch || *a < *at || (*a == *at && *b != *bytes));
+                    && self.beats.get(&lease.job).is_none_or(|(h, e, a, b)| h != &lease.holder || *e != lease.epoch || *a < *at || (*a == *at && *b != bytes));
                 if accept && new {
                     self.beats.insert(lease.job.clone(), key);
                 }
