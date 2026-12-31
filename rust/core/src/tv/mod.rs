@@ -258,7 +258,7 @@ impl Receivers {
                 let now = self.now.lock().unwrap();
                 let sent = now.as_ref().filter(|s| s.id == id).is_some_and(|s| {
                     let mut state = s.state.lock().unwrap();
-                    if !state.ready || c["generation"] != state.generation || c["key"] != state.key { return false; }
+                    if !state.ready || c["generation"].as_str() != Some(state.generation.as_str()) || c["key"].as_str() != Some(state.key.as_str()) { return false; }
                     state.ready = false;
                     s.orders.send(Order::Released).is_ok()
                 });
@@ -710,7 +710,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jasktv-tv-cancel-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let core = crate::api::position_tests::test_core(&dir);
-        let err = open(&core, "movie|p|a", &Choice::default(), 0, None, weak).unwrap_err();
+        let err = match open(&core, "movie|p|a", &Choice::default(), 0, None, weak) {
+            Err(e) => e,
+            Ok(_) => panic!("a cancelled cast opened a source"),
+        };
         assert_eq!(err, "The cast ended.", "a cancelled cast opens no source");
         let _ = std::fs::remove_dir_all(&dir);
     }

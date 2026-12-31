@@ -410,7 +410,8 @@ struct Handoff {
 
 impl Handoff {
     fn ready(&self, p: &Value, attempt: u64, key: &str) -> bool {
-        self.attempt == attempt && self.key == key && p["generation"] == self.generation && p["key"] == self.key
+        self.attempt == attempt && self.key == key
+            && p["generation"].as_str() == Some(self.generation.as_str()) && p["key"].as_str() == Some(self.key.as_str())
             && if self.needs_release { p["ready"] == true } else { p["playing"] == true }
     }
 }
@@ -418,7 +419,7 @@ impl Handoff {
 /// The TV's own row must answer for this cast. A command receipt alone can't stop the player.
 fn finish_cast(s: &mut State, tx: &mut Tx) {
     let Some(h) = &s.devices.handoff else { return };
-    let Some(row) = s.devices.rows.iter().flatten().find(|r| r["id"] == h.id) else { return };
+    let Some(row) = s.devices.rows.iter().flatten().find(|r| r["id"].as_str() == Some(h.id.as_str())) else { return };
     if let Some(why) = row["problem"].as_str().map(str::to_string) {
         s.devices.handoff = None;
         s.devices.pending = false;
@@ -669,7 +670,6 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
 #[cfg(all(test, engine))]
 mod tests {
     use super::*;
-    use rune::Tx;
 
     struct PlayingNow { surface: rune::NativeSurface }
 
@@ -709,9 +709,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_keeps_local_play_until_the_tvs_own_row_says_it_is_ready() {
+        let _lock = crate::net::test_lock();
+        crate::net::test_get("/api/screens", Ok("null".into()));
+        let mut s = playing("movie|p|1");
+        let mut tx = rune::Tx::default();
+        let attempt = s.devices.play_attempt;
+        s.devices.open = true;
+        s.devices.handoff = Some(Handoff { id: "cast:tv".into(), key: "movie|p|1".into(), generation: "new".into(), attempt, until: 100.0, needs_release: false });
+        s.devices.rows = Some(vec![json!({ "id": "cast:tv", "presence": { "key": "movie|p|1", "generation": "new", "playing": false } })]);
+        finish_cast(&mut s, &mut tx);
+        assert!(s.play.is_some(), "an accepted command that has not started playing keeps the film here");
+        s.devices.rows = Some(vec![json!({ "id": "cast:tv", "presence": { "key": "movie|p|1", "generation": "old", "playing": true } })]);
+        finish_cast(&mut s, &mut tx);
+        assert!(s.play.is_some(), "another cast's row does not stop this one");
+        s.devices.rows = Some(vec![json!({ "id": "cast:tv", "presence": { "key": "movie|p|1", "generation": "new", "playing": true } })]);
+        finish_cast(&mut s, &mut tx);
+        assert!(s.play.is_none(), "the film now playing there stops the local one");
+        assert_eq!(s.devices.remote.as_deref(), Some("cast:tv"));
+    }
+
+    #[test]
     fn a_stale_release_does_not_stop_the_play_now_here() {
         let mut s = playing("live|p|1");
-        let mut tx = Tx::default();
+        let mut tx = rune::Tx::default();
         receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|2", "generation": 7 }));
         assert!(s.play.is_some() && s.taken.is_none(), "another channel is not stopped");
         receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|1", "generation": 6 }));
