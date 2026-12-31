@@ -4397,9 +4397,9 @@ impl State {
     }
 
     pub fn load_integrations(&mut self) {
-        let gen = self.integration_gen;
+        let turn = self.integration_gen;
         net::get(&self.handle, "/api/integrations", move |s: &mut State, r: Result<serde_json::Value, String>, _| {
-            if s.integration_gen == gen {
+            if s.integration_gen == turn {
                 if let Ok(v) = r { s.integrations = Some(v); }
             }
         });
@@ -4409,10 +4409,10 @@ impl State {
     pub fn integration_action(&mut self, service: &'static str, action: &'static str) {
         if self.integration_busy { return; }
         self.integration_busy = true;
-        let gen = self.integration_gen;
+        let turn = self.integration_gen;
         let unreachable = crate::t!("Couldn’t reach watch history. Try again.").to_string();
         post_keeping_error(&self.handle, &format!("/api/integrations/{service}/{action}"), "{}".into(), unreachable, move |s: &mut State, r, _| {
-            if s.integration_gen != gen { return; }
+            if s.integration_gen != turn { return; }
             s.integration_busy = false;
             s.integration_reply(service, action, r);
         });
