@@ -490,6 +490,7 @@ impl Exo {
         let (film, memory, live) = (me.film.clone(), me.memory.clone(), me.live.clone());
         let (early, closed, want) = (me.early.clone(), me.closed.clone(), me.want_playing.clone());
         let (volume, audible, matching, begin_at) = (me.volume.clone(), me.audible.clone(), me.matching.clone(), me.begin_at.clone());
+        crate::android::exo_set_memory_slot(lane, *me.memory.lock().unwrap());
         let audio_lang: &'static str = if prefs.audio_language == 1 { "en" } else { "" };
         let subs_mode = i32::from(prefs.subtitles);
         let fill = prefs.fill;
@@ -793,6 +794,7 @@ impl Backend for Exo {
 
     fn set_memory(&self, memory: (u32, u32)) {
         *self.memory.lock().unwrap() = memory;
+        crate::android::exo_set_memory_slot(self.slot, memory);
         let film = self.film.lock().unwrap().0.clone();
         if let Some(film) = film { crate::android::set_film_memory(&film, memory); }
         let live = self.live.lock().unwrap().clone();
@@ -1312,5 +1314,33 @@ mod tests {
         assert!(snapshot_for(0, a, &line(a)).live && snapshot_for(1, b, &line(b)).live);
         let _ = release_slot(1, b, || {});
         let _ = release_slot(0, a, || {});
+    }
+
+    #[test]
+    fn set_memory_gives_the_exo_host_its_share_counted_inside_the_pane() {
+        use super::{Exo, TrackRow};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
+        use std::time::Instant;
+        use rune::NativeSurface;
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let exo = Exo {
+            surface: NativeSurface::new(), slot: 2, generation: 1, start: 0.0, opened_at: Instant::now(), is_live: false,
+            came: Mutex::new((-1, Instant::now())), closed: Arc::default(), want_playing: Arc::default(),
+            volume: Arc::new(AtomicU32::new(0)), audible: Arc::default(), matching: Arc::default(),
+            begin_at: Arc::new(AtomicU64::new(0)), early: Arc::default(),
+            snap_cache: Mutex::new((Instant::now(), Arc::new(Snapshot::default()))),
+            tracks_cache: Mutex::new((Instant::now(), Arc::from(Vec::<TrackRow>::new()))),
+            checkpoint_bits: AtomicU64::new(0), pending_seek: Mutex::new(None), waiting_since: Mutex::new(None),
+            film: Arc::default(), memory: Arc::new(Mutex::new((128, 96))), live: Arc::default(),
+            how: Mutex::new(None), begin_with: AtomicI32::new(0),
+        };
+        let before = crate::android::test_exo_memory_calls().len();
+        <Exo as crate::backend::Backend>::set_memory(&exo, (32, 24));
+        let calls = crate::android::test_exo_memory_calls();
+        assert_eq!(calls.len(), before + 1);
+        assert_eq!(calls.last(), Some(&(2, 32 << 20, 16 << 20, 32 << 20, 24 << 20, 12 << 20, 24 << 20)),
+            "the host gets the pane's share: 32/16 MB on Wi-Fi and 24/12 MB on mobile");
+        std::mem::forget(exo);
     }
 }

@@ -131,6 +131,14 @@ impl State {
     /// The bytes that count towards the limit.
     fn loose(&self) -> u64 { self.blocks.len().saturating_sub(self.pins.len()) as u64 * BLOCK }
 
+    /// Drops the unpinned blocks farthest from where the player reads until what is left fits the limit.
+    fn trim(&mut self) {
+        while self.loose() > self.limit {
+            let Some(worst) = self.blocks.keys().filter(|b| !self.pins.contains(b)).max_by_key(|b| self.far(**b)) else { break };
+            self.blocks.remove(worst);
+        }
+    }
+
     fn add(&mut self, at: u64, bytes: &[u8]) {
         let (block, offset) = (at / BLOCK, (at % BLOCK) as usize);
         let into = Arc::make_mut(self.blocks.entry(block).or_insert_with(|| Arc::new(Vec::with_capacity(BLOCK as usize))));
@@ -315,7 +323,11 @@ impl Film {
         }
     }
 
-    pub fn set_limit(&self, bytes: u64) { lock(&self.0.state).limit = bytes.max(8 * BLOCK); }
+    pub fn set_limit(&self, bytes: u64) {
+        let mut st = lock(&self.0.state);
+        st.limit = bytes.max(8 * BLOCK);
+        st.trim();
+    }
     pub fn set_ahead(&self, seconds: f64) { lock(&self.0.state).ahead = seconds; }
 
     pub fn stats(&self) -> Stats {
@@ -454,7 +466,7 @@ fn load_rest(s: &Shared, from: u64, blocks: Range<u64>) {
         let read = f.as_mut().is_some_and(|f| f.read_exact(&mut d).is_ok());
         let mut st = lock(&s.state);
         if st.quit || st.coming != (b..blocks.end) { return; }
-        if read { st.blocks.insert(b, Arc::new(d)); }
+        if read { st.blocks.insert(b, Arc::new(d)); st.trim(); }
         st.coming = if read { b + 1..blocks.end } else { 0..0 };
         s.moved.notify_all();
         if !read { return; }
@@ -644,5 +656,26 @@ mod tests {
         assert!(!file.exists());
         drop(f);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lowering_the_limit_drops_read_ahead_blocks_at_once() {
+        let p = provider(SIZE);
+        let f = Film::open_in(None, "a", &format!("http://127.0.0.1:{}/real", p.port), 32 << 20, Duration::ZERO);
+        pull(&f, 0, 300_000);
+        pull(&f, SIZE - 200_000, 200_000);
+        pull(&f, 20 << 20, 1 << 20);
+        f.mark(100.0, 101.0, 300.0);
+        pull(&f, 21 << 20, 1 << 20);
+        let before = settle(&f);
+        assert!(before.held >= 28 << 20, "the film filled its budget: {before:?}");
+        f.set_limit(8 << 20);
+        let after = f.stats();
+        assert!(after.held < before.held, "held fell from {} to {}", before.held, after.held);
+        let st = lock(&f.0.state);
+        assert!(st.loose() <= 8 << 20, "loose {} is still over the new limit", st.loose());
+        assert!(st.pins.iter().all(|b| st.blocks.contains_key(b)), "pinned blocks stay");
+        drop(st);
+        drop(f);
     }
 }

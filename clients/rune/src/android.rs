@@ -1211,7 +1211,7 @@ fn with_activity_env<R>(f: impl FnOnce(&Jni, ActivityMethods) -> Result<R, Strin
 struct ExoMethods { class: usize, exo_open: usize, exo_close: usize, exo_close_all: usize, exo_set_playing: usize,
     exo_seek: usize, exo_set_speed: usize, exo_set_volume: usize, exo_set_fill: usize,
     exo_select_track: usize, exo_snapshot: usize, exo_tracks: usize, exo_set_subtitles: usize,
-    exo_set_audible: usize, exo_set_bounds: usize, exo_reset_bounds: usize }
+    exo_set_audible: usize, exo_set_bounds: usize, exo_reset_bounds: usize, exo_set_memory: usize }
 
 static EXO_METHODS: Mutex<Option<ExoMethods>> = Mutex::new(None);
 
@@ -1228,7 +1228,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
     // SAFETY: callers pass a `Jni` wrapping this thread's attached `Env` (from `thread_env`).
     unsafe {
         let class = load_activity_class(j)?;
-        let ids: Result<[usize; 15], String> = (|| {
+        let ids: Result<[usize; 16], String> = (|| {
             Ok([
                 j.static_method(class, c"exoOpen", c"(IILjava/lang/String;Ljava/lang/String;JZLjava/lang/String;ILjava/lang/String;ZZF)V")? as usize,
                 j.static_method(class, c"exoClose", c"(II)V")? as usize,
@@ -1245,6 +1245,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
                 j.static_method(class, c"exoSetAudible", c"(IIZF)V")? as usize,
                 j.static_method(class, c"exoSetBounds", c"(IFFFF)V")? as usize,
                 j.static_method(class, c"exoResetBounds", c"(I)V")? as usize,
+                j.static_method(class, c"exoSetMemory", c"(IJJJJJJ)V")? as usize,
             ])
         })();
         let ids = match ids {
@@ -1260,7 +1261,7 @@ unsafe fn exo_methods(j: &Jni) -> Result<ExoMethods, String> {
         let m = ExoMethods { class: global as usize, exo_open: ids[0], exo_close: ids[1], exo_close_all: ids[2], exo_set_playing: ids[3],
             exo_seek: ids[4], exo_set_speed: ids[5], exo_set_volume: ids[6], exo_set_fill: ids[7],
             exo_select_track: ids[8], exo_snapshot: ids[9], exo_tracks: ids[10], exo_set_subtitles: ids[11],
-            exo_set_audible: ids[12], exo_set_bounds: ids[13], exo_reset_bounds: ids[14] };
+            exo_set_audible: ids[12], exo_set_bounds: ids[13], exo_reset_bounds: ids[14], exo_set_memory: ids[15] };
         let mut guard = EXO_METHODS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = *guard {
             drop(guard);
@@ -1385,6 +1386,31 @@ pub(crate) fn exo_reset_bounds(slot: u8) {
         j.call_static_void_id(m.class as Obj, m.exo_reset_bounds as *mut c_void, c"exoResetBounds", &[JValue { i: i32::from(slot) }])
     });
     if let Err(e) = r { eprintln!("jasktv: exo bounds reset not delivered ({e})"); }
+}
+
+/// Sets one slot ExoHost's PlayerMemory caps to its share of `memory` MB (non-mobile, mobile data), in bytes:
+/// alone, beside a Rust-held stream, and total (see `backend::exo_memory`). An unknown slot is ignored.
+pub(crate) fn exo_set_memory_slot(slot: u8, memory: (u32, u32)) {
+    if !known_slot(slot) { return; }
+    let (wa, wb) = crate::backend::exo_memory(memory.0);
+    let (ma, mb) = crate::backend::exo_memory(memory.1);
+    let (wt, mt) = (u64::from(memory.0) << 20, u64::from(memory.1) << 20);
+    #[cfg(test)]
+    EXO_MEMORY_CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((slot, wa as i64, wb as i64, wt as i64, ma as i64, mb as i64, mt as i64));
+    let r = with_exo_env(|j, m| unsafe {
+        j.call_static_void_id(m.class as Obj, m.exo_set_memory as *mut c_void, c"exoSetMemory", &[
+            JValue { i: i32::from(slot) }, JValue { j: wa as i64 }, JValue { j: wb as i64 }, JValue { j: wt as i64 },
+            JValue { j: ma as i64 }, JValue { j: mb as i64 }, JValue { j: mt as i64 }])
+    });
+    if let Err(e) = r { eprintln!("jasktv: exo memory not delivered ({e})"); }
+}
+
+#[cfg(test)]
+static EXO_MEMORY_CALLS: Mutex<Vec<(u8, i64, i64, i64, i64, i64, i64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn test_exo_memory_calls() -> Vec<(u8, i64, i64, i64, i64, i64, i64)> {
+    EXO_MEMORY_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The Settings fill preference: true crops to fill (ZOOM), false letterboxes (FIT).
@@ -1584,6 +1610,7 @@ mod tests {
         super::exo_set_audible(4, 1, true, 0.5);
         super::exo_set_bounds(9, 0.0, 0.0, 1.0, 1.0);
         super::exo_reset_bounds(4);
+        super::exo_set_memory_slot(4, (32, 24));
         assert_eq!(super::EXO_CALLS.load(Relaxed), before, "an unknown slot asked the host");
         // A known slot does go to the host, even with no JavaVM in a host test (the answer is then empty).
         assert_eq!(super::exo_tracks_slot(0), "");

@@ -132,6 +132,12 @@ internal class ProviderSource(
     }
 }
 
+/** One pane's player-memory caps in bytes for Wi-Fi and mobile data: alone, beside a Rust-held stream, and total. */
+internal data class ExoMemoryLimits(
+    val wifiAlone: Long, val wifiBeside: Long, val wifiTotal: Long,
+    val mobileAlone: Long, val mobileBeside: Long, val mobileTotal: Long,
+)
+
 /**
  * What ExoPlayer holds itself. Of a film Rust has in memory, a few seconds: skipping reads it again from there. Of
  * anything else (live TV, a playlist of pieces, a server that can't give parts of a file), a minute and what was just seen.
@@ -143,7 +149,31 @@ internal class PlayerMemory(context: Context) : ComponentCallbacks2 {
     private var asked = 0L
     private var metered = false
 
+    private data class Limits(val alone: Int, val beside: Int, val slack: Int)
+
+    // Rust sets these per pane slot; the defaults are the former single-player caps until the first open tells it.
+    @Volatile private var wifiLimits = Limits(DEFAULT_ALONE, DEFAULT_BESIDE, SLACK)
+    @Volatile private var mobileLimits = Limits(DEFAULT_ALONE, DEFAULT_BESIDE, SLACK)
+
     init { context.applicationContext.registerComponentCallbacks(this) }
+
+    /** Sets this pane's caps in bytes for Wi-Fi and mobile data; Rust counts them inside the pane's share. */
+    fun setLimits(wifiAlone: Long, wifiBeside: Long, wifiTotal: Long, mobileAlone: Long, mobileBeside: Long, mobileTotal: Long) {
+        wifiLimits = limits(wifiAlone, wifiBeside, wifiTotal)
+        mobileLimits = limits(mobileAlone, mobileBeside, mobileTotal)
+    }
+
+    private fun limits(alone: Long, beside: Long, total: Long): Limits {
+        val a = alone.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val b = beside.coerceIn(0L, a.toLong()).toInt()
+        val slack = (total - alone).coerceIn(0L, SLACK.toLong()).toInt()
+        return Limits(a, b, slack)
+    }
+
+    private fun current(): Limits = if (mobile()) mobileLimits else wifiLimits
+
+    /** The byte cap now: `beside` when Rust holds a film or live store of this stream, otherwise `alone`. */
+    fun limit(beside: Boolean): Int = current().let { if (beside) it.beside else it.alone }
 
     /** Whether this is mobile data, or a hotspot of it. */
     fun mobile(): Boolean {
@@ -166,7 +196,7 @@ internal class PlayerMemory(context: Context) : ComponentCallbacks2 {
         object : DefaultLoadControl(allocator, minMs, maxMs, startMs, restartMs, C.LENGTH_UNSET, false, LoadRate.KEEP_MILLIS.toInt(), true) {
             private var resting = false
 
-            override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = ALONE
+            override fun calculateTargetBufferBytes(selections: Array<out ExoTrackSelection?>): Int = limit(film())
 
             override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean =
                 // A file comes faster than it plays, so a second is enough to start on; more once it has run dry.
@@ -175,21 +205,25 @@ internal class PlayerMemory(context: Context) : ComponentCallbacks2 {
 
             override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
                 if (live()) return super.shouldContinueLoading(parameters)
+                val lim = current()
                 val held = allocator.totalBytesAllocated
                 val ahead = parameters.bufferedDurationUs
-                // Never starved by a heavy stretch.
-                if (ahead < 2_000_000) return held < ALONE + SLACK
-                if (film()) return ahead < 12_000_000 && held < BESIDE
+                // Never starved by a heavy stretch, but never over the pane's share either.
+                if (ahead < 2_000_000) {
+                    val cap = if (film()) lim.beside else lim.alone + lim.slack
+                    return held < cap
+                }
+                if (film()) return ahead < 12_000_000 && held < lim.beside
                 // A minute ahead, topped up when half is gone.
                 if (ahead < 30_000_000) resting = false else if (ahead >= 60_000_000) resting = true
-                return !resting && held < ALONE
+                return !resting && held < lim.alone
             }
         }
 
     companion object {
         /** Beside a film in Rust's memory: backend.rs QUEUES. */
-        private const val BESIDE = 48 * 1024 * 1024
-        const val ALONE = 96 * 1024 * 1024
+        const val DEFAULT_BESIDE = 48 * 1024 * 1024
+        const val DEFAULT_ALONE = 96 * 1024 * 1024
         private const val SLACK = 16 * 1024 * 1024
     }
 }

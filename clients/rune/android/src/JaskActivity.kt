@@ -130,6 +130,8 @@ class JaskActivity : RuneActivity() {
     private val exoFences = Array(EXO_SLOTS) { PaneFence() }
     // Fractional pane bounds per slot; an unset slot fills the frame as single playback always did.
     private val exoBounds = Array(EXO_SLOTS) { PaneBounds() }
+    // Each slot's PlayerMemory caps, kept before its host exists and changed as panes open, close and settle.
+    private val exoMemory = arrayOfNulls<ExoMemoryLimits>(EXO_SLOTS)
     // Slot whose video surface is raised on the media layer for full screen; -1 for none.
     private var raisedSlot = -1
     // Standing state: the app is out of sight, or in the little window, whatever is open. Multiview holds on these;
@@ -155,6 +157,7 @@ class JaskActivity : RuneActivity() {
         val frame = exoFrame ?: return null
         return runCatching {
             ExoHost(this, { _ -> }, exoFences[slot]).also { host ->
+                exoMemory[slot]?.let { host.setMemoryLimits(it) }
                 val at = frame.indexOfChild(runeView).coerceAtLeast(0)
                 frame.addView(
                     host, at,
@@ -480,6 +483,7 @@ class JaskActivity : RuneActivity() {
             exoHosts.get(slot)?.release()
             exoHosts.set(slot, null)
             exoBounds[slot].reset()
+            exoMemory[slot] = null
             exoAsked[slot] = false
             exoFences[slot] = PaneFence()
         }
@@ -1059,6 +1063,23 @@ class JaskActivity : RuneActivity() {
         @JvmStatic
         fun exoSelectTrack(slot: Int, gen: Int, kind: Int, groupIndex: Int, index: Int) =
             withExoHost(slot, "exoSelectTrack") { it.selectTrack(gen, kind, groupIndex, index) }
+
+        /** Sets one slot's PlayerMemory caps (bytes for Wi-Fi and mobile data), even before its host exists. */
+        @JvmStatic
+        fun exoSetMemory(
+            slot: Int, wifiAlone: Long, wifiBeside: Long, wifiTotal: Long,
+            mobileAlone: Long, mobileBeside: Long, mobileTotal: Long,
+        ) {
+            if (slot !in 0 until EXO_SLOTS) return
+            val limits = ExoMemoryLimits(wifiAlone, wifiBeside, wifiTotal, mobileAlone, mobileBeside, mobileTotal)
+            main.post {
+                runCatching {
+                    val a = current.get() ?: return@runCatching
+                    a.exoMemory[slot] = limits
+                    a.exoHosts.get(slot)?.setMemoryLimits(limits)
+                }.onFailure { Log.e("jasktv-exo", "exoSetMemory slot=$slot failed", it) }
+            }
+        }
 
         /** Only the chosen pane is audible; the others mute and drop audio focus before the new one asks. */
         @JvmStatic

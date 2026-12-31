@@ -542,6 +542,11 @@ class ExoHost internal constructor(
         surfaceView.invalidate()
     }
 
+    /** Sets this pane's PlayerMemory caps, counted inside its share of the playback-memory budget (Rust calls this). */
+    fun setMemoryLimits(limits: ExoMemoryLimits) {
+        memory.setLimits(limits.wifiAlone, limits.wifiBeside, limits.wifiTotal, limits.mobileAlone, limits.mobileBeside, limits.mobileTotal)
+    }
+
     /** Whether this slot currently has an item (open, playing or paused). */
     fun hasItem(): Boolean = currentRequest != null
 
@@ -876,7 +881,7 @@ class ExoHost internal constructor(
         watchForBlack()
         film = held.number(req.url) != 0L
         frameClock.reset() // or the last film's rate would be matched for this one
-        loadRate = LoadRate(req.isLive, { if (film) 0L else PlayerMemory.ALONE / 3L }) { handler.post { publishSnapshot() } }
+        loadRate = LoadRate(req.isLive, { if (film) 0L else memory.limit(false) / 3L }) { handler.post { publishSnapshot() } }
         outputHdr = 0
         lastCueCount = -1
         // Same stale-cue guard as close(): a tune must not inherit the previous
@@ -1068,7 +1073,7 @@ class ExoHost internal constructor(
             sanitize(v?.codecs ?: v?.sampleMimeType ?: ""),
             sanitize(a?.codecs ?: a?.sampleMimeType ?: ""),
             memory.allocator.totalBytesAllocated.toString(),
-            PlayerMemory.ALONE.toString(),
+            memory.limit(film).toString(),
             if (black) "1" else "0",
             (if (kept) liveFrom else 0L).toString(),
             (if (kept) liveFrom + dur else 0L).toString(),

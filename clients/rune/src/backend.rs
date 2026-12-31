@@ -116,6 +116,16 @@ pub fn queues(memory_mb: u32) -> u64 { QUEUES.min((u64::from(memory_mb) << 20) /
 /// What film.rs may keep of `memory_mb`: all of it but the queues.
 pub fn film_share(memory_mb: u32) -> u64 { (u64::from(memory_mb) << 20) - queues(memory_mb) }
 
+/// What one Android ExoHost's own PlayerMemory may hold for a pane with `memory_mb` MB in all, in bytes:
+/// `(alone, beside)`. Beside a film or live stream Rust keeps, the player's queues take the same share as `queues`;
+/// alone, when Rust holds nothing, twice that, never more than the pane's share. Rust's cache plus ExoHost stays
+/// inside `memory_mb`, so Multiview's total remains a real limit on the TV.
+pub fn exo_memory(memory_mb: u32) -> (u64, u64) {
+    let beside = queues(memory_mb);
+    let total = u64::from(memory_mb) << 20;
+    ((beside * 2).min(total), beside)
+}
+
 /// The film to read `url` through, when it is one: not live, not a playlist of pieces, not a file on this device.
 /// `prefs` says how much memory it gets.
 pub fn film(url: &str, resolved: &str, place: Place, memory_mb: u32, delay: Duration) -> Option<crate::film::Film> {
@@ -387,5 +397,37 @@ mod tests {
         assert_eq!(normalize_redirect(orig, Some("")), orig);
         assert_eq!(normalize_redirect(orig, Some("ftp://x/y")), orig);
         assert_eq!(normalize_redirect(orig, Some("relative/path")), orig);
+    }
+
+    #[test]
+    fn an_exo_host_share_fits_inside_the_rust_cache_and_pane_budget() {
+        // Default single-player budgets restore the old 96 MB alone / 48 MB beside caps.
+        for mb in [100u32, 128, 150, 256, 300, 448, 768, 2048] {
+            let (alone, beside) = exo_memory(mb);
+            assert_eq!((alone, beside), ((96u64 << 20).min(u64::from(mb) << 20), 48u64 << 20), "{mb}");
+        }
+        // A TV Multiview pane: 32 MB Wi-Fi, 24 MB mobile. Film/live in Rust plus ExoPlayer fit the share, and alone fits it too.
+        let mib = |n: u64| n << 20;
+        for (mb, film, alone, beside) in [
+            (32u32, mib(16), mib(32), mib(16)), (24, mib(12), mib(24), mib(12)), (42, mib(21), mib(42), mib(21)),
+            // An odd share halves exactly in bytes: 12.5 MB each for Rust and ExoPlayer.
+            (25, 13_107_200, mib(25), 13_107_200),
+        ] {
+            let (a, b) = exo_memory(mb);
+            let share = mib(u64::from(mb));
+            assert_eq!((a, b), (alone, beside), "{mb}");
+            assert_eq!(film_share(mb), film, "{mb}: Rust takes the rest of the share");
+            assert!(a <= share && film_share(mb) + b <= share, "{mb}: ExoPlayer inside the pane");
+            assert!(b <= a, "{mb}");
+        }
+        // Four panes on the low-memory TV: Rust caches and all four ExoHosts together stay within the TV total.
+        let total = crate::multiview::TV_MULTIVIEW_MB;
+        let mut sum = 0u64;
+        for _ in 0..4 {
+            let share = total / 4;
+            let (_, beside) = exo_memory(share);
+            sum += film_share(share) + beside;
+        }
+        assert!(sum <= u64::from(total) << 20, "{sum} over the TV total");
     }
 }

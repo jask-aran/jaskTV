@@ -9,7 +9,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
@@ -208,7 +208,7 @@ struct Shared {
     mpv: Mutex<Option<H>>,
     sound: Mutex<Sound>,
     /// Playback memory in MB and the film holding it, rebalanced by Multiview without reopening the stream.
-    memory: Mutex<(u32, Option<Arc<Film>>)>,
+    memory: Mutex<(u32, Weak<Film>)>,
     /// What was asked for before mpv was ready, and what the player has now.
     subtitle: Mutex<Option<How>>,
     waker: Option<Waker>,
@@ -226,7 +226,7 @@ impl Shared {
         let mb = memory.0;
         let mut held = self.memory.lock().unwrap();
         held.0 = mb;
-        if let Some(f) = &held.1 { f.set_limit(backend::film_share(mb)); }
+        if let Some(f) = held.1.upgrade() { f.set_limit(backend::film_share(mb)); }
         if let Some(h) = *self.mpv.lock().unwrap() { h.set_text("demuxer-max-bytes", &backend::queues(mb).to_string()); }
     }
     /// Sets the queue limit on a newly published handle from the latest memory budget, even if rebalanced during open.
@@ -311,7 +311,7 @@ fn new_shared(quit: Arc<AtomicBool>, start: f64, volume: f32, waker: Option<Wake
         snap: Mutex::new(Snap { speed: 1.0, audio: -1, subtitle: -1, time: start, ..Default::default() }),
         mpv: Mutex::new(None),
         sound: Mutex::new(Sound { volume, audible: true }),
-        memory: Mutex::new((0, None)),
+        memory: Mutex::new((0, Weak::new())),
         subtitle: Mutex::new(None),
         waker,
         frames: AtomicU64::new(0),
@@ -404,7 +404,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
     if let Some(f) = &film {
         {
             let mut held = s.memory.lock().unwrap();
-            held.1 = Some(f.clone());
+            held.1 = Arc::downgrade(f);
             let mb = held.0;
             f.set_limit(backend::film_share(mb));
         }
@@ -421,7 +421,10 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
                 Err(_) => { if let Some(said) = f.said() { return Err(said); } fall_back = true; break; }
             }
         }
-        if fall_back { film = None; }
+        if fall_back {
+            film = None;
+            s.memory.lock().unwrap().1 = Weak::new();
+        }
     }
 
     let h = H(unsafe { mpv_create() });
@@ -565,6 +568,7 @@ fn play(url: &str, start: f64, s: &Arc<Shared>, surface: NativeSurface, prefs: c
         if let Some(p) = source { drop(Arc::from_raw(p)); }
     }
     drop(film);
+    s.memory.lock().unwrap().1 = Weak::new();
     Ok(())
 }
 
@@ -1281,4 +1285,53 @@ mod tests {
             String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
+    // A fall-back leaves mpv to read the address itself; the film and its fetcher must not survive in the held backend.
+    #[test]
+    fn a_fall_back_drops_the_film_while_the_backend_is_held() {
+        let _serial = TEST_LANES.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let go = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = go.clone();
+        let server = std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(mut tcp) = tcp else { break };
+                let (mut ask, mut one) = (Vec::new(), [0u8; 1]);
+                while !ask.ends_with(b"\r\n\r\n") { if tcp.read(&mut one).unwrap_or(0) == 0 { return; } ask.push(one[0]); }
+                let text = String::from_utf8_lossy(&ask);
+                if text.contains("resolve=1") {
+                    let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+                // Hold the film's first read until the test has seen it, then say parts can't be given: mpv reads the rest.
+                let (lock, cv) = &*release;
+                let mut ready = lock.lock().unwrap();
+                while !*ready { ready = cv.wait(ready).unwrap(); }
+                let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/api/direct?k=movie%7C1");
+        let mac = Mac::open_after_lane(2, url, 0.0, None, Default::default(), Duration::ZERO);
+        let shared = mac.shared.clone();
+        let t = Instant::now();
+        while shared.memory.lock().unwrap().1.upgrade().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "the film never opened: {:?}", mac.failed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *go.0.lock().unwrap() = true;
+        go.1.notify_all();
+        let t = Instant::now();
+        while shared.memory.lock().unwrap().1.upgrade().is_some() {
+            assert!(t.elapsed() < Duration::from_secs(10), "the film outlived the fall-back: {:?}", mac.failed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(mac);
+        let t = Instant::now();
+        while ACTIVE.lock().unwrap()[2] {
+            assert!(t.elapsed() < Duration::from_secs(15), "the lane was not let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = server.join();
+    }
 }
