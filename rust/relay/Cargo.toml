@@ -1,0 +1,27 @@
+[package]
+name = "zedtv-relay"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Takes one uploaded stream per room from a host's app and copies it to many viewers in browsers"
+
+[lib]
+name = "zedtv_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zedtv-relay"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio-tungstenite = "0.26"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
