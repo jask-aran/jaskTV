@@ -1120,13 +1120,14 @@ mod tests {
             let _ = rooms::adopt(s, room_snapshot("guest", "joined", false, false, false));
         }, false);
         assert!(has(&rt, "player"), "the player is drawn");
-        assert!(has(&rt, "player-room-layer") && (has(&rt, "player-room") || has(&rt, "player-more")), "the room button is among the player's controls");
         assert!(rooms::is_open(&rt.state) && has(&rt, "room-panel"), "the open panel is drawn over the player");
         assert!(has(&rt, "player"), "the picture stays under the panel");
-        // Closed, the player's room button opens the sheet too.
+        assert!(!has(&rt, "player-room-layer"), "the open sheet needs no empty layer behind the player's controls");
+        // Closed while still in the room, the active room's layer and its room button return and open the sheet.
         rt.update(|s, _| rooms::close(s));
         settle(&mut rt);
         assert!(!has(&rt, "room-panel"));
+        assert!(has(&rt, "player-room-layer") && (has(&rt, "player-room") || has(&rt, "player-more")), "the room button is among the player's controls");
         let (key, _) = room_button(&mut rt);
         press_key(&mut rt, &key);
         assert!(has(&rt, "room-panel") && has(&rt, "player"), "the button opens the panel over the picture");
@@ -1260,9 +1261,11 @@ mod tests {
         assert!(has(&rt, "player-room-layer") && (has(&rt, "room-side") || has(&rt, "room-over")));
     }
 
-    /// On Home with nothing going on, none of the over-page room, clash or Multiview layers is in the tree.
+    /// On Home with nothing going on, none of the over-page layers is in the tree and no text leaf carries an inherited
+    /// language cold (which defeats Rune's plain reuse and repaints every text on each scroll frame). The active
+    /// language still reaches accessibility through the textless drag strip, and an open room sheet is drawn.
     #[test]
-    fn home_carries_no_empty_room_clash_or_multiview_layer() {
+    fn home_carries_no_empty_layers_or_inherited_text_language() {
         let mut rt = full_runtime(|_| {}, false);
         let _ = take_room_layers();
         for _ in 0..4 { rt.update(|_, tx| tx.instant()); rt.frame(1.0 / 60.0); }
@@ -1270,6 +1273,14 @@ mod tests {
         for key in ["player-room-layer", "room-layer", "rec-clash", "mv-chooser", "live-banner", "taken-scrim"] {
             assert!(!has(&rt, key), "Home mounts no empty {key}");
         }
+        let texts = rt.core().tree.iter_present_nodes().filter(|n| n.text_spec().is_some()).count();
+        assert!(texts > 0, "Home drew its text");
+        let cold: Vec<String> = rt.core().tree.iter_present_nodes()
+            .filter(|n| n.text_spec().is_some_and(|t| t.cold.get().is_some_and(|c| c.lang.is_some())))
+            .map(|n| n.path.as_str().to_owned()).collect();
+        assert!(cold.is_empty(), "Home text nodes carry an inherited language cold, so plain reuse cannot keep them: {cold:?}");
+        let tag = crate::i18n::tag();
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| node.language() == Some(tag)), "Home still carries the active language tag");
         rt.update(|s, _| rooms::open(s));
         settle(&mut rt);
         assert!(has(&rt, "room-layer"), "an open room sheet is drawn on Home");

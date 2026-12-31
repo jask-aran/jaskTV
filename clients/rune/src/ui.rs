@@ -1436,7 +1436,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::trace::enabled() {
         crate::trace::note_visible_bytes(s.images.visible_bytes());
     }
-    let root = view_inner(s, cx).lang(crate::i18n::tag());
+    let root = view_inner(s, cx);
+    // An inherited language gives every text leaf a TextCold, defeats Rune's plain reuse and rebuilds every text on
+    // each scroll frame. On a computer keep it for an active accessibility client; the textless drag strip carries the
+    // tag for trees built without one and for the website, whose page language is on the document element.
+    let root = if !cfg!(target_arch = "wasm32") && cx.a11y_active() { root.lang(crate::i18n::tag()) } else { root };
     let root = if !desktop_layout() { root } else {
         let list = s.keys.list.then(|| shortcuts::sheet(s, cx.window_size().0));
         root.children(list).on_any_press(|s: &mut State, button, _, tx| shortcuts::mouse(s, button, tx))
@@ -1682,7 +1686,8 @@ fn top_shade(header: bool) -> El {
 
 /// The top of a page, which moves the window. Over the page, which would otherwise take the press.
 fn drag_strip(left: f32) -> El {
-    el().key("drag").pin(Some(left), Some(0.0), Some(140.0), None).h(header()).window_drag()
+    // A textless leaf: carrying the language here leaves every text node plain. The root adds it again when accessibility is active.
+    el().key("drag").lang(crate::i18n::tag()).pin(Some(left), Some(0.0), Some(140.0), None).h(header()).window_drag()
 }
 
 /// A TV asks for text (devices/view/typing.rs). It goes over every page: while it's up the keys are its own.
