@@ -615,7 +615,8 @@ pub fn release(core: &Core, session: &str) {
 }
 
 /// One claimed pane as the logins table rows take it (the id is prefixed `mv:`), or None for free and own things.
-fn open_row(held: &Held, who: Value) -> Option<Open> {
+/// `generation` is the app's number for this play: a stop from another device must name it.
+fn open_row(held: &Held, who: Value, generation: u64) -> Option<Open> {
     if held.source != Source::Login || held.login.is_none() {
         return None;
     }
@@ -625,6 +626,7 @@ fn open_row(held: &Held, who: Value) -> Option<Open> {
         kind: Use::Play,
         playlist,
         key: held.key.clone(),
+        generation,
         title: held.title.clone(),
         detail: held.detail.clone(),
         paused: None,
@@ -637,11 +639,13 @@ fn open_row(held: &Held, who: Value) -> Option<Open> {
 /// This core's claimed playlist panes, as rows for `logins.rs`'s `here`; free and own panes take no login row.
 pub fn opens(core: &Core) -> Vec<Open> {
     let who = core.link.who();
+    // Every pane goes by the one number the app gives its present play.
+    let generation = crate::lanpeer::local_presence()["generation"].as_u64().unwrap_or(0);
     let sessions = SESSIONS.lock().unwrap();
     sessions
         .values()
         .flatten()
-        .filter_map(|h| open_row(h, who.clone()))
+        .filter_map(|h| open_row(h, who.clone(), generation))
         .collect()
 }
 
@@ -956,10 +960,10 @@ mod tests {
         claim_into(&mut sessions, &logins, 4, "s1", &[], &[paid("p0", "a")]);
         let held: Vec<&Held> = sessions.values().flatten().collect();
         assert_eq!(held.len(), 1);
-        let open = open_row(held[0], Value::Null).unwrap();
+        let open = open_row(held[0], Value::Null, 7).unwrap();
         assert_eq!((open.id.as_str(), open.playlist.as_str(), open.kind), ("mv:p0", "a", Use::Play));
         assert_eq!(open.key, held[0].key, "the row keeps the playing key for same-channel checks");
-        assert!(open_row(&Held { source: Source::Free, ..held[0].clone() }, Value::Null).is_none());
+        assert!(open_row(&Held { source: Source::Free, ..held[0].clone() }, Value::Null, 0).is_none());
     }
     #[test]
     fn a_stream_the_provider_is_still_releasing_blocks_a_paid_pane_and_says_so() {

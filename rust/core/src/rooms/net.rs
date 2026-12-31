@@ -2406,7 +2406,7 @@ fn live_watch(node: &Arc<Node>, sub: &str, channel: &str, taps: &super::share::T
         if head.as_slice() == &b"#EXTM3U"[..] {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "HLS channels can't be sent to the room"));
         }
-        let reader = std::io::Cursor::new(head).chain(reader);
+        let reader = io::Read::chain(io::Cursor::new(head), reader);
         Ok(super::share::Upstream::new(reader, super::share::Cancel::new(|| {})))
     };
     live_pull(taps, sub, channel, &login, allowed, source)

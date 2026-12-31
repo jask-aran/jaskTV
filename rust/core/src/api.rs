@@ -48,7 +48,7 @@ mod media_servers;
 mod introdb;
 mod mdblist;
 mod addon_catalog;
-mod live;
+pub(crate) mod live;
 mod live_look;
 mod live_made;
 mod live_pages;
