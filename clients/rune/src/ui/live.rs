@@ -1712,15 +1712,12 @@ mod tests {
         rt
     }
 
-    fn live_back_view(_: &State, _: &mut rune::Cx<State>) -> El { parts::back_button(false) }
-
-    /// Live TV's Back control names the same key as the other back controls on a computer, and just its words elsewhere.
+    /// Live TV's own game page draws its Back control; on a computer it names the key, and on a phone or a TV it says just its words.
     #[test]
     fn the_live_back_control_names_its_key_only_on_a_computer() {
-        let app = App::new(AppSpec::without_init("t", (120.0, 120.0), live_back_view));
-        let s = crate::first_state(app.handle(), crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
-        let mut rt = rune::Runtime::new(s, live_back_view, (120.0, 120.0), rune::Env::new(true, 1.0));
-        for _ in 0..5 { rt.frame(1.0 / 60.0); }
+        let size = if on_tv() { (960.0, 540.0) } else if crate::ui::forced_phone() { (412.0, 900.0) } else { (1400.0, 900.0) };
+        let rt = runtime(View::Game("gone".into()), size, |_| {});
+        assert!(rt.presented("live-back").is_some(), "the game page draws its Back control");
         let help = rt.elements().into_iter().find_map(|e| if e.key.as_deref() == Some("live-back") { e.help } else { None });
         let want = if desktop_layout() { format!("Back ({})", crate::ui::shortcuts::key_of(crate::ui::shortcuts::Do::Close)) } else { "Back".to_string() };
         assert_eq!(help, Some(want));
