@@ -704,7 +704,7 @@ fn playback(s: &State) -> Vec<El> {
     watching.push(setting(crate::t!("settings.reads.title"), Some(crate::t!("settings.reads.hint")),
         toggle("read-hours", crate::t!("settings.reads.title"), p.read_hours.is_some(), |s, tx| s.set_prefs(|p| p.read_hours = if p.read_hours.is_some() { None } else { crate::prefs::READ_HOURS }, tx))));
     if let Some((from, to)) = p.read_hours {
-        watching.push(setting(crate::t!("settings.reads.between"), None, row().gap(if on_tv() { 8.0 } else { 6.0 }).items_center().flex_wrap()
+        watching.push(setting_choice(crate::t!("settings.reads.between"), None, row().gap(if on_tv() { 8.0 } else { 6.0 }).items_center().flex_wrap()
             .child(hour_step("read-from", from, |p, up| if let Some((a, b)) = &mut p.read_hours { *a = next_hour(*a, *b, up); }))
             .child(label("–", 14.0, 500.0, white(0.6)))
             .child(hour_step("read-to", to, |p, up| if let Some((a, b)) = &mut p.read_hours { *b = next_hour(*b, *a, up); }))));
