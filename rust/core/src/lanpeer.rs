@@ -1124,7 +1124,7 @@ impl LanPeer {
         if self.link.serves() {
             f["server"] = json!(true);
         }
-        let recorder = self.core.get().and_then(|w| w.upgrade()).map(|c| crate::recordings::run::recorder_fields(&c));
+        let recorder = self.core.get().and_then(|w| w.upgrade()).map(|c| crate::recordings::run::presence_recorder_fields(&c));
         if self.link.in_app() || recorder.is_some() {
             let mut p = if self.link.in_app() {
                 LOCAL.lock().unwrap().clone()

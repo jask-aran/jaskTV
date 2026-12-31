@@ -244,10 +244,26 @@ mod tests {
         })
     }
 
+    static FAR_GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset_global() {
+        with(|s| {
+            s.queue.clear();
+            s.peers.clear();
+            s.greet = false;
+            s.again = None;
+            s.in_use = false;
+            s.said = Value::Null;
+            s.said_at = None;
+        });
+    }
+
     /// With no far device linked there is no frame to build: a greeting must not read the recorder state for a peer
     /// that will never see it.
     #[test]
     fn an_idle_account_link_greets_without_building_presence() {
+        let _one = FAR_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_global();
         let dir = std::env::temp_dir().join(format!("jasktv-far-idle-{}-{}", std::process::id(), random_hex(4)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -255,9 +271,42 @@ mod tests {
         greet();
         crate::lanpeer::clear_state_builds();
         let out = outgoing(&core, "me", &KEY);
+        reset_global();
         assert_eq!(out.len(), 1, "the greeting is queued");
         assert_eq!(crate::lanpeer::state_builds(), 0, "nothing was sent, so no presence was built");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proven far peer gets a frame carrying this device's presence and recorder state, built once for it.
+    #[test]
+    fn a_linked_peer_gets_a_frame_with_presence_and_recorder_state() {
+        let _one = FAR_GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_global();
+        let dir = std::env::temp_dir().join(format!("jasktv-far-peer-{}-{}", std::process::id(), random_hex(4)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = bare_core(&dir);
+        core.lan.hold(&core);
+        with(|s| {
+            s.peers.insert("peer-1".into(), Peer { theirs: "sid".into(), proven: true, new: true, heard: Instant::now(), server: false, in_use: false });
+        });
+        crate::lanpeer::clear_state_builds();
+        let out = outgoing(&core, "me", &KEY);
+        let builds = crate::lanpeer::state_builds();
+        reset_global();
+        let opened: Vec<Value> = out.iter().filter_map(|m| {
+            let m: Value = serde_json::from_str(m).ok()?;
+            if m["t"].as_str() != Some("presence") { return None; }
+            let text = crypto::open(&KEY, "link", "me", m["link"].as_str()?).ok()?;
+            serde_json::from_str::<Value>(&text).ok()
+        }).collect();
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.len(), 1, "the linked peer gets one frame");
+        assert_eq!(builds, 1, "the frame built this device's state once");
+        let frame = opened.first().expect("a sealed frame the peer can open");
+        assert_eq!(frame["presence"]["device"].as_str(), Some("me"), "the frame carries this device's presence");
+        assert!(frame["presence"]["canRecord"].is_boolean() && frame["presence"]["free"].is_number(), "and its recorder state: {}", frame["presence"]);
     }
 
     /// Two devices and the messages between them. What each took as frames.

@@ -1054,6 +1054,22 @@ pub(crate) fn free_reads(dir: &Path) -> usize {
     FREE_READS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == dir).map_or(0, |(_, n)| *n)
 }
 
+/// Test answers for [free_bytes], so a test can change the free space or fail the read without changing the disk.
+#[cfg(test)]
+static FREE_FAKE: Mutex<Vec<(PathBuf, Option<u64>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_free_fake(dir: &Path, bytes: Option<u64>) {
+    let mut all = FREE_FAKE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(p, _)| p != dir);
+    all.push((dir.to_path_buf(), bytes));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_free_fake(dir: &Path) {
+    FREE_FAKE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != dir);
+}
+
 /// Free space on the disk holding [dir]; None where it can't be read.
 pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
     #[cfg(test)]
@@ -1062,6 +1078,10 @@ pub(crate) fn free_bytes(dir: &PathBuf) -> Option<u64> {
         match reads.iter_mut().find(|(p, _)| p == dir) {
             Some((_, n)) => *n += 1,
             None => reads.push((dir.clone(), 1)),
+        }
+        let fake = FREE_FAKE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == dir).map(|(_, v)| *v);
+        if let Some(bytes) = fake {
+            return bytes;
         }
     }
     #[cfg(windows)]
@@ -1152,19 +1172,22 @@ pub(crate) fn free_bytes_kept(dir: &PathBuf) -> Option<u64> {
 const FREE_REPORT_TTL: Duration = Duration::from_secs(60);
 
 /// Free space as recorder presence reports it, kept longer than [free_bytes_kept] so heartbeats and playback ticks
-/// don't ask the disk every few seconds.
+/// don't ask the disk every few seconds. Only a reading is kept this long; a failure falls back to [free_bytes_kept]'s
+/// short hold so a folder that appears or comes back is tried again soon.
 pub(crate) fn free_bytes_presence(dir: &PathBuf) -> Option<u64> {
-    static LAST: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Instant, Option<u64>)>>> =
+    static LAST: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Instant, u64)>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     let now = free_now();
     let mut all = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, bytes)) = all.get(dir) {
-        if now.saturating_duration_since(*at) < FREE_REPORT_TTL { return *bytes; }
+        if now.saturating_duration_since(*at) < FREE_REPORT_TTL { return Some(*bytes); }
     }
-    // On a miss, share the read with the short-lived cache so the roster and the recording runner agree.
     let bytes = free_bytes_kept(dir);
     all.retain(|_, (at, _)| now.saturating_duration_since(*at) < FREE_REPORT_TTL);
-    all.insert(dir.clone(), (now, bytes));
+    match bytes {
+        Some(b) => { all.insert(dir.clone(), (now, b)); }
+        None => { all.remove(dir); }
+    }
     bytes
 }
 

@@ -1948,18 +1948,23 @@ fn kind_of(core: &crate::Core) -> Device {
     Device::of_kind(core.link.device_kind())
 }
 
-/// This device as the recorder sees it: its room and whether a TV has a folder chosen.
-fn local_recorder(core: &crate::Core) -> Recorder {
+/// This device as the recorder sees it, with free space read where `free_of` says: placement needs a fresh reading,
+/// while presence text can reuse one for a minute.
+fn local_recorder_with(core: &crate::Core, free_of: impl FnOnce(&PathBuf) -> Option<u64>) -> Recorder {
     let folder = folder_of(core);
-    let free = crate::library::free_bytes_presence(&folder).unwrap_or(0);
+    let free = free_of(&folder).unwrap_or(0);
     let kind = kind_of(core);
     let folder_ok = kind != Device::Tv || core.library.is_some();
     Recorder { id: me_of(core), kind, able: true, main: false, free, folder: folder_ok }
 }
 
-/// What this device tells the others about its recorder, for the recording roster in the app.
-pub(crate) fn recorder_fields(core: &crate::Core) -> Value {
-    let rec = local_recorder(core);
+/// This device as the recorder sees it: its room and whether a TV has a folder chosen, with free space fresh enough
+/// for the runner to place work.
+fn local_recorder(core: &crate::Core) -> Recorder {
+    local_recorder_with(core, crate::library::free_bytes_kept)
+}
+
+fn recorder_fields_of(core: &crate::Core, rec: Recorder) -> Value {
     let place = if !rec.folder {
         "No folder chosen"
     } else if core.library.is_some() {
@@ -1968,6 +1973,16 @@ pub(crate) fn recorder_fields(core: &crate::Core) -> Value {
         "Recordings folder"
     };
     json!({ "canRecord": rec.able && rec.folder, "able": rec.able, "folder": rec.folder, "place": place, "free": rec.free })
+}
+
+/// What this device tells the others about its recorder, for the recording roster in the app.
+pub(crate) fn recorder_fields(core: &crate::Core) -> Value {
+    recorder_fields_of(core, local_recorder(core))
+}
+
+/// The same for the frames heartbeats send to other devices, whose free space may be reused for a minute.
+pub(crate) fn presence_recorder_fields(core: &crate::Core) -> Value {
+    recorder_fields_of(core, local_recorder_with(core, crate::library::free_bytes_presence))
 }
 
 /// Turns the account's `rec` records into inputs: fleet, rules and jobs first so their runs exist before
@@ -3244,19 +3259,95 @@ mod tests {
         let core = recording_core(&dir, &Rule::default());
         let folder = folder_of(&core);
         std::fs::create_dir_all(&folder).unwrap();
-        let before = crate::library::free_reads(&folder);
+        crate::library::set_free_fake(&folder, Some(100_000_000_000));
         crate::library::set_free_ahead(Duration::ZERO);
-        let first = recorder_fields(&core);
+        let before = crate::library::free_reads(&folder);
+        let first = presence_recorder_fields(&core);
         let after_first = crate::library::free_reads(&folder);
         // Five seconds later is past `free_bytes_kept`'s 2 s cache, so a heartbeat would have spawned `df` again.
+        crate::library::set_free_fake(&folder, Some(200_000_000_000));
         crate::library::set_free_ahead(Duration::from_secs(5));
-        let second = recorder_fields(&core);
+        let second = presence_recorder_fields(&core);
         let after_second = crate::library::free_reads(&folder);
+        // Past the report window the disk is asked again and its new figure is reported.
+        crate::library::set_free_ahead(Duration::from_secs(61));
+        let third = presence_recorder_fields(&core);
+        let after_third = crate::library::free_reads(&folder);
         crate::library::set_free_ahead(Duration::ZERO);
+        crate::library::clear_free_fake(&folder);
+        assert_eq!(first["free"].as_u64(), Some(100_000_000_000));
+        assert_eq!(second["free"].as_u64(), Some(100_000_000_000), "a heartbeat inside the minute reused its reading");
+        assert_eq!(third["free"].as_u64(), Some(200_000_000_000), "a report past the minute read the new free space");
         assert_eq!(after_first - before, 1, "the first report asks the disk once");
-        assert_eq!(after_second, after_first, "a later heartbeat reused the free space it reported");
-        assert_eq!(first, second);
+        assert_eq!(after_second, after_first, "a heartbeat inside the minute did not ask the disk again");
+        assert_eq!(after_third, after_second + 1, "past the minute the report asks the disk afresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_free_space_probe_is_retried_after_the_short_cache() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-report-failed-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core(&dir, &Rule::default());
+        let folder = folder_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::library::set_free_fake(&folder, None);
+        crate::library::set_free_ahead(Duration::ZERO);
+        let before = crate::library::free_reads(&folder);
+        let first = presence_recorder_fields(&core);
+        let after_first = crate::library::free_reads(&folder);
+        // The folder is back, but the short hold on the failure is not over yet.
+        crate::library::set_free_fake(&folder, Some(400_000_000_000));
+        crate::library::set_free_ahead(Duration::from_secs(1));
+        let held = presence_recorder_fields(&core);
+        let after_held = crate::library::free_reads(&folder);
+        crate::library::set_free_ahead(Duration::from_secs(5));
+        let later = presence_recorder_fields(&core);
+        let after_later = crate::library::free_reads(&folder);
+        crate::library::set_free_ahead(Duration::ZERO);
+        crate::library::clear_free_fake(&folder);
+        assert_eq!(first["free"].as_u64(), Some(0));
+        assert_eq!(held["free"].as_u64(), Some(0));
+        assert_eq!(later["free"].as_u64(), Some(400_000_000_000), "a failed probe was retried once the short hold passed");
+        assert_eq!((after_first - before, after_held, after_later), (1, 1, 2), "the failed read was asked once, held briefly, then asked again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runners_device_report_reads_free_space_freshly_not_from_presence() {
+        let _one = EVENT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_events();
+        let dir = std::env::temp_dir().join(format!("jasktv-run-fresh-free-{}-{}", std::process::id(), crate::link::now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = recording_core(&dir, &Rule::default());
+        let folder = folder_of(&core);
+        let me = me_of(&core);
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::library::set_free_fake(&folder, Some(100_000_000_000));
+        crate::library::set_free_ahead(Duration::ZERO);
+        let presence = presence_recorder_fields(&core);
+        assert_eq!(presence["free"].as_u64(), Some(100_000_000_000));
+        let mut machine = Machine {
+            core: core.clone(), me: me.clone(), coord: Coordinator::new(&me),
+            captures: HashMap::new(), active_path: dir.join("active.json"),
+            seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+        };
+        let mut last = None;
+        // Past the short read cache the disk now says there is less room than a phone or TV needs to take work.
+        crate::library::set_free_fake(&folder, Some(1_000_000_000));
+        crate::library::set_free_ahead(Duration::from_secs(5));
+        let mut inputs = Vec::new();
+        machine.record_inputs(&mut inputs, &mut last);
+        crate::library::set_free_ahead(Duration::ZERO);
+        crate::library::clear_free_fake(&folder);
+        let free = inputs.iter().find_map(|i| match i {
+            Input::Devices(v) => v.first().map(|r| r.free),
+            _ => None,
+        });
+        drop(machine);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(free, Some(1_000_000_000), "the runner's device report used the presence cache's older room");
     }
 
     #[test]
