@@ -440,14 +440,22 @@ fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn active_for_job(core: &Core, job: &str) -> Option<(ActiveEntry, PathBuf)> {
-    active_entries(core).into_iter().find_map(|e| {
+fn active_job_in(entries: &[ActiveEntry], job: &str) -> Option<(ActiveEntry, PathBuf)> {
+    entries.iter().find_map(|e| {
         if e.job == job {
-            active_file(&e).map(|p| (e, p))
+            active_file(e).map(|p| (e.clone(), p))
         } else {
             None
         }
     })
+}
+
+fn active_for_job(core: &Core, job: &str) -> Option<(ActiveEntry, PathBuf)> {
+    active_job_in(&active_entries(core), job)
+}
+
+fn active_job_path(entries: &[ActiveEntry], job: &str) -> Option<PathBuf> {
+    entries.iter().find_map(|e| if e.job == job { active_file(e) } else { None })
 }
 
 /// The provider side of a snapshot's clashes: the logins and this core's table are read at most once however many
@@ -902,17 +910,21 @@ fn done_path(core: &Core, id: &str, query: &Query) -> Option<PathBuf> {
     None
 }
 
-/// The job whose growing file is at `path`, reading the marker once for the caller.
-fn growing_job(core: &Core, path: &Path) -> Option<String> {
+/// The job whose growing file is at `path` among already-read active entries.
+fn growing_job_in(entries: &[ActiveEntry], path: &Path) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
     let path = path.canonicalize().ok()?;
-    active_entries(core).into_iter().find_map(|e| {
-        let p = active_file(&e)?.canonicalize().ok()?;
-        (p.as_path() == path).then_some(e.job)
+    entries.iter().find_map(|e| {
+        let p = active_file(e)?.canonicalize().ok()?;
+        (p.as_path() == path).then(|| e.job.clone())
     })
 }
 
-pub(crate) fn is_growing(core: &Core, path: &Path) -> bool {
-    growing_job(core, path).is_some()
+/// The job whose growing file is at `path`, reading the marker once for the caller.
+fn growing_job(core: &Core, path: &Path) -> Option<String> {
+    growing_job_in(&active_entries(core), path)
 }
 
 static READERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
@@ -1143,16 +1155,17 @@ fn stream_growing(request: tiny_http::Request, path: &Path, job: &str, active: &
 }
 
 pub(crate) fn file(core: &Core, request: tiny_http::Request, id: &str, query: &Query) {
-    if let Some((entry, path)) = active_for_job(core, id) {
-        serve_growing(request, &path, &entry.job, &active_path(core));
+    let active = active_entries(core);
+    if let Some(path) = active_job_path(&active, id) {
+        serve_growing(request, &path, id, &active_path(core));
         return;
     }
     let Some(path) = done_path(core, id, query) else {
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
-    if is_growing(core, &path) {
-        serve_growing(request, &path, id, &active_path(core));
+    if let Some(job) = growing_job_in(&active, &path) {
+        serve_growing(request, &path, &job, &active_path(core));
     } else {
         serve_closed(request, &path);
     }
@@ -2014,6 +2027,23 @@ mod tests {
         assert!(head.contains("Content-Range: bytes 10-19/100"), "{head}");
         assert_eq!(body, bytes[10..20].to_vec());
         assert!(!head.contains(dir.to_str().unwrap()) && !head.contains("Show.ts"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_recording_file_reads_the_active_marker_once() {
+        let dir = temp("range-once");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let bytes: Vec<u8> = (0..100u8).collect();
+        std::fs::write(folder.join("Show.ts"), &bytes).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 100, now - 3_600_000)])], None);
+        ACTIVE_READS.with(|c| c.set(0));
+        let (head, body) = ask_file(&core, "d1", Some("bytes=10-19"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert_eq!(body, bytes[10..20].to_vec());
+        assert_eq!(ACTIVE_READS.with(|c| c.get()), 1, "the recording file route read the active marker more than once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
