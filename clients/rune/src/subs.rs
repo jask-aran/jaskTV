@@ -580,6 +580,19 @@ pub fn with_channels(label: String, channels: i64) -> String {
     if word.is_empty() || lower.contains(&word.to_lowercase()) || english.is_some_and(|e| lower.contains(e)) { label } else { format!("{label} · {word}") }
 }
 
+/// What a track is called, from what its file says and the player read: subtitles by language and what sets them
+/// apart; audio by its name, its channel word once, its codec and whether it's the default. One rule for every engine.
+pub fn track_label(kind: i32, index: i32, lang: &str, title: &str, codec: &str, channels: Option<i64>, is_default: bool, forced: bool) -> String {
+    if kind == 2 { return track_name(lang, title, forced); }
+    let mut label = if !title.is_empty() { title.to_string() } else if !lang.is_empty() { language_name(lang).map_or_else(|| lang.to_string(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => index) };
+    if kind == 1 {
+        if let Some(ch) = channels { label = with_channels(label, ch); }
+        if !codec.is_empty() { label = format!("{label} · {}", codec.to_uppercase()); }
+    }
+    if is_default { label.push_str(" · "); label.push_str(crate::t!("Default")); }
+    label
+}
+
 /// Whether a track's name says it's for those who can't hear: it has the noises too.
 pub fn for_the_deaf(name: &str) -> bool {
     let n = name.to_lowercase();

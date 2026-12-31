@@ -755,18 +755,26 @@ mod tests {
         assert!(has(&rt, "room-code-input") && has(&rt, "room-join"));
     }
 
-    /// A guest is offered the host's stream only where the app can open its local stream address.
+    /// A guest is offered the host's stream only where the app can open its local stream address; both the shown and
+    /// hidden branches are checked in one build.
     #[test]
     fn the_hosts_stream_button_is_offered_only_where_it_can_play() {
-        let mut snap = room_snapshot("guest", "joined", false, true, false);
-        snap.media = Some(crate::rooms::RoomMedia { url: "http://127.0.0.1:9/api/room/media".into(), item: "Movie|tmdb=1|||".into(), generation: 0, live: false, ranges: true });
-        let mut rt = runtime(|s| shown(s, snap));
-        rt.update(|s, _| {
-            s.play(crate::Playing { media_key: "movie|1|1".into(), title: "Dune: Part Two".into(), tmdb: Some(1), ..Default::default() }, vec![]);
-            if let Some(p) = &mut s.play { p.duration = 2660.0; }
-        });
-        settle(&mut rt);
-        assert_eq!(has(&rt, "room-watch-host"), cfg!(engine), "the host's stream button follows whether there is a player engine");
+        let offered = |playable: bool| {
+            let _playable = rooms::HostStreamPlayable::set(playable);
+            let mut snap = room_snapshot("guest", "joined", false, true, false);
+            snap.media = Some(crate::rooms::RoomMedia { url: "http://127.0.0.1:9/api/room/media".into(), item: "Movie|tmdb=1|||".into(), generation: 0, live: false, ranges: true });
+            let mut rt = runtime(|s| {
+                shown(s, snap);
+                #[cfg(engine)]
+                crate::test_backend(Box::new(AlwaysPlaying { surface: rune::NativeSurface::new() }));
+                s.play(crate::Playing { media_key: "movie|1|1".into(), title: "Dune: Part Two".into(), tmdb: Some(1), ..Default::default() }, vec![]);
+                if let Some(p) = &mut s.play { p.duration = 2660.0; }
+            });
+            settle(&mut rt);
+            has(&rt, "room-watch-host")
+        };
+        assert!(!offered(false), "the host's stream button is hidden where no player can open its address");
+        assert!(offered(true), "the host's stream button is offered where a player can open its address");
     }
 
     /// A version that differs and a missing copy both draw the nudge, and sending the host's stream is a real

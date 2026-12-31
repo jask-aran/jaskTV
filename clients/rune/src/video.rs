@@ -624,16 +624,12 @@ fn read_tracks(j: *mut c_void) -> Vec<Track> {
     unsafe { jp_tracks(j, buf.as_mut_ptr(), count) };
     buf.iter().map(|t| {
         let (lang, title, codec) = (text(&t.lang), text(&t.title), text(&t.codec));
+        let channels = if t.kind == 1 { Some(i64::from(t.channels)) } else { None };
+        let label = subs::track_label(t.kind, t.index, &lang, &title, &codec, channels, t.is_default != 0, t.forced != 0);
         if t.kind == 2 {
-            return Track { index: t.index, kind: 2, label: subs::track_name(&lang, &title, t.forced != 0), readable: t.subtitle != 0, picture: t.subtitle == 2,
+            return Track { index: t.index, kind: 2, label, readable: t.subtitle != 0, picture: t.subtitle == 2,
                 english: english(&lang), original: t.original != 0, forced: t.forced != 0 };
         }
-        let mut label = if !title.is_empty() { title } else if !lang.is_empty() { subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => t.index) };
-        if t.kind == 1 {
-            label = subs::with_channels(label, i64::from(t.channels));
-            label = format!("{label} · {}", codec.to_uppercase());
-        }
-        if t.is_default != 0 { label.push_str(" · "); label.push_str(crate::t!("Default")); }
         Track { index: t.index, kind: t.kind, label, readable: true, picture: false, english: english(&lang),
             original: t.original != 0, forced: t.forced != 0 }
     }).collect()

@@ -181,15 +181,33 @@ fn audio_track_names_never_repeat_the_channel_word_in_another_language_or_case()
     let _rune = rune::labels::test_lock();
     use crate::i18n::{install, LanguagePref};
     install(LanguagePref::Fr);
-    assert_eq!(with_channels("Stereo".into(), 2), "Stereo", "an English file label already says stereo");
-    assert_eq!(with_channels("stereo".into(), 2), "stereo", "whatever its case");
-    assert_eq!(with_channels("Stéréo".into(), 2), "Stéréo");
-    assert_eq!(with_channels("Français".into(), 2), "Français · Stéréo");
-    assert_eq!(with_channels("Track".into(), 1), "Track · Mono");
-    assert_eq!(with_channels("Track".into(), 6), "Track · 5.1");
-    assert_eq!(with_channels("Track".into(), 4), "Track · 4 can.");
-    assert_eq!(with_channels("Track".into(), 0), "Track");
+    let audio = |title: &str, lang: &str, codec: &str, channels: Option<i64>, default| track_label(1, 0, lang, title, codec, channels, default, false);
+    assert_eq!(audio("Stereo", "eng", "aac", Some(2), false), "Stereo · AAC", "an English file label already says stereo");
+    assert_eq!(audio("stereo", "eng", "aac", Some(2), false), "stereo · AAC", "whatever its case");
+    assert_eq!(audio("Stéréo", "fra", "aac", Some(2), false), "Stéréo · AAC");
+    assert_eq!(audio("Français", "fra", "aac", Some(2), false), "Français · Stéréo · AAC");
+    assert_eq!(audio("", "eng", "ac3", Some(1), false), "English · Mono · AC3");
+    assert_eq!(audio("", "eng", "eac3", Some(6), false), "English · 5.1 · EAC3");
+    assert_eq!(audio("", "eng", "ac3", Some(8), false), "English · 7.1 · AC3");
+    assert_eq!(audio("Commentary", "", "aac", Some(4), true), "Commentary · 4 can. · AAC · Par défaut");
+    assert_eq!(audio("Silent", "", "aac", Some(0), false), "Silent · AAC");
+    assert_eq!(audio("Bare", "", "", None, false), "Bare");
+    assert_eq!(track_label(2, 4, "eng", "", "subrip", None, true, false), "English");
+    assert_eq!(track_label(2, 4, "eng", "SDH", "subrip", None, true, true), "English · SDH · Forcé");
     install(LanguagePref::En);
+}
+
+/// Both native engines build every track label through the one shared rule, so neither can go back to its own wording.
+#[test]
+fn every_engine_builds_its_track_labels_through_the_shared_rule() {
+    let video = include_str!("video.rs");
+    assert!(video.contains("subs::track_label("), "video.rs must label tracks through the shared rule");
+    assert!(video.contains("i64::from(t.channels)"), "video.rs must pass the audio track's channel count");
+    assert!(!video.contains("contains(&ch)"), "video.rs must not compare the translated channel word itself");
+    let mac = include_str!("mac.rs");
+    assert!(mac.contains("crate::subs::track_label("), "mac.rs must label tracks through the shared rule");
+    assert!(mac.contains("demux-channel-count"), "mac.rs must pass the audio track's channel count");
+    assert!(!mac.contains("contains(&ch)"), "mac.rs must not compare the translated channel word itself");
 }
 
 #[test]

@@ -629,27 +629,31 @@ fn refused_with(said: &str) -> Option<u16> { said.split_once("HTTP error ")?.1.s
 /// As the other players put it: "5XX" is a busy provider, asked again.
 fn refusal(code: u16) -> String { if code >= 500 || jasktv_core::codes::taken(code) { format!("5XX: {code}") } else { format!("HTTP {code}") } }
 
-fn read_tracks(h: H) -> Vec<Track> {
-    let count = h.int("track-list/count").unwrap_or(0).clamp(0, 256);
+/// The properties a loaded file's tracks are read from: mpv's, or a fake list in a test.
+trait TrackProps {
+    fn prop_text(&self, name: &str) -> Option<String>;
+    fn prop_int(&self, name: &str) -> Option<i64>;
+}
+
+impl TrackProps for H {
+    fn prop_text(&self, name: &str) -> Option<String> { H::text(*self, name) }
+    fn prop_int(&self, name: &str) -> Option<i64> { H::int(*self, name) }
+}
+
+fn read_tracks(h: impl TrackProps) -> Vec<Track> {
+    let count = h.prop_int("track-list/count").unwrap_or(0).clamp(0, 256);
     let mut out = Vec::new();
     for i in 0..count {
-        let get = |k: &str| h.text(&format!("track-list/{i}/{k}")).unwrap_or_default();
+        let get = |k: &str| h.prop_text(&format!("track-list/{i}/{k}")).unwrap_or_default();
         let kind = match get("type").as_str() { "video" => 0, "audio" => 1, "sub" => 2, _ => continue };
         if kind == 0 { continue; }
-        let Some(index) = h.int(&format!("track-list/{i}/id")) else { continue };
+        let Some(index) = h.prop_int(&format!("track-list/{i}/id")) else { continue };
         let (lang, title, codec) = (get("lang"), get("title"), get("codec"));
         let forced = get("forced") == "yes";
         let english = crate::subs::language_name(&lang) == Some("English");
         let picture = matches!(codec.as_str(), "dvd_subtitle" | "hdmv_pgs_subtitle" | "dvb_subtitle" | "xsub");
-        let label = if kind == 2 { crate::subs::track_name(&lang, &title, forced) } else {
-            let mut label = if !title.is_empty() { title } else if !lang.is_empty() { crate::subs::language_name(&lang).map_or(lang.clone(), str::to_string) } else { crate::tf!("os.trackNumber", "index" => index) };
-            if let Some(ch) = h.int(&format!("track-list/{i}/demux-channel-count")) {
-                label = crate::subs::with_channels(label, ch);
-            }
-            if !codec.is_empty() { label = format!("{label} · {}", codec.to_uppercase()); }
-            if get("default") == "yes" { label.push_str(" · "); label.push_str(crate::t!("Default")); }
-            label
-        };
+        let channels = if kind == 1 { h.prop_int(&format!("track-list/{i}/demux-channel-count")) } else { None };
+        let label = crate::subs::track_label(kind, index as i32, &lang, &title, &codec, channels, get("default") == "yes", forced);
         out.push(Track { index: index as i32, kind, label, readable: true, picture, english, original: false, forced });
     }
     out
@@ -1158,6 +1162,40 @@ mod tests {
         let why = v.failed().unwrap();
         assert!(why.contains("5XX") && why.contains("460"), "as busy: {why}");
         assert!(!why.contains("127.0.0.1"), "without its address: {why}");
+    }
+
+    struct FakeProps(Vec<(&'static str, &'static str)>);
+    impl TrackProps for FakeProps {
+        fn prop_text(&self, name: &str) -> Option<String> {
+            self.0.iter().find(|entry| entry.0 == name).map(|entry| entry.1.to_string())
+        }
+        fn prop_int(&self, name: &str) -> Option<i64> {
+            self.0.iter().find(|entry| entry.0 == name)?.1.parse().ok()
+        }
+    }
+
+    // The real `read_tracks` path, under a French UI: a file's own "Stereo" is not doubled with the translated word.
+    #[test]
+    fn tracks_are_labelled_through_the_shared_rule_once() {
+        let _lock = crate::i18n::lock_locale();
+        let _rune = rune::labels::test_lock();
+        crate::i18n::install(crate::i18n::LanguagePref::Fr);
+        let props = FakeProps(vec![
+            ("track-list/count", "3"),
+            ("track-list/0/type", "audio"), ("track-list/0/id", "0"), ("track-list/0/lang", "fra"),
+            ("track-list/0/title", "Stereo"), ("track-list/0/codec", "aac"), ("track-list/0/demux-channel-count", "2"),
+            ("track-list/1/type", "audio"), ("track-list/1/id", "1"), ("track-list/1/lang", "fra"),
+            ("track-list/1/title", "Français"), ("track-list/1/codec", "aac"), ("track-list/1/demux-channel-count", "2"),
+            ("track-list/1/default", "yes"),
+            ("track-list/2/type", "sub"), ("track-list/2/id", "2"), ("track-list/2/lang", "eng"), ("track-list/2/codec", "subrip"),
+        ]);
+        let tracks = read_tracks(props);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].label, "Stereo · AAC", "a file's English stereo title isn't doubled in French");
+        assert_eq!(tracks[1].label, format!("Français · Stéréo · AAC · {}", crate::t!("Default")));
+        assert_eq!(crate::i18n::tag(), "fr", "the labels were built in the French UI");
+        assert_eq!(tracks[2].label, "English");
+        crate::i18n::install(crate::i18n::LanguagePref::En);
     }
 
     // `init` pins numeric formatting to C before any player thread exists; run in a child so its folder and log stay out of the tests.
