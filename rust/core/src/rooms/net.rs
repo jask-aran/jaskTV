@@ -520,7 +520,13 @@ struct Resume {
     device: String,
     /// True until the seat has said Hello, so a lost Hello can resume into the seat the host already let in.
     fresh: bool,
+    /// A pending Ack or a lost connection has a deadline. A connected guest keeps its credential.
+    active: bool,
     at: Instant,
+}
+
+impl Resume {
+    fn valid(&self) -> bool { self.active || self.at.elapsed() < RESUME_FOR }
 }
 
 struct HostState {
@@ -573,6 +579,18 @@ fn host_source(media: &Media) -> Result<super::share::Source, Fail> {
 }
 
 impl HostState {
+    fn tick(&mut self, now: i64) -> Vec<(To, Down)> {
+        let before = self.room.view().members;
+        let outs = self.room.tick(now);
+        let members = self.room.view().members;
+        for gone in before.iter().filter(|m| !m.host && !members.iter().any(|n| n.id == m.id)) {
+            self.share.left(&gone.id);
+            self.resumes.retain(|_, r| r.seat != gone.id);
+        }
+        self.resumes.retain(|_, r| r.valid());
+        outs
+    }
+
     /// The host's player report: a changed item or playback generation also ends sharing and every live pull, in
     /// the same locked operation as the room change, so no route can leave a ticket alive.
     fn host_plays(&mut self, media: Media, playing: bool, at: i64, now: i64) -> Vec<(To, Down)> {
@@ -1022,7 +1040,7 @@ impl Node {
         // A newer knock from the same seat supersedes its older requests and any old answer to them.
         h.pending.retain(|_, k| k.id != seat);
         h.admissions.retain(|_, a| a.id != seat);
-        h.resumes.retain(|_, r| r.at.elapsed() < RESUME_FOR);
+        h.resumes.retain(|_, r| r.valid());
         if h.pending.len() >= MOST_PENDING { return; }
         h.pending.insert(ask.clone(), Knock { ask, user, name, hello_id: hello.id, id: seat, device, secret: hello.secret, at: Instant::now() });
         self.bump_locked(&mut s);
@@ -1213,11 +1231,7 @@ impl Node {
                     let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
                     let Me::Host(h) = &mut s.me else { return; };
                     if h.ended { h.sweep = false; return; }
-                    let before: Vec<String> = h.room.view().members.iter().filter(|m| !m.host).map(|m| m.id.clone()).collect();
-                    let outs = h.room.tick(node.now());
-                    for gone in before.iter().filter(|id| !h.room.view().members.iter().any(|m| &m.id == *id && !m.host)) {
-                        h.share.left(gone);
-                    }
+                    let outs = h.tick(node.now());
                     let again = h.room.view().members.iter().any(|m| !m.here);
                     if !again { h.sweep = false; }
                     (outs, again)
@@ -1291,7 +1305,7 @@ impl Node {
         let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return Err(Fail::forbidden("Only the host answers a knock.")); };
         if h.ended { return Err(Fail::conflict("The room has ended.")); }
-        h.resumes.retain(|_, r| r.at.elapsed() < RESUME_FOR);
+        h.resumes.retain(|_, r| r.valid());
         if let Some((secret, adm)) = &plan.admission {
             h.admissions.retain(|_, a| a.at.elapsed() < KEEP_PENDING);
             if h.admissions.len() >= MOST_PENDING {
@@ -1933,14 +1947,14 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(WITHIN, conn.accept_bi()).await else { return; };
     let Ok(Ok(Some(bytes))) = tokio::time::timeout(WITHIN, read_frame(&mut recv, HELLO_MOST)).await else { return; };
     let Ok(auth) = serde_json::from_slice::<Auth>(&bytes) else { let _ = conn.close(1u8.into(), b"refused"); return; };
-    let accepted = {
+    let (accepted, expired) = {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return; };
         if h.ended { drop(s); let _ = conn.close(1u8.into(), b"ended"); return; }
+        let expired = h.tick(node.now());
         h.admissions.retain(|_, a| a.at.elapsed() < KEEP_PENDING);
-        h.resumes.retain(|_, r| r.at.elapsed() < RESUME_FOR);
         let fresh = h.admissions.get(&auth.reply).is_some_and(|a| same(&a.guest_secret, &auth.guest) && a.hello_id == auth.id);
-        if fresh {
+        let seat = if fresh {
             if let Some(a) = h.admissions.remove(&auth.reply) {
                 h.pending.remove(&a.ask);
                 let present = h.room.view().members.iter().any(|m| m.id == a.id && !m.host);
@@ -1949,7 +1963,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         } else if let Some(token) = auth.resume.as_deref().filter(|t| !t.is_empty()) {
             let old = h.resumes.get(token).cloned();
             match old {
-                Some(r) if r.at.elapsed() < RESUME_FOR && r.seat != h.host_id => {
+                Some(r) if r.seat != h.host_id => {
                     let member = h.room.view().members.into_iter().find(|m| m.id == r.seat && !m.host);
                     if let Some(m) = member {
                         h.resumes.remove(token);
@@ -1962,9 +1976,20 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
                 }
                 _ => None,
             }
-        } else { None }
+        } else { None };
+        // Issue the next credential under the same lock that consumed the last one.
+        let accepted = seat.map(|(id, name, device, resumed, fresh)| {
+            let token = jasktv_engine::random_hex(24);
+            h.resumes.insert(token.clone(), Resume { seat: id.clone(), name: name.clone(), device: device.clone(), fresh, active: false, at: Instant::now() });
+            if h.resumes.len() > MOST_PENDING {
+                if let Some(old) = h.resumes.iter().filter(|(_, r)| !r.active).min_by_key(|(_, r)| r.at).map(|(k, _)| k.clone()) { h.resumes.remove(&old); }
+            }
+            (id, name, device, resumed, token)
+        });
+        (accepted, expired)
     };
-    let Some((id, name, device, _was_resume, fresh)) = accepted else {
+    deliver_host(&node, expired);
+    let Some((id, name, device, _was_resume, resume_token)) = accepted else {
         let no = frame_bytes(&Ack { ok: false, seat: String::new(), resume: String::new() });
         let _ = write_last(&mut send, &no).await;
         let _ = conn.close(1u8.into(), b"refused");
@@ -1972,17 +1997,6 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
     };
     #[cfg(test)]
     if _was_resume { node.resumed.fetch_add(1, Ordering::SeqCst); }
-    let resume_token = {
-        let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let Me::Host(h) = &mut s.me else { return; };
-        if h.ended { drop(s); let _ = conn.close(1u8.into(), b"ended"); return; }
-        let token = jasktv_engine::random_hex(24);
-        h.resumes.insert(token.clone(), Resume { seat: id.clone(), name: name.clone(), device: device.clone(), fresh, at: Instant::now() });
-        if h.resumes.len() > MOST_PENDING {
-            if let Some(old) = h.resumes.iter().min_by_key(|(_, r)| r.at).map(|(k, _)| k.clone()) { h.resumes.remove(&old); }
-        }
-        token
-    };
     let yes = frame_bytes(&Ack { ok: true, seat: id.clone(), resume: resume_token.clone() });
     if !matches!(tokio::time::timeout(WITHIN, write_frame(&mut send, &yes)).await, Ok(Ok(()))) {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -2010,7 +2024,15 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Me::Host(h) = &mut s.me else { return; };
         if h.ended { drop(s); let _ = conn.close(1u8.into(), b"ended"); return; }
-        let outs = h.room.take(&id, Up::Hello { name: name.clone(), device: device.clone() }, node.now());
+        let now = node.now();
+        let mut outs = h.tick(now);
+        if !h.resumes.contains_key(&resume_token) {
+            drop(s);
+            deliver_host(&node, outs);
+            let _ = conn.close(1u8.into(), b"refused");
+            return;
+        }
+        outs.extend(h.room.take(&id, Up::Hello { name: name.clone(), device: device.clone() }, now));
         let refused = outs.iter().find_map(|(to, d)| match d {
             Down::No { why } if matches!(to, To::One(who) if who == &id) => Some(*why),
             _ => None,
@@ -2019,7 +2041,8 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
             h.resumes.remove(&resume_token);
             Err(why)
         } else {
-            if let Some(r) = h.resumes.get_mut(&resume_token) { r.fresh = false; }
+            h.resumes.retain(|k, r| r.seat != id || k == &resume_token);
+            if let Some(r) = h.resumes.get_mut(&resume_token) { r.fresh = false; r.active = true; }
             h.next_token = h.next_token.wrapping_add(1);
             let token = h.next_token;
             let old = h.conns.insert(id.clone(), Link { out: out.clone(), token, conn: conn.clone() });
@@ -2073,7 +2096,8 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         let outs = {
             let mut s = node.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Me::Host(h) = &mut s.me else { break; };
-            if h.ended { break; }
+            if h.ended || !h.conns.get(&id).is_some_and(|l| l.token == token) { break; }
+            if bye { h.resumes.retain(|_, r| r.seat != id); }
             h.room.take(&id, up, node.now())
         };
         let refused = hello && outs.iter().any(|(to, d)| matches!(d, Down::No { .. }) && matches!(to, To::One(who) if who == &id));
@@ -2088,6 +2112,7 @@ async fn host_conn(node: Arc<Node>, conn: Connection) {
         // An ended room drained the map and queued End itself under the lock, so this connection only waits for it.
         if current && !ended {
             h.conns.remove(&id);
+            if let Some(r) = h.resumes.get_mut(&resume_token) { r.active = false; r.at = Instant::now(); }
             h.share.left(&id);
             let outs = h.room.lost(&id, node.now());
             node.bump_locked(&mut s);
@@ -5204,5 +5229,61 @@ mod tests {
         assert!(GATE.play_checked(&login, key, host, 1, false).is_some());
         GATE.heard(&login, key, true);
         drop(first);
+    }
+
+    #[test]
+    fn a_long_watch_can_resume_but_a_guest_who_says_goodbye_cannot() {
+        let h = host();
+        let g = guest("g-long-watch", "Ada");
+        joined(&h, &g, "ask-long-watch", "Ada");
+        let id = g.snapshot()["you"].as_str().unwrap().to_string();
+        {
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &mut s.me else { panic!("expected host") };
+            let r = host.resumes.values_mut().find(|r| r.seat == id).unwrap();
+            r.at = Instant::now() - RESUME_FOR - Duration::from_secs(2);
+        }
+        // A different guest's knock also clears old credentials.
+        let other = guest("g-other-watch", "Bea");
+        knock(&h, &other, "ask-other-watch", "Bea");
+        g.disconnect();
+        wait_for(&h, "the old credential was accepted", |_| h.resumed.load(Ordering::SeqCst) == 1);
+        wait_for(&g, "direct rejoin", |s| s["state"] == "joined" && s["you"] == id);
+        g.set_join_hook(hook(|_, _| Err(Fail::not_found("The room has ended."))));
+        g.send_up(Up::Bye).unwrap();
+        wait_for(&h, "the host hears goodbye", |s| s["view"]["members"].as_array().unwrap().iter().any(|m| m["id"] == id && m["here"] == false));
+        {
+            let s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &s.me else { panic!("expected host") };
+            assert!(host.resumes.values().all(|r| r.seat != id));
+        }
+        other.shutdown_for_test();
+        g.shutdown_for_test();
+        h.shutdown_for_test();
+    }
+
+    #[test]
+    fn losing_a_seat_starts_the_resume_clock_and_expiring_it_revokes_the_credential() {
+        let h = host();
+        let g = guest("g-lost-seat", "Ada");
+        joined(&h, &g, "ask-lost-seat", "Ada");
+        g.set_join_hook(hook(|_, _| Err(Fail::not_found("The room has ended."))));
+        {
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &mut s.me else { panic!("expected host") };
+            host.resumes.values_mut().next().unwrap().at = Instant::now() - RESUME_FOR - Duration::from_secs(2);
+        }
+        g.disconnect();
+        wait_for(&h, "the seat is away", |s| s["view"]["members"][1]["here"] == false);
+        {
+            let mut s = h.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Me::Host(host) = &mut s.me else { panic!("expected host") };
+            let r = host.resumes.values().next().unwrap();
+            assert!(!r.active && r.valid());
+            host.tick(h.now().saturating_add(70_000));
+            assert!(host.resumes.is_empty());
+        }
+        g.shutdown_for_test();
+        h.shutdown_for_test();
     }
 }
