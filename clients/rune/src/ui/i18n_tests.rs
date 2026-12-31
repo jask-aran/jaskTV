@@ -84,7 +84,7 @@ fn a_phone_saved_mdblist_key_is_noted_in_the_chosen_language() {
     install(LanguagePref::Fr);
     let saved = crate::t!("MDBList key saved.");
     assert_ne!(saved, "MDBList key saved.", "the catalogue is French");
-    let rt = crate::ui::downloads::testkit::view(|s| {
+    let mut rt = crate::ui::downloads::testkit::view(|s| {
         s.dest = Dest::Settings;
         s.settings_page = Some(crate::ui::settings::Page::Sources);
         s.settings_form = Some("mdblist");

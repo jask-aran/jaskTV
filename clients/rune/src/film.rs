@@ -135,7 +135,8 @@ impl State {
     fn trim(&mut self) {
         while self.loose() > self.limit {
             let Some(worst) = self.blocks.keys().filter(|b| !self.pins.contains(b)).max_by_key(|b| self.far(**b)) else { break };
-            self.blocks.remove(worst);
+            let worst = *worst;
+            self.blocks.remove(&worst);
         }
     }
 
