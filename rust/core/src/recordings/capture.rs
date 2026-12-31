@@ -3199,7 +3199,7 @@ mod tests {
         }
         let shared = Shared::new(dir.join("film.mp4"));
         let make: Make = Box::new(|p: &Path| open_file(p));
-        let mut out = Out::new(&dir, "film", make, shared.clone());
+        let mut out = Out::new(&dir, "film", make, Box::new(|_: &Path| {}), shared.clone());
         assert!(out.open("mp4").is_ok());
         assert!(out.write_units(b"abc", 3, true).is_ok());
         assert!(out.rotate("mp4").is_ok());
@@ -3336,7 +3336,7 @@ mod tests {
         assert_eq!(end, End::Full);
         let shared = Shared::new(dir.join("x.mp4"));
         let make: Make = Box::new(probe_make(&data, &syncs, Some(io::ErrorKind::StorageFull)));
-        let mut out = Out::new(&dir, "x", make, shared);
+        let mut out = Out::new(&dir, "x", make, Box::new(|_: &Path| {}), shared);
         assert!(out.open("mp4").is_ok());
         assert!(matches!(out.rotate("mp4"), Err(WriteFail::Full)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3423,8 +3423,8 @@ mod tests {
             agent: ureq::AgentBuilder::new().build(),
             shared: shared.clone(),
             until: Box::new(|| false),
-            on: Box::new(|_| {}),
-            out: Out::new(&dir, "unused", make, shared.clone()),
+            on: Box::new(|_: &Path| {}),
+            out: Out::new(&dir, "unused", make, Box::new(|_: &Path| {}), shared.clone()),
             kind: Kind::Auto,
             pl: Playlist::default(),
             shown: None,
@@ -3465,8 +3465,8 @@ mod tests {
             agent: ureq::AgentBuilder::new().build(),
             shared: shared.clone(),
             until: Box::new(move || seen.load(Ordering::SeqCst)),
-            on: Box::new(|_| {}),
-            out: Out::new(&dir, "unused", make, shared.clone()),
+            on: Box::new(|_: &Path| {}),
+            out: Out::new(&dir, "unused", make, Box::new(|_: &Path| {}), shared.clone()),
             kind: Kind::Auto,
             pl: Playlist::default(),
             shown: None,

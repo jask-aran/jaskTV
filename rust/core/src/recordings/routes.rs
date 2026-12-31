@@ -282,9 +282,9 @@ struct ActiveEntry {
     name: String,
     #[serde(default)]
     started: i64,
-    /// Exact file names this capture created, proved by the recorder's own record.
+    /// Exact file names this capture created; absent in markers written by older builds.
     #[serde(default)]
-    files: Vec<String>,
+    files: Option<Vec<String>>,
 }
 
 static ROOTS_LOCK: Mutex<()> = Mutex::new(());
@@ -415,22 +415,27 @@ fn active_file(e: &ActiveEntry) -> Option<PathBuf> {
             best = Some((modified, path));
         }
     };
-    if !e.files.is_empty() {
-        for file in &e.files {
-            if let Some(path) = safe_path(root, file).filter(|p| p.is_file()) {
-                consider(path);
+    match &e.files {
+        Some(files) => {
+            for file in files {
+                if let Some(path) = safe_path(root, file).filter(|p| p.is_file()) {
+                    consider(path);
+                }
             }
         }
-    } else if let Ok(dir) = std::fs::read_dir(root) {
-        // Records written before exact file names were kept can still be served, but never repaired or adopted.
-        for ent in dir.flatten() {
-            let path = ent.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if name.starts_with(&e.name) {
-                consider(path);
+        None => {
+            // Markers written before exact file names were kept can still be served, but never repaired or adopted.
+            if let Ok(dir) = std::fs::read_dir(root) {
+                for ent in dir.flatten() {
+                    let path = ent.path();
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                    if name.starts_with(&e.name) {
+                        consider(path);
+                    }
+                }
             }
         }
-    };
+    }
     drop(consider);
     best.map(|(_, p)| p)
 }
@@ -1159,7 +1164,7 @@ pub(crate) fn serve_media(core: &Core, request: tiny_http::Request, path: &PathB
     if let Some(job) = growing_job(core, path) {
         serve_growing(request, path, &job, &active_path(core));
     } else {
-        crate::library::serve(request, path);
+        serve_closed(request, path);
     }
 }
 
@@ -1182,11 +1187,14 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     };
     let folder = folder_of(core);
     let me = me_of(core);
-    let finish_paths = |f: &Finished| -> Result<(Vec<PathBuf>, Finished), (u16, Value)> {
-        let mut paths = Vec::new();
-        for p in &f.parts {
+    let mut deleted = 0u32;
+    let done = if let Some(mut f) = finished_of(v) {
+        let mut remove = Vec::new();
+        let mut keep = Vec::new();
+        for p in f.parts.drain(..) {
             if !p.device.is_empty() && p.device != me {
-                return Err((501, json!({ "error": "removing a recording on another device isn't available here" })));
+                keep.push(p);
+                continue;
             }
             if p.file.is_empty() {
                 continue;
@@ -1196,35 +1204,44 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
             } else {
                 match root_folder(core, &p.root) {
                     Some(r) => r,
-                    None => return Err((409, json!({ "error": "couldn't confirm where the recording is" }))),
+                    None => return (409, json!({ "error": "couldn't confirm where the recording is" })),
                 }
             };
             let Some(path) = safe_path(&root, &p.file) else {
-                return Err((409, json!({ "error": "couldn't confirm the recording file" })));
+                return (409, json!({ "error": "couldn't confirm the recording file" }));
             };
-            if path.exists() && being_played(&path) {
-                return Err((409, json!({ "error": "the recording is being played; stop playback and try again" })));
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => return (409, json!({ "error": "couldn't confirm the recording file" })),
+                Err(_) => return (409, json!({ "error": "the recording file cannot be found; keeping its record" })),
+            };
+            if p.bytes > 0 && meta.len() != p.bytes {
+                return (409, json!({ "error": "that file does not match the recording; keeping its record" }));
             }
-            paths.push(path);
+            if being_played(&path) {
+                return (409, json!({ "error": "the recording is being played; stop playback and try again" }));
+            }
+            remove.push(path);
         }
-        Ok((paths, f.clone()))
-    };
-    let mut deleted = 0u32;
-    let done = if let Some(f) = finished_of(v) {
-        let (paths, f) = match finish_paths(&f) {
-            Ok(x) => x,
-            Err(reply) => return reply,
-        };
-        for path in paths {
+        for path in remove {
             match std::fs::remove_file(&path) {
                 Ok(()) => deleted += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return (409, json!({ "error": "the recording file cannot be found; keeping its record" }));
+                }
                 Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
             }
         }
-        f.parts.clear();
-        core.link.keep("rec", &format!("done|{}", id), None);
-        Value::Null
+        if keep.is_empty() {
+            core.link.keep("rec", &format!("done|{}", id), None);
+            Value::Null
+        } else {
+            f.parts = keep;
+            f.bytes = f.parts.iter().map(|p| p.bytes).sum();
+            let value = serde_json::to_value(&f).unwrap_or(Value::Null);
+            core.link.keep("rec", &format!("done|{}", id), Some(value.clone()));
+            done_row(&value)
+        }
     } else if let Some(d) = old_done_of(v) {
         if !d.device.is_empty() && d.device != me {
             return (501, json!({ "error": "removing a recording on another device isn't available here" }));
@@ -1232,12 +1249,22 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
         let Some(path) = safe_path(&folder, &d.file) else {
             return (409, json!({ "error": "couldn't confirm the recording file" }));
         };
-        if path.exists() && being_played(&path) {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return (409, json!({ "error": "couldn't confirm the recording file" })),
+            Err(_) => return (409, json!({ "error": "the recording file cannot be found; keeping its record" })),
+        };
+        if d.bytes > 0 && meta.len() != d.bytes {
+            return (409, json!({ "error": "that file does not match the recording; keeping its record" }));
+        }
+        if being_played(&path) {
             return (409, json!({ "error": "the recording is being played; stop playback and try again" }));
         }
         match std::fs::remove_file(&path) {
             Ok(()) => deleted += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (409, json!({ "error": "the recording file cannot be found; keeping its record" }));
+            }
             Err(_) => return (500, json!({ "error": "couldn't delete the recording file" })),
         }
         core.link.keep("rec", &format!("done|{}", id), None);
@@ -1245,7 +1272,9 @@ fn remove_action(core: &Core, id: &str, job: Option<&Job>, rec: &BTreeMap<String
     } else {
         return (404, json!({ "error": "nothing recorded for that job" }));
     };
-    core.link.keep("rec", &format!("lease|{}", id), None);
+    if done.is_null() {
+        core.link.keep("rec", &format!("lease|{}", id), None);
+    }
     core.keep_downloads();
     (200, json!({
         "job": id,
@@ -1361,32 +1390,6 @@ fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query,
         (["lease"], Some(b)) if post => lease_post(core, b, now),
         (["rule"], Some(_)) | (["lease"], Some(_)) => (405, json!({ "error": "POST is needed" })),
         ([id, action], action_body) if !id.is_empty() && !action.is_empty() => action_post(core, owned, id, action, action_body, post, now),
-        _ => (404, json!({ "error": "not found" })),
-    }
-}
-
-// ---- routes --------------------------------------------------------------------------------------------------------
-
-pub(crate) fn answer(core: &Arc<Core>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
-    routes(core.as_ref(), Some(core), parts, query, body)
-}
-
-/// The same routes for callers that hold only `&Core`: reads need no `Arc`, and an action can still find the core
-/// through the API when it was recorded at start.
-pub(crate) fn answer_core(core: &Core, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
-    let owned = core.api.core();
-    routes(core, owned.as_ref(), parts, query, body)
-}
-
-fn routes(core: &Core, owned: Option<&Arc<Core>>, parts: &[&str], query: &Query, body: Option<&[u8]>) -> Reply {
-    let now = crate::link::now_ms();
-    match (parts, body) {
-        ([], None) => (200, snapshot(core, now)),
-        (["logins"], None) => (200, logins_view(core, now)),
-        (["plan"], None) => (200, plan_view(core, query, now)),
-        (["rule"], Some(b)) => rule_post(core, b, now),
-        (["lease"], Some(b)) => lease_post(core, b, now),
-        ([id, action], action_body) if !id.is_empty() && !action.is_empty() => action_post(core, owned, id, action, action_body, now),
         _ => (404, json!({ "error": "not found" })),
     }
 }
@@ -2605,6 +2608,119 @@ mod tests {
         let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
         assert_eq!(code, 200, "{v}");
         assert!(!file.exists() && core.link.shared("rec", "done|d1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mixed_device_recording_removes_local_parts_and_keeps_the_remote_ones() {
+        let dir = temp("mixed-devices");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let local = folder.join("here.ts");
+        std::fs::write(&local, vec![0x47u8; 188]).unwrap();
+        let parts = vec![
+            Part { job: "d1".into(), index: 1, device: "device-1".into(), epoch: 1, root: String::new(), file: "here.ts".into(), bytes: 188, started: now - 7_200_000, ended: now - 3_600_000, state: crate::recordings::run::PartState::Whole, why: None },
+            Part { job: "d1".into(), index: 2, device: "phone".into(), epoch: 2, root: String::new(), file: "there.ts".into(), bytes: 376, started: now - 3_600_000, ended: now - 1_800_000, state: crate::recordings::run::PartState::Whole, why: None },
+        ];
+        let done = serde_json::to_value(Finished { job: "d1".into(), title: "Show".into(), at: now - 7_200_000, end: now - 1_800_000, device: "device-1".into(), state: crate::recordings::State::Whole, parts, bytes: 564, ..Default::default() }).unwrap();
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["removed"].as_u64(), Some(1));
+        assert!(!local.exists(), "the local part stayed");
+        let row = v["done"].clone();
+        assert_eq!(row["parts"].as_array().map(Vec::len), Some(1), "{row}");
+        assert_eq!(row["parts"][0]["device"].as_str(), Some("phone"));
+        assert_eq!(row["bytes"].as_u64(), Some(376));
+        assert!(core.link.shared("rec", "done|d1").is_some(), "the remote part was dropped from the record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_record_whose_file_is_missing_or_differs_keeps_its_record_and_other_file() {
+        let dir = temp("old-identity");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let same_name = folder.join("Show.ts");
+        std::fs::write(&same_name, vec![0x47u8; 188]).unwrap();
+        let old = serde_json::to_value(Done {
+            job: "d1".into(), title: "Show".into(), episode: None, at: now - 7_200_000, end: now - 3_600_000,
+            device: "device-1".into(), file: "Show.ts".into(), bytes: 376, state: crate::recordings::State::Whole,
+            why: None, by: who("Sam"),
+        }).unwrap();
+        let shared = vec![json!(["rec", "done|d1", old])];
+        let core = core_at(&dir, true, shared, None);
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "a same-named file of another size was treated as the recording");
+        assert!(same_name.exists() && core.link.shared("rec", "done|d1").is_some());
+        std::fs::remove_file(&same_name).unwrap();
+        let (code, _) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "a missing file discarded the record");
+        assert!(core.link.shared("rec", "done|d1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_active_marker_with_an_empty_file_list_serves_no_unrelated_prefix_file() {
+        let dir = temp("empty-files");
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let unrelated = folder.join("Show.ts");
+        std::fs::write(&unrelated, vec![0x47u8; 188]).unwrap();
+        let job_id = format!("empty-files-{}", std::process::id());
+        let entry = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "Show", "started": crate::link::now_ms(), "files": [] });
+        let core = core_at(&dir, false, vec![], None);
+        let ap = active_path(&core);
+        let _ = std::fs::create_dir_all(ap.parent().unwrap());
+        let _ = crate::link::write_kept(&ap, &serde_json::to_string(&vec![entry]).unwrap());
+        let (head, _) = ask_file(&core, &job_id, None);
+        assert!(head.starts_with("HTTP/1.1 404"), "an unrelated prefix file was served for a new capture: {head}");
+        let legacy = json!({ "job": job_id, "folder": folder.to_string_lossy(), "name": "Show", "started": crate::link::now_ms() });
+        let _ = crate::link::write_kept(&ap, &serde_json::to_string(&vec![legacy]).unwrap());
+        let (head, _) = ask_file(&core, &job_id, None);
+        assert!(head.starts_with("HTTP/1.1 200"), "a legacy marker no longer serves its prefix file: {head}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_recording_while_the_library_serves_it_keeps_it_for_the_player() {
+        use std::net::TcpStream;
+        let dir = temp("media-played");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 8 << 20]).unwrap();
+        let shared = vec![json!(["rec", "done|d1", done_record("d1", "Show.ts", 8 << 20, now - 7_200_000)])];
+        let core = core_at(&dir, true, shared, None);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let request = format!("GET /api/media/d1/Show.ts HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = go_rx.recv();
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink);
+        });
+        let request = server.recv().unwrap();
+        serve_media(&core, request, &file);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "a library playback did not stop removal: {v}");
+        assert!(file.exists() && core.link.shared("rec", "done|d1").is_some());
+        let _ = go_tx.send(());
+        let _ = client.join();
+        let until = Instant::now() + Duration::from_secs(5);
+        while being_played(&file) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

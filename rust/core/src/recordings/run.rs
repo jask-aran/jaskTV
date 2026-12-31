@@ -1116,7 +1116,9 @@ impl Coordinator {
         if self.ignore_done.contains(&done.job) && matches!(done.state, JobState::Missed | JobState::Part) {
             return;
         }
-        if self.runs.get(&done.job).is_some_and(|r| r.status == Status::Replay && r.replay && done.state != JobState::Replay) {
+        if self.runs.get(&done.job).is_some_and(|r| r.status == Status::Replay && r.replay)
+            && done.state == JobState::Missed && done.parts.is_empty()
+        {
             return;
         }
         self.merge_finished(done);
@@ -1287,7 +1289,7 @@ impl Coordinator {
         }
         run.parts.retain(|p| p.state != PartState::Going || !p.file.is_empty());
         tidy_parts(&mut run.parts);
-        let complete = coverage_complete(&job, &run.parts);
+        let complete = coverage_complete(&job, &run.parts, run.replay);
         let state = if run.parts.is_empty() {
             JobState::Missed
         } else if ending == Ending::Done && complete {
@@ -1678,8 +1680,9 @@ fn natural_ending(end: capture::End) -> (Ending, Option<String>) {
     }
 }
 
-/// Whether the recorded parts cover the whole programme window, allowing a small edge and splice grace.
-fn coverage_complete(job: &Job, parts: &[Part]) -> bool {
+/// Whether the recorded parts cover the whole programme: wall-clock for a live capture, and for a replay how much
+/// of the archived programme was fetched, since a replay starts after the programme has aired.
+fn coverage_complete(job: &Job, parts: &[Part], replay: bool) -> bool {
     const GRACE: i64 = 30_000;
     let mut spans: Vec<(i64, i64)> = parts
         .iter()
@@ -1688,6 +1691,10 @@ fn coverage_complete(job: &Job, parts: &[Part]) -> bool {
         .collect();
     if spans.is_empty() {
         return false;
+    }
+    if replay {
+        let have: i64 = spans.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        return have >= job.end.saturating_sub(job.at).max(0).saturating_sub(GRACE);
     }
     spans.sort();
     let mut reach = spans[0].1;
@@ -2229,7 +2236,7 @@ struct ActiveEntry {
     name: String,
     started: i64,
     #[serde(default)]
-    files: Vec<String>,
+    files: Option<Vec<String>>,
 }
 
 static ACTIVE_LOCK: Mutex<()> = Mutex::new(());
@@ -2250,10 +2257,11 @@ fn record_active_file(path: &Path, job: &str, epoch: u64, file: &str) {
     let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = crate::link::read_kept::<Vec<ActiveEntry>>(path).unwrap_or_default();
     let Some(entry) = all.iter_mut().find(|e| e.job == job && e.lease.epoch == epoch) else { return };
-    if entry.files.iter().any(|f| f == file) {
+    let files = entry.files.get_or_insert_with(Vec::new);
+    if files.iter().any(|f| f == file) {
         return;
     }
-    entry.files.push(file.to_string());
+    files.push(file.to_string());
     write_active_entries(path, &all);
 }
 
@@ -2262,7 +2270,8 @@ fn recover_files(core: &crate::Core, me: &str, e: &ActiveEntry, now: i64) -> Vec
     let folder = PathBuf::from(&e.folder);
     let root = crate::recordings_routes::remember_root(core, &folder);
     let mut parts = Vec::new();
-    for file in &e.files {
+    let Some(files) = e.files.as_deref() else { return parts };
+    for file in files {
         let Some(path) = crate::recordings_routes::safe_path(&folder, file).filter(|p| p.is_file()) else { continue };
         let ended = std::fs::metadata(&path)
             .and_then(|m| m.modified())
@@ -2458,6 +2467,12 @@ impl Machine {
         let folder = folder_of(&self.core);
         let _ = std::fs::create_dir_all(&folder);
         let root = crate::recordings_routes::remember_root(&self.core, &folder);
+        self.begin_capture(job, epoch, url, headers, folder, root);
+    }
+
+    /// Starts one capture on this machine, records its exact files, and watches it to deliver its terminal result.
+    fn begin_capture(&mut self, job: Job, epoch: u64, url: String, headers: Vec<(String, String)>, folder: PathBuf, root: String) {
+        let _ = std::fs::create_dir_all(&folder);
         let at_local = job_time(job.at);
         let name = capture::name(&job.title, job.episode.as_deref(), &job.channel, &at_local);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2468,7 +2483,7 @@ impl Machine {
         let (job_id, epoch_no) = (job.id.clone(), epoch);
         let lease = Lease { job: job.id.clone(), holder: self.me.clone(), epoch, until: Some(job.until) };
         // The exact file list is persisted before the worker may create its first file, and extended by its callback.
-        self.write_active(Some(ActiveEntry { job: job_id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms(), files: Vec::new() }));
+        self.write_active(Some(ActiveEntry { job: job_id.clone(), lease, folder: folder.to_string_lossy().to_string(), name: name.clone(), started: crate::link::now_ms(), files: Some(Vec::new()) }));
         let active_path = self.active_path.clone();
         let cb_folder = folder.clone();
         let cb_job = job_id.clone();
@@ -2523,7 +2538,17 @@ impl Machine {
         self.followers.insert(job.to_string(), going);
         std::thread::spawn(move || {
             let folder = PathBuf::from(&entry.folder);
-            let Some(path) = newest_recorded(&folder, &entry.files) else { return };
+            let path = match &entry.files {
+                Some(files) => newest_recorded(&folder, files),
+                None => std::fs::read_dir(&folder).ok().and_then(|dir| {
+                    dir.flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(&entry.name))
+                        .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m.modified().ok())))
+                        .max_by_key(|(_, t)| *t)
+                        .map(|(p, _)| p)
+                }),
+            };
+            let Some(path) = path else { return };
             if let Ok(mut f) = capture::follow(&path, None, flag.clone()) {
                 let mut buf = [0u8; 64 * 1024];
                 loop {
@@ -3473,7 +3498,7 @@ mod tests {
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         let entry = ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me_of(&core), epoch: 1, until: None },
-            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: crate::link::now_ms(), files: Vec::new(),
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: crate::link::now_ms(), files: None,
         };
         crate::link::write_kept(&old, &serde_json::to_string(&vec![entry]).unwrap()).unwrap();
         let entries: Vec<ActiveEntry> = crate::recordings_routes::read_active(&core).expect("the old marker is read once");
@@ -3507,7 +3532,7 @@ mod tests {
         std::fs::write(folder.join("Show.ts"), vec![0x47u8; 188]).unwrap();
         machine.write_active(Some(ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: Some(T0 + HOUR) },
-            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: now, files: vec!["Show.ts".into()],
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: now, files: Some(vec!["Show.ts".into()]),
         }));
         let started = in_list("Show.ts");
         let second = folder.join("Show.2.ts");
@@ -3636,6 +3661,60 @@ mod tests {
         assert!(refresh.iter().all(|a| !matches!(a, Act::Done(f) if f.state == JobState::Missed)));
         let start = c.step(job.end + 1000, &[used("src", 1, vec![])]);
         assert!(start.iter().any(|a| matches!(a, Act::Start { job, replay: true, .. } if job.id == jid)));
+    }
+
+    #[test]
+    fn a_replay_started_after_the_programme_airs_is_replay_and_not_partial() {
+        let r = rule("s1", super::super::Kind::Series, "Show", T0);
+        let mut a = airing("Show", Some("E1"), T0);
+        a.archive = true;
+        a.new = Some(true);
+        let mut c = Coordinator::new("main");
+        c.step(T0 - HOUR, &[
+            Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
+            Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
+            Input::Rules { rules: vec![r], airings: vec![a], done: vec![] },
+        ]);
+        let jid = c.jobs.keys().next().cloned().expect("planned episode");
+        let job = c.jobs.get(&jid).unwrap().clone();
+        let now_at = job.from - NOW;
+        c.step(now_at, &[used("src", 1, vec![watcher("tv", "src", "other")])]);
+        c.step(now_at + 1000, &[Input::Answer { job: jid.clone(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+        let start_at = job.end + 1000;
+        let start = c.step(start_at, &[used("src", 1, vec![])]);
+        let epoch = has_start(&start, &jid).expect("replay starts after the programme ends");
+        let end_at = start_at + (job.end - job.at);
+        let ended = c.step(end_at, &[Input::Ended { job: jid.clone(), device: "main".into(), epoch, root: String::new(), ending: Ending::Done, files: vec![("replay.ts".into(), 188)], bytes: 188, why: None }]);
+        let f = c.finished().get(&jid).expect("finished replay");
+        assert_eq!(f.state, JobState::Replay, "a full replay fetched after airing was labelled {:?}", f.state);
+        assert!(ended.iter().any(|a| matches!(a, Act::Done(d) if d.state == JobState::Replay)));
+        assert!(f.why.is_none());
+    }
+
+    #[test]
+    fn a_replay_result_from_another_device_ends_the_wait_without_a_second_stream() {
+        let r = rule("s1", super::super::Kind::Series, "Show", T0);
+        let mut a = airing("Show", Some("E1"), T0);
+        a.archive = true;
+        a.new = Some(true);
+        let mut c = Coordinator::new("main");
+        c.step(T0 - HOUR, &[
+            Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
+            Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
+            Input::Rules { rules: vec![r], airings: vec![a], done: vec![] },
+        ]);
+        let jid = c.jobs.keys().next().cloned().expect("planned episode");
+        let job = c.jobs.get(&jid).unwrap().clone();
+        let now_at = job.from - NOW;
+        c.step(now_at, &[used("src", 1, vec![watcher("tv", "src", "other")])]);
+        c.step(now_at + 1000, &[Input::Answer { job: jid.clone(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+        let part = Part { job: jid.clone(), index: 1, device: "phone".into(), epoch: 1, root: String::new(), file: "p.ts".into(), bytes: 500, started: job.end + 1000, ended: job.end + 1000 + HOUR, state: PartState::Whole, why: None };
+        let done = Finished { job: jid.clone(), title: job.title.clone(), episode: job.episode.clone(), at: job.at, end: job.end, device: "phone".into(), state: JobState::Whole, why: None, by: who("phone", "Ann"), parts: vec![part], bytes: 500 };
+        c.step(job.end + 2000, &[Input::Done(done)]);
+        let run = c.runs().get(&jid).unwrap();
+        assert_eq!(run.status, Status::Done, "a replay from another device left the job waiting");
+        let later = c.step(job.end + 3000, &[used("src", 1, vec![])]);
+        assert!(later.iter().all(|a| !matches!(a, Act::Start { job, .. } if job.id == jid)), "another replay stream was opened");
     }
 
     #[test]
@@ -3775,13 +3854,13 @@ mod tests {
         let me = me_of(&core);
         let e = ActiveEntry {
             job: "j1".into(), lease: Lease { job: "j1".into(), holder: me.clone(), epoch: 1, until: None },
-            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: vec!["Show.ts".into()],
+            folder: folder.to_string_lossy().to_string(), name: "Show".into(), started: T0, files: Some(vec!["Show.ts".into()]),
         };
         let parts = recover_files(&core, &me, &e, T0 + 1000);
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].file, "Show.ts");
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 5, "an unrelated file sharing the name prefix was repaired");
-        let legacy = ActiveEntry { files: Vec::new(), ..e };
+        let legacy = ActiveEntry { files: None, ..e };
         assert!(recover_files(&core, &me, &legacy, T0 + 1000).is_empty(), "a marker without an exact file list adopted a file");
         assert_eq!(std::fs::metadata(&other).unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3820,7 +3899,18 @@ mod tests {
         let _ = drain_events();
         let dir = std::env::temp_dir().join(format!("jasktv-run-early-{}-{}", std::process::id(), crate::link::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rule { id: "r1".into(), kind: super::super::Kind::Series, key: "Show".into(), title: "Show".into(),
+            source: "p1".into(), stream: "s1".into(), channel: "Ch".into(), at: T0, end: T0 + HOUR,
+            by: who("device-1", "Sam"), ..Default::default() };
+        let core = recording_core(&dir, &r);
+        let folder = folder_of(&core);
+        let me = me_of(&core);
+        let active_path = crate::recordings_routes::active_path(&core);
+        let _ = std::fs::create_dir_all(active_path.parent().unwrap());
+        let mut machine = Machine {
+            core: core.clone(), me: me.clone(), coord: Coordinator::new(&me), captures: HashMap::new(),
+            active_path, seen_acts: Default::default(), seen_done: BTreeMap::new(), followers: HashMap::new(),
+        };
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let serving = std::thread::spawn(move || {
@@ -3828,9 +3918,9 @@ mod tests {
                 let _ = req.respond(tiny_http::Response::empty(403));
             }
         });
-        let cap = capture::start(&format!("http://127.0.0.1:{port}/live.ts"), &[], &dir, "show", || false, |_| {});
-        let finished = Arc::new(AtomicBool::new(false));
-        watch_capture(cap, Arc::new(Mutex::new(None)), finished.clone(), "j1".into(), "main".into(), 1, String::new(), dir.clone());
+        let j = job("j1", T0, "src", "one");
+        let root = crate::recordings_routes::remember_root(&core, &folder);
+        machine.begin_capture(j, 1, format!("http://127.0.0.1:{port}/live.ts"), Vec::new(), folder, root);
         let until = Instant::now() + Duration::from_secs(5);
         let mut got = None;
         while Instant::now() < until {
@@ -3842,8 +3932,8 @@ mod tests {
             if got.is_some() { break; }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(finished.load(Ordering::Acquire));
         assert_eq!(got, Some(("j1".into(), Ending::Refused)), "an early worker exit did not reach the coordinator without stop");
+        assert!(machine.captures.get(&("j1".into(), 1)).is_none_or(|r| r.finished.load(Ordering::Acquire)));
         let _ = serving.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
