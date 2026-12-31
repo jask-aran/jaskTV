@@ -1104,6 +1104,7 @@ mod tests {
         snap.done = (0..70).map(|i| DoneRow { id: format!("d{i:02}"), job: format!("d{i:02}"), title: format!("Show {i}"), at: i * 1000, ..Default::default() }).collect();
         snap.done[69].at = 10_000_000;
         snap.done[68].at = 9_000_000;
+        snap.done[0].at = 8_000_000;
         clear_done_sorts();
         rec.came(snap, 1.0);
         assert!(done_sorts() > 0, "sorting the snapshot's done rows is the work");

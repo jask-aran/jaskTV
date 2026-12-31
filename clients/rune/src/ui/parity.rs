@@ -1304,6 +1304,7 @@ fn a_computer_hears_its_glance() {
     let shared = serde_json::json!({ "shared": true });
     s.pc = Some(shared.clone());
     s.library = Some(Library::default());
+    s.rec.made_up = true;
     (s.dest, s.settings_page, s.account_at, s.asked.at) = (Dest::Settings, Some(settings::Page::About), 1e9, 1e9);
     let mut rt = app.with_state(s).headless_runtime(size, rune::Env::new(true, 1.0));
     for _ in 0..3 { rt.frame(FRAME as _); }

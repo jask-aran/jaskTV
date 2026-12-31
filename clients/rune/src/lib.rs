@@ -8577,21 +8577,24 @@ fn timed_out(why: &str) -> bool { why.contains(TIMEOUT_ERROR) || why.contains("t
 const NEVER_PLAYED: &str = "it never began";
 const STOPPED_COMING: &str = "it stopped coming";
 
-/// A failure reason as people read it: our own markers are translated, engine text stays as it came without its
-/// language-free Android prefixes.
-fn why_words(why: &str) -> String {
-    let why = plain_why(why);
-    match why.as_str() {
+/// A failure reason kept in a player's error: our own words are translated, but Android's language-free prefixes
+/// stay so `last_words` can still tell why it failed. `why_words` removes them where people read it.
+fn kept_why(why: &str) -> String {
+    match why {
         BROADCAST_ENDED => crate::t!("The live broadcast ended.").to_owned(),
         NEVER_PLAYED => crate::t!("it never began").to_owned(),
         STOPPED_COMING => crate::t!("it stopped coming").to_owned(),
-        _ => why,
+        _ => why.to_owned(),
     }
 }
 
+/// A failure reason as people read it: our own markers are translated, engine text stays as it came without its
+/// language-free Android prefixes.
+fn why_words(why: &str) -> String { kept_why(&plain_why(why)) }
+
 /// The player's "couldn't play this" line with its reason in the active language.
 #[cfg(any(engine, test))]
-fn cannot_play(why: &str) -> String { crate::tf!("app.couldntPlay", "why" => why_words(why)) }
+fn cannot_play(why: &str) -> String { crate::tf!("app.couldntPlay", "why" => kept_why(why)) }
 
 /// Sends a playback fault to core's shared fault list in fixed English, so every device reads one wording.
 #[cfg(engine)]

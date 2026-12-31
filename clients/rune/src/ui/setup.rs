@@ -779,6 +779,7 @@ mod tests {
             s.setup = Some(Step::Server(ServerKind::Emby));
             s.server_kind = ServerKind::Emby;
         });
+        rt.update(|s, tx| { let now = tx.clock(); s.follow_phone_form(now, tx); });
         let first = crate::net::take_test_phone_posts().remove(0).1;
         let page = serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null });
         rt.update(|s, tx| { let _ = first(s, Ok(page.clone()), tx); });
@@ -813,6 +814,7 @@ mod tests {
             s.setup = Some(Step::Server(ServerKind::Jellyfin));
             s.server_kind = ServerKind::Jellyfin;
         });
+        rt.update(|s, tx| { let now = tx.clock(); s.follow_phone_form(now, tx); });
         let first = crate::net::take_test_phone_posts().remove(0).1;
         let page = serde_json::json!({ "open": true, "qr": vec!["10".repeat(17); 33], "added": null });
         assert!(rt.update_if(|s, tx| first(s, Ok(page.clone()), tx)), "the first reply fills the page");

@@ -2856,13 +2856,13 @@ fn bars(s: &State, w: f32, root: El) -> El {
         let bottom = if s.search_open {
             let placeholder = search_words();
             let field = text_input(&s.query, TextStyle::new(15.0, 400.0))
-                .key("search").label(placeholder).placeholder(placeholder, c(0xB0B0B0))
+                .key("search").single_line().label(placeholder).placeholder(placeholder, c(0xB0B0B0))
                 .color(Color::WHITE).grow(1.0).shrink().on_edit(|s: &mut State| &mut s.query)
                 .on_focus_change(|s: &mut State, on, _| { s.search_focus = on; s.sync_desktop_header(); });
             // The search pill replaces the bottom tab bar while searching, so it takes the
             // same single persistent live blur and 16.7pt phone recipe as the tabs; the
             // search/close circles are live glass too.
-            let pill = glass_live(row().h(56.0).radius(28.0).px(16.0).gap(9.0).items_center(), 36.0, 0.42)
+            let pill = glass_live(row().role("textbox").h(56.0).radius(28.0).px(16.0).gap(9.0).items_center(), 36.0, 0.42)
                 .child(icon(&icons::SEARCH, 21.0).color(Color::WHITE)).child(field);
             row().w_full().gap(10.0).items_center().child(pill.grow(1.0).shrink()).child(close_circle)
         } else {
@@ -3051,6 +3051,7 @@ fn search_field(s: &State, wide: f32) -> El {
     let placeholder = if wide < 260.0 { crate::t!("Search") } else { search_words() };
     let field = text_input(&s.query, TextStyle::new(14.0, 400.0))
         .key("search")
+        .single_line()
         .label(placeholder)
         .placeholder(placeholder, c(0xA8A8A8))
         .color(c(0xF5F5F5))
@@ -3062,6 +3063,7 @@ fn search_field(s: &State, wide: f32) -> El {
         .on_any_press(|s: &mut State, button, p, _: &mut Tx| if button == rune::PointerButton::Primary && p.x >= 0.0 && p.y >= 0.0 && p.x <= p.w && p.y <= p.h { s.begin_search(); })
         .on_focus_change(|s: &mut State, on, _: &mut Tx| { s.search_focus = on; s.sync_desktop_header(); });
     let r = row()
+        .role("textbox")
         .w_full()
         .h(SEARCH_H)
         .radius(21.0)
@@ -12197,9 +12199,9 @@ fn text_field(edit: &rune::TextEdit, key: &'static str, hint: &str, pick: fn(&mu
                 .truncate().grow(1.0).shrink())
             .child(icon(&icons::PENCIL, 14.5).color(white(0.55)));
     }
-    row().grow(1.0).shrink().min_w(0.0).h(44.0).radius(12.0).px(14.0).items_center()
+    row().role("textbox").grow(1.0).shrink().min_w(0.0).h(44.0).radius(12.0).px(14.0).items_center()
         .fill(white(0.06)).border(1.0, white(0.12)).cursor(Cursor::Text)
-        .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).label(hint)
+        .child(text_input(edit, TextStyle::new(14.0, 400.0)).key(key).single_line().label(hint)
             .placeholder(hint, c(0x8A8A8A)).color(white(1.0)).grow(1.0).shrink().min_w(0.0).on_edit(pick))
 }
 

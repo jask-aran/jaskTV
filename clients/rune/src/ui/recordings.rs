@@ -173,7 +173,7 @@ fn row_actions(s: &State, job: &str, kind: Tab, device: &str, title: &str, done:
         let (j, t, ep) = (job.to_string(), done.map(|d| d.title.clone()).unwrap_or_else(|| title.to_string()), done.and_then(|d| d.episode.clone()));
         acts = acts.child(main_button("rec-play", "Play", move |s, _| s.play_recording(&j, &t, ep.as_deref())));
     }
-    let stop_action = if kind == Tab::Upcoming { "cancel" } else { "stop" };
+    let stop_action = "stop";
     if kind != Tab::Done {
         let (j, t, dev) = (job.to_string(), title.to_string(), device.to_string());
         let warn = others_warning(s, "stop recording", job, device);

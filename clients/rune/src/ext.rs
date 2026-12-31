@@ -928,8 +928,19 @@ mod tests {
         let server = std::thread::spawn(move || {
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 2048];
-                let _ = stream.read(&mut request);
+                // Read the whole request first: closing with its body unread resets the connection and the client never sees the reply.
+                let mut request = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = match stream.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+                    request.extend_from_slice(&buf[..n]);
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let body_len = String::from_utf8_lossy(&request[..end]).lines().find_map(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                    }).unwrap_or(0);
+                    if request.len() >= end + 4 + body_len { break; }
+                }
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(body);
             }
