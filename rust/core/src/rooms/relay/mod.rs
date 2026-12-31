@@ -236,7 +236,7 @@ fn status(core: &Core) -> Value {
     }
     let unknown = measured == 0;
     let list: Vec<Value> = choices.iter().map(|c| json!({ "id": c.id, "name": c.name, "bps": c.bps, "fits": c.fits || unknown })).collect();
-    let mut v = json!({ "available": why.is_none(), "on": g.is_some(), "choices": list, "preselect": preselect(&choices), "measured": !unknown });
+    let mut v = json!({ "available": why.is_none(), "on": g.is_some(), "choices": list, "preselect": preselect(&choices, measured), "measured": !unknown });
     if let Some(w) = why {
         v["why"] = json!(w);
     }
