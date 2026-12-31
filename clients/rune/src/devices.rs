@@ -265,7 +265,7 @@ pub(crate) fn say(s: &mut State) {
                 let kind = item.as_ref().map(|i| i.kind.clone())
                     .unwrap_or_else(|| if live { "live".into() } else if pane.item.show { "episode".into() } else { "movie".into() });
                 json!({
-                    "id": pane.id, "item": item, "mediaKey": key,
+                    "id": pane.id, "item": item, "mediaKey": key, "generation": s.devices.play_attempt,
                     "title": pane.item.title, "detail": pane.item.subtitle.clone().unwrap_or_default(),
                     "kind": kind, "playing": pane.video.playing(), "positionMs": position, "durationMs": duration,
                 })
@@ -274,6 +274,7 @@ pub(crate) fn say(s: &mut State) {
             if let Some(chosen) = m.panes.get(m.chosen) { presence["chosen"] = json!(chosen.id); }
         }
     }
+    presence["generation"] = json!(s.devices.play_attempt);
     said.put_in(&mut presence);
     s.devices.said = Some(said);
     #[cfg(all(engine, test))]
@@ -475,11 +476,12 @@ fn cast_to_tv(s: &mut State, id: &str) {
 }
 
 /// Takes the film back from a TV receiver, to go on here from where it is there.
-fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64) {
+fn take_back(s: &mut State, id: &str, key: String, title: String, at: i64, play_generation: String) {
     if s.devices.pending { return; }
     let generation = s.devices.generation;
     s.devices.pending = true;
-    send(s, id, json!({"type":"release"}), move |s, tx, _| {
+    let command = json!({"type":"release", "key": key.clone(), "generation": play_generation});
+    send(s, id, command, move |s, tx, _| {
         if generation != s.devices.generation { return; }
         // It plays here also when the TV has let go of it already.
         if s.play.is_some() { s.stop(tx); }
@@ -510,7 +512,7 @@ fn category_allowed(s: &State, category: Option<&str>) -> bool {
 }
 
 // Watch here checks the local playlist before asking the other device to release the stream.
-fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
+fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64, u64)>) {
     if s.devices.pending { return; }
     let Some(media_key) = item.media_key() else { return };
     let generation = s.devices.generation;
@@ -531,6 +533,7 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
             tell(s, crate::t!("This channel is hidden or its category is unavailable.").into());
             return;
         }
+        let release_key = media_key.clone();
         let start = move |s: &mut State, tx: &mut Tx, elapsed: i64| {
             if generation != s.devices.generation { return; }
             if live && !category_allowed(s, category.as_deref()) { return; }
@@ -541,8 +544,9 @@ fn take_over(s: &mut State, item: CastItem, from: Option<(String, i64)>) {
             if let Some(key) = media_key.strip_prefix("live|") { return s.watch_key(&item.title, key); }
             s.play(Playing { media_key, title:item.title, start:Some(pos), ..Default::default() }, vec![]);
         };
-        if let Some((id, at)) = from {
-            send(s, &id, json!({"type":"release"}), move |s, tx, sent| {
+        if let Some((id, at, play_generation)) = from {
+            let command = json!({"type":"release", "key": release_key, "generation": play_generation});
+            send(s, &id, command, move |s, tx, sent| {
                 if generation != s.devices.generation { return; }
                 if sent { s.devices.taking = Some(taken); start(s, tx, if at > 0 { now().saturating_sub(at).clamp(0, 180_000) } else { 0 }); }
                 else { lost(s); }
@@ -567,6 +571,11 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
         }
         // Another device takes the stream: whoever watched here is told who.
         "release" => {
+            let matches = s.play.as_ref().is_some_and(|p| {
+                cmd["key"].as_str() == Some(p.item.media_key.as_str())
+                    && cmd["generation"].as_u64() == Some(s.devices.play_attempt)
+            });
+            if !matches { return; }
             close(s);
             if s.play.is_some() {
                 let mut taken = crate::in_use::Taken::new(&cmd["by"], s.profile().map(|p| p.id.as_str()), s.clock);
@@ -656,3 +665,58 @@ pub(crate) fn receive(s: &mut State, tx: &mut Tx, cmd: Value) {
     }
 }
 
+
+#[cfg(all(test, engine))]
+mod tests {
+    use super::*;
+    use rune::Tx;
+
+    struct PlayingNow { surface: rune::NativeSurface }
+
+    impl crate::backend::Backend for PlayingNow {
+        fn surface(&self) -> &rune::NativeSurface { &self.surface }
+        fn failed(&self) -> Option<String> { None }
+        fn loading(&self) -> bool { false }
+        fn ended(&self) -> bool { false }
+        fn playing(&self) -> bool { true }
+        fn time(&self) -> f64 { 1.0 }
+        fn duration(&self) -> f64 { 600.0 }
+        fn speed(&self) -> f64 { 1.0 }
+        fn set_playing(&self, _: bool) {}
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: f64) {}
+        fn set_volume(&self, _: f32) {}
+        fn tracks(&self) -> std::sync::Arc<[crate::backend::Track]> { Vec::new().into() }
+        fn audio_track(&self) -> i32 { -1 }
+        fn select_audio(&self, _: i32) {}
+        fn subtitle_track(&self) -> i32 { -1 }
+        fn select_subtitle(&self, _: i32) {}
+        fn subtitles(&self, _: f64) -> crate::subs::Subtitles { Default::default() }
+        fn set_subtitles(&self, _: crate::subs::How) {}
+        fn badge(&self) -> Option<String> { None }
+        fn reading(&self) -> Option<crate::backend::Reading> { None }
+        fn facts(&self, _: f64) -> Vec<(&'static str, String)> { Vec::new() }
+    }
+
+    fn playing(key: &str) -> State {
+        let handle: rune::AppHandle<State> = rune::AppHandle { shared: std::sync::Arc::new(Default::default()) };
+        let mut s = crate::first_state(handle, crate::prefs::Prefs { welcomed: true, ..Default::default() }, None, true, true);
+        let p = s.make_play(Playing { media_key: key.into(), title: "A".into(), ..Default::default() }, Vec::new(),
+            Box::new(PlayingNow { surface: rune::NativeSurface::new() }), 0.0, false);
+        s.play = Some(p);
+        s.devices.play_attempt = 7;
+        s
+    }
+
+    #[test]
+    fn a_stale_release_does_not_stop_the_play_now_here() {
+        let mut s = playing("live|p|1");
+        let mut tx = Tx::default();
+        receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|2", "generation": 7 }));
+        assert!(s.play.is_some() && s.taken.is_none(), "another channel is not stopped");
+        receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|1", "generation": 6 }));
+        assert!(s.play.is_some() && s.taken.is_none(), "an older play of the same channel is not stopped");
+        receive(&mut s, &mut tx, json!({ "type": "release", "key": "live|p|1", "generation": 7 }));
+        assert!(s.play.is_none() && s.taken.is_some(), "the exact play still lets go");
+    }
+}

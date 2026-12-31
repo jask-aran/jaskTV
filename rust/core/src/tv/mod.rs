@@ -269,7 +269,16 @@ impl Receivers {
             "seek" => Order::Seek { by: true, ms },
             "seekTo" => Order::Seek { by: false, ms },
             "volume" => Order::Volume(if ms < 0 { -0.05 } else { 0.05 }),
-            "stop" | "release" => Order::Stop,
+            "stop" => Order::Stop,
+            "release" => {
+                let now = self.now.lock().unwrap();
+                let right = now.as_ref().filter(|s| s.id == id).is_some_and(|s| {
+                    let state = s.state.lock().unwrap();
+                    c["key"].as_str() == Some(state.key.as_str()) && c["generation"].as_str() == Some(state.generation.as_str())
+                });
+                if !right { return Some((200, json!({ "sent": false, "error": "Nothing plays there." }))); }
+                Order::Stop
+            }
             // It has no app of ours on it that arrows could move about in.
             _ => return Some((200, json!({ "sent": false, "error": "There’s no zedTV on this TV for that." }))),
         };

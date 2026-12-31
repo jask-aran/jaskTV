@@ -273,7 +273,7 @@ pub fn received(core: &Core, text: &str) {
             return;
         }
         if core.link.in_app() && with(|s| s.means_this(&stop, &me, from, crate::link::now_ms())) {
-            crate::lanpeer::receive(json!({ "type": "release", "from": from, "by": stop["by"] }));
+            crate::lanpeer::receive(json!({ "type": "release", "from": from, "by": stop["by"], "key": stop["key"], "generation": stop["generation"] }));
         }
         return;
     }
@@ -361,11 +361,11 @@ pub fn send_text(core: &Core, device: &str, command: &Value) -> bool {
 }
 
 /// Has `device` let go of what it last said it plays. False: it said nothing lately.
-pub fn stop(core: &Core, device: &str, by: &Value) -> bool {
+pub fn stop(core: &Core, device: &str, by: &Value, play_key: &str, generation: u64) -> bool {
     let Some((me, key)) = core.link.identity().filter(|_| can_stop(device)) else { return false };
     let sent = with(|s| {
         let Some(f) = s.far.get(device) else { return false };
-        let stop = json!({ "from": me, "to": device, "play": f.play, "seen": f.at, "by": by });
+        let stop = json!({ "from": me, "to": device, "play": f.play, "seen": f.at, "by": by, "key": play_key, "generation": generation });
         s.stops.push(json!({ "t": "presence", "stop": crypto::seal(&key, "stop", &me, &stop.to_string()) }).to_string());
         true
     });

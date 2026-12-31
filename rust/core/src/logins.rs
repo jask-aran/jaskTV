@@ -74,6 +74,9 @@ pub struct Open {
     /// The playing key (playlist and channel or film), so another device can tell the same channel from another.
     #[serde(default)]
     pub key: String,
+    /// The number the device's player gives each play, so a late stop can't end a later one.
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -479,10 +482,10 @@ impl State {
         self.reserved.retain(|_, list| !list.is_empty());
     }
 
-    /// The stop button asks about a play, just like in_the_way. The gate can still
-    /// report a live preview after the player has closed.
-    fn play_on(&self, login: &str, device: &str) -> Option<&Row> {
-        let rows: Vec<&Row> = self.rows.get(login)?.iter().filter(|r| r.device == device && r.open.kind == Use::Play).collect();
+    /// The stop button asks about a play of this key, just like in_the_way. The gate can still
+    /// report a live preview after the player has closed; another title or live channel is not this one.
+    fn play_on(&self, login: &str, device: &str, key: &str) -> Option<&Row> {
+        let rows: Vec<&Row> = self.rows.get(login)?.iter().filter(|r| r.device == device && r.open.kind == Use::Play && r.open.key == key).collect();
         rows.iter().find(|r| r.paused.is_none()).copied().or_else(|| rows.first().copied())
     }
 
@@ -733,6 +736,7 @@ fn open_of(p: &Value, v: &Value, id: String, read: Present) -> Option<Open> {
         title,
         playlist,
         key,
+        generation: v["generation"].as_u64().or_else(|| p["generation"].as_u64()).unwrap_or(0),
         detail: text("detail"),
         live: key_live || v["kind"].as_str() == Some("live"),
         paused: (v["playing"] == false).then_some(0),
@@ -757,6 +761,15 @@ type LocalRow = (String, String, String, bool);
 /// The local player's rows with their login: one per pane, or the old single player's.
 fn local_keys(core: &Core, p: &Value) -> Vec<LocalRow> {
     present_keys(p).into_iter().filter_map(|(id, playlist, key, live)| Some((id, core.api.login_of_playlist(core, &playlist)?, key, live))).collect()
+}
+
+/// The generation the app gives its current play of `key` on `login`, if it is playing that key.
+fn local_play_generation(core: &Core, login: &str, key: &str) -> Option<u64> {
+    let p = crate::lanpeer::local_presence();
+    let top = p["generation"].as_u64().unwrap_or(0);
+    let id = local_keys(core, &p).into_iter().find(|(_, l, k, _)| l == login && k == key)?.0;
+    let pane = id.strip_prefix(PANE).and_then(|id| p["panes"].as_array().into_iter().flatten().find(|x| x["id"].as_str() == Some(id)));
+    Some(pane.and_then(|x| x["generation"].as_u64()).unwrap_or(top))
 }
 
 /// Keep the rows whose playlist belongs to a login; free channels, own files and unknown playlists have none.
@@ -1021,7 +1034,7 @@ pub fn claimed(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
             return (200, json!({ "leave": false }));
         }
         // Put down first, checked second: the server's own work looks here after taking its place in the gate.
-        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, key: String::new(), title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
+        let open = Open { id: CLAIM.into(), kind: c.kind, playlist: c.playlist, key: String::new(), generation: 0, title: String::new(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = state.rows.entry(login.clone()).or_default();
         // Its last file may have closed a moment ago, before it said so.
         let its_own = rows.iter().any(|r| r.device == device && !r.open.kind.watched());
@@ -1207,6 +1220,7 @@ fn held_open(h: &crate::api::gate::Held, kind: Use, playlist: String) -> Open {
         kind,
         playlist,
         key: h.key.clone().unwrap_or_default(),
+        generation: 0,
         title: String::new(),
         detail: String::new(),
         paused: None,
@@ -1933,18 +1947,22 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
         // isn't, and says so as before. A running ffmpeg owned by this server's own player, or the app here via
         // release, can be.
         let mine = |by: &Player| owned_by(core, &me, &me, by);
-        let mut stopped = false;
-        if core.link.in_app() && local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(_, l, k, _)| l == &login && k.as_str() == key) {
-            crate::lanpeer::receive(json!({ "type": "release", "by": v["by"] }));
-            let told = Instant::now();
-            while told.elapsed() < Duration::from_secs(2) {
-                if !local_keys(core, &crate::lanpeer::local_presence()).iter().any(|(_, l, ..)| l == &login) {
-                    stopped = true;
-                    break;
+        let (mut stopped, mut replaced) = (false, false);
+        if core.link.in_app() {
+            if let Some(generation) = local_play_generation(core, &login, key) {
+                crate::lanpeer::receive(json!({ "type": "release", "by": v["by"], "key": key, "generation": generation }));
+                let told = Instant::now();
+                while told.elapsed() < Duration::from_secs(2) {
+                    match local_play_generation(core, &login, key) {
+                        None => { stopped = true; break; }
+                        Some(now) if now != generation => { stopped = true; replaced = true; break; }
+                        _ => {}
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
         }
+        if replaced { return (200, json!({ "ok": true })); }
         if GATE.stop_stream(&login, key, &mine) {
             stopped = true;
         }
@@ -1957,22 +1975,35 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
     let state_of = || {
         let mut state = LOGINS.state.lock().unwrap();
         state.sweep(Instant::now());
-        let row = state.play_on(&login, device)?;
-        Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
+        let row = state.play_on(&login, device, key)?;
+        Some((crate::device::playback_name(&row.name, device), row.paused.is_some(), row.open.generation))
     };
-    let Some((name, was_paused)) = state_of() else {
+    let Some((name, was_paused, generation)) = state_of() else {
         GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
         return (200, json!({ "ok": true }));
     };
-    if !core.lan.command(device, json!({ "type": "release", "by": v["by"] })) && (linked || !crate::relay::stop(core, device, &v["by"])) {
+    let still = || {
+        let mut state = LOGINS.state.lock().unwrap();
+        state.sweep(Instant::now());
+        let row = state.play_on(&login, device, key).filter(|r| r.open.generation == generation)?;
+        Some((crate::device::playback_name(&row.name, device), row.paused.is_some()))
+    };
+    let newer = || {
+        let mut state = LOGINS.state.lock().unwrap();
+        state.sweep(Instant::now());
+        state.play_on(&login, device, key).is_some_and(|r| r.open.generation != generation)
+    };
+    let release = json!({ "type": "release", "by": v["by"], "key": key, "generation": generation });
+    if !core.lan.command(device, release) && (linked || !crate::relay::stop(core, device, &v["by"], key, generation)) {
         return failed(&format!("{name} can't be reached from here."));
     }
+    let took_over = || if !newer() { GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by)); };
     let told = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        match state_of() {
+        match still() {
             None => {
-                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
+                took_over();
                 return (200, json!({ "ok": true }));
             }
             // The older app keeps the title, paused, with its stream closed. One that was paused before can't show that
@@ -1981,14 +2012,14 @@ pub fn stop(core: &Core, body: Option<&[u8]>) -> (u16, Value) {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
-                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
+                took_over();
                 return (200, json!({ "ok": true }));
             }
             Some(_) if v["mine"] == true && told.elapsed() > LET_GO_MINE => {
                 if let Some(rows) = LOGINS.state.lock().unwrap().rows.get_mut(&login) {
                     rows.iter_mut().filter(|r| r.device == device).for_each(|r| r.released = true);
                 }
-                GATE.took_over_owned(&login, device, key, |by| owned_by(core, &me, device, by));
+                took_over();
                 return (200, json!({ "ok": true }));
             }
             _ if told.elapsed() > LET_GO => return failed(&format!("{name} didn't stop.")),
@@ -2092,7 +2123,7 @@ mod tests {
     use super::*;
 
     fn open(id: &str, kind: Use, title: &str) -> (String, Open) {
-        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), key: String::new(), title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
+        ("a".into(), Open { id: id.into(), kind, playlist: "p".into(), key: String::new(), generation: 0, title: title.into(), detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null })
     }
     /// A device that waits plays nothing yet: a stream still counted is one that ended, or a stranger's.
     #[test]
@@ -2153,9 +2184,9 @@ mod tests {
     fn a_preview_does_not_keep_a_stop_waiting() {
         let (mut s, t) = (State::default(), Instant::now());
         s.set("tv", "TV", vec![open("core-1", Use::Preview, ""), open(PLAYER, Use::Play, "X")], |_| true, t);
-        assert_eq!(s.play_on("a", "tv").unwrap().open.title, "X");
+        assert_eq!(s.play_on("a", "tv", "").unwrap().open.title, "X");
         s.set("tv", "TV", vec![], |id| id == PLAYER, t);
-        assert!(s.play_on("a", "tv").is_none());
+        assert!(s.play_on("a", "tv", "").is_none());
         assert_eq!(names(&s), ["tv Preview "]);
     }
 
@@ -2540,7 +2571,7 @@ mod tests {
 
     #[test]
     fn free_and_own_rows_have_no_login_so_used_and_presence_leave_them_out() {
-        let open = |id: &str, playlist: &str| Open { id: id.into(), kind: Use::Play, playlist: playlist.into(), key: String::new(), title: String::new(),
+        let open = |id: &str, playlist: &str| Open { id: id.into(), kind: Use::Play, playlist: playlist.into(), key: String::new(), generation: 0, title: String::new(),
             detail: String::new(), paused: None, live: false, who: Value::Null, art: Value::Null };
         let rows = vec![open("mv:p0", "p1"), open("mv:p1", "free"), open("mv:p2", "own"), open("mv:p3", "own:film")];
         let kept = with_login(rows, |pl| (pl == "p1").then(|| "login-a".to_string()));
@@ -2914,5 +2945,47 @@ mod tests {
         GATE.heard(&login, key, true);
         drop(one);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_for_another_key_does_not_take_over_the_play_now_on_that_device() {
+        let _one = PLAYLIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jasktv-stop-key-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = signed_core(&dir, "plkey", &format!("http://p-key-{tag}.invalid"));
+        let key_a = "live|plkey|1";
+        let key_b = "live|plkey|2";
+        let login = core.api.login_of_key(&core, key_a).unwrap();
+        let device = "other-tv";
+        let now = Instant::now();
+        {
+            let mut state = LOGINS.state.lock().unwrap();
+            let mut o = open(PLAYER, Use::Play, "A").1;
+            (o.key, o.generation) = (key_a.into(), 7);
+            state.set(device, "Other TV", vec![(login.clone(), o)], |_| true, now);
+        }
+        let body = json!({ "k": key_b, "device": device }).to_string();
+        let (code, v) = stop(&core, Some(body.as_bytes()));
+        assert_eq!((code, v["ok"].as_bool()), (200, Some(true)), "the other play was already gone: {v}");
+        {
+            let state = LOGINS.state.lock().unwrap();
+            let row = state.play_on(&login, device, key_a).unwrap();
+            assert!(!row.released, "the row for the other channel was left alone");
+        }
+        LOGINS.state.lock().unwrap().rows.remove(&login);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_presence_generation_reaches_its_login_row() {
+        let p = json!({ "device": "tv", "name": "Living room TV", "generation": 42, "title": "A", "playing": true,
+            "item": { "kind": "live", "playlist": "p1", "id": "7", "title": "A" } });
+        let rows = players(&p);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].generation, 42);
+        let older = json!({ "device": "tv", "name": "Living room TV", "title": "A", "playing": true,
+            "item": { "kind": "live", "playlist": "p1", "id": "7", "title": "A" } });
+        assert_eq!(players(&older)[0].generation, 0, "an older app has no generation");
     }
 }

@@ -192,14 +192,15 @@ fn watch_here(id: &str, device: &Value) -> Option<impl Fn(&mut State) + 'static>
     let p = &device["presence"];
     let (target, at) = (id.to_string(), p["positionMs"].as_i64().unwrap_or(0));
     // A TV without zedTV only has what was sent to it.
-    let sent = p["key"].as_str().filter(|_| device["receiver"] == true).map(|key| (key.to_string(), p["title"].as_str().unwrap_or("").to_string()));
+    let sent = p["key"].as_str().filter(|_| device["receiver"] == true)
+        .map(|key| (key.to_string(), p["title"].as_str().unwrap_or("").to_string(), p["generation"].as_str().unwrap_or("").to_string()));
     let item = (device["near"] == true && device["receiver"] != true).then(|| serde_json::from_value::<CastItem>(p["item"].clone()).ok()).flatten().map(|mut item| {
         item.position_ms = p["positionMs"].as_i64().unwrap_or(item.position_ms);
-        (item, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 })
+        (item, if p["playing"] == true { p["at"].as_i64().unwrap_or(0) } else { 0 }, p["generation"].as_u64().unwrap_or(0))
     });
     (sent.is_some() || item.is_some()).then(|| move |s: &mut State| match (&sent, &item) {
-        (Some((key, title)), _) => take_back(s, &target, key.clone(), title.clone(), at),
-        (_, Some((item, since))) => take_over(s, item.clone(), Some((target.clone(), *since))),
+        (Some((key, title, generation)), _) => take_back(s, &target, key.clone(), title.clone(), at, generation.clone()),
+        (_, Some((item, since, generation))) => take_over(s, item.clone(), Some((target.clone(), *since, *generation))),
         _ => {}
     })
 }
