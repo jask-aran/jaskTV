@@ -133,7 +133,7 @@ internal class ProviderSource(
 }
 
 /** One pane's player-memory caps in bytes for Wi-Fi and mobile data: alone, beside a Rust-held stream, and total. */
-internal data class ExoMemoryLimits(
+data class ExoMemoryLimits(
     val wifiAlone: Long, val wifiBeside: Long, val wifiTotal: Long,
     val mobileAlone: Long, val mobileBeside: Long, val mobileTotal: Long,
 )
