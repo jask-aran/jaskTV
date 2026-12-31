@@ -350,7 +350,11 @@ impl State {
                 self.addon_note = None;
                 self.server_note = None;
             }
-            Added::Server(kind) => self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label())),
+            Added::Server(kind) => {
+                self.server_password = rune::TextEdit::new("").secure();
+                self.server_token = rune::TextEdit::new("").secure();
+                self.server_note = Some(crate::tf!("chrome.kindConnectedNote", "kind" => kind.label()));
+            }
             Added::Mdblist => {
                 self.account_note = Some(crate::t!("MDBList key saved.").into());
                 self.load_settings_keys();
@@ -759,6 +763,26 @@ mod tests {
             "open": true, "qr": [], "added": { "what": "addon", "form": "addon" } }), tx));
         assert_eq!(rt.state.settings_form, None, "the add-on form closes when the phone filled it in");
         assert!(rt.state.addon_edit.text.is_empty() && rt.state.addon_note.is_none(), "what was typed and its stale note are gone");
+    }
+
+    /// A phone adding a server from Settings closes the TV's form and clears the secrets typed there, as adding it there does.
+    #[test]
+    fn a_phone_adds_a_server_from_settings_and_clears_its_secrets() {
+        let mut rt = runtime(false, |s| {
+            s.dest = Dest::Settings;
+            s.settings_page = Some(crate::ui::settings::Page::Sources);
+            s.settings_form = Some("emby");
+            s.server_password = rune::TextEdit::new("secret").secure();
+            s.server_token = rune::TextEdit::new("token").secure();
+            s.server_pending = Some((crate::model::ServerKind::Emby, serde_json::json!({ "code": "123456" })));
+        });
+        assert_eq!(rt.state.phone_form_name(), "emby");
+        rt.update(|s, tx| s.phone_form_came(serde_json::json!({
+            "open": true, "qr": [], "added": { "what": "emby", "form": "emby" } }), tx));
+        assert_eq!(rt.state.settings_form, None, "the server form closes when the phone filled it in");
+        assert!(rt.state.server_password.text.is_empty() && rt.state.server_token.text.is_empty(), "the secrets typed on the TV are gone");
+        assert!(rt.state.server_pending.is_none());
+        assert_eq!(rt.state.server_note.as_deref(), Some("Emby connected."));
     }
 
     /// A phone adding a playlist from Settings closes the TV's form and clears what was typed there, as adding it there does.
