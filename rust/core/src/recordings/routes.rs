@@ -1045,7 +1045,7 @@ fn growing_job(core: &Core, path: &Path) -> Option<String> {
 static READERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 static REMOVALS: Mutex<()> = Mutex::new(());
 
-struct Reading(PathBuf);
+pub(crate) struct Reading(PathBuf);
 
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -1070,13 +1070,19 @@ struct Served {
     _reading: Reading,
 }
 
+/// Opens a file under the same guard as a served recording, so removal waits until every reader has closed it.
+pub(crate) fn open_reader(path: &Path) -> std::io::Result<(std::fs::File, Reading)> {
+    let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let file = std::fs::File::open(path)?;
+    let key = path.canonicalize()?;
+    *readers.entry(key.clone()).or_insert(0) += 1;
+    Ok((file, Reading(key)))
+}
+
 impl Served {
     fn open(path: &Path) -> std::io::Result<Self> {
-        let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
-        let file = std::fs::File::open(path)?;
-        let key = path.canonicalize()?;
-        *readers.entry(key.clone()).or_insert(0) += 1;
-        Ok(Served { file, _reading: Reading(key) })
+        let (file, reading) = open_reader(path)?;
+        Ok(Served { file, _reading: reading })
     }
 }
 
@@ -3132,6 +3138,31 @@ mod tests {
         assert_eq!(code, 409, "a replacement of the same size was deleted: {v}");
         assert_eq!(std::fs::read(&recorded).unwrap(), vec![0x49u8; 188]);
         assert!(core.link.shared("rec", "done|d1") == Some(done));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_room_guest_reader_and_a_growing_reader_keep_the_file_from_being_removed() {
+        let dir = temp("room-guard");
+        let now = crate::link::now_ms();
+        let folder = dir.join("library");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Show.ts");
+        std::fs::write(&file, vec![0x47u8; 188]).unwrap();
+        let done = done_record("d1", "Show.ts", 188, now - 7_200_000);
+        let core = core_at(&dir, true, vec![json!(["rec", "done|d1", done])], None);
+        own_file(&core, &folder, "Show.ts");
+        let room = crate::rooms::share::open_file(&file, None).unwrap();
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "a room guest's open file was removed: {v}");
+        drop(room);
+        let active = active_path(&core);
+        let growing = Growing::open(&file, 0, "d1", &active).unwrap();
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 409, "a growing reader's file was removed: {v}");
+        drop(growing);
+        let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
+        assert_eq!(code, 200, "{v}");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

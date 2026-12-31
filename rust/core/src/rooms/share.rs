@@ -147,17 +147,28 @@ pub(crate) enum FileRange {
     Outside { len: u64 },
 }
 
+struct Held<R> {
+    inner: R,
+    _reading: crate::recordings_routes::Reading,
+}
+
+impl<R: Read> Read for Held<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
 /// Opens `path` at `range` (`from` and optional inclusive `to`), the only file reader guest streams use.
 pub(crate) fn open_file(path: &Path, range: Option<(u64, Option<u64>)>) -> io::Result<FileRange> {
-    let mut file = std::fs::File::open(path)?;
+    let (mut file, reading) = crate::recordings_routes::open_reader(path)?;
     let len = file.metadata()?.len();
     let Some((from, to)) = range else {
-        return Ok(FileRange::Whole { len, reader: Box::new(file) });
+        return Ok(FileRange::Whole { len, reader: Box::new(Held { inner: file, _reading: reading }) });
     };
     if from >= len { return Ok(FileRange::Outside { len }); }
     let to = to.map_or(len - 1, |t| t.min(len - 1)).max(from);
     file.seek(SeekFrom::Start(from))?;
-    Ok(FileRange::Part { len, from, to, reader: Box::new(file.take(to - from + 1)) })
+    Ok(FileRange::Part { len, from, to, reader: Box::new(Held { inner: file.take(to - from + 1), _reading: reading }) })
 }
 
 /// Content type by file extension, as core serves own files.
