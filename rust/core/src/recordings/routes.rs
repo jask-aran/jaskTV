@@ -572,15 +572,18 @@ fn snapshot(core: &Core, now: i64) -> Value {
         .collect();
     upcoming.sort_by(|a, b| (a["at"].as_i64(), a["id"].as_str()).cmp(&(b["at"].as_i64(), b["id"].as_str())));
     let mut clashes = Clashes::new(core);
+    // A pending clash question is itself enough to list the job under Now, before any file or lease exists.
     let now_rows: Vec<Value> = jobs
         .values()
         .filter(|j| !done.contains(&j.id))
-        .filter(|j| {
-            active.iter().any(|e| e.job == j.id)
+        .filter_map(|j| {
+            let row = run_json(core, j, &fleet, &rules, &leases, &active, &rec, now, &mut clashes);
+            let active_now = active.iter().any(|e| e.job == j.id)
                 || leases.get(&j.id).is_some_and(|l| !l.holder.is_empty())
                 || (now >= j.from && now < j.until)
+                || row["clash"].is_object();
+            active_now.then_some(row)
         })
-        .map(|j| run_json(core, j, &fleet, &rules, &leases, &active, &rec, now, &mut clashes))
         .collect();
     let done_rows: Vec<Value> = rec
         .iter()
@@ -2798,6 +2801,29 @@ mod tests {
         let (code, v) = call(&core, &["d1", "remove"], &Query::new(), Some("{}"));
         assert_eq!(code, 200, "{v}");
         assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pending_clash_question_is_listed_in_now_before_the_job_has_a_file_or_lease() {
+        let dir = temp("clash-pending");
+        let now = crate::link::now_ms();
+        let at = now + 4 * 60_000;
+        let playlists = json!({
+            "p1": { "kind": "XTREAM", "url": "http://127.0.0.1:9", "username": "u", "name": "Home TV", "enabled": true }
+        });
+        let shared = vec![json!(["rec", "job|j1", job("j1", "Show", at, at + 3_600_000, "p1", "s1")])];
+        let core = core_at(&dir, true, shared, Some(playlists));
+        crate::logins::heard_far(&core, "device-2", &json!({
+            "name": "TV", "title": "Other", "kind": "live", "playing": true,
+            "mediaKey": "live|p1|other", "who": { "id": "main", "name": "Sam" }, "received": now
+        }));
+        let (code, v) = call(&core, &[], &Query::new(), None);
+        crate::logins::heard_far(&core, "device-2", &json!({ "name": "TV" }));
+        assert_eq!(code, 200);
+        let now_rows = v["now"].as_array().unwrap();
+        let row = now_rows.iter().find(|r| r["job"] == "j1").expect("the pending clash job is in Now");
+        assert_eq!(row["clash"]["watchers"][0]["device"].as_str(), Some("device-2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

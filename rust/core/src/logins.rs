@@ -41,6 +41,8 @@ const FRESH_COUNT: u64 = 30;
 const RESERVE_HOLD: Duration = Duration::from_secs(20);
 /// How long a bound reservation stays when no row from the device has arrived yet.
 const RESERVE_OPENED: Duration = Duration::from_secs(45);
+/// How long a recording's own reservation stays without its heartbeat: a long film, and no longer.
+const RESERVE_RECORDING: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +142,8 @@ struct Reservation {
     at: Instant,
     /// The actual opening happened (`/api/direct` or `/api/stream`), not just the claim.
     bound: bool,
+    /// A recording holds its slot until it closes, not only until a player row appears.
+    recording: bool,
 }
 
 /// A pane a device asks the account's authority to reserve, as `POST /api/logins/reserve` takes it.
@@ -321,7 +325,9 @@ impl State {
         self.reserved.retain(|login, list| {
             list.retain(|r| {
                 let age = now.saturating_duration_since(r.at);
-                if r.bound {
+                if r.recording {
+                    age < RESERVE_RECORDING
+                } else if r.bound {
                     let row = rows.get(login).is_some_and(|rs| rs.iter().any(|row| {
                         row.device == r.device && (row.open.id == format!("{PANE}{}", r.id) || row.open.key == r.key)
                     }));
@@ -440,7 +446,7 @@ impl State {
             let count = open_left.get(&id_key).copied().unwrap_or_else(|| self.open_slots(&login, device, &pane.key, now));
             let already = count > 0;
             open_left.insert(id_key, count.saturating_sub(1));
-            let res = Reservation { device: device.to_string(), session: session.to_string(), id: pane.id.clone(), key: pane.key.clone(), at: now, bound: already };
+            let res = Reservation { device: device.to_string(), session: session.to_string(), id: pane.id.clone(), key: pane.key.clone(), at: now, bound: already, recording: session.starts_with("rec|") };
             self.reserved.entry(login.clone()).or_default().push(res);
             let (used, _) = self.slots_for(&login, now, counted, Some(device), keep.get(&login));
             if used > allowed && !already {
@@ -1764,7 +1770,7 @@ pub(crate) fn watchers(table: &Value, core: &Core, playlist: &str) -> Option<(us
 
 /// What `playlist`'s login is using in `table`: device rows, other devices' reservations, the provider's fresh count
 /// and streams of ours it may still be releasing. None: the table has no such login.
-fn reading_of(login: &Value, me: &str) -> Reading {
+pub(crate) fn reading_of(login: &Value, me: &str) -> Reading {
     let watching = fresh_watchers(login, me);
     let blocker = watching.first().map(|r| (**r).clone());
     let mut matched: HashMap<(String, String), usize> = HashMap::new();

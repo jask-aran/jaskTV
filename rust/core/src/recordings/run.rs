@@ -28,6 +28,9 @@ const LOW_BYTES: u64 = 2_000_000_000;
 const ROOM: u64 = 8_000_000_000;
 /// How long a replay may still be fetched after the programme ended, when its archive days are unknown.
 const REPLAY_DAYS: i64 = 7 * 24 * 60 * MIN;
+/// A replay that keeps being refused gives up after this many tries, each waiting longer than the last.
+const REPLAY_TRIES: u32 = 5;
+const REPLAY_BACKOFF: i64 = MIN;
 
 /// The account's `rec|fleet`: which device is main, the fallback order, and the low-disk threshold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +149,16 @@ pub struct Run {
     pub stopped: bool,
     /// An overrule arrived while the old capture was still stopping; start a new part when it has ended.
     pub pending_restart: bool,
+    /// Replays waiting to try again, and how many refusals they have had in a row.
+    #[serde(default)]
+    pub replay_at: i64,
+    #[serde(default)]
+    pub replay_tries: u32,
+    /// Devices told to release whose stop has not been confirmed yet, and failed ones' next try.
+    #[serde(default)]
+    pub releasing: BTreeSet<String>,
+    #[serde(default)]
+    pub retry_release: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +193,9 @@ pub struct Viewer {
     /// Empty when the device's row didn't say which channel; such a viewer always conflicts.
     pub source: String,
     pub stream: String,
+    /// The exact playing key the device holds, as `/api/logins/stop` needs it; empty for an older row.
+    #[serde(default)]
+    pub key: String,
 }
 
 /// How a capture ended, without any address or path.
@@ -191,6 +207,8 @@ pub enum Ending {
     Full,
     Lost,
     Refused,
+    /// The provider refused for good before anything was recorded (a bad login or a gone item).
+    Denied,
 }
 
 /// A clash question put to this device; the app shows it and answers with [`Input::Answer`].
@@ -213,7 +231,7 @@ pub enum Input {
     Devices(Vec<Recorder>),
     /// Source (playlist id) to provider login key (`provider::source_key`).
     Logins(Vec<(String, String)>),
-    Use { login: String, allowed: usize, viewers: Vec<Viewer> },
+    Use { login: String, allowed: usize, viewers: Vec<Viewer>, in_use: usize, counted: Option<usize> },
     Watch { device: String, source: String, stream: String },
     Ask { job: String, title: String, round: Clash, at: i64 },
     Answer { job: String, device: String, choice: Answer, by: Who },
@@ -227,6 +245,12 @@ pub enum Input {
     Ended { job: String, device: String, epoch: u64, root: String, ending: Ending, files: Vec<(String, u64)>, bytes: u64, why: Option<String> },
     Disk { free: Option<u64> },
     Recovered { job: String, device: String, lease: Option<Lease>, parts: Vec<Part> },
+    /// A release this device started finished: `ok` only when the other side positively confirmed it.
+    Released { job: String, device: String, key: String, ok: bool },
+    /// The authoritative login accounting refused to reserve a stream for this capture.
+    CaptureRefused { job: String, epoch: u64 },
+    /// A replay's saved retry state, from `rec|retry|<job>`.
+    Retry { job: String, tries: u32, at: i64 },
     /// A stale record (an old ask or follow for a finished job) to remove from the account.
     Purge { key: String },
     Wake,
@@ -248,6 +272,8 @@ pub enum Act {
     Done(Finished),
     Control { job: String, action: Control, holder: Option<String>, by: Who },
     Unmark { job: String },
+    /// Let go the login capacity reserved for this capture when it really closed.
+    Free { job: String, epoch: u64 },
     Remove { key: String },
 }
 
@@ -264,11 +290,16 @@ pub struct History {
 struct LoginState {
     allowed: usize,
     viewers: Vec<Viewer>,
+    /// Other devices' rows, reservations and streams still counted by the provider, plus provider count.
+    in_use: usize,
+    counted: Option<usize>,
+    /// Whether this login's table has arrived since startup and since its last confirmed release.
+    loaded: bool,
 }
 
 impl Default for LoginState {
     fn default() -> Self {
-        LoginState { allowed: 1, viewers: Vec::new() }
+        LoginState { allowed: 1, viewers: Vec::new(), in_use: 0, counted: None, loaded: false }
     }
 }
 
@@ -301,6 +332,9 @@ pub struct Coordinator {
     ignore_done: BTreeSet<String>,
     history: Vec<History>,
     disk_free: Option<u64>,
+    /// Last accepted heartbeat and lease identity for each job, so a replayed snapshot does not refresh liveness.
+    beats: BTreeMap<String, (String, u64, i64, u64)>,
+    leases_seen: BTreeMap<String, (String, u64, Option<i64>)>,
 }
 
 impl Coordinator {
@@ -328,6 +362,8 @@ impl Coordinator {
             ignore_done: BTreeSet::new(),
             history: Vec::new(),
             disk_free: None,
+            beats: BTreeMap::new(),
+            leases_seen: BTreeMap::new(),
         }
     }
 
@@ -337,6 +373,11 @@ impl Coordinator {
     pub fn history(&self) -> &[History] { &self.history }
     pub fn asks(&self) -> &BTreeMap<String, AskNote> { &self.asks }
     pub fn following(&self) -> &[String] { &self.following }
+    /// Whether a confirmed release left a login's occupancy stale, so the runner should read it before starting.
+    pub fn needs_use(&self) -> bool {
+        self.logins.values().any(|l| !l.loaded)
+    }
+
     pub fn has_work(&self) -> bool {
         !self.rules.is_empty() || !self.explicit_jobs.is_empty() || !self.jobs.is_empty()
             || self.runs.values().any(|r| r.capture_epoch.is_some() || r.status == Status::Replay)
@@ -373,10 +414,14 @@ impl Coordinator {
                 if !run.replay {
                     continue;
                 }
-                at(job.end);
-                // A replay waiting on a login after the programme is rechecked every minute until its archive expires.
-                if now >= job.end {
-                    at(now.saturating_add(MIN));
+                if run.replay_at > now {
+                    at(run.replay_at);
+                } else {
+                    at(job.end);
+                    // A replay waiting on a login after the programme is rechecked every minute until its archive expires.
+                    if now >= job.end {
+                        at(now.saturating_add(MIN));
+                    }
                 }
                 at(job.end.saturating_add(REPLAY_DAYS));
                 continue;
@@ -404,6 +449,13 @@ impl Coordinator {
 
     pub fn step(&mut self, now: i64, inputs: &[Input]) -> Vec<Act> {
         let mut acts = Vec::new();
+        self.apply(now, inputs, &mut acts);
+        self.advance(now, &mut acts);
+        acts
+    }
+
+    /// Applies what the machine heard without advancing time, so the runner can load login occupancy before a due job starts.
+    pub fn apply(&mut self, now: i64, inputs: &[Input], acts: &mut Vec<Act>) {
         for input in inputs {
             match input {
                 Input::Rules { rules, airings, done } => {
@@ -427,8 +479,8 @@ impl Coordinator {
                         self.sources.insert(source.clone(), login.clone());
                     }
                 }
-                Input::Use { login, allowed, viewers } => {
-                    self.logins.insert(login.clone(), LoginState { allowed: (*allowed).max(1), viewers: viewers.clone() });
+                Input::Use { login, allowed, viewers, in_use, counted } => {
+                    self.logins.insert(login.clone(), LoginState { allowed: (*allowed).max(1), viewers: viewers.clone(), in_use: *in_use, counted: *counted, loaded: true });
                 }
                 Input::Ask { job, title, round, at } => {
                     let active = self.jobs.contains_key(job)
@@ -461,16 +513,16 @@ impl Coordinator {
                     // and is asked and released like any other before the recording opens its provider stream.
                 }
                 Input::Answer { job, device, choice, by } => {
-                    self.on_answer(now, job, device, *choice, by, &mut acts);
+                    self.on_answer(now, job, device, *choice, by, acts);
                 }
                 Input::Control { job, action, by } => {
-                    self.on_control(now, job, *action, by, &mut acts);
+                    self.on_control(now, job, *action, by, acts);
                 }
                 Input::Heartbeat { lease, at, parts, bytes } => {
-                    self.on_lease(now, lease, Some((at, parts, *bytes)), &mut acts);
+                    self.on_lease(now, lease, Some((at, parts, *bytes)), acts);
                 }
                 Input::Lease(lease) => {
-                    self.on_lease(now, lease, None, &mut acts);
+                    self.on_lease(now, lease, None, acts);
                 }
                 Input::Part(part) => {
                     if let Some(run) = self.runs.get_mut(&part.job) {
@@ -487,7 +539,7 @@ impl Coordinator {
                     }
                 }
                 Input::Done(done) => {
-                    self.on_done(now, done, &mut acts);
+                    self.on_done(now, done, acts);
                 }
                 Input::Progress { job, epoch, bytes } => {
                     if let Some(run) = self.runs.get_mut(job) {
@@ -500,7 +552,7 @@ impl Coordinator {
                     }
                 }
                 Input::Ended { job, device, epoch, root, ending, files, bytes, why } => {
-                    self.on_ended(now, job, device, *epoch, root, *ending, files, *bytes, why.as_deref(), &mut acts);
+                    self.on_ended(now, job, device, *epoch, root, *ending, files, *bytes, why.as_deref(), acts);
                 }
                 Input::Disk { free } => {
                     self.disk_free = *free;
@@ -566,7 +618,7 @@ impl Coordinator {
                     let mine_lease = lease.as_ref().filter(|l| l.holder == self.me).cloned();
                     if let Some(l) = lease {
                         self.runs.insert(job.clone(), r);
-                        self.on_lease(now, l, None, &mut acts);
+                        self.on_lease(now, l, None, acts);
                     } else {
                         self.runs.insert(job.clone(), r);
                     }
@@ -592,15 +644,55 @@ impl Coordinator {
                         }
                     }
                 }
+                Input::Released { job, device, key: _, ok } => {
+                    if let Some(run) = self.runs.get_mut(job) {
+                        run.releasing.remove(device);
+                        if *ok {
+                            if !run.released.iter().any(|d| d == device) {
+                                run.released.push(device.clone());
+                            }
+                            run.retry_release.remove(device);
+                        } else {
+                            run.retry_release.insert(device.clone(), now.saturating_add(30_000));
+                        }
+                    }
+                    if *ok {
+                        if let Some(login) = self.jobs.get(job).or_else(|| self.known_jobs.get(job)).map(|j| self.login_of(j)) {
+                            if let Some(state) = self.logins.get_mut(&login) {
+                                state.loaded = false;
+                            }
+                        }
+                    }
+                }
+                Input::CaptureRefused { job, epoch } => {
+                    if let Some(run) = self.runs.get_mut(job) {
+                        if run.capture_epoch == Some(*epoch) {
+                            run.capture_epoch = None;
+                            run.status = Status::Waiting;
+                            run.stopped = false;
+                            run.why = Some("stream".into());
+                            run.parts.retain(|p| !(p.device == self.me && p.epoch == *epoch && p.state == PartState::Going));
+                        }
+                    }
+                    if let Some(login) = self.jobs.get(job).or_else(|| self.known_jobs.get(job)).map(|j| self.login_of(j)) {
+                        if let Some(state) = self.logins.get_mut(&login) {
+                            state.loaded = false;
+                        }
+                    }
+                }
+                Input::Retry { job, tries, at } => {
+                    if let Some(run) = self.runs.get_mut(job) {
+                        run.replay_tries = *tries;
+                        run.replay_at = *at;
+                    }
+                }
                 Input::Purge { key } => {
                     acts.push(Act::Remove { key: key.clone() });
                 }
                 Input::Wake => {}
             }
         }
-        self.stop_dropped(&mut acts);
-        self.advance(now, &mut acts);
-        acts
+        self.stop_dropped(acts);
     }
 
     fn recompute(&mut self, now: i64) {
@@ -686,11 +778,13 @@ impl Coordinator {
             add(to);
         }
         let main_id = if !self.fleet.main.is_empty() {
-            self.fleet.main.clone()
+            Some(self.fleet.main.clone())
         } else {
-            self.devices.iter().find(|d| d.main).map(|d| d.id.clone()).unwrap_or_else(|| self.me.clone())
+            self.devices.iter().find(|d| d.main).map(|d| d.id.clone())
         };
-        add(&main_id);
+        if let Some(id) = main_id {
+            add(&id);
+        }
         for id in &self.fleet.order {
             add(id);
         }
@@ -698,18 +792,21 @@ impl Coordinator {
         for id in plan::turn(&adjusted, job) {
             add(&id);
         }
-        if order.is_empty() {
-            order.push(self.me.clone());
-        }
         order
     }
 
-    fn holder_wins(&self, job: &Job, a: &str, b: &str) -> bool {
-        let order = self.candidates(job);
-        let pos = |id: &str| order.iter().position(|x| x == id).unwrap_or(usize::MAX);
+    /// Equal-epoch tie break: the shared fleet's main and order, then the device id, the same on every device.
+    fn holder_wins(&self, _job: &Job, a: &str, b: &str) -> bool {
         if a == b {
             return true;
         }
+        let pos = |id: &str| -> usize {
+            if !self.fleet.main.is_empty() && id == self.fleet.main {
+                0
+            } else {
+                self.fleet.order.iter().position(|x| x == id).map(|i| i + 1).unwrap_or(usize::MAX)
+            }
+        };
         match pos(a).cmp(&pos(b)) {
             std::cmp::Ordering::Less => true,
             std::cmp::Ordering::Greater => false,
@@ -739,21 +836,52 @@ impl Coordinator {
             return false;
         }
         let blockers = self.blockers_with(job, released);
-        if blockers.is_empty() {
-            return false;
-        }
         let login = self.login_of(job);
         let allowed = self.logins.get(&login).map_or(1, |l| l.allowed.max(1));
-        let other_recordings = self.recordings_on(&login, &job.id);
-        blockers.len() + other_recordings >= allowed
+        self.occupied_on(&login, &job.id) >= allowed || (!blockers.is_empty() && blockers.len() + self.recordings_on(&login, &job.id) >= allowed)
     }
 
+    /// Local and remote recordings holding a stream on `login`, other than `except`.
     fn recordings_on(&self, login: &str, except: &str) -> usize {
-        self.runs
-            .iter()
-            .filter(|(id, r)| id.as_str() != except && r.capture_epoch.is_some())
-            .filter(|(id, _)| self.jobs.get(*id).is_some_and(|j| self.login_of(j) == login))
-            .count()
+        let mut jobs: BTreeSet<String> = BTreeSet::new();
+        for (id, r) in &self.runs {
+            if id.as_str() != except && r.capture_epoch.is_some() && r.status != Status::Done
+                && self.jobs.get(id).is_some_and(|j| self.login_of(j) == login) {
+                jobs.insert(id.clone());
+            }
+        }
+        for (id, lease) in &self.leases {
+            if id.as_str() == except || lease.holder.is_empty() || lease.holder == self.me { continue; }
+            if self.jobs.get(id).is_some_and(|j| self.login_of(j) == login)
+                && !self.runs.get(id).is_some_and(|r| r.status == Status::Done) {
+                jobs.insert(id.clone());
+            }
+        }
+        jobs.len()
+    }
+
+    /// Streams in use on `login`: this core's recordings, other devices' rows, reservations, streams still being released
+    /// by the provider, and the provider's fresh count, whichever is larger.
+    fn occupied_on(&self, login: &str, except: &str) -> usize {
+        let recordings = self.recordings_on(login, except);
+        match self.logins.get(login) {
+            None => recordings,
+            Some(l) => (l.in_use.max(l.viewers.len()) + recordings).max(l.counted.unwrap_or(0)),
+        }
+    }
+
+    /// Whether this device may open a paid capture on `login` now: fresh occupancy loaded, no unreleased blocker, room.
+    fn can_open(&self, job: &Job, released: &[String]) -> bool {
+        if !Self::uses_stream(job) {
+            return true;
+        }
+        let login = self.login_of(job);
+        let Some(l) = self.logins.get(&login) else { return false };
+        if !l.loaded {
+            return false;
+        }
+        let allowed = l.allowed.max(1);
+        self.blockers_with(job, released).is_empty() && self.occupied_on(&login, &job.id) < allowed
     }
 
     fn ask_targets_with(&self, job: &Job, released: &[String]) -> Vec<String> {
@@ -766,17 +894,30 @@ impl Coordinator {
         out
     }
 
-    fn release_blockers(&mut self, job: &Job, by: &Who, acts: &mut Vec<Act>) {
+    /// Tells each still-blocking device to let go of the key it really plays. A device counts as released only when
+    /// its stop has been positively confirmed, and the login occupancy is re-read before opening a stream.
+    fn release_blockers(&mut self, now: i64, job: &Job, by: &Who, acts: &mut Vec<Act>) {
         let already = self.runs.get(&job.id).map(|r| r.released.clone()).unwrap_or_default();
         let blockers = self.blockers_with(job, &already);
-        let key = stream_key(job);
         let Some(run) = self.runs.get_mut(&job.id) else { return };
         for v in blockers {
-            if v.who.device.is_empty() || run.released.contains(&v.who.device) {
+            let d = &v.who.device;
+            if d.is_empty() || run.released.contains(d) || run.releasing.contains(d) {
                 continue;
             }
-            run.released.push(v.who.device.clone());
-            acts.push(Act::Release { job: job.id.clone(), device: v.who.device, key: key.clone(), by: by.clone() });
+            if run.retry_release.get(d).is_some_and(|at| now < *at) {
+                continue;
+            }
+            let key = if !v.key.is_empty() {
+                v.key.clone()
+            } else if !v.source.is_empty() && !v.stream.is_empty() {
+                format!("live|{}|{}", v.source, v.stream)
+            } else {
+                stream_key(job)
+            };
+            run.releasing.insert(d.clone());
+            run.retry_release.remove(d);
+            acts.push(Act::Release { job: job.id.clone(), device: d.clone(), key, by: by.clone() });
         }
     }
 
@@ -861,7 +1002,7 @@ impl Coordinator {
             Answer::Record => {
                 Self::save_act(now, &self.me, job_id, "record", &fixed, acts);
                 self.drop_ask_record(job_id, &fixed.device, acts);
-                self.release_blockers(&job, &fixed, acts);
+                self.release_blockers(now, &job, &fixed, acts);
             }
         }
     }
@@ -903,6 +1044,8 @@ impl Coordinator {
             run.end = job.end;
             run.status = Status::Replay;
             run.replay = true;
+            run.replay_at = job.end;
+            run.replay_tries = 0;
             run.stopped = false;
             run.why = Some(why.to_string());
             run.by = Some(by);
@@ -971,6 +1114,8 @@ impl Coordinator {
                     run.choice_by = Some(by.clone());
                     run.choice_at = now;
                     run.released.clear();
+                    run.releasing.clear();
+                    run.retry_release.clear();
                     if stopping {
                         run.pending_restart = true;
                     }
@@ -1000,7 +1145,7 @@ impl Coordinator {
                     acts.push(Act::Heartbeat { lease, at: now, parts, bytes: 0 });
                 }
                 let by = by.clone();
-                self.release_blockers(&job, &by, acts);
+                self.release_blockers(now, &job, &by, acts);
             }
         }
     }
@@ -1026,6 +1171,27 @@ impl Coordinator {
             let max = self.max_epoch.entry(lease.job.clone()).or_insert(0);
             *max = (*max).max(lease.epoch);
         }
+        // Only a changed heartbeat or lease from the holder counts as life: a snapshot replayed because some other
+        // record changed must not keep a dead recorder looking alive.
+        let fresh = match extra {
+            Some((at, _, bytes)) => {
+                let key = (lease.holder.clone(), lease.epoch, *at, *bytes);
+                let new = self.beats.get(&lease.job) != Some(&key)
+                    && self.beats.get(&lease.job).is_none_or(|(h, e, a, b)| h != &lease.holder || *e != lease.epoch || *a < *at || (*a == *at && *b != *bytes));
+                if accept && new {
+                    self.beats.insert(lease.job.clone(), key);
+                }
+                new
+            }
+            None => {
+                let key = (lease.holder.clone(), lease.epoch, lease.until);
+                let new = self.leases_seen.get(&lease.job) != Some(&key);
+                if accept && new {
+                    self.leases_seen.insert(lease.job.clone(), key);
+                }
+                new
+            }
+        };
         let local_epoch = self.runs.get(&lease.job).and_then(|r| r.capture_epoch);
         {
             let run = self.runs.entry(lease.job.clone()).or_default();
@@ -1033,7 +1199,9 @@ impl Coordinator {
                 run.job = lease.job.clone();
             }
             if accept {
-                run.seen = now;
+                if fresh {
+                    run.seen = now;
+                }
                 if let Some((_, parts, bytes)) = extra {
                     for p in parts {
                         push_part(&mut run.parts, p.clone());
@@ -1241,6 +1409,7 @@ impl Coordinator {
             run.capture_epoch = None;
             run.stopped = false;
             acts.push(Act::Unmark { job: job_id.to_string() });
+            acts.push(Act::Free { job: job_id.to_string(), epoch });
             if run.pending_restart {
                 run.pending_restart = false;
                 run.status = Status::Planned;
@@ -1262,20 +1431,71 @@ impl Coordinator {
         let lease_holder = self.leases.get(job_id).cloned();
         let finalize = lease_holder.as_ref().map_or(is_mine, |l| l.holder == device && l.epoch == epoch && device == self.me)
             || lease_holder.as_ref().is_some_and(|l| l.holder == self.me && l.epoch == epoch);
-        if matches!(ending, Ending::Refused) && job.archive && run.parts.is_empty() {
-            run.status = Status::Replay;
-            run.replay = true;
-            run.job = job_id.to_string();
-            run.at = job.at;
-            run.end = job.end;
-            run.why = Some("stream".into());
-            run.stopped = false;
-            self.pinned.insert(job_id.to_string(), job.clone());
-            self.ignore_done.insert(job_id.to_string());
-            let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
-            self.remove_asks(job_id, extra, acts);
-            self.runs.insert(job_id.to_string(), run);
-            return;
+        if matches!(ending, Ending::Refused | Ending::Denied) && run.parts.is_empty() {
+            let permanent = matches!(ending, Ending::Denied);
+            if permanent && (run.replay || job.archive) {
+                // A refusal that retrying cannot mend ends the job now.
+                run.status = Status::Done;
+                run.replay = false;
+                run.why = Some("refused".into());
+                let finished = Finished { job: job_id.to_string(), title: job.title.clone(), episode: job.episode.clone(), at: job.at, end: job.end, device: self.me.clone(), state: JobState::Missed, why: Some("refused".into()), by: self.rule_by(&job), parts: run.parts.clone(), bytes: run.bytes };
+                self.finished.insert(job_id.to_string(), finished.clone());
+                self.pinned.remove(job_id);
+                self.ignore_done.remove(job_id);
+                self.following.retain(|x| x != job_id);
+                let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
+                self.remove_asks(job_id, extra, acts);
+                acts.push(Act::Remove { key: format!("retry|{job_id}") });
+                if is_mine { acts.push(Act::Done(finished)); }
+                acts.push(Act::Unmark { job: job_id.to_string() });
+                self.runs.insert(job_id.to_string(), run);
+                return;
+            }
+            if run.replay && !permanent {
+                run.replay_tries = run.replay_tries.saturating_add(1);
+                if run.replay_tries >= REPLAY_TRIES {
+                    run.status = Status::Done;
+                    run.replay = false;
+                    run.why = Some("stream".into());
+                    let finished = Finished { job: job_id.to_string(), title: job.title.clone(), episode: job.episode.clone(), at: job.at, end: job.end, device: self.me.clone(), state: JobState::Missed, why: Some("stream".into()), by: self.rule_by(&job), parts: run.parts.clone(), bytes: run.bytes };
+                    self.finished.insert(job_id.to_string(), finished.clone());
+                    self.pinned.remove(job_id);
+                    self.ignore_done.remove(job_id);
+                    self.following.retain(|x| x != job_id);
+                    let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
+                    self.remove_asks(job_id, extra, acts);
+                    acts.push(Act::Remove { key: format!("retry|{job_id}") });
+                    if is_mine { acts.push(Act::Done(finished)); }
+                    acts.push(Act::Unmark { job: job_id.to_string() });
+                    self.runs.insert(job_id.to_string(), run);
+                    return;
+                }
+                run.replay_at = now.saturating_add(replay_backoff(run.replay_tries));
+                run.status = Status::Replay;
+                run.replay = true;
+                run.why = Some("stream".into());
+                run.stopped = false;
+                acts.push(Act::Save { key: format!("retry|{job_id}"), value: json!({ "job": job_id, "tries": run.replay_tries, "at": run.replay_at }) });
+                self.runs.insert(job_id.to_string(), run);
+                return;
+            }
+            if !permanent && job.archive {
+                run.status = Status::Replay;
+                run.replay = true;
+                run.replay_tries = 0;
+                run.replay_at = job.end;
+                run.job = job_id.to_string();
+                run.at = job.at;
+                run.end = job.end;
+                run.why = Some("stream".into());
+                run.stopped = false;
+                self.pinned.insert(job_id.to_string(), job.clone());
+                self.ignore_done.insert(job_id.to_string());
+                let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
+                self.remove_asks(job_id, extra, acts);
+                self.runs.insert(job_id.to_string(), run);
+                return;
+            }
         }
         if !finalize {
             run.status = Status::Recording;
@@ -1445,30 +1665,42 @@ impl Coordinator {
                     self.following.retain(|x| x != &id);
                     let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                     self.remove_asks(&id, extra, acts);
+                    acts.push(Act::Remove { key: format!("retry|{id}") });
                     acts.push(Act::Done(finished));
                     acts.push(Act::Unmark { job: id.clone() });
                     self.runs.insert(id, run);
                     continue;
                 }
-                if now >= job.end && run.capture_epoch.is_none() && !run.stopped {
-                    let login = self.login_of(&job);
-                    let used = self.logins.get(&login).is_some_and(|l| !l.viewers.is_empty());
-                    let busy = self.recordings_on(&login, &id) > 0;
-                    if !used && !busy {
-                        let epoch = self.next_epoch(&id);
-                        let lease = Lease { job: id.clone(), holder: self.me.clone(), epoch, until: Some(job.until) };
-                        self.leases.insert(id.clone(), lease.clone());
+                if now >= job.end && now >= run.replay_at && run.capture_epoch.is_none() && !run.stopped {
+                    // Replays take the same exclusive lease and deterministic roster order as live jobs.
+                    if self.leases.get(&id).is_none() {
+                        let order = self.candidates(&job);
+                        if order.first().map(String::as_str) == Some(self.me.as_str()) {
+                            let epoch = self.next_epoch(&id);
+                            let lease = Lease { job: id.clone(), holder: self.me.clone(), epoch, until: Some(job.until) };
+                            self.leases.insert(id.clone(), lease.clone());
+                            run.beat = now;
+                            run.seen = now;
+                            acts.push(Act::Claim { lease: lease.clone(), until: job.until });
+                            acts.push(Act::Heartbeat { lease, at: now, parts: run.parts.clone(), bytes: run.bytes });
+                        }
+                    }
+                    let holder = self.leases.get(&id).cloned();
+                    let mine = holder.as_ref().is_some_and(|l| l.holder == self.me);
+                    if mine && self.can_open(&job, &run.released) {
+                        let epoch = holder.as_ref().map_or(0, |l| l.epoch);
                         run.capture_epoch = Some(epoch);
                         run.status = Status::Recording;
                         run.stopped = false;
                         run.beat = now;
                         run.seen = now;
+                        run.replay_at = 0;
+                        run.replay_tries = 0;
                         run.stop_at = now.saturating_add(job.end.saturating_sub(job.at).max(MIN));
                         run.parts.push(Part { job: id.clone(), index: 0, device: self.me.clone(), epoch, root: String::new(), file: String::new(), bytes: 0, started: now, ended: 0, state: PartState::Going, why: None });
                         let extra: Vec<String> = run.asked_soon.drain(..).chain(run.asked_now.drain(..)).collect();
                         self.remove_asks(&id, extra, acts);
-                        acts.push(Act::Claim { lease: lease.clone(), until: job.until });
-                        acts.push(Act::Heartbeat { lease, at: now, parts: run.parts.clone(), bytes: run.bytes });
+                        acts.push(Act::Remove { key: format!("retry|{id}") });
                         acts.push(Act::Start { job: job.clone(), device: self.me.clone(), epoch, replay: true });
                     }
                 }
@@ -1486,7 +1718,6 @@ impl Coordinator {
                 }
                 let released = run.released.clone();
                 let conflict = self.conflict_with(&job, &released);
-                let blockers = self.blockers_with(&job, &released);
                 let targets = if conflict { self.ask_targets_with(&job, &released) } else { Vec::new() };
                 match round {
                     Some(Clash::Soon) => {
@@ -1507,14 +1738,6 @@ impl Coordinator {
                             self.runs.insert(id.clone(), run);
                             self.cancel_airing(now, &job, by, "kept watching", true, false, acts);
                             continue;
-                        }
-                        let by = run.choice_by.clone().unwrap_or_else(|| self.rule_by(&job));
-                        for v in blockers {
-                            if v.who.device.is_empty() || run.released.contains(&v.who.device) {
-                                continue;
-                            }
-                            run.released.push(v.who.device.clone());
-                            acts.push(Act::Release { job: id.clone(), device: v.who.device, key: stream_key(&job), by: by.clone() });
                         }
                     }
                     _ => {}
@@ -1541,7 +1764,7 @@ impl Coordinator {
                             if me_pos == 0 {
                                 true
                             } else {
-                                now >= job.from.saturating_add(STALE.saturating_mul(me_pos as i64))
+                                now >= job.from.saturating_add(STALE.saturating_mul((me_pos + 1) as i64))
                             }
                         }
                         Some(cur) if cur.holder == self.me => cur.epoch == self.max_epoch.get(&id).copied().unwrap_or(cur.epoch),
@@ -1569,11 +1792,33 @@ impl Coordinator {
             let mine = holder.as_ref().is_some_and(|l| l.holder == self.me);
             if mine && run.capture_epoch.is_none() && !run.stopped && now >= job.from && now < job.until && matches!(run.status, Status::Planned | Status::Waiting | Status::Recording) {
                 let epoch = holder.as_ref().map_or(0, |l| l.epoch);
-                let login = self.login_of(&job);
-                let blockers = self.blockers_with(&job, &run.released);
-                let other = self.recordings_on(&login, &id);
-                let allowed = self.logins.get(&login).map_or(1, |l| l.allowed.max(1));
-                let slot = !Self::uses_stream(&job) || blockers.len() + other < allowed;
+                // At the decision deadline release only the playback keys that really block, and wait for confirmation.
+                let released = run.released.clone();
+                if self.conflict_with(&job, &released) {
+                    let login = self.login_of(&job);
+                    let allow = self.logins.get(&login).map_or(1, |l| l.allowed.max(1));
+                    if self.occupied_on(&login, &id) >= allow {
+                        let blockers = self.blockers_with(&job, &released);
+                        for v in blockers {
+                            let d = v.who.device.clone();
+                            if d.is_empty() || run.released.contains(&d) || run.releasing.contains(&d) || run.retry_release.get(&d).is_some_and(|at| now < *at) {
+                                continue;
+                            }
+                            let key = if !v.key.is_empty() {
+                                v.key.clone()
+                            } else if !v.source.is_empty() && !v.stream.is_empty() {
+                                format!("live|{}|{}", v.source, v.stream)
+                            } else {
+                                stream_key(&job)
+                            };
+                            let by = run.choice_by.clone().unwrap_or_else(|| self.rule_by(&job));
+                            run.releasing.insert(d.clone());
+                            run.retry_release.remove(&d);
+                            acts.push(Act::Release { job: id.clone(), device: d, key, by });
+                        }
+                    }
+                }
+                let slot = self.can_open(&job, &run.released);
                 if slot {
                     let beat_due = run.beat != now;
                     run.status = Status::Recording;
@@ -1676,6 +1921,7 @@ fn natural_ending(end: capture::End) -> (Ending, Option<String>) {
         capture::End::Incomplete(_) => (Ending::Incomplete, None),
         capture::End::Lost(_) => (Ending::Lost, None),
         capture::End::Full => (Ending::Full, None),
+        capture::End::Refused(code) if matches!(code, 401 | 403) => (Ending::Denied, None),
         capture::End::Refused(_) => (Ending::Refused, None),
     }
 }
@@ -1725,6 +1971,7 @@ fn stop_ending(end: capture::End, why: StopWhy) -> (Ending, Option<String>) {
         capture::End::Incomplete(_) => (Ending::Incomplete, None),
         capture::End::Lost(_) => (Ending::Lost, None),
         capture::End::Full => (Ending::Full, None),
+        capture::End::Refused(code) if matches!(code, 401 | 403) => (Ending::Denied, None),
         capture::End::Refused(_) => (Ending::Refused, None),
     }
 }
@@ -1738,7 +1985,12 @@ fn ending_why(ending: Ending, why: Option<&str>) -> Option<String> {
         Ending::Incomplete | Ending::Lost => Some("network".into()),
         Ending::Full => Some("disk".into()),
         Ending::Refused => Some("stream".into()),
+        Ending::Denied => Some("refused".into()),
     }
+}
+
+fn replay_backoff(tries: u32) -> i64 {
+    REPLAY_BACKOFF.saturating_mul(1i64 << tries.saturating_sub(1).min(4))
 }
 
 fn stream_key(job: &Job) -> String {
@@ -1808,10 +2060,20 @@ fn refresh_records(link: &crate::link::Link, last: &mut Option<Vec<(String, Valu
 
 /// Turns changed `rec` records into coordinator inputs and always reports this device's current room and folder, so
 /// an unchanged wake copies no records yet a device that has since gained room or a folder can still take work.
-fn record_inputs_for(
+fn recorder_from_device(d: &Value) -> Option<Recorder> {
+    let id = d["id"].as_str().filter(|s| !s.is_empty())?;
+    let kind = Device::of_kind(d["kind"].as_str().unwrap_or(""));
+    let p = &d["presence"];
+    let able = p["canRecord"].as_bool().or_else(|| p["able"].as_bool().map(|a| a && p["folder"].as_bool().unwrap_or(true))).unwrap_or(kind != Device::Tv);
+    let folder = p["folder"].as_bool().unwrap_or(kind != Device::Tv);
+    Some(Recorder { id: id.to_string(), kind, able, main: false, free: p["free"].as_u64().unwrap_or(0), folder })
+}
+
+fn record_inputs_with(
     link: &crate::link::Link,
     me: &str,
     mut recorder: Recorder,
+    peers: &[Recorder],
     seen_acts: &mut std::collections::BTreeSet<String>,
     seen_done: &mut BTreeMap<String, Value>,
     last: &mut Option<Vec<(String, Value)>>,
@@ -1829,8 +2091,28 @@ fn record_inputs_for(
             _ => None,
         })
         .unwrap_or_default();
-    recorder.main = fleet.main.is_empty() || fleet.main == me;
-    inputs.push(Input::Devices(vec![recorder]));
+    // The roster is shared and ordered by device id; with no fleet main nobody calls itself main, and plan::turn's
+    // stable order picks the same first device everywhere.
+    recorder.main = !fleet.main.is_empty() && fleet.main == me;
+    let mut roster: Vec<Recorder> = peers.iter().filter(|p| p.id != me).cloned().collect();
+    for p in &mut roster {
+        p.main = !fleet.main.is_empty() && fleet.main == p.id;
+    }
+    roster.push(recorder);
+    roster.sort_by(|a, b| a.id.cmp(&b.id));
+    inputs.push(Input::Devices(roster));
+}
+
+fn record_inputs_for(
+    link: &crate::link::Link,
+    me: &str,
+    recorder: Recorder,
+    seen_acts: &mut std::collections::BTreeSet<String>,
+    seen_done: &mut BTreeMap<String, Value>,
+    last: &mut Option<Vec<(String, Value)>>,
+    inputs: &mut Vec<Input>,
+) {
+    record_inputs_with(link, me, recorder, &[], seen_acts, seen_done, last, inputs);
 }
 
 static EVENTS: OnceLock<(Mutex<Vec<Input>>, Condvar)> = OnceLock::new();
@@ -2135,6 +2417,13 @@ fn rec_inputs(rec: &[(String, Value)], me: &str, seen_acts: &mut std::collection
             } else if value["device"].as_str() == Some(me) {
                 later.push(Input::Follow { job, device: me.to_string() });
             }
+        } else if key.starts_with("retry|") {
+            let job = value["job"].as_str().map(str::to_string).unwrap_or_else(|| key.strip_prefix("retry|").unwrap_or("").to_string());
+            let tries = value["tries"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+            let at = value["at"].as_i64().unwrap_or(0);
+            if !job.is_empty() {
+                later.push(Input::Retry { job, tries, at });
+            }
         } else if key.starts_with("act|") {
             act_keys.insert(key.clone());
             // Only the actor's own record is applied; echoes another device saved carry a different origin.
@@ -2197,25 +2486,32 @@ fn run_loop(core: Arc<crate::Core>) {
             }
         }
         let now = crate::link::now_ms();
-        // Records first: a control queued before the first round must find the jobs it names.
+        // Records and recovery first: apply the schedule before deciding which login tables are needed, so a job
+        // already inside its window cannot start without fresh occupancy.
         let mut inputs = Vec::new();
         machine.record_inputs(&mut inputs, &mut last_recs);
         if !recovered.is_empty() {
             inputs.extend(std::mem::take(&mut recovered));
         }
         inputs.extend(drain_events());
-        let replay_due = machine.coord.runs().values().any(|r| r.status == Status::Replay && r.replay && now >= r.end);
-        if machine.coord.near_stream(now) && (now.saturating_sub(last_use) >= 20_000 || replay_due) {
+        let mut acts = Vec::new();
+        machine.coord.apply(now, &inputs, &mut acts);
+        let replay_due = machine.coord.runs().values().any(|r| r.status == Status::Replay && r.replay && now >= r.replay_at.max(r.end));
+        let need_use = machine.coord.needs_use();
+        if (machine.coord.near_stream(now) && (now.saturating_sub(last_use) >= 20_000 || replay_due)) || need_use {
             last_use = now;
-            machine.use_inputs(&mut inputs);
+            let mut uses = Vec::new();
+            machine.use_inputs(&mut uses);
+            machine.coord.apply(now, &uses, &mut acts);
+            inputs.extend(uses);
         }
         let active = machine.captures.keys().map(|(j, _)| j.clone()).collect::<Vec<_>>();
         if active.iter().any(|j| machine.coord.run(j).is_some_and(|r| r.capture_epoch.is_some())) {
             let free = crate::library::free_bytes_kept(&machine.active_folder());
-            inputs.push(Input::Disk { free });
+            machine.coord.apply(now, &[Input::Disk { free }], &mut acts);
         }
         machine.sync_library_progress(&inputs);
-        let acts = machine.coord.step(now, &inputs);
+        machine.coord.advance(now, &mut acts);
         for act in acts {
             machine.carry(act);
         }
@@ -2295,7 +2591,9 @@ impl Machine {
 
     fn record_inputs(&mut self, inputs: &mut Vec<Input>, last: &mut Option<Vec<(String, Value)>>) {
         let recorder = local_recorder(&self.core);
-        record_inputs_for(&self.core.link, &self.me, recorder, &mut self.seen_acts, &mut self.seen_done, last, inputs);
+        let cached = self.core.lan.recording_devices_cached();
+        let peers: Vec<Recorder> = cached.as_array().into_iter().flatten().filter_map(recorder_from_device).collect();
+        record_inputs_with(&self.core.link, &self.me, recorder, &peers, &mut self.seen_acts, &mut self.seen_done, last, inputs);
     }
 
     /// A growing part the media library has not seen yet, or a newer one after a break, goes into it once.
@@ -2354,10 +2652,13 @@ impl Machine {
                         },
                         source,
                         stream,
+                        key: r["key"].as_str().unwrap_or("").to_string(),
                     })
                 })
                 .collect();
-            inputs.push(Input::Use { login: key.clone(), allowed, viewers });
+            let reading = crate::logins::reading_of(l, &self.me);
+            let in_use = reading.watching.saturating_add(reading.reserved).saturating_add(reading.ended);
+            inputs.push(Input::Use { login: key.clone(), allowed, viewers, in_use, counted: reading.counted });
         }
     }
 
@@ -2381,9 +2682,27 @@ impl Machine {
                 self.send_near(near);
             }
             Act::Start { job, device, epoch, replay } => {
-                if device == self.me {
-                    self.start_capture(job, epoch, replay);
+                if device != self.me {
+                    return;
                 }
+                if Coordinator::uses_stream(&job) {
+                    let key = capture_key(&job, replay);
+                    let id = epoch.to_string();
+                    let session = format!("rec|{}|{}", job.id, epoch);
+                    let pane = crate::logins::Reserving {
+                        id: id.clone(), key: key.clone(), playlist: job.source.clone(),
+                        title: job.title.clone(), detail: String::new(), live: !replay,
+                    };
+                    let allow = crate::logins::reserve(self.core.as_ref(), &session, &[pane]);
+                    if !allow.is_some_and(|a| a.iter().any(|x| x == &id)) {
+                        feed(Input::CaptureRefused { job: job.id.clone(), epoch });
+                        return;
+                    }
+                    if let Some(login) = self.core.api.login_of_playlist(self.core.as_ref(), &job.source) {
+                        crate::logins::bound_opening(self.core.as_ref(), &login, &key);
+                    }
+                }
+                self.start_capture(job, epoch, replay);
             }
             Act::Stop { job, epoch, why } => self.stop_capture(&job, epoch, why),
             Act::Ask { job, to, round, title, at } => {
@@ -2401,14 +2720,19 @@ impl Machine {
                     }));
                 }
             }
-            Act::Release { job: _, device, key, by } => {
+            Act::Release { job, device, key, by } => {
                 let core = self.core.clone();
                 std::thread::spawn(move || {
                     let body = json!({ "k": key, "device": device, "by": by });
-                    if let Ok(text) = serde_json::to_vec(&body) {
-                        let _ = crate::logins::stop(core.as_ref(), Some(text.as_slice()));
-                    }
+                    let ok = serde_json::to_vec(&body).ok().and_then(|text| {
+                        let (_, answer) = crate::logins::stop(core.as_ref(), Some(text.as_slice()));
+                        Some(answer["ok"].as_bool() == Some(true))
+                    }).unwrap_or(false);
+                    feed(Input::Released { job, device, key, ok });
                 });
+            }
+            Act::Free { job, epoch } => {
+                crate::logins::release_reserved(self.core.as_ref(), &format!("rec|{job}|{epoch}"));
             }
             Act::Follow { job, device } => {
                 let value = json!({ "job": job, "device": device });
@@ -2675,16 +2999,22 @@ mod tests {
                 Recorder { id: "tv".into(), kind: Device::Tv, able: true, main: false, free: ROOM, folder: true },
             ]),
             Input::Jobs(jobs),
+            used("src", 1, vec![]),
         ]);
         c
     }
 
     fn used(login: &str, allowed: usize, viewers: Vec<Viewer>) -> Input {
-        Input::Use { login: login.into(), allowed, viewers }
+        let in_use = viewers.len();
+        Input::Use { login: login.into(), allowed, viewers, in_use, counted: None }
+    }
+
+    fn busy(login: &str, allowed: usize, viewers: Vec<Viewer>, in_use: usize, counted: Option<usize>) -> Input {
+        Input::Use { login: login.into(), allowed, viewers, in_use, counted }
     }
 
     fn watcher(device: &str, source: &str, stream: &str) -> Viewer {
-        Viewer { who: who(device, device), source: source.into(), stream: stream.into() }
+        Viewer { who: who(device, device), source: source.into(), stream: stream.into(), key: format!("live|{source}|{stream}") }
     }
 
     fn has_start(acts: &[Act], job: &str) -> Option<u64> {
@@ -2749,9 +3079,19 @@ mod tests {
     #[test]
     fn split_brain_stops_the_lower_priority_device_and_keeps_both_parts_in_order() {
         let j = job("j1", T0, "src", "one");
-        let mut main = ready("main", vec![j.clone()], T0 - HOUR);
-        let mut phone = ready("phone", vec![j.clone()], T0 - HOUR);
-        // Partitioned devices both start at T0 with epoch 1 (phone has no knowledge of main's lease).
+        // Partitioned devices, each with only itself in its view, both start at T0 with epoch 1.
+        let solo = |me: &str| {
+            let mut c = Coordinator::new(me);
+            c.step(T0 - HOUR, &[
+                Input::Fleet(Fleet::default()),
+                Input::Devices(vec![Recorder { id: me.into(), kind: if me == "main" { Device::Desktop } else { Device::Phone }, able: true, main: false, free: ROOM, folder: true }]),
+                Input::Jobs(vec![j.clone()]),
+                used("src", 1, vec![]),
+            ]);
+            c
+        };
+        let mut main = solo("main");
+        let mut phone = solo("phone");
         let a = main.step(T0, &[]);
         let b = phone.step(T0, &[]);
         let e_main = has_start(&a, "j1").expect("main starts");
@@ -2810,10 +3150,16 @@ mod tests {
         let now_at = T0 - 2 * MIN - MIN;
         let acts = c.step(now_at, &[]);
         assert!(acts.iter().any(|a| matches!(a, Act::Ask { round: Clash::Now, to, .. } if to == &vec!["tv".to_string()])));
-        let rel = acts.iter().any(|a| matches!(a, Act::Release { device, .. } if device == "tv"));
-        assert!(rel, "no answer releases the watcher");
-        let start = c.step(T0, &[]);
-        assert!(has_start(&start, "j1").is_some(), "no answer records at the padded start");
+        assert!(acts.iter().all(|a| !matches!(a, Act::Release { .. })), "the watcher keeps the whole advertised minute");
+        // At the padded start with no answer the release goes to the key the watcher really plays, and capture waits.
+        let deadline = c.step(T0, &[]);
+        assert!(deadline.iter().any(|a| matches!(a, Act::Release { device, key, .. } if device == "tv" && key == "live|src|other")));
+        assert!(has_start(&deadline, "j1").is_none(), "capture waits for the stop confirmation");
+        let start = c.step(T0, &[
+            Input::Released { job: "j1".into(), device: "tv".into(), key: "live|src|other".into(), ok: true },
+            used("src", 1, vec![]),
+        ]);
+        assert!(has_start(&start, "j1").is_some(), "no answer records once the watcher really let go");
         // With a spare stream there is no clash and no ask.
         let mut c2 = ready("main", vec![j.clone()], T0 - HOUR);
         let quiet = c2.step(soon, &[used("src", 2, v)]);
@@ -2873,8 +3219,12 @@ mod tests {
         let now_at = T0 - 2 * MIN - MIN;
         c.step(now_at - 5000, &[used("src", 1, vec![watcher("tv", "src", "other")])]);
         let ans = c.step(now_at, &[Input::Answer { job: "j1".into(), device: "tv".into(), choice: Answer::Record, by: who("tv", "Ann") }]);
-        assert!(ans.iter().any(|a| matches!(a, Act::Release { device, .. } if device == "tv")));
-        let start = c.step(T0, &[]);
+        assert!(ans.iter().any(|a| matches!(a, Act::Release { device, key, .. } if device == "tv" && key == "live|src|other")));
+        assert!(c.step(T0, &[]).iter().all(|a| !matches!(a, Act::Start { .. })), "an unconfirmed stop still blocks");
+        let start = c.step(T0 + 1, &[
+            Input::Released { job: "j1".into(), device: "tv".into(), key: "live|src|other".into(), ok: true },
+            used("src", 1, vec![]),
+        ]);
         assert!(has_start(&start, "j1").is_some());
     }
 
@@ -2909,9 +3259,16 @@ mod tests {
         let acts = c.step(from - SOON, &[used("src", 1, vec![same.clone()])]);
         assert!(acts.iter().any(|a| matches!(a, Act::Ask { to, round: Clash::Soon, .. } if to == &vec!["tv".to_string()])));
         assert!(acts.iter().all(|a| !matches!(a, Act::Follow { .. })));
-        let rel = c.step(from - NOW, &[]);
+        let asked = c.step(from - NOW, &[]);
+        assert!(asked.iter().any(|a| matches!(a, Act::Ask { round: Clash::Now, .. })));
+        assert!(asked.iter().all(|a| !matches!(a, Act::Release { .. })), "the watch gets the response minute");
+        let rel = c.step(from, &[used("src", 1, vec![same])]);
         assert!(rel.iter().any(|a| matches!(a, Act::Release { device, key, .. } if device == "tv" && key == "live|src|one")));
-        let start = c.step(from, &[used("src", 1, vec![same])]);
+        assert!(has_start(&rel, "j1").is_none());
+        let start = c.step(from + 1, &[
+            Input::Released { job: "j1".into(), device: "tv".into(), key: "live|src|one".into(), ok: true },
+            used("src", 1, vec![]),
+        ]);
         assert!(start.iter().any(|a| matches!(a, Act::Start { job, .. } if job.id == "j1")));
         assert!(start.iter().all(|a| !matches!(a, Act::Follow { .. })));
         let watch = c.step(from + 5000, &[Input::Watch { device: "phone".into(), source: "src".into(), stream: "one".into() }]);
@@ -3260,6 +3617,7 @@ mod tests {
             Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
             Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
             Input::Rules { rules: vec![r], airings: vec![a], done: vec![] },
+            used("src", 1, vec![]),
         ]);
         let jid = c.jobs.keys().next().cloned().expect("planned job");
         c.step(T0 - 3 * MIN, &[Input::Control { job: jid.clone(), action: Control::Stop, by: who("phone", "Ann") }]);
@@ -3726,6 +4084,7 @@ mod tests {
             Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
             Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
             Input::Rules { rules: vec![r.clone()], airings: vec![a.clone()], done: vec![] },
+            used("src", 1, vec![]),
         ]);
         let jid = c.jobs.keys().next().cloned().expect("planned job");
         let job = c.jobs.get(&jid).unwrap().clone();
@@ -3762,6 +4121,7 @@ mod tests {
             Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
             Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
             Input::Rules { rules: vec![r], airings: vec![a], done: vec![] },
+            used("src", 1, vec![]),
         ]);
         let jid = c.jobs.keys().next().cloned().expect("planned job");
         let job = c.jobs.get(&jid).unwrap().clone();
@@ -3936,6 +4296,165 @@ mod tests {
         assert!(machine.captures.get(&("j1".into(), 1)).is_none_or(|r| r.finished.load(Ordering::Acquire)));
         let _ = serving.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_fleet_shares_one_roster_and_only_its_first_candidate_claims() {
+        let dir = std::env::temp_dir().join(format!("jasktv-run-roster-{}-{}", std::process::id(), crate::link::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = crate::link::Link::load(dir.join("state.json"), "", 0, "full", vec![]);
+        let local = Recorder { id: "phone".into(), kind: Device::Phone, able: true, main: true, free: ROOM, folder: true };
+        let peer = Recorder { id: "desk".into(), kind: Device::Desktop, able: true, main: true, free: ROOM, folder: true };
+        let mut seen = BTreeSet::new();
+        let mut seen_done = BTreeMap::new();
+        let mut last = None;
+        let mut inputs = Vec::new();
+        record_inputs_with(&link, "phone", local, &[peer.clone()], &mut seen, &mut seen_done, &mut last, &mut inputs);
+        let roster = inputs.iter().find_map(|i| match i { Input::Devices(d) => Some(d.clone()), _ => None }).expect("roster");
+        assert_eq!(roster.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["desk", "phone"]);
+        assert!(roster.iter().all(|d| !d.main), "an empty fleet marks nobody main");
+
+        let j = job("j1", T0, "src", "one");
+        let set_up = |me: &str| {
+            let mut c = Coordinator::new(me);
+            c.step(T0 - HOUR, &[
+                Input::Fleet(Fleet::default()),
+                Input::Devices(roster.clone()),
+                Input::Jobs(vec![j.clone()]),
+                used("src", 1, vec![]),
+            ]);
+            c
+        };
+        let mut desk = set_up("desk");
+        let mut phone = set_up("phone");
+        let d = desk.step(T0, &[]);
+        let p = phone.step(T0, &[]);
+        assert_eq!(has_start(&d, "j1"), Some(1));
+        assert!(has_start(&p, "j1").is_none(), "a lower candidate waited instead of opening a second stream");
+        assert_eq!((desk.leases.get("j1").map(|l| l.holder.as_str()), phone.leases.get("j1").map(|l| l.holder.as_str())), (Some("desk"), None));
+        // Equal epochs resolve to the same holder on both devices, whatever roster each had.
+        let a = Lease { job: "j1".into(), holder: "desk".into(), epoch: 1, until: None };
+        let b = Lease { job: "j1".into(), holder: "phone".into(), epoch: 1, until: None };
+        phone.step(T0 + 1, &[Input::Lease(b.clone()), Input::Lease(a.clone())]);
+        desk.step(T0 + 1, &[Input::Lease(a.clone()), Input::Lease(b.clone())]);
+        assert_eq!(phone.leases.get("j1").map(|l| l.holder.as_str()), Some("desk"));
+        assert_eq!(desk.leases.get("j1").map(|l| l.holder.as_str()), Some("desk"));
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_or_unconfirmed_release_keeps_blocking_and_a_fresh_use_starts_after_confirmation() {
+        let j = job("j1", T0, "src", "one");
+        let mut c = ready("main", vec![j], T0 - HOUR);
+        let v = vec![watcher("tv", "src", "other")];
+        c.step(j.from - SOON, &[used("src", 1, v.clone())]);
+        let deadline = c.step(T0, &[]);
+        assert!(deadline.iter().any(|a| matches!(a, Act::Release { device, key, .. } if device == "tv" && key == "live|src|other")));
+        // The stop came back failed: the viewer still blocks, and no new release is sent before the retry wait.
+        let failed = c.step(T0 + 100, &[
+            Input::Released { job: "j1".into(), device: "tv".into(), key: "live|src|other".into(), ok: false },
+            used("src", 1, v.clone()),
+        ]);
+        assert!(has_start(&failed, "j1").is_none());
+        assert!(failed.iter().all(|a| !matches!(a, Act::Release { .. })));
+        // Confirmed stop still waits for fresh occupancy rather than trusting the old viewer list.
+        let confirmed = c.step(T0 + 200, &[Input::Released { job: "j1".into(), device: "tv".into(), key: "live|src|other".into(), ok: true }]);
+        assert!(has_start(&confirmed, "j1").is_none(), "old occupancy would still count the viewer it removed");
+        let start = c.step(T0 + 300, &[used("src", 1, vec![])]);
+        assert!(has_start(&start, "j1").is_some());
+    }
+
+    #[test]
+    fn recording_admission_counts_provider_connections_reservations_and_remote_captures() {
+        let j = job("j1", T0, "src", "one");
+        let busy_counted = ready("main", vec![j.clone()], T0 - HOUR);
+        let mut c = busy_counted;
+        let a = c.step(T0, &[busy("src", 1, vec![], 0, Some(1))]);
+        assert!(has_start(&a, "j1").is_none(), "a closed stream still counted blocks a paid capture");
+        let b = c.step(T0 + 1000, &[busy("src", 1, vec![], 1, None)]);
+        assert!(has_start(&b, "j1").is_none(), "a reservation or recently ended stream blocks a paid capture");
+        let ok = c.step(T0 + 2000, &[busy("src", 1, vec![], 0, Some(0))]);
+        assert!(has_start(&ok, "j1").is_some(), "a fresh zero count lets it start");
+
+        let other = job("j2", T0, "src", "two");
+        let mut remote = ready("main", vec![j, other], T0 - HOUR);
+        let lease = Lease { job: "j2".into(), holder: "phone".into(), epoch: 7, until: Some(T0 + HOUR) };
+        let acts = remote.step(T0, &[Input::Lease(lease), used("src", 1, vec![])]);
+        assert!(has_start(&acts, "j1").is_none(), "another device's recording on the same login blocks this one");
+    }
+
+    #[test]
+    fn a_replayed_heartbeat_does_not_refresh_liveness_for_a_dead_holder() {
+        let j = job("j1", T0, "src", "one");
+        let mut main = ready("main", vec![j.clone()], T0 - HOUR);
+        let first = main.step(T0, &[]);
+        let e1 = has_start(&first, "j1").expect("main starts");
+        let lease = main.leases.get("j1").cloned().unwrap();
+        let mut phone = ready("phone", vec![j.clone()], T0 - HOUR);
+        phone.step(T0, &[
+            Input::Lease(Lease { job: "j1".into(), holder: "main".into(), epoch: e1, until: Some(j.until) }),
+            Input::Heartbeat { lease: lease.clone(), at: T0, parts: vec![], bytes: 0 },
+        ]);
+        // Snapshots replay the same lease and heartbeat while another record changes.
+        for t in [T0 + 30_000, T0 + 60_000, T0 + 85_000] {
+            let acts = phone.step(t, &[
+                Input::Lease(Lease { job: "j1".into(), holder: "main".into(), epoch: e1, until: Some(j.until) }),
+                Input::Heartbeat { lease: lease.clone(), at: T0, parts: vec![], bytes: 0 },
+            ]);
+            assert!(has_start(&acts, "j1").is_none());
+        }
+        let take = phone.step(T0 + 90_000, &[]);
+        let e2 = has_start(&take, "j1").expect("phone takes over after the holder's real silence");
+        assert!(e2 > e1);
+    }
+
+    #[test]
+    fn a_paid_capture_waits_for_a_login_table_to_have_been_loaded() {
+        let j = job("j1", T0, "src", "one");
+        let mut c = Coordinator::new("main");
+        c.step(T0 - HOUR, &[
+            Input::Fleet(Fleet { main: "main".into(), ..Default::default() }),
+            Input::Devices(vec![Recorder { id: "main".into(), kind: Device::Desktop, able: true, main: true, free: 0, folder: true }]),
+            Input::Jobs(vec![j]),
+        ]);
+        let early = c.step(T0, &[]);
+        assert!(has_start(&early, "j1").is_none(), "a due job started with no occupancy information");
+        let later = c.step(T0 + 1, &[used("src", 1, vec![])]);
+        assert!(has_start(&later, "j1").is_some());
+    }
+
+    #[test]
+    fn a_replay_waits_for_exclusive_lease_and_order_and_retries_with_backoff() {
+        let mut j = job("j1", T0, "src", "one");
+        j.archive = true;
+        let queue = |me: &str| {
+            let mut c = ready(me, vec![j.clone()], T0 - HOUR);
+            c.step(T0 - 2 * MIN - MIN, &[Input::Answer { job: "j1".into(), device: "tv".into(), choice: Answer::Keep, by: who("tv", "Ann") }]);
+            c
+        };
+        let mut main = queue("main");
+        let mut phone = queue("phone");
+        assert_eq!(main.runs().get("j1").unwrap().status, Status::Replay);
+        let start_at = T0 + HOUR + 1000;
+        let started = main.step(start_at, &[used("src", 1, vec![])]);
+        let epoch = has_start(&started, "j1").expect("the first candidate starts the replay");
+        let other = phone.step(start_at, &[used("src", 1, vec![])]);
+        assert!(has_start(&other, "j1").is_none(), "the second device started the same replay without the lease");
+        let refused = main.step(start_at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch, root: String::new(), ending: Ending::Refused, files: vec![], bytes: 0, why: Some("stream".into()) }]);
+        assert_eq!(main.runs().get("j1").unwrap().status, Status::Replay);
+        let saved = refused.iter().find_map(|a| match a { Act::Save { key, value } if key == "retry|j1" => Some(value.clone()), _ => None }).expect("retry state persisted");
+        assert_eq!(saved["tries"].as_u64(), Some(1));
+        let at = saved["at"].as_i64().unwrap();
+        assert!(at > start_at + 1000, "no backoff before the next attempt");
+        assert!(has_start(&main.step(at - 1000, &[used("src", 1, vec![])]), "j1").is_none(), "retried before its backoff");
+        assert!(has_start(&main.step(at, &[used("src", 1, vec![])]), "j1").is_some(), "did not retry when the wait ended");
+        // A permanent refusal ends the replay instead of retrying.
+        let e2 = main.leases.get("j1").map(|l| l.epoch).unwrap_or(1);
+        let denied = main.step(at + 1000, &[Input::Ended { job: "j1".into(), device: "main".into(), epoch: e2, root: String::new(), ending: Ending::Denied, files: vec![], bytes: 0, why: Some("refused".into()) }]);
+        assert_eq!(main.runs().get("j1").unwrap().status, Status::Done);
+        assert!(denied.iter().all(|a| !matches!(a, Act::Save { key, .. } if key == "retry|j1")));
+        assert!(denied.iter().any(|a| matches!(a, Act::Remove { key } if key == "retry|j1")));
     }
 
 }
